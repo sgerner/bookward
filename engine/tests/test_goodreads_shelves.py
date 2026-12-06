@@ -5302,3 +5302,338 @@ def test_mark_read_and_csv_shelf_sync_reconcile_hidden_overlaps_and_guard_unacce
     assert row("SELECT status FROM candidates WHERE id=405")["status"] == "new"
     asyncio.run(score_all("local", "hashing-768"))
     assert row("SELECT status FROM candidates WHERE id=405")["status"] == "recommended"
+
+
+def test_calibre_and_librarything_unrated_undated_imports_preserve_shortlist_and_discover(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, row, transaction
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / "neutral_shelves_shortlist_discover.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(910, 'Curated Feed', 'https://example.test/feed', 'rss', 1)"
+        )
+        for cid, title, author, status in (
+            (701, "Untagged Calibre Ebook", "Ursula K. Le Guin", "saved"),
+            (702, "Blank LibraryThing Catalog Book", "Octavia E. Butler", "recommended"),
+            (703, "False Read Flag Rated Ebook", "Ted Chiang", "recommended"),
+        ):
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, description, genres, status, score, normalized_key) "
+                "VALUES(?, 910, ?, ?, 'Speculative fiction', '[\"science fiction\"]', ?, 0.85, ?)",
+                (cid, title, author, status, normalize_key(title, author)),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+                "metadata_confidence=1.0 WHERE candidate_id=?",
+                (cid,),
+            )
+
+    calibre_backlog_csv = (
+        "Title,Authors,Author Sort,ISBN,Rating,Tags,#read,UUID\n"
+        '"Untagged Calibre Ebook","Ursula K. Le Guin","Le Guin, Ursula K.",9780441478125,0,"",,u-1\n'
+        '"Genre Tagged Backlog","Dan Simmons","Simmons, Dan",9780553283686,0,"Science Fiction, Hugo",,u-2\n'
+        '"False Read Flag Rated Ebook","Ted Chiang","Chiang, Ted",9781101972120,10,"Favorites",False,u-3\n'
+        '"Abandoned Rated Ebook","Jeff VanderMeer","VanderMeer, Jeff",,6,"did-not-finish",,u-4\n'
+    ).encode("utf-8")
+    assert import_csv(calibre_backlog_csv) == {"imported": 0, "source": "calibre_csv"}
+
+    librarything_backlog_tsv = (
+        "Book ID\tTitle\tPrimary Author\tISBNs\tRating\tCollections\tDate Read\n"
+        "1\tBlank LibraryThing Catalog Book\tButler, Octavia E.\t[9780807083697]\t\tYour library\t\n"
+        "2\tEmpty Collection Entry\tClarke, Susanna\t\t0\t\t\n"
+        "3\tAbandoned Rated Entry\tMiéville, China\t\t4\tYour library, Abandoned\t\n"
+    ).encode("utf-8")
+    assert import_csv(librarything_backlog_tsv) == {"imported": 0, "source": "librarything_tsv"}
+
+    for blank_payload, expected_source in (
+        (
+            b"Title,Author,My Rating,Date Read,Exclusive Shelf\nBlank GR Shelf,Writer A,0,,\n",
+            "goodreads_csv",
+        ),
+        (
+            b"Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\nBlank SG Status,Writer B,,,,\n",
+            "storygraph_csv",
+        ),
+        (
+            b"remote_id,title,author_text,shelf_name,rating,finish_dates\nhttps://bw.example/9,Blank BW Shelf,Writer C,,,\n",
+            "bookwyrm_csv",
+        ),
+        (
+            b"Work ID,Title,Authors,Bookshelf,My Ratings,RatingsDate\nOL77W,Blank OL Shelf,Writer D,,0,\n",
+            "openlibrary_csv",
+        ),
+        (
+            b"title,author,olid,status,rating,finish_date\nBlank OR Status,Writer E,OL88W,,,\n",
+            "openreads_csv",
+        ),
+    ):
+        assert import_csv(blank_payload) == {"imported": 0, "source": expected_source}
+
+    assert row("SELECT COUNT(*) count FROM reads")["count"] == 0
+    assert row("SELECT COUNT(*) count FROM goodreads_shelf_items")["count"] == 0
+    assert row("SELECT status FROM candidates WHERE id=701")["status"] == "saved"
+    assert row("SELECT status FROM candidates WHERE id=702")["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=703")["status"] == "recommended"
+
+    # Requirement 4: legacy Goodreads CSV without a shelf column still imports unrated/undated rows.
+    legacy_goodreads_no_shelf = (
+        "Title,Author,My Rating,Date Read\n"
+        "Legacy Read Only Export,Frank Herbert,0,\n"
+    ).encode("utf-8")
+    assert import_csv(legacy_goodreads_no_shelf) == {"imported": 1, "source": "goodreads_csv"}
+    with connect() as con:
+        imported_titles = [r["title"] for r in con.execute("SELECT title FROM reads").fetchall()]
+    assert imported_titles == ["Legacy Read Only Export"]
+
+
+@pytest.mark.parametrize(
+    ("expected_source", "payload"),
+    [
+        (
+            "goodreads_csv",
+            (
+                "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+                "Rated Favorites Book,Author One,5,,Favorites\n"
+                "Dated Favorites Book,Author Two,0,2025/06/15,Favorites\n"
+                "Unrated Undated Favorites,Author Three,0,,Favorites\n"
+                "Rated Abandoned Book,Author Four,4,2025/06/10,did-not-finish\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "storygraph_csv",
+            (
+                "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
+                "Rated Favorites Book,Author One,,Favorites,,4.5\n"
+                "Dated Favorites Book,Author Two,,Favorites,2025/06/15,\n"
+                "Unrated Undated Favorites,Author Three,,Favorites,,\n"
+                "Rated Abandoned Book,Author Four,,did-not-finish,2025/06/10,3.5\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "bookwyrm_csv",
+            (
+                "remote_id,title,author_text,shelf_name,rating,finish_dates\n"
+                "https://bw.example/1,Rated Favorites Book,Author One,Favorites,4.5,\n"
+                "https://bw.example/2,Dated Favorites Book,Author Two,Favorites,,2025-06-15\n"
+                "https://bw.example/3,Unrated Undated Favorites,Author Three,Favorites,,\n"
+                "https://bw.example/4,Rated Abandoned Book,Author Four,Stopped Reading,4.0,2025-06-10\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "calibre_csv",
+            (
+                "Title,Authors,Rating,Tags,#date_read,UUID\n"
+                "Rated Favorites Book,Author One,9,Favorites,,u1\n"
+                "Dated Favorites Book,Author Two,0,Favorites,2025-06-15,u2\n"
+                "Unrated Undated Favorites,Author Three,0,Favorites,,u3\n"
+                "Rated Abandoned Book,Author Four,8,abandoned,2025-06-10,u4\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "openlibrary_csv",
+            (
+                "Work ID,Title,Authors,Bookshelf,My Ratings,Date Read\n"
+                "OL101W,Rated Favorites Book,Author One,Favorites,5,\n"
+                "OL102W,Dated Favorites Book,Author Two,Favorites,0,2025-06-15\n"
+                "OL103W,Unrated Undated Favorites,Author Three,Favorites,0,\n"
+                "OL104W,Rated Abandoned Book,Author Four,Abandoned,4,2025-06-10\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "openreads_csv",
+            (
+                "title,author,olid,status,rating,finish_date\n"
+                "Rated Favorites Book,Author One,OL201W,Favorites,4.5,\n"
+                "Rated Abandoned Book,Author Four,OL204W,unfinished,4.0,2025-06-10\n"
+                "Dated Favorites Book,Author Two,OL202W,Favorites,,2025-06-15\n"
+                "Unrated Undated Favorites,Author Three,OL203W,Favorites,,\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "librarything_tsv",
+            (
+                "Book ID\tTitle\tPrimary Author\tRating\tCollections\tDate Read\n"
+                "1\tRated Favorites Book\tOne, Author\t4.5\tFavorites\t\n"
+                "2\tDated Favorites Book\tTwo, Author\t\tFavorites\t2025-06-15\n"
+                "3\tUnrated Undated Favorites\tThree, Author\t\tFavorites\t\n"
+                "4\tRated Abandoned Book\tFour, Author\t4\tFavorites, Abandoned\t2025-06-10\n"
+            ).encode("utf-8"),
+        ),
+    ],
+)
+def test_rated_or_dated_custom_shelves_import_across_all_seven_trackers(
+    tmp_path: Path, monkeypatch, expected_source: str, payload: bytes
+) -> None:
+    from afterword_engine.database import connect
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / f"{expected_source}_favorites.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    assert import_csv(payload) == {"imported": 2, "source": expected_source}
+    with connect() as con:
+        imported = {
+            r["title"]: (r["author"], r["rating"], r["read_at"], r["source"])
+            for r in con.execute(
+                "SELECT title, author, rating, read_at, source FROM reads"
+            ).fetchall()
+        }
+    assert set(imported) == {"Rated Favorites Book", "Dated Favorites Book"}
+    assert imported["Rated Favorites Book"][0] == "Author One"
+    assert imported["Rated Favorites Book"][1] and imported["Rated Favorites Book"][1] >= 4.5
+    expected_date = (
+        "2025/06/15"
+        if expected_source in {"goodreads_csv", "storygraph_csv"}
+        else "2025-06-15"
+    )
+    assert imported["Dated Favorites Book"] == (
+        "Author Two",
+        None,
+        expected_date,
+        expected_source,
+    )
+
+
+def test_isbnless_work_id_imports_populate_reads_and_shelves_hide_variants_and_survive_reconcile(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, row, transaction
+    from afterword_engine.ingestion import import_csv
+    from afterword_engine.main import tracked_recommendations
+    from afterword_engine.scoring import score_all
+
+    db_path = tmp_path / "isbnless_work_ids.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(920, 'Curated Feed', 'https://example.test/feed', 'rss', 1)"
+        )
+        for cid, title, author, work_id in (
+            # Variant-title edition of read Open Library work OL45804W
+            (801, "La Mano Izquierda de la Oscuridad", "Ursula K. Le Guin", "/works/OL45804W"),
+            # Variant-title edition of currently-reading BookWyrm work OL20856847W
+            (802, "Piranesi (Collector Edition)", "Susanna Clarke", "/works/OL20856847W"),
+            # Variant-title edition of to-read OpenReads work OL16805660W
+            (803, "Estación Once", "Emily St. John Mandel", "/works/OL16805660W"),
+            # Variant-title edition of Calibre read work OL55555W
+            (804, "Northern Lights", "Philip Pullman", "/works/OL55555W"),
+        ):
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, description, genres, status, score, normalized_key) "
+                "VALUES(?, 920, ?, ?, 'Literary speculative fiction', '[\"science fiction\"]', 'new', 0.0, ?)",
+                (cid, title, author, normalize_key(title, author)),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+                "metadata_confidence=1.0, provider='openlibrary', provider_id=?, work_id=? "
+                "WHERE candidate_id=?",
+                (work_id, work_id, cid),
+            )
+
+    # 1. Open Library CSV: Work ID OL45804W stored, Edition ID OL7353617M ignored on edition-only row.
+    openlibrary_csv = (
+        "Work ID,Title,Authors,Edition ID,ISBN,Bookshelf,My Ratings,RatingsDate\n"
+        "OL45804W,The Left Hand of Darkness,Ursula K. Le Guin,OL7353617M,,Already Read,5,2025-01-15\n"
+        "OL7353617M,Edition Key Only Book,Another Author,OL7353617M,,Already Read,4,2025-01-16\n"
+    ).encode("utf-8")
+    assert import_csv(openlibrary_csv) == {"imported": 2, "source": "openlibrary_csv"}
+    assert row(
+        "SELECT isbn, openlibrary_work_id FROM reads WHERE title='The Left Hand of Darkness'"
+    ) == {"isbn": None, "openlibrary_work_id": "/works/OL45804W"}
+    assert row(
+        "SELECT openlibrary_work_id FROM reads WHERE title='Edition Key Only Book'"
+    ) == {"openlibrary_work_id": ""}
+    # Variant candidate 801 is hidden immediately via reconcile_hidden_candidates!
+    assert row("SELECT status FROM candidates WHERE id=801")["status"] == "hidden"
+    assert row("SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=801") == {
+        "quality_status": "accepted",
+        "flags_json": '["read_overlap"]',
+    }
+
+    # 2. BookWyrm CSV: URL work key extracted, untrusted host and /books/OL...M ignored.
+    bookwyrm_csv = (
+        "remote_id,title,author_text,openlibrary_key,shelf_name,rating,finish_dates\n"
+        "https://bw.example/1,Piranesi,Susanna Clarke,https://openlibrary.org/works/OL20856847W,Currently Reading,,\n"
+        "https://bw.example/2,Untrusted Host Shelf,Evil Author,https://evil.example/works/OL9999W,To Read,,\n"
+        "https://bw.example/3,Edition URL Shelf,Edition Author,https://openlibrary.org/books/OL8888M,To Read,,\n"
+    ).encode("utf-8")
+    assert import_csv(bookwyrm_csv) == {"imported": 0, "source": "bookwyrm_csv"}
+    with connect() as con:
+        bw_shelves = {
+            r["title"]: (r["shelf"], r["openlibrary_work_id"])
+            for r in con.execute(
+                "SELECT title, shelf, openlibrary_work_id FROM goodreads_shelf_items WHERE source='bookwyrm_csv'"
+            ).fetchall()
+        }
+    assert bw_shelves == {
+        "Piranesi": ("currently-reading", "/works/OL20856847W"),
+        "Untrusted Host Shelf": ("to-read", None),
+        "Edition URL Shelf": ("to-read", None),
+    }
+
+    # 3. OpenReads CSV: /works/OL16805660W persisted on to-read shelf.
+    openreads_csv = (
+        "title,author,isbn,olid,status,rating,finish_date\n"
+        "Station Eleven,Emily St. John Mandel,,OL16805660W,for_later,,\n"
+    ).encode("utf-8")
+    assert import_csv(openreads_csv) == {"imported": 0, "source": "openreads_csv"}
+    assert row(
+        "SELECT shelf, openlibrary_work_id FROM goodreads_shelf_items WHERE source='openreads_csv'"
+    ) == {"shelf": "to-read", "openlibrary_work_id": "/works/OL16805660W"}
+
+    # 4. Calibre CSV: identifiers openlibrary:OL55555W extracted & merged across duplicate rows;
+    # re-import adding an ISBN preserves openlibrary_work_id despite the SQLite clear trigger!
+    calibre_initial = (
+        "Title,Authors,ISBN,Identifiers,Rating,Tags,#date_read,UUID\n"
+        '"The Golden Compass","Philip Pullman",,"goodreads:111,openlibrary:OL55555W",9,"read",2025-02-01,u1\n'
+        '"The Golden Compass","Philip Pullman",,"mobi-asin:B001",10,"read",2025-03-01,u2\n'
+    ).encode("utf-8")
+    assert import_csv(calibre_initial) == {"imported": 1, "source": "calibre_csv"}
+    assert row(
+        "SELECT rating, read_at, isbn, openlibrary_work_id FROM reads WHERE title='The Golden Compass'"
+    ) == {
+        "rating": 5.0,
+        "read_at": "2025-03-01",
+        "isbn": None,
+        "openlibrary_work_id": "/works/OL55555W",
+    }
+    assert row("SELECT status FROM candidates WHERE id=804")["status"] == "hidden"
+
+    calibre_with_isbn = (
+        "Title,Authors,ISBN,Identifiers,Rating,Tags,#date_read,UUID\n"
+        '"The Golden Compass","Philip Pullman",9780440418320,"openlibrary:OL55555W",10,"read",2025-03-01,u2\n'
+    ).encode("utf-8")
+    assert import_csv(calibre_with_isbn) == {"imported": 1, "source": "calibre_csv"}
+    assert row(
+        "SELECT isbn, openlibrary_work_id FROM reads WHERE title='The Golden Compass'"
+    ) == {
+        "isbn": "9780440418320",
+        "openlibrary_work_id": "/works/OL55555W",
+    }
+
+    # 5. Scoring hides variant currently-reading candidate 802 and boosts variant to-read candidate 803!
+    import json
+
+    asyncio.run(score_all("local", "hashing-768"))
+    assert row("SELECT status FROM candidates WHERE id=802")["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=803")["status"] == "recommended"
+    recs, _ = tracked_recommendations(status="recommended", limit=20, offset=0)
+    rec_ids = {item["id"] for item in recs}
+    assert 801 not in rec_ids
+    assert 802 not in rec_ids
+    assert 804 not in rec_ids
+    assert 803 in rec_ids
+    expl_803 = json.loads(row("SELECT explanation FROM candidates WHERE id=803")["explanation"])
+    assert expl_803[0] == "On your OpenReads to-read shelf"
+
