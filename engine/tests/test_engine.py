@@ -41,6 +41,7 @@ from afterword_engine.ingestion import (
     normalize_source_filters,
     normalize_stored_candidate_subjects,
     parse_book_items,
+    parse_source_title,
     preview_source,
     refresh_missing_candidate_metadata,
     scan_source,
@@ -900,6 +901,7 @@ def test_preview_source_autodiscovers_atom_after_redirect_and_prioritizes_popula
 
     preview = asyncio.run(preview_source("https://newsletter.example.test/"))
     assert preview["url"] == "https://www.newsletter.example.test/atom.xml"
+    assert preview["title"] == "Book Dispatches"
     assert preview["content_type"] == "application/atom"
     assert preview["count"] == 1
     assert preview["sample"][0]["title"] == "The Left Hand of Darkness"
@@ -908,8 +910,7 @@ def test_preview_source_autodiscovers_atom_after_redirect_and_prioritizes_popula
         preview["sample"][0]["source_url"]
         == "https://www.newsletter.example.test/posts/left-hand"
     )
-    assert empty_rss.called and atom_feed.called
-    assert not backup_rss.called
+    assert empty_rss.called and atom_feed.called and backup_rss.called
     assert not comments_rss.called
 
 
@@ -999,10 +1000,19 @@ def test_autodiscovery_enforces_ssrf_caps_fetches_and_keeps_direct_html_single_f
     unused_feed = respx.get("https://93.184.216.34/unused-feed.xml").mock(
         return_value=httpx.Response(200, text="<rss/>", headers={"content-type": "application/rss+xml"})
     )
-    direct_preview = asyncio.run(preview_source("https://books.example.test/direct-books"))
+    direct_preview = asyncio.run(
+        preview_source("https://books.example.test/direct-books", lifecycle="one_time")
+    )
     assert direct_preview["count"] == 1
     assert direct_preview["url"] == "https://books.example.test/direct-books"
     assert not unused_feed.called
+
+    permanent_fallback = asyncio.run(
+        preview_source("https://books.example.test/direct-books", lifecycle="permanent")
+    )
+    assert permanent_fallback["count"] == 1
+    assert permanent_fallback["url"] == "https://books.example.test/direct-books"
+    assert unused_feed.called
 
 
 def test_discover_feed_urls_supports_json_feed_and_skips_generic_rest_links():
@@ -8257,7 +8267,7 @@ def test_single_heading_html_parses_across_arbitrary_hosts_without_feed_hijack(
 
     respx.get(url__regex=r"^https://93\.184\.216\.34/.*").mock(side_effect=pinned_router)
 
-    preview_listicle = asyncio.run(preview_source(unallowlisted_url))
+    preview_listicle = asyncio.run(preview_source(unallowlisted_url, lifecycle="one_time"))
     assert preview_listicle["url"] == unallowlisted_url
     assert preview_listicle["count"] == 3
 
@@ -9775,3 +9785,333 @@ def test_calibre_and_librarything_coauthors_flip_names_preserve_suffixes_and_ran
     assert gladstone_score > baseline_score
     assert pratchett_score > baseline_score
 
+@respx.mock
+def test_permanent_source_promotes_rss_feed_over_html_book_cards_while_one_time_keeps_html(
+    database, monkeypatch
+):
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))]
+
+    async def fake_enrich(items, **kwargs):
+        return items
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", fake_enrich)
+
+    html_page = respx.get("https://93.184.216.34/").mock(
+        return_value=httpx.Response(
+            200,
+            text="""
+            <html>
+              <head>
+                <title>Critic&#39;s Website</title>
+                <link rel="alternate" type="application/rss+xml" href="/feed.xml" />
+              </head>
+              <body>
+                <article>
+                  <h3>The Tombs of Atuan by Ursula K. Le Guin</h3>
+                  <p>Featured essay on Earthsea.</p>
+                </article>
+              </body>
+            </html>
+            """,
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+    )
+    rss_feed = respx.get("https://93.184.216.34/feed.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="utf-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>Critic&#39;s Book Dispatch</title>
+                <item>
+                  <title>The Dispossessed by Ursula K. Le Guin</title>
+                  <link>https://critic.example.test/posts/dispossessed</link>
+                </item>
+                <item>
+                  <title>Always Coming Home by Ursula K. Le Guin</title>
+                  <link>https://critic.example.test/posts/always-coming-home</link>
+                </item>
+              </channel>
+            </rss>
+            """,
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+
+    one_time_preview = asyncio.run(
+        preview_source("https://critic.example.test/", lifecycle="one_time")
+    )
+    assert one_time_preview["url"] == "https://critic.example.test/"
+    assert one_time_preview["title"] == "Critic's Website"
+    assert one_time_preview["count"] == 1
+    assert one_time_preview["sample"][0]["title"] == "The Tombs of Atuan"
+    assert html_page.called and not rss_feed.called
+
+    permanent_preview = asyncio.run(
+        preview_source("https://critic.example.test/", lifecycle="permanent")
+    )
+    assert permanent_preview["url"] == "https://critic.example.test/feed.xml"
+    assert permanent_preview["title"] == "Critic's Book Dispatch"
+    assert permanent_preview["count"] == 2
+    assert rss_feed.called
+
+    with transaction() as con:
+        source_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default, lifecycle) "
+            "VALUES(?, ?, 'web', 1, 0, 'permanent')",
+            ("Critic's Book Dispatch", "https://critic.example.test/"),
+        ).lastrowid
+
+    ingested = asyncio.run(scan_source(dict(row("SELECT * FROM sources WHERE id=?", (source_id,)))))
+    assert ingested == 2
+    promoted = row("SELECT * FROM sources WHERE id=?", (source_id,))
+    assert promoted["url"] == "https://critic.example.test/feed.xml"
+    assert row("SELECT id FROM candidates WHERE title='The Dispossessed'") is not None
+
+
+@respx.mock
+def test_unresolvable_html_book_stubs_fall_back_to_alternate_feed_across_lifecycles(
+    database, monkeypatch
+):
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    stub_html = """
+    <html>
+      <head>
+        <title>Stubby Reading Page</title>
+        <link rel="alternate" type="application/atom+xml" href="/books.atom" />
+        <script type="application/ld+json">
+          {"@type": "Book", "name": "12345", "author": "Unknown author"}
+        </script>
+      </head>
+      <body>
+        <h2>12345</h2>
+      </body>
+    </html>
+    """
+    raw_stubs = parse_book_items(stub_html.encode("utf-8"), "text/html", "https://stubs.example.test/")
+    assert len(raw_stubs) >= 1
+    assert ingestion._filter_resolvable_preview_items(raw_stubs) == []
+
+    respx.get("https://93.184.216.34/").mock(
+        return_value=httpx.Response(
+            200, text=stub_html, headers={"content-type": "text/html; charset=utf-8"}
+        )
+    )
+    respx.get("https://93.184.216.34/books.atom").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="utf-8"?>
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <title>Recovered Atom Shelf</title>
+              <entry>
+                <title>Jonathan Strange &amp; Mr Norrell</title>
+                <author><name>Susanna Clarke</name></author>
+                <link href="https://stubs.example.test/books/strange-norrell" />
+              </entry>
+            </feed>
+            """,
+            headers={"content-type": "application/atom+xml"},
+        )
+    )
+
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        for mode in ("permanent", "one_time"):
+            resp = client.post(
+                "/api/sources/preview",
+                headers=headers,
+                json={"url": "https://stubs.example.test/", "lifecycle": mode},
+            )
+            assert resp.status_code == 200, resp.text
+            payload = resp.json()
+            assert payload["url"] == "https://stubs.example.test/books.atom"
+            assert payload["title"] == "Recovered Atom Shelf"
+            assert payload["count"] == 1
+            assert payload["sample"][0]["title"] == "Jonathan Strange & Mr Norrell"
+            assert payload["sample"][0]["author"] == "Susanna Clarke"
+
+
+@respx.mock
+def test_multifeed_discovery_prefers_book_hints_and_highest_yield_with_security_guards(
+    monkeypatch,
+):
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host in {"127.0.0.1", "localhost", "internal.local"}:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port or 80))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    respx.get("https://93.184.216.34/hub").mock(
+        return_value=httpx.Response(
+            200,
+            text="""
+            <html>
+              <head>
+                <title>Multi-Feed Magazine</title>
+                <link rel="alternate" type="application/json" href="https://api.nytimes.com/svc/books/v3/lists/current/hardcover-fiction.json?api-key=inline123" />
+                <link rel="alternate" type="application/rss+xml" href="http://127.0.0.1/private.xml" />
+                <link rel="alternate" type="application/rss+xml" title="Comments" href="/comments/feed.xml" />
+                <link rel="alternate" type="application/rss+xml" title="Main Site Dispatch" href="/general.xml" />
+                <link rel="alternate" type="application/rss+xml" title="Book Reviews" href="/reviews-rss.xml" />
+                <link rel="alternate" type="application/feed+json" title="Reading Notes" href="/reading-feed.json" />
+                <link rel="alternate" type="application/rss+xml" title="Extra Feed" href="/fourth.xml" />
+              </head>
+              <body><h1>Magazine Home</h1></body>
+            </html>
+            """,
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+    )
+    nyt_route = respx.get(url__regex=r".*nytimes\.com.*").mock(
+        return_value=httpx.Response(200, json={"results": {}})
+    )
+    private_route = respx.get("http://127.0.0.1/private.xml").mock(
+        return_value=httpx.Response(200, text="<rss/>")
+    )
+    general_feed = respx.get("https://93.184.216.34/general.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0"?><rss version="2.0"><channel><title>Main Site Dispatch</title>
+              <item><title>Dune by Frank Herbert</title><link>https://mag.example.test/dune</link></item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    reviews_feed = respx.get("https://93.184.216.34/reviews-rss.xml").mock(
+        return_value=httpx.Response(
+            200,
+            text="""<?xml version="1.0"?><rss version="2.0"><channel><title>Magazine Book Reviews</title>
+              <item><title>Kindred by Octavia E. Butler</title><link>https://mag.example.test/kindred</link></item>
+              <item><title>Parable of the Sower by Octavia E. Butler</title><link>https://mag.example.test/sower</link></item>
+            </channel></rss>""",
+            headers={"content-type": "application/rss+xml"},
+        )
+    )
+    reading_json = respx.get("https://93.184.216.34/reading-feed.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "version": "https://jsonfeed.org/version/1.1",
+                "title": "Seasonal Reading Notes",
+                "items": [
+                    {"id": "1", "title": "Ancillary Justice by Ann Leckie", "url": "https://mag.example.test/1"},
+                    {"id": "2", "title": "Ancillary Sword by Ann Leckie", "url": "https://mag.example.test/2"},
+                    {"id": "3", "title": "Ancillary Mercy by Ann Leckie", "url": "https://mag.example.test/3"},
+                ],
+            },
+            headers={"content-type": "application/feed+json"},
+        )
+    )
+    fourth_feed = respx.get("https://93.184.216.34/fourth.xml").mock(
+        return_value=httpx.Response(200, text="<rss/>", headers={"content-type": "application/rss+xml"})
+    )
+    comments_feed = respx.get("https://93.184.216.34/comments/feed.xml").mock(
+        return_value=httpx.Response(200, text="<rss/>", headers={"content-type": "application/rss+xml"})
+    )
+
+    preview = asyncio.run(preview_source("https://mag.example.test/hub"))
+    assert preview["url"] == "https://mag.example.test/reading-feed.json"
+    assert preview["title"] == "Seasonal Reading Notes"
+    assert preview["count"] == 3
+    assert reviews_feed.called and reading_json.called and general_feed.called
+    assert not fourth_feed.called
+    assert not comments_feed.called
+    assert not nyt_route.called
+    assert not private_route.called
+
+
+def test_parse_source_title_formats_bounds_and_surfaces_in_recommendation_explanations(database):
+    rss_title = parse_source_title(
+        b"""<?xml version="1.0"?><rss version="2.0"><channel>
+        <title>  Speculative &amp; Weird\x07   Weekly  </title>
+        </channel></rss>""",
+        "application/rss+xml",
+        "https://feeds.example.test/rss",
+    )
+    assert rss_title == "Speculative & Weird Weekly"
+
+    atom_title = parse_source_title(
+        b"""<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Translated Fiction Dispatch</title></feed>""",
+        "application/atom+xml",
+        "https://feeds.example.test/atom",
+    )
+    assert atom_title == "Translated Fiction Dispatch"
+
+    json_feed_title = parse_source_title(
+        json.dumps(
+            {
+                "version": "https://jsonfeed.org/version/1.1",
+                "title": "Small Press Radar",
+                "items": [],
+            }
+        ).encode("utf-8"),
+        "application/feed+json",
+        "https://feeds.example.test/feed.json",
+    )
+    assert json_feed_title == "Small Press Radar"
+
+    html_og_title = parse_source_title(
+        b"""<html><head><meta property="og:title" content="Notable Translated Books" /></head>
+        <body><h1>Fallback Heading</h1></body></html>""",
+        "text/html",
+        "https://books.example.test/list",
+    )
+    assert html_og_title == "Notable Translated Books"
+
+    short_title = parse_source_title(
+        b"""<?xml version="1.0"?><rss version="2.0"><channel><title>X</title></channel></rss>""",
+        "application/rss+xml",
+        "https://feeds.example.test/short",
+    )
+    assert short_title == ""
+
+    long_raw = "A" * 140
+    capped_title = parse_source_title(
+        f"""<?xml version="1.0"?><rss version="2.0"><channel><title>{long_raw}</title></channel></rss>""".encode(
+            "utf-8"
+        ),
+        "application/rss+xml",
+        "https://feeds.example.test/long",
+    )
+    assert len(capped_title) == 100
+
+    with transaction() as con:
+        src_id = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default, lifecycle) "
+            "VALUES(?, ?, 'web', 1, 0, 'permanent')",
+            (atom_title, "https://feeds.example.test/atom"),
+        ).lastrowid
+        cand_id = con.execute(
+            "INSERT INTO candidates("
+            "title, author, description, cover_url, source_url, source_id, genres, normalized_key"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Invisible Cities",
+                "Italo Calvino",
+                "Imagined conversations between Marco Polo and Kublai Khan.",
+                "https://covers.openlibrary.org/b/id/12345-L.jpg",
+                "https://feeds.example.test/posts/invisible-cities",
+                src_id,
+                json.dumps(["Literary Fiction", "Translated Fiction"]),
+                normalize_key("Invisible Cities", "Italo Calvino"),
+            ),
+        ).lastrowid
+        con.execute(
+            """INSERT OR REPLACE INTO candidate_quality(
+                candidate_id, quality_status, quality_score, audit_version, metadata_version, work_id, provider
+            ) VALUES(?, 'accepted', 1.0, 'builtin-curated-v1', 'catalog-metadata-v1', '/works/OL1W', 'openlibrary')""",
+            (cand_id,),
+        )
+
+    asyncio.run(score_all())
+    rec = next(item for item in recommendation_list() if item["id"] == cand_id)
+    assert rec["source_name"] == "Translated Fiction Dispatch"
+    assert any("From Translated Fiction Dispatch" in line for line in rec["explanation"])

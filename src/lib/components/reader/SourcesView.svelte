@@ -480,6 +480,7 @@
                 <input type="hidden" name="id" value={source.id} />
                 <input type="hidden" name="url" value={source.url} />
                 <input type="hidden" name="currentUrl" value={source.url} />
+                <input type="hidden" name="lifecycle" value={source.lifecycle} />
                 <div class="grid gap-3 sm:grid-cols-2">
                   <label class="block text-xs font-medium text-surface-800-200">
                     Include genres
@@ -513,7 +514,18 @@
                     transition:slide={{ duration: motionDuration(180) }}
                     class={`border-l-2 p-2.5 text-xs leading-5 ${formState.sourcePreview.count === 0 && !(formState.sourcePreview.includeGenres.trim().length > 0 && (formState.sourcePreview.untaggedCount ?? 0) > 0) ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
                   >
-                    {formatSourcePreviewSummary(formState.sourcePreview)}
+                    <p class="text-reflow font-medium">
+                      {formatSourcePreviewSummary(formState.sourcePreview)}
+                    </p>
+                    {#if (formState.sourcePreview.sample?.length ?? 0) > 0}
+                      <ul class="mt-1.5 space-y-1">
+                        {#each (formState.sourcePreview.sample ?? []).slice(0, 5) as item, idx (idx)}
+                          <li class="text-reflow">
+                            <span class="font-medium">{item.title}</span>{#if item.author}{" — "}{item.author}{/if}
+                          </li>
+                        {/each}
+                      </ul>
+                    {/if}
                   </div>
                 {/if}
                 {#if formState?.zeroMatchConfirm?.id === source.id}

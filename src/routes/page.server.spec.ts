@@ -8438,4 +8438,140 @@ describe("page actions", () => {
       job_ids: ["job-meta-21", "job-read-meta-22", "job-quality-rec-23"],
     });
   });
+
+  it("uses parsed preview.title when optional source label is blank and falls back to stripped hostname otherwise", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          count: 4,
+          url: "https://feeds.feedburner.com/tor-books",
+          title: "  Tor.com\u0007 — Speculative   Book Reviews  ",
+        }),
+      )
+      .mockResolvedValueOnce(Response.json({ id: 41, job_id: 9 }))
+      .mockResolvedValueOnce(
+        Response.json({
+          count: 2,
+          url: "https://substack.example/feed",
+          title: "X",
+        }),
+      )
+      .mockResolvedValueOnce(Response.json({ id: 42, job_id: 10 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const blankWithTitle = new FormData();
+    blankWithTitle.set("url", "https://feeds.feedburner.com/tor-books");
+    blankWithTitle.set("label", "   ");
+    const firstResult = await actions.source!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: blankWithTitle,
+      }),
+    } as never);
+    expect(firstResult).toMatchObject({
+      delta: {
+        sourceUpsert: {
+          id: 41,
+          name: "Tor.com — Speculative Book Reviews",
+          label: "Tor.com — Speculative Book Reviews",
+          url: "https://feeds.feedburner.com/tor-books",
+        },
+      },
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "http://127.0.0.1:8000/api/sources",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          name: "Tor.com — Speculative Book Reviews",
+          url: "https://feeds.feedburner.com/tor-books",
+          lifecycle: "permanent",
+          filters: { include_genres: [], exclude_genres: [] },
+        }),
+      }),
+    );
+
+    const blankWithShortTitle = new FormData();
+    blankWithShortTitle.set("url", "https://www.literaryhub.example./best-books");
+    blankWithShortTitle.set("lifecycle", "one_time");
+    const secondResult = await actions.source!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: blankWithShortTitle,
+      }),
+    } as never);
+    expect(secondResult).toMatchObject({
+      delta: {
+        sourceUpsert: {
+          id: 42,
+          name: "literaryhub.example",
+          label: "literaryhub.example",
+          lifecycle: "one_time",
+        },
+      },
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      "http://127.0.0.1:8000/api/sources/preview",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          url: "https://www.literaryhub.example./best-books",
+          filters: { include_genres: [], exclude_genres: [] },
+          lifecycle: "one_time",
+        }),
+      }),
+    );
+  });
+
+  it("returns up to five normalized sample books on configureSourceFilters preview", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json({
+        count: 6,
+        raw_count: 9,
+        url: "https://books.example/feed.xml",
+        sample: [
+          { title: "  Piranesi ", author: " Susanna Clarke " },
+          { title: "The Spear Cuts Through Water", author: "Simon Jimenez" },
+          { title: "The Saint of Bright Doors", author: "Vajra Chandrasekera" },
+          { title: "Chain-Gang All-Stars", author: "Nana Kwame Adjei-Brenyah" },
+          { title: "Anonymous Anthology", author: "Unknown author" },
+          { title: "Sixth Book Beyond Cap", author: "Extra Writer" },
+        ],
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const form = new FormData();
+    form.set("id", "7");
+    form.set("url", "https://books.example/feed.xml");
+    form.set("currentUrl", "https://books.example/feed.xml");
+    form.set("includeGenres", "Fantasy");
+    form.set("intent", "preview");
+
+    const result = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", { method: "POST", body: form }),
+    } as never);
+    expect(result).toEqual({
+      message: "Preview matched 6 of 9 books.",
+      sourcePreview: {
+        id: 7,
+        url: "https://books.example/feed.xml",
+        count: 6,
+        rawCount: 9,
+        untaggedCount: 0,
+        includeGenres: "Fantasy",
+        excludeGenres: "",
+        sample: [
+          { title: "Piranesi", author: "Susanna Clarke" },
+          { title: "The Spear Cuts Through Water", author: "Simon Jimenez" },
+          { title: "The Saint of Bright Doors", author: "Vajra Chandrasekera" },
+          { title: "Chain-Gang All-Stars", author: "Nana Kwame Adjei-Brenyah" },
+          { title: "Anonymous Anthology", author: "" },
+        ],
+      },
+    });
+  });
 });

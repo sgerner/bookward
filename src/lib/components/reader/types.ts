@@ -82,6 +82,10 @@ export type FormState =
         untaggedCount?: number;
         includeGenres: string;
         excludeGenres: string;
+        sample?: Array<{
+          title: string;
+          author: string;
+        }>;
       };
       zeroMatchConfirm?: {
         id: number;

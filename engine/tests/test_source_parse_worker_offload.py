@@ -584,14 +584,14 @@ def test_html_autodiscovery_reuses_single_soup_preserves_ssrf_validation_and_set
 
     # Validator and HTTP fetches ran strictly on the event loop; unsafe feed was never fetched.
     assert validator_calls == [
-        (loop_thread, unsafe_feed),
         (loop_thread, discovered_feed),
+        (loop_thread, unsafe_feed),
     ]
     assert fetch_calls == [
         (loop_thread, landing_url),
         (loop_thread, discovered_feed),
     ]
-    # Landing HTML was parsed into BeautifulSoup ONCE (reused across parse_book_items + discover_feed_urls),
+    # Landing HTML was parsed into BeautifulSoup ONCE (reused across item parsing and feed ranking),
     # and every BeautifulSoup call ran on a worker thread.
     html_doc_parses = [m for _tid, m in soup_calls if m == landing_html]
     assert len(html_doc_parses) == 1
