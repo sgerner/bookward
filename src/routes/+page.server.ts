@@ -863,10 +863,11 @@ async function handleCsvImport(request: Request) {
             `${importSummary}, but recommendation refresh failed.`,
         });
       }
+      const activeJobId = job.job_id || jobId;
       return {
-        message: `${importSummary}. Recommendation refresh is still running (${jobId.slice(0, 8)}).`,
+        message: `${importSummary}. Recommendation refresh is still running (${activeJobId.slice(0, 8)}).`,
         reloadWorkspace: true,
-        job_id: jobId,
+        job_id: activeJobId,
         pending: true,
       };
     }
@@ -2804,9 +2805,10 @@ export const actions: Actions = {
         return fail(502, {
           message: sanitizeJobError(job.error) || "Embedding rebuild failed.",
         });
+      const activeJobId = job.job_id || result.job_id;
       return {
-        message: `Embedding rebuild is still running (${result.job_id.slice(0, 8)}).`,
-        job_id: result.job_id,
+        message: `Embedding rebuild is still running (${activeJobId.slice(0, 8)}).`,
+        job_id: activeJobId,
         pending: true,
         reloadWorkspace: false,
       };
@@ -2842,9 +2844,10 @@ export const actions: Actions = {
         return fail(502, {
           message: sanitizeJobError(job.error) || "Recommendation refresh failed.",
         });
+      const activeJobId = job.job_id || result.job_id;
       return {
-        message: `Refresh is still running (${result.job_id.slice(0, 8)}).`,
-        job_id: result.job_id,
+        message: `Refresh is still running (${activeJobId.slice(0, 8)}).`,
+        job_id: activeJobId,
         pending: true,
         reloadWorkspace: false,
       };
@@ -2871,7 +2874,9 @@ export const actions: Actions = {
         method: "POST",
         body: JSON.stringify({ mode }),
       });
-      const job = await waitForJob(queued.job_id, 2, 250);
+      const job = await waitForJob(queued.job_id, 2, 250, {
+        followContinuation: false,
+      });
       if (job.status === "failed")
         return fail(502, {
           message: sanitizeJobError(job.error) || `${modeLabel} failed.`,
@@ -2954,7 +2959,9 @@ export const actions: Actions = {
         method: "POST",
         body: JSON.stringify({ retry: true }),
       });
-      const job = await waitForJob(queued.job_id, 2, 250);
+      const job = await waitForJob(queued.job_id, 2, 250, {
+        followContinuation: false,
+      });
       if (job.status === "failed")
         return fail(502, {
           message: sanitizeJobError(job.error) || "Catalog audit retry failed.",
@@ -3314,17 +3321,52 @@ export const actions: Actions = {
   },
 };
 
-async function waitForJob(jobId: string, maxAttempts = 30, delayMs = 500) {
+const MAX_SERVER_FOLLOWUP_DEPTH = 100;
+
+function parseContinuationJobId(result: string | null): string | null {
+  if (!result) return null;
+  try {
+    const parsed = JSON.parse(result) as { followup_job_id?: unknown };
+    return normalizeQueuedJobId(parsed?.followup_job_id);
+  } catch {
+    return null;
+  }
+}
+
+async function waitForJob(
+  jobId: string,
+  maxAttempts = 30,
+  delayMs = 500,
+  options: { followContinuation?: boolean } = {},
+) {
+  const followContinuation = options.followContinuation ?? true;
+  let currentJobId = jobId;
+  const seenJobIds = new Set<string>([currentJobId]);
+  let followupDepth = 0;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, delayMs));
     const job = await engine<{
       status: string;
       error: string | null;
       result: string | null;
-    }>(`/api/jobs/${jobId}`);
-    if (job.status === "complete" || job.status === "failed") return job;
+    }>(`/api/jobs/${currentJobId}`);
+    if (job.status === "failed") {
+      return { ...job, job_id: currentJobId };
+    }
+    if (job.status === "complete") {
+      if (followContinuation && followupDepth < MAX_SERVER_FOLLOWUP_DEPTH) {
+        const nextJobId = parseContinuationJobId(job.result);
+        if (nextJobId && !seenJobIds.has(nextJobId)) {
+          seenJobIds.add(nextJobId);
+          currentJobId = nextJobId;
+          followupDepth += 1;
+          continue;
+        }
+      }
+      return { ...job, job_id: currentJobId };
+    }
   }
-  return { status: "queued", error: null, result: null };
+  return { status: "queued", error: null, result: null, job_id: currentJobId };
 }
 
 type DigestJobResult = {

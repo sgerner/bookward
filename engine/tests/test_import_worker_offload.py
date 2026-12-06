@@ -44,6 +44,7 @@ def test_csv_upload_imports_and_queues_jobs_off_the_event_loop(database, monkeyp
 
     monkeypatch.setattr(main, "import_csv", fake_import_csv)
     monkeypatch.setattr(main, "enqueue_job", fake_enqueue_job)
+    monkeypatch.setattr(main, "enqueue_followup_job", fake_enqueue_job)
 
     async def invoke_upload():
         upload = UploadFile(filename="books.csv", file=io.BytesIO(b"csv"))

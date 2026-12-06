@@ -1404,10 +1404,17 @@ def _persist_rebuilt_embeddings_stage(
         stale_rowids = [
             (int(existing["rowid"]),)
             for existing in con.execute(
-                "SELECT rowid, entity_type, entity_id FROM embeddings WHERE backend=? AND model=?",
+                """
+                SELECT e.rowid
+                FROM embeddings e
+                WHERE e.backend=? AND e.model=?
+                  AND NOT (
+                      (e.entity_type='read' AND EXISTS (SELECT 1 FROM reads r WHERE r.id=e.entity_id))
+                      OR (e.entity_type='candidate' AND EXISTS (SELECT 1 FROM candidates c WHERE c.id=e.entity_id))
+                  )
+                """,
                 (backend_name, model_name),
             ).fetchall()
-            if (existing["entity_type"], int(existing["entity_id"])) not in keep_keys
         ]
         if stale_rowids:
             con.executemany("DELETE FROM embeddings WHERE rowid=?", stale_rowids)

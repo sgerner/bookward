@@ -21,7 +21,7 @@ from pydantic import HttpUrl, TypeAdapter, ValidationError
 
 from .database import DEFAULT_SOURCE_URLS, rows, transaction
 from .ingestion import normalize_source_filters
-from .jobs import enqueue_job
+from .rebuild_scheduling import enqueue_followup_job
 from .security import PublicTarget, redact_url, safe_error_message
 from . import security
 
@@ -629,7 +629,7 @@ def import_opml_sources(
                     duplicates += 1
 
     imported = len(source_ids)
-    job_id = enqueue_job("sync", dedupe=True) if imported > 0 else None
+    job_id = enqueue_followup_job("sync") if imported > 0 else None
     return {
         "imported": imported,
         "duplicates": duplicates,

@@ -2108,6 +2108,111 @@ describe("page actions", () => {
     expect(fetchMock).toHaveBeenCalledTimes(21);
   });
 
+  it("follows followup_job_id continuations before reporting completion and bounds total attempts", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ job_id: "sync-initial-1" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: "complete",
+            error: null,
+            result: JSON.stringify({
+              collected: 1,
+              followup_job_id: "sync-continuation-2",
+            }),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: "running",
+            error: null,
+            result: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: "complete",
+            error: null,
+            result: JSON.stringify({ collected: 4, errors: [] }),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const completedPromise = actions.runSync!({} as never);
+    await vi.advanceTimersByTimeAsync(3 * 500);
+    await expect(completedPromise).resolves.toEqual({
+      message: "Sources scanned and recommendations refreshed.",
+      reloadWorkspace: true,
+    });
+    expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
+      "http://127.0.0.1:8000/api/sync",
+      "http://127.0.0.1:8000/api/jobs/sync-initial-1",
+      "http://127.0.0.1:8000/api/jobs/sync-continuation-2",
+      "http://127.0.0.1:8000/api/jobs/sync-continuation-2",
+    ]);
+
+    // When the chained continuation is still running after 20 total attempts, return the continuation job_id:
+    let jobPolls = 0;
+    const timeoutFetch = vi.fn().mockImplementation((url: string) => {
+      if (url.endsWith("/api/embeddings/rebuild")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ job_id: "reb-first-1111" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      jobPolls += 1;
+      if (url.endsWith("/api/jobs/reb-first-1111")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              status: "complete",
+              error: null,
+              result: JSON.stringify({
+                embeddings: 5,
+                followup_job_id: "reb-next-2222",
+              }),
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({ status: "running", error: null, result: null }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
+    vi.stubGlobal("fetch", timeoutFetch);
+
+    const timeoutPromise = actions.rebuildEmbeddings!({} as never);
+    await vi.advanceTimersByTimeAsync(20 * 500);
+    await expect(timeoutPromise).resolves.toEqual({
+      message: "Embedding rebuild is still running (reb-next).",
+      job_id: "reb-next-2222",
+      pending: true,
+      reloadWorkspace: false,
+    });
+    expect(jobPolls).toBe(20);
+  });
+
   it("persists digest timing and channel settings without sending blank secrets", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ saved: true }), {
