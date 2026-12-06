@@ -2538,17 +2538,27 @@ async def auth_delete_account(
 def admin_accounts(request: Request):
     _require_admin(request)
     accounts = identity_store.accounts_list()
-    profiles_summary = identity_store.profiles_journal_summary()
+    profiles_summary = identity_store.profiles_journal_summary(
+        include_recovery_hold=True
+    )
     fenced_profiles = [
         item for item in profiles_summary if item["has_restore_journal"]
     ]
     unattached_fenced_profiles = [
         item for item in fenced_profiles if not item["account_id"]
     ]
+    held_profiles = [
+        item for item in profiles_summary if item.get("has_recovery_hold")
+    ]
+    unattached_held_profiles = [
+        item for item in held_profiles if not item["account_id"]
+    ]
     return {
         "accounts": accounts,
         "fenced_profiles": fenced_profiles,
         "unattached_fenced_profiles": unattached_fenced_profiles,
+        "held_profiles": held_profiles,
+        "unattached_held_profiles": unattached_held_profiles,
     }
 
 

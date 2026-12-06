@@ -913,4 +913,83 @@ describe('admin page load and actions', () => {
 		});
 		expect(actions).not.toHaveProperty('clearRestoreJournal');
 	});
+
+	it('loads account recovery holds, unattached held profiles, and paused pruning status without browser release actions', async () => {
+		engine
+			.mockResolvedValueOnce({
+				accounts: [
+					{
+						id: 'admin-1',
+						profile_id: 'legacy',
+						username: 'owner',
+						has_restore_journal: false,
+						has_recovery_hold: false
+					},
+					{
+						id: 'reader-2',
+						profile_id: '7f4c91e2b0484d1aa3c95f8102e4b7d1',
+						username: 'maya',
+						display_name: 'Maya Lin',
+						has_restore_journal: false,
+						has_recovery_hold: true
+					}
+				],
+				unattached_held_profiles: [
+					{
+						profile_id: '9b20d4a8e3174c058a6219f04c83e110',
+						profile_status: 'unattached',
+						has_restore_journal: false,
+						has_recovery_hold: true
+					}
+				]
+			})
+			.mockResolvedValueOnce({
+				enabled: true,
+				interval_hours: 24,
+				retention_count: 7,
+				recovery_hold: false,
+				recovery_hold_at: null,
+				retention_paused: true,
+				last_success_at: '2026-12-04T14:00:00+00:00',
+				last_attempt_at: '2026-12-04T14:00:00+00:00',
+				last_error: null,
+				last_restore_at: null,
+				backups: [
+					{
+						id: 'bookward-auth-20261204T140000Z-a4c91f20',
+						created_at: '2026-12-04T14:00:00+00:00',
+						size_bytes: 14540
+					}
+				]
+			})
+			.mockResolvedValueOnce({ password_enabled: true });
+
+		const loaded = await load({
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } }
+		} as never);
+
+		expect(loaded).toMatchObject({
+			accounts: [
+				{ id: 'admin-1', profile_id: 'legacy', has_recovery_hold: false },
+				{
+					id: 'reader-2',
+					profile_id: '7f4c91e2b0484d1aa3c95f8102e4b7d1',
+					has_recovery_hold: true
+				}
+			],
+			unattached_held_profiles: [
+				{
+					profile_id: '9b20d4a8e3174c058a6219f04c83e110',
+					profile_status: 'unattached',
+					has_recovery_hold: true
+				}
+			],
+			identityBackup: {
+				recovery_hold: false,
+				retention_paused: true
+			}
+		});
+		expect(actions).not.toHaveProperty('releaseHold');
+		expect(actions).not.toHaveProperty('dismissRecoveryHold');
+	});
 });

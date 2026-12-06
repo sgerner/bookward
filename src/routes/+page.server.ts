@@ -337,6 +337,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         ...status,
         recovery_hold: Boolean(status.recovery_hold),
         recovery_hold_at: status.recovery_hold_at ?? null,
+        retention_paused: Boolean(status.retention_paused ?? status.recovery_hold),
       }))
       .catch(() => fallbackBackupStatus);
   let digestPeriod =
@@ -479,6 +480,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         ...rawBackupStatus,
         recovery_hold: Boolean(rawBackupStatus.recovery_hold),
         recovery_hold_at: rawBackupStatus.recovery_hold_at ?? null,
+        retention_paused: Boolean(
+          rawBackupStatus.retention_paused ?? rawBackupStatus.recovery_hold,
+        ),
       }
     : null;
   const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
@@ -1004,6 +1008,9 @@ export const actions: Actions = {
                     : {}),
                   ...("recovery_hold_at" in result.status
                     ? { recovery_hold_at: result.status.recovery_hold_at ?? null }
+                    : {}),
+                  ...(typeof result.status.retention_paused === "boolean"
+                    ? { retention_paused: Boolean(result.status.retention_paused) }
                     : {}),
                 },
               },

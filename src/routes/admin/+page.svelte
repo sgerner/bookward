@@ -136,6 +136,34 @@
 		if (renderedInRow) return undefined;
 		return typeof form.message === 'string' && form.message.trim() ? form.message.trim() : undefined;
 	});
+
+	const unattachedProfiles = $derived.by(() => {
+		const byId = new Map<
+			string,
+			{
+				profile_id: string;
+				profile_display_name?: string;
+				profile_status?: string;
+				has_restore_journal?: boolean;
+				has_recovery_hold?: boolean;
+			}
+		>();
+		for (const item of data.unattached_fenced_profiles ?? []) {
+			if (!item?.profile_id) continue;
+			byId.set(item.profile_id, { ...item });
+		}
+		for (const item of data.unattached_held_profiles ?? []) {
+			if (!item?.profile_id) continue;
+			const prev = byId.get(item.profile_id);
+			byId.set(item.profile_id, {
+				...prev,
+				...item,
+				has_restore_journal: Boolean(prev?.has_restore_journal || item.has_restore_journal),
+				has_recovery_hold: Boolean(prev?.has_recovery_hold || item.has_recovery_hold)
+			});
+		}
+		return [...byId.values()];
+	});
 </script>
 
 <svelte:head><title>Manage accounts · Bookward</title></svelte:head>
@@ -264,13 +292,16 @@
 			{@const deleteRateLimited = Boolean(
 				form && form.formId === deleteFormId && 'rateLimited' in form && form.rateLimited
 			)}
-			<article class="rounded-2xl border border-surface-300-700 p-5" aria-labelledby={accountHeadingId}>
+			<article class="min-w-0 rounded-2xl border border-surface-300-700 p-5" aria-labelledby={accountHeadingId}>
 				<div class="flex flex-wrap items-start justify-between gap-4">
-					<div>
+					<div class="min-w-0">
 						<div class="flex flex-wrap items-center gap-2">
 							<h3 id={accountHeadingId} class="font-semibold">{headingLabel}</h3>
 							{#if account.has_restore_journal}
 								<span class="badge preset-tonal-warning">Restore fenced</span>
+							{/if}
+							{#if account.has_recovery_hold}
+								<span class="badge preset-tonal-warning">Recovery hold</span>
 							{/if}
 							{#if lockedCount > 0}
 								<span class="badge preset-tonal-warning">
@@ -278,9 +309,14 @@
 								</span>
 							{/if}
 						</div>
-						<p class="text-sm text-surface-700-300">
-							{loginLabel} <span aria-hidden="true">·</span> {account.role} <span aria-hidden="true">·</span> {account.status}{#if failedCount > 0} <span aria-hidden="true">·</span> {failedCount} recent failed sign-in attempt{failedCount === 1 ? '' : 's'}{/if}
+						<p class="text-reflow text-sm text-surface-700-300">
+							{loginLabel} <span aria-hidden="true">·</span> {account.role} <span aria-hidden="true">·</span> {account.status}{#if account.profile_id}{' '}<span aria-hidden="true">·</span> Profile ID: {account.profile_id}{/if}{#if failedCount > 0}{' '}<span aria-hidden="true">·</span> {failedCount} recent failed sign-in attempt{failedCount === 1 ? '' : 's'}{/if}
 						</p>
+						{#if account.has_recovery_hold}
+							<p class="url-reflow mt-1.5 font-mono text-xs text-surface-600-400 select-all">
+								Release on host CLI: python -m afterword_engine.auth_admin release-hold {account.profile_id} --confirm
+							</p>
+						{/if}
 					</div>
 					<div class="flex flex-wrap items-start gap-2">
 						<form method="POST" action="?/unlock" use:enhanceValidatedForm={adminEnhanceOptions}>
@@ -380,7 +416,7 @@
 								srLabel={`for ${headingLabel}`}
 								hint="Use at least 12 characters."
 								error={fieldError(form, resetFormId, 'password')}
-								class="grid min-w-64 flex-1 gap-2"
+								class="grid min-w-0 basis-64 flex-1 gap-2"
 							>
 								{#snippet children(field)}
 									<input
@@ -406,7 +442,7 @@
 								label="Set password"
 								srLabel={`unavailable for SSO-only account ${headingLabel}`}
 								hint="SSO-only — local password reset is unavailable until this reader sets a username in Account settings."
-								class="grid min-w-64 flex-1 gap-2"
+								class="grid min-w-0 basis-64 flex-1 gap-2"
 								labelClass="block text-sm font-medium text-surface-700-300"
 							>
 								{#snippet children(field)}
@@ -422,23 +458,33 @@
 				{/if}
 			</article>
 		{/each}
-		{#each data.unattached_fenced_profiles ?? [] as profile}
-			<article class="rounded-2xl border border-warning-500/40 p-5">
-				<div>
+		{#each unattachedProfiles as profile (profile.profile_id)}
+			<article class="min-w-0 rounded-2xl border border-warning-500/40 p-5">
+				<div class="min-w-0">
 					<div class="flex flex-wrap items-center gap-2">
-						<h3 class="font-semibold">Profile {profile.profile_id}</h3>
-						<span class="badge preset-tonal-warning">Restore fenced</span>
+						<h3 class="url-reflow font-mono font-semibold">Profile {profile.profile_id}</h3>
+						{#if profile.has_restore_journal}
+							<span class="badge preset-tonal-warning">Restore fenced</span>
+						{/if}
+						{#if profile.has_recovery_hold}
+							<span class="badge preset-tonal-warning">Recovery hold</span>
+						{/if}
 					</div>
 					<p class="text-sm text-surface-700-300">
-						Unattached profile <span aria-hidden="true">·</span> {profile.profile_status || 'disabled'}
+						Unattached profile <span aria-hidden="true">·</span> {profile.profile_status || (profile.has_recovery_hold && !profile.has_restore_journal ? 'unattached' : 'disabled')}
 					</p>
+					{#if profile.has_recovery_hold}
+						<p class="url-reflow mt-1.5 font-mono text-xs text-surface-600-400 select-all">
+							Release on host CLI: python -m afterword_engine.auth_admin release-hold {profile.profile_id} --confirm
+						</p>
+					{/if}
 				</div>
 			</article>
 		{/each}
 	</section>
 	<section class="mt-8 card preset-tonal-surface p-6" aria-labelledby="admin-backups-heading">
 		<div class="flex flex-wrap items-start justify-between gap-4">
-			<div class="min-w-0">
+			<div class="min-w-0 basis-80 flex-1">
 				<h2 id="admin-backups-heading" class="text-xl font-semibold">Account registry backups</h2>
 				<p class="mt-1 text-sm text-surface-700-300">
 					Protects user logins, role assignments, and profile mappings separately from individual reading databases.
@@ -462,6 +508,8 @@
 			<p class="mt-3 text-sm text-surface-700-300">
 				{#if backup.recovery_hold}
 					Scheduled identity-registry snapshots and retention pruning are paused to protect existing snapshots.
+				{:else if backup.retention_paused}
+					{backup.enabled ? `Scheduled every ${backup.interval_hours} hours` : 'Scheduled backups are off'} <span aria-hidden="true">·</span> Retention pruning paused.
 				{:else}
 					{backup.enabled ? `Scheduled every ${backup.interval_hours} hours.` : 'Scheduled backups are off.'}
 				{/if}
@@ -472,7 +520,7 @@
 					{#if backup.recovery_hold_at}
 						<p class="font-semibold">Recovery hold active — scheduled identity backups are paused</p>
 						<p class="mt-1">
-							Automatic snapshots and retention pruning remain paused—even after an offline restore—so {backup.backups.length === 1 ? 'the surviving snapshot in' : `all ${backup.backups.length} surviving snapshots in`} <code class="break-words wrap-anywhere">auth-registry</code> stay retained until a host operator releases the hold with <code class="break-words wrap-anywhere">afterword_engine.auth_admin release-hold auth --confirm</code>.
+							Automatic snapshots and retention pruning remain paused—even after an offline restore—so {backup.backups.length === 1 ? 'the surviving snapshot in' : `all ${backup.backups.length} surviving snapshots in`} <code class="url-reflow">auth-registry</code> stay retained until a host operator releases the hold with <code class="url-reflow">afterword_engine.auth_admin release-hold auth --confirm</code>.
 						</p>
 					{:else}
 						<p class="font-semibold">Scheduled identity backups paused — recovery hold status could not be read</p>
@@ -480,6 +528,13 @@
 							Bookward could not read recovery-hold status from the account registry, so scheduled identity snapshots and retention pruning are paused to protect existing snapshots until registry access recovers.
 						</p>
 					{/if}
+				</div>
+			{:else if backup.retention_paused}
+				<div class="mt-4 border-l-2 border-warning-500 preset-tonal-warning p-4 text-sm leading-6" role="status">
+					<p class="font-semibold">Retention pruning paused while profile recovery holds are active</p>
+					<p class="mt-1">
+						{backup.enabled ? `Scheduled ${backup.interval_hours}-hour registry backups and manual snapshots` : 'Manual registry snapshots'} continue normally, while older snapshots in <code class="url-reflow">auth-registry</code> stay retained until a host operator releases all profile holds via <code class="url-reflow">afterword_engine.auth_admin release-hold &lt;profile-id&gt; --confirm</code>.
+					</p>
 				</div>
 			{/if}
 			{#if backup.last_success_at}

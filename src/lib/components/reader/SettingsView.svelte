@@ -1255,9 +1255,10 @@
           <TriangleAlert size={18} class="mt-0.5 shrink-0" />
           <div class="min-w-0 flex-1">
             {#if backupStatus.recovery_hold_at}
+              {@const releaseHoldProfileId = data.user?.profile_id?.trim() || "legacy"}
               <p class="font-semibold text-surface-950-50">Recovery hold active — scheduled backups are paused</p>
               <p class="mt-1 text-surface-800-200">
-                Automatic snapshots and retention pruning remain paused—even after restoring a backup or creating a manual snapshot—so {backupStatus.backups.length === 1 ? "the surviving recovery snapshot stays" : `all ${backupStatus.backups.length} recovery snapshots stay`} intact until a host operator releases the hold with <code class="break-words wrap-anywhere">afterword_engine.auth_admin release-hold</code>.
+                Automatic snapshots and retention pruning remain paused—even after restoring a backup or creating a manual snapshot—so {backupStatus.backups.length === 1 ? "the surviving recovery snapshot stays" : `all ${backupStatus.backups.length} recovery snapshots stay`} intact until a host operator releases the hold with <code class="url-reflow">python -m afterword_engine.auth_admin release-hold {releaseHoldProfileId} --confirm</code>.
               </p>
             {:else}
               <p class="font-semibold text-surface-950-50">Scheduled backups paused — recovery hold status could not be read</p>
