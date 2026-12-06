@@ -579,11 +579,20 @@ def _backfill_has_local_username(con) -> None:
 
 def validate_username(username: str) -> str:
     clean_username = username.strip()
-    if not clean_username or len(clean_username) > 160 or any(ord(ch) < 32 for ch in clean_username):
+    if not clean_username or len(clean_username) > 160 or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_username):
         raise ValueError("Enter a valid username.")
     if not has_local_username(clean_username):
         raise ValueError("Usernames cannot start with 'oidc:'.")
     return clean_username
+
+
+def validate_display_name(display_name: str | None) -> str:
+    clean_display = (display_name or "").strip()
+    if len(clean_display) > 160:
+        raise ValueError("Use 160 characters or fewer.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_display):
+        raise ValueError("Enter a valid display name.")
+    return clean_display
 
 
 def _validate_password_length(password: str) -> None:
@@ -601,7 +610,7 @@ def validate_credentials(username: str, password: str) -> tuple[str, str]:
     return clean_username, _hash_password_sync(password)
 
 
-def initialize_auth() -> None:
+def initialize_auth(display_name: str | None = None) -> None:
     """Create the identity store and establish the existing-data profile."""
     with auth_connect() as con:
         con.execute("BEGIN IMMEDIATE")
@@ -745,6 +754,11 @@ def initialize_auth() -> None:
         count = con.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
         supplied_password = os.getenv("AFTERWORD_AUTH_PASSWORD", "")
         supplied_username = os.getenv("AFTERWORD_AUTH_USERNAME", "bookward")
+        supplied_display_name = (
+            display_name
+            if display_name is not None
+            else os.getenv("AFTERWORD_AUTH_DISPLAY_NAME", settings.auth_display_name)
+        )
         if count == 0 and supplied_password:
             # Existing Basic-auth deployments may already use a shorter
             # password. Preserve that credential during migration; new local
@@ -752,11 +766,27 @@ def initialize_auth() -> None:
             clean = supplied_username.strip()
             if not clean or len(clean) > 160 or len(supplied_password) > 1024:
                 raise ValueError("The existing Basic-auth credentials are invalid.")
+            try:
+                clean_display = validate_display_name(supplied_display_name)
+            except ValueError as exc:
+                raise ValueError("The existing Basic-auth credentials are invalid.") from exc
+            resolved_display = clean_display or clean
             encoded = PASSWORD_HASHER.hash(supplied_password)
+            con.execute(
+                "UPDATE profiles SET display_name=? WHERE id='legacy'",
+                (resolved_display,),
+            )
             con.execute(
                 "INSERT INTO accounts(id,profile_id,username,normalized_username,display_name,role,password_hash) "
                 "VALUES(?,?,?,?,?,'admin',?)",
-                (uuid.uuid4().hex, "legacy", clean, normalize_username(clean), clean, encoded),
+                (
+                    uuid.uuid4().hex,
+                    "legacy",
+                    clean,
+                    normalize_username(clean),
+                    resolved_display,
+                    encoded,
+                ),
             )
         # Older releases stored a setup-token digest here. First-admin setup
         # is now an atomic first-visitor claim, so remove any obsolete digest.
@@ -772,16 +802,20 @@ def setup_required() -> bool:
         return con.execute("SELECT 1 FROM accounts LIMIT 1").fetchone() is None
 
 
-def _precheck_first_admin(username: str, password: str) -> str:
+def _precheck_first_admin(
+    username: str, password: str, display_name: str = ""
+) -> tuple[str, str]:
     with auth_connect() as con:
         if con.execute("SELECT 1 FROM accounts LIMIT 1").fetchone():
             raise PermissionError("Initial account setup has already completed.")
     clean = validate_username(username)
+    clean_display = validate_display_name(display_name)
     _validate_password_length(password)
-    return clean
+    return clean, (clean_display or clean)
 
 
-def _commit_first_admin(clean: str, password_hash: str):
+def _commit_first_admin(clean: str, password_hash: str, display: str | None = None):
+    resolved_display = (display.strip() if display else "") or clean
     with auth_connect() as con:
         con.execute("BEGIN IMMEDIATE")
         if con.execute("SELECT 1 FROM accounts LIMIT 1").fetchone():
@@ -789,47 +823,66 @@ def _commit_first_admin(clean: str, password_hash: str):
             raise PermissionError("Initial account setup has already completed.")
         account_id = uuid.uuid4().hex
         con.execute(
+            "UPDATE profiles SET display_name=? WHERE id='legacy'",
+            (resolved_display,),
+        )
+        con.execute(
             "INSERT INTO accounts(id,profile_id,username,normalized_username,display_name,role,password_hash) "
             "VALUES(?,?,?,?,?,'admin',?)",
-            (account_id, "legacy", clean, normalize_username(clean), clean, password_hash),
+            (
+                account_id,
+                "legacy",
+                clean,
+                normalize_username(clean),
+                resolved_display,
+                password_hash,
+            ),
         )
     invalidate_auth_caches(profile_id="legacy")
     return account_by_id(account_id)
 
 
-def create_first_admin(username: str, password: str):
+def create_first_admin(username: str, password: str, display_name: str = ""):
     # Avoid an expensive Argon2 hash on every setup request after the account
     # exists, then re-check under a write lock to make concurrent first visits
     # mutually exclusive.
     with auth_connect() as con:
         if con.execute("SELECT 1 FROM accounts LIMIT 1").fetchone():
             raise PermissionError("Initial account setup has already completed.")
+    clean_display = validate_display_name(display_name)
     clean, password_hash = validate_credentials(username, password)
-    return _commit_first_admin(clean, password_hash)
+    return _commit_first_admin(clean, password_hash, clean_display or clean)
 
 
 async def create_first_admin_async(
     username: str,
     password: str,
+    display_name: str = "",
     *,
     is_disconnected: DisconnectChecker | None = None,
 ):
     if validate_credentials is not _DEFAULT_VALIDATE_CREDENTIALS:
-        clean = await asyncio.to_thread(_precheck_first_admin, username, "x" * 12)
+        _, resolved_display = await asyncio.to_thread(
+            _precheck_first_admin, username, "x" * 12, display_name
+        )
         clean, password_hash = await _run_password_hasher(
             validate_credentials,
             username,
             password,
             is_disconnected=is_disconnected,
         )
+        clean_display = validate_display_name(display_name) or clean
+        _ = resolved_display
     else:
-        clean = await asyncio.to_thread(_precheck_first_admin, username, password)
+        clean, clean_display = await asyncio.to_thread(
+            _precheck_first_admin, username, password, display_name
+        )
         password_hash = await _run_password_hasher(
             _hash_password_sync,
             password,
             is_disconnected=is_disconnected,
         )
-    return await asyncio.to_thread(_commit_first_admin, clean, password_hash)
+    return await asyncio.to_thread(_commit_first_admin, clean, password_hash, clean_display)
 
 
 def _precheck_create_account(
@@ -911,7 +964,8 @@ def _resolve_password_target(
     allow_enrollment: bool,
 ) -> tuple[sqlite3.Row, str | None]:
     current = con.execute(
-        "SELECT username,normalized_username,has_local_username,status FROM accounts WHERE id=?",
+        "SELECT profile_id,username,normalized_username,has_local_username,display_name,status "
+        "FROM accounts WHERE id=?",
         (account_id,),
     ).fetchone()
     if not current or current["status"] != "active":
@@ -984,16 +1038,34 @@ def _commit_account_password(
                 cleared_usernames = [current["normalized_username"]]
             else:
                 claimed_normalized = normalize_username(claimed_username)
+                if con.execute(
+                    "SELECT 1 FROM accounts WHERE normalized_username=? AND id<>?",
+                    (claimed_normalized, account_id),
+                ).fetchone():
+                    raise sqlite3.IntegrityError(
+                        "UNIQUE constraint failed: accounts.normalized_username"
+                    )
+                existing_display = str(current["display_name"] or "").strip()
+                enrolled_display = (
+                    claimed_username
+                    if existing_display in {"", "SSO user"}
+                    else str(current["display_name"])
+                )
                 con.execute(
-                    "UPDATE accounts SET username=?,normalized_username=?,has_local_username=1,password_hash=?,must_change_password=?,auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
+                    "UPDATE accounts SET username=?,normalized_username=?,has_local_username=1,display_name=?,password_hash=?,must_change_password=?,auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
                     "WHERE id=? AND status='active'",
                     (
                         claimed_username,
                         claimed_normalized,
+                        enrolled_display,
                         password_hash,
                         must_change_flag,
                         account_id,
                     ),
+                )
+                con.execute(
+                    "UPDATE profiles SET display_name=? WHERE id=? AND TRIM(display_name) IN ('', 'SSO user')",
+                    (claimed_username, current["profile_id"]),
                 )
                 cleared_usernames = list(
                     dict.fromkeys([current["normalized_username"], claimed_normalized])
@@ -1141,6 +1213,153 @@ async def reset_password_async(
 
 
 _DEFAULT_VALIDATE_CREDENTIALS = validate_credentials
+
+
+def update_account_display_name(account_id: str, display_name: str) -> dict:
+    clean_display = validate_display_name(display_name)
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            row = con.execute(
+                "SELECT id,profile_id,username,has_local_username,display_name,status "
+                "FROM accounts WHERE id=?",
+                (account_id,),
+            ).fetchone()
+            if not row or row["status"] != "active":
+                raise LookupError("Account not found.")
+            has_local = _row_has_local_username(row)
+            profile_display = clean_display or (
+                str(row["username"]) if has_local else "SSO user"
+            )
+            con.execute(
+                "UPDATE accounts SET display_name=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='active'",
+                (clean_display, account_id),
+            )
+            con.execute(
+                "UPDATE profiles SET display_name=? WHERE id=?",
+                (profile_display, row["profile_id"]),
+            )
+        except Exception:
+            if con.in_transaction:
+                con.rollback()
+            raise
+    invalidate_auth_caches(account_id=account_id, profile_id=row["profile_id"])
+    LOGGER.info(
+        "Updated account display name account_id=%s profile_id=%s cleared=%s",
+        _sanitize_log_field(account_id),
+        _sanitize_log_field(row["profile_id"]),
+        not bool(clean_display),
+    )
+    return {
+        "id": str(row["id"]),
+        "profile_id": str(row["profile_id"]),
+        "display_name": clean_display,
+        "profile_display_name": profile_display,
+    }
+
+
+def _migrate_username_lockouts(con, old_norm: str, new_norm: str) -> None:
+    if not old_norm or not new_norm or old_norm == new_norm:
+        return
+    con.execute(
+        "DELETE FROM login_attempts WHERE normalized_username=?",
+        (new_norm,),
+    )
+    _clear_account_lockout_notices(con, new_norm)
+    con.execute(
+        "UPDATE login_attempts SET normalized_username=? WHERE normalized_username=?",
+        (new_norm, old_norm),
+    )
+    old_prefix = f"{LOCKOUT_NOTICE_PREFIX}{len(old_norm)}:{old_norm}:"
+    old_upper = f"{LOCKOUT_NOTICE_PREFIX}{len(old_norm)}:{old_norm};"
+    notice_rows = con.execute(
+        "SELECT key,value FROM auth_meta WHERE key>=? AND key<?",
+        (old_prefix, old_upper),
+    ).fetchall()
+    con.execute(
+        "DELETE FROM auth_meta WHERE key>=? AND key<?",
+        (old_prefix, old_upper),
+    )
+    for notice in notice_rows:
+        bucket = str(notice["key"])[len(old_prefix) :]
+        con.execute(
+            "INSERT INTO auth_meta(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_lockout_notice_key(new_norm, bucket), notice["value"]),
+        )
+
+
+def update_account_username(account_id: str, username: str) -> dict:
+    clean_username = validate_username(username)
+    new_norm = normalize_username(clean_username)
+    now_iso = iso(utc_now())
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            current = con.execute(
+                "SELECT id,profile_id,username,normalized_username,has_local_username,display_name,status "
+                "FROM accounts WHERE id=?",
+                (account_id,),
+            ).fetchone()
+            if not current or current["status"] != "active":
+                raise LookupError("Account not found.")
+            if not _row_has_local_username(current):
+                raise ValueError(
+                    "Set a local username and password before renaming your username."
+                )
+            if clean_username == str(current["username"]):
+                raise ValueError("Enter a different username.")
+            if con.execute(
+                "SELECT 1 FROM accounts WHERE normalized_username=? AND id<>?",
+                (new_norm, account_id),
+            ).fetchone():
+                raise sqlite3.IntegrityError(
+                    "UNIQUE constraint failed: accounts.normalized_username"
+                )
+            old_username = str(current["username"])
+            old_norm = str(current["normalized_username"])
+            existing_display = str(current["display_name"] or "")
+            trimmed_display = existing_display.strip()
+            next_account_display = (
+                clean_username
+                if trimmed_display == old_username
+                else existing_display
+            )
+            _migrate_username_lockouts(con, old_norm, new_norm)
+            con.execute(
+                "UPDATE accounts SET username=?,normalized_username=?,display_name=?,auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
+                "WHERE id=? AND status='active'",
+                (clean_username, new_norm, next_account_display, account_id),
+            )
+            revoked_sessions = con.execute(
+                "UPDATE auth_sessions SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL",
+                (now_iso, account_id),
+            ).rowcount
+            if trimmed_display in {"", old_username}:
+                con.execute(
+                    "UPDATE profiles SET display_name=? WHERE id=?",
+                    (clean_username, current["profile_id"]),
+                )
+        except Exception:
+            if con.in_transaction:
+                con.rollback()
+            raise
+    invalidate_auth_caches(account_id=account_id, profile_id=current["profile_id"])
+    LOGGER.warning(
+        "Renamed local account username account_id=%s old_username=%s new_username=%s revoked_sessions=%s",
+        _sanitize_log_field(account_id),
+        _sanitize_log_field(old_username),
+        _sanitize_log_field(clean_username),
+        revoked_sessions,
+    )
+    return {
+        "id": str(current["id"]),
+        "profile_id": str(current["profile_id"]),
+        "username": clean_username,
+        "has_local_username": True,
+        "display_name": next_account_display,
+        "revoked_sessions": revoked_sessions,
+    }
 
 
 def _account(row) -> dict:
@@ -1967,6 +2186,132 @@ def set_account_status(account_id: str, status: str):
                 (target["profile_id"],),
             )
     invalidate_auth_caches(account_id=account_id, profile_id=target["profile_id"])
+
+
+def set_account_role(
+    account_id: str,
+    role: str,
+    *,
+    actor_account_id: str | None = None,
+    actor_label: str = "admin",
+) -> dict:
+    if role not in {"user", "admin"}:
+        raise ValueError("Choose a valid account role.")
+    from .database import is_profile_tombstoned
+
+    now_iso = iso(utc_now())
+    resolved_actor = _sanitize_log_field(actor_label or "admin")
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            target = con.execute(
+                "SELECT * FROM accounts WHERE id=?", (account_id,)
+            ).fetchone()
+            if not target:
+                raise LookupError("Account not found.")
+            pending_erasure = (
+                con.execute(
+                    "SELECT 1 FROM auth_meta WHERE key=?",
+                    (f"{ERASURE_PENDING_PREFIX}{account_id}",),
+                ).fetchone()
+                is not None
+            )
+            if pending_erasure or is_profile_tombstoned(str(target["profile_id"])):
+                raise ValueError(
+                    "Account deletion is incomplete; retry deleting this account"
+                )
+            if actor_account_id is not None:
+                actor = con.execute(
+                    "SELECT a.id,a.username,a.role,a.status,p.status AS profile_status "
+                    "FROM accounts a JOIN profiles p ON p.id=a.profile_id WHERE a.id=?",
+                    (actor_account_id,),
+                ).fetchone()
+                if (
+                    not actor
+                    or actor["status"] != "active"
+                    or actor["profile_status"] != "active"
+                    or actor["role"] != "admin"
+                ):
+                    raise PermissionError("Administrator access required")
+                resolved_actor = _sanitize_log_field(actor["username"] or actor["id"])
+            previous_role = str(target["role"])
+            if (
+                previous_role == "admin"
+                and role == "user"
+                and target["status"] == "active"
+            ):
+                remaining_active_admins = con.execute(
+                    "SELECT COUNT(*) FROM accounts WHERE role='admin' AND status='active' AND id<>?",
+                    (account_id,),
+                ).fetchone()[0]
+                if remaining_active_admins == 0:
+                    raise ValueError(
+                        "The installation must retain an active administrator"
+                    )
+            revoked_sessions = 0
+            if previous_role == "admin" and role == "user":
+                con.execute(
+                    "UPDATE accounts SET role='user',auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
+                    "WHERE id=?",
+                    (account_id,),
+                )
+                revoked_sessions = con.execute(
+                    "UPDATE auth_sessions SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL",
+                    (now_iso, account_id),
+                ).rowcount
+            elif previous_role != role:
+                con.execute(
+                    "UPDATE accounts SET role=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (role, account_id),
+                )
+            updated_row = con.execute(
+                "SELECT * FROM accounts WHERE id=?", (account_id,)
+            ).fetchone()
+        except Exception:
+            if con.in_transaction:
+                con.rollback()
+            raise
+    invalidate_auth_caches(account_id=account_id, profile_id=target["profile_id"])
+    updated_account = _account(updated_row)
+    target_label = (
+        updated_account["username"]
+        if updated_account["has_local_username"]
+        else (updated_account["display_name"].strip() or updated_account["id"])
+    )
+    LOGGER.warning(
+        "Updated account role actor=%s account_id=%s target=%s old_role=%s new_role=%s revoked_sessions=%s",
+        resolved_actor,
+        _sanitize_log_field(account_id),
+        _sanitize_log_field(target_label),
+        _sanitize_log_field(previous_role),
+        _sanitize_log_field(role),
+        revoked_sessions,
+    )
+    return {
+        **updated_account,
+        "previous_role": previous_role,
+        "revoked_sessions": revoked_sessions,
+    }
+
+
+def set_account_role_by_target(
+    target: str,
+    role: str,
+    *,
+    actor_label: str = "cli",
+) -> dict:
+    raw = (target or "").strip()
+    if not raw:
+        raise ValueError("Provide an account username or ID.")
+    normalized = normalize_username(raw)
+    with auth_connect() as con:
+        found = con.execute(
+            "SELECT id FROM accounts WHERE normalized_username=? OR id=? ORDER BY CASE WHEN normalized_username=? THEN 0 ELSE 1 END LIMIT 1",
+            (normalized, raw, normalized),
+        ).fetchone()
+    if not found:
+        raise LookupError(f"Account not found: {raw}")
+    return set_account_role(str(found["id"]), role, actor_label=actor_label)
 
 
 def delete_account(

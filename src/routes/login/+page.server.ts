@@ -163,12 +163,22 @@ export const actions: Actions = {
 		const form = await request.formData();
 		const username = String(form.get('username') || '');
 		const cleanUsername = username.trim();
+		const hasDisplayNameField = form.has('display_name');
+		const display_name = String(form.get('display_name') || '').trim();
 		const password = String(form.get('password') || '');
+		const values: Record<string, string> = hasDisplayNameField
+			? { username: cleanUsername, display_name }
+			: { username: cleanUsername };
 		const fieldErrors: Record<string, string> = {};
 		if (!cleanUsername) {
 			fieldErrors.username = 'Enter a username.';
-		} else if (cleanUsername.length > 160 || hasControlCharacters(cleanUsername)) {
+		} else if (cleanUsername.length > 160 || hasControlCharacters(cleanUsername) || cleanUsername.includes('\x7f')) {
 			fieldErrors.username = 'Enter a valid username.';
+		}
+		if (display_name.length > 160) {
+			fieldErrors.display_name = 'Use 160 characters or fewer.';
+		} else if (hasControlCharacters(display_name) || display_name.includes('\x7f')) {
+			fieldErrors.display_name = 'Enter a valid display name.';
 		}
 		if (!password) {
 			fieldErrors.password = 'Enter a password.';
@@ -177,10 +187,10 @@ export const actions: Actions = {
 		}
 		if (Object.keys(fieldErrors).length > 0) {
 			const summary =
-				!cleanUsername && !password
+				!cleanUsername && !password && !fieldErrors.display_name
 					? 'Enter a username and password.'
-					: (fieldErrors.username ?? fieldErrors.password!);
-			return formFail(400, 'setup', summary, fieldErrors, { username: cleanUsername });
+					: (fieldErrors.username ?? fieldErrors.display_name ?? fieldErrors.password!);
+			return formFail(400, 'setup', summary, fieldErrors, values);
 		}
 		const clientIp = currentClientIp() ?? resolveClientAddress(event);
 		const clientLabel = currentClientLabel() ?? resolveClientLabel(event);
@@ -189,7 +199,11 @@ export const actions: Actions = {
 			result = await withRequestContext({ clientIp, clientLabel }, () =>
 				engine<SessionResult>('/auth/setup', {
 					method: 'POST',
-					body: JSON.stringify({ username, password })
+					body: JSON.stringify(
+						display_name
+							? { username: cleanUsername, display_name, password }
+							: { username: cleanUsername, password }
+					)
 				})
 			);
 		} catch (error) {
@@ -202,16 +216,18 @@ export const actions: Actions = {
 				status === 400
 					? /username/i.test(msg)
 						? { username: msg }
-						: /password/i.test(msg)
-							? { password: msg }
-							: {}
+						: /display name|160 characters/i.test(msg)
+							? { display_name: msg }
+							: /password/i.test(msg)
+								? { password: msg }
+								: {}
 					: {};
 			return formFail(
 				status,
 				'setup',
 				msg,
 				mappedFieldErrors,
-				{ username: cleanUsername },
+				values,
 				isServiceAuthMismatch(error) ? SERVICE_AUTH_MISMATCH_CODE : undefined
 			);
 		}
