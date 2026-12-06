@@ -454,6 +454,18 @@ def enqueue_job(kind: str, dedupe: bool = False, *, connection=None):
         return _apply(con)
 
 
+_JOB_CLAIM_PRIORITY_SQL = (
+    "CASE "
+    "WHEN kind IN ('score','rebuild_embeddings','digest:manual','digest:force','sync','candidate_quality') "
+    "OR kind GLOB 'digest:test:*' "
+    "OR kind GLOB 'notification_retry:*' "
+    "OR kind GLOB 'source:*' "
+    "OR kind GLOB 'association:*' THEN 0 "
+    "WHEN kind='candidate_quality_recovery' THEN 2 "
+    "ELSE 1 END"
+)
+
+
 def _claim_profile_job(
     profile_id: str,
     current: float,
@@ -524,9 +536,8 @@ def _claim_profile_job(
                     _reap_abandoned_jobs()
                     last_reaped_at[profile_id] = current
                 job = row(
-                    "SELECT * FROM jobs WHERE status='queued' "
-                    "ORDER BY CASE WHEN kind='candidate_quality_recovery' THEN 1 ELSE 0 END, "
-                    "created_at LIMIT 1"
+                    f"SELECT * FROM jobs WHERE status='queued' "
+                    f"ORDER BY {_JOB_CLAIM_PRIORITY_SQL}, created_at, rowid LIMIT 1"
                 )
                 if not job:
                     return ("idle", None, None, None)

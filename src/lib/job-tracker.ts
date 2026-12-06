@@ -343,6 +343,9 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 		if (result?.skipped || hasChainedFollowup) return null;
 		return 'Embeddings rebuilt and recommendations refreshed.';
 	}
+	if (job.actionKey === 'csv-import' || job.actionKey === 'goodreads-csv') {
+		return 'Recommendations refreshed.';
+	}
 	if (kind.startsWith('digest:test:') || job.actionKey.startsWith('digest-test-')) {
 		const channel = kind.startsWith('digest:test:')
 			? kind.slice('digest:test:'.length)
@@ -391,7 +394,12 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 export function formatFailedJobNotice(job: SettledJobRecord): string {
 	const cleaned = job.error?.trim();
 	if (cleaned) return cleaned;
-	if (job.kind === 'sync' || job.actionKey === 'sync') {
+	if (
+		job.kind === 'sync' ||
+		job.actionKey === 'sync' ||
+		job.actionKey === 'csv-import' ||
+		job.actionKey === 'goodreads-csv'
+	) {
 		return 'Recommendation refresh failed.';
 	}
 	if (job.kind === 'rebuild_embeddings' || job.actionKey === 'rebuild-embeddings') {
@@ -419,6 +427,8 @@ export function formatFailedJobNotice(job: SettledJobRecord): string {
 
 function isScoreActionKey(actionKey: string): boolean {
 	return (
+		actionKey === 'csv-import' ||
+		actionKey === 'goodreads-csv' ||
 		actionKey === 'history-rating' ||
 		actionKey === 'history-date' ||
 		actionKey === 'history-delete' ||
@@ -558,7 +568,8 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 				entry.kind === 'score' ||
 				entry.kind === 'metadata' ||
 				entry.kind === 'goodreads_rss' ||
-				entry.kind.startsWith('association:')
+				entry.kind.startsWith('association:') ||
+				(!entry.kind && isScoreActionKey(entry.actionKey))
 			) {
 				scoringActive = true;
 			}
@@ -643,7 +654,9 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 				input.actionKey !== 'form' &&
 				(hadGenericActionKey ||
 					input.actionKey === 'sync' ||
-					input.actionKey === 'rebuild-embeddings')
+					input.actionKey === 'rebuild-embeddings' ||
+					input.actionKey === 'csv-import' ||
+					input.actionKey === 'goodreads-csv')
 			) {
 				existing.actionKey = input.actionKey;
 			}

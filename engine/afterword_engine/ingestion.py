@@ -3752,6 +3752,13 @@ def _select_read_work_identity_batch(
     return batch, len(targets)
 
 
+def read_work_identities_refresh_remaining() -> int:
+    """Count ISBN-bearing reads due for Open Library work-identity resolution."""
+
+    _batch, total_targets = _select_read_work_identity_batch(1)
+    return total_targets
+
+
 def _persist_read_work_identity_updates(updates: list[tuple[str, str, int]]) -> None:
     matched_updates = [
         (work_id, attempted_at, read_id)
@@ -4253,11 +4260,21 @@ class ExistingReadReconciler:
                         openlibrary_work_id,
                     ),
                 )
-                inserted = dict(
-                    self.con.execute(
-                        "SELECT * FROM reads WHERE id=?", (cursor.lastrowid,)
-                    ).fetchone()
-                )
+                inserted = {
+                    "id": int(cursor.lastrowid),
+                    "title": title,
+                    "author": author,
+                    "additional_authors": additional_authors or "",
+                    "rating": rating,
+                    "read_at": read_at,
+                    "isbn": isbn,
+                    "source": source,
+                    "created_at": self._default_created_at,
+                    "openlibrary_work_id": openlibrary_work_id,
+                    "openlibrary_lookup_attempted_at": (
+                        self._default_created_at if openlibrary_work_id else None
+                    ),
+                }
                 projected = self._project_row(inserted)
                 idx = self._matcher.add(projected)
                 self.items.append(projected)

@@ -121,6 +121,43 @@ def test_lifespan_starts_and_stops_workers_schedulers_and_queues_backfills_when_
                 "WHERE candidate_id=?",
                 (QUALITY_VERSION, cid),
             )
+            metadata_cid = con.execute(
+                "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
+                "VALUES('Metadata Book','A Writer','https://example.com/metadata',?,'new','metadata-book')",
+                (source_id,),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,"
+                "work_id='/works/OL999W',audit_version=?,metadata_version='old',metadata_checked_at=NULL "
+                "WHERE candidate_id=?",
+                (QUALITY_VERSION, metadata_cid),
+            )
+            con.execute(
+                "INSERT INTO reads(title,author,rating,isbn,source) VALUES(?,?,?,?,?)",
+                ("Prior Book", "A Writer", 4.0, "9780593099322", "test"),
+            )
+
+    with profile_scope(alice["profile_id"]):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            source_id = con.execute(
+                "SELECT id FROM sources WHERE url='builtin://upcoming'"
+            ).fetchone()[0]
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,source_url,source_id,status,normalized_key) "
+                "VALUES('Metadata Book','A Writer','https://example.com/metadata',?,'new','metadata-book')",
+                (source_id,),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.9,"
+                "work_id='/works/OL999W',audit_version=?,metadata_version='old',metadata_checked_at=NULL "
+                "WHERE candidate_id=?",
+                (QUALITY_VERSION, cid),
+            )
+            con.execute(
+                "INSERT INTO reads(title,author,rating,isbn,source) VALUES(?,?,?,?,?)",
+                ("Prior Book", "A Writer", 4.0, "9780593099322", "test"),
+            )
 
     started: list[str] = []
     stopped: list[str] = []
@@ -542,6 +579,11 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                         1,
                     ),
                 )
+
+            assert main_module.candidate_metadata_refresh_remaining() == 0
+            assert main_module.read_metadata_refresh_remaining() == 0
+            assert main_module.read_work_identities_refresh_remaining() == 0
+            assert main_module._has_due_quality_recovery() is False
 
         env = os.environ.copy()
         env.update(
