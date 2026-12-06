@@ -794,10 +794,29 @@ def _read_date_value(value):
         except ValueError:
             continue
     try:
-        parsedate_to_datetime(raw)
+        parsed = parsedate_to_datetime(raw)
     except (TypeError, ValueError, IndexError, OverflowError):
         return None
-    return raw
+    if parsed is None:
+        return None
+    try:
+        utc_dt = (
+            parsed.replace(tzinfo=UTC)
+            if parsed.tzinfo is None
+            else parsed.astimezone(UTC)
+        )
+    except OverflowError:
+        return None
+    if not (1000 <= utc_dt.year <= 9999):
+        return None
+    if (
+        parsed.hour == 0
+        and parsed.minute == 0
+        and parsed.second == 0
+        and parsed.microsecond == 0
+    ):
+        return utc_dt.date().isoformat()
+    return utc_dt.isoformat()
 
 
 def _apple_value(entry, *keys):
@@ -2573,6 +2592,24 @@ def _is_abandoned_goodreads_shelf(shelf: str) -> bool:
     return any(phrase in normalized for phrase in _GOODREADS_ABANDONED_SHELF_PHRASES)
 
 
+def _extract_csv_openlibrary_work_id(row_map: dict[str, str]) -> str:
+    for key in ("work id", "work_id", "openlibrary_key", "olid"):
+        raw = row_map.get(key, "")
+        if not raw:
+            continue
+        direct = book_openlibrary_work_id({"openlibrary_work_id": raw})
+        if direct:
+            return direct
+        for token in re.split(r"[,;|]+", raw):
+            cleaned = token.strip().strip("=\"[]'").strip()
+            if not cleaned:
+                continue
+            normalized = book_openlibrary_work_id({"openlibrary_work_id": cleaned})
+            if normalized:
+                return normalized
+    return ""
+
+
 def _csv_read_work_key(title: str, author: str) -> tuple[str, ...]:
     identity = book_identity(title, author)
     title_part, _, author_part = identity.partition("\x1f")
@@ -2912,6 +2949,8 @@ def import_csv(
                 row_map.get("key"),
                 identifiers=row_map.get("identifiers", ""),
             )
+            pre_parsed_rating: float | None = None
+            has_pre_parsed_rating = False
             if source == "storygraph_csv":
                 author, additional_authors = _storygraph_authors(
                     row_map.get("authors"), row_map.get("contributors")
@@ -2971,8 +3010,8 @@ def import_csv(
                     row_map, "shelf_name", "shelf", "shelves", "read_status", "status"
                 )
                 stopped_raw = _first_present(row_map, "stopped_dates", "stopped_reading")
-                if not shelf_raw and stopped_raw and read_at is None:
-                    shelf = "skip"
+                if not _split_tokens(shelf_raw):
+                    shelf = "read" if (read_at is not None and not stopped_raw) else "skip"
                 else:
                     shelf = _classify_exclusive_shelf(shelf_raw)
             elif source == "calibre_csv":
@@ -2986,7 +3025,11 @@ def import_csv(
                     row_map.get("isbn10"),
                     identifiers=row_map.get("identifiers", ""),
                 )
-                rating_raw = _first_present(row_map, "rating", "#rating")
+                rating_raw = (
+                    row_map.get("#rating", "")
+                    if "#rating" in header_set
+                    else row_map.get("rating", "")
+                )
                 read_at = _latest_read_date(
                     row_map.get("#date_read"),
                     row_map.get("#read_date"),
@@ -3026,15 +3069,27 @@ def import_csv(
                         shelf = tag_shelf
                     else:
                         shelf = "skip"
-                elif explicit_status:
+                elif _split_tokens(explicit_status):
                     shelf = _classify_exclusive_shelf(explicit_status)
                 elif bool_read in _TRUTHY_BOOL_VALUES:
                     tag_shelf = _classify_tags_only(tags_raw)
                     shelf = "skip" if tag_shelf == "skip" else "read"
-                elif bool_read:
+                elif _split_tokens(bool_read):
                     shelf = _classify_exclusive_shelf(bool_read)
                 else:
-                    shelf = _classify_tags_only(tags_raw)
+                    tag_tokens = _split_tokens(tags_raw)
+                    if any(token in _ABANDONED_OR_UNREAD_STATUS_VALUES for token in tag_tokens):
+                        shelf = "skip"
+                    elif any(token in _COMPLETED_STATUS_VALUES for token in tag_tokens):
+                        shelf = "read"
+                    elif any(token in _CURRENTLY_READING_STATUS_VALUES for token in tag_tokens):
+                        shelf = "currently-reading"
+                    elif any(token in _TO_READ_STATUS_VALUES for token in tag_tokens):
+                        shelf = "to-read"
+                    elif read_at is not None:
+                        shelf = "read"
+                    else:
+                        shelf = "skip"
             elif source == "openlibrary_csv":
                 author, additional_authors = _split_author_contributors(
                     _first_present(row_map, "authors", "author")
@@ -3179,10 +3234,25 @@ def import_csv(
                     token in _TO_READ_STATUS_VALUES for token in combined_tokens
                 ):
                     shelf = "to-read"
-                elif any(token in _COMPLETED_STATUS_VALUES for token in tags_tokens):
+                elif read_at is not None or any(
+                    token in _COMPLETED_STATUS_VALUES for token in tags_tokens
+                ):
                     shelf = "read"
+                elif title and author:
+                    pre_parsed_rating = _parse_row_rating(
+                        rating_raw,
+                        source=source,
+                        row_number=row_number,
+                        title=title,
+                    )
+                    has_pre_parsed_rating = True
+                    shelf = (
+                        "read"
+                        if (pre_parsed_rating is not None and pre_parsed_rating > 0)
+                        else "skip"
+                    )
                 else:
-                    shelf = "neutral"
+                    shelf = "skip"
             else:
                 author = row_map.get("author", "")[:300]
                 additional_authors = _first_present(
@@ -3217,10 +3287,17 @@ def import_csv(
                     )
                 )
                 continue
-            if shelf == "skip":
-                continue
-            rating = _parse_row_rating(
-                rating_raw, source=source, row_number=row_number, title=title
+            is_custom_goodreads_shelf = False
+            if shelf and shelf != "read":
+                if source != "goodreads_csv" or _is_abandoned_goodreads_shelf(shelf):
+                    continue
+                is_custom_goodreads_shelf = True
+            rating = (
+                pre_parsed_rating
+                if has_pre_parsed_rating
+                else _parse_row_rating(
+                    rating_raw, source=source, row_number=row_number, title=title
+                )
             )
             if shelf != "read" and read_at is None and (rating is None or rating <= 0):
                 continue
@@ -3898,6 +3975,7 @@ class ExistingReadReconciler:
     def upsert_import_batch(self, values: list[tuple]) -> list[tuple[str, str]]:
         shelf_delete_keys: list[tuple[str, str]] = []
         for raw_row in values:
+            raw_openlibrary_work_id: object = ""
             if len(raw_row) == 9:
                 (
                     title,
@@ -3978,8 +4056,10 @@ class ExistingReadReconciler:
             if matched is None:
                 cursor = self.con.execute(
                     "INSERT INTO reads("
-                    "title,author,additional_authors,rating,read_at,isbn,openlibrary_work_id,source"
-                    ") VALUES(?,?,?,?,?,?,?,?)",
+                    "title,author,additional_authors,rating,read_at,isbn,source,"
+                    "openlibrary_work_id,openlibrary_lookup_attempted_at"
+                    ") VALUES(?,?,?,?,?,?,?,?,"
+                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END)",
                     (
                         title,
                         author,
@@ -3987,23 +4067,16 @@ class ExistingReadReconciler:
                         rating,
                         read_at,
                         isbn,
-                        openlibrary_work_id,
                         source,
+                        openlibrary_work_id,
+                        openlibrary_work_id,
                     ),
                 )
-                inserted = {
-                    "id": int(cursor.lastrowid),
-                    "title": title,
-                    "author": author,
-                    "additional_authors": additional_authors or "",
-                    "rating": rating,
-                    "read_at": read_at,
-                    "isbn": isbn,
-                    "source": source,
-                    "created_at": self._default_created_at,
-                    "openlibrary_work_id": "",
-                    "openlibrary_lookup_attempted_at": None,
-                }
+                inserted = dict(
+                    self.con.execute(
+                        "SELECT * FROM reads WHERE id=?", (cursor.lastrowid,)
+                    ).fetchone()
+                )
                 projected = self._project_row(inserted)
                 idx = self._matcher.add(projected)
                 self.items.append(projected)
@@ -4119,7 +4192,7 @@ class ExistingReadReconciler:
             if target_work_id and target_isbn != old_isbn:
                 self.con.execute(
                     "UPDATE reads SET openlibrary_work_id=?,"
-                    "openlibrary_lookup_attempted_at=? WHERE id=?",
+                    "openlibrary_lookup_attempted_at=COALESCE(?,CURRENT_TIMESTAMP) WHERE id=?",
                     (target_work_id, target_lookup_at, read_id),
                 )
             if isbn_changed or work_id_changed or target_isbn != old_isbn:

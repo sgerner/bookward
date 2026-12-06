@@ -19,6 +19,7 @@ import uuid
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +78,7 @@ HISTORICAL_READ_SOURCES = frozenset(
     {
         "manual_history",
         "goodreads_csv",
+        "goodreads_rss",
         "storygraph_csv",
         "bookwyrm_csv",
         "calibre_csv",
@@ -775,7 +777,34 @@ def _read_time(value: Any):
             or raw[10:11] not in ("T", "t", " ")
             or raw[13:14] != ":"
         ):
-            return None, False
+            try:
+                rfc_parsed = parsedate_to_datetime(raw)
+            except (TypeError, ValueError, IndexError, OverflowError):
+                return None, False
+            if rfc_parsed is None:
+                return None, False
+            try:
+                utc_dt = (
+                    rfc_parsed.replace(tzinfo=UTC)
+                    if rfc_parsed.tzinfo is None
+                    else rfc_parsed.astimezone(UTC)
+                )
+            except OverflowError:
+                return None, False
+            if not (1000 <= utc_dt.year <= 9999):
+                return None, False
+            if (
+                rfc_parsed.hour == 0
+                and rfc_parsed.minute == 0
+                and rfc_parsed.second == 0
+                and rfc_parsed.microsecond == 0
+            ):
+                utc_day = utc_dt.date()
+                return (
+                    datetime(utc_day.year, utc_day.month, utc_day.day, tzinfo=UTC),
+                    True,
+                )
+            return utc_dt, False
         if len(raw) > 19 and raw[19:20] in (".", ",") and not raw[20:21].isdigit():
             return None, False
         if raw[-1:] in ("Z", "z"):

@@ -7924,11 +7924,13 @@ def test_open_tracker_csv_and_tsv_formats_normalize_fields_and_scale_calibre_rat
     calibre_cli_csv = (
         "id,title,authors,author_sort,isbn,identifiers,rating,tags,timestamp,#date_read,uuid\n"
         '1,"Ancillary Justice",Ann Leckie,"Leckie, Ann",,isbn:031624662X,9,"Science Fiction, read",2025-01-01T00:00:00+00:00,2025-03-10,uuid-1\n'
-        '2,"Two Star Book","Amal El-Mohtar & Max Gladstone","El-Mohtar, Amal & Gladstone, Max",9781534431003,,4,"Fiction",2025-01-02T00:00:00+00:00,,uuid-2\n'
+        '2,"Two Star Book","Amal El-Mohtar & Max Gladstone","El-Mohtar, Amal & Gladstone, Max",9781534431003,,4,"Fiction, finished",2025-01-02T00:00:00+00:00,,uuid-2\n'
         '3,"Unread Queue",Queued Writer,"Writer, Queued",9780441172719,,8,"to-read",2025-01-03T00:00:00+00:00,,uuid-3\n'
         '4,"Abandoned Ebook",Skip Writer,"Writer, Skip",,,6,"dnf",2025-01-04T00:00:00+00:00,,uuid-4\n'
+        '5,"Unmarked Calibre Ebook",Catalog Writer,"Writer, Catalog",9780062316097,,10,"Fiction",2025-01-05T00:00:00+00:00,,uuid-5\n'
     ).encode("utf-8")
     assert import_csv(calibre_cli_csv) == {"imported": 2, "source": "calibre_csv"}
+    assert row("SELECT COUNT(*) count FROM reads WHERE title='Unmarked Calibre Ebook'")["count"] == 0
     assert row(
         "SELECT author, rating, read_at, isbn, source FROM reads WHERE title='Ancillary Justice'"
     ) == {
@@ -7965,9 +7967,9 @@ def test_open_tracker_csv_and_tsv_formats_normalize_fields_and_scale_calibre_rat
     }
 
     invalid_calibre = (
-        "title,authors,rating,isbn\n"
-        "Valid Calibre Book,Writer One,8,\n"
-        "Too High Rating,Writer Two,12,\n"
+        "title,authors,rating,tags,isbn\n"
+        "Valid Calibre Book,Writer One,8,read,\n"
+        "Too High Rating,Writer Two,12,read,\n"
     ).encode("utf-8")
     with pytest.raises(ValueError, match="CSV row 3.*Too High Rating.*No books were imported"):
         import_csv(invalid_calibre)
