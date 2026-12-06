@@ -3,6 +3,7 @@ import { tick } from 'svelte';
 import { actionResultMessage } from '#lib/action-result-message.js';
 import { reconcilePendingFocusAfterUpdate } from '#lib/pending-focus.js';
 import {
+	parseOptionalReadAtInput,
 	READ_DATE_INPUT_VALIDATION_MESSAGE,
 	resolveBrowserTimeZone,
 } from '#lib/reading-history-dates.js';
@@ -146,6 +147,14 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 }): SubmitFunction {
 	const key = `shortlist-read-${options.bookId}`;
 	return ({ formData, formElement, submitter, cancel }) => {
+		const resolvedSubmitter = submitter ?? null;
+		if (
+			options.isPending?.(key) ||
+			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
+		) {
+			cancel?.();
+			return;
+		}
 		const dateInput = formElement?.querySelector?.('input[name="read_at"]') as
 			| HTMLInputElement
 			| null
@@ -155,15 +164,20 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 			cancel?.();
 			return;
 		}
-		if (!String(formData.get('timezone') ?? '').trim()) {
-			const timezone = resolveBrowserTimeZone();
+		let timezone = String(formData.get('timezone') ?? '').trim();
+		if (!timezone) {
+			timezone = resolveBrowserTimeZone();
 			if (timezone) formData.set('timezone', timezone);
 		}
-		const resolvedSubmitter = submitter ?? null;
-		if (
-			options.isPending?.(key) ||
-			resolvedSubmitter?.getAttribute?.('aria-disabled') === 'true'
-		) {
+		const rawReadAt = formData.get('read_at');
+		const parsedReadAt =
+			typeof rawReadAt === 'string'
+				? parseOptionalReadAtInput(rawReadAt, timezone || undefined)
+				: rawReadAt === null
+					? ({ ok: true, value: undefined } as const)
+					: ({ ok: false, message: READ_DATE_INPUT_VALIDATION_MESSAGE } as const);
+		if (!parsedReadAt.ok) {
+			options.setError(parsedReadAt.message);
 			cancel?.();
 			return;
 		}
