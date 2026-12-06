@@ -55,6 +55,7 @@
 		describedBy,
 		busy,
 		disabled = false,
+		ariaDisabled = false,
 		columns = 1,
 		selectOnMove = false,
 		clearable = false,
@@ -79,6 +80,7 @@
 		describedBy?: string;
 		busy?: boolean;
 		disabled?: boolean;
+		ariaDisabled?: boolean;
 		columns?: number;
 		selectOnMove?: boolean;
 		clearable?: boolean;
@@ -154,7 +156,7 @@
 
 	function activateIndex(index: number) {
 		const entry = items[index];
-		if (entry === undefined || disabled || isItemDisabled(entry)) return;
+		if (entry === undefined || disabled || ariaDisabled || isItemDisabled(entry)) return;
 		const enabledPos = enabledIndices.indexOf(index);
 		if (enabledPos >= 0) {
 			focusedEnabledPos = enabledPos;
@@ -166,6 +168,12 @@
 			value = getValue(entry);
 			onSelect?.(entry);
 		}
+	}
+
+	function clearSelection() {
+		if (disabled || ariaDisabled) return;
+		value = null;
+		onClear?.();
 	}
 
 	function optionAriaLabel(entry: Item): string | undefined {
@@ -199,6 +207,7 @@
 	aria-labelledby={resolvedLabelledBy}
 	aria-describedby={describedBy}
 	aria-busy={busy}
+	aria-disabled={ariaDisabled || undefined}
 	class={className}
 	use:rovingFocus={{
 		columns,
@@ -213,10 +222,7 @@
 				}
 			: undefined,
 		onClear: clearable
-			? () => {
-					value = null;
-					onClear?.();
-				}
+			? clearSelection
 			: undefined,
 	}}
 >
@@ -239,6 +245,7 @@
 				type="button"
 				role="radio"
 				disabled={itemDisabled}
+				aria-disabled={ariaDisabled || undefined}
 				aria-label={optionAriaLabel(entry)}
 				aria-checked={checked}
 				tabindex={itemTabIndex}

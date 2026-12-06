@@ -11,6 +11,7 @@ import sys
 
 import numpy as np
 import pytest
+from threadpoolctl import threadpool_limits
 
 ENGINE = Path(__file__).parents[1]
 SCRIPTS = ENGINE / "scripts"
@@ -20,6 +21,7 @@ sys.path.insert(0, str(ENGINE))
 import evaluate_embedding_representations as embedding_study
 import evaluate_historical_ratings as historical
 import evaluate_metric_facets as metric_facets
+import evaluate_next_five as next_five
 import evaluate_next_five_combinations as next_five_combo
 import evaluate_ordinal_interests as ordinal
 import evaluate_ranking as ranking_eval
@@ -742,3 +744,504 @@ def test_expanding_history_is_default_and_frozen_prefix_is_labeled_explicitly():
     assert "per-book strictly earlier-day history" in hist_default["protocol"]
     assert hist_frozen["history_mode"] == "frozen-prefix"
     assert "optional frozen-prefix split history" in hist_frozen["protocol"]
+
+
+def test_all_four_shadow_scorers_match_rank_candidates_across_coauthored_authorless_and_fractional_fixtures(tmp_path):
+    """Requirements 1, 2, 3 & AC 1: Zero served-point drift across all four shadow-scoring scripts."""
+    rng = np.random.default_rng(20261205)
+    origin = date(2021, 1, 1)
+    history = [
+        # Co-authored history entries (inline separator + additional_authors) with high/low ratings:
+        {
+            "id": 1,
+            "title": "Good Omens",
+            "author": "Neil Gaiman",
+            "additional_authors": "Terry Pratchett",
+            "rating": 5.0,
+            "read_at": "2021-01-01",
+        },
+        {
+            "id": 2,
+            "title": "Solo Pratchett Work",
+            "author": "Terry Pratchett",
+            "rating": 2.5,
+            "read_at": "2021-01-02",
+        },
+        {
+            "id": 3,
+            "title": "Inline Coauthored Entry",
+            "author": "Ada Lovelace, Charles Babbage",
+            "rating": 3.5,
+            "read_at": "2021-01-03",
+        },
+        # Authorless and Unknown Author rows (must never match authorless candidates):
+        {
+            "id": 4,
+            "title": "Anonymous Pamphlet",
+            "author": "",
+            "rating": 5.0,
+            "read_at": "2021-01-04",
+        },
+        {
+            "id": 5,
+            "title": "Unattributed Ballad",
+            "author": "Unknown Author",
+            "rating": 1.0,
+            "read_at": "2021-01-05",
+        },
+        # Fractional polar boundary ratings (3.5, 3.75 positive; 0.25, 2.25, 2.5 negative; 2.75, 3.25 neutral):
+        {
+            "id": 6,
+            "title": "Half Star Positive",
+            "author": "Boundary Writer A",
+            "rating": 3.5,
+            "read_at": "2021-01-06",
+        },
+        {
+            "id": 7,
+            "title": "Quarter Star Positive",
+            "author": "Boundary Writer B",
+            "rating": 3.75,
+            "read_at": "2021-01-07",
+        },
+        {
+            "id": 8,
+            "title": "Half Star Negative",
+            "author": "Boundary Writer C",
+            "rating": 2.5,
+            "read_at": "2021-01-08",
+        },
+        {
+            "id": 9,
+            "title": "Quarter Star Negative",
+            "author": "Boundary Writer D",
+            "rating": 0.25,
+            "read_at": "2021-01-09",
+        },
+        {
+            "id": 10,
+            "title": "Just Above Negative Cutoff",
+            "author": "Boundary Writer E",
+            "rating": 2.75,
+            "read_at": "2021-01-10",
+        },
+        {
+            "id": 11,
+            "title": "Just Below Positive Cutoff",
+            "author": "Boundary Writer F",
+            "rating": 3.25,
+            "read_at": "2021-01-11",
+        },
+    ]
+    for idx in range(12, 56):
+        history.append(
+            {
+                "id": idx,
+                "title": f"Filler Read {idx}",
+                "author": f"Filler Author {idx % 9}",
+                "rating": [0.5, 1.75, 2.5, 3.0, 3.5, 4.25, 5.0][idx % 7],
+                "read_at": (origin + timedelta(days=idx)).isoformat(),
+            }
+        )
+
+    queries = [
+        # Shares BOTH Neil Gaiman and Terry Pratchett with read #1 (must deduplicate index 0):
+        {
+            "id": 501,
+            "title": "New Gaiman Pratchett Collaboration",
+            "author": "Neil Gaiman, Terry Pratchett",
+            "source_weight": 1.15,
+            "catalog_confidence": 0.9,
+            "description": "Collaborative comic fantasy novel " * 12,
+            "genres": '["Fantasy", "Humor"]',
+        },
+        # Secondary author in additional_authors on candidate row:
+        {
+            "id": 502,
+            "title": "Analytical Engine Notes",
+            "author": "New Lead",
+            "additional_authors": "Ada Lovelace, Charles Babbage",
+            "source_weight": 1.0,
+        },
+        # Empty author and Unknown Author candidates:
+        {
+            "id": 503,
+            "title": "Authorless Candidate",
+            "author": "",
+            "source_weight": 1.0,
+        },
+        {
+            "id": 504,
+            "title": "Unknown Author Candidate",
+            "author": "Unknown Author",
+            "source_weight": 0.85,
+            "catalog_confidence": 0.0,
+            "description": "",
+            "genres": "[]",
+        },
+        {
+            "id": 505,
+            "title": "Boundary Author Followup",
+            "author": "Boundary Writer A",
+            "source_weight": 1.0,
+        },
+    ]
+
+    history_vectors = rng.normal(size=(len(history), 8)).astype(np.float32)
+    query_vectors = rng.normal(size=(len(queries), 8)).astype(np.float32)
+
+    # Sort history by ID so similarity tie-breaking aligns directly with rank_candidates.
+    ordered_pairs = sorted(zip(history, history_vectors), key=lambda pair: pair[0]["id"])
+    ordered_history = [pair[0] for pair in ordered_pairs]
+    ordered_hvecs = np.stack([pair[1] for pair in ordered_pairs]).astype(np.float32)
+
+    served = rank_candidates(ordered_history, ordered_hvecs, queries, query_vectors)
+    served_by_id = {row["id"]: float(row["score"]) for row in served}
+    expected_scores = np.asarray([served_by_id[q["id"]] for q in queries], dtype=np.float64)
+
+    exp_scores = np.round(
+        ranking_experiments.scores_for_group(ordered_history, ordered_hvecs, queries, query_vectors)["current"],
+        1,
+    )
+    _, ord_scores = ordinal.history_components(ordered_history, ordered_hvecs, queries, query_vectors)
+    ord_served = np.round(ord_scores, 1)
+
+    unit_h = ordered_hvecs / np.linalg.norm(ordered_hvecs, axis=1, keepdims=True)
+    unit_q = query_vectors / np.linalg.norm(query_vectors, axis=1, keepdims=True)
+    sims = unit_q @ unit_h.T
+    facet_scores = np.asarray(
+        [
+            metric_facets.score_from_similarities(ordered_history, candidate, sims[idx])
+            for idx, candidate in enumerate(queries)
+        ],
+        dtype=np.float64,
+    )
+
+    np.testing.assert_array_equal(exp_scores, expected_scores)
+    np.testing.assert_array_equal(ord_served, expected_scores)
+    np.testing.assert_array_equal(facet_scores, expected_scores)
+
+    # Also verify evaluate_next_five.build_features and build_rich_features preserve additional_authors with 0 mismatches.
+    corpus_reads = []
+    corpus_embeddings = []
+    rich_read_vecs = []
+    rich_query_vecs = []
+    for idx in range(28):
+        day_str = (date(2022, 1, 1) + timedelta(days=idx)).isoformat()
+        author = "" if idx % 9 == 0 else f"Primary Writer {idx % 4}"
+        add_authors = "Coauthor Shared, Second Coauthor" if idx % 3 == 0 and author else ""
+        rating = [0.25, 1.5, 2.5, 3.5, 4.25, 5.0][idx % 6]
+        row = {
+            "id": idx + 1,
+            "title": f"Replay Book {idx + 1}",
+            "author": author,
+            "additional_authors": add_authors,
+            "rating": rating,
+            "read_at": day_str,
+        }
+        vec = rng.normal(size=6).astype(np.float32)
+        vec /= np.linalg.norm(vec)
+        corpus_reads.append(row)
+        corpus_embeddings.append(_embedding_row("read", row, vec))
+        r_vec = rng.normal(size=6).astype(np.float32)
+        q_vec = rng.normal(size=6).astype(np.float32)
+        rich_read_vecs.append(r_vec / np.linalg.norm(r_vec))
+        rich_query_vecs.append(q_vec / np.linalg.norm(q_vec))
+
+    corpus_path = tmp_path / "next_five_corpus.json"
+    corpus_path.write_text(
+        json.dumps(
+            {
+                "reads": corpus_reads,
+                "embeddings": [
+                    {**e, "vector": base64.b64encode(e["vector"]).decode("ascii")}
+                    for e in corpus_embeddings
+                ],
+            }
+        )
+    )
+    out_dir = tmp_path / "next_five_out"
+    manifest = next_five.build_features(corpus_path, out_dir, "test", "v1", min_history=10)
+    assert manifest["exact_ranker_parity"]["mismatches_at_served_precision"] == 0
+
+    views_path = tmp_path / "frozen_views.npz"
+    actual_ta = np.stack(
+        [np.frombuffer(e["vector"], dtype=np.float32) for e in corpus_embeddings]
+    )
+    np.savez(
+        views_path,
+        read_ids=np.asarray([r["id"] for r in corpus_reads], dtype=np.int64),
+        read_actual_ta=actual_ta,
+        read_full=np.stack(rich_read_vecs),
+        query_new_full=np.stack(rich_query_vecs),
+        full_mask=np.ones(len(corpus_reads), dtype=bool),
+    )
+    rich_manifest = next_five.build_rich_features(
+        corpus_path, out_dir, views_path, "test", "v1", min_history=10
+    )
+    assert rich_manifest["exact_ranker_parity"]["mismatches_at_served_precision"] == 0
+
+
+def test_read_time_and_prepare_accept_partial_year_month_and_month_name_dates():
+    """Requirement 5 & AC 3: Parse YYYY, YYYY[-/]MM, and month-name dates without undated exclusions."""
+    assert ranking_eval.read_time("2024") == datetime(2024, 1, 1, tzinfo=UTC)
+    assert ranking_eval.read_time("2024-06") == datetime(2024, 6, 1, tzinfo=UTC)
+    assert ranking_eval.read_time("2024/06") == datetime(2024, 6, 1, tzinfo=UTC)
+    assert ranking_eval.read_time("June 15, 2024") == datetime(2024, 6, 15, tzinfo=UTC)
+    assert ranking_eval.read_time("Jun 15, 2024") == datetime(2024, 6, 15, tzinfo=UTC)
+    assert ranking_eval.read_time("15 June 2024") == datetime(2024, 6, 15, tzinfo=UTC)
+    assert ranking_eval.read_time("15 Jun 2024") == datetime(2024, 6, 15, tzinfo=UTC)
+    assert ranking_eval.read_time("0999") is None
+    assert ranking_eval.read_time("2024-13") is None
+    assert ranking_eval.read_time("") is None
+
+    date_samples = [
+        "2020",
+        "2021-03",
+        "2021/07",
+        "August 12, 2021",
+        "Sep 04, 2021",
+        "19 October 2021",
+        "05 Nov 2021",
+        "2022-01-15",
+    ]
+    reads = []
+    embeddings = []
+    for idx in range(16):
+        item = {
+            "id": idx + 1,
+            "title": f"Partial Date Book {idx + 1}",
+            "author": f"Author {idx % 5}",
+            "rating": 4.5 if idx % 2 == 0 else 1.5,
+            "read_at": date_samples[idx % len(date_samples)],
+        }
+        reads.append(item)
+        embeddings.append(_embedding_row("read", item, _vec(1.0, float((idx % 5) + 1))))
+
+    records, _, excluded = ranking_eval.prepare(
+        {"reads": reads, "embeddings": embeddings}, "test", "v1", min_history=12
+    )
+    assert len(records) == 16
+    assert excluded["undated"] == 0
+
+
+def test_single_day_corpora_100_to_168_and_quarter_stars_complete_replays_and_preserve_large_cuts(tmp_path):
+    """Requirements 4, 6, 7, Constraint 4 & AC 2, 4: Midsize 100-168 replays succeed; large cuts stay exact."""
+    rng = np.random.default_rng(20261206)
+    rating_cycle = [0.25, 3.75, 2.25, 4.75, 1.5, 5.0, 2.5, 4.25, 1.25, 3.5]
+
+    def build_corpus(count: int):
+        reads = []
+        embeddings = []
+        records = []
+        start = datetime(2019, 1, 1, tzinfo=UTC)
+        for idx in range(count):
+            rating = 3.0 if idx == 0 else rating_cycle[idx % len(rating_cycle)]
+            vec = (
+                np.asarray([1.0, 0.15 * ((idx % 5) + 1), 0.05], dtype=np.float32)
+                if rating >= 3.5
+                else np.asarray([0.1, 1.0, 0.2 * ((idx % 4) + 1)], dtype=np.float32)
+            ) + rng.normal(0.0, 0.03, size=3).astype(np.float32)
+            vec /= np.linalg.norm(vec)
+            dt = start + timedelta(days=idx)
+            item = {
+                "id": idx + 1,
+                "title": f"Single Day Work {idx + 1}",
+                "author": f"Writer {idx % 11}",
+                "rating": rating,
+                "read_at": dt.date().isoformat(),
+            }
+            reads.append(item)
+            embeddings.append(_embedding_row("read", item, vec))
+            records.append((dt, item, vec))
+        return reads, embeddings, records
+
+    for total_works, min_hist in ((100, 60), (120, 100), (168, 100)):
+        reads, embeddings, records = build_corpus(total_works)
+        corpus_file = tmp_path / f"corpus_{total_works}.json"
+        corpus_file.write_text(
+            json.dumps(
+                {
+                    "reads": reads,
+                    "embeddings": [
+                        {**e, "vector": base64.b64encode(e["vector"]).decode("ascii")}
+                        for e in embeddings
+                    ],
+                }
+            )
+        )
+
+        hist_report = historical.evaluate(records, min_history=min_hist)
+        assert hist_report["counts"]["train"] > 0
+        assert hist_report["counts"]["validation"] > 0
+        assert hist_report["counts"]["test"] > 0
+
+        _, _, ratings, _, predictions, parity = ranking_experiments.replay(
+            records, min_history=min_hist
+        )
+        assert parity["mismatches_at_served_precision"] == 0
+        _, cuts = historical.whole_day_cuts(records, min_history=min_hist)
+        exp_eval = ranking_experiments.fit_evaluation(
+            ratings, predictions, cuts, bootstrap_iterations=10, bootstrap_seed=7, minimum_history=min_hist
+        )
+        assert exp_eval["split"]["minimum_history"] == min_hist
+
+        with threadpool_limits(limits=1):
+            _, _, ord_ratings, ord_dates, base_X, current, _, ord_runtime = ordinal.extract_features(
+                records, min_history=min_hist
+            )
+            assert ord_runtime["exact_ranker_parity"]["mismatches_at_served_precision"] == 0
+            usable = np.isfinite(current)
+            train_idx = np.flatnonzero(usable & (np.arange(len(records)) < cuts[0]))
+            ord_model = ordinal.fit_ordinal(base_X[train_idx], ord_ratings[train_idx])
+            assert ord_model["optimizer_success"] is True
+            _, exp_expected, _ = ordinal.expanding_ordinal_replay(
+                records, ord_dates, base_X, ord_ratings, usable, cuts[0], cuts[1]
+            )
+        assert np.isfinite(exp_expected[cuts[0]:]).all()
+
+        out_dir = tmp_path / f"next5_{total_works}"
+        nf_manifest = next_five.build_features(
+            corpus_file, out_dir, "test", "v1", min_history=min_hist
+        )
+        assert len(nf_manifest["development_folds"]) == 3
+        assert nf_manifest["exact_ranker_parity"]["mismatches_at_served_precision"] == 0
+
+    # Also verify 100 works on default replay & direct development_folds without ValueError:
+    _, _, records_100 = build_corpus(100)
+    _, _, _, _, _, parity_100 = ranking_experiments.replay(records_100)
+    assert parity_100["mismatches_at_served_precision"] == 0
+    days_100 = np.arange(100, dtype=np.int64)
+    folds_60 = next_five.development_folds(days_100, 60)
+    assert [(f["evaluation_start"], f["evaluation_stop"]) for f in folds_60] == [
+        (15, 30),
+        (30, 45),
+        (45, 60),
+    ]
+
+    # Constraint 4: Large corpora preserve exact 60/20/20 cuts and fixed 300/500/700 folds.
+    _, _, records_200 = build_corpus(200)
+    _, large_cuts = historical.whole_day_cuts(records_200)
+    assert large_cuts == [120, 160]
+    days_900 = np.arange(900, dtype=np.int64)
+    folds_800 = next_five.development_folds(days_900, 800)
+    assert [(f["evaluation_start"], f["evaluation_stop"]) for f in folds_800] == [
+        (300, 500),
+        (500, 700),
+        (700, 800),
+    ]
+
+
+def test_unaudited_sqlite_and_json_candidates_emit_none_catalog_confidence_and_fail_strict_provenance(
+    tmp_path, monkeypatch
+):
+    """Requirement 8, Constraints 2 & 3, AC 5: Missing candidate_quality rows emit NULL/None and fail strict checks."""
+    sqlite_path = tmp_path / "unaudited.sqlite"
+    json_path = tmp_path / "unaudited.json"
+
+    reads = []
+    embeddings = []
+    for idx in range(12):
+        item = {
+            "id": idx + 1,
+            "title": f"Read {idx + 1}",
+            "author": f"Author {idx % 4}",
+            "rating": 5.0 if idx % 2 == 0 else 1.0,
+            "read_at": f"2024-01-{idx + 1:02d}",
+            "created_at": "2024-02-01T00:00:00Z",
+        }
+        reads.append(item)
+        embeddings.append(_embedding_row("read", item, _vec(1.0, float((idx % 3) + 1))))
+
+    candidates = [
+        {"id": 101, "title": "Audited Accepted", "author": "Writer A", "source_id": 1},
+        {"id": 102, "title": "Audited Pending Zero", "author": "Writer B", "source_id": 1},
+        {"id": 103, "title": "Unaudited Missing Quality Row", "author": "Writer C", "source_id": 1},
+    ]
+    quality_rows = [
+        {"candidate_id": 101, "quality_status": "accepted", "quality_score": 0.91},
+        {"candidate_id": 102, "quality_status": "pending", "quality_score": 0.0},
+    ]
+    sources = [{"id": 1, "name": "Feed", "weight": 1.0}]
+
+    with sqlite3.connect(sqlite_path) as con:
+        con.executescript(
+            """
+            CREATE TABLE sources (id INTEGER PRIMARY KEY, name TEXT, weight REAL);
+            CREATE TABLE candidates (id INTEGER PRIMARY KEY, title TEXT, author TEXT, source_id INTEGER);
+            CREATE TABLE candidate_quality (candidate_id INTEGER PRIMARY KEY, quality_status TEXT, quality_score REAL);
+            CREATE TABLE reads (id INTEGER PRIMARY KEY, title TEXT, author TEXT, rating REAL, read_at TEXT, created_at TEXT);
+            CREATE TABLE embeddings (
+                entity_type TEXT, entity_id INTEGER, backend TEXT, model TEXT,
+                vector BLOB, dimensions INTEGER, content_hash TEXT, updated_at TEXT
+            );
+            """
+        )
+        for s in sources:
+            con.execute("INSERT INTO sources VALUES (:id,:name,:weight)", s)
+        for c in candidates:
+            con.execute("INSERT INTO candidates VALUES (:id,:title,:author,:source_id)", c)
+        for q in quality_rows:
+            con.execute(
+                "INSERT INTO candidate_quality VALUES (:candidate_id,:quality_status,:quality_score)",
+                q,
+            )
+        for r in reads:
+            con.execute(
+                "INSERT INTO reads VALUES (:id,:title,:author,:rating,:read_at,:created_at)", r
+            )
+        for emb in embeddings:
+            con.execute(
+                "INSERT INTO embeddings VALUES (:entity_type,:entity_id,:backend,:model,:vector,:dimensions,:content_hash,:updated_at)",
+                emb,
+            )
+    os.chmod(sqlite_path, 0o400)
+
+    json_path.write_text(
+        json.dumps(
+            {
+                "sources": sources,
+                "candidates": candidates,
+                "candidate_quality": quality_rows,
+                "reads": reads,
+                "embeddings": [
+                    {**e, "vector": base64.b64encode(e["vector"]).decode("ascii")}
+                    for e in embeddings
+                ],
+            }
+        )
+    )
+
+    sqlite_loaded = ranking_eval.load_corpus(sqlite_path)
+    json_loaded = ranking_eval.load_corpus(json_path)
+
+    sqlite_by_id = {c["id"]: c for c in sqlite_loaded["candidates"]}
+    json_by_id = {c["id"]: c for c in json_loaded["candidates"]}
+
+    assert sqlite_by_id[101]["catalog_confidence"] == pytest.approx(0.91)
+    assert sqlite_by_id[102]["catalog_confidence"] == 0.0
+    assert sqlite_by_id[103]["catalog_confidence"] is None
+    assert json_by_id[101]["catalog_confidence"] == pytest.approx(0.91)
+    assert json_by_id[102]["catalog_confidence"] == 0.0
+    assert json_by_id[103]["catalog_confidence"] is None
+
+    with pytest.raises(ValueError, match="Missing required candidate catalog provenance"):
+        ranking_eval.assess_candidate_provenance(sqlite_loaded["candidates"], strict=True)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "evaluate_ranking.py",
+            str(sqlite_path),
+            "--backend",
+            "test",
+            "--model",
+            "v1",
+            "--min-history",
+            "10",
+            "--require-catalog-provenance",
+        ],
+    )
+    with pytest.raises(ValueError, match="Missing required candidate catalog provenance"):
+        ranking_eval.main()

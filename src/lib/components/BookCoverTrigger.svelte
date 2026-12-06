@@ -10,6 +10,7 @@
 		score: number;
 		hasCover?: boolean;
 		expanded?: boolean;
+		ariaControls?: string;
 		id?: string;
 		class?: string;
 		onclick?: MouseEventHandler<HTMLButtonElement>;
@@ -21,6 +22,7 @@
 		score,
 		hasCover = false,
 		expanded = false,
+		ariaControls,
 		id,
 		class: className = 'aspect-[2/3] self-start',
 		onclick,
@@ -60,6 +62,7 @@
 		class="focus-ring-inset hidden rounded-[inherit] text-left sm:absolute sm:inset-0 sm:z-20 sm:block"
 		aria-labelledby={`${titleId} ${actionId}`}
 		aria-expanded={expanded}
+		aria-controls={ariaControls}
 		{onclick}
 	>
 		<span id={actionId} class="sr-only">view details</span>
