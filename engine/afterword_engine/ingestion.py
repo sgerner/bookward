@@ -42,6 +42,7 @@ from .covers import (
 )
 from .database import (
     DEFAULT_SOURCE_URLS,
+    GOODREADS_SHELF_NAMES,
     RestoreEpochError,
     bind_request_restore_epoch,
     database_lock,
@@ -1861,6 +1862,10 @@ BOOKWYRM_IDENTIFYING_HEADERS = frozenset(
         "goodreads_key",
         "librarything_key",
         "shelf_name",
+        "stopped_dates",
+        "stopped_date",
+        "stopped date",
+        "stopped_reading",
     }
 )
 LIBRARYTHING_AUTHOR_HEADERS = frozenset(
@@ -1966,7 +1971,19 @@ CALIBRE_IDENTIFYING_HEADERS = CALIBRE_EXCLUSIVE_HEADERS | frozenset(
 SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
     "goodreads_csv": frozenset({"exclusive shelf", "shelf"}),
     "storygraph_csv": frozenset({"read status"}),
-    "bookwyrm_csv": frozenset({"shelf_name", "shelf", "shelves", "read_status", "status"}),
+    "bookwyrm_csv": frozenset(
+        {
+            "shelf_name",
+            "shelf",
+            "shelves",
+            "read_status",
+            "status",
+            "stopped_dates",
+            "stopped_date",
+            "stopped date",
+            "stopped_reading",
+        }
+    ),
     "openlibrary_csv": frozenset({"bookshelf", "shelf", "reading log", "reading_log", "status"}),
     "openreads_csv": frozenset({"status", "tags"}),
     "calibre_csv": frozenset(
@@ -2028,7 +2045,7 @@ _CURRENTLY_READING_STATUS_VALUES = frozenset(
         "in_progress",
     }
 )
-_ABANDONED_OR_UNREAD_STATUS_VALUES = frozenset(
+_ABANDONED_STATUS_VALUES = frozenset(
     {
         "abandoned",
         "did-not-finish",
@@ -2040,6 +2057,10 @@ _ABANDONED_OR_UNREAD_STATUS_VALUES = frozenset(
         "stopped_reading",
         "unfinished",
         "dropped",
+    }
+)
+_UNREAD_STATUS_VALUES = frozenset(
+    {
         "unread",
         "not read",
         "not-read",
@@ -2516,7 +2537,9 @@ def _classify_exclusive_shelf(raw: str) -> str:
     tokens = _split_tokens(raw)
     if not tokens:
         return "read"
-    if any(token in _ABANDONED_OR_UNREAD_STATUS_VALUES for token in tokens):
+    if any(token in _ABANDONED_STATUS_VALUES for token in tokens):
+        return "did-not-finish"
+    if any(token in _UNREAD_STATUS_VALUES for token in tokens):
         return "skip"
     if any(token in _COMPLETED_STATUS_VALUES for token in tokens):
         return "read"
@@ -2529,7 +2552,9 @@ def _classify_exclusive_shelf(raw: str) -> str:
 
 def _classify_tags_only(raw: str) -> str:
     tokens = _split_tokens(raw)
-    if any(token in _ABANDONED_OR_UNREAD_STATUS_VALUES for token in tokens):
+    if any(token in _ABANDONED_STATUS_VALUES for token in tokens):
+        return "did-not-finish"
+    if any(token in _UNREAD_STATUS_VALUES for token in tokens):
         return "skip"
     if any(token in _COMPLETED_STATUS_VALUES for token in tokens):
         return "read"
@@ -2617,7 +2642,7 @@ def import_csv(
                 author, additional_authors = _storygraph_authors(
                     row_map.get("authors"), row_map.get("contributors")
                 )
-                shelf = row_map.get("read status", "").lower()
+                shelf = _classify_exclusive_shelf(row_map.get("read status", ""))
                 isbn = _storygraph_isbn(row_map.get("isbn/uid"))
                 rating_raw = row_map.get("star rating", "")
                 read_at = _storygraph_read_date(
@@ -2659,9 +2684,11 @@ def import_csv(
                 shelf_raw = _first_present(
                     row_map, "shelf_name", "shelf", "shelves", "read_status", "status"
                 )
-                stopped_raw = _first_present(row_map, "stopped_dates", "stopped_reading")
+                stopped_raw = _first_present(
+                    row_map, "stopped_dates", "stopped_date", "stopped date", "stopped_reading"
+                )
                 if not shelf_raw and stopped_raw and read_at is None:
-                    shelf = "skip"
+                    shelf = "did-not-finish"
                 else:
                     shelf = _classify_exclusive_shelf(shelf_raw)
             elif source == "calibre_csv":
@@ -2710,7 +2737,7 @@ def import_csv(
                     shelf = "read"
                 elif bool_read in _FALSY_BOOL_VALUES:
                     tag_shelf = _classify_tags_only(tags_raw)
-                    shelf = tag_shelf if tag_shelf in {"to-read", "currently-reading"} else "skip"
+                    shelf = tag_shelf if tag_shelf in GOODREADS_SHELF_NAMES else "skip"
                 elif bool_read:
                     shelf = _classify_exclusive_shelf(bool_read)
                 else:
@@ -2796,7 +2823,7 @@ def import_csv(
                 elif status_raw == "2":
                     shelf = "to-read"
                 elif status_raw == "3":
-                    shelf = "skip"
+                    shelf = "did-not-finish"
                 elif status_raw:
                     shelf = _classify_exclusive_shelf(status_raw)
                 else:
@@ -2843,7 +2870,9 @@ def import_csv(
                     row_map.get("to read", "").casefold() in _TRUTHY_BOOL_VALUES
                     or row_map.get("wishlist", "").casefold() in _TRUTHY_BOOL_VALUES
                 )
-                if any(token in _ABANDONED_OR_UNREAD_STATUS_VALUES for token in combined_tokens):
+                if any(token in _ABANDONED_STATUS_VALUES for token in combined_tokens):
+                    shelf = "did-not-finish"
+                elif any(token in _UNREAD_STATUS_VALUES for token in combined_tokens):
                     shelf = "skip"
                 elif any(token in _COMPLETED_STATUS_VALUES for token in collections_tokens):
                     shelf = "read"
@@ -2869,13 +2898,18 @@ def import_csv(
                 additional_authors = _first_present(
                     row_map, "additional authors", "additional_authors"
                 )[:500]
-                shelf = _first_present(row_map, "exclusive shelf", "shelf").lower()
+                shelf_raw = _first_present(row_map, "exclusive shelf", "shelf")
+                shelf = re.sub(r"\s+", " ", shelf_raw).strip().casefold()
+                if shelf in _ABANDONED_STATUS_VALUES or _is_abandoned_goodreads_shelf(shelf):
+                    shelf = "did-not-finish"
+                elif shelf in _UNREAD_STATUS_VALUES:
+                    shelf = "skip"
                 isbn = _goodreads_isbn(row_map.get("isbn13"), row_map.get("isbn"))
                 rating_raw = _first_present(row_map, "my rating", "rating")
                 read_at = _read_date_value(_first_present(row_map, "date read", "date_read"))
                 added_at = _read_date_value(_first_present(row_map, "date added", "date_added"))
             if not title or not author: continue
-            if shelf in {"to-read", "currently-reading"}:
+            if shelf in GOODREADS_SHELF_NAMES:
                 shelf_rows.append(
                     (
                         shelf,
@@ -2889,7 +2923,7 @@ def import_csv(
                 continue
             is_custom_goodreads_shelf = False
             if shelf and shelf != "read":
-                if source != "goodreads_csv" or _is_abandoned_goodreads_shelf(shelf):
+                if source != "goodreads_csv" or shelf == "skip":
                     continue
                 is_custom_goodreads_shelf = True
             rating = _parse_row_rating(
@@ -5381,7 +5415,7 @@ def _persist_imported_history(
         from .quality import reconcile_hidden_candidates
 
         reconcile_hidden_candidates(con)
-        synced_shelves = {shelf: 0 for shelf in DEFAULT_GOODREADS_SHELVES}
+        synced_shelves = {shelf: 0 for shelf in GOODREADS_SHELF_NAMES}
         shelf_sources = tuple(
             dict.fromkeys(
                 resolved_shelf_source if len(batch) == 2 else str(batch[1])

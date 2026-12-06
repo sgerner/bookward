@@ -779,7 +779,9 @@ const updateSourceLifecycle = async (
     return fail(engineStatus(error), { message: message(error) });
   }
 };
-type SyncedShelves = Partial<Record<"to-read" | "currently-reading", number>>;
+type SyncedShelves = Partial<
+  Record<"to-read" | "currently-reading" | "did-not-finish", number>
+>;
 
 function formatSyncedShelvesSummary(
   shelves?: SyncedShelves | null,
@@ -791,11 +793,16 @@ function formatSyncedShelvesSummary(
       0,
       Math.trunc(Number(shelves["currently-reading"] ?? 0) || 0),
     );
-    const total = toRead + currentlyReading;
+    const didNotFinish = Math.max(
+      0,
+      Math.trunc(Number(shelves["did-not-finish"] ?? 0) || 0),
+    );
+    const total = toRead + currentlyReading + didNotFinish;
     if (total > 0) {
       const parts: string[] = [];
       if (toRead > 0) parts.push(`${toRead} to-read`);
       if (currentlyReading > 0) parts.push(`${currentlyReading} currently-reading`);
+      if (didNotFinish > 0) parts.push(`${didNotFinish} did-not-finish`);
       const shelfNoun = total === 1 ? "shelf book" : "shelf books";
       return `${total} ${shelfNoun} (${parts.join(", ")})`;
     }
