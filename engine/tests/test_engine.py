@@ -7925,6 +7925,23 @@ def test_open_tracker_csv_and_tsv_formats_normalize_fields_and_scale_calibre_rat
         "isbn": "9780061054884",
         "source": "bookwyrm_csv",
     }
+    assert rows(
+        "SELECT shelf, title, author, source FROM goodreads_shelf_items "
+        "WHERE source='bookwyrm_csv' ORDER BY shelf"
+    ) == [
+        {
+            "shelf": "did-not-finish",
+            "title": "Dropped Novel",
+            "author": "Some Writer",
+            "source": "bookwyrm_csv",
+        },
+        {
+            "shelf": "to-read",
+            "title": "Good Omens",
+            "author": "Neil Gaiman",
+            "source": "bookwyrm_csv",
+        },
+    ]
 
     calibre_cli_csv = (
         "id,title,authors,author_sort,isbn,identifiers,rating,tags,timestamp,#date_read,uuid\n"
@@ -7956,6 +7973,23 @@ def test_open_tracker_csv_and_tsv_formats_normalize_fields_and_scale_calibre_rat
         "isbn": "9781534431003",
         "source": "calibre_csv",
     }
+    assert rows(
+        "SELECT shelf, title, author, source FROM goodreads_shelf_items "
+        "WHERE source='calibre_csv' ORDER BY shelf"
+    ) == [
+        {
+            "shelf": "did-not-finish",
+            "title": "Abandoned Ebook",
+            "author": "Skip Writer",
+            "source": "calibre_csv",
+        },
+        {
+            "shelf": "to-read",
+            "title": "Unread Queue",
+            "author": "Queued Writer",
+            "source": "calibre_csv",
+        },
+    ]
 
     calibre_gui_csv = (
         "Title,Authors,Author Sort,ISBN,Rating,Tags,Timestamp,UUID\n"
@@ -8011,6 +8045,17 @@ def test_open_tracker_csv_and_tsv_formats_normalize_fields_and_scale_calibre_rat
         "isbn": "9780385353304",
         "source": "openreads_csv",
     }
+    assert rows(
+        "SELECT shelf, title, author, source FROM goodreads_shelf_items "
+        "WHERE source='openreads_csv' ORDER BY shelf"
+    ) == [
+        {
+            "shelf": "did-not-finish",
+            "title": "Unfinished OpenReads",
+            "author": "Some Author",
+            "source": "openreads_csv",
+        },
+    ]
 
     librarything_tsv = (
         "Book ID\tTitle\tAuthor (First, Last)\tAuthor (Last, First)\tOther Authors\tISBNs\tStars\tCollections\tDate Read\n"

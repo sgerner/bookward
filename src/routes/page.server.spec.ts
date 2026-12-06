@@ -7475,6 +7475,47 @@ describe("page actions", () => {
       message: "Imported 1 book and synced 1 shelf book from Goodreads.",
       reloadWorkspace: true,
     });
+
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 0,
+            source: "bookwyrm_csv",
+            shelves: { "to-read": 0, "currently-reading": 0, "did-not-finish": 1 },
+            shelf_items: 1,
+            job_id: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 1,
+            source: "storygraph_csv",
+            shelves: { "to-read": 2, "currently-reading": 1, "did-not-finish": 3 },
+            shelf_items: 6,
+            job_id: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+
+    await expect(
+      actions.importCsv!({ request: makeCsvRequest("bookwyrm-dnf.csv") } as never),
+    ).resolves.toEqual({
+      message: "Synced 1 shelf book (1 did-not-finish) from BookWyrm.",
+      reloadWorkspace: true,
+    });
+
+    await expect(
+      actions.importCsv!({ request: makeCsvRequest("storygraph-dnf.csv") } as never),
+    ).resolves.toEqual({
+      message:
+        "Imported 1 book and synced 6 shelf books (2 to-read, 1 currently-reading, 3 did-not-finish) from The StoryGraph.",
+      reloadWorkspace: true,
+    });
   });
 
   it("includes synced shelf counts in connectGoodreads RSS notices when imported is 0 or mixed", async () => {

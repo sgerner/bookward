@@ -770,6 +770,7 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
     ]
     assert shelves == [
         ("currently-reading", "Piranesi", "Susanna Clarke", None),
+        ("did-not-finish", "Abandoned Tome", "Some Writer", "9780306406157"),
         ("to-read", "Project Hail Mary", "Andy Weir", "9780593135204"),
     ]
     assert shortlist_count == 0
@@ -783,13 +784,14 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
     con = sqlite3.connect(db_path)
     try:
         remaining_shelves = con.execute(
-            "SELECT shelf, title, author FROM goodreads_shelf_items"
+            "SELECT shelf, title, author FROM goodreads_shelf_items ORDER BY shelf"
         ).fetchall()
     finally:
         con.close()
 
     assert remaining_shelves == [
         ("currently-reading", "Piranesi", "Susanna Clarke"),
+        ("did-not-finish", "Abandoned Tome", "Some Writer"),
     ]
 
 
@@ -897,6 +899,9 @@ def test_import_goodreads_csv_accepts_completed_custom_shelves_and_skips_abandon
         ("Book Club Pick", "Club Author", None, "2025/09/20", "9780593135204"),
     ]
     assert shelf_rows == [
+        ("did-not-finish", "goodreads_csv", "Abandoned Custom", None),
+        ("did-not-finish", "goodreads_csv", "Abandoned DNF", None),
+        ("did-not-finish", "goodreads_csv", "Did Not Finish Shelf", None),
         ("to-read", "goodreads_csv", "Still Queued", "9780441172719"),
     ]
 
@@ -3223,6 +3228,7 @@ def test_multi_tracker_imports_map_shelves_and_skip_abandoned_or_custom_shelves(
     ]
     assert shelf_rows == [
         ("currently-reading", expected_source, "Active Book", "Writer Three", None),
+        ("did-not-finish", expected_source, "Stopped Book", "Writer Four", None),
         ("to-read", expected_source, "Want Book", "Writer Two", "9780441172719"),
     ]
 
@@ -4259,7 +4265,7 @@ def test_csv_import_endpoint_returns_synced_shelf_counts_without_changing_import
     assert import_csv(shelf_only_gr, include_shelves=True) == {
         "imported": 0,
         "source": "goodreads_csv",
-        "shelves": {"to-read": 2, "currently-reading": 1},
+        "shelves": {"to-read": 2, "currently-reading": 1, "did-not-finish": 0},
     }
 
     # Intra-CSV shelf-to-read promotion returns post-promotion shelf counts from the import transaction,
@@ -4269,11 +4275,14 @@ def test_csv_import_endpoint_returns_synced_shelf_counts_without_changing_import
         "Book A,Author A,0,,to-read\n"
         "Book A,Author A,5,2026/02/10,read\n"
         "Book B,Author B,0,,to-read\n"
+        "Book Quit,Author Quit,2,,dnf\n"
+        "Book Redeemed,Author Redeemed,1,,did-not-finish\n"
+        "Book Redeemed,Author Redeemed,4,2026/02/12,read\n"
     ).encode("utf-8")
     assert import_csv(promoted_gr, include_shelves=True) == {
-        "imported": 1,
+        "imported": 2,
         "source": "goodreads_csv",
-        "shelves": {"to-read": 1, "currently-reading": 0},
+        "shelves": {"to-read": 1, "currently-reading": 0, "did-not-finish": 1},
     }
     minimal_read_gr = (
         "Title,Author,My Rating,Date Read\n"
@@ -4282,12 +4291,13 @@ def test_csv_import_endpoint_returns_synced_shelf_counts_without_changing_import
     assert import_csv(minimal_read_gr, include_shelves=True) == {
         "imported": 1,
         "source": "goodreads_csv",
-        "shelves": {"to-read": 0, "currently-reading": 0},
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
     }
 
     shelf_only_sg = (
         "Title,Authors,Read Status,Star Rating,Last Date Read\n"
         "Story A,Writer A,to-read,,\n"
+        "Story Quit,Writer Q,did-not-finish,1.5,2026/02/05\n"
     ).encode("utf-8")
     with TestClient(app, headers=authenticated_headers()) as client:
         res = client.post(
@@ -4298,8 +4308,8 @@ def test_csv_import_endpoint_returns_synced_shelf_counts_without_changing_import
     body = res.json()
     assert body["imported"] == 0
     assert body["source"] == "storygraph_csv"
-    assert body["shelves"] == {"to-read": 1, "currently-reading": 0}
-    assert body["shelf_items"] == 1
+    assert body["shelves"] == {"to-read": 1, "currently-reading": 0, "did-not-finish": 1}
+    assert body["shelf_items"] == 2
     assert body["job_id"]
 
     shelf_only_bw = (
@@ -4315,7 +4325,7 @@ def test_csv_import_endpoint_returns_synced_shelf_counts_without_changing_import
     bw_body = bw_res.json()
     assert bw_body["imported"] == 0
     assert bw_body["source"] == "bookwyrm_csv"
-    assert bw_body["shelves"] == {"to-read": 1, "currently-reading": 0}
+    assert bw_body["shelves"] == {"to-read": 1, "currently-reading": 0, "did-not-finish": 0}
     assert bw_body["shelf_items"] == 1
     assert bw_body["job_id"]
 
@@ -4745,7 +4755,7 @@ def test_shelf_only_storygraph_csv_purges_demo_reads_and_scores_cleanly_without_
     assert result == {
         "imported": 0,
         "source": "storygraph_csv",
-        "shelves": {"to-read": 1, "currently-reading": 1},
+        "shelves": {"to-read": 1, "currently-reading": 1, "did-not-finish": 0},
     }
 
     with connect() as con:
@@ -5279,7 +5289,7 @@ def test_mark_read_and_csv_shelf_sync_reconcile_hidden_overlaps_and_guard_unacce
     assert import_csv(hide_csv, include_shelves=True) == {
         "imported": 1,
         "source": "goodreads_csv",
-        "shelves": {"to-read": 0, "currently-reading": 1},
+        "shelves": {"to-read": 0, "currently-reading": 1, "did-not-finish": 0},
     }
     assert row("SELECT status FROM candidates WHERE id=403")["status"] == "hidden"
     assert row("SELECT quality_status, flags_json FROM candidate_quality WHERE candidate_id=403") == {
@@ -5297,7 +5307,7 @@ def test_mark_read_and_csv_shelf_sync_reconcile_hidden_overlaps_and_guard_unacce
     assert import_csv(clear_csv, include_shelves=True) == {
         "imported": 0,
         "source": "goodreads_csv",
-        "shelves": {"to-read": 1, "currently-reading": 0},
+        "shelves": {"to-read": 1, "currently-reading": 0, "did-not-finish": 0},
     }
     assert row("SELECT status FROM candidates WHERE id=405")["status"] == "new"
     asyncio.run(score_all("local", "hashing-768"))
@@ -5869,7 +5879,11 @@ def test_batch_import_indexes_metadata_once_without_quadratic_row_copies(
     assert result == {
         "imported": update_count + new_read_count,
         "source": "goodreads_csv",
-        "shelves": {"to-read": kept_shelf_count, "currently-reading": 0},
+        "shelves": {
+            "to-read": kept_shelf_count,
+            "currently-reading": 0,
+            "did-not-finish": 0,
+        },
     }
     # ExistingReadReconciler loads and copies each read_metadata row once (1x vs 1 + 180x before),
     # and total metadata index builds across import_csv(..., include_shelves=True) stay O(1).
@@ -5988,7 +6002,18 @@ def test_calibre_and_librarything_unrated_undated_imports_preserve_shortlist_and
         assert import_csv(blank_payload) == {"imported": 0, "source": expected_source}
 
     assert row("SELECT COUNT(*) count FROM reads")["count"] == 0
-    assert row("SELECT COUNT(*) count FROM goodreads_shelf_items")["count"] == 0
+    assert row("SELECT COUNT(*) count FROM goodreads_shelf_items")["count"] == 2
+    with connect() as con:
+        abandoned_shelves = {
+            (r["shelf"], r["source"], r["title"])
+            for r in con.execute(
+                "SELECT shelf, source, title FROM goodreads_shelf_items"
+            ).fetchall()
+        }
+    assert abandoned_shelves == {
+        ("did-not-finish", "calibre_csv", "Abandoned Rated Ebook"),
+        ("did-not-finish", "librarything_tsv", "Abandoned Rated Entry"),
+    }
     assert row("SELECT status FROM candidates WHERE id=701")["status"] == "saved"
     assert row("SELECT status FROM candidates WHERE id=702")["status"] == "recommended"
     assert row("SELECT status FROM candidates WHERE id=703")["status"] == "recommended"
@@ -6247,3 +6272,182 @@ def test_isbnless_work_id_imports_populate_reads_and_shelves_hide_variants_and_s
     assert 803 in rec_ids
     expl_803 = json.loads(row("SELECT explanation FROM candidates WHERE id=803")["explanation"])
     assert expl_803[0] == "On your OpenReads to-read shelf"
+
+
+def test_dnf_reimport_keeps_suppressed_candidates_hidden_clears_demo_reads_and_handles_stopped_date_and_skip_tokens(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, normalize_key, row, transaction
+    from afterword_engine.ingestion import import_csv
+    from afterword_engine.scoring import score_all
+
+    db_path = tmp_path / "dnf_transitions_and_demo.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=True)
+
+    assert row("SELECT COUNT(*) AS count FROM reads WHERE source='demo'")["count"] > 0
+
+    # 1. Onboarding upload with ONLY did-not-finish rows clears seeded demo reads.
+    dnf_only_sg = (
+        "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+        "Quit Onboarding Book,Onboarding Writer,did-not-finish,1.0,2026/01/15\n"
+    ).encode("utf-8")
+    assert import_csv(dnf_only_sg, include_shelves=True) == {
+        "imported": 0,
+        "source": "storygraph_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 1},
+    }
+    assert row("SELECT COUNT(*) AS count FROM reads WHERE source='demo'")["count"] == 0
+    assert row("SELECT COUNT(*) AS count FROM reads")["count"] == 0
+
+    # 2. Candidate suppressed on currently-reading stays hidden when re-imported as did-not-finish,
+    #    and recovers when removed from all suppressed shelves.
+    with transaction() as con:
+        con.execute(
+            "INSERT OR IGNORE INTO sources(id, name, url, kind, enabled) "
+            "VALUES(88, 'DNF Test Feed', 'https://example.test/dnf-feed', 'rss', 1)"
+        )
+        for cid, title, author in (
+            (8801, "Transition Quit Candidate", "Writer Quit"),
+            (8802, "Baseline Eligible Novel", "Writer Keep"),
+        ):
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, description, status, normalized_key) "
+                "VALUES(?, 88, ?, ?, 'A thoughtful speculative novel.', 'new', ?)",
+                (cid, title, author, normalize_key(title, author)),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status, quality_score, audit_version) "
+                "VALUES(?, 'accepted', 0.9, 1)",
+                (cid,),
+            )
+
+    active_sg = (
+        "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+        "Transition Quit Candidate,Writer Quit,currently-reading,,\n"
+    ).encode("utf-8")
+    assert import_csv(active_sg, include_shelves=True) == {
+        "imported": 0,
+        "source": "storygraph_csv",
+        "shelves": {"to-read": 0, "currently-reading": 1, "did-not-finish": 0},
+    }
+    asyncio.run(score_all("local", "hashing-768"))
+    assert row("SELECT status FROM candidates WHERE id=8801")["status"] == "hidden"
+
+    transition_to_dnf_sg = (
+        "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+        "Transition Quit Candidate,Writer Quit,did-not-finish,1.5,2026/02/20\n"
+        "Paused StoryGraph Book,Writer Paused,paused,,\n"
+    ).encode("utf-8")
+    assert import_csv(transition_to_dnf_sg, include_shelves=True) == {
+        "imported": 0,
+        "source": "storygraph_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 1},
+    }
+    assert row("SELECT status FROM candidates WHERE id=8801")["status"] == "hidden"
+    asyncio.run(score_all("local", "hashing-768"))
+    assert row("SELECT status FROM candidates WHERE id=8801")["status"] == "hidden"
+
+    clear_sg = (
+        "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+    ).encode("utf-8")
+    assert import_csv(clear_sg, include_shelves=True) == {
+        "imported": 0,
+        "source": "storygraph_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
+    }
+    assert row("SELECT status FROM candidates WHERE id=8801")["status"] == "new"
+    asyncio.run(score_all("local", "hashing-768"))
+    assert row("SELECT status FROM candidates WHERE id=8801")["status"] == "recommended"
+
+    # 3. BookWyrm singular `stopped_date` and `stopped date` headers persist blank-shelf rows
+    #    as did-not-finish outside `reads`, and empty stopped_date exports clear them.
+    bw_singular_stopped = (
+        "remote_id,title,author_text,shelf_name,stopped_date\n"
+        "https://bw.example/10,Singular Stopped Book,Writer Ten,,2026-02-11\n"
+    ).encode("utf-8")
+    assert import_csv(bw_singular_stopped, include_shelves=True) == {
+        "imported": 0,
+        "source": "bookwyrm_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 1},
+    }
+    bw_spaced_stopped = (
+        "title,author,stopped date,finish_date\n"
+        "Spaced Stopped Book,Writer Eleven,2026-02-12,\n"
+        "Stopped Then Finished,Writer Twelve,2026-01-05,2026-02-15\n"
+    ).encode("utf-8")
+    assert import_csv(bw_spaced_stopped, include_shelves=True) == {
+        "imported": 1,
+        "source": "bookwyrm_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 1},
+    }
+    with connect() as con:
+        bw_shelves = [
+            tuple(r)
+            for r in con.execute(
+                "SELECT shelf, title, author FROM goodreads_shelf_items WHERE source='bookwyrm_csv'"
+            ).fetchall()
+        ]
+        bw_reads = [
+            tuple(r)
+            for r in con.execute(
+                "SELECT title, author FROM reads WHERE source='bookwyrm_csv'"
+            ).fetchall()
+        ]
+    assert bw_shelves == [("did-not-finish", "Spaced Stopped Book", "Writer Eleven")]
+    assert bw_reads == [("Stopped Then Finished", "Writer Twelve")]
+
+    empty_bw_stopped = b"title,author,stopped_date\n"
+    assert import_csv(empty_bw_stopped, include_shelves=True) == {
+        "imported": 0,
+        "source": "bookwyrm_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
+    }
+    assert row("SELECT COUNT(*) AS count FROM goodreads_shelf_items WHERE source='bookwyrm_csv'")["count"] == 0
+
+    # 4. OpenReads numeric status `3` maps to did-not-finish while unread/not-read/paused/unrated-wishlist map to skip.
+    openreads_numeric = (
+        "title,author,olid,status,rating\n"
+        "OpenReads Numeric DNF,Writer OR,OL300W,3,1.5\n"
+        "OpenReads Paused,Writer Paused,OL301W,paused,3.0\n"
+        "OpenReads Unread,Writer Unread,OL302W,unread,\n"
+    ).encode("utf-8")
+    assert import_csv(openreads_numeric, include_shelves=True) == {
+        "imported": 0,
+        "source": "openreads_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 1},
+    }
+    with connect() as con:
+        or_shelves = [
+            tuple(r)
+            for r in con.execute(
+                "SELECT shelf, title FROM goodreads_shelf_items WHERE source='openreads_csv'"
+            ).fetchall()
+        ]
+    assert or_shelves == [("did-not-finish", "OpenReads Numeric DNF")]
+
+    gr_skip_edges = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        "GR Unread Shelf,Writer U,3,,unread\n"
+        "GR Not Read Shelf,Writer NR,0,,not-read\n"
+        "GR Paused Shelf,Writer P,4,,paused\n"
+        "GR Unrated Wishlist,Writer W,0,,wishlist\n"
+        "GR Quit Shelf,Writer Q,2,,did-not-finish\n"
+    ).encode("utf-8")
+    assert import_csv(gr_skip_edges, include_shelves=True) == {
+        "imported": 0,
+        "source": "goodreads_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 1},
+    }
+    with connect() as con:
+        gr_shelves = [
+            tuple(r)
+            for r in con.execute(
+                "SELECT shelf, title FROM goodreads_shelf_items WHERE source='goodreads_csv'"
+            ).fetchall()
+        ]
+        gr_reads_count = con.execute(
+            "SELECT COUNT(*) FROM reads WHERE source='goodreads_csv'"
+        ).fetchone()[0]
+    assert gr_shelves == [("did-not-finish", "GR Quit Shelf")]
+    assert gr_reads_count == 0
