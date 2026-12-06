@@ -233,6 +233,7 @@ def test_mature_history_learns_empirical_bayes_era_and_diminishing_subjects():
             {
                 **interaction(index + 1, "save", f"Unique save {index}"),
                 "release_date": "2025-05-01",
+                "first_publication_year": 2025,
                 "genres": ["Time travel", "Speculative", "Audiobooks", "Fiction literature"],
             }
         )
@@ -241,6 +242,7 @@ def test_mature_history_learns_empirical_bayes_era_and_diminishing_subjects():
             {
                 **interaction(index + 11, "reject", f"Unique reject {index}"),
                 "release_date": "1932-01-01",
+                "first_publication_year": 1932,
                 "genres": [f"Unique reject {index}", "Audiobooks"],
             }
         )
@@ -249,11 +251,13 @@ def test_mature_history_learns_empirical_bayes_era_and_diminishing_subjects():
         {
             **candidate(201, "Unseen genre", 50),
             "release_date": "1925-01-01",
+            "first_publication_year": 1925,
             "genres": ["Audiobooks", "Fiction literature"],
         },
         {
             **candidate(202, "Time travel", 50),
             "release_date": "2026-01-01",
+            "first_publication_year": 2026,
             "genres": ["Time travel", "Speculative", "Audiobooks"],
         },
     ]
@@ -747,70 +751,77 @@ def test_recommendation_list_normalizes_legacy_stored_explanations(tmp_path, mon
 
 
 def test_catalog_work_date_precedence_drives_intended_era_personalization_via_release_date():
-    """Catalog resolution storing OL work dates (YYYY-01-01) feeds era keys via release_date."""
+    """Live era features consume only verified first_publication_year while legacy_author_keys preserves archived replay."""
     from afterword_engine.interaction_personalization import _book_features
 
-    # Undated classic reissue after catalog resolution selects Open Library's
-    # 1934 work date ("1934-01-01", date_kind="year") over a 2023 edition date,
-    # with no serving-time first_publication_year attachment needed.
-    catalog_work_dated_reissue = {
+    verified_classic_reprint = {
         **candidate(401, "Mystery", 50),
-        "release_date": "1934-01-01",
-        "date_kind": "year",
-        "genres": [],
-    }
-    # Had the 2023 storefront edition date won, the same book would have been
-    # misclassified as era:2020_plus and received a positive boost instead.
-    edition_dated_counterfactual = {
-        **candidate(401, "Mystery", 50),
-        "release_date": "2023-12-25",
+        "release_date": "2025-02-04",
+        "first_publication_year": 1934,
         "date_kind": "day",
         "genres": [],
     }
-    contemporary_no_ol = {
+    unverified_reprint_only = {
+        **candidate(401, "Mystery", 50),
+        "release_date": "2025-02-04",
+        "date_kind": "day",
+        "genres": [],
+    }
+    verified_contemporary = {
         **candidate(402, "Mystery", 50),
         "release_date": "2025-05-01",
+        "first_publication_year": 2025,
         "date_kind": "day",
         "genres": [],
     }
 
-    assert "era:pre_1950" in _book_features(catalog_work_dated_reissue)
-    assert "era:2020_plus" not in _book_features(catalog_work_dated_reissue)
-    assert "era:2020_plus" in _book_features(edition_dated_counterfactual)
-    assert "era:2020_plus" in _book_features(contemporary_no_ol)
+    assert "era:pre_1950" in _book_features(verified_classic_reprint)
+    assert "era:2020_plus" not in _book_features(verified_classic_reprint)
+    assert not any(
+        key.startswith("era:") for key in _book_features(unverified_reprint_only)
+    )
+    assert "era:2020_plus" in _book_features(
+        unverified_reprint_only, legacy_author_keys=True
+    )
+    assert "era:2020_plus" in _book_features(verified_contemporary)
 
     events = []
     for index in range(10):
         events.append({
             **interaction(index + 1, "save", f"Unique contemporary {index}"),
             "release_date": "2025-05-01",
+            "first_publication_year": 2025,
         })
     for index in range(10):
         events.append({
             **interaction(index + 11, "reject", f"Unique classic {index}"),
             "release_date": "1934-01-01",
+            "first_publication_year": 1934,
         })
 
     ranked, diagnostics = personalize_recommendations(
-        [catalog_work_dated_reissue, contemporary_no_ol],
+        [verified_classic_reprint, verified_contemporary],
         events,
         now=NOW,
     )
-    counterfactual_ranked, _ = personalize_recommendations(
-        [edition_dated_counterfactual, contemporary_no_ol],
+    unverified_ranked, _ = personalize_recommendations(
+        [unverified_reprint_only, verified_contemporary],
         events,
         now=NOW,
     )
 
     assert diagnostics["applied"] is True
     by_id = {item["id"]: item for item in ranked}
-    counterfactual_by_id = {item["id"]: item for item in counterfactual_ranked}
+    unverified_by_id = {item["id"]: item for item in unverified_ranked}
     assert [item["id"] for item in ranked] == [402, 401]
     assert by_id[402]["score"] > 50
     assert by_id[401]["score"] < 50
-    assert counterfactual_by_id[401]["score"] > 50
+    assert unverified_by_id[401]["score"] == 50
     assert any("publication era" in text for text in by_id[401]["explanation"])
     assert any("publication era" in text for text in by_id[402]["explanation"])
+    assert not any(
+        "publication era" in text for text in unverified_by_id[401]["explanation"]
+    )
 
 
 def _eager_reference_observations(events, *, now, interaction_vectors=None):

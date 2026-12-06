@@ -238,6 +238,7 @@ from .learning import (
     _validate_identifier,
 )
 from .read_dates import normalized_date_sql, read_day
+from .publication_year_metadata import attach_publication_years
 from .interaction_personalization import (
     load_interaction_events,
     load_cached_candidate_vectors,
@@ -3685,6 +3686,8 @@ def _extract_owned_discovery_seed(
         return None
     if not isinstance(parsed, dict):
         return None
+    if str(parsed.get("surface") or "").strip() == "digest_review":
+        return None
     if "profile_id" in parsed:
         stored_profile = parsed.get("profile_id")
         if (
@@ -4018,15 +4021,19 @@ def _prepare_tracked_recommendations(
         planned_run_id = str(uuid.uuid4())
         run_session_id = effective_session_id
         exploration_scope = f"{profile_id}:{effective_session_id}"
-        exploration_seed = _resolve_exploration_seed(
-            connection,
-            planned_run_id=planned_run_id,
-            offset=offset,
-            ranking_at=ranking_at,
-            profile_id=authenticated_profile_id,
-            session_id=effective_session_id,
-            seed_run_id=seed_run_id,
-            track_impressions=effective_track,
+        exploration_seed = (
+            ""
+            if surface == "digest_review"
+            else _resolve_exploration_seed(
+                connection,
+                planned_run_id=planned_run_id,
+                offset=offset,
+                ranking_at=ranking_at,
+                profile_id=authenticated_profile_id,
+                session_id=effective_session_id,
+                seed_run_id=seed_run_id,
+                track_impressions=effective_track,
+            )
         )
         try:
             # Score the full eligible recommendation pool before pagination so
@@ -4045,8 +4052,6 @@ def _prepare_tracked_recommendations(
                 format_urls=False,
                 candidate_match_keys=candidate_match_keys,
             )
-            if not is_filtered:
-                base_pool = [dict(item) for item in ranked]
             interaction_events = load_interaction_events(connection)
             # The event primary key orders actions; cached vectors are keyed by
             # candidate id. Normalize only the cache inputs so learner event
@@ -4055,6 +4060,23 @@ def _prepare_tracked_recommendations(
                 {**event, "id": event["candidate_id"]}
                 for event in interaction_events
             ]
+            if ranked or cache_events:
+                if connection is not None:
+                    attach_publication_years(connection, [], [*ranked, *cache_events])
+                else:
+                    with connect() as pub_con:
+                        attach_publication_years(
+                            pub_con, [], [*ranked, *cache_events]
+                        )
+                for event, cache_event in zip(interaction_events, cache_events):
+                    event["first_publication_year"] = cache_event.get(
+                        "first_publication_year"
+                    )
+                    event["publication_work_id"] = cache_event.get(
+                        "publication_work_id"
+                    )
+            if not is_filtered:
+                base_pool = [dict(item) for item in ranked]
             cached_vectors = load_cached_candidate_vectors(
                 [*ranked, *cache_events], connection
             )
@@ -4359,6 +4381,12 @@ def _complete_tracked_recommendations(
         # recommendation run or explore the tail.
         return _result(recommendations, "", prepared["has_more"])
 
+    delivery_order = (
+        {int(cid): idx for idx, cid in enumerate(candidate_ids)}
+        if surface == "digest_review" and candidate_ids
+        else None
+    )
+
     def _assemble_fallback_slate(raw_pool: list[dict[str, Any]]):
         fallback_recommended = [
             item for item in raw_pool if item.get("status") == "recommended"
@@ -4380,7 +4408,11 @@ def _complete_tracked_recommendations(
                 for item in fallback_other
                 if _matches_recommendation_filter(item, search=search, genre=genre)
             ]
-        if settings.exploration_enabled and fallback_recommended:
+        if (
+            settings.exploration_enabled
+            and fallback_recommended
+            and surface != "digest_review"
+        ):
             fallback_recommended = epsilon_tail_explore(
                 fallback_recommended,
                 epsilon=settings.exploration_epsilon,
@@ -4401,6 +4433,17 @@ def _complete_tracked_recommendations(
             offset=offset,
             recommended_limit=recommended_limit,
         )
+        if delivery_order is not None:
+            fb_recommendations.sort(
+                key=lambda item: delivery_order.get(
+                    int(item["id"]), len(delivery_order)
+                )
+            )
+            fb_discovery_slice.sort(
+                key=lambda item: delivery_order.get(
+                    int(item["id"]), len(delivery_order)
+                )
+            )
         _format_recommendation_urls(fb_recommendations)
         fb_learning_metadata = {
             "mode": "base_ranker_fallback",
@@ -4536,7 +4579,11 @@ def _complete_tracked_recommendations(
                     item for item in non_recommended
                     if _matches_recommendation_filter(item, search=search, genre=genre)
                 ]
-            if recommended:
+            if surface == "digest_review":
+                discovery_metadata = empty_discovery_slate_diagnostics(
+                    "digest_review" if recommended else "no_recommended_candidates"
+                )
+            elif recommended:
                 diversified, discovery_metadata = diversify_discovery_slate(
                     recommended, cached_vectors
                 )
@@ -4576,6 +4623,17 @@ def _complete_tracked_recommendations(
                 offset=offset,
                 recommended_limit=recommended_limit,
             )
+            if delivery_order is not None:
+                recommendations.sort(
+                    key=lambda item: delivery_order.get(
+                        int(item["id"]), len(delivery_order)
+                    )
+                )
+                discovery_slice.sort(
+                    key=lambda item: delivery_order.get(
+                        int(item["id"]), len(delivery_order)
+                    )
+                )
             _format_recommendation_urls(recommendations)
         except Exception:
             LOGGER.exception(

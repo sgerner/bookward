@@ -373,3 +373,48 @@ def test_mixed_coauthor_identities_skip_saturated_partner_and_reuse_identity_cac
     assert contributor_counts["ab meridian"] == 2
     assert contributor_counts["cd relay"] == 2
     assert all(count <= 2 for count in contributor_counts.values())
+
+
+def test_shared_translator_narrator_or_editor_never_triggers_author_repeat_swaps_for_distinct_authors():
+    shared_secondary_slate = [
+        book(1, "Homer, Emily Wilson (Translator)", 95.0),
+        book(2, "Euripides, Emily Wilson (Translator)", 94.5),
+        book(3, "Sophocles, Emily Wilson (Translator)", 94.0),
+        book(4, "Elena Ferrante, Edoardo Ballerini (Narrator)", 93.5),
+        book(5, "Karl Ove Knausgaard, Edoardo Ballerini (Narrator)", 93.0),
+        book(6, "Jess Walter, Edoardo Ballerini (Narrator)", 92.5),
+        book(7, "Kelly Link, Ellen Datlow (Editor)", 92.0),
+        book(8, "Ted Chiang, Ellen Datlow (Editor)", 91.5),
+        book(9, "Carmen Maria Machado, Ellen Datlow (Editor)", 91.0),
+    ]
+    diversified, diagnostics = diversify_discovery_slate(shared_secondary_slate)
+    assert diagnostics["author_repeat_swaps"] == 0
+    assert diagnostics["similarity_swaps"] == 0
+    assert diagnostics["applied"] is False
+    assert [item["id"] for item in diversified] == [
+        item["id"] for item in shared_secondary_slate
+    ]
+    for item in diversified:
+        assert not any(
+            "Moved up for variety" in line for line in (item.get("explanation") or [])
+        )
+
+    # Works with NO primary author still cap repeats using role-stripped secondary credits,
+    # while legacy_author_keys=True remains intact for archived v1 slate replay.
+    editor_only_anthologies = [
+        book(10, "Ellen Datlow (Editor)", 95.0),
+        book(11, "Ellen Datlow (Editor)", 94.5),
+        book(12, "Ellen Datlow (Editor)", 94.0),
+        book(13, "Gardner Dozois (Editor)", 93.5),
+    ]
+    anthology_diversified, anthology_diag = diversify_discovery_slate(
+        editor_only_anthologies, slate_size=4
+    )
+    assert anthology_diag["author_repeat_swaps"] == 1
+    assert [item["id"] for item in anthology_diversified] == [10, 11, 13, 12]
+
+    _, legacy_diag = diversify_discovery_slate(
+        editor_only_anthologies, slate_size=4, legacy_author_keys=True
+    )
+    assert legacy_diag["policy_version"] == "discovery-slate-v1"
+

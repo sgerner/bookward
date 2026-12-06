@@ -1196,3 +1196,163 @@ def test_overview_decision_archive_summarizes_visible_rows_beyond_the_page(datab
         assert payload["decision_genres"] == [
             f"Archive Genre {idx:02d}" for idx in range(4, 29)
         ]
+
+
+def test_digest_review_preserves_delivery_order_without_variety_notes_and_isolates_discover_seed(
+    database, monkeypatch
+):
+    from afterword_engine.config import settings
+    from afterword_engine.database import connect, rows
+    from afterword_engine.decision_evidence import (
+        load_decision_evidence,
+        verify_decision_evidence_replay,
+    )
+
+    monkeypatch.setattr(settings, "exploration_enabled", True)
+    monkeypatch.setattr(settings, "exploration_epsilon", 0.25)
+    monkeypatch.setattr(settings, "exploration_stable_top_k", 2)
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        pool_ids: list[int] = []
+        # Create 20 candidates; three share "Prolific Digest Author" so Discover would swap #3 for variety.
+        for idx in range(1, 21):
+            is_prolific = idx in {1, 2, 3}
+            cid = _seed_candidate(
+                con,
+                title=f"Digest Sequence {idx:02d}",
+                author="Prolific Digest Author" if is_prolific else f"Distinct Writer {idx:02d}",
+                score=float(100 - idx),
+                genres=[f"Genre {idx:02d}"],
+            )
+            pool_ids.append(cid)
+
+        # Delivery intentionally orders lower-scored pick FIRST and includes all 3 same-author picks.
+        reverse_delivery_ids = [pool_ids[9], pool_ids[2], pool_ids[1], pool_ids[0]]
+        con.execute(
+            "INSERT INTO notification_deliveries("
+            "id,period_key,channel,status,recipient,candidate_ids"
+            ") VALUES(?,?,?,?,?,?)",
+            (
+                "delivery-2026-w41",
+                "2026-W41",
+                "discord",
+                "sent",
+                "webhook",
+                json.dumps(reverse_delivery_ids),
+            ),
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # 1. Establish a Discover session exploration seed on page 1.
+        page1_res = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 8, "offset": 0},
+        )
+        assert page1_res.status_code == 200
+        discover_run_1 = page1_res.json()[0]["recommendation_run_id"]
+        assert discover_run_1
+        discover_meta_1 = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (discover_run_1,))[
+                "metadata"
+            ]
+        )
+        discover_seed = discover_meta_1["exploration_seed"]
+        assert discover_seed == discover_run_1
+
+        # 2. Open Digest Review in the same authenticated browser session.
+        review_res = client.get("/api/digest/review", params={"period": "2026-W41"})
+        assert review_res.status_code == 200
+        review = review_res.json()
+        digest_run_id = review["recommendation_run_id"]
+        assert digest_run_id and digest_run_id != discover_run_1
+
+        # Rendered items strictly preserve delivery_order without "Moved up for variety" notes.
+        assert [item["id"] for item in review["items"]] == reverse_delivery_ids
+        for item in review["items"]:
+            assert not any(
+                "Moved up for variety" in line for line in item["explanation"]
+            )
+
+        # recommendation_impressions ranks 1..N match rendered delivery_order.
+        impressions = rows(
+            "SELECT candidate_id, rank, propensity FROM recommendation_impressions "
+            "WHERE run_id=? ORDER BY rank",
+            (digest_run_id,),
+        )
+        assert [(imp["candidate_id"], imp["rank"]) for imp in impressions] == [
+            (cid, idx) for idx, cid in enumerate(reverse_delivery_ids, start=1)
+        ]
+        assert all(imp["propensity"] == 1.0 for imp in impressions)
+
+        with connect() as con:
+            evidence = load_decision_evidence(con, digest_run_id)
+            assert evidence is not None
+            assert (
+                evidence["decision"]["policy"]["discovery_slate"]["reason"]
+                == "digest_review"
+            )
+            assert verify_decision_evidence_replay(evidence)["matches_archived"] is True
+
+        # 3. Return to Discover page 2: window fallback keeps discover_seed, and explicit
+        # seed_run_id=digest_run_id never supplies a Discover seed.
+        page2_window = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "limit": 8, "offset": 8},
+        )
+        assert page2_window.status_code == 200
+        discover_run_2 = page2_window.json()[0]["recommendation_run_id"]
+        discover_meta_2 = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (discover_run_2,))[
+                "metadata"
+            ]
+        )
+        assert discover_meta_2["exploration_seed"] == discover_seed
+
+        page2_forged = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "limit": 8,
+                "offset": 8,
+                "seed_run_id": digest_run_id,
+            },
+        )
+        assert page2_forged.status_code == 200
+        forged_run = page2_forged.json()[0]["recommendation_run_id"]
+        forged_meta = json.loads(
+            row("SELECT metadata FROM recommendation_runs WHERE id=?", (forged_run,))[
+                "metadata"
+            ]
+        )
+        assert forged_meta["exploration_seed"] != digest_run_id
+
+        # 4. Exposure attribution remains active when acting on a Digest Review card.
+        act_res = client.post(
+            f"/api/recommendations/{reverse_delivery_ids[0]}/feedback",
+            json={
+                "action": "save",
+                "run_id": digest_run_id,
+            },
+        )
+        assert act_res.status_code == 200
+        outcomes = rows(
+            "SELECT i.run_id, i.candidate_id, o.label, o.label_kind "
+            "FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id = o.impression_id "
+            "WHERE i.run_id=? AND i.candidate_id=?",
+            (digest_run_id, reverse_delivery_ids[0]),
+        )
+        assert len(outcomes) == 1
+        assert outcomes[0]["label"] == 1.0
+        assert outcomes[0]["label_kind"] == "explicit_feedback"
+        evidence_outcomes = rows(
+            "SELECT run_id, candidate_id, label, label_kind FROM recommendation_evidence_outcomes "
+            "WHERE run_id=? AND candidate_id=?",
+            (digest_run_id, reverse_delivery_ids[0]),
+        )
+        assert len(evidence_outcomes) == 1
+        assert evidence_outcomes[0]["label"] == 1.0
+        assert evidence_outcomes[0]["label_kind"] == "explicit_feedback"
+
