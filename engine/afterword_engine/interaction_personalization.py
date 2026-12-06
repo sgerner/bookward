@@ -15,13 +15,32 @@ import sqlite3
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
+from contextlib import nullcontext
 from datetime import UTC, date, datetime
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
 from .config import settings
 from .database import rows
+
+
+@lru_cache(maxsize=1)
+def _blas_controller():
+    try:
+        from threadpoolctl import ThreadpoolController
+
+        return ThreadpoolController()
+    except Exception:
+        return None
+
+
+def _single_thread_blas():
+    controller = _blas_controller()
+    if controller is None:
+        return nullcontext()
+    return controller.limit(limits=1, user_api="blas")
 from .embeddings import content_hash, resolve_embedding_target
 from .event_reversals import (
     event_not_undone_feedback_sql,
@@ -31,6 +50,7 @@ from .event_reversals import (
     normalize_event_order_id,
 )
 from .identity import (
+    _clean_author_display,
     _LATIN_FOLD_DICT,
     _PRE_NFKC_LATIN_MAP,
     _folded_author_match_key,
@@ -376,7 +396,7 @@ def _parse_datetime(value: object) -> datetime | None:
     elif isinstance(value, str) and value.strip():
         raw = value.strip()
         try:
-            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(raw)
         except ValueError:
             if len(raw) == 4 and raw.isdigit():
                 year = int(raw)
@@ -441,6 +461,13 @@ def _extract_read_event_metadata(raw_metadata: object) -> tuple[str | None, str 
 
 
 def _is_day_precision_timestamp(raw_occurred: object, time_precision: str | None) -> bool:
+    if (
+        time_precision is None
+        and type(raw_occurred) is str
+        and len(raw_occurred) > 10
+        and raw_occurred[10] in ("T", "t", " ")
+    ):
+        return False
     if isinstance(raw_occurred, str) and _PARTIAL_DATE_RE.match(raw_occurred.strip()):
         return False
     if time_precision in {"year", "month"}:
@@ -481,7 +508,37 @@ def _effective_event_datetime(
 
 
 def _is_undo_compensation(event: Mapping[str, Any]) -> bool:
+    if type(event) is dict:
+        ek = event.get("event_key")
+        if ek and str(ek).startswith("undo-feedback:"):
+            return True
+        src = event.get("source")
+        if src and str(src).strip().casefold() == "ui_undo":
+            return True
+        raw_id = event.get("id")
+        if type(raw_id) is int:
+            return raw_id < 0
+        if raw_id is None or type(raw_id) is bool:
+            return False
+        try:
+            return int(raw_id) < 0
+        except (TypeError, ValueError, OverflowError):
+            return False
     return is_undo_compensation_event(event)
+
+
+def _active_events_readonly(events: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    if type(events) is list:
+        for item in events:
+            if (
+                type(item) is not dict
+                or item.get("undone")
+                or item.get("undone_at")
+                or item.get("event_key")
+            ):
+                return filter_active_interaction_events(events)
+        return events
+    return filter_active_interaction_events(events)
 
 
 def _event_order(
@@ -490,14 +547,22 @@ def _event_order(
     *,
     occurred: datetime | None | object = _UNSET,
 ) -> tuple[float, int, int]:
-    if not isinstance(event, dict):
+    if type(event) is not dict and not isinstance(event, dict):
         event = dict(event)
     if occurred is _UNSET:
         occurred = _effective_event_datetime(event)
     # Stable event ids and input order break timestamp ties. Missing timestamps
     # sort before dated events, allowing a later known action to supersede them.
-    timestamp = occurred.timestamp() if isinstance(occurred, datetime) else float("-inf")
-    event_id = normalize_event_order_id(event.get("id"))
+    timestamp = (
+        occurred.timestamp()
+        if type(occurred) is datetime or isinstance(occurred, datetime)
+        else float("-inf")
+    )
+    raw_id = event.get("id")
+    if type(raw_id) is int:
+        event_id = -raw_id if raw_id < 0 else raw_id
+    else:
+        event_id = normalize_event_order_id(raw_id)
     return timestamp, event_id, input_index
 
 
@@ -604,7 +669,11 @@ def _book_features(
         if len([value for value in keys if value.startswith("subject:")]) >= _MAX_SUBJECTS_PER_CANDIDATE:
             break
 
-    raw_year = item.get("first_publication_year") or item.get("release_date")
+    raw_year = (
+        item.get("first_publication_year") or item.get("release_date")
+        if legacy_author_keys
+        else item.get("first_publication_year")
+    )
     if raw_year is not None:
         match = re.match(r"^(\d{4})", str(raw_year).strip())
         if match:
@@ -645,8 +714,13 @@ def _latest_observations(
 ) -> list[dict[str, Any]]:
     if legacy_author_keys or legacy_v3_policy:
         deduped: dict[str, list[Any]] = {}
-        for input_index, event in enumerate(filter_active_interaction_events(events)):
-            event_type = str(event.get("event_type") or "").casefold()
+        for input_index, event in enumerate(_active_events_readonly(events)):
+            raw_et = event.get("event_type")
+            event_type = (
+                raw_et
+                if type(raw_et) is str and raw_et in _ELIGIBLE_EVENT_TYPES
+                else str(raw_et or "").casefold()
+            )
             if event_type not in _ELIGIBLE_EVENT_TYPES:
                 continue
             identity = book_identity(event.get("title", ""), event.get("author", ""))
@@ -678,8 +752,13 @@ def _latest_observations(
         by_exact: dict[tuple[str, ...], int] = {}
         by_any: dict[tuple[str, ...], int] = {}
         gid_by_exact_raw: dict[tuple[str, str, str], int] = {}
-        for input_index, event in enumerate(filter_active_interaction_events(events)):
-            event_type = str(event.get("event_type") or "").casefold()
+        for input_index, event in enumerate(_active_events_readonly(events)):
+            raw_et = event.get("event_type")
+            event_type = (
+                raw_et
+                if type(raw_et) is str and raw_et in _ELIGIBLE_EVENT_TYPES
+                else str(raw_et or "").casefold()
+            )
             if event_type not in _ELIGIBLE_EVENT_TYPES:
                 continue
             raw_title = event.get("title", "")
@@ -1064,34 +1143,35 @@ def _learn_semantic_adjustments(
     pos_span = 1.0 - pos_floor
     neg_span = 1.0 - neg_floor
     adjustments: dict[int, float] = {}
-    for start in range(0, len(candidate_ids), _SEMANTIC_BATCH_SIZE):
-        batch_slice = candidate_matrix[start : start + _SEMANTIC_BATCH_SIZE]
-        if pos_reference_t is not None:
-            pos_sim = (batch_slice @ pos_reference_t).astype(np.float64)
-            pos_rel = np.maximum(pos_sim - pos_floor, 0.0) / pos_span
-            if mature_semantics:
-                pos_rel *= pos_rel
-            w_pos = pos_rel @ pos_weights
-        else:
-            w_pos = np.zeros(len(batch_slice), dtype=np.float64)
+    with _single_thread_blas():
+        for start in range(0, len(candidate_ids), _SEMANTIC_BATCH_SIZE):
+            batch_slice = candidate_matrix[start : start + _SEMANTIC_BATCH_SIZE]
+            if pos_reference_t is not None:
+                pos_sim = (batch_slice @ pos_reference_t).astype(np.float64)
+                pos_rel = np.maximum(pos_sim - pos_floor, 0.0) / pos_span
+                if mature_semantics:
+                    pos_rel *= pos_rel
+                w_pos = pos_rel @ pos_weights
+            else:
+                w_pos = np.zeros(len(batch_slice), dtype=np.float64)
 
-        if neg_reference_t is not None:
-            neg_sim = (batch_slice @ neg_reference_t).astype(np.float64)
-            neg_rel = np.maximum(neg_sim - neg_floor, 0.0) / neg_span
-            w_neg = neg_rel @ neg_weights
-        else:
-            w_neg = np.zeros(len(batch_slice), dtype=np.float64)
+            if neg_reference_t is not None:
+                neg_sim = (batch_slice @ neg_reference_t).astype(np.float64)
+                neg_rel = np.maximum(neg_sim - neg_floor, 0.0) / neg_span
+                w_neg = neg_rel @ neg_weights
+            else:
+                w_neg = np.zeros(len(batch_slice), dtype=np.float64)
 
-        w_tot = w_pos + w_neg
-        active = w_tot > 0.0
-        if not np.any(active):
-            continue
-        posterior_rate = (w_pos + prior_weight * global_rate) / (w_tot + prior_weight)
-        delta = posterior_rate - global_rate
-        scaled = np.clip(max_adj * (delta / _FEATURE_RATE_SCALE), -max_adj, max_adj)
-        keep = active & (np.abs(scaled) >= 0.05)
-        for offset in np.flatnonzero(keep):
-            adjustments[candidate_ids[start + int(offset)]] = float(scaled[offset])
+            w_tot = w_pos + w_neg
+            active = w_tot > 0.0
+            if not np.any(active):
+                continue
+            posterior_rate = (w_pos + prior_weight * global_rate) / (w_tot + prior_weight)
+            delta = posterior_rate - global_rate
+            scaled = np.clip(max_adj * (delta / _FEATURE_RATE_SCALE), -max_adj, max_adj)
+            keep = active & (np.abs(scaled) >= 0.05)
+            for offset in np.flatnonzero(keep):
+                adjustments[candidate_ids[start + int(offset)]] = float(scaled[offset])
 
     return adjustments, len(vector_observations)
 
@@ -1163,6 +1243,7 @@ def personalize_recommendations(
     candidate_vectors: dict[int, np.ndarray] | None = None,
     legacy_author_keys: bool = False,
     legacy_v3_policy: bool = False,
+    legacy_pre_clamp_delta: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply bounded live score adjustments and return aggregate diagnostics.
 
@@ -1228,28 +1309,49 @@ def personalize_recommendations(
         if not math.isfinite(metadata_confidence):
             metadata_confidence = 0.0
         confidence_scale = max(0.0, min(1.0, metadata_confidence))
-        if abs(semantic_delta * confidence_scale) >= 0.05:
-            semantic_adjusted_count += 1
+        scaled_semantic = semantic_delta * confidence_scale
         delta *= confidence_scale
-        if abs(delta) >= 0.05:
-            try:
-                base_score = float(item.get("score") or 0.0)
-            except (TypeError, ValueError):
-                base_score = 0.0
-            item["score"] = round(max(0.0, min(100.0, base_score + delta)), 1)
+        try:
+            base_score = float(item.get("score") or 0.0)
+        except (TypeError, ValueError):
+            base_score = 0.0
+        if not math.isfinite(base_score):
+            base_score = 0.0
+        new_score = round(max(0.0, min(100.0, base_score + delta)), 1)
+        if legacy_pre_clamp_delta:
+            if abs(scaled_semantic) >= 0.05:
+                semantic_adjusted_count += 1
+            effective_delta = delta
+            meaningful_movement = abs(delta) >= 0.05
+        else:
+            clamped_base = round(max(0.0, min(100.0, base_score)), 1)
+            effective_delta = round(new_score - clamped_base, 1)
+            meaningful_movement = abs(effective_delta) >= 0.05
+            if meaningful_movement and abs(scaled_semantic) >= 0.05:
+                semantic_new_score = round(
+                    max(0.0, min(100.0, base_score + scaled_semantic)), 1
+                )
+                if abs(round(semantic_new_score - clamped_base, 1)) >= 0.05:
+                    semantic_adjusted_count += 1
+        if meaningful_movement:
+            item["score"] = new_score
             explanation = item.get("explanation")
             if not isinstance(explanation, list):
                 explanation = []
             message = (
                 "Raised using books you shortlisted, added to Librarr, or rated highly"
-                if delta > 0
+                if effective_delta > 0
                 else "Lowered using books you rejected or rated poorly"
             )
             # Name a contributing feature only when its learned effect agrees
             # with the actual movement; semantic-only changes retain the
             # general explanation rather than inventing a seed-book match.
             contributing = sorted(
-                (feature for feature in feature_keys if effects.get(feature, 0.0) * delta > 0),
+                (
+                    feature
+                    for feature in feature_keys
+                    if effects.get(feature, 0.0) * effective_delta > 0
+                ),
                 key=lambda feature: (-abs(effects[feature]), feature),
             )
             if contributing:
@@ -1260,12 +1362,12 @@ def personalize_recommendations(
                     else:
                         author_key = feature.removeprefix("author:")
                         author_labels = book_row_author_display_map(item)
-                        if author_key not in author_labels:
-                            for raw_k, label in list(author_labels.items()):
-                                folded_k = _folded_author_match_key(raw_k)
-                                if folded_k:
-                                    author_labels.setdefault(folded_k, label)
-                        author_label = author_labels.get(author_key) or author_key
+                        for raw_k, label in list(author_labels.items()):
+                            folded_k = _folded_author_match_key(raw_k)
+                            if folded_k:
+                                author_labels.setdefault(folded_k, label)
+                        raw_label = author_labels.get(author_key) or author_key
+                        author_label = _clean_author_display(raw_label) or author_key
                         detail = f"author {author_label}"
                 elif feature.startswith("era:"):
                     detail = "publication era"
@@ -1286,11 +1388,11 @@ def personalize_recommendations(
                 item["explanation"] = _insert_personalization_explanation(
                     explanation,
                     message,
-                    positive=delta > 0,
+                    positive=effective_delta > 0,
                     legacy_append=legacy_author_keys,
                 )
             adjusted_count += 1
-            max_movement = max(max_movement, abs(delta))
+            max_movement = max(max_movement, abs(effective_delta))
         adjusted.append(item)
 
     recommended = [item for item in adjusted if item.get("status") == "recommended"]

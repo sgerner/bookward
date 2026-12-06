@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from contextlib import contextmanager
 from difflib import SequenceMatcher
 import hashlib
 import json
@@ -38,6 +39,7 @@ from .covers import (
     _CATALOG_PROVIDER_FAILURE_STATUSES,
     _bounded_source_payload,
     _catalog_genres,
+    _classify_catalog_http_error,
     _clean_metadata_text,
     _field_provenance,
     _isbn_identifier_evidence,
@@ -52,33 +54,35 @@ from .covers import (
     safe_cover_url,
 )
 from .database import (
+    _verify_active_write_context,
+    _CANDIDATE_SOURCE_PRIORITY_ORDER,
     connect,
+    fenced_async,
     persist_metadata_field_provenance,
     private_setting,
+    recompute_candidate_sources,
     row,
     rows,
     transaction,
     upsert_settings,
+    verify_connection_restore_fence,
+    verify_restore_fence,
 )
 from .event_reversals import event_not_undone_feedback_sql, feedback_active_sql
 from .http_bounds import JSON_CONTENT_TYPES, stream_response_async
 from .identity import (
-    AsymmetricIdentityLookup,
     ReadIdentityIndex,
     WorkIdentityIndex,
     _AUTHOR_SUFFIXES,
     _OPEN_LIBRARY_EDITION,
     _SERIES_NUMBER,
     _folded_author_match_key,
+    _raw_isbn_disqualified,
     _title_for_catalog_query,
     _title_without_format_suffix,
     book_author_identity_key,
-    book_identity,
-    book_identity_match_index,
     book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
-    book_row_identity_match_keys,
-    book_rows_match_asymmetrically,
     canonical_part,
     fold_latin_part,
     normalize_key,
@@ -86,13 +90,27 @@ from .identity import (
 )
 import sqlite3
 from .isbn import canonical_isbn, isbn_parts, isbn_parts_from_source
-from .jobs import current_job_stop_requested, update_job_progress
+from .jobs import (
+    QUALITY_RECOVERY_MANUAL_KEY,
+    QUALITY_RETRY_QUARANTINED_BEFORE_KEY,
+    active_job_claim,
+    current_job_stop_requested,
+    fenced_write_transaction,
+    run_fenced_write_stage,
+    update_job_progress,
+    verify_active_job_claim,
+)
+from .security import safe_error_message
 from .subjects import extract_series_subjects
 from .tenancy import profile_database_path
 
 
+_DEFAULT_PRIVATE_SETTING = private_setting
+_DEDUPE_YIELD_INTERVAL = 32
+
+
 LOGGER = logging.getLogger(__name__)
-QUALITY_VERSION = "candidate-quality-v6"
+QUALITY_VERSION = "candidate-quality-v7"
 _NON_CATALOG_PROVIDERS = frozenset({"source", "penguinrandomhouse"})
 _POLLUTION_FLAGS = frozenset(
     {
@@ -106,23 +124,6 @@ DYNAMIC_OVERLAP_FLAGS = frozenset(
         "read_overlap",
         "shortlisted_overlap",
         "duplicate_identity",
-    }
-)
-_DISQUALIFYING_DECISION_FLAGS = frozenset(
-    {
-        "missing_title",
-        "noise_title",
-        "missing_author",
-        "unknown_author",
-        "title_equals_author",
-        "title_contains_url",
-        "empty_title_tokens",
-        "invalid_source_url",
-        "corrupt_isbn",
-        "identifier_mismatch",
-        "catalog_unmatched",
-        "catalog_match_ambiguous",
-        *_POLLUTION_FLAGS,
     }
 )
 
@@ -809,6 +810,16 @@ def local_flags(candidate: dict[str, Any]) -> list[str]:
     source_url = str(candidate.get("source_url") or "").strip()
     if source_url and not source_url.startswith(("https://", "http://", "association://")):
         flags.append("invalid_source_url")
+    for field in ("isbn13", "isbn10", "isbn"):
+        raw_value = candidate.get(field)
+        if isinstance(raw_value, (list, tuple, set)):
+            non_empty_values = [item for item in raw_value if str(item or "").strip()]
+            if non_empty_values and not any(isbn_parts(non_empty_values)):
+                flags.append("corrupt_isbn")
+                break
+        elif str(raw_value or "").strip() and not any(isbn_parts(raw_value)):
+            flags.append("corrupt_isbn")
+            break
     return sorted(set(flags))
 
 
@@ -986,8 +997,11 @@ async def _fetch_catalog_json(
         )
         fetch_trace["http_status"] = response.status_code
         if response.is_error:
+            classified = _classify_catalog_http_error(response)
             fetch_trace["status"] = (
-                "rate_limited" if response.status_code in rate_limit_statuses else "http_error"
+                "rate_limited"
+                if classified == "rate_limited" or response.status_code in rate_limit_statuses
+                else classified
             )
             return None
         try:
@@ -1083,7 +1097,7 @@ async def _open_library_match(
         params=params,
         trace=trace,
         request=_openlibrary_request,
-        rate_limit_statuses=frozenset(),
+        rate_limit_statuses={429},
     )
     if fetched is None:
         return None
@@ -1105,6 +1119,8 @@ async def _open_library_match(
         catalog_author = ", ".join(str(value) for value in authors if value)
         catalog_title = str(doc.get("title") or "")
         if not catalog_language_allowed(title, doc.get("language")):
+            if isbn:
+                mismatched_identifiers += 1
             if pollution_flags is not None and _catalog_item_targets_work(
                 title, author, catalog_title, catalog_author, isbn_matched=bool(isbn)
             ):
@@ -1112,6 +1128,8 @@ async def _open_library_match(
             continue
         doc_evidence, doc_verified = _isbn_identifier_evidence(target_isbn, raw_identifiers)
         if not doc_verified and catalog_derivative_subjects_conflict(title, doc.get("subject")):
+            if isbn:
+                mismatched_identifiers += 1
             if pollution_flags is not None and _catalog_item_targets_work(
                 title, author, catalog_title, catalog_author, isbn_matched=bool(isbn)
             ):
@@ -1248,6 +1266,8 @@ async def _google_books_match(
             mismatched_identifiers += 1
             continue
         if not catalog_language_allowed(title, info.get("language")):
+            if isbn:
+                mismatched_identifiers += 1
             if pollution_flags is not None and _catalog_item_targets_work(
                 title, author, catalog_title, catalog_author, isbn_matched=bool(isbn)
             ):
@@ -1255,6 +1275,8 @@ async def _google_books_match(
             continue
         doc_evidence, doc_verified = _isbn_identifier_evidence(target_isbn, identifiers)
         if not doc_verified and catalog_derivative_subjects_conflict(title, info.get("categories")):
+            if isbn:
+                mismatched_identifiers += 1
             if pollution_flags is not None and _catalog_item_targets_work(
                 title, author, catalog_title, catalog_author, isbn_matched=bool(isbn)
             ):
@@ -1454,6 +1476,27 @@ async def _apple_books_match(
     )
 
 
+_RATE_LIMIT_PROBE_GATES: OrderedDict[
+    int, tuple[set[str], dict[str, asyncio.Lock], set[str]]
+] = OrderedDict()
+
+
+def _rate_limit_probe_state(
+    rate_limited_providers: set[str],
+) -> tuple[dict[str, asyncio.Lock], set[str]]:
+    key = id(rate_limited_providers)
+    existing = _RATE_LIMIT_PROBE_GATES.get(key)
+    if existing is not None and existing[0] is rate_limited_providers:
+        _RATE_LIMIT_PROBE_GATES.move_to_end(key)
+        return existing[1], existing[2]
+    locks: dict[str, asyncio.Lock] = {}
+    probed: set[str] = set()
+    _RATE_LIMIT_PROBE_GATES[key] = (rate_limited_providers, locks, probed)
+    while len(_RATE_LIMIT_PROBE_GATES) > 64:
+        _RATE_LIMIT_PROBE_GATES.popitem(last=False)
+    return locks, probed
+
+
 async def resolve_catalog_match(
     title: str,
     author: str,
@@ -1515,8 +1558,9 @@ async def resolve_catalog_match(
             author_override: str | None = None,
         ):
             provider_name = "openlibrary" if lookup_provider is _open_library_match else "google_books"
-            if rate_limited_providers is not None and provider_name in rate_limited_providers:
-                return None, [
+
+            def _skipped_trace() -> list[dict[str, Any]]:
+                return [
                     {
                         "provider": provider_name,
                         "fetched_at": _utc_now(),
@@ -1526,25 +1570,45 @@ async def resolve_catalog_match(
                         "skipped": True,
                     }
                 ]
-            kwargs: dict[str, Any] = (
-                {"google_books_api_key": google_books_api_key}
-                if lookup_provider is _google_books_match
-                else {}
-            )
-            if query_isbn and not isbn_arg:
-                kwargs["expected_isbn"] = query_isbn
-            provider_traces: list[dict[str, Any]] = []
-            result = await lookup_provider(
-                title,
-                author if author_override is None else author_override,
-                client,
-                isbn=isbn_arg,
-                trace=provider_traces,
-                pollution_flags=detected_pollution,
-                **kwargs,
-            )
-            _record_rate_limits(provider_traces)
-            return result, provider_traces
+
+            if rate_limited_providers is not None and provider_name in rate_limited_providers:
+                return None, _skipped_trace()
+
+            async def _run_provider():
+                kwargs: dict[str, Any] = (
+                    {"google_books_api_key": google_books_api_key}
+                    if lookup_provider is _google_books_match
+                    else {}
+                )
+                if query_isbn and not isbn_arg:
+                    kwargs["expected_isbn"] = query_isbn
+                provider_traces: list[dict[str, Any]] = []
+                result = await lookup_provider(
+                    title,
+                    author if author_override is None else author_override,
+                    client,
+                    isbn=isbn_arg,
+                    trace=provider_traces,
+                    pollution_flags=detected_pollution,
+                    **kwargs,
+                )
+                _record_rate_limits(provider_traces)
+                return result, provider_traces
+
+            if rate_limited_providers is not None:
+                probe_locks, probed_providers = _rate_limit_probe_state(rate_limited_providers)
+                if provider_name not in probed_providers:
+                    probe_lock = probe_locks.setdefault(provider_name, asyncio.Lock())
+                    async with probe_lock:
+                        if provider_name in rate_limited_providers:
+                            return None, _skipped_trace()
+                        if provider_name not in probed_providers:
+                            result, provider_traces = await _run_provider()
+                            probed_providers.add(provider_name)
+                            return result, provider_traces
+                if provider_name in rate_limited_providers:
+                    return None, _skipped_trace()
+            return await _run_provider()
 
         if query_isbn:
             # Query both providers concurrently so a strong identity record with
@@ -1582,12 +1646,22 @@ async def resolve_catalog_match(
                 and any(value.get("release_date") for value in values)
             )
 
-        if not _is_unknown_or_missing_author(effective_author) and (
+        accepted_stage1 = [value for value in matches if accepted(value)]
+        run_full_stage2 = (
             not query_isbn
+            or not accepted_stage1
             or (
-                not has_full_field_coverage([value for value in matches if accepted(value)])
+                not has_full_field_coverage(accepted_stage1)
                 and not existing_fields_complete
             )
+        )
+        google_only_stage1 = bool(
+            query_isbn
+            and accepted_stage1
+            and all(value.get("provider") == "google_books" for value in accepted_stage1)
+        )
+        if not _is_unknown_or_missing_author(effective_author) and (
+            run_full_stage2 or google_only_stage1
         ):
             unavailable_providers = {
                 str(trace.get("provider") or "")
@@ -1595,9 +1669,14 @@ async def resolve_catalog_match(
                 if trace.get("query_kind") == "isbn"
                 and trace.get("status") in _CATALOG_PROVIDER_FAILURE_STATUSES
             }
+            candidate_stage2_providers = (
+                (_open_library_match, _google_books_match)
+                if run_full_stage2
+                else (_open_library_match,)
+            )
             stage2_providers = [
                 lookup_provider
-                for lookup_provider in (_open_library_match, _google_books_match)
+                for lookup_provider in candidate_stage2_providers
                 if not (
                     query_isbn
                     and ("openlibrary" if lookup_provider is _open_library_match else "google_books")
@@ -1624,20 +1703,8 @@ async def resolve_catalog_match(
         if (
             not _is_unknown_or_missing_author(effective_author)
             and not any(accepted(value) for value in matches)
-            and (not query_isbn or primary_unavailable)
         ):
-            if rate_limited_providers is not None and "apple_books" in rate_limited_providers:
-                fetch_trace.append(
-                    {
-                        "provider": "apple_books",
-                        "fetched_at": _utc_now(),
-                        "query_kind": "title_author_ebook",
-                        "status": "rate_limited",
-                        "http_status": 429,
-                        "skipped": True,
-                    }
-                )
-            else:
+            async def _run_apple_fallback() -> None:
                 apple_match = await _apple_books_match(
                     title,
                     effective_author,
@@ -1669,6 +1736,41 @@ async def resolve_catalog_match(
                     _record_rate_limits()
                     if audio_match:
                         matches.append(audio_match)
+
+            def _append_skipped_apple_trace() -> None:
+                fetch_trace.append(
+                    {
+                        "provider": "apple_books",
+                        "fetched_at": _utc_now(),
+                        "query_kind": "title_author_ebook",
+                        "status": "rate_limited",
+                        "http_status": 429,
+                        "skipped": True,
+                    }
+                )
+
+            if rate_limited_providers is not None and "apple_books" in rate_limited_providers:
+                _append_skipped_apple_trace()
+            elif rate_limited_providers is not None:
+                probe_locks, probed_providers = _rate_limit_probe_state(rate_limited_providers)
+                ran_under_probe = False
+                if "apple_books" not in probed_providers:
+                    apple_lock = probe_locks.setdefault("apple_books", asyncio.Lock())
+                    async with apple_lock:
+                        if "apple_books" in rate_limited_providers:
+                            _append_skipped_apple_trace()
+                            ran_under_probe = True
+                        elif "apple_books" not in probed_providers:
+                            await _run_apple_fallback()
+                            probed_providers.add("apple_books")
+                            ran_under_probe = True
+                if not ran_under_probe:
+                    if "apple_books" in rate_limited_providers:
+                        _append_skipped_apple_trace()
+                    else:
+                        await _run_apple_fallback()
+            else:
+                await _run_apple_fallback()
 
         provider_unavailable = any(
             trace.get("status") in _CATALOG_PROVIDER_FAILURE_STATUSES
@@ -1773,13 +1875,25 @@ async def resolve_catalog_match(
             ),
         )
         has_isbn_verified = bool(
-            query_isbn and any(record.get("identifier_verified") for record in metadata_records)
+            query_isbn
+            and any(
+                record.get("identifier_verified") or record.get("isbn_verified")
+                for record in metadata_records
+            )
+        )
+        has_openlibrary_isbn_verified = bool(
+            query_isbn
+            and any(
+                record.get("provider") == "openlibrary"
+                and (record.get("identifier_verified") or record.get("isbn_verified"))
+                for record in metadata_records
+            )
         )
         openlibrary_records = [
             record
             for record in verified_records
             if record.get("provider") == "openlibrary"
-            and not (has_isbn_verified and record.get("identifier_evidence") == "mismatch")
+            and not (has_openlibrary_isbn_verified and record.get("identifier_evidence") == "mismatch")
             and book_openlibrary_work_id(
                 {
                     "openlibrary_work_id": record.get("openlibrary_work_id")
@@ -1791,7 +1905,8 @@ async def resolve_catalog_match(
         best_openlibrary_record = max(
             openlibrary_records,
             key=lambda record: (
-                bool(record.get("isbn_verified")),
+                bool(record.get("isbn_verified") or record.get("identifier_verified")),
+                record.get("identifier_evidence") != "mismatch",
                 record.get("quality_score", 0),
                 record.get("release_date_source_field") in {"first_publish_year", "first_publish_date"},
             ),
@@ -1809,8 +1924,15 @@ async def resolve_catalog_match(
             else ""
         )
         verified_isbn_record = max(
-            (record for record in verified_records if record.get("isbn_verified")),
-            key=lambda record: record.get("quality_score", 0),
+            (
+                record
+                for record in verified_records
+                if record.get("isbn_verified") or record.get("identifier_verified")
+            ),
+            key=lambda record: (
+                bool(record.get("isbn_verified")),
+                record.get("quality_score", 0),
+            ),
             default=None,
         )
         if verified_isbn_record is not None:
@@ -1821,14 +1943,30 @@ async def resolve_catalog_match(
                 verified_isbn_record.get("isbn10", ""),
             )
             isbn_verified = True
+            identifier_mismatch = False
         else:
             resolved_isbn13, resolved_isbn10 = isbn_parts(
-                source_isbn13,
-                source_isbn10,
                 identity_record.get("isbn13", ""),
                 identity_record.get("isbn10", ""),
             )
-            isbn_verified = bool(source_isbn13 or source_isbn10)
+            isbn_verified = False
+            stage1_contradicted = any(
+                not accepted(record)
+                and (record.get("isbn_verified") or record.get("identifier_verified"))
+                for record in records
+            ) or any(
+                trace.get("query_kind") == "isbn"
+                and (
+                    trace.get("status") == "matched"
+                    or trace.get("identifier_evidence") == "mismatch"
+                    or int(trace.get("mismatched_identifier_count") or 0) > 0
+                )
+                for trace in fetch_trace
+            )
+            identifier_mismatch = bool(
+                query_isbn
+                and stage1_contradicted
+            )
         description_records = [record for record in metadata_records if record.get("description")]
         description_record = max(
             description_records,
@@ -1896,7 +2034,14 @@ async def resolve_catalog_match(
             record
             for record in metadata_records
             if record.get("release_date")
-            and not (has_isbn_verified and record.get("identifier_evidence") == "mismatch")
+            and (
+                not (has_isbn_verified and record.get("identifier_evidence") == "mismatch")
+                or (
+                    record is best_openlibrary_record
+                    and record.get("release_date_source_field")
+                    in {"first_publish_date", "first_publish_year"}
+                )
+            )
         )
         date_record = max(
             eligible_date_records,
@@ -1921,6 +2066,7 @@ async def resolve_catalog_match(
             "isbn13": resolved_isbn13,
             "isbn10": resolved_isbn10,
             "isbn_verified": isbn_verified,
+            "identifier_mismatch": identifier_mismatch,
             "description": description,
             "description_kind": description_record.get("description_kind", "") if description_record else "",
             "description_source_field": description_record.get("description_source_field", "") if description_record else "",
@@ -2030,6 +2176,34 @@ def _publication_date_kind(value: object) -> str:
     return str(kind or "")
 
 
+def _candidate_enabled_source_urls(candidate: Mapping[str, Any]) -> tuple[str, ...]:
+    preloaded = candidate.get("_enabled_source_urls")
+    if isinstance(preloaded, Iterable) and not isinstance(preloaded, (str, bytes)):
+        urls = [str(url).strip() for url in preloaded if str(url).strip()]
+    else:
+        urls = []
+        raw_id = candidate.get("id")
+        if raw_id is not None:
+            try:
+                for record in rows(
+                    "SELECT cs.source_url FROM candidate_sources cs "
+                    "JOIN sources s ON s.id = cs.source_id "
+                    "WHERE cs.candidate_id = ? AND s.enabled = 1 AND cs.source_url != '' "
+                    f"ORDER BY {_CANDIDATE_SOURCE_PRIORITY_ORDER}",
+                    (int(raw_id),),
+                ):
+                    url = str(record.get("source_url") or "").strip()
+                    if url and url not in urls:
+                        urls.append(url)
+            except sqlite3.OperationalError:
+                pass
+    if bool(candidate.get("source_enabled", 1)):
+        primary = str(candidate.get("source_url") or "").strip()
+        if primary and primary not in urls:
+            urls.insert(0, primary)
+    return tuple(urls)
+
+
 async def _audit_one(
     candidate: dict[str, Any],
     client: httpx.AsyncClient,
@@ -2038,17 +2212,32 @@ async def _audit_one(
     rate_limited_providers: set[str] | None = None,
 ):
     flags = local_flags(candidate)
+    enabled_source_urls = _candidate_enabled_source_urls(candidate)
+    primary_source_url = str(candidate.get("source_url") or "")
+    isbn_urls = list(
+        dict.fromkeys(
+            url for url in (primary_source_url, *enabled_source_urls) if url
+        )
+    )
     source_isbn13, source_isbn10 = isbn_parts_from_source(
         [candidate.get("isbn13"), candidate.get("isbn10"), candidate.get("isbn")],
-        candidate.get("source_url", ""),
+        isbn_urls[0] if isbn_urls else "",
     )
-    source_work_id = book_openlibrary_work_id(
-        {"source_url": candidate.get("source_url", "")}
-    )
+    if not (source_isbn13 or source_isbn10):
+        for extra_url in isbn_urls[1:]:
+            source_isbn13, source_isbn10 = isbn_parts_from_source((), extra_url)
+            if source_isbn13 or source_isbn10:
+                break
+    source_work_id = book_openlibrary_work_id(candidate)
+    if not source_work_id:
+        for extra_url in isbn_urls:
+            source_work_id = book_openlibrary_work_id({"source_url": extra_url})
+            if source_work_id:
+                break
     source_identifiers = {
         "isbn13": source_isbn13,
         "isbn10": source_isbn10,
-        "isbn_verified": int(bool(source_isbn13 or source_isbn10)),
+        "isbn_verified": 0,
         "openlibrary_work_id": source_work_id,
     }
     author_defect = "missing_author" in flags or "unknown_author" in flags
@@ -2139,16 +2328,41 @@ async def _audit_one(
             accepted_flags.append("catalog_provider_unavailable")
             if provider_rate_limited:
                 accepted_flags.append("catalog_provider_rate_limited")
+        is_mismatch = bool(match.get("identifier_mismatch"))
+        if is_mismatch:
+            accepted_flags.append("identifier_mismatch")
+        match_isbn13 = str(match.get("isbn13") or "")
         match_isbn10 = str(match.get("isbn10") or "")
-        final_isbn13 = source_isbn13 or str(match.get("isbn13") or "")
-        final_isbn10 = source_isbn10 or (
-            match_isbn10
-            if match_isbn10 and (not final_isbn13 or canonical_isbn(match_isbn10) == final_isbn13)
-            else ""
-        )
-        isbn_verified = int(
-            bool(source_isbn13 or source_isbn10 or match.get("isbn_verified"))
-        )
+        if match.get("isbn_verified"):
+            final_isbn13 = source_isbn13 or match_isbn13
+            final_isbn10 = source_isbn10 or (
+                match_isbn10
+                if match_isbn10 and (not final_isbn13 or canonical_isbn(match_isbn10) == final_isbn13)
+                else ""
+            )
+            isbn_verified = 1
+        elif is_mismatch:
+            final_isbn13 = match_isbn13
+            final_isbn10 = (
+                match_isbn10
+                if match_isbn10 and (not final_isbn13 or canonical_isbn(match_isbn10) == final_isbn13)
+                else ""
+            )
+            isbn_verified = 0
+        else:
+            final_isbn13 = source_isbn13 or match_isbn13
+            valid_match_isbn10 = (
+                match_isbn10
+                if match_isbn10 and (not final_isbn13 or canonical_isbn(match_isbn10) == final_isbn13)
+                else ""
+            )
+            valid_source_isbn10 = (
+                source_isbn10
+                if source_isbn10 and (not final_isbn13 or canonical_isbn(source_isbn10) == final_isbn13)
+                else ""
+            )
+            final_isbn10 = valid_match_isbn10 or valid_source_isbn10
+            isbn_verified = 0
         openlibrary_work_id = str(match.get("openlibrary_work_id") or "") or source_work_id
         return {
             "candidate_id": int(candidate["id"]),
@@ -2272,27 +2486,28 @@ async def _audit_one(
                     or candidate.get("work_id")
                     or ""
                 ).strip(),
-                "openlibrary_work_id": book_openlibrary_work_id(
-                    {
-                        "openlibrary_work_id": candidate.get("_existing_openlibrary_work_id")
-                        or candidate.get("openlibrary_work_id")
-                        or "",
-                        "quality_provider": existing_provider,
-                        "quality_work_id": candidate.get("_existing_work_id")
-                        or candidate.get("work_id")
-                        or "",
-                        "source_url": candidate.get("source_url", ""),
-                    }
+                "openlibrary_work_id": (
+                    book_openlibrary_work_id(
+                        {
+                            "openlibrary_work_id": candidate.get("_existing_openlibrary_work_id")
+                            or candidate.get("openlibrary_work_id")
+                            or "",
+                            "quality_provider": existing_provider,
+                            "quality_work_id": candidate.get("_existing_work_id")
+                            or candidate.get("work_id")
+                            or "",
+                            "source_url": candidate.get("source_url", ""),
+                        }
+                    )
+                    or source_work_id
                 ),
-                "isbn13": source_isbn13
-                or str(candidate.get("_existing_quality_isbn13") or "").strip(),
-                "isbn10": source_isbn10
-                or str(candidate.get("_existing_quality_isbn10") or "").strip(),
+                "isbn13": str(candidate.get("_existing_quality_isbn13") or "").strip()
+                or ("" if "identifier_mismatch" in preserved_flags else source_isbn13),
+                "isbn10": str(candidate.get("_existing_quality_isbn10") or "").strip()
+                or ("" if "identifier_mismatch" in preserved_flags else source_isbn10),
                 "isbn_verified": int(
                     bool(
-                        source_isbn13
-                        or source_isbn10
-                        or candidate.get("_existing_isbn_verified")
+                        candidate.get("_existing_isbn_verified")
                         or candidate.get("isbn_verified")
                     )
                 ),
@@ -2358,6 +2573,36 @@ def _candidate_fields_complete(candidate: dict[str, Any]) -> bool:
             genres = [genres] if genres.strip() else []
     genres = _catalog_genres(genres, limit=METADATA_GENRE_LIMIT)
     cover_url = str(candidate.get("cover_url") or "")
+    source_is_enabled = bool(candidate.get("source_enabled", 1))
+    enabled_source_urls = _candidate_enabled_source_urls(candidate)
+    preloaded_feeds = candidate.get("_enabled_feed_urls")
+    enabled_feed_urls = [
+        str(url).strip()
+        for url in (
+            preloaded_feeds
+            if isinstance(preloaded_feeds, Iterable)
+            and not isinstance(preloaded_feeds, (str, bytes))
+            else ()
+        )
+        if str(url).strip()
+    ]
+    if source_is_enabled and candidate.get("source_root"):
+        root_url = str(candidate["source_root"]).strip()
+        if root_url and root_url not in enabled_feed_urls:
+            enabled_feed_urls.insert(0, root_url)
+    primary_cover_source = (
+        str(candidate.get("source_url") or "") if source_is_enabled else ""
+    )
+    allowed_sources: str | tuple[str, ...] = (
+        tuple(dict.fromkeys(url for url in (primary_cover_source, *enabled_source_urls) if url))
+        if enabled_source_urls
+        else primary_cover_source
+    )
+    allowed_feeds: str | tuple[str, ...] = (
+        enabled_feed_urls[0]
+        if len(enabled_feed_urls) == 1
+        else tuple(enabled_feed_urls)
+    )
     return bool(
         _clean_metadata_text(candidate.get("description"))
         and genres
@@ -2366,8 +2611,8 @@ def _candidate_fields_complete(candidate: dict[str, Any]) -> bool:
         and not is_weak_cover_url(cover_url)
         and safe_cover_url(
             cover_url,
-            str(candidate.get("source_url") or ""),
-            str(candidate.get("source_root") or ""),
+            allowed_sources,
+            allowed_feeds,
         )
     )
 
@@ -2399,6 +2644,15 @@ def _attach_catalog_provenance_flags(
         with connect() as shared_con:
             return _attach_catalog_provenance_flags(candidates, con=shared_con)
     catalog_ids: set[int] = set()
+    enabled_source_urls_by_id: dict[int, list[str]] = {}
+    enabled_feed_urls_by_id: dict[int, list[str]] = {}
+    has_cs = (
+        _query_row(
+            con,
+            "SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='candidate_sources'",
+        )
+        is not None
+    )
     candidate_ids = [int(item["id"]) for item in candidates]
     for start in range(0, len(candidate_ids), 400):
         batch = candidate_ids[start : start + 400]
@@ -2411,8 +2665,32 @@ def _attach_catalog_provenance_flags(
             tuple(batch),
         ):
             catalog_ids.add(int(item["entity_id"]))
+        if has_cs:
+            for cs_row in _query_rows(
+                con,
+                "SELECT cs.candidate_id, cs.source_url, s.url AS feed_url "
+                "FROM candidate_sources cs "
+                "JOIN sources s ON s.id = cs.source_id "
+                f"WHERE cs.candidate_id IN ({placeholders}) AND s.enabled = 1 "
+                f"ORDER BY cs.candidate_id ASC, {_CANDIDATE_SOURCE_PRIORITY_ORDER}",
+                tuple(batch),
+            ):
+                cid = int(cs_row["candidate_id"])
+                src_url = str(cs_row.get("source_url") or "").strip()
+                feed_url = str(cs_row.get("feed_url") or "").strip()
+                if src_url:
+                    src_bucket = enabled_source_urls_by_id.setdefault(cid, [])
+                    if src_url not in src_bucket:
+                        src_bucket.append(src_url)
+                if feed_url:
+                    feed_bucket = enabled_feed_urls_by_id.setdefault(cid, [])
+                    if feed_url not in feed_bucket:
+                        feed_bucket.append(feed_url)
     for candidate in candidates:
-        candidate["_has_catalog_provenance"] = int(candidate["id"]) in catalog_ids
+        cid = int(candidate["id"])
+        candidate["_has_catalog_provenance"] = cid in catalog_ids
+        candidate["_enabled_source_urls"] = tuple(enabled_source_urls_by_id.get(cid, ()))
+        candidate["_enabled_feed_urls"] = tuple(enabled_feed_urls_by_id.get(cid, ()))
     return candidates
 
 
@@ -2443,7 +2721,7 @@ def candidate_quality_audit_eligibility(
         "OR (q.quality_status IN ('accepted','quarantine') "
         "AND COALESCE(q.audit_version,'')!=? "
         "AND ("
-        "(COALESCE(q.audit_version,'')!='candidate-quality-v5' "
+        "(COALESCE(q.audit_version,'') NOT IN ('candidate-quality-v5','candidate-quality-v6') "
         "AND (COALESCE(c.isbn13,'')!='' OR COALESCE(c.isbn10,'')!='' "
         "OR COALESCE(q.isbn13,'')!='' OR COALESCE(q.isbn10,'')!='' "
         "OR LOWER(COALESCE(c.source_url,'')) LIKE '%amazon.%' "
@@ -2461,11 +2739,13 @@ def candidate_quality_audit_eligibility(
         "COALESCE(q.provider,'')!='' OR COALESCE(q.metadata_provider,'')!='' "
         "OR EXISTS(SELECT 1 FROM metadata_field_provenance mfp "
         "WHERE mfp.entity_type='candidate' AND mfp.entity_id=c.id "
-        "AND mfp.provider NOT IN ('source','penguinrandomhouse')))))))) "
+        "AND mfp.provider NOT IN ('source','penguinrandomhouse')))))) "
+        "OR (COALESCE(q.audit_version,'')='candidate-quality-v6' "
+        "AND COALESCE(q.isbn_verified,0)=1))) "
         "OR (q.quality_status IN ('accepted','quarantine') "
         "AND (q.flags_json LIKE '%catalog_provider_unavailable%' "
         "OR (q.quality_status='accepted' AND q.flags_json LIKE '%catalog_primary_unavailable%')) "
-        "AND julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?)) "
+        "AND (q.audited_at IS NULL OR julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?))) "
         "OR (q.quality_status='accepted' AND q.provider='apple_books' "
         "AND COALESCE(q.work_id,'')='' AND COALESCE(q.provider_id,'')!='' "
         "AND (q.audited_at IS NULL OR julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?))) "
@@ -2542,10 +2822,20 @@ def _due_audit_reason(
             or str(candidate.get("q_metadata_provider") or "").strip()
             or candidate.get("has_catalog_provenance")
         )
+        if audit_version == "candidate-quality-v6":
+            if bool(candidate.get("q_isbn_verified")):
+                return "prior_version_isbn"
+            if has_outage_flag and (
+                outage_due or (status == "quarantine" and include_quarantined and quarantine_due)
+            ):
+                return "outage_retry"
+            if status == "quarantine" and quarantine_due:
+                return "quarantine_retry"
+            return None
         if audit_version == "candidate-quality-v5":
             if valid_isbn and not bool(candidate.get("q_isbn_verified")):
                 return "prior_version_isbn"
-            if corrupt_isbn_only:
+            if status == "accepted" and corrupt_isbn_only:
                 return None
             if (
                 status == "accepted"
@@ -2562,18 +2852,18 @@ def _due_audit_reason(
             return None
         if valid_isbn:
             return "prior_version_isbn"
-        if corrupt_isbn_only:
+        if status == "accepted" and corrupt_isbn_only:
             return None
         if status == "accepted" and has_catalog_attribution:
             return "prior_version_catalog"
-        if status == "quarantine" and has_outage_flag and outage_due:
+        if has_outage_flag and (
+            outage_due or (status == "quarantine" and include_quarantined and quarantine_due)
+        ):
             return "outage_retry"
         if status == "quarantine" and quarantine_due:
             return "quarantine_retry"
         return None
     if status == "quarantine" and audit_version == QUALITY_VERSION:
-        if corrupt_isbn_only:
-            return None
         if quarantine_due:
             return "quarantine_retry"
     return None
@@ -2630,7 +2920,7 @@ def _due_candidate_quality_page_rows(
         "q.provider AS q_provider,q.provider_id AS q_provider_id,q.work_id AS q_work_id,"
         "COALESCE(q.openlibrary_work_id,'') AS q_openlibrary_work_id,"
         "q.audited_at AS q_audited_at,q.metadata_provider AS q_metadata_provider,"
-        "CASE WHEN julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?) THEN 1 ELSE 0 END AS outage_due,"
+        "CASE WHEN q.audited_at IS NULL OR julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?) THEN 1 ELSE 0 END AS outage_due,"
         "CASE WHEN julianday(COALESCE(q.audited_at,q.updated_at))<=julianday(?) THEN 1 ELSE 0 END AS quarantine_due,"
         "CASE WHEN q.quality_status='accepted' AND COALESCE(q.audit_version,'')!=? "
         "AND TRIM(COALESCE(q.provider,''), ' ' || char(9,10,13))='' "
@@ -2795,7 +3085,7 @@ def count_candidate_quality_audit_candidates(
 
 
 _AUDIT_CANDIDATE_SELECT = (
-    "SELECT c.*,s.url AS source_root,"
+    "SELECT c.*,s.url AS source_root,COALESCE(s.enabled, 1) AS source_enabled,"
     "q.quality_status AS _existing_quality_status,"
     "q.quality_score AS _existing_quality_score,"
     "q.flags_json AS _existing_flags_json,"
@@ -3364,7 +3654,11 @@ def _google_books_outage_retry_status(
 ) -> str:
     if not any(
         flag in flags
-        for flag in ("catalog_provider_unavailable", "catalog_provider_rate_limited")
+        for flag in (
+            "catalog_provider_unavailable",
+            "catalog_provider_rate_limited",
+            "catalog_primary_unavailable",
+        )
     ):
         return ""
     provenance = result.get("metadata_provenance")
@@ -3413,6 +3707,7 @@ def _store_result(
     audited_at = _utc_audit_timestamp()
 
     if plan["branch"] == "preserve_accepted_outage":
+        preserved_retry_status = _google_books_outage_retry_status(result, flags)
         con.execute(
             """UPDATE candidate_quality SET
                 flags_json=?,
@@ -3420,6 +3715,7 @@ def _store_result(
                 isbn13=CASE WHEN isbn13!='' THEN isbn13 ELSE ? END,
                 isbn10=CASE WHEN isbn10!='' THEN isbn10 ELSE ? END,
                 isbn_verified=CASE WHEN isbn_verified=1 THEN 1 ELSE ? END,
+                metadata_retry_status=CASE WHEN ?!='' THEN ? ELSE metadata_retry_status END,
                 audit_version=?,
                 audited_at=?,
                 updated_at=CURRENT_TIMESTAMP
@@ -3430,6 +3726,8 @@ def _store_result(
                 str(result.get("isbn13", "")),
                 str(result.get("isbn10", "")),
                 int(bool(result.get("isbn_verified"))),
+                preserved_retry_status,
+                preserved_retry_status,
                 QUALITY_VERSION,
                 audited_at,
                 candidate_id,
@@ -3572,7 +3870,15 @@ def _store_result(
         metadata_provider = existing_provider
         metadata_provider_id = existing_provider_id
 
-    is_transient_outage = int(bool(plan["transient_outage"]))
+    has_primary_fallback_outage = "catalog_primary_unavailable" in flags
+    is_transient_outage = int(
+        bool(plan["transient_outage"] or has_primary_fallback_outage)
+    )
+    accepted_retry_status = (
+        _google_books_outage_retry_status(result, flags)
+        if is_transient_outage
+        else ""
+    )
     initial_checked_at = None if is_transient_outage else audited_at
     initial_metadata_version = (
         "" if is_transient_outage else METADATA_NORMALIZATION_VERSION
@@ -3596,10 +3902,19 @@ def _store_result(
                 WHEN ?=1 OR excluded.flags_json LIKE '%catalog_provider_unavailable%' THEN candidate_quality.openlibrary_work_id
                 ELSE ''
             END,
-            isbn13=CASE WHEN excluded.isbn13!='' OR ?=0 THEN excluded.isbn13 ELSE candidate_quality.isbn13 END,
-            isbn10=CASE WHEN excluded.isbn10!='' OR ?=0 THEN excluded.isbn10 ELSE candidate_quality.isbn10 END,
+            isbn13=CASE
+                WHEN excluded.flags_json LIKE '%"identifier_mismatch"%' THEN excluded.isbn13
+                WHEN excluded.isbn13!='' OR ?=0 THEN excluded.isbn13
+                ELSE candidate_quality.isbn13
+            END,
+            isbn10=CASE
+                WHEN excluded.flags_json LIKE '%"identifier_mismatch"%' THEN excluded.isbn10
+                WHEN excluded.isbn10!='' OR ?=0 THEN excluded.isbn10
+                ELSE candidate_quality.isbn10
+            END,
             isbn_verified=CASE
                 WHEN excluded.isbn_verified=1 THEN 1
+                WHEN excluded.flags_json LIKE '%"identifier_mismatch"%' THEN excluded.isbn_verified
                 WHEN ?=1 AND (
                     (excluded.isbn13='' AND candidate_quality.isbn13!='')
                     OR (excluded.isbn10='' AND candidate_quality.isbn10!='')
@@ -3611,7 +3926,11 @@ def _store_result(
             audit_version=excluded.audit_version,
             metadata_provider=excluded.metadata_provider,
             metadata_provider_id=excluded.metadata_provider_id,
-            metadata_retry_status=CASE WHEN excluded.quality_status='accepted' THEN metadata_retry_status ELSE excluded.metadata_retry_status END,
+            metadata_retry_status=CASE
+                WHEN excluded.metadata_retry_status!='' THEN excluded.metadata_retry_status
+                WHEN ?=0 AND candidate_quality.metadata_retry_status IN ('google_books_transient','google_books_error') THEN ''
+                ELSE candidate_quality.metadata_retry_status
+            END,
             metadata_checked_at=CASE
                 WHEN ?=1 THEN candidate_quality.metadata_checked_at
                 ELSE COALESCE(candidate_quality.metadata_checked_at, excluded.metadata_checked_at)
@@ -3640,10 +3959,11 @@ def _store_result(
             QUALITY_VERSION,
             metadata_provider,
             metadata_provider_id,
-            "",
+            accepted_retry_status,
             initial_checked_at,
             initial_metadata_version,
             audited_at,
+            is_transient_outage,
             is_transient_outage,
             is_transient_outage,
             is_transient_outage,
@@ -3689,6 +4009,29 @@ def _store_result(
         provenance_refresh_fields.add("cover_url")
     if store_release_date or (is_catalog_date and can_reconcile_catalog_fields):
         provenance_refresh_fields.add("release_date")
+
+    result_cover_provider = str(result.get("cover_provider") or "").strip().lower()
+    result_has_catalog_cover = bool(
+        result.get("cover_url")
+        and result_cover_provider
+        and result_cover_provider not in {"source", "penguinrandomhouse"}
+    )
+    purge_stale_source_cover = bool(
+        (store_cover and next_cover and result_has_catalog_cover)
+        or (
+            "cover_url" in catalog_provenance_fields
+            and not is_transient_outage
+            and result_has_catalog_cover
+            and str(candidate.get("cover_url") or "") == str(result.get("cover_url") or "")
+        )
+    )
+    if purge_stale_source_cover:
+        con.execute(
+            "DELETE FROM metadata_field_provenance "
+            "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url' "
+            "AND provider='source'",
+            (candidate_id,),
+        )
 
     for field in provenance_refresh_fields:
         con.execute(
@@ -3795,9 +4138,15 @@ def is_intrinsically_rejected_candidate(
 
 
 def _projected_verified_identity_row(item: Mapping[str, Any]) -> dict[str, Any]:
-    """Project row identity fields while stripping unaccepted catalog enrichment identifiers."""
+    """Project row identity fields while stripping unaccepted or contradicted identifiers."""
 
     projected = dict(item)
+    if (
+        ("isbn" in projected or "isbn10" in projected or "isbn13" in projected)
+        and _raw_isbn_disqualified(projected)
+    ):
+        for key in ("isbn", "isbn10", "isbn13"):
+            projected.pop(key, None)
     quality_status = str(projected.get("quality_status") or "").strip().casefold()
     if quality_status and quality_status != "accepted":
         for key in (
@@ -3899,7 +4248,7 @@ def active_decision_identity_index(
         else rows
     )
     decision_projection = _quality_identity_projection(connection, include_flags=True)
-    restore_projection = _quality_identity_projection(connection, include_flags=False)
+    restore_projection = _quality_identity_projection(connection, include_flags=True)
     latest_feedback_expr = (
         "COALESCE((SELECT f.id FROM feedback f "
         f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
@@ -3935,7 +4284,8 @@ def active_decision_identity_index(
         f"{restore_projection},{latest_feedback_expr} "
         "FROM candidates c "
         "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status='recommended' AND ("
+        "WHERE (c.status IN ('recommended', 'new') "
+        f"OR (c.status='hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL})) AND ("
         "SELECT f.action FROM feedback f "
         f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
         "ORDER BY f.id DESC LIMIT 1"
@@ -4061,7 +4411,7 @@ def recover_stale_hidden_candidates(
         )
     )
 
-    shortlist_projection = _quality_identity_projection(con, include_flags=False)
+    shortlist_projection = _quality_identity_projection(con, include_flags=True)
     shortlisted_index = WorkIdentityIndex()
     for srow in con.execute(
         f"""SELECT c.title,c.author,c.isbn13,c.isbn10,c.source_url,
@@ -4195,14 +4545,34 @@ def recover_stale_hidden_candidates(
     return len(recoverable_ids)
 
 
+def _dedupe_checkpoint(step: int = 0, *, interval: int = _DEDUPE_YIELD_INTERVAL) -> None:
+    if step == 0 or step % interval == 0:
+        _verify_active_write_context()
+        verify_restore_fence(for_write=True)
+        if step > 0:
+            time.sleep(0)
+
+
 def _dedupe_and_hide(
     con,
     *,
     scoped_ids: set[int] | None = None,
     target_work_index: WorkIdentityIndex | None = None,
+    unhidden_ids_out: set[int] | None = None,
+    target_read_index: ReadIdentityIndex | None = None,
+    promoted_ids_out: list[int] | None = None,
 ) -> int:
     """Suppress read/shortlist overlaps and duplicate editions in status='hidden' and restore newly eligible rows."""
 
+    _dedupe_checkpoint()
+    has_target_scope = target_work_index is not None or target_read_index is not None
+
+    def matches_target_scope(projected_row: Mapping[str, Any]) -> bool:
+        if target_work_index is not None and target_work_index.matches(projected_row):
+            return True
+        if target_read_index is not None and target_read_index.matches(projected_row):
+            return True
+        return False
     changed = 0
     candidate_status_updates: list[tuple[int]] = []
     rejected_status_updates: list[tuple[int]] = []
@@ -4263,7 +4633,7 @@ def _dedupe_and_hide(
     )
     quality_projection = _quality_identity_projection(con, include_flags=True)
 
-    pool = con.execute(
+    pool_cursor = con.execute(
         f"""SELECT c.id,c.title,c.author,c.description,c.cover_url,c.score,
         c.status,c.source_id,c.isbn13,c.isbn10,c.source_url,c.genres,
         {has_source_expr} AS has_source,
@@ -4276,7 +4646,18 @@ def _dedupe_and_hide(
         LEFT JOIN sources s ON s.id=c.source_id
         WHERE (c.status IN ('new','recommended') AND q.candidate_id IS NOT NULL)
            OR (c.status='hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL})"""
-    ).fetchall()
+    )
+    pool: list[Any] = []
+    if hasattr(pool_cursor, "fetchmany"):
+        while True:
+            chunk_rows = pool_cursor.fetchmany(256)
+            if not chunk_rows:
+                break
+            if pool:
+                _dedupe_checkpoint(len(pool), interval=1)
+            pool.extend(chunk_rows)
+    else:
+        pool = pool_cursor.fetchall()
 
     legacy_recoverable_rejected = con.execute(
         f"""SELECT c.id,c.title,c.author,c.description,c.cover_url,c.score,
@@ -4314,6 +4695,10 @@ def _dedupe_and_hide(
             read_rows, read_metadata_rows
         )
     )
+    _dedupe_checkpoint(
+        len(read_rows) if len(read_rows) >= _DEDUPE_YIELD_INTERVAL else 0,
+        interval=1,
+    )
     if read_rows:
         rejected_without_read_overlap = con.execute(
             f"""SELECT c.id,c.title,c.author,c.isbn13,c.isbn10,c.source_url,
@@ -4324,11 +4709,12 @@ def _dedupe_and_hide(
             AND q.flags_json NOT LIKE '%"read_overlap"%'"""
         ).fetchall()
         flag_updates: list[tuple[str, int]] = []
-        for item in rejected_without_read_overlap:
+        for rej_idx, item in enumerate(rejected_without_read_overlap):
+            _dedupe_checkpoint(rej_idx)
             projected_rej = _projected_verified_identity_row(item)
-            if target_work_index is not None and (
+            if has_target_scope and (
                 int(item["id"]) not in (scoped_ids or set())
-                and not target_work_index.matches(projected_rej)
+                and not matches_target_scope(projected_rej)
             ):
                 continue
             if not read_index.matches(projected_rej):
@@ -4340,34 +4726,57 @@ def _dedupe_and_hide(
                     (json.dumps(merged_flags, separators=(",", ":")), int(item["id"]))
                 )
         if flag_updates:
+            _dedupe_checkpoint()
             con.executemany(
                 "UPDATE candidate_quality SET flags_json=?,updated_at=CURRENT_TIMESTAMP "
                 "WHERE candidate_id=?",
                 flag_updates,
             )
 
-    if target_work_index is not None:
+    if has_target_scope:
         effective_scoped = scoped_ids or set()
-        pool = [
-            item
-            for item in pool
-            if int(item["id"]) in effective_scoped
-            or target_work_index.matches(_projected_verified_identity_row(item))
-        ]
-        legacy_recoverable_rejected = [
-            raw_item
-            for raw_item in legacy_recoverable_rejected
-            if int(raw_item["id"]) in effective_scoped
-            or target_work_index.matches({**dict(raw_item), "quality_status": "accepted"})
-        ]
+        scoped_pool = []
+        for scope_idx, item in enumerate(pool):
+            _dedupe_checkpoint(scope_idx)
+            if int(item["id"]) in effective_scoped or matches_target_scope(
+                _projected_verified_identity_row(item)
+            ):
+                scoped_pool.append(item)
+        pool = scoped_pool
+        scoped_legacy = []
+        for leg_scope_idx, raw_item in enumerate(legacy_recoverable_rejected):
+            _dedupe_checkpoint(leg_scope_idx)
+            if int(raw_item["id"]) in effective_scoped or matches_target_scope(
+                {**dict(raw_item), "quality_status": "accepted"}
+            ):
+                scoped_legacy.append(raw_item)
+        legacy_recoverable_rejected = scoped_legacy
 
     if not pool and not legacy_recoverable_rejected:
         return 0
 
-    eligible_source_ids = set(
-        resolve_eligible_candidate_sources(
-            [dict(item) for item in (*pool, *legacy_recoverable_rejected)], con=con
+    combined_source_rows = (*pool, *legacy_recoverable_rejected)
+    eligible_source_ids: set[int] = set()
+    for src_batch_start in range(0, len(combined_source_rows), 400):
+        if src_batch_start > 0:
+            _dedupe_checkpoint(src_batch_start, interval=1)
+        batch_slice = combined_source_rows[src_batch_start : src_batch_start + 400]
+        source_batch_dicts: list[dict[str, Any]] = []
+        for src_idx, raw_src_item in enumerate(batch_slice):
+            _dedupe_checkpoint(src_idx)
+            source_batch_dicts.append(dict(raw_src_item))
+        eligible_source_ids.update(
+            resolve_eligible_candidate_sources(
+                source_batch_dicts,
+                con=con,
+            )
         )
+    del combined_source_rows
+    _dedupe_checkpoint(
+        len(pool) + len(legacy_recoverable_rejected)
+        if (len(pool) + len(legacy_recoverable_rejected)) >= _DEDUPE_YIELD_INTERVAL
+        else 0,
+        interval=1,
     )
 
     def reject_intrinsically_invalid_candidate(item, local_reject_flags: list[str]) -> None:
@@ -4398,7 +4807,11 @@ def _dedupe_and_hide(
         cid = int(item["id"])
         was_hidden = str(item["status"]) == "hidden"
         if was_hidden:
-            if str(item["quality_status"] or "") == "accepted" and cid in eligible_source_ids:
+            if (
+                str(item["quality_status"] or "") == "accepted"
+                and cid in eligible_source_ids
+                and float(item["score"] or 0) > 0
+            ):
                 promoted_ids.append(cid)
             else:
                 reset_to_new_ids.append(cid)
@@ -4408,15 +4821,18 @@ def _dedupe_and_hide(
             if next_flags != str(item["flags_json"] or "[]"):
                 quality_flag_updates.append((next_flags, cid))
 
-    shortlist_projection = _quality_identity_projection(con, include_flags=False)
+    shortlist_projection = _quality_identity_projection(con, include_flags=True)
     shortlisted_index = WorkIdentityIndex()
-    for srow in con.execute(
-        f"""SELECT c.title,c.author,c.isbn13,c.isbn10,c.source_url,
-        {shortlist_projection}
-        FROM candidates c
-        LEFT JOIN candidate_quality q ON q.candidate_id=c.id
-        WHERE c.status IN ('saved','imported')"""
-    ).fetchall():
+    for srow_idx, srow in enumerate(
+        con.execute(
+            f"""SELECT c.title,c.author,c.isbn13,c.isbn10,c.source_url,
+            {shortlist_projection}
+            FROM candidates c
+            LEFT JOIN candidate_quality q ON q.candidate_id=c.id
+            WHERE c.status IN ('saved','imported')"""
+        ).fetchall()
+    ):
+        _dedupe_checkpoint(srow_idx)
         projected_srow = _projected_verified_identity_row(srow)
         s_keys = book_row_exact_and_prefix_match_keys(projected_srow)
         if not read_index.matches(projected_srow, candidate_keys=s_keys):
@@ -4440,9 +4856,11 @@ def _dedupe_and_hide(
         currently_reading_index = WorkIdentityIndex.from_items(currently_reading_rows)
     else:
         currently_reading_index = WorkIdentityIndex()
+    _dedupe_checkpoint()
 
     eligible: list[tuple[Any, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]]] = []
-    for item in pool:
+    for pool_idx, item in enumerate(pool):
+        _dedupe_checkpoint(pool_idx)
         is_hidden = str(item["status"]) == "hidden"
         local_reject = intrinsic_local_rejection_flags(item) if is_hidden else []
         if (
@@ -4474,7 +4892,8 @@ def _dedupe_and_hide(
     eligible_legacy_recoverable: list[
         tuple[dict[str, Any], tuple[set[tuple[str, ...]], set[tuple[str, ...]]]]
     ] = []
-    for raw_item in legacy_recoverable_rejected:
+    for rec_idx, raw_item in enumerate(legacy_recoverable_rejected):
+        _dedupe_checkpoint(rec_idx)
         item_dict = dict(raw_item)
         if local_flags(item_dict):
             continue
@@ -4499,30 +4918,48 @@ def _dedupe_and_hide(
         legacy_recoverable_by_id[cid] = item_dict
         eligible_legacy_recoverable.append((item_dict, rec_keys))
 
-    accepted_sourced = [
-        (item, cand_keys)
-        for item, cand_keys in eligible
-        if str(item["quality_status"]) == "accepted" and int(item["has_source"] or 0) == 1
-    ]
-    other_eligible = [
-        item
-        for item, _cand_keys in eligible
-        if not (str(item["quality_status"]) == "accepted" and int(item["has_source"] or 0) == 1)
-    ]
-    ordered = sorted(
-        [*accepted_sourced, *eligible_legacy_recoverable],
-        key=lambda pair: (
-            -int(int(pair[0]["id"]) in eligible_source_ids),
-            -int(pair[0]["source_enabled"] or 0),
-            -float(pair[0]["quality_score"] or 0),
-            -int(bool(pair[0]["description"])),
-            -int(bool(pair[0]["cover_url"])),
-            -float(pair[0]["score"] or 0),
-            int(pair[0]["id"]),
-        ),
-    )
+    accepted_sourced: list[
+        tuple[Any, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]]
+    ] = []
+    other_eligible: list[Any] = []
+    for part_idx, (item, cand_keys) in enumerate(eligible):
+        _dedupe_checkpoint(part_idx)
+        if str(item["quality_status"]) == "accepted" and int(item["has_source"] or 0) == 1:
+            accepted_sourced.append((item, cand_keys))
+        else:
+            other_eligible.append(item)
+
+    keyed_ordered: list[
+        tuple[
+            tuple[int, int, float, int, int, float, int],
+            tuple[Any, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]],
+        ]
+    ] = []
+    for rank_idx, pair in enumerate((*accepted_sourced, *eligible_legacy_recoverable)):
+        _dedupe_checkpoint(rank_idx)
+        row_item = pair[0]
+        cid = int(row_item["id"])
+        keyed_ordered.append(
+            (
+                (
+                    -int(cid in eligible_source_ids),
+                    -int(row_item["source_enabled"] or 0),
+                    -float(row_item["quality_score"] or 0),
+                    -int(bool(row_item["description"])),
+                    -int(bool(row_item["cover_url"])),
+                    -float(row_item["score"] or 0),
+                    cid,
+                ),
+                pair,
+            )
+        )
+    keyed_ordered.sort(key=lambda entry: entry[0])
+    if len(keyed_ordered) >= _DEDUPE_YIELD_INTERVAL:
+        _dedupe_checkpoint(len(keyed_ordered), interval=1)
+
     seen_index = WorkIdentityIndex()
-    for item, (exact_keys, prefix_keys) in ordered:
+    for ord_idx, (_rank_key, (item, (exact_keys, prefix_keys))) in enumerate(keyed_ordered):
+        _dedupe_checkpoint(ord_idx)
         cid = int(item["id"])
         if seen_index.matches_keys(exact_keys, prefix_keys):
             if cid in legacy_recoverable_by_id:
@@ -4542,33 +4979,40 @@ def _dedupe_and_hide(
         else:
             restore_candidate(item)
 
-    for item in other_eligible:
+    for oth_idx, item in enumerate(other_eligible):
+        _dedupe_checkpoint(oth_idx)
         restore_candidate(item)
 
+    _dedupe_checkpoint()
     if candidate_status_updates:
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidates SET status='hidden',updated_at=CURRENT_TIMESTAMP WHERE id=?",
             candidate_status_updates,
         )
     if rejected_status_updates:
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidates SET status='rejected',score=0,explanation='[]',score_batch_id=NULL,"
             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
             rejected_status_updates,
         )
     if promoted_ids:
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidates SET status='recommended',score_batch_id=NULL,"
             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
             ((cid,) for cid in promoted_ids),
         )
     if reset_to_new_ids:
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidates SET status='new',score=0,explanation='[]',score_batch_id=NULL,"
             "updated_at=CURRENT_TIMESTAMP WHERE id=?",
             ((cid,) for cid in reset_to_new_ids),
         )
     if quality_rejection_updates:
+        _verify_active_write_context()
         con.executemany(
             "INSERT INTO candidate_quality("
             "candidate_id,quality_status,quality_score,flags_json,updated_at"
@@ -4579,16 +5023,19 @@ def _dedupe_and_hide(
             quality_rejection_updates,
         )
     if quality_flag_updates:
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidate_quality SET flags_json=?,updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
             quality_flag_updates,
         )
     if legacy_hidden_dup_ids:
+        _verify_active_write_context()
         encoded_dup_flag = json.dumps(["duplicate_identity"], separators=(",", ":"))
         con.executemany(
             "UPDATE candidates SET status='hidden',updated_at=CURRENT_TIMESTAMP WHERE id=?",
             ((cid,) for cid in legacy_hidden_dup_ids),
         )
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidate_quality SET quality_status='accepted',flags_json=?,"
             "updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
@@ -4596,92 +5043,355 @@ def _dedupe_and_hide(
         )
         changed += len(legacy_hidden_dup_ids)
     if legacy_recovered_rows:
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidates SET status=?,score_batch_id=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             legacy_recovered_rows,
         )
+        _verify_active_write_context()
         con.executemany(
             "UPDATE candidate_quality SET quality_status='accepted',flags_json='[]',"
             "updated_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
             ((cid,) for _status, cid in legacy_recovered_rows),
         )
+    _dedupe_checkpoint()
+    if unhidden_ids_out is not None:
+        unhidden_ids_out.update(promoted_ids)
+        unhidden_ids_out.update(reset_to_new_ids)
+        unhidden_ids_out.update(cid for _status, cid in legacy_recovered_rows)
+    if promoted_ids_out is not None:
+        seen_promoted = set(promoted_ids_out)
+        for cid in (
+            *promoted_ids,
+            *(
+                rec_cid
+                for rec_status, rec_cid in legacy_recovered_rows
+                if rec_status == "recommended" or rec_cid in eligible_source_ids
+            ),
+        ):
+            if cid not in seen_promoted:
+                seen_promoted.add(cid)
+                promoted_ids_out.append(cid)
     return changed
+
+
+def reconcile_reenabled_sources(
+    con: sqlite3.Connection,
+    source_ids: Iterable[int],
+) -> int:
+    """Recompute primary source attribution and hidden-candidate state for re-enabled sources."""
+
+    unique_ids = sorted({int(source_id) for source_id in source_ids})
+    if not unique_ids:
+        return 0
+    for source_id in unique_ids:
+        recompute_candidate_sources(con, source_id=source_id)
+    return reconcile_hidden_candidates(con)
 
 
 def reconcile_hidden_candidates(
     con,
     *,
     candidate_ids: Iterable[int] | None = None,
+    extra_work_rows: Iterable[Mapping[str, Any]] | None = None,
+    read_identities: Iterable[Mapping[str, Any]] | None = None,
+    unhidden_ids_out: set[int] | None = None,
+    promoted_ids_out: list[int] | None = None,
 ) -> int:
     """Reconcile reversible overlap/duplicate suppression against current reader and source state."""
 
-    if candidate_ids is None:
-        return _dedupe_and_hide(con)
+    if candidate_ids is None and extra_work_rows is None and read_identities is None:
+        return _dedupe_and_hide(
+            con, unhidden_ids_out=unhidden_ids_out, promoted_ids_out=promoted_ids_out
+        )
 
-    scoped_ids = {int(cid) for cid in candidate_ids}
-    if not scoped_ids:
+    scoped_ids = {int(cid) for cid in (candidate_ids or ())}
+    extra_rows = [dict(item) for item in (extra_work_rows or ())]
+    supplied_reads = [dict(rrow) for rrow in (read_identities or ()) if rrow]
+    if not scoped_ids and not extra_rows and not supplied_reads:
         return 0
 
-    placeholders = ",".join("?" for _ in scoped_ids)
-    projection = _quality_identity_projection(con, include_flags=True)
-    target_rows = con.execute(
-        f"""SELECT c.id,c.title,c.author,c.status,c.isbn13,c.isbn10,c.source_url,
-        {projection}
-        FROM candidates c
-        LEFT JOIN candidate_quality q ON q.candidate_id=c.id
-        WHERE c.id IN ({placeholders})""",
-        tuple(scoped_ids),
-    ).fetchall()
-    if not target_rows:
+    target_rows = []
+    if scoped_ids:
+        placeholders = ",".join("?" for _ in scoped_ids)
+        projection = _quality_identity_projection(con, include_flags=True)
+        target_rows = con.execute(
+            f"""SELECT c.id,c.title,c.author,c.status,c.isbn13,c.isbn10,c.source_url,
+            {projection}
+            FROM candidates c
+            LEFT JOIN candidate_quality q ON q.candidate_id=c.id
+            WHERE c.id IN ({placeholders})""",
+            tuple(scoped_ids),
+        ).fetchall()
+    if not target_rows and not extra_rows and not supplied_reads:
         return 0
 
     target_work_index = WorkIdentityIndex()
+    for erow in extra_rows:
+        target_work_index.add(erow)
+    scoped_read_rows: list[dict[str, Any]] = []
+    for rrow in supplied_reads:
+        target_work_index.add(rrow)
+        scoped_read_rows.append(rrow)
+
+    read_target_candidates: list[dict[str, Any]] = []
     for trow in target_rows:
         trow_dict = dict(trow)
-        target_work_index.add(_projected_verified_identity_row(trow_dict))
+        projected_trow = _projected_verified_identity_row(trow_dict)
+        target_work_index.add(projected_trow)
         if str(trow_dict.get("quality_status") or "").strip().casefold() == "rejected" and str(
             trow_dict.get("flags_json") or ""
         ) in ('["duplicate_identity"]', '["shortlisted_overlap"]'):
             target_work_index.add({**trow_dict, "quality_status": "accepted"})
         if str(trow_dict.get("status") or "") == "read":
-            from .ingestion import read_identity_rows_with_current_verified_work_ids
+            read_target_candidates.append(projected_trow)
 
-            matched_reads = [
-                dict(rrow)
-                for rrow in con.execute(
-                    "SELECT * FROM reads WHERE title=? AND author=?",
-                    (trow_dict.get("title") or "", trow_dict.get("author") or ""),
-                ).fetchall()
+    if read_target_candidates:
+        from .ingestion import read_identity_rows_with_current_verified_work_ids
+
+        all_reads = [
+            dict(rrow) for rrow in con.execute("SELECT * FROM reads").fetchall()
+        ]
+        if all_reads:
+            try:
+                rm_rows = [
+                    dict(mrow)
+                    for mrow in con.execute(
+                        "SELECT read_id,verified_work_id,identity_provider,"
+                        "identity_provider_id,identity_hash "
+                        "FROM read_metadata WHERE verified_work_id!=''"
+                    ).fetchall()
+                ]
+            except sqlite3.OperationalError as exc:
+                if "no such table: read_metadata" not in str(exc).casefold():
+                    raise
+                rm_rows = []
+            cand_keys_list = [
+                (cand, book_row_exact_and_prefix_match_keys(cand))
+                for cand in read_target_candidates
             ]
-            if matched_reads:
-                read_ids = [int(rrow["id"]) for rrow in matched_reads]
-                r_marks = ",".join("?" for _ in read_ids)
-                try:
-                    rm_rows = [
-                        dict(mrow)
-                        for mrow in con.execute(
-                            f"SELECT read_id,verified_work_id,identity_provider,"
-                            f"identity_provider_id,identity_hash "
-                            f"FROM read_metadata WHERE read_id IN ({r_marks}) AND verified_work_id!=''",
-                            read_ids,
-                        ).fetchall()
-                    ]
-                except sqlite3.OperationalError as exc:
-                    if "no such table: read_metadata" not in str(exc).casefold():
-                        raise
-                    rm_rows = []
-                for enriched_read in read_identity_rows_with_current_verified_work_ids(
-                    matched_reads, rm_rows
+            for enriched_read in read_identity_rows_with_current_verified_work_ids(
+                all_reads, rm_rows
+            ):
+                single_read_index = ReadIdentityIndex.from_reads([enriched_read])
+                if any(
+                    single_read_index.matches(cand, candidate_keys=ckeys)
+                    for cand, ckeys in cand_keys_list
                 ):
                     target_work_index.add(enriched_read)
+                    scoped_read_rows.append(enriched_read)
 
+    target_read_index = (
+        ReadIdentityIndex.from_reads(scoped_read_rows) if scoped_read_rows else None
+    )
     return _dedupe_and_hide(
         con,
         scoped_ids=scoped_ids,
         target_work_index=target_work_index,
+        unhidden_ids_out=unhidden_ids_out,
+        target_read_index=target_read_index,
+        promoted_ids_out=promoted_ids_out,
     )
 
 
+async def _checkpoint_audit_stage(*, for_write: bool = True) -> None:
+    """Yield to the event loop and enforce cancellation, claim, and restore fencing."""
+
+    await asyncio.sleep(0)
+    verify_restore_fence(for_write=for_write)
+    if for_write:
+        verify_active_job_claim()
+
+
+@contextmanager
+def _audit_write_transaction():
+    """Open BEGIN IMMEDIATE fenced against restore epoch and active job claim when present."""
+
+    if active_job_claim() is not None:
+        with fenced_write_transaction() as con:
+            yield con
+    else:
+        with transaction() as con:
+            yield con
+
+
+def _count_audit_candidates_stage(
+    *,
+    include_quarantined: bool = False,
+    quarantine_before: str | None = None,
+    audited_before: str | None = None,
+) -> tuple[int, dict[str, int]]:
+    verify_restore_fence()
+    with connect() as con:
+        verify_connection_restore_fence(con)
+        due_total, breakdown = _due_candidate_quality_breakdown(
+            include_quarantined=include_quarantined,
+            quarantine_before=quarantine_before,
+            audited_before=audited_before,
+            con=con,
+        )
+        verify_connection_restore_fence(con)
+    return due_total, breakdown
+
+
+def _select_audit_candidates_stage(
+    *,
+    only_pending: bool,
+    retry_quarantined: bool,
+    limit: int | None,
+    quarantine_before: str | None,
+    audited_before: str | None,
+    dry_run: bool,
+) -> tuple[list[dict[str, Any]], str]:
+    for_write = not dry_run
+    verify_restore_fence(for_write=for_write)
+    if for_write:
+        verify_active_job_claim()
+    with connect() as con:
+        verify_connection_restore_fence(con, for_write=for_write)
+        if for_write:
+            verify_active_job_claim(con)
+        if only_pending or retry_quarantined:
+            candidates = candidate_quality_audit_candidates(
+                limit=limit if limit is not None else QUALITY_AUDIT_BATCH_SIZE,
+                include_quarantined=retry_quarantined,
+                quarantine_before=quarantine_before,
+                audited_before=audited_before,
+                con=con,
+            )
+        else:
+            candidates = full_quality_audit_candidates(
+                limit=limit,
+                audited_before=audited_before,
+                con=con,
+            )
+        if candidates:
+            if private_setting is _DEFAULT_PRIVATE_SETTING:
+                raw_api_key = private_setting(
+                    "association_google_books_api_key", "", connection=con
+                )
+            else:
+                raw_api_key = private_setting("association_google_books_api_key", "")
+            google_books_api_key = raw_api_key.strip()
+        else:
+            google_books_api_key = ""
+        verify_connection_restore_fence(con, for_write=for_write)
+        if for_write:
+            verify_active_job_claim(con)
+    return candidates, google_books_api_key
+
+
+def _empty_audit_dedupe_stage(*, job_id: str | None = None) -> int:
+    verify_restore_fence(for_write=True)
+    verify_active_job_claim()
+    with _audit_write_transaction() as con:
+        deduped = _dedupe_and_hide(con)
+        _verify_active_write_context()
+        update_job_progress(1.0, job_id=job_id, con=con)
+    return deduped
+
+
+def _plan_dry_run_subbatch_stage(
+    chunk: list[dict[str, Any]],
+    chunk_results: list[dict[str, Any]],
+) -> tuple[dict[str, int], int, int]:
+    verify_restore_fence()
+    batch_counts = {"accepted": 0, "quarantine": 0, "rejected": 0}
+    batch_would_enrich = 0
+    batch_would_clear = 0
+    with connect() as con:
+        verify_connection_restore_fence(con)
+        for idx, (candidate, result) in enumerate(zip(chunk, chunk_results)):
+            if idx:
+                verify_restore_fence()
+                time.sleep(0)
+            plan = _plan_store_result(con, candidate, result)
+            eff_status = plan["effective_status"]
+            batch_counts[eff_status] = batch_counts.get(eff_status, 0) + 1
+            if plan["any_candidate_change"]:
+                batch_would_enrich += 1
+            if plan["cleared_fields"]:
+                batch_would_clear += 1
+        verify_connection_restore_fence(con)
+    return batch_counts, batch_would_enrich, batch_would_clear
+
+
+def _persist_audit_subbatch_stage(
+    chunk: list[dict[str, Any]],
+    chunk_results: list[dict[str, Any]],
+    *,
+    audited_after_chunk: int,
+    total_selected: int,
+    job_id: str | None = None,
+) -> tuple[dict[str, int], int, int]:
+    verify_restore_fence(for_write=True)
+    verify_active_job_claim()
+    batch_counts = {"accepted": 0, "quarantine": 0, "rejected": 0}
+    batch_status_changed = 0
+    batch_enriched = 0
+    with _audit_write_transaction() as con:
+        for idx, (candidate, result) in enumerate(zip(chunk, chunk_results)):
+            _verify_active_write_context()
+            verify_restore_fence(for_write=True)
+            if idx:
+                time.sleep(0)
+            plan = _plan_store_result(con, candidate, result)
+            eff_status = plan["effective_status"]
+            batch_counts[eff_status] = batch_counts.get(eff_status, 0) + 1
+            previous_quality_status = str(
+                candidate.get("_existing_quality_status")
+                or candidate.get("_quality_status")
+                or "pending"
+            )
+            previous_candidate_status = str(candidate.get("status") or "new")
+            if eff_status != previous_quality_status or (
+                eff_status == "rejected"
+                and previous_candidate_status in {"new", "recommended"}
+            ):
+                batch_status_changed += 1
+            if _store_result(con, candidate, result, plan=plan):
+                batch_enriched += 1
+        _verify_active_write_context()
+        update_job_progress(
+            audited_after_chunk / total_selected, job_id=job_id, con=con
+        )
+    return batch_counts, batch_status_changed, batch_enriched
+
+
+def _dedupe_audit_candidates_stage() -> int:
+    verify_restore_fence(for_write=True)
+    verify_active_job_claim()
+    with _audit_write_transaction() as con:
+        return _dedupe_and_hide(con)
+
+
+def _count_remaining_audit_candidates_stage(
+    *,
+    include_quarantined: bool = False,
+    quarantine_before: str | None = None,
+    audited_before: str | None = None,
+    for_write: bool = False,
+) -> int:
+    verify_restore_fence(for_write=for_write)
+    if for_write:
+        verify_active_job_claim()
+    with connect() as con:
+        verify_connection_restore_fence(con, for_write=for_write)
+        if for_write:
+            verify_active_job_claim(con)
+        total = count_candidate_quality_audit_candidates(
+            include_quarantined=include_quarantined,
+            quarantine_before=quarantine_before,
+            audited_before=audited_before,
+            con=con,
+        )
+        verify_connection_restore_fence(con, for_write=for_write)
+        if for_write:
+            verify_active_job_claim(con)
+    return total
+
+
+@fenced_async
 async def audit_candidates(
     *,
     only_pending: bool = False,
@@ -4706,11 +5416,14 @@ async def audit_candidates(
     )
 
     if count_only:
-        due_total, breakdown = _due_candidate_quality_breakdown(
-            include_quarantined=retry_quarantined,
-            quarantine_before=effective_quarantine_before,
-            audited_before=audited_before,
+        due_total, breakdown = await asyncio.to_thread(
+            lambda: _count_audit_candidates_stage(
+                include_quarantined=retry_quarantined,
+                quarantine_before=effective_quarantine_before,
+                audited_before=audited_before,
+            )
         )
+        await _checkpoint_audit_stage(for_write=False)
         if only_pending:
             effective_limit = (
                 max(1, min(int(limit), QUALITY_AUDIT_BATCH_SIZE))
@@ -4741,18 +5454,18 @@ async def audit_candidates(
             "quality_version": QUALITY_VERSION,
         }
 
-    if only_pending or retry_quarantined:
-        candidates = candidate_quality_audit_candidates(
-            limit=limit if limit is not None else QUALITY_AUDIT_BATCH_SIZE,
-            include_quarantined=retry_quarantined,
+    for_write = not dry_run
+    candidates, google_books_api_key = await asyncio.to_thread(
+        lambda: _select_audit_candidates_stage(
+            only_pending=only_pending,
+            retry_quarantined=retry_quarantined,
+            limit=limit,
             quarantine_before=effective_quarantine_before,
             audited_before=audited_before,
+            dry_run=dry_run,
         )
-    else:
-        candidates = full_quality_audit_candidates(
-            limit=limit,
-            audited_before=audited_before,
-        )
+    )
+    await _checkpoint_audit_stage(for_write=for_write)
 
     if not candidates:
         if dry_run:
@@ -4771,9 +5484,10 @@ async def audit_candidates(
                 "elapsed_seconds": 0.0,
                 "quality_version": QUALITY_VERSION,
             }
-        with transaction() as con:
-            deduped = _dedupe_and_hide(con)
-            update_job_progress(1.0, job_id=job_id, con=con)
+        deduped = await run_fenced_write_stage(
+            _empty_audit_dedupe_stage,
+            job_id=job_id,
+        )
         return {
             "audited": 0,
             "accepted": 0,
@@ -4800,7 +5514,6 @@ async def audit_candidates(
     semaphore = asyncio.Semaphore(CATALOG_CONCURRENCY)
     cache: dict[tuple[str, ...], asyncio.Task[dict[str, Any] | None]] = {}
     rate_limited_providers: set[str] = set()
-    google_books_api_key = private_setting("association_google_books_api_key", "").strip()
     counts = {"accepted": 0, "quarantine": 0, "rejected": 0}
     enriched = 0
     deduped = 0
@@ -4836,40 +5549,40 @@ async def audit_candidates(
                 break
             chunk = candidates[start : start + QUALITY_AUDIT_SUBBATCH_SIZE]
             chunk_results = await asyncio.gather(*(run(candidate) for candidate in chunk))
+            await _checkpoint_audit_stage(for_write=for_write)
             if dry_run:
-                with connect() as con:
-                    for candidate, result in zip(chunk, chunk_results):
-                        plan = _plan_store_result(con, candidate, result)
-                        eff_status = plan["effective_status"]
-                        counts[eff_status] = counts.get(eff_status, 0) + 1
-                        if plan["any_candidate_change"]:
-                            would_enrich += 1
-                        if plan["cleared_fields"]:
-                            would_clear += 1
+                (
+                    batch_counts,
+                    batch_would_enrich,
+                    batch_would_clear,
+                ) = await asyncio.to_thread(
+                    _plan_dry_run_subbatch_stage,
+                    chunk,
+                    chunk_results,
+                )
+                for key, value in batch_counts.items():
+                    counts[key] = counts.get(key, 0) + value
+                would_enrich += batch_would_enrich
+                would_clear += batch_would_clear
                 audited_count += len(chunk)
             else:
-                with transaction() as con:
-                    for candidate, result in zip(chunk, chunk_results):
-                        plan = _plan_store_result(con, candidate, result)
-                        eff_status = plan["effective_status"]
-                        counts[eff_status] = counts.get(eff_status, 0) + 1
-                        previous_quality_status = str(
-                            candidate.get("_existing_quality_status")
-                            or candidate.get("_quality_status")
-                            or "pending"
-                        )
-                        previous_candidate_status = str(candidate.get("status") or "new")
-                        if eff_status != previous_quality_status or (
-                            eff_status == "rejected"
-                            and previous_candidate_status in {"new", "recommended"}
-                        ):
-                            status_changed += 1
-                        if _store_result(con, candidate, result, plan=plan):
-                            enriched += 1
-                    audited_count += len(chunk)
-                    update_job_progress(
-                        audited_count / total_selected, job_id=job_id, con=con
-                    )
+                (
+                    batch_counts,
+                    batch_status_changed,
+                    batch_enriched,
+                ) = await run_fenced_write_stage(
+                    _persist_audit_subbatch_stage,
+                    chunk,
+                    chunk_results,
+                    audited_after_chunk=audited_count + len(chunk),
+                    total_selected=total_selected,
+                    job_id=job_id,
+                )
+                for key, value in batch_counts.items():
+                    counts[key] = counts.get(key, 0) + value
+                status_changed += batch_status_changed
+                enriched += batch_enriched
+                audited_count += len(chunk)
 
             elapsed_so_far = max(0.0, _audit_monotonic() - started_at)
             snapshot = {
@@ -4894,21 +5607,25 @@ async def audit_candidates(
                 elapsed_so_far,
                 dry_run,
             )
+            await _checkpoint_audit_stage(for_write=for_write)
             if audited_count < total_selected and current_job_stop_requested(stop):
                 stopped = True
                 break
 
     elapsed = round(max(0.0, _audit_monotonic() - started_at), 3)
     if dry_run:
-        due_total = (
-            count_candidate_quality_audit_candidates(
-                include_quarantined=retry_quarantined,
-                quarantine_before=effective_quarantine_before,
-                audited_before=audited_before,
+        if only_pending or retry_quarantined:
+            await _checkpoint_audit_stage(for_write=False)
+            due_total = await asyncio.to_thread(
+                lambda: _count_remaining_audit_candidates_stage(
+                    include_quarantined=retry_quarantined,
+                    quarantine_before=effective_quarantine_before,
+                    audited_before=audited_before,
+                    for_write=False,
+                )
             )
-            if (only_pending or retry_quarantined)
-            else total_selected
-        )
+        else:
+            due_total = total_selected
         return {
             "dry_run": True,
             "audited": audited_count,
@@ -4924,18 +5641,21 @@ async def audit_candidates(
         }
 
     if audited_count > 0:
-        with transaction() as con:
-            deduped = _dedupe_and_hide(con)
-            status_changed += deduped
-    remaining = (
-        count_candidate_quality_audit_candidates(
-            include_quarantined=retry_quarantined,
-            quarantine_before=effective_quarantine_before,
-            audited_before=audited_before,
+        await _checkpoint_audit_stage(for_write=True)
+        deduped = await run_fenced_write_stage(_dedupe_audit_candidates_stage)
+        status_changed += deduped
+    if include_remaining and (only_pending or retry_quarantined):
+        await _checkpoint_audit_stage(for_write=True)
+        remaining = await asyncio.to_thread(
+            lambda: _count_remaining_audit_candidates_stage(
+                include_quarantined=retry_quarantined,
+                quarantine_before=effective_quarantine_before,
+                audited_before=audited_before,
+                for_write=True,
+            )
         )
-        if include_remaining and (only_pending or retry_quarantined)
-        else 0
-    )
+    else:
+        remaining = 0
     report: dict[str, Any] = {
         "audited": audited_count,
         **counts,
@@ -4962,6 +5682,8 @@ def _load_sweep_settings(con=None) -> dict[str, str]:
         QUALITY_SWEEP_STARTED_AT_KEY,
         QUALITY_SWEEP_ACTIVE_KEY,
         QUALITY_SWEEP_COMPLETED_AT_KEY,
+        QUALITY_RETRY_QUARANTINED_BEFORE_KEY,
+        QUALITY_RECOVERY_MANUAL_KEY,
     )
     placeholders = ",".join("?" for _ in keys)
     return {
@@ -5140,19 +5862,23 @@ def _load_sweep_state_and_jobs(
     stored = _load_sweep_settings(con)
     job_rows = _query_rows(
         con,
-        "SELECT 'active_manual' AS slot,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
-        "FROM (SELECT id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "SELECT 'active_manual' AS slot,rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM (SELECT rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
         "FROM jobs WHERE kind='candidate_quality' AND status IN ('running','queued') "
         "ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, rowid ASC LIMIT 1) "
         "UNION ALL "
-        "SELECT 'latest_manual' AS slot,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
-        "FROM (SELECT id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "SELECT 'latest_manual' AS slot,rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM (SELECT rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
         "FROM jobs WHERE kind='candidate_quality' ORDER BY rowid DESC LIMIT 1) "
         "UNION ALL "
-        "SELECT 'active_recovery' AS slot,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
-        "FROM (SELECT id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "SELECT 'active_recovery' AS slot,rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM (SELECT rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
         "FROM jobs WHERE kind='candidate_quality_recovery' AND status IN ('running','queued') "
-        "ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, rowid ASC LIMIT 1)",
+        "ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, rowid ASC LIMIT 1) "
+        "UNION ALL "
+        "SELECT 'latest_recovery' AS slot,rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM (SELECT rowid,id,kind,status,progress,error,created_at,started_at,finished_at,attempts "
+        "FROM jobs WHERE kind='candidate_quality_recovery' ORDER BY rowid DESC LIMIT 1)",
     )
     jobs_by_slot: dict[str, dict[str, Any]] = {}
     for item in job_rows:
@@ -5160,6 +5886,48 @@ def _load_sweep_state_and_jobs(
         if slot:
             jobs_by_slot[slot] = item
     return stored, jobs_by_slot
+
+
+def _is_recovery_failure_active(
+    jobs_by_slot: Mapping[str, dict[str, Any]],
+) -> bool:
+    latest_recovery = jobs_by_slot.get("latest_recovery")
+    if not latest_recovery or latest_recovery.get("status") != "failed":
+        return False
+    latest_manual = jobs_by_slot.get("latest_manual")
+    if (
+        latest_manual
+        and latest_manual.get("status") == "complete"
+        and int(latest_manual.get("rowid") or 0) > int(latest_recovery.get("rowid") or 0)
+    ):
+        return False
+    return True
+
+
+def _sanitize_audit_error(raw_error: object) -> str:
+    text = str(raw_error or "").strip()
+    if not text:
+        return "Catalog audit failed."
+    sanitized = safe_error_message(text, limit=2000).strip()
+    return sanitized or "Catalog audit failed."
+
+
+def _count_eligible_quarantined(con) -> int:
+    quarantine_row = (
+        _query_row(
+            con,
+            "SELECT COUNT(*) AS count "
+            "FROM candidate_quality q "
+            "JOIN candidates c ON c.id=q.candidate_id "
+            "LEFT JOIN sources s ON s.id=c.source_id "
+            "WHERE q.quality_status='quarantine' "
+            "AND c.status!='rejected' "
+            "AND (s.enabled=1 OR c.status IN ('saved','imported')) "
+            "AND COALESCE(q.audit_version,'')!='builtin-curated-v1'",
+        )
+        or {}
+    )
+    return max(0, int(quarantine_row.get("count") or 0))
 
 
 def _resolve_sweep_remaining_scope(
@@ -5215,18 +5983,40 @@ def get_candidate_quality_sweep_status(
     stored_started_at = stored.get(QUALITY_SWEEP_STARTED_AT_KEY, "").strip()
     stored_active = stored.get(QUALITY_SWEEP_ACTIVE_KEY) == "1"
     stored_completed_at = stored.get(QUALITY_SWEEP_COMPLETED_AT_KEY, "").strip()
+    retry_cutoff = stored.get(QUALITY_RETRY_QUARANTINED_BEFORE_KEY, "").strip()
+    is_manual_recovery = stored.get(QUALITY_RECOVERY_MANUAL_KEY, "").strip() == "1"
 
     active_manual = jobs_by_slot.get("active_manual")
     latest_manual = jobs_by_slot.get("latest_manual")
     active_recovery = jobs_by_slot.get("active_recovery")
+    latest_recovery = jobs_by_slot.get("latest_recovery")
+    manual_failed = bool(
+        latest_manual
+        and latest_manual["status"] == "failed"
+        and (stored_active or not stored_completed_at)
+    )
+    recovery_failed = _is_recovery_failure_active(jobs_by_slot)
+    quarantined_remaining = _count_eligible_quarantined(con)
 
-    def _remaining_for(mode_name: str, cutoff: str | None = None) -> int:
+    def _remaining_for(
+        mode_name: str,
+        cutoff: str | None = None,
+        *,
+        include_quarantined: bool = False,
+        quarantine_before: str | None = None,
+    ) -> int:
         normalized_cutoff = cutoff or None
-        if remaining_counts is not None and (mode_name, normalized_cutoff) in remaining_counts:
+        if (
+            not include_quarantined
+            and remaining_counts is not None
+            and (mode_name, normalized_cutoff) in remaining_counts
+        ):
             return max(0, int(remaining_counts[(mode_name, normalized_cutoff)]))
         return candidate_quality_audit_remaining(
             mode=mode_name,
             audited_before=normalized_cutoff,
+            include_quarantined=include_quarantined,
+            quarantine_before=quarantine_before,
             con=con,
         )
 
@@ -5239,11 +6029,26 @@ def get_candidate_quality_sweep_status(
         job_id = str(active_manual["id"])
         last_error = None
         can_retry = False
-    elif (
-        latest_manual
-        and latest_manual["status"] == "failed"
-        and (stored_active or not stored_completed_at)
+    elif active_recovery and (is_manual_recovery or bool(retry_cutoff)):
+        mode = "incremental"
+        remaining = _remaining_for(
+            "incremental",
+            None,
+            include_quarantined=bool(retry_cutoff) or is_manual_recovery,
+            quarantine_before=retry_cutoff or None,
+        )
+        status = str(active_recovery["status"])
+        active = True
+        progress = float(active_recovery["progress"] or 0.0)
+        job_id = str(active_recovery["id"])
+        last_error = None
+        can_retry = False
+    elif manual_failed and (
+        not recovery_failed
+        or int((latest_manual or {}).get("rowid") or 0)
+        >= int((latest_recovery or {}).get("rowid") or 0)
     ):
+        assert latest_manual is not None
         mode = stored_mode
         remaining = _remaining_for(
             mode,
@@ -5253,7 +6058,22 @@ def get_candidate_quality_sweep_status(
         active = False
         progress = float(latest_manual["progress"] or 0.0)
         job_id = str(latest_manual["id"])
-        last_error = str(latest_manual["error"] or "Catalog audit failed.")
+        last_error = _sanitize_audit_error(latest_manual.get("error"))
+        can_retry = True
+    elif recovery_failed and not stored_active:
+        assert latest_recovery is not None
+        mode = "incremental"
+        remaining = _remaining_for(
+            "incremental",
+            None,
+            include_quarantined=True,
+            quarantine_before=retry_cutoff or None,
+        )
+        status = "failed"
+        active = False
+        progress = float(latest_recovery["progress"] or 0.0)
+        job_id = str(latest_recovery["id"])
+        last_error = _sanitize_audit_error(latest_recovery.get("error"))
         can_retry = True
     elif stored_active:
         mode = stored_mode
@@ -5266,7 +6086,12 @@ def get_candidate_quality_sweep_status(
         can_retry = remaining > 0
     elif active_recovery:
         mode = "incremental"
-        remaining = _remaining_for("incremental", None)
+        remaining = _remaining_for(
+            "incremental",
+            None,
+            include_quarantined=bool(retry_cutoff),
+            quarantine_before=retry_cutoff or None,
+        )
         status = str(active_recovery["status"])
         active = True
         progress = float(active_recovery["progress"] or 0.0)
@@ -5275,15 +6100,29 @@ def get_candidate_quality_sweep_status(
         can_retry = False
     else:
         mode = "incremental"
-        remaining = _remaining_for("incremental", None)
+        remaining = _remaining_for(
+            "incremental",
+            None,
+            include_quarantined=bool(retry_cutoff),
+            quarantine_before=retry_cutoff or None,
+        )
         has_completed = bool(
             stored_completed_at
             or (latest_manual and latest_manual["status"] == "complete")
+            or (latest_recovery and latest_recovery["status"] == "complete")
         )
         status = "complete" if has_completed else "idle"
         active = False
         progress = 1.0 if has_completed else 0.0
-        job_id = str(latest_manual["id"]) if latest_manual else None
+        if latest_manual and (
+            not latest_recovery
+            or int(latest_manual.get("rowid") or 0) >= int(latest_recovery.get("rowid") or 0)
+        ):
+            job_id = str(latest_manual["id"])
+        elif latest_recovery:
+            job_id = str(latest_recovery["id"])
+        else:
+            job_id = None
         last_error = None
         can_retry = False
 
@@ -5299,6 +6138,7 @@ def get_candidate_quality_sweep_status(
         "batch_size": QUALITY_AUDIT_BATCH_SIZE,
         "subbatch_size": QUALITY_AUDIT_SUBBATCH_SIZE,
         "remaining": remaining,
+        "quarantined_remaining": quarantined_remaining,
         "progress": round(progress, 4),
         "started_at": stored_started_at or None,
         "completed_at": stored_completed_at or None,
@@ -5354,11 +6194,12 @@ def quality_summary(
         }
 
     flag_counts: dict[str, int] = {}
+    quarantine_outage_count = 0
     for item in _query_rows(
         con,
-        "SELECT flags_json, COUNT(*) AS count FROM candidate_quality "
+        "SELECT quality_status, flags_json, COUNT(*) AS count FROM candidate_quality "
         "WHERE flags_json IS NOT NULL AND flags_json != '' AND flags_json != '[]' "
-        "GROUP BY flags_json",
+        "GROUP BY quality_status, flags_json",
     ):
         row_count = int(item.get("count") or 0)
         if row_count <= 0:
@@ -5368,9 +6209,14 @@ def quality_summary(
         except (TypeError, ValueError, json.JSONDecodeError):
             flags = []
         if isinstance(flags, list):
-            for flag in flags:
-                key = str(flag)
+            normalized_flags = [str(flag) for flag in flags]
+            for key in normalized_flags:
                 flag_counts[key] = flag_counts.get(key, 0) + row_count
+            if str(item.get("quality_status") or "") == "quarantine" and (
+                "catalog_provider_unavailable" in normalized_flags
+                or "catalog_provider_rate_limited" in normalized_flags
+            ):
+                quarantine_outage_count += row_count
 
     sweep_state = _load_sweep_state_and_jobs(con)
     target_mode, target_cutoff = _resolve_sweep_remaining_scope(*sweep_state)
@@ -5399,6 +6245,7 @@ def quality_summary(
         "statuses": summary,
         "identifiers": identifiers,
         "flags": dict(sorted(flag_counts.items(), key=lambda item: (-item[1], item[0]))),
+        "quarantine_outage_count": quarantine_outage_count,
         "due": due_total,
         "due_breakdown": due_breakdown,
         "quarantine_retry_days": CATALOG_QUARANTINE_RETRY_DAYS,

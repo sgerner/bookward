@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import tailwindcss from "@tailwindcss/vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { build, type Plugin, type Rollup } from "vite";
+import { build, type Plugin } from "vite";
 import { CdpBrowserSession } from "../lib/components/svelte-dom-test-harness";
 
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -66,7 +66,11 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
             }
             setHarnessUrl(resolved.href);
           }
-          export async function refreshAll() {}
+          export async function refreshAll() {
+            if (typeof window.__onRefreshAll === 'function') {
+              await window.__onRefreshAll();
+            }
+          }
         `;
       }
       if (id === virtualFormsId) {
@@ -171,6 +175,16 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
               const body = init?.body ? JSON.parse(String(init.body)) : {};
               telemetryCalls.push(body);
               return new Response(JSON.stringify({ ok: true }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+            if (url.startsWith('/api/jobs')) {
+              if (customFetchInterceptor) {
+                const intercepted = await customFetchInterceptor(url, init);
+                if (intercepted) return intercepted;
+              }
+              return new Response(JSON.stringify({ jobs: [], has_active: false }), {
                 status: 200,
                 headers: { 'content-type': 'application/json' },
               });
@@ -306,11 +320,28 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
 
           window.__makeBook = makeBook;
 
-          window.__mountContinuationApp = () => {
+          window.__mountContinuationApp = (customOptions = {}) => {
             recommendationCalls.length = 0;
             telemetryCalls.length = 0;
             callIndex = 0;
             customFilteredItems = null;
+            const defaultProfile = {
+              goodreads_url: '',
+              default_source_enabled: 1,
+              librar_url: '',
+              librar_connected: 0,
+              librarr_url: '',
+              librarr_api_key_set: false,
+              librarr_media_type: 'audiobook',
+              embedding_backend: 'local',
+              embedding_model: '',
+              embedding_url: '',
+              embedding_api_key_set: false,
+              nyt_api_key_set: false,
+              google_books_api_key_set: false,
+              source_sync_interval_hours: 24,
+              ...(customOptions?.profile || {}),
+            };
             const state = $state({
               data: {
                 user: { id: 1, username: 'reader', role: 'member', profile_id: 'default', must_change_password: false },
@@ -326,31 +357,22 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
                 backupStatus: null,
                 digestReview: { requested: false, ids: [], books: [] },
                 sources: [],
-                profile: {
-                  goodreads_url: '',
-                  default_source_enabled: 1,
-                  librar_url: '',
-                  librar_connected: 0,
-                  librarr_url: '',
-                  librarr_api_key_set: false,
-                  librarr_media_type: 'audiobook',
-                  embedding_backend: 'local',
-                  embedding_model: '',
-                  embedding_url: '',
-                  embedding_api_key_set: false,
-                  nyt_api_key_set: false,
-                  google_books_api_key_set: false,
-                  source_sync_interval_hours: 24,
-                },
+                profile: defaultProfile,
+                ...(customOptions?.data || {}),
               },
               form: null,
             });
             window.__setMountedForm = (nextForm) => {
               state.form = nextForm;
             };
+            window.__mutateMountedData = (patch) => {
+              state.data = { ...state.data, ...patch };
+            };
+            const initialHref = customOptions?.url || 'http://bookward.test/';
+            window.history.replaceState({}, '', initialHref);
             const target = document.getElementById('app');
             target.innerHTML = '';
-            setHarnessUrl('http://bookward.test/');
+            setHarnessUrl(initialHref);
             flushSync(() => {
               mount(HomePage, { target, props: state });
             });
@@ -380,7 +402,7 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
       target: "esnext",
       minify: false,
       cssCodeSplit: false,
-      rollupOptions: {
+      rolldownOptions: {
         input: "virtual:discover-continuation-entry.svelte.ts",
         output: {
           format: "iife",
@@ -395,7 +417,7 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
   let css = "";
   for (const output of outputs) {
     if (!("output" in output)) continue;
-    for (const chunk of (output as Rollup.RollupOutput).output) {
+    for (const chunk of output.output) {
       if (chunk.type === "chunk") {
         js += `${chunk.code}\n`;
       } else if (typeof chunk.fileName === "string" && chunk.fileName.endsWith(".css")) {
@@ -763,5 +785,488 @@ describe("+page.svelte Discover seed continuity across SSR, mixed, zero-exposure
     expect(report.unfilteredCardBackInUnfilteredRunId).toBe("run-ssr-seed-001");
     expect(report.duringOptimisticUndoRunId).toBeNull();
     expect(report.afterUndoCommitRunId).toBe("run-ssr-seed-001");
+  }, 60_000);
+
+  it("gates threshold digest previews, starts a tracked session on View all, guards filtered Past Decisions Undo offsets, and keeps filtered Discover cards without flashing unfiltered cards during refresh errors", async () => {
+    await browser.loadBundle(bundle);
+
+    const report = await browser.evaluate<{
+      digestEmptyHeading: string;
+      digestHasFooter: boolean;
+      digestLiveStatus: string;
+      digestCallsCount: number;
+      digestTelemetryCount: number;
+      afterViewAllSearch: string;
+      afterViewAllCards: number;
+      afterViewAllHasLoadMore: boolean;
+      afterViewAllFirstRunId: string | null;
+      afterViewAllCall: string;
+      undoneRomanceInFilteredDecisions: boolean;
+      filteredDecisionCountAfterUndo: number;
+      decisionsLoadMoreUrl: string;
+      updatingNoticeShownDuringRefresh: boolean;
+      cardsDuringRefresh: number[];
+      cardsAfterRefreshError: number[];
+      errorAlertVisible: boolean;
+      everFlashedRomanceCard: boolean;
+      cardsAfterRetrySuccess: number[];
+    }>(`(async () => {
+      const wait = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+      const waitFor = async (predicate, label = 'condition', timeoutMs = 3500) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (predicate()) return;
+          await wait(15);
+        }
+        throw new Error('Timed out waiting for ' + label);
+      };
+
+      // --- Part 1: Threshold digest preview (/?view=discover&digest=1) with all candidates below minimum_score ---
+      window.__setFetchInterceptor(async (url) => {
+        if (url === '/api/recommendations?status=recommended&limit=24&offset=0') {
+          const tracked = Array.from({ length: 8 }, (_, idx) =>
+            window.__makeBook(10 + idx + 1, 'Tracked After View All ' + (idx + 1), 'recommended', 'run-view-all-1'),
+          );
+          return new Response(
+            JSON.stringify({
+              items: tracked,
+              has_more: true,
+              recommendation_run_id: 'run-view-all-1',
+            }),
+            {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                'x-bookward-has-more': 'true',
+                'x-bookward-recommendation-run': 'run-view-all-1',
+              },
+            },
+          );
+        }
+        return null;
+      });
+
+      const belowThresholdBooks = Array.from({ length: 8 }, (_, idx) => ({
+        ...window.__makeBook(10 + idx + 1, 'Below Threshold ' + (idx + 1), 'recommended', ''),
+        score: 78 - idx,
+      }));
+
+      window.__mountContinuationApp({
+        url: 'http://bookward.test/?view=discover&digest=1',
+        data: {
+          recommendation_run_id: '',
+          hydrated: { discover: true, saved: true, decisions: true, history: true },
+          books: belowThresholdBooks,
+          recommendations_has_more: true,
+        },
+        profile: {
+          digest: {
+            enabled: true,
+            minimum_score: 90,
+            cadence_days: 7,
+            max_books: 5,
+          },
+        },
+      });
+
+      await wait(220);
+      const digestEmptyHeading = (document.querySelector('main h2')?.textContent || '').trim();
+      const digestHasFooter = Boolean(
+        document.querySelector('[data-pagination-footer]') ||
+          Array.from(document.querySelectorAll('button')).some((b) => (b.textContent || '').includes('Load more')),
+      );
+      const digestSearchInput = document.querySelector('input[aria-label="Search recommendations"]');
+      digestSearchInput.value = 'zzz';
+      digestSearchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await wait(20);
+      digestSearchInput.value = '';
+      digestSearchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await waitFor(
+        () =>
+          Array.from(document.querySelectorAll('[role="status"]')).some((el) =>
+            (el.textContent || '').includes('No digest picks yet.'),
+          ),
+        'No digest picks yet live status announcement',
+      );
+      const digestLiveStatus = Array.from(document.querySelectorAll('[role="status"]'))
+        .map((el) => (el.textContent || '').trim())
+        .filter(Boolean)
+        .join(' | ');
+      const digestCaptured = window.__getCapturedCalls();
+      const digestCallsCount = digestCaptured.recommendationCalls.length;
+      const digestTelemetryCount = digestCaptured.telemetryCalls.length;
+
+      // Click View all -> exits threshold mode, restores Load more, and starts a tracked Discover session
+      const viewAllBtn = Array.from(document.querySelectorAll('button')).find(
+        (b) => (b.textContent || '').trim() === 'View all',
+      );
+      if (!viewAllBtn) throw new Error('Missing View all button');
+      viewAllBtn.click();
+
+      await waitFor(
+        () =>
+          document.querySelectorAll('[data-book-card]').length === 8 &&
+          Boolean(document.querySelector('[data-book-card="11"] input[name="run_id"]')),
+        'View all tracked Discover session',
+      );
+      const afterViewAllSearch = window.location.search;
+      const afterViewAllCards = document.querySelectorAll('[data-book-card]').length;
+      const afterViewAllHasLoadMore = Array.from(document.querySelectorAll('button')).some((b) =>
+        (b.textContent || '').includes('Load more'),
+      );
+      const afterViewAllFirstRunId =
+        document.querySelector('[data-book-card="11"] input[name="run_id"]')?.getAttribute('value') || null;
+      const afterViewAllCall = window.__getCapturedCalls().recommendationCalls[0] || '';
+
+      // --- Part 2: Undoing a non-matching Romance book into filtered Past Decisions (Science Fiction) ---
+      let decisionsLoadMoreUrl = '';
+      window.__handleEnhancedSubmit = async ({ action, formData }) => {
+        if (action.includes('undoDecision')) {
+          const ids = formData.getAll('id').map((raw) => Number(raw));
+          return {
+            type: 'success',
+            status: 200,
+            data: {
+              message: 'Decision undone.',
+              delta: {
+                books: ids.map((id) => ({ id, status: 'rejected' })),
+              },
+            },
+          };
+        }
+        const id = Number(formData.get('id'));
+        const status = String(formData.get('status') || 'saved');
+        return {
+          type: 'success',
+          status: 200,
+          data: {
+            message: 'Book added to your shortlist.',
+            undo_id: 9001,
+            id,
+            undo_label: 'shortlisting this book',
+            delta: {
+              books: [{ id, status }],
+            },
+          },
+        };
+      };
+
+      window.__setFetchInterceptor(async (url) => {
+        if (url.includes('status=decisions') && url.includes('genre=Science+Fiction')) {
+          const parsed = new URL(url, 'http://bookward.test');
+          const offset = Number(parsed.searchParams.get('offset') || '0');
+          if (offset === 0) {
+            const page1 = Array.from({ length: 24 }, (_, idx) => ({
+              ...window.__makeBook(800 + idx + 1, 'SciFi Decision ' + (idx + 1), 'rejected', ''),
+              genres: ['Science Fiction'],
+            }));
+            return new Response(
+              JSON.stringify({ items: page1, has_more: true, recommendation_run_id: '' }),
+              {
+                status: 200,
+                headers: { 'content-type': 'application/json', 'x-bookward-has-more': 'true' },
+              },
+            );
+          }
+          decisionsLoadMoreUrl = url;
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  ...window.__makeBook(825, 'SciFi Decision 25', 'rejected', ''),
+                  genres: ['Science Fiction'],
+                },
+              ],
+              has_more: false,
+              recommendation_run_id: '',
+            }),
+            {
+              status: 200,
+              headers: { 'content-type': 'application/json', 'x-bookward-has-more': 'false' },
+            },
+          );
+        }
+        return null;
+      });
+
+      const romanceDecision = {
+        ...window.__makeBook(901, 'Velvet Harbor Romance', 'rejected', ''),
+        genres: ['Romance'],
+      };
+      window.__mountContinuationApp({
+        url: 'http://bookward.test/?view=decisions',
+        data: {
+          recommendation_run_id: '',
+          hydrated: { discover: false, saved: true, decisions: true, history: true },
+          books: [],
+          recommendations_has_more: false,
+          decisions: [romanceDecision],
+          decisions_has_more: true,
+          decision_genres: ['Romance', 'Science Fiction'],
+        },
+      });
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="901"]')), 'initial Romance decision');
+
+      // Shortlist Romance book 901 so its Undo banner restores { id: 901, status: 'rejected' }
+      document.querySelector('[data-book-card="901"] [data-card-action="save"]').click();
+      await waitFor(() => Boolean(document.querySelector('[data-undo-button]')), 'Undo banner for 901');
+
+      // Filter Past Decisions by genre "Science Fiction" -> loads 24 SciFi decisions with has_more=true
+      const decisionsGenreSelect = Array.from(document.querySelectorAll('select')).find((sel) =>
+        Array.from(sel.options).some((opt) => opt.value === 'Science Fiction'),
+      );
+      decisionsGenreSelect.value = 'Science Fiction';
+      decisionsGenreSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="824"]')), '24 SciFi decisions loaded');
+
+      // Click Undo -> restores Romance book 901 to rejected, which MUST stay excluded from Science Fiction slice & offset
+      document.querySelector('[data-undo-button]').click();
+      await waitFor(() => !document.querySelector('[data-undo-button]'), 'Undo committed');
+      await wait(30);
+
+      const undoneRomanceInFilteredDecisions = Boolean(document.querySelector('[data-book-card="901"]'));
+      const filteredDecisionCountAfterUndo = document.querySelectorAll('[data-book-card]').length;
+
+      const loadMoreDecisionsBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+        (b.textContent || '').includes('Load more decisions'),
+      );
+      loadMoreDecisionsBtn.click();
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="825"]')), 'SciFi Decision 25 loaded');
+
+      // --- Part 3: Refreshing Discover under active genre filter keeps matching cards, shows updating notice, and never flashes unfiltered cards on error ---
+      const SCORE_JOB_ID = '11111111-1111-4111-8111-111111111111';
+      let releaseRefreshRun = null;
+      let refreshAttempt = 0;
+
+      window.__onRefreshAll = async () => {
+        window.__mutateMountedData({
+          books: Array.from({ length: 8 }, (_, idx) => ({
+            ...window.__makeBook(500 + idx + 1, 'Romance Unfiltered ' + (idx + 1), 'recommended', ''),
+            genres: ['Romance'],
+          })),
+          recommendation_run_id: '',
+          recommendations_has_more: true,
+        });
+      };
+
+      window.__handleEnhancedSubmit = async ({ formData }) => {
+        const id = Number(formData.get('id'));
+        const status = String(formData.get('status') || 'saved');
+        return {
+          type: 'success',
+          status: 200,
+          data: {
+            message: 'Saved.',
+            job_id: SCORE_JOB_ID,
+            delta: {
+              books: [{ id, status }],
+            },
+          },
+        };
+      };
+
+      window.__setFetchInterceptor(async (url) => {
+        if (url.startsWith('/api/jobs/')) {
+          return new Response(
+            JSON.stringify({
+              id: SCORE_JOB_ID,
+              kind: 'score',
+              status: 'complete',
+              result: { scored: 8 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('genre=Science+Fiction')) {
+          const items =
+            refreshAttempt === 0
+              ? [
+                  { ...window.__makeBook(601, 'SciFi Filtered 1', 'recommended', 'run-scifi-init'), genres: ['Science Fiction'] },
+                  { ...window.__makeBook(602, 'SciFi Filtered 2', 'recommended', 'run-scifi-init'), genres: ['Science Fiction'] },
+                ]
+              : [
+                  { ...window.__makeBook(601, 'SciFi Filtered 1', 'recommended', 'run-scifi-fresh'), genres: ['Science Fiction'] },
+                  { ...window.__makeBook(603, 'SciFi Filtered 3', 'recommended', 'run-scifi-fresh'), genres: ['Science Fiction'] },
+                ];
+          return new Response(
+            JSON.stringify({
+              items,
+              has_more: false,
+              recommendation_run_id: refreshAttempt === 0 ? 'run-scifi-init' : 'run-scifi-fresh',
+            }),
+            {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                'x-bookward-has-more': 'false',
+                'x-bookward-recommendation-run': refreshAttempt === 0 ? 'run-scifi-init' : 'run-scifi-fresh',
+              },
+            },
+          );
+        }
+        if (url === '/api/recommendations?status=recommended&limit=24&offset=0') {
+          refreshAttempt += 1;
+          if (refreshAttempt === 1) {
+            await new Promise((resolve) => {
+              releaseRefreshRun = resolve;
+            });
+            return new Response(
+              JSON.stringify({ detail: 'Temporary upstream failure' }),
+              { status: 503, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              items: Array.from({ length: 8 }, (_, idx) => ({
+                ...window.__makeBook(500 + idx + 1, 'Romance Unfiltered ' + (idx + 1), 'recommended', 'run-refresh-2'),
+                genres: ['Romance'],
+              })),
+              has_more: true,
+              recommendation_run_id: 'run-refresh-2',
+            }),
+            {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                'x-bookward-has-more': 'true',
+                'x-bookward-recommendation-run': 'run-refresh-2',
+              },
+            },
+          );
+        }
+        return null;
+      });
+
+      const romanceSsrBooks = Array.from({ length: 8 }, (_, idx) => ({
+        ...window.__makeBook(500 + idx + 1, 'Romance Unfiltered ' + (idx + 1), 'recommended', 'run-ssr-romance'),
+        genres: ['Romance'],
+      }));
+      window.__mountContinuationApp({
+        url: 'http://bookward.test/?view=discover',
+        data: {
+          recommendation_run_id: 'run-ssr-romance',
+          hydrated: { discover: true, saved: true, decisions: true, history: true },
+          books: romanceSsrBooks,
+          recommendations_has_more: true,
+          recommendation_genres: ['Romance', 'Science Fiction'],
+        },
+      });
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="501"]')), 'initial Discover loaded');
+
+      const discoverGenreSelect = Array.from(document.querySelectorAll('select')).find((sel) =>
+        Array.from(sel.options).some((opt) => opt.value === 'Science Fiction'),
+      );
+      discoverGenreSelect.value = 'Science Fiction';
+      discoverGenreSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await waitFor(
+        () =>
+          Boolean(document.querySelector('[data-book-card="601"]')) &&
+          !document.querySelector('[data-book-card="501"]'),
+        'Science Fiction filter active',
+      );
+
+      let everFlashedRomanceCard = false;
+      const checkNoRomanceFlash = () => {
+        for (let id = 501; id <= 508; id += 1) {
+          if (document.querySelector('[data-book-card="' + id + '"]')) {
+            everFlashedRomanceCard = true;
+          }
+        }
+      };
+      const observer = new MutationObserver(checkNoRomanceFlash);
+      observer.observe(document.body, { childList: true, subtree: true });
+
+      // Save card 602, which completes SCORE_JOB_ID and triggers refreshDiscoverWorkspace while card 601 remains
+      document.querySelector('[data-book-card="602"] [data-card-action="save"]').click();
+      await waitFor(() => releaseRefreshRun !== null, 'Discover refresh session started');
+      await wait(25);
+      checkNoRomanceFlash();
+
+      const updatingNoticeShownDuringRefresh = (document.body.textContent || '').includes(
+        'Updating recommendations…',
+      );
+      const cardsDuringRefresh = Array.from(document.querySelectorAll('[data-book-card]')).map((el) =>
+        Number(el.getAttribute('data-book-card')),
+      );
+
+      // Fail the refresh run -> matching card 601 stays, error alert shows, zero Romance cards flash
+      releaseRefreshRun();
+      await waitFor(
+        () => (document.body.textContent || '').includes('Temporary upstream failure'),
+        'refresh error alert rendered',
+      );
+      await wait(30);
+      checkNoRomanceFlash();
+
+      const cardsAfterRefreshError = Array.from(document.querySelectorAll('[data-book-card]')).map((el) =>
+        Number(el.getAttribute('data-book-card')),
+      );
+      const errorAlertVisible = (document.body.textContent || '').includes('Temporary upstream failure');
+
+      // Click Try again -> refresh succeeds and reloads filtered Science Fiction slice (601, 603)
+      const tryAgainBtn = Array.from(document.querySelectorAll('button')).find(
+        (b) => (b.textContent || '').includes('Try again'),
+      );
+      tryAgainBtn.click();
+      await waitFor(() => Boolean(document.querySelector('[data-book-card="603"]')), 'fresh filtered SciFi cards loaded');
+      checkNoRomanceFlash();
+      observer.disconnect();
+
+      const cardsAfterRetrySuccess = Array.from(document.querySelectorAll('[data-book-card]')).map((el) =>
+        Number(el.getAttribute('data-book-card')),
+      );
+
+      window.__onRefreshAll = null;
+      window.__setFetchInterceptor(null);
+
+      return {
+        digestEmptyHeading,
+        digestHasFooter,
+        digestLiveStatus,
+        digestCallsCount,
+        digestTelemetryCount,
+        afterViewAllSearch,
+        afterViewAllCards,
+        afterViewAllHasLoadMore,
+        afterViewAllFirstRunId,
+        afterViewAllCall,
+        undoneRomanceInFilteredDecisions,
+        filteredDecisionCountAfterUndo,
+        decisionsLoadMoreUrl,
+        updatingNoticeShownDuringRefresh,
+        cardsDuringRefresh,
+        cardsAfterRefreshError,
+        errorAlertVisible,
+        everFlashedRomanceCard,
+        cardsAfterRetrySuccess,
+      };
+    })()`);
+
+    expect(report.digestEmptyHeading).toBe("No digest picks yet");
+    expect(report.digestHasFooter).toBe(false);
+    expect(report.digestLiveStatus).toContain("No digest picks yet.");
+    expect(report.digestCallsCount).toBe(0);
+    expect(report.digestTelemetryCount).toBe(0);
+
+    expect(report.afterViewAllSearch).not.toContain("digest=1");
+    expect(report.afterViewAllCards).toBe(8);
+    expect(report.afterViewAllHasLoadMore).toBe(true);
+    expect(report.afterViewAllFirstRunId).toBe("run-view-all-1");
+    expect(report.afterViewAllCall).toBe(
+      "/api/recommendations?status=recommended&limit=24&offset=0",
+    );
+
+    expect(report.undoneRomanceInFilteredDecisions).toBe(false);
+    expect(report.filteredDecisionCountAfterUndo).toBe(24);
+    expect(report.decisionsLoadMoreUrl).toBe(
+      "/api/recommendations?status=decisions&limit=24&offset=24&genre=Science+Fiction",
+    );
+
+    expect(report.updatingNoticeShownDuringRefresh).toBe(true);
+    expect(report.cardsDuringRefresh).toEqual([601]);
+    expect(report.cardsAfterRefreshError).toEqual([601]);
+    expect(report.errorAlertVisible).toBe(true);
+    expect(report.everFlashedRomanceCard).toBe(false);
+    expect(report.cardsAfterRetrySuccess).toEqual([601, 603]);
   }, 60_000);
 });

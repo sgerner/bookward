@@ -138,3 +138,12 @@ def test_real_fit_affine_conversion_matches_final_rounding_and_clipping(monkeypa
     corrected = rank_candidates(reads, rv, candidates, cv)
     assert [item['score'] for item in corrected] == [round(min(100., item['score'] + .5), 1) for item in base]
     assert corrected[-1]['score'] == 100.
+
+
+def test_ranking_exports_profile_calibration_without_unreferenced_wrapper():
+    from afterword_engine import ranking
+
+    assert "calibrate_publication_era_with_profile" in ranking.__all__
+    assert "calibrate_publication_era" not in ranking.__all__
+    assert hasattr(ranking, "calibrate_publication_era_with_profile")
+    assert not hasattr(ranking, "calibrate_publication_era")

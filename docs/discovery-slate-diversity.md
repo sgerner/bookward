@@ -5,7 +5,11 @@ eight `recommended` books after the existing score, interaction
 personalization, and any genre or search filter steps. Full-pool genre summaries
 are computed before filtering, and the anti-redundancy pass runs on the matching
 pool before pagination so filtered views and page boundaries use the same final
-order without carrying over variety notes from excluded genres.
+order without carrying over variety notes from excluded genres. When an active
+search query matches a normalized contributor on the slate, that contributor is
+exempt from the two-book author repeat cap so author searches keep matching
+books in descending score order while unfiltered and genre-only queries retain
+the variety cap.
 
 The pass considers only local swaps. A book can move at most three positions,
 and a replacement must be within five points of the displaced book's score.
@@ -36,7 +40,7 @@ the active bounds, and aggregate swap counts. It does not include author names,
 titles, vectors, or interaction text. The recommendation run's policy version
 also changed to `rating-kernel-recency-era-confidence-interaction-installation-slate-v4`
 so outcomes can be separated from earlier ranking behavior while archived legacy
-runs continue to replay with their original author keys.
+runs continue to replay with their original author keys and explanation rules.
 
 This is a conservative serving heuristic, not evidence that readers prefer a
 more varied list. Evaluate saves, passes, attributed ratings, and later

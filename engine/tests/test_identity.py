@@ -2999,6 +2999,69 @@ def test_cross_import_matching_partial_chronology_rss_isbn_repair_and_read_delet
     }
 
 
+def test_read_identity_index_suppresses_six_mononym_classics_and_falls_back_to_secondary_only_when_needed():
+    from afterword_engine.identity import (
+        book_author_display_map,
+        book_author_identity_keys,
+        book_row_author_display_map,
+        book_row_author_identity_keys,
+    )
+    from afterword_engine.ingestion import _flip_last_first_author, _librarything_authors
+
+    reads = [
+        {"title": "The Odyssey", "author": "Homer", "additional_authors": "Emily Wilson (Translator)"},
+        {"title": "The Aeneid", "author": "Virgil, Robert Fitzgerald (Translator)"},
+        {"title": "Inferno", "author": "Dante"},
+        {"title": "Metamorphoses", "author": "Ovid", "additional_authors": "Rolfe Humphries (Translator)"},
+        {"title": "The Republic", "author": "Plato, Desmond Lee (Translator)"},
+        {"title": "If Not, Winter", "author": "Sappho", "additional_authors": "Anne Carson (Translator)"},
+    ]
+    read_index = ReadIdentityIndex.from_reads(reads)
+
+    mononym_candidates = [
+        {"title": "The Odyssey", "author": "Homer, Robert Fagles (Translator), Ian McKellen (Narrator)"},
+        {"title": "The Aeneid (Unabridged)", "author": "Virgil / Sarah Ruden (Translator), Simon Callow (Narrator)"},
+        {"title": "Inferno", "author": "Dante, Allen Mandelbaum (Translator), Barry Moser (Illustrator)"},
+        {"title": "Metamorphoses", "author": "Ovid, Stephanie McCarter (Translator)"},
+        {"title": "The Republic", "author": "Plato, Robin Waterfield (Translator), Charlton Griffin (Narrator)"},
+        {"title": "If Not, Winter", "author": "Sappho, Diane Rayor (Translator)"},
+    ]
+    for candidate in mononym_candidates:
+        assert read_index.matches(candidate) is True, candidate
+
+    # Primary mononym keys are retained while secondary translator/narrator/editor/illustrator credits are excluded.
+    assert book_author_identity_keys("Homer, Emily Wilson (Translator)") == {"homer"}
+    assert book_author_identity_keys("Homer, Ian McKellen (Narrator)") == {"homer"}
+    assert book_row_author_identity_keys(
+        {"author": "Homer", "additional_authors": "Emily Wilson (Translator), Bernard Knox (Introduction)"}
+    ) == {"homer"}
+    assert book_row_author_display_map(
+        {"author": "Homer", "additional_authors": "Emily Wilson (Translator)"}
+    ) == {"homer": "Homer"}
+
+    # Role-stripped secondary credits are used ONLY when a work has no primary author.
+    assert book_author_identity_keys("Emily Wilson (Editor)") == {"emily wilson"}
+    assert book_row_author_identity_keys(
+        {"author": "Anonymous", "additional_authors": "Seamus Heaney (Translator)"}
+    ) == {"seamus heaney"}
+    assert book_author_display_map("Ellen Datlow (Editor) & Terri Windling (Editor)") == {
+        "ellen datlow": "Ellen Datlow",
+        "terri windling": "Terri Windling",
+    }
+
+    # LibraryThing detaches role notes before comma inversion instead of placing (Translator) between given and surname.
+    assert _flip_last_first_author("Wilson, Emily (Translator)") == "Emily Wilson (Translator)"
+    assert _flip_last_first_author("Vonnegut, Kurt, Jr. (Author)") == "Kurt Vonnegut, Jr. (Author)"
+    assert _librarything_authors(
+        {"primary author": "Homer", "other authors": "Wilson, Emily (Translator)"}
+    ) == ("Homer", "Emily Wilson (Translator)")
+    assert _librarything_authors(
+        {
+            "primary author": "Homer",
+            "other authors": "Wilson, Emily (Translator); McKellen, Ian (Narrator)",
+        }
+    ) == ("Homer", "Emily Wilson (Translator), Ian McKellen (Narrator)")
+
 def test_fold_latin_part_uax15_cache_and_invariant_contracts():
     import unicodedata
     from afterword_engine import identity as identity_mod
