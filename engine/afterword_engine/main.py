@@ -137,7 +137,14 @@ from .http_bounds import (
     stream_bytes_async,
     stream_json_async,
 )
-from .security import safe_error_message, validate_public_url, validate_service_url
+from .security import (
+    parse_allowed_hosts,
+    resolve_service_target_async,
+    safe_error_message,
+    send_pinned_bytes_async,
+    validate_public_url,
+    validate_service_url,
+)
 from .opml import (
     OPML_FILENAME,
     OPML_MAX_BYTES,
@@ -3276,7 +3283,7 @@ class EngineSettings(BaseModel):
             if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment): raise ValueError("Librarr URL cannot contain credentials, query parameters, or fragments")
             normalize_media_type(self.librarr_media_type)
             if check_librarr_host and self.librarr_url:
-                allowed = {host.strip().lower() for host in settings.librarr_allowed_hosts.split(",") if host.strip()}
+                allowed = parse_allowed_hosts(settings.librarr_allowed_hosts)
                 validate_service_url(self.librarr_url, allowed)
 
 
@@ -9379,7 +9386,28 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
         )
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
-    allowed = {host.strip().lower() for host in settings.librarr_allowed_hosts.split(",") if host.strip()}
+    allowed = parse_allowed_hosts(settings.librarr_allowed_hosts)
+    with connect() as con:
+        existing_attempt = con.execute(
+            "SELECT status FROM librarr_imports WHERE idempotency_key=?",
+            (key,),
+        ).fetchone()
+    already_complete = bool(existing_attempt and existing_attempt["status"] == "complete")
+    wishlist_target = None
+    if not already_complete:
+        if candidate["status"] not in {"recommended", "saved", "imported"}:
+            raise HTTPException(409, "Shortlist this book before importing it")
+        try:
+            wishlist_target = await resolve_service_target_async(
+                raw_librarr_url,
+                "/api/wishlist",
+                allowed_hosts=allowed,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                502,
+                f"Librarr request failed: {safe_error_message(exc, limit=1000)}",
+            ) from exc
     with transaction() as con:
         current_before = con.execute(
             "SELECT status FROM candidates WHERE id=?",
@@ -9419,29 +9447,56 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
             }
         if claimed_status not in {"recommended", "saved", "imported"}:
             raise HTTPException(409, "Shortlist this book before importing it")
-        try:
-            validate_service_url(raw_librarr_url, allowed)
-        except ValueError as exc:
-            raise HTTPException(502, f"Librarr request failed: {safe_error_message(exc, limit=1000)}") from exc
         if attempt and attempt["status"] == "pending":
             raise HTTPException(409, "This book is already being imported")
-        if attempt:
-            con.execute(
-                "UPDATE librarr_imports SET candidate_id=?,status='pending',error=NULL,updated_at=CURRENT_TIMESTAMP "
-                "WHERE idempotency_key=?",
-                (candidate_id, key),
+        if wishlist_target is not None:
+            if attempt:
+                con.execute(
+                    "UPDATE librarr_imports SET candidate_id=?,status='pending',error=NULL,updated_at=CURRENT_TIMESTAMP "
+                    "WHERE idempotency_key=?",
+                    (candidate_id, key),
+                )
+            else:
+                con.execute(
+                    "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(?,?,'pending')",
+                    (candidate_id, key),
+                )
+    if wishlist_target is None:
+        try:
+            wishlist_target = await resolve_service_target_async(
+                raw_librarr_url,
+                "/api/wishlist",
+                allowed_hosts=allowed,
             )
-        else:
-            con.execute(
-                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(?,?,'pending')",
-                (candidate_id, key),
-            )
+        except ValueError as exc:
+            raise HTTPException(
+                502,
+                f"Librarr request failed: {safe_error_message(exc, limit=1000)}",
+            ) from exc
+        with transaction() as con:
+            attempt = con.execute(
+                "SELECT status FROM librarr_imports WHERE idempotency_key=?",
+                (key,),
+            ).fetchone()
+            if attempt and attempt["status"] == "pending":
+                raise HTTPException(409, "This book is already being imported")
+            if attempt:
+                con.execute(
+                    "UPDATE librarr_imports SET candidate_id=?,status='pending',error=NULL,updated_at=CURRENT_TIMESTAMP "
+                    "WHERE idempotency_key=?",
+                    (candidate_id, key),
+                )
+            else:
+                con.execute(
+                    "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(?,?,'pending')",
+                    (candidate_id, key),
+                )
     try:
         async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
-            _response, body = await stream_bytes_async(
-                client,
+            _response, body = await send_pinned_bytes_async(
                 "POST",
-                f"{raw_librarr_url.rstrip('/')}/api/wishlist",
+                wishlist_target,
+                client=client,
                 headers={"X-Api-Key": librarr_api_key, "Idempotency-Key": key},
                 json={"title": candidate["title"], "author": candidate["author"], "media_type": media_type},
                 max_bytes=settings.librarr_max_bytes,

@@ -837,12 +837,17 @@ def test_embeddings_rerankers_and_discord_enforce_byte_caps(database, monkeypatc
     monkeypatch.setattr(settings, "discord_max_bytes", 100_000)
     discord_stream = CountingAsyncStream(b"d" * 40_000, 10)
     secret_webhook = "https://discord.com/api/webhooks/999/super-secret-webhook-token"
-    respx.post(secret_webhook).mock(
+    discord_route = respx.post(
+        f"https://{PINNED_IP}/api/webhooks/999/super-secret-webhook-token"
+    ).mock(
         return_value=httpx.Response(200, headers={"content-type": "text/plain"}, stream=discord_stream)
     )
     with pytest.raises(RuntimeError, match="Discord webhook request failed") as discord_exc:
         asyncio.run(digest._send_discord({"discord_webhook_url": secret_webhook}, {"content": "hi"}))
     assert "super-secret-webhook-token" not in str(discord_exc.value)
+    assert discord_route.call_count == 1
+    assert discord_route.calls[0].request.headers["host"] == "discord.com"
+    assert discord_route.calls[0].request.extensions["sni_hostname"] == "discord.com"
     assert discord_stream.chunks_yielded == 3
     assert discord_stream.closed is True
 
