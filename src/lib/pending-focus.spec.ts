@@ -4,9 +4,12 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import {
 	buildReadHistoryDateFocusFallbacks,
 	captureReadHistoryDateFocus,
+	captureRetryFocusContext,
 	isDocumentFocusLost,
+	parkRetryFocusTarget,
 	reconcilePendingFocusAfterUpdate,
 	reconcileReadHistoryDateFocus,
+	reconcileRetryFocusAfterUpdate,
 	resolvePendingActionFallback,
 	type PendingFocusDocumentLike
 } from './pending-focus';
@@ -202,6 +205,36 @@ describe('pending-focus unit utilities (reusing modal-focus primitives)', () => 
 		});
 		expect(activeTab.focus).toHaveBeenCalledWith({ preventScroll: true });
 		expect(doc.activeElement).toBe(activeTab);
+
+		// Clearing unreadable NYT / LibraryThing keys moves focus to remaining warning button or #backup-recovery button
+		const disconnectedClearBtn = new MockHTMLElement({ isConnected: false });
+		const remainingClearBtn = new MockHTMLElement();
+		const backupPrimaryBtn = new MockHTMLElement();
+		doc.elements.set(
+			'[data-unreadable-credentials-warning] button[type="submit"]:not(:disabled)',
+			remainingClearBtn
+		);
+		doc.elements.set('#backup-recovery button[type="submit"]:not(:disabled)', backupPrimaryBtn);
+		doc.activeElement = doc.body;
+		reconcilePendingFocusAfterUpdate({
+			doc,
+			submitter: disconnectedClearBtn as unknown as Element,
+			hadFocus: true,
+			fallback: resolvePendingActionFallback('clear-nyt-key')
+		});
+		expect(remainingClearBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(remainingClearBtn);
+
+		doc.elements.delete('[data-unreadable-credentials-warning] button[type="submit"]:not(:disabled)');
+		doc.activeElement = doc.body;
+		reconcilePendingFocusAfterUpdate({
+			doc,
+			submitter: disconnectedClearBtn as unknown as Element,
+			hadFocus: true,
+			fallback: resolvePendingActionFallback('clear-librarything-key')
+		});
+		expect(backupPrimaryBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(backupPrimaryBtn);
 	});
 
 	it('focuses an enabled sibling audit button during incremental audit and falls back to #catalog-audit-settings on full audit lock', () => {
@@ -309,6 +342,128 @@ describe('pending-focus unit utilities (reusing modal-focus primitives)', () => 
 		});
 		expect(sourceFilterSelect.focus).toHaveBeenCalledWith({ preventScroll: true });
 		expect(doc.activeElement).toBe(sourceFilterSelect);
+	});
+
+	it('restores retry focus to remounted retry button on failure, moves to loaded content on recovery, respects manual Tab, and contains modal scope', () => {
+		const doc = setupMockDoc();
+		const retryBtn1 = new MockHTMLElement();
+		doc.elements.set('[data-slice-retry="saved"]', retryBtn1);
+		doc.activeElement = retryBtn1;
+
+		const ctxFail = captureRetryFocusContext({ doc });
+		expect(ctxFail.hadFocusBeforeRetry).toBe(true);
+
+		// Retry starts -> old retry button unmounts and focus drops to body
+		retryBtn1.isConnected = false;
+		doc.elements.delete('[data-slice-retry="saved"]');
+		doc.activeElement = doc.body;
+
+		// Failure remounts a fresh retry button -> focus returns to new retry button
+		const retryBtn2 = new MockHTMLElement();
+		doc.elements.set('[data-slice-retry="saved"]', retryBtn2);
+		reconcileRetryFocusAfterUpdate({
+			context: ctxFail,
+			outcome: 'error',
+			retryTargets: '[data-slice-retry="saved"]',
+			recoveryTargets: '[data-card-action="mark-read"]'
+		});
+		expect(retryBtn2.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(retryBtn2);
+
+		// Second retry succeeds -> focus moves to loaded card control
+		const ctxSuccess = captureRetryFocusContext({ doc });
+		retryBtn2.isConnected = false;
+		doc.elements.delete('[data-slice-retry="saved"]');
+		doc.activeElement = doc.body;
+
+		const loadedCardBtn = new MockHTMLElement();
+		doc.elements.set('[data-card-action="mark-read"]', loadedCardBtn);
+		reconcileRetryFocusAfterUpdate({
+			context: ctxSuccess,
+			outcome: 'ready',
+			retryTargets: '[data-slice-retry="saved"]',
+			recoveryTargets: '[data-card-action="mark-read"]'
+		});
+		expect(loadedCardBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(loadedCardBtn);
+
+		// Manual Tab during in-flight retry is preserved
+		const retryBtn3 = new MockHTMLElement();
+		const navBtn = new MockHTMLElement();
+		doc.activeElement = retryBtn3;
+		const ctxManualTab = captureRetryFocusContext({ doc });
+		retryBtn3.isConnected = false;
+		doc.activeElement = navBtn;
+		reconcileRetryFocusAfterUpdate({
+			context: ctxManualTab,
+			outcome: 'ready',
+			retryTargets: '[data-slice-retry="saved"]',
+			recoveryTargets: '[data-card-action="mark-read"]'
+		});
+		expect(doc.activeElement).toBe(navBtn);
+
+		// Modal dialog scope: parks focus mid-flight and restores inside dialog on failure and recovery
+		const modalSearchSubmit = new MockHTMLElement();
+		const modalRetry1 = new MockHTMLElement();
+		const modalRetry2 = new MockHTMLElement();
+		const modalResultAdd = new MockHTMLElement();
+		const modalElements = new Map<string, MockHTMLElement>([
+			['[data-librarr-search-submit]', modalSearchSubmit],
+			['[data-librarr-retry]', modalRetry1]
+		]);
+		const modalDialog = new MockHTMLElement({ tagName: 'DIALOG', open: true });
+		modalDialog.querySelector = (selector: string) => modalElements.get(selector) ?? null;
+		const modalScope = Object.assign(modalDialog, {
+			contains: (node: Node | null) =>
+				node === (modalSearchSubmit as unknown as Node) ||
+				node === (modalRetry1 as unknown as Node) ||
+				node === (modalRetry2 as unknown as Node) ||
+				node === (modalResultAdd as unknown as Node)
+		});
+
+		doc.activeElement = modalRetry1;
+		const ctxModal = captureRetryFocusContext({ doc, scope: modalScope });
+		modalRetry1.isConnected = false;
+		modalElements.delete('[data-librarr-retry]');
+		doc.activeElement = doc.body;
+
+		parkRetryFocusTarget(
+			ctxModal,
+			['[data-librarr-search-submit]'],
+			modalScope as unknown as ParentNode
+		);
+		expect(doc.activeElement).toBe(modalSearchSubmit);
+
+		// Modal retry fails -> moves from parked submit button back to remounted Retry button
+		modalElements.set('[data-librarr-retry]', modalRetry2);
+		reconcileRetryFocusAfterUpdate({
+			context: ctxModal,
+			outcome: 'error',
+			retryTargets: ['[data-librarr-retry]'],
+			recoveryTargets: ['[data-librarr-result-action]'],
+			scope: modalScope as unknown as ParentNode
+		});
+		expect(doc.activeElement).toBe(modalRetry2);
+
+		// Modal retry recovers -> moves inside dialog to loaded result action
+		const ctxModalRecover = captureRetryFocusContext({ doc, scope: modalScope });
+		modalRetry2.isConnected = false;
+		modalElements.delete('[data-librarr-retry]');
+		doc.activeElement = doc.body;
+		parkRetryFocusTarget(
+			ctxModalRecover,
+			['[data-librarr-search-submit]'],
+			modalScope as unknown as ParentNode
+		);
+		modalElements.set('[data-librarr-result-action]', modalResultAdd);
+		reconcileRetryFocusAfterUpdate({
+			context: ctxModalRecover,
+			outcome: 'ready',
+			retryTargets: ['[data-librarr-retry]'],
+			recoveryTargets: ['[data-librarr-result-action]'],
+			scope: modalScope as unknown as ParentNode
+		});
+		expect(doc.activeElement).toBe(modalResultAdd);
 	});
 });
 
@@ -1261,7 +1416,7 @@ describe('Pending focus, repeated keyboard activation, and failure recovery acro
 				const input = document.getElementById('mark-read-date');
 				return {
 					ariaInvalid: input?.getAttribute('aria-invalid') ?? null,
-					errorText: document.getElementById('mark-read-error')?.textContent?.trim() ?? '',
+					errorText: document.getElementById('mark-read-date-error')?.textContent?.trim() ?? '',
 					activeId: document.activeElement?.id ?? ''
 				};
 			})()
@@ -1474,6 +1629,8 @@ describe('+page.svelte and layout.css narrowed pending-focus guardrails', () => 
 			'isPending("compact-storage")',
 			'isPending("toggle-retention")',
 			'isPending("create-backup")',
+			'isPending("clear-nyt-key")',
+			'isPending("clear-librarything-key")',
 			'isPending("librarr")',
 			'isPending("embeddings")',
 			'isPending("rebuild-embeddings")',

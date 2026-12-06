@@ -495,6 +495,8 @@ describe('auth form accessibility SSR markup', () => {
 		expect(deleteConfirmTag).toContain('required');
 
 		for (const headingId of [
+			'account-profile-heading',
+			'account-username-heading',
 			'account-password-heading',
 			'account-sso-heading',
 			'account-sessions-heading',
@@ -504,8 +506,8 @@ describe('auth form accessibility SSR markup', () => {
 			expect(accountHtml).toContain(`aria-labelledby="${headingId}"`);
 			expect(accountHtml).toContain(`id="${headingId}"`);
 		}
-		expect(countOpeningTags(accountHtml, 'section')).toBe(5);
-		expect(countOpeningTags(accountHtml, 'section', 'aria-labelledby="')).toBe(5);
+		expect(countOpeningTags(accountHtml, 'section')).toBe(7);
+		expect(countOpeningTags(accountHtml, 'section', 'aria-labelledby="')).toBe(7);
 
 		for (const headingId of [
 			'admin-create-account-heading',
@@ -523,7 +525,7 @@ describe('auth form accessibility SSR markup', () => {
 		expect(countOpeningTags(adminHtml, 'article', 'aria-labelledby="')).toBe(2);
 	});
 
-	it('omits inputmode="numeric" on #mark-read-date and scopes aria-invalid + #mark-read-error aria-describedby to date validation errors', () => {
+	it('omits inputmode="numeric" on #mark-read-date and links date validation errors to the date field', () => {
 		const sampleBook = {
 			id: 55,
 			title: 'Piranesi',
@@ -581,9 +583,9 @@ describe('auth form accessibility SSR markup', () => {
 			expect(invalidDateTag).not.toContain('inputmode=');
 			expect(invalidDateTag).toContain('aria-invalid="true"');
 			expect(invalidDateTag).toContain(
-				'aria-describedby="mark-read-error mark-read-date-hint"'
+				'aria-describedby="mark-read-date-error mark-read-date-hint"'
 			);
-			expect(invalidHtml).toContain('id="mark-read-error"');
+			expect(invalidHtml).toContain('id="mark-read-date-error"');
 		}
 	});
 });
@@ -734,7 +736,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			.map((n) => ({ role: String(n.role?.value ?? ''), name: String(n.name?.value ?? '') }));
 	}
 
-	it('exposes 5 named region landmarks, unique Current password and Confirmation names, and pattern title hints on /account', async () => {
+	it('exposes 7 named region landmarks, unique Current password and Confirmation names, and pattern title hints on /account', async () => {
 		await session.evaluate(`
 			(() => {
 				window.__setRoute('account', {
@@ -764,6 +766,8 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 
 		const regions = await getAxNodesByRole('region');
 		expect(regions.map((r) => r.name)).toEqual([
+			'Profile',
+			'Username',
 			'Password',
 			'Single sign-on',
 			'Active sessions',
@@ -776,6 +780,9 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 		expect(new Set(textboxNames).size).toBe(textboxNames.length);
 		expect([...textboxNames].sort()).toEqual(
 			[
+				'Display name',
+				'New username',
+				'Current password to change your username',
 				'Current password to change your password',
 				'New password',
 				'Current password to reset your reading history',
@@ -785,6 +792,11 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			].sort()
 		);
 
+		expect(await session.getAxSummary('#account-username-current-password')).toEqual({
+			role: 'textbox',
+			name: 'Current password to change your username',
+			description: ''
+		});
 		expect(await session.getAxSummary('#account-current-password')).toEqual({
 			role: 'textbox',
 			name: 'Current password to change your password',
@@ -845,6 +857,8 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 
 		expect(domCheck.resetTitle).toBe('Type RESET in uppercase to confirm.');
 		expect(domCheck.deleteTitle).toBe('Type DELETE in uppercase to confirm.');
+		expect(domCheck.formNoValidateStates['?/updateProfile']).toBe(true);
+		expect(domCheck.formNoValidateStates['?/changeUsername']).toBe(true);
 		expect(domCheck.formNoValidateStates['?/changePassword']).toBe(true);
 		expect(domCheck.formNoValidateStates['?/resetHistory']).toBe(true);
 		expect(domCheck.formNoValidateStates['?/deleteAccount']).toBe(true);
@@ -1325,6 +1339,30 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			errorElementText: 'Use a password between 12 and 1024 characters.',
 			activeElementId: 'reset-password-user-2'
 		});
+
+		const adminRoleRes = await submitFormAndInspect({
+			formSelector: 'form[action="?/setRole"]',
+			fillValues: {
+				'input[name="current_password"]': 'AdminValid123!',
+				'input[name="confirm_username"]': ''
+			},
+			failureFormState: {
+				formId: 'setRole-admin-1',
+				error: true,
+				message: 'Type the account identifier to confirm demoting this administrator.',
+				fieldErrors: {
+					confirm_username: 'Type the account identifier to confirm demoting this administrator.'
+				}
+			},
+			expectedErrorControlId: 'role-confirm-admin-1'
+		});
+		expect(adminRoleRes).toMatchObject({
+			noValidate: true,
+			invalidEvents: 0,
+			ariaInvalid: 'true',
+			errorElementText: 'Type the account identifier to confirm demoting this administrator.',
+			activeElementId: 'role-confirm-admin-1'
+		});
 	});
 
 	it('preserves keyboard focus across repeated Enter/Space presses on /login HTTP 429 lockouts and /admin <details> forms, and recovers pending state for retry', async () => {
@@ -1654,7 +1692,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).'
 		);
 		expect(markReadInvalidAx.description).toContain(
-			'Enter a year, month, or exact day. Future dates are not allowed.'
+			'Enter YYYY, YYYY-MM, or YYYY-MM-DD. Future dates are not allowed.'
 		);
 
 		// Editing #mark-read-date clears date error and aria-invalid immediately
@@ -1707,7 +1745,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 				);
 				window.__flush();
 				const putCountAfterIme = window.__putCalls.length;
-				const hasErrorAfterIme = Boolean(document.getElementById('read-date-error-301'));
+				const hasErrorAfterIme = Boolean(document.getElementById('read-date-301-error'));
 				if (hasErrorAfterIme) {
 					throw new Error('IME Enter should not validate or submit');
 				}
@@ -1722,7 +1760,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 					putCountAfterInvalid: window.__putCalls.length,
 					ariaInvalid: input.getAttribute('aria-invalid'),
 					ariaDescribedby: input.getAttribute('aria-describedby'),
-					errorText: document.getElementById('read-date-error-301')?.textContent?.trim() ?? ''
+					errorText: document.getElementById('read-date-301-error')?.textContent?.trim() ?? ''
 				};
 			})()
 		`);
@@ -1730,7 +1768,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			putCountAfterIme: 0,
 			putCountAfterInvalid: 0,
 			ariaInvalid: 'true',
-			ariaDescribedby: 'read-date-error-301 read-date-hint-301',
+			ariaDescribedby: 'read-date-301-error read-date-301-hint',
 			errorText: 'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).'
 		});
 
@@ -1760,7 +1798,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			return {
 				putBody: window.__putCalls.at(-1)?.body ?? {},
 				ariaInvalid: input?.getAttribute('aria-invalid') ?? null,
-				hasError: Boolean(document.getElementById('read-date-error-301'))
+				hasError: Boolean(document.getElementById('read-date-301-error'))
 			};
 		})()`);
 		expect(afterEnterSave).toEqual({
@@ -1804,5 +1842,827 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 		expect(afterSourceTransition.visibleCount).toBe(2);
 		expect(afterSourceTransition.activeTag).not.toBe('BODY');
 		expect(afterSourceTransition.activeId).toBe('read-date-301');
+	});
+
+	it('exposes AX disabled: true and busy: true across all 13 enhanced submit buttons on /account and /admin while pending, blocks repeat Enter/click POSTs, and keeps focus', async () => {
+		async function getAxButtonState(selector: string): Promise<{
+			disabled: boolean;
+			busy: boolean;
+		}> {
+			const doc = (await session.send('DOM.getDocument', { depth: 0 })) as {
+				root: { nodeId: number };
+			};
+			const queried = (await session.send('DOM.querySelector', {
+				nodeId: doc.root.nodeId,
+				selector
+			})) as { nodeId: number };
+			if (!queried.nodeId) throw new Error(`Missing button selector: ${selector}`);
+			const ax = (await session.send('Accessibility.getPartialAXTree', {
+				nodeId: queried.nodeId,
+				fetchRelatives: false
+			})) as {
+				nodes?: Array<{
+					ignored?: boolean;
+					properties?: Array<{ name?: string; value?: { value?: unknown } }>;
+				}>;
+			};
+			const node = (ax.nodes ?? []).find((n) => !n.ignored) ?? (ax.nodes ?? [])[0];
+			const propVal = (name: string) =>
+				Boolean(node?.properties?.find((p) => p.name === name)?.value?.value);
+			return {
+				disabled: propVal('disabled'),
+				busy: propVal('busy')
+			};
+		}
+
+		async function verifyPendingSubmitButton(formSelector: string) {
+			const btnSelector = `${formSelector} button[type="submit"]`;
+			const rect = await session.evaluate<{ x: number; y: number }>(`
+				(() => {
+					let attempts = 0;
+					let resolver = null;
+					window.__pendingAuditAttempts = () => attempts;
+					window.__resolvePendingAudit = () =>
+						resolver?.({
+							result: { type: 'failure', status: 400, data: { formId: '__noop__', error: true, fieldErrors: {} } },
+							apply: async () => {},
+						});
+					window.__mockFormAction = () => {
+						attempts += 1;
+						return new Promise((resolve) => {
+							resolver = resolve;
+						});
+					};
+					const formEl = document.querySelector(${JSON.stringify(formSelector)});
+					if (!formEl) throw new Error('Missing form ' + ${JSON.stringify(formSelector)});
+					const details = formEl.closest('details');
+					if (details) details.open = true;
+					const btn = formEl.querySelector('button[type="submit"]');
+					btn.scrollIntoView({ block: 'center' });
+					btn.focus();
+					const box = btn.getBoundingClientRect();
+					return { x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2) };
+				})()
+			`);
+
+			await session.pressKey('Enter');
+			// Repeat Enter and pointer click while pending must dispatch zero duplicate POST requests and keep focus
+			await session.pressKey('Enter');
+			await session.mouseClickAt(rect.x, rect.y);
+
+			const inFlightDom = await session.evaluate<{
+				attempts: number;
+				ariaDisabled: string | null;
+				ariaBusy: string | null;
+				nativeDisabled: boolean;
+				focused: boolean;
+			}>(`
+				(async () => {
+					await new Promise((r) => setTimeout(r, 15));
+					window.__flush();
+					const btn = document.querySelector(${JSON.stringify(btnSelector)});
+					return {
+						attempts: window.__pendingAuditAttempts(),
+						ariaDisabled: btn.getAttribute('aria-disabled'),
+						ariaBusy: btn.getAttribute('aria-busy'),
+						nativeDisabled: btn.disabled,
+						focused: document.activeElement === btn,
+					};
+				})()
+			`);
+			const inFlightAx = await getAxButtonState(btnSelector);
+
+			await session.evaluate(`
+				(async () => {
+					window.__resolvePendingAudit();
+					await new Promise((r) => setTimeout(r, 20));
+					window.__flush();
+				})()
+			`);
+
+			const settledDom = await session.evaluate<{
+				ariaDisabled: string | null;
+				ariaBusy: string | null;
+				focused: boolean;
+			}>(`
+				(() => {
+					const btn = document.querySelector(${JSON.stringify(btnSelector)});
+					return {
+						ariaDisabled: btn.getAttribute('aria-disabled'),
+						ariaBusy: btn.getAttribute('aria-busy'),
+						focused: document.activeElement === btn,
+					};
+				})()
+			`);
+			const settledAx = await getAxButtonState(btnSelector);
+
+			expect(inFlightDom, `${formSelector} DOM while pending`).toEqual({
+				attempts: 1,
+				ariaDisabled: 'true',
+				ariaBusy: 'true',
+				nativeDisabled: false,
+				focused: true
+			});
+			expect(inFlightAx, `${formSelector} AXTree while pending`).toEqual({
+				disabled: true,
+				busy: true
+			});
+			expect(settledDom, `${formSelector} DOM after settle`).toEqual({
+				ariaDisabled: null,
+				ariaBusy: null,
+				focused: true
+			});
+			expect(settledAx, `${formSelector} AXTree after settle`).toEqual({
+				disabled: false,
+				busy: false
+			});
+		}
+
+		// Mount /account with all 7 enhanced forms active
+		await session.evaluate(`
+			(() => {
+				window.__setRoute('account', {
+					user: {
+						id: 'u-1',
+						profile_id: 'prof-1',
+						username: 'alice',
+						has_local_username: true,
+						display_name: 'Alice',
+						role: 'admin',
+						must_change_password: false,
+					},
+					methods: {
+						password_enabled: true,
+						has_local_username: true,
+						recent_auth_verified: false,
+						oidc_identities: [
+							{ id: 1, issuer: 'https://sso.example', email: 'alice@sso.example', created_at: '' },
+						],
+					},
+					sessions: [
+						{
+							session_id: 'sess-current',
+							client_label: 'Current Browser',
+							auth_method: 'password',
+							created_at: '2026-10-01T00:00:00Z',
+							last_seen_at: '2026-10-01T00:00:00Z',
+							is_current: true,
+						},
+						{
+							session_id: 'sess-other',
+							client_label: 'Other Device',
+							auth_method: 'password',
+							created_at: '2026-10-01T00:00:00Z',
+							last_seen_at: '2026-10-01T00:00:00Z',
+							is_current: false,
+						},
+					],
+					oidcEnabled: true,
+					forcePasswordChange: false,
+					reauthenticationRequired: true,
+					identityLinked: false,
+					linkError: false,
+				}, null);
+				window.__flush();
+			})()
+		`);
+
+		const accountForms = [
+			'form[action="?/changePassword"]',
+			'form[action="?/unlink"]',
+			'form[action="?/confirmReauth"]',
+			'form[action="?/revokeSession"]',
+			'form[action="?/revokeOtherSessions"]',
+			'form[action="?/resetHistory"]',
+			'form[action="?/deleteAccount"]'
+		];
+		expect(accountForms).toHaveLength(7);
+		for (const formSelector of accountForms) {
+			await verifyPendingSubmitButton(formSelector);
+		}
+
+		// Mount /admin with all 6 enhanced form actions active
+		await session.evaluate(`
+			(() => {
+				window.__setRoute('admin', {
+					user: { id: 'admin-1', profile_id: 'prof-admin' },
+					current_user_id: 'admin-1',
+					identityBackup: null,
+					accounts: [
+						{
+							id: 'admin-1',
+							profile_id: 'prof-admin',
+							username: 'admin',
+							has_local_username: true,
+							display_name: 'Admin',
+							role: 'admin',
+							status: 'active',
+						},
+						{
+							id: 'user-2',
+							profile_id: 'prof-2',
+							username: 'alice',
+							has_local_username: true,
+							display_name: 'Alice',
+							role: 'user',
+							status: 'active',
+						},
+					],
+				}, null);
+				window.__flush();
+			})()
+		`);
+
+		const adminForms = [
+			'form[action="?/create"]',
+			'article[aria-labelledby="account-heading-user-2"] form[action="?/unlock"]',
+			'form[action="?/setStatus"]',
+			'form[action="?/deleteAccount"]',
+			'form[action="?/resetPassword"]',
+			'form[action="?/createAuthBackup"]'
+		];
+		expect(adminForms).toHaveLength(6);
+		for (const formSelector of adminForms) {
+			await verifyPendingSubmitButton(formSelector);
+		}
+	});
+});
+
+describe('reader modals and reading history FormField accessibility in Chromium AXTree', () => {
+	let session: CdpBrowserSession;
+
+	beforeAll(async () => {
+		const bundle = await compileSvelteClientBundle({
+			entryFile: 'src/lib/__virtual_reader_form_a11y_entry.ts',
+			files: {
+				'src/lib/__virtual_ReaderFormA11yHost.svelte': `
+					<script lang="ts">
+						import ReadingHistoryPanel from './components/reader/ReadingHistoryPanel.svelte';
+						import MarkReadModal from './components/reader/MarkReadModal.svelte';
+						import LibrarrModal from './components/reader/LibrarrModal.svelte';
+						import { createMarkReadSubmit } from './reader-form-actions.ts';
+
+						let activeSurface = $state<'history' | 'markRead' | 'librarr' | null>(null);
+						const cacheKey = {};
+						const sessionKey = {};
+						let actionErrors = $state<string[]>([]);
+						let actionSuccesses = $state<string[]>([]);
+
+						let markReadBook = $state<{
+							id: number;
+							title: string;
+							author: string;
+							cover_url?: string | null;
+							status: string;
+						} | null>(null);
+						let markReadError = $state('');
+						let markReadFieldErrors = $state<Record<string, string>>({});
+						let pendingKeys = $state<Record<string, boolean>>({});
+
+						let librarrOpen = $state(false);
+						let librarrTrigger = $state(0);
+						let librarrBook = $state<{ id: number; title: string; author: string } | null>(null);
+
+						function submitMarkRead(bookId: number) {
+							return createMarkReadSubmit({
+								bookId,
+								isPending: (key) => Boolean(pendingKeys[key]),
+								setError: (msg) => {
+									markReadError = msg;
+								},
+								setFieldErrors: (fe) => {
+									markReadFieldErrors = fe;
+								},
+								setPending: (key, val) => {
+									pendingKeys = { ...pendingKeys, [key]: val };
+								},
+								startOptimistic: () => ({}),
+								onSuccess: () => {},
+							});
+						}
+
+						(window as unknown as Record<string, unknown>).__mountHistory = () => {
+							actionErrors = [];
+							actionSuccesses = [];
+							activeSurface = 'history';
+						};
+						(window as unknown as Record<string, unknown>).__mountMarkRead = () => {
+							markReadError = '';
+							markReadFieldErrors = {};
+							markReadBook = {
+								id: 42,
+								title: 'The Left Hand of Darkness',
+								author: 'Ursula K. Le Guin',
+								cover_url: null,
+								status: 'shortlist',
+							};
+							activeSurface = 'markRead';
+						};
+						(window as unknown as Record<string, unknown>).__mountLibrarr = () => {
+							librarrBook = {
+								id: 88,
+								title: 'Piranesi',
+								author: 'Susanna Clarke',
+							};
+							librarrTrigger += 1;
+							librarrOpen = true;
+							activeSurface = 'librarr';
+						};
+						(window as unknown as Record<string, unknown>).__getAnnouncements = () => ({
+							errors: actionErrors,
+							successes: actionSuccesses,
+						});
+					</script>
+
+					{#if activeSurface === 'history'}
+						<ReadingHistoryPanel
+							{cacheKey}
+							{sessionKey}
+							isOpen={true}
+							serverHistory={[]}
+							decisionsSearch=""
+							browserTimeZone="UTC"
+							profileHeaders={{}}
+							announceActionSuccess={(m) => (actionSuccesses = [...actionSuccesses, m])}
+							announceActionError={(m) => (actionErrors = [...actionErrors, m])}
+						/>
+					{:else if activeSurface === 'markRead'}
+						<MarkReadModal
+							book={markReadBook as never}
+							bind:error={markReadError}
+							bind:fieldErrors={markReadFieldErrors}
+							isPending={(key) => Boolean(pendingKeys[key])}
+							{submitMarkRead}
+							motionDuration={() => 0}
+							onClose={() => (markReadBook = null)}
+						/>
+					{:else if activeSurface === 'librarr'}
+						<LibrarrModal
+							open={librarrOpen}
+							book={librarrBook}
+							searchTrigger={librarrTrigger}
+							configuredMediaType="ebook"
+							profileHeaders={{}}
+							getRunId={() => ''}
+							recordBookEvent={() => {}}
+							announceActionSuccess={(m) => (actionSuccesses = [...actionSuccesses, m])}
+							motionDuration={() => 0}
+							motionDelay={() => 0}
+							onClose={() => (librarrOpen = false)}
+						/>
+					{/if}
+				`,
+				'src/lib/__virtual_reader_form_a11y_entry.ts': `
+					import { flushSync, mount } from 'svelte';
+					import Host from './__virtual_ReaderFormA11yHost.svelte';
+
+					mount(Host, { target: document.getElementById('app')! });
+					(window as unknown as Record<string, unknown>).__flush = flushSync;
+				`
+			}
+		});
+		session = await CdpBrowserSession.launch();
+		await session.loadBundle(bundle);
+	}, 60_000);
+
+	afterAll(async () => {
+		await session?.close();
+	});
+
+	async function getAxNodeDetails(
+		selector: string
+	): Promise<{ role: string; name: string; description: string; invalid?: string }> {
+		const doc = (await session.send('DOM.getDocument', { depth: 0 })) as {
+			root: { nodeId: number };
+		};
+		const queried = (await session.send('DOM.querySelector', {
+			nodeId: doc.root.nodeId,
+			selector
+		})) as { nodeId: number };
+		const ax = (await session.send('Accessibility.getPartialAXTree', {
+			nodeId: queried.nodeId,
+			fetchRelatives: false
+		})) as {
+			nodes?: Array<{
+				ignored?: boolean;
+				role?: { value?: string };
+				name?: { value?: string };
+				description?: { value?: string };
+				properties?: Array<{ name?: string; value?: { value?: unknown } }>;
+			}>;
+		};
+		const target = (ax.nodes ?? []).find((n) => !n.ignored) ?? (ax.nodes ?? [])[0];
+		const invalidProp = target?.properties?.find((p) => p.name === 'invalid')?.value?.value;
+		return {
+			role: String(target?.role?.value ?? ''),
+			name: String(target?.name?.value ?? ''),
+			description: String(target?.description?.value ?? ''),
+			...(invalidProp !== undefined ? { invalid: String(invalidProp) } : {})
+		};
+	}
+
+	it('validates ReadingHistoryPanel dates with parseOptionalReadAtInput, links RSS warnings, recovers focus, clears on edit, and names book titles on rollback', async () => {
+		await session.evaluate(`(async () => {
+			window.fetch = async (url, init) => {
+				const href = String(url);
+				if (href.startsWith('/api/reading-history/scores')) {
+					return new Response(JSON.stringify({ scores: [] }), {
+						status: 200,
+						headers: { 'content-type': 'application/json' },
+					});
+				}
+				if (href === '/api/reading-history') {
+					return new Response(JSON.stringify({
+						items: [
+							{
+								id: 101,
+								title: 'Station Eleven',
+								author: 'Emily St. John Mandel',
+								rating: 4.5,
+								read_at: '2024-06-01',
+								source: 'manual',
+								created_at: '2024-06-01T00:00:00Z',
+								algorithm_score: 91.2,
+								algorithm_explanation: [],
+								rank_score: null,
+							},
+							{
+								id: 102,
+								title: 'Piranesi',
+								author: 'Susanna Clarke',
+								rating: null,
+								read_at: '2024-03',
+								source: 'goodreads_rss',
+								created_at: '2024-03-10T00:00:00Z',
+								algorithm_score: 88.4,
+								algorithm_explanation: [],
+								rank_score: null,
+							},
+						],
+					}), { status: 200, headers: { 'content-type': 'application/json' } });
+				}
+				if (href === '/api/reading-history/101' && init?.method === 'PUT') {
+					return new Response(JSON.stringify({ message: 'Database busy, try again.' }), {
+						status: 500,
+						headers: { 'content-type': 'application/json' },
+					});
+				}
+				return new Response('{}', { status: 200 });
+			};
+			window.__mountHistory();
+			window.__flush();
+			for (let i = 0; i < 30; i += 1) {
+				if (document.getElementById('read-date-101')) break;
+				await new Promise((r) => setTimeout(r, 15));
+				window.__flush();
+			}
+		})()`);
+
+		const initialDom = await session.evaluate<{
+			hint101: string;
+			describedBy101: string | null;
+			describedBy102: string | null;
+			rssWarning102: string | null;
+		}>(`(() => ({
+			hint101: document.getElementById('read-date-101-hint')?.textContent?.trim() ?? '',
+			describedBy101: document.getElementById('read-date-101')?.getAttribute('aria-describedby') ?? null,
+			describedBy102: document.getElementById('read-date-102')?.getAttribute('aria-describedby') ?? null,
+			rssWarning102: document.getElementById('read-date-rss-warning-102')?.textContent?.trim() ?? null,
+		}))()`);
+
+		expect(initialDom.hint101).toContain('YYYY, YYYY-MM, or YYYY-MM-DD');
+		expect(initialDom.hint101.toLowerCase()).toContain('future');
+		expect(initialDom.describedBy101).toBe('read-date-101-hint');
+		expect(initialDom.describedBy102).toBe('read-date-102-hint read-date-rss-warning-102');
+		expect(initialDom.rssWarning102).toContain('Goodreads RSS');
+
+		// Typing "null" renders READ_DATE_INPUT_VALIDATION_MESSAGE without mentioning "null", sets aria-invalid, prepends error id, and focuses #read-date-101
+		const afterNull = await session.evaluate<
+			Promise<{
+				ariaInvalid: string | null;
+				describedBy: string | null;
+				errorText: string;
+				errorRole: string | null;
+				activeId: string;
+			}>
+		>(`(async () => {
+			const input = document.getElementById('read-date-101');
+			input.value = 'null';
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			window.__flush();
+			const saveBtn = document.querySelector('[data-save-read-date="101"]');
+			saveBtn.focus();
+			saveBtn.click();
+			await new Promise((r) => setTimeout(r, 20));
+			window.__flush();
+			const errorEl = document.getElementById('read-date-101-error');
+			return {
+				ariaInvalid: input.getAttribute('aria-invalid'),
+				describedBy: input.getAttribute('aria-describedby'),
+				errorText: errorEl?.textContent?.trim() ?? '',
+				errorRole: errorEl?.getAttribute('role') ?? null,
+				activeId: document.activeElement?.id ?? '',
+			};
+		})()`);
+
+		expect(afterNull).toEqual({
+			ariaInvalid: 'true',
+			describedBy: 'read-date-101-error read-date-101-hint',
+			errorText: 'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).',
+			errorRole: 'alert',
+			activeId: 'read-date-101'
+		});
+		expect(afterNull.errorText.toLowerCase()).not.toContain('null');
+
+		const axAfterNull = await getAxNodeDetails('#read-date-101');
+		expect(axAfterNull.invalid).toBe('true');
+		expect(axAfterNull.description).toContain(
+			'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).'
+		);
+
+		// Editing clears the error immediately; typing "10/2024" re-triggers validation without mentioning "null"
+		const afterEditAndSlash = await session.evaluate<
+			Promise<{
+				clearedInvalid: string | null;
+				clearedErrorExists: boolean;
+				slashErrorText: string;
+				slashActiveId: string;
+			}>
+		>(`(async () => {
+			const input = document.getElementById('read-date-101');
+			input.value = '10/2024';
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			window.__flush();
+			const clearedInvalid = input.getAttribute('aria-invalid');
+			const clearedErrorExists = Boolean(document.getElementById('read-date-101-error'));
+			const saveBtn = document.querySelector('[data-save-read-date="101"]');
+			saveBtn.focus();
+			saveBtn.click();
+			await new Promise((r) => setTimeout(r, 20));
+			window.__flush();
+			return {
+				clearedInvalid,
+				clearedErrorExists,
+				slashErrorText: document.getElementById('read-date-101-error')?.textContent?.trim() ?? '',
+				slashActiveId: document.activeElement?.id ?? '',
+			};
+		})()`);
+
+		expect(afterEditAndSlash).toEqual({
+			clearedInvalid: null,
+			clearedErrorExists: false,
+			slashErrorText: 'Enter a valid completion date (YYYY, YYYY-MM, or YYYY-MM-DD).',
+			slashActiveId: 'read-date-101'
+		});
+
+		// Submitting a future date on Goodreads RSS card #read-date-102 prepends error before hint and RSS warning and focuses #read-date-102
+		const afterFuture102 = await session.evaluate<
+			Promise<{
+				ariaInvalid: string | null;
+				describedBy: string | null;
+				errorText: string;
+				activeId: string;
+			}>
+		>(`(async () => {
+			const input = document.getElementById('read-date-102');
+			input.value = '2099-01-01';
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			window.__flush();
+			const saveBtn = document.querySelector('[data-save-read-date="102"]');
+			saveBtn.focus();
+			saveBtn.click();
+			await new Promise((r) => setTimeout(r, 20));
+			window.__flush();
+			return {
+				ariaInvalid: input.getAttribute('aria-invalid'),
+				describedBy: input.getAttribute('aria-describedby'),
+				errorText: document.getElementById('read-date-102-error')?.textContent?.trim() ?? '',
+				activeId: document.activeElement?.id ?? '',
+			};
+		})()`);
+
+		expect(afterFuture102).toEqual({
+			ariaInvalid: 'true',
+			describedBy: 'read-date-102-error read-date-102-hint read-date-rss-warning-102',
+			errorText: 'Completion date cannot be in the future.',
+			activeId: 'read-date-102'
+		});
+
+		// Valid save that fails on server rolls back and announces error containing item.title
+		const rollbackAnnouncements = await session.evaluate<Promise<string[]>>(`(async () => {
+			const input = document.getElementById('read-date-101');
+			input.value = '2024-05-15';
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			window.__flush();
+			const saveBtn = document.querySelector('[data-save-read-date="101"]');
+			saveBtn.click();
+			await new Promise((r) => setTimeout(r, 40));
+			window.__flush();
+			return [...window.__getAnnouncements().errors];
+		})()`);
+
+		expect(rollbackAnnouncements.at(-1)).toContain('Station Eleven');
+	});
+
+	it('validates MarkReadModal #mark-read-date, links #mark-read-date-error, focuses #mark-read-date, and preserves #mark-read-error for server failures', async () => {
+		await session.evaluate(`(() => {
+			window.__mountMarkRead();
+			window.__flush();
+		})()`);
+
+		const initialMarkRead = await session.evaluate<{
+			hint: string;
+			describedBy: string | null;
+			ariaInvalid: string | null;
+		}>(`(() => {
+			const input = document.getElementById('mark-read-date');
+			return {
+				hint: document.getElementById('mark-read-date-hint')?.textContent?.trim() ?? '',
+				describedBy: input?.getAttribute('aria-describedby') ?? null,
+				ariaInvalid: input?.getAttribute('aria-invalid') ?? null,
+			};
+		})()`);
+
+		expect(initialMarkRead.hint).toContain('YYYY, YYYY-MM, or YYYY-MM-DD');
+		expect(initialMarkRead.hint.toLowerCase()).toContain('future');
+		expect(initialMarkRead.describedBy).toBe('mark-read-date-hint');
+		expect(initialMarkRead.ariaInvalid).toBeNull();
+
+		// Submitting a future date sets aria-invalid="true", links #mark-read-date-error first in aria-describedby, and focuses #mark-read-date
+		const afterFutureSubmit = await session.evaluate<
+			Promise<{
+				ariaInvalid: string | null;
+				describedBy: string | null;
+				errorText: string;
+				activeId: string;
+				formAlertExists: boolean;
+			}>
+		>(`(async () => {
+			const input = document.getElementById('mark-read-date');
+			input.value = '2099-01-01';
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			window.__flush();
+			const form = input.closest('form');
+			const submitBtn = form.querySelector('button[type="submit"]');
+			submitBtn.focus();
+			form.requestSubmit(submitBtn);
+			await new Promise((r) => setTimeout(r, 25));
+			window.__flush();
+			return {
+				ariaInvalid: input.getAttribute('aria-invalid'),
+				describedBy: input.getAttribute('aria-describedby'),
+				errorText: document.getElementById('mark-read-date-error')?.textContent?.trim() ?? '',
+				activeId: document.activeElement?.id ?? '',
+				formAlertExists: Boolean(document.getElementById('mark-read-error')),
+			};
+		})()`);
+
+		expect(afterFutureSubmit).toEqual({
+			ariaInvalid: 'true',
+			describedBy: 'mark-read-date-error mark-read-date-hint',
+			errorText: 'Completion date cannot be in the future.',
+			activeId: 'mark-read-date',
+			formAlertExists: false
+		});
+
+		const axMarkRead = await getAxNodeDetails('#mark-read-date');
+		expect(axMarkRead.invalid).toBe('true');
+		expect(axMarkRead.description).toContain('Completion date cannot be in the future.');
+
+		// Non-field 503 failure renders #mark-read-error alert and keeps submit button focused
+		const afterServer503 = await session.evaluate<
+			Promise<{
+				ariaInvalid: string | null;
+				alertText: string;
+				focusedSubmit: boolean;
+			}>
+		>(`(async () => {
+			window.__mockFormAction = async () => ({
+				result: {
+					type: 'failure',
+					status: 503,
+					data: { message: 'Engine temporarily unavailable.' },
+				},
+			});
+			const input = document.getElementById('mark-read-date');
+			input.value = '2024-08-15';
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			window.__flush();
+			const form = input.closest('form');
+			const submitBtn = form.querySelector('button[type="submit"]');
+			submitBtn.focus();
+			form.requestSubmit(submitBtn);
+			await new Promise((r) => setTimeout(r, 30));
+			window.__flush();
+			return {
+				ariaInvalid: input.getAttribute('aria-invalid'),
+				alertText: document.getElementById('mark-read-error')?.textContent?.trim() ?? '',
+				focusedSubmit: document.activeElement === submitBtn,
+			};
+		})()`);
+
+		expect(afterServer503).toEqual({
+			ariaInvalid: null,
+			alertText: 'Engine temporarily unavailable.',
+			focusedSubmit: true
+		});
+	});
+
+	it('exposes minlength="2" and #librarr-search-query-hint in LibrarrModal and focuses #librarr-search-query with #librarr-search-query-error on short queries', async () => {
+		await session.evaluate(`(async () => {
+			window.fetch = async () =>
+				new Response(JSON.stringify({ results: [] }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+				});
+			window.__mountLibrarr();
+			window.__flush();
+			await new Promise((r) => setTimeout(r, 25));
+			window.__flush();
+		})()`);
+
+		const initialLibrarr = await session.evaluate<{
+			hasNoValidate: boolean;
+			minLength: string | null;
+			hintText: string;
+			describedBy: string | null;
+		}>(`(() => {
+			const input = document.getElementById('librarr-search-query');
+			const form = input?.closest('form');
+			return {
+				hasNoValidate: Boolean(form?.hasAttribute('novalidate')),
+				minLength: input?.getAttribute('minlength') ?? null,
+				hintText: document.getElementById('librarr-search-query-hint')?.textContent?.trim() ?? '',
+				describedBy: input?.getAttribute('aria-describedby') ?? null,
+			};
+		})()`);
+
+		expect(initialLibrarr).toEqual({
+			hasNoValidate: true,
+			minLength: '2',
+			hintText: 'Enter at least two characters to search by title or author.',
+			describedBy: 'librarr-search-query-hint'
+		});
+
+		// Submitting a 1-character query sets aria-invalid="true", links #librarr-search-query-error, and focuses #librarr-search-query
+		const afterShortQuery = await session.evaluate<
+			Promise<{
+				ariaInvalid: string | null;
+				describedBy: string | null;
+				errorText: string;
+				activeId: string;
+			}>
+		>(`(async () => {
+			const input = document.getElementById('librarr-search-query');
+			input.value = 'a';
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			window.__flush();
+			const form = input.closest('form');
+			const submitBtn = form.querySelector('button[type="submit"]');
+			submitBtn.focus();
+			form.requestSubmit(submitBtn);
+			await new Promise((r) => setTimeout(r, 25));
+			window.__flush();
+			return {
+				ariaInvalid: input.getAttribute('aria-invalid'),
+				describedBy: input.getAttribute('aria-describedby'),
+				errorText: document.getElementById('librarr-search-query-error')?.textContent?.trim() ?? '',
+				activeId: document.activeElement?.id ?? '',
+			};
+		})()`);
+
+		expect(afterShortQuery).toEqual({
+			ariaInvalid: 'true',
+			describedBy: 'librarr-search-query-error librarr-search-query-hint',
+			errorText: 'Enter at least two characters.',
+			activeId: 'librarr-search-query'
+		});
+
+		const axLibrarr = await getAxNodeDetails('#librarr-search-query');
+		expect(axLibrarr.invalid).toBe('true');
+		expect(axLibrarr.description).toContain('Enter at least two characters.');
+
+		// Editing clears aria-invalid and #librarr-search-query-error
+		const afterEdit = await session.evaluate<{
+			ariaInvalid: string | null;
+			errorExists: boolean;
+			describedBy: string | null;
+		}>(`(() => {
+			const input = document.getElementById('librarr-search-query');
+			input.value = 'ab';
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+			window.__flush();
+			return {
+				ariaInvalid: input.getAttribute('aria-invalid'),
+				errorExists: Boolean(document.getElementById('librarr-search-query-error')),
+				describedBy: input.getAttribute('aria-describedby'),
+			};
+		})()`);
+
+		expect(afterEdit).toEqual({
+			ariaInvalid: null,
+			errorExists: false,
+			describedBy: 'librarr-search-query-hint'
+		});
 	});
 });

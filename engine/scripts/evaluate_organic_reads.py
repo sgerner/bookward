@@ -31,7 +31,7 @@ from afterword_engine.read_dates import day_precision_pre_read_cutoff, read_day
 
 
 DEFAULT_SINCE = "2026-09-21"
-EXCLUDED_READ_SOURCES = HISTORICAL_READ_SOURCES | {"demo"}
+EXCLUDED_READ_SOURCES = (HISTORICAL_READ_SOURCES - {"goodreads_rss"}) | {"demo"}
 
 
 def _connect_readonly(db_path: Path) -> sqlite3.Connection:
@@ -57,7 +57,7 @@ def _parse_utc_timestamp(value: Any) -> tuple[datetime | None, bool]:
             return None, False
         return datetime(day.year, day.month, day.day, tzinfo=UTC), True
     try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(raw)
     except ValueError:
         try:
             parsed = parsedate_to_datetime(raw)

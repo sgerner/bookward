@@ -203,20 +203,25 @@ export const SELF_DELETE_DEFERRED_MESSAGE =
 export const ADMIN_DELETE_DEFERRED_MESSAGE =
   'Account access was revoked, but profile cleanup could not complete immediately. Retry deleting this account or wait for background cleanup.';
 
+export const IMPORT_QUEUE_FULL_MESSAGE =
+  'Import worker queue is full; try again shortly.';
+
 const SAFE_EXACT_5XX_MESSAGES = new Set([
   RESTORE_FENCE_DETAIL,
   'API token verification is busy. Try again shortly.',
   'Password verification is busy. Try again shortly.',
+  IMPORT_QUEUE_FULL_MESSAGE,
   'Your Bookward profile is temporarily unavailable. Please try again.',
   'The account was created but its profile could not be initialized',
   SELF_DELETE_DEFERRED_MESSAGE,
   ADMIN_DELETE_DEFERRED_MESSAGE,
   'The configured SSO issuer must use HTTPS',
-  'The SSO callback URL must use HTTPS'
+  'The SSO callback URL must use HTTPS',
+  'Invalid OIDC maximum response size configuration'
 ]);
 
 const SAFE_INTEGRATION_502_PREFIX =
-  /^(?:Librarr (?:request|search|download) failed:|Unable to fetch models\.dev catalog:|Unable to fetch models from (?:ollama|openai-compatible) endpoint:|The SSO provider\b|Google Books preview failed:|LLM connection (?:check|test|verification) failed:)/;
+  /^(?:Librarr (?:request|search|download) failed:|Unable to fetch models\.dev catalog:|Unable to fetch models from (?:ollama|openai-compatible) endpoint:|The SSO provider\b|Google Books preview failed:|LLM connection (?:check|test|verification) failed:|Embedding (?:provider check|connection (?:check|test|verification)) failed:)/;
 
 /**
  * Scrubs upstream error payloads before returning them to browsers or `/api/v1`
@@ -389,6 +394,7 @@ function recordResponseVerification(
     const cacheControl = response.headers.get('cache-control')?.toLowerCase() ?? '';
     const postAuthError =
       code === 'restore_fence' ||
+      Boolean(code?.startsWith('oidc_')) ||
       sanitizedMessage !== ENGINE_UNAVAILABLE_MESSAGE ||
       cacheControl.includes('private');
     recordEngineVerification(postAuthError ? 'authenticated' : 'unavailable');

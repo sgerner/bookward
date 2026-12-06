@@ -8,6 +8,7 @@ import {
   compareRecentReadsOrder,
   createReadingHistoryDateController,
   deriveRecentReads,
+  formatDateRollbackError,
   formatHistoryDate,
   formatLocalIsoDate,
   isReadDateSaveDisabled,
@@ -171,6 +172,15 @@ describe("reading-history-dates", () => {
       ok: false,
       message: READ_DATE_INPUT_VALIDATION_MESSAGE,
     });
+    expect(parseOptionalReadAtInput("null", "UTC", fixedNow)).toEqual({
+      ok: false,
+      message: READ_DATE_INPUT_VALIDATION_MESSAGE,
+    });
+    expect(parseOptionalReadAtInput("10/2024", "UTC", fixedNow)).toEqual({
+      ok: false,
+      message: READ_DATE_INPUT_VALIDATION_MESSAGE,
+    });
+    expect(READ_DATE_INPUT_VALIDATION_MESSAGE.toLowerCase()).not.toContain("null");
     expect(parseOptionalReadAtInput("2024", "UTC", fixedNow)).toEqual({
       ok: true,
       value: "2024",
@@ -519,5 +529,91 @@ describe("reading-history-dates", () => {
       algorithm_score: 91.3,
       algorithm_explanation: ["Concurrent score A"],
     });
+  });
+
+  it("includes the book title in date rollback error messages", () => {
+    expect(
+      formatDateRollbackError(
+        "Station Eleven",
+        new Error("Completion date could not be saved."),
+      ),
+    ).toBe(
+      'Completion date for "Station Eleven" could not be saved. Your change was reverted.',
+    );
+    expect(
+      formatDateRollbackError(
+        "Station Eleven",
+        new Error("Database busy, try again."),
+      ),
+    ).toBe(
+      'Completion date for "Station Eleven" could not be saved: Database busy, try again.',
+    );
+    expect(formatDateRollbackError("Station Eleven", "unknown")).toBe(
+      'Completion date for "Station Eleven" could not be saved. Your change was reverted.',
+    );
+  });
+
+  it("preserves additional_authors and isbn in deriveRecentReads across serverHistory merges and loadedHistory promotions", () => {
+    const serverHistory = [
+      {
+        id: 1,
+        title: "Good Omens",
+        author: "Terry Pratchett",
+        additional_authors: "Neil Gaiman",
+        isbn: "9780060853983" as string | null,
+        rating: 4 as number | null,
+        read_at: "2026-08-01" as string | null,
+      },
+    ];
+    const loadedHistory = [
+      {
+        id: 1,
+        title: "Good Omens",
+        author: "Terry Pratchett",
+        additional_authors: "Neil Gaiman",
+        isbn: "9780060853983",
+        rating: 4.5 as number | null,
+        read_at: "2026-08-01" as string | null,
+        source: "goodreads_csv",
+        created_at: "2026-08-01 12:00:00",
+      },
+      {
+        id: 2,
+        title: "This Is How You Lose the Time War",
+        author: "Amal El-Mohtar",
+        additional_authors: "Max Gladstone",
+        isbn: "9781534431003",
+        rating: 5 as number | null,
+        read_at: "2026-09-15" as string | null,
+        source: "manual",
+        created_at: "2026-09-15 12:00:00",
+      },
+    ];
+
+    const merged = deriveRecentReads(
+      serverHistory,
+      loadedHistory,
+      { 1: { read_at: "2026-10-02", source: "goodreads_csv" } },
+      { 2: 4.75 },
+      5,
+    );
+    expect(merged).toEqual([
+      expect.objectContaining({
+        id: 1,
+        author: "Terry Pratchett",
+        additional_authors: "Neil Gaiman",
+        isbn: "9780060853983",
+        rating: 4.5,
+        read_at: "2026-10-02",
+      }),
+      expect.objectContaining({
+        id: 2,
+        author: "Amal El-Mohtar",
+        additional_authors: "Max Gladstone",
+        isbn: "9781534431003",
+        rating: 4.75,
+        read_at: "2026-09-15",
+      }),
+    ]);
   });
 });
