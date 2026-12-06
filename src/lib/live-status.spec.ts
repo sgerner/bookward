@@ -536,6 +536,23 @@ describe("status message formatters", () => {
         mediaType: "ebook",
       }),
     ).toBe("No ebook results found. Try a title, author, or a shorter search.");
+
+    expect(
+      formatLibrarrSearchStatus({
+        state: "error",
+        resultCount: 0,
+        mediaType: "ebook",
+      }),
+    ).toBe("");
+
+    expect(
+      formatLibrarrSearchStatus({
+        state: "error",
+        resultCount: 0,
+        mediaType: "ebook",
+        errorMessage: "Enter at least two characters.",
+      }),
+    ).toBe("Enter at least two characters.");
   });
 
   it("formats Undo banner status with undo_label availability across decide and shortlistBulk payloads", () => {
@@ -770,7 +787,17 @@ describe("status message formatters", () => {
         digestRequested: false,
         discoverHasMore: true,
       }),
-    ).toBe("More recommendations are available.");
+    ).toBe("No digest picks yet.");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        view: "discover",
+        digestVisible: true,
+        digestRequested: false,
+        discoverHasMore: false,
+      }),
+    ).toBe("No digest picks yet.");
 
     expect(
       formatRecommendationStatus({

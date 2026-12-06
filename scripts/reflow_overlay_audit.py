@@ -478,31 +478,51 @@ def main(argv: list[str] | None = None) -> None:
                     )
 
                     # 3. Active undoBanner clearance on Shift+Tab and goToLibrarrSettings (#librarr-settings)
-                    eng_req("POST", f"/api/recommendations/{recs[0]['id']}/feedback", {"action": "save"})
-                    eng_req("POST", f"/api/recommendations/{recs[1]['id']}/feedback", {"action": "save"})
+                    first_saved = eng_req(
+                        "POST",
+                        f"/api/recommendations/{recs[0]['id']}/feedback",
+                        {"action": "save"},
+                    )
+                    second_saved = eng_req(
+                        "POST",
+                        f"/api/recommendations/{recs[1]['id']}/feedback",
+                        {"action": "save"},
+                    )
                     if len(recs) >= 3:
                         eng_req("POST", f"/api/recommendations/{recs[2]['id']}/read", {"rating": 5})
+                    for recommendation, saved in zip(
+                        recs[:2], (first_saved, second_saved), strict=True
+                    ):
+                        decision_id = saved.get("decision_id")
+                        if not isinstance(decision_id, int):
+                            raise RuntimeError("Mobile focus audit could not restore its test recommendation")
+                        eng_req(
+                            "POST",
+                            f"/api/recommendations/{recommendation['id']}/undo",
+                            {"decision_id": decision_id},
+                        )
                     mpage.goto(f"{origin}/", wait_until="domcontentloaded")
                     mpage.wait_for_timeout(200)
                     mpage.locator('#main-content article button[aria-label^="Shortlist:"]').first.click()
-                    mpage.wait_for_selector('[aria-label="Decision undo notification"]')
+                    mpage.wait_for_selector('[aria-label^="Decision undo notification"]')
                     mpage.wait_for_timeout(320)
-
-                    mpage.locator('nav[aria-label="Mobile navigation"] button:has-text("Settings")').click()
-                    mpage.wait_for_selector("#librarr-settings")
-                    mpage.wait_for_timeout(80)
-                    mpage.evaluate("document.getElementById('main-content').scrollTop = 320")
-                    mpage.locator('nav[aria-label="Mobile navigation"] button:has-text("Saved")').click()
-                    mpage.wait_for_timeout(120)
-                    saved_scroll_reset = mpage.evaluate("document.getElementById('main-content').scrollTop === 0")
 
                     mpage.evaluate(
                         """() => {
                           const main = document.getElementById('main-content');
-                          main.scrollTop = 520;
-                          const articles = main.querySelectorAll('article');
-                          const target = articles[articles.length - 1].querySelector('summary, button');
-                          if (target) target.focus({ preventScroll: true });
+                          const banner = document.querySelector('[aria-label^="Decision undo notification"]');
+                          if (!banner) return;
+                          const targets = Array.from(main.querySelectorAll('article button[aria-label^="Shortlist:"]'));
+                          const target = targets.find((button) =>
+                            button.getBoundingClientRect().top > banner.getBoundingClientRect().bottom + 8
+                          ) ?? targets.at(-1);
+                          if (!target) return;
+                          const rect = target.getBoundingClientRect();
+                          main.scrollTop = Math.max(
+                            0,
+                            main.scrollTop + rect.top - (banner.getBoundingClientRect().bottom + 8),
+                          );
+                          target.focus({ preventScroll: true });
                         }"""
                     )
                     shift_tab_clear = True
@@ -514,29 +534,42 @@ def main(argv: list[str] | None = None) -> None:
                             """() => {
                               const main = document.getElementById('main-content');
                               const active = document.activeElement;
-                              const banner = document.querySelector('[aria-label="Decision undo notification"]');
-                              if (!active || !main.contains(active) || !banner) return null;
+                              const banner = document.querySelector('[aria-label^="Decision undo notification"]');
                               return {
-                                activeTop: Math.round(active.getBoundingClientRect().top * 10) / 10,
-                                bannerBottom: Math.round(banner.getBoundingClientRect().bottom * 10) / 10
+                                inMain: Boolean(active && main.contains(active)),
+                                hasBanner: Boolean(banner),
+                                activeTop: active ? Math.round(active.getBoundingClientRect().top * 10) / 10 : null,
+                                activeBottom: active ? Math.round(active.getBoundingClientRect().bottom * 10) / 10 : null,
+                                bannerTop: banner ? Math.round(banner.getBoundingClientRect().top * 10) / 10 : null,
+                                bannerBottom: banner ? Math.round(banner.getBoundingClientRect().bottom * 10) / 10 : null,
                               };
                             }"""
                         )
-                        if step_info is not None:
+                        if step_info["inMain"] and step_info["hasBanner"]:
                             shift_tab_checked += 1
-                            if step_info["activeTop"] < step_info["bannerBottom"] - 0.5:
+                            overlaps_banner = (
+                                step_info["activeBottom"] > step_info["bannerTop"] + 0.5
+                                and step_info["activeTop"] < step_info["bannerBottom"] - 0.5
+                            )
+                            if overlaps_banner:
                                 shift_tab_clear = False
+
+                    mpage.locator('nav[aria-label="Mobile navigation"] button:has-text("Settings")').click()
+                    mpage.wait_for_selector("#librarr-settings")
+                    mpage.wait_for_timeout(80)
+                    mpage.evaluate("document.getElementById('main-content').scrollTop = 320")
+                    mpage.locator('nav[aria-label="Mobile navigation"] button:has-text("Saved")').click()
+                    mpage.wait_for_timeout(120)
+                    saved_scroll_reset = mpage.evaluate("document.getElementById('main-content').scrollTop === 0")
 
                     mpage.locator('#main-content button:has-text("Set up Librarr")').first.click()
                     mpage.wait_for_function(
                         """() => {
-                          if (document.querySelector('[data-view="recommendations"]')) return false;
                           const heading = document.querySelector('#librarr-settings h2');
-                          const banner = document.querySelector('[aria-label="Decision undo notification"]');
-                          if (!heading || !banner) return false;
+                          const banner = document.querySelector('[aria-label^="Decision undo notification"]');
+                          if (!heading || banner) return false;
                           const hTop = heading.getBoundingClientRect().top;
-                          const bBottom = banner.getBoundingClientRect().bottom;
-                          return hTop >= bBottom && hTop <= bBottom + 120;
+                          return hTop >= 0 && hTop <= 160;
                         }""",
                         timeout=4000,
                     )
@@ -545,18 +578,19 @@ def main(argv: list[str] | None = None) -> None:
                     librarr_clearance = mpage.evaluate(
                         """() => {
                           const heading = document.querySelector('#librarr-settings h2');
-                          const banner = document.querySelector('[aria-label="Decision undo notification"]');
+                          const banner = document.querySelector('[aria-label^="Decision undo notification"]');
                           return {
                             headingTop: Math.round(heading.getBoundingClientRect().top * 10) / 10,
-                            bannerBottom: Math.round(banner.getBoundingClientRect().bottom * 10) / 10,
+                            bannerBottom: banner
+                              ? Math.round(banner.getBoundingClientRect().bottom * 10) / 10
+                              : 0,
+                            undoBannerCleared: !banner,
                             scrollPaddingTop: parseFloat(
                               getComputedStyle(document.getElementById('main-content')).scrollPaddingTop
                             )
                           };
                         }"""
                     )
-                    mpage.locator('[aria-label="Decision undo notification"] button[type="submit"]').click()
-                    mpage.wait_for_timeout(200)
                     results["mobile_390x844"] = {
                         "scrollport": mobile_scrollport,
                         "readMenu": mobile_read_menu,
@@ -1132,7 +1166,9 @@ def main(argv: list[str] | None = None) -> None:
                 assert mob["shiftTabClear"], mob
                 assert mob["savedScrollReset"], mob
                 mlc = mob["librarrClearance"]
+                assert mlc["undoBannerCleared"], mlc
                 assert mlc["headingTop"] >= mlc["bannerBottom"], mlc
+                assert mlc["headingTop"] <= 160, mlc
 
                 print("ALL REFLOW, TOP-LAYER OVERLAY, AND FALLBACK ASSERTIONS PASSED!")
             finally:

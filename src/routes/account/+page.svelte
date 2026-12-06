@@ -154,8 +154,8 @@
 	{#if logoutError}
 		<InlineAlert tone="error" class="mt-4" message={logoutError} />
 	{/if}
-	<h1 class="mt-6 text-3xl font-semibold">Account</h1>
-	<p class="mt-2 text-surface-700-300">Signed in as <strong>{activeDisplayName}</strong>. Your recommendations and reading lists are private to this profile.</p>
+	<h1 class="text-reflow mt-6 text-3xl font-semibold">Account</h1>
+	<p class="text-reflow mt-2 text-surface-700-300">Signed in as <strong>{activeDisplayName}</strong>. Your recommendations and reading lists are private to this profile.</p>
 	{#if data.forcePasswordChange}
 		<InlineAlert tone="warning" class="mt-5" message="Set a personal password before continuing. Your administrator supplied a temporary password for this first sign-in." />
 	{/if}
@@ -176,15 +176,107 @@
 	{:else if enrollAlert}
 		<InlineAlert tone={enrollAlert.tone} class="mt-5" message={enrollAlert.message} />
 	{:else if data.identityLinked}
-		<p class="mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on is linked to this profile.</p>
+		<p class="text-reflow mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on is linked to this profile.</p>
 	{:else if data.enrollConfirmed && !localLoginReady}
-		<p class="mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on confirmed. Choose your local credentials within 10 minutes.</p>
+		<p class="text-reflow mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on confirmed. Choose your local credentials within 10 minutes.</p>
 	{:else if data.enrollConfirmed}
-		<p class="mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on confirmed for the next 10 minutes.</p>
+		<p class="text-reflow mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on confirmed for the next 10 minutes.</p>
 	{/if}
-	<section class="mt-8 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-password-heading">
-		<h2 id="account-password-heading" class="text-xl font-semibold">Password</h2>
-		<p class="mt-1 text-sm text-surface-700-300">
+	{#if !data.forcePasswordChange}
+	<section class="mt-8 min-w-0 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-profile-heading">
+		<h2 id="account-profile-heading" class="text-reflow text-xl font-semibold">Profile</h2>
+		<p class="text-reflow mt-1 text-sm text-surface-700-300">
+			Shown in menus and account settings. Leave blank to display {hasLocalUsername ? `your username (${data.user.username})` : 'SSO user'}.
+		</p>
+		{#if formSuccessBanner(form, 'updateProfile')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'updateProfile')}</p>
+		{/if}
+		{#if formErrorBanner(form, 'updateProfile')}
+			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'updateProfile')}</p>
+		{/if}
+		<form method="POST" action="?/updateProfile" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
+			<ProfileField profileId={data.user?.profile_id} />
+			<FormField
+				id="account-display-name"
+				label="Display name"
+				hint="Optional — up to 160 characters."
+				error={fieldError(form, 'updateProfile', 'display_name')}
+			>
+				{#snippet children(field)}
+					<input
+						{...field}
+						class="input"
+						name="display_name"
+						value={formValue(form, 'updateProfile', 'display_name') ?? data.user.display_name}
+						autocomplete="name"
+						maxlength="160"
+					/>
+				{/snippet}
+			</FormField>
+			<button class="btn btn-reflow preset-filled-primary-500 justify-self-start" type="submit">Save display name</button>
+		</form>
+	</section>
+	{#if hasLocalUsername}
+		<section class="mt-6 min-w-0 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-username-heading">
+			<h2 id="account-username-heading" class="text-reflow text-xl font-semibold">Username</h2>
+			<p class="text-reflow mt-1 text-sm text-surface-700-300">
+				Current local username: <strong>{data.user.username}</strong>. Renaming rotates your browser session while keeping reading history and personal API tokens intact.
+			</p>
+			{#if formSuccessBanner(form, 'changeUsername')}
+				<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'changeUsername')}</p>
+			{/if}
+			<form method="POST" action="?/changeUsername" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
+				<ProfileField profileId={data.user?.profile_id} />
+				<FormField
+					id="account-rename-username"
+					label="New username"
+					hint="Choose a unique case-insensitive username for local sign-in."
+					error={fieldError(form, 'changeUsername', 'username')}
+				>
+					{#snippet children(field)}
+						<input
+							{...field}
+							class="input"
+							name="username"
+							value={formValue(form, 'changeUsername', 'username') ?? data.user.username}
+							autocomplete="username"
+							autocapitalize="none"
+							spellcheck="false"
+							maxlength="160"
+							required
+						/>
+					{/snippet}
+				</FormField>
+				{#if data.methods.password_enabled}
+					<FormField
+						id="account-username-current-password"
+						label="Current password"
+						srLabel="to change your username"
+						error={fieldError(form, 'changeUsername', 'current_password')}
+					>
+						{#snippet children(field)}
+							<input {...field} class="input" type="password" name="current_password" autocomplete="current-password" required />
+						{/snippet}
+					</FormField>
+				{:else if recentAuthVerified}
+					<p class="text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
+				{:else}
+					<div class="grid justify-items-start gap-2">
+						<p class="text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before renaming your username.</p>
+						{#if data.oidcEnabled}
+							<a class="btn btn-sm btn-reflow preset-tonal-primary" href={stepUpEnrollOidcHref}>Confirm with SSO</a>
+						{/if}
+					</div>
+				{/if}
+				<PasswordActionAlert {form} formId="changeUsername" />
+				<button class="btn btn-reflow preset-filled-primary-500 justify-self-start" type="submit">Update username</button>
+			</form>
+		</section>
+	{/if}
+	{/if}
+	<section class="{data.forcePasswordChange ? 'mt-8' : 'mt-6'} min-w-0 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-password-heading">
+		<h2 id="account-password-heading" class="text-reflow text-xl font-semibold">Password</h2>
+		<p class="text-reflow mt-1 text-sm text-surface-700-300">
 			{#if data.forcePasswordChange}
 				Choose a personal password to continue to Bookward.
 			{:else if localLoginReady}
@@ -196,10 +288,10 @@
 			{/if}
 		</p>
 		{#if formSuccessBanner(form, 'changePassword')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'changePassword')}</p>
+			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'changePassword')}</p>
 		{/if}
 		{#if localLoginReady || enrollmentVerified}
-			<form method="POST" action="?/changePassword" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
+			<form method="POST" action="?/changePassword" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid min-w-0 gap-4">
 				<ProfileField profileId={data.user?.profile_id} />
 				{#if data.forcePasswordChange}
 					<input type="hidden" name="next" value={data.next ?? '/'} />
@@ -210,6 +302,10 @@
 						label="Username"
 						hint="Choose a unique username for local sign-in."
 						error={fieldError(form, 'changePassword', 'username')}
+						class="grid min-w-0 gap-2"
+						labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+						hintClass="text-reflow text-xs leading-5 text-surface-700-300"
+						errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 					>
 						{#snippet children(field)}
 							<input
@@ -232,6 +328,9 @@
 						label="Current password"
 						srLabel="to change your password"
 						error={fieldError(form, 'changePassword', 'current_password')}
+						class="grid min-w-0 gap-2"
+						labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+						errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 					>
 						{#snippet children(field)}
 							<input {...field} class="input" type="password" name="current_password" autocomplete="current-password" required />
@@ -243,6 +342,10 @@
 					label="New password"
 					hint="Use at least 12 characters."
 					error={fieldError(form, 'changePassword', 'new_password')}
+					class="grid min-w-0 gap-2"
+					labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+					hintClass="text-reflow text-xs leading-5 text-surface-700-300"
+					errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 				>
 					{#snippet children(field)}
 						<input {...field} class="input" type="password" name="new_password" autocomplete="new-password" minlength="12" maxlength="1024" required />
@@ -252,54 +355,57 @@
 				<button class="btn btn-reflow preset-filled-primary-500 justify-self-start" type="submit">Update password</button>
 			</form>
 		{:else}
-			<div class="mt-4 grid justify-items-start gap-3">
+			<div class="mt-4 grid min-w-0 justify-items-start gap-3">
 				<PasswordActionAlert {form} formId="changePassword" class="w-full" />
-				<p class="text-sm text-surface-700-300">Confirm your single sign-on identity in a fresh sign-in before adding local credentials.</p>
+				<p class="text-reflow text-sm text-surface-700-300">Confirm your single sign-on identity in a fresh sign-in before adding local credentials.</p>
 				{#if data.oidcEnabled}
 					<a class="btn btn-reflow preset-filled-primary-500" href={enrollOidcHref}>Confirm with SSO</a>
 				{:else}
-					<p class="text-xs text-surface-700-300">Single sign-on must be configured to confirm enrollment.</p>
+					<p class="text-reflow text-xs text-surface-700-300">Single sign-on must be configured to confirm enrollment.</p>
 				{/if}
 			</div>
 		{/if}
 	</section>
 	{#if !data.forcePasswordChange}
-	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-sso-heading">
-		<h2 id="account-sso-heading" class="text-xl font-semibold">Single sign-on</h2>
-		<p class="mt-1 text-sm text-surface-700-300">Link your provider once. Future SSO sign-ins open this profile automatically.</p>
+	<section class="mt-6 min-w-0 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-sso-heading">
+		<h2 id="account-sso-heading" class="text-reflow text-xl font-semibold">Single sign-on</h2>
+		<p class="text-reflow mt-1 text-sm text-surface-700-300">Link your provider once. Future SSO sign-ins open this profile automatically.</p>
 		{#if formSuccessBanner(form, 'unlink')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'unlink')}</p>
+			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'unlink')}</p>
 		{/if}
 		{#if formErrorBanner(form, 'unlink')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'unlink')}</p>
+			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'unlink')}</p>
 		{/if}
 		{#if formSuccessBanner(form, 'confirmReauth')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'confirmReauth')}</p>
+			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'confirmReauth')}</p>
 		{/if}
 		{#if data.methods.oidc_identities.length}
-			<div class="mt-4 grid gap-3">
+			<div class="mt-4 grid min-w-0 gap-3">
 				{#each data.methods.oidc_identities as identity}
-					<div class="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-surface-100-800 p-3">
-						<div><p class="break-all font-medium">{identity.issuer}</p><p class="text-sm text-surface-700-300">{identity.email || 'Connected identity'}</p></div>
+					<div class="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-surface-100-800 p-3">
+						<div class="grid min-w-0 gap-1">
+							<p class="text-reflow font-medium">{identity.issuer}</p>
+							<p class="text-reflow text-sm text-surface-700-300">{identity.email || 'Connected identity'}</p>
+						</div>
 						{#if canUnlinkSso}
-							<details>
+							<details class="min-w-0 max-w-full">
 								<summary class="btn btn-sm btn-reflow cursor-pointer preset-tonal-error" aria-label={`Disconnect ${identity.email || identity.issuer} from this account`}>Disconnect</summary>
-								<form method="POST" action="?/unlink" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-2 grid max-w-xs justify-items-start gap-2">
+								<form method="POST" action="?/unlink" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-2 grid min-w-0 max-w-xs justify-items-start gap-2">
 									<ProfileField profileId={data.user?.profile_id} />
 									<input type="hidden" name="id" value={identity.id} />
-									<p class="text-xs text-surface-700-300">You will need another sign-in method to access this profile.</p>
+									<p class="text-reflow text-xs text-surface-700-300">You will need another sign-in method to access this profile.</p>
 									<button class="btn btn-sm btn-reflow preset-filled-error-500" type="submit" aria-label={`Confirm disconnect: ${identity.email || identity.issuer}`}>Confirm disconnect</button>
 								</form>
 							</details>
 						{:else}
-							<div class="grid justify-items-end gap-1 text-right">
+							<div class="grid min-w-0 max-w-full justify-items-end gap-1 text-right">
 								<button
 									class="btn btn-sm btn-reflow preset-tonal-surface"
 									type="button"
 									disabled
 									aria-label={`Disconnect ${identity.email || identity.issuer} unavailable until another login method is added`}
 								>Disconnect</button>
-								<p class="max-w-xs text-xs text-surface-700-300">Set a local username and password above before disconnecting your only sign-in method.</p>
+								<p class="text-reflow max-w-xs text-xs text-surface-700-300">Set a local username and password above before disconnecting your only sign-in method.</p>
 							</div>
 						{/if}
 					</div>
@@ -308,21 +414,24 @@
 		{/if}
 		{#if data.oidcEnabled}
 			{#if localLoginReady && needsSsoLinkStepUp}
-				<form method="POST" action="?/confirmReauth" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
+				<form method="POST" action="?/confirmReauth" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid min-w-0 gap-4">
 					<ProfileField profileId={data.user?.profile_id} />
-					<p class="text-sm text-surface-700-300">Confirm your password to link single sign-on for the next 10 minutes.</p>
+					<p class="text-reflow text-sm text-surface-700-300">Confirm your password to link single sign-on for the next 10 minutes.</p>
 					<FormField
 						id="confirm-reauth-current-password"
 						label="Current password"
 						srLabel="to confirm your identity"
 						error={fieldError(form, 'confirmReauth', 'current_password')}
+						class="grid min-w-0 gap-2"
+						labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+						errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 					>
 						{#snippet children(field)}
 							<input {...field} class="input" type="password" name="current_password" autocomplete="current-password" required />
 						{/snippet}
 					</FormField>
 					<PasswordActionAlert {form} formId="confirmReauth" />
-					<div class="flex flex-wrap items-center gap-3">
+					<div class="flex min-w-0 flex-wrap items-center gap-3">
 						<button class="btn btn-reflow preset-tonal-primary" type="submit">Confirm password</button>
 						{#if data.methods.oidc_identities.length > 0}
 							<a class="btn btn-reflow preset-tonal-surface" href={stepUpEnrollOidcHref}>Confirm with SSO</a>
@@ -330,40 +439,40 @@
 					</div>
 				</form>
 			{:else if !localLoginReady && !recentAuthVerified && data.methods.oidc_identities.length > 0}
-				<div class="mt-5 grid justify-items-start gap-2">
-					<p class="text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before linking another login method.</p>
+				<div class="mt-5 grid min-w-0 justify-items-start gap-2">
+					<p class="text-reflow text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before linking another login method.</p>
 					<a class="btn btn-reflow preset-tonal-primary" href={stepUpEnrollOidcHref}>Confirm with SSO</a>
 				</div>
 			{:else}
 				<a class="btn btn-reflow preset-tonal-primary mt-5" href={linkOidcHref}>Link SSO identity</a>
-				<p class="mt-2 text-xs text-surface-700-300">Recent authentication is active for 10 minutes when linking single sign-on.</p>
+				<p class="text-reflow mt-2 text-xs text-surface-700-300">Recent authentication is active for 10 minutes when linking single sign-on.</p>
 			{/if}
 		{/if}
 	</section>
-	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-sessions-heading">
-		<h2 id="account-sessions-heading" class="text-xl font-semibold">Active sessions</h2>
-		<p class="mt-1 text-sm text-surface-700-300">Review browsers and devices currently signed in to this profile, and sign out sessions you no longer use.</p>
+	<section class="mt-6 min-w-0 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-sessions-heading">
+		<h2 id="account-sessions-heading" class="text-reflow text-xl font-semibold">Active sessions</h2>
+		<p class="text-reflow mt-1 text-sm text-surface-700-300">Review browsers and devices currently signed in to this profile, and sign out sessions you no longer use.</p>
 		{#if formSuccessBanner(form, 'revokeSession')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'revokeSession')}</p>
+			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'revokeSession')}</p>
 		{/if}
 		{#if formSuccessBanner(form, 'revokeOtherSessions')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'revokeOtherSessions')}</p>
+			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'revokeOtherSessions')}</p>
 		{/if}
 		{#if formErrorBanner(form, 'revokeSession')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'revokeSession')}</p>
+			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'revokeSession')}</p>
 		{/if}
 		{#if formErrorBanner(form, 'revokeOtherSessions')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'revokeOtherSessions')}</p>
+			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'revokeOtherSessions')}</p>
 		{/if}
 		{#if activeSessions.length}
-			<div class="mt-4 grid gap-3">
+			<div class="mt-4 grid min-w-0 gap-3">
 				{#each activeSessions as session (session.session_id)}
-					<div class="flex flex-wrap items-start justify-between gap-3 rounded-xl bg-surface-100-800 p-3">
+					<div class="flex min-w-0 flex-wrap items-start justify-between gap-3 rounded-xl bg-surface-100-800 p-3">
 						<div class="grid min-w-0 gap-1">
-							<div class="flex flex-wrap items-center gap-2">
+							<div class="flex min-w-0 flex-wrap items-center gap-2">
 								<p class="text-reflow font-medium">{session.client_label}</p>
 								{#if session.is_current}
-									<span class="badge text-reflow preset-tonal-primary">Current session</span>
+									<span class="badge text-reflow max-w-full whitespace-normal leading-tight preset-tonal-primary">Current session</span>
 								{/if}
 							</div>
 							<p class="text-reflow text-sm text-surface-700-300">
@@ -400,7 +509,7 @@
 				{/each}
 			</div>
 		{:else}
-			<p class="mt-4 text-sm text-surface-700-300">No active sessions found for this profile.</p>
+			<p class="text-reflow mt-4 text-sm text-surface-700-300">No active sessions found for this profile.</p>
 		{/if}
 		{#if otherSessionsCount > 0}
 			<details class="mt-5 min-w-0 max-w-full">
@@ -420,13 +529,13 @@
 			</details>
 		{/if}
 	</section>
-	<section class="mt-6 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-reset-history-heading">
-		<h2 id="account-reset-history-heading" class="text-xl font-semibold">Reset reading history</h2>
-		<p class="mt-1 text-sm text-surface-700-300">Clear your read books, imported shelf history, curation feedback, derived candidate scores, and recommendation decision evidence, disconnect automatic Goodreads RSS polling, and queue fresh recommendations while keeping your Shortlist, login account, configured sources, and profile backup snapshots.</p>
+	<section class="mt-6 min-w-0 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-reset-history-heading">
+		<h2 id="account-reset-history-heading" class="text-reflow text-xl font-semibold">Reset reading history</h2>
+		<p class="text-reflow mt-1 text-sm text-surface-700-300">Clear your read books, imported shelf history, curation feedback, derived candidate scores, and recommendation decision evidence, disconnect automatic Goodreads RSS polling, and queue fresh recommendations while keeping your Shortlist, login account, configured sources, and profile backup snapshots.</p>
 		{#if formSuccessBanner(form, 'resetHistory')}
-			<p class="mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'resetHistory')}</p>
+			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'resetHistory')}</p>
 		{/if}
-		<form method="POST" action="?/resetHistory" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid gap-4">
+		<form method="POST" action="?/resetHistory" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid min-w-0 gap-4">
 			<ProfileField profileId={data.user?.profile_id} />
 			{#if data.methods.password_enabled}
 				<FormField
@@ -434,16 +543,19 @@
 					label="Current password"
 					srLabel="to reset your reading history"
 					error={fieldError(form, 'resetHistory', 'current_password')}
+					class="grid min-w-0 gap-2"
+					labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+					errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 				>
 					{#snippet children(field)}
 						<input {...field} class="input" type="password" name="current_password" autocomplete="current-password" required />
 					{/snippet}
 				</FormField>
 			{:else if recentAuthVerified}
-				<p class="text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
+				<p class="text-reflow text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
 			{:else}
-				<div class="grid justify-items-start gap-2">
-					<p class="text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before resetting your reading history.</p>
+				<div class="grid min-w-0 justify-items-start gap-2">
+					<p class="text-reflow text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before resetting your reading history.</p>
 					{#if data.oidcEnabled}
 						<a class="btn btn-sm btn-reflow preset-tonal-primary" href={stepUpEnrollOidcHref}>Confirm with SSO</a>
 					{/if}
@@ -455,6 +567,10 @@
 				srLabel="to reset your reading history"
 				hint="Type RESET in uppercase to confirm."
 				error={fieldError(form, 'resetHistory', 'confirm')}
+				class="grid min-w-0 gap-2"
+				labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+				hintClass="text-reflow text-xs leading-5 text-surface-700-300"
+				errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 			>
 				{#snippet children(field)}
 					<input {...field} class="input" name="confirm" autocomplete="off" pattern="RESET" title="Type RESET in uppercase to confirm." required />
@@ -464,14 +580,14 @@
 			<button class="btn btn-reflow preset-tonal-error justify-self-start" type="submit">Reset reading history</button>
 		</form>
 	</section>
-	<section class="mt-6 rounded-2xl border border-error-500/40 p-6" aria-labelledby="account-delete-heading">
-		<h2 id="account-delete-heading" class="text-xl font-semibold">Delete account</h2>
-		<p class="mt-1 text-sm text-surface-700-300">Permanently erase this account, connected SSO identities, active sessions, API tokens, personal profile database, encryption key, and profile backup snapshots. This cannot be undone.</p>
+	<section class="mt-6 min-w-0 rounded-2xl border border-error-500/40 p-6" aria-labelledby="account-delete-heading">
+		<h2 id="account-delete-heading" class="text-reflow text-xl font-semibold">Delete account</h2>
+		<p class="text-reflow mt-1 text-sm text-surface-700-300">Permanently erase this account, connected SSO identities, active sessions, API tokens, personal profile database, encryption key, and profile backup snapshots. This cannot be undone.</p>
 		<form
 			method="POST"
 			action="?/deleteAccount"
 			use:enhanceValidatedForm={deleteAccountEnhanceOptions}
-			class="mt-5 grid gap-4"
+			class="mt-5 grid min-w-0 gap-4"
 		>
 			<ProfileField profileId={data.user?.profile_id} />
 			{#if data.methods.password_enabled}
@@ -480,16 +596,19 @@
 					label="Current password"
 					srLabel="to delete your account"
 					error={fieldError(form, 'deleteAccount', 'current_password')}
+					class="grid min-w-0 gap-2"
+					labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+					errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 				>
 					{#snippet children(field)}
 						<input {...field} class="input" type="password" name="current_password" autocomplete="current-password" required />
 					{/snippet}
 				</FormField>
 			{:else if recentAuthVerified}
-				<p class="text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
+				<p class="text-reflow text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
 			{:else}
-				<div class="grid justify-items-start gap-2">
-					<p class="text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before deleting this account.</p>
+				<div class="grid min-w-0 justify-items-start gap-2">
+					<p class="text-reflow text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before deleting this account.</p>
 					{#if data.oidcEnabled}
 						<a class="btn btn-sm btn-reflow preset-tonal-primary" href={stepUpEnrollOidcHref}>Confirm with SSO</a>
 					{/if}
@@ -501,6 +620,10 @@
 				srLabel="to delete your account"
 				hint="Type DELETE in uppercase to confirm."
 				error={fieldError(form, 'deleteAccount', 'confirm')}
+				class="grid min-w-0 gap-2"
+				labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+				hintClass="text-reflow text-xs leading-5 text-surface-700-300"
+				errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 			>
 				{#snippet children(field)}
 					<input {...field} class="input" name="confirm" autocomplete="off" pattern="DELETE" title="Type DELETE in uppercase to confirm." required />

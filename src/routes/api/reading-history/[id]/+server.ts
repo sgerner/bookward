@@ -19,6 +19,8 @@ type ReadingHistoryRatingResponse = {
   id: number;
   title: string;
   author: string;
+  additional_authors?: string;
+  isbn?: string | null;
   rating: number | null;
   read_at: string | null;
   source: string;

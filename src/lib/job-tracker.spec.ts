@@ -3,6 +3,7 @@ import {
 	JOB_MAX_CONCURRENT_POLLS,
 	JOB_MAX_CONSECUTIVE_POLL_ERRORS,
 	JOB_POLL_INTERVAL_MS,
+	createActionJobCoordinator,
 	createJobTracker,
 	extractQueuedJobIds,
 	formatCompletedJobNotice,
@@ -972,6 +973,525 @@ describe('job-tracker', () => {
 		tracker.destroy();
 	});
 
+	it('suppresses intermediate completion notices across chained sync and rebuild_embeddings continuations and honors cycle guards', async () => {
+		const SYNC_1_UUID = '71111111-1111-4111-8111-111111111111';
+		const SYNC_2_UUID = '72222222-2222-4222-8222-222222222222';
+		const REBUILD_1_UUID = '73333333-3333-4333-8333-333333333333';
+		const REBUILD_2_UUID = '74444444-4444-4444-8444-444444444444';
+
+		const notices: string[] = [];
+		let pendingClearedCount = 0;
+
+		const responses = new Map<string, Record<string, unknown>>([
+			[
+				SYNC_1_UUID,
+				{
+					id: SYNC_1_UUID,
+					kind: 'sync',
+					status: 'complete',
+					result: { collected: 2, followup_job_id: SYNC_2_UUID }
+				}
+			],
+			[
+				SYNC_2_UUID,
+				{
+					id: SYNC_2_UUID,
+					kind: 'sync',
+					status: 'complete',
+					result: { collected: 5, errors: [] }
+				}
+			],
+			[
+				REBUILD_1_UUID,
+				{
+					id: REBUILD_1_UUID,
+					kind: 'rebuild_embeddings',
+					status: 'complete',
+					result: { embeddings: 10, followup_job_id: REBUILD_2_UUID }
+				}
+			],
+			[
+				REBUILD_2_UUID,
+				{
+					id: REBUILD_2_UUID,
+					kind: 'rebuild_embeddings',
+					status: 'complete',
+					// Self-referential cycle back to REBUILD_1_UUID should be rejected by settledIds and still emit the final notice:
+					result: { embeddings: 12, followup_job_id: REBUILD_1_UUID }
+				}
+			]
+		]);
+
+		const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+			const url = String(input);
+			const jobId = url.split('/').pop() ?? '';
+			const payload = responses.get(jobId);
+			if (!payload) {
+				return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+			}
+			return new Response(JSON.stringify(payload), {
+				status: 200,
+				headers: { 'content-type': 'application/json' }
+			});
+		});
+
+		const tracker = createJobTracker({
+			fetchImpl: fetchMock as unknown as typeof fetch,
+			onCompletionNotice: (notice) => {
+				notices.push(notice);
+			},
+			onPendingCleared: () => {
+				pendingClearedCount += 1;
+			}
+		});
+
+		tracker.track({
+			jobIds: [SYNC_1_UUID],
+			actionKey: 'sync',
+			kindHint: 'sync',
+			announceCompletion: true
+		});
+		await tracker.pollNow();
+		expect(notices).toEqual([]);
+		expect(pendingClearedCount).toBe(0);
+		expect(tracker.getState().syncRunning).toBe(true);
+		expect(tracker.getState().pendingNoticeCount).toBe(1);
+
+		await tracker.pollNow();
+		expect(notices).toEqual(['Sources scanned and recommendations refreshed.']);
+		expect(tracker.getState().syncRunning).toBe(false);
+		expect(tracker.getState().pendingNoticeCount).toBe(0);
+
+		tracker.track({
+			jobIds: [REBUILD_1_UUID],
+			actionKey: 'rebuild-embeddings',
+			kindHint: 'rebuild_embeddings',
+			announceCompletion: true
+		});
+		await tracker.pollNow();
+		expect(notices).toEqual(['Sources scanned and recommendations refreshed.']);
+		expect(tracker.getState().scoringActive).toBe(true);
+
+		await tracker.pollNow();
+		expect(notices).toEqual([
+			'Sources scanned and recommendations refreshed.',
+			'Embeddings rebuilt and recommendations refreshed.'
+		]);
+		expect(tracker.getState().scoringActive).toBe(false);
+		expect(pendingClearedCount).toBe(0);
+	});
+	it('chains superseded and coalesced rebuild_embeddings and score follow-ups without premature notices or Discover resets, and announces multi-batch recovery once', async () => {
+		const SUPERSEDED_REBUILD_UUID = '10000000-0000-4000-8000-000000000001';
+		const REPLACEMENT_REBUILD_UUID = '10000000-0000-4000-8000-000000000002';
+		const COALESCED_SCORE_UUID = '10000000-0000-4000-8000-000000000003';
+		const REPLACEMENT_SCORE_UUID = '10000000-0000-4000-8000-000000000004';
+		const RECOVERY_B1_UUID = '10000000-0000-4000-8000-000000000005';
+		const RECOVERY_B2_UUID = '10000000-0000-4000-8000-000000000006';
+		const RECOVERY_SCORE_UUID = '10000000-0000-4000-8000-000000000007';
+
+		const completionNotices: string[] = [];
+		const discoverRefreshes: Array<{ resetPagination: boolean; refreshDecisions: boolean }> = [];
+		let scoreInvalidations = 0;
+
+		const fetchMock = vi
+			.fn()
+			// 1) Superseded rebuild_embeddings hands off to REPLACEMENT_REBUILD_UUID
+			.mockResolvedValueOnce(
+				Response.json({
+					id: SUPERSEDED_REBUILD_UUID,
+					kind: 'rebuild_embeddings',
+					status: 'complete',
+					result: {
+						embeddings: 0,
+						scored: 0,
+						skipped: 'superseded_embedding_target',
+						followup_job_id: REPLACEMENT_REBUILD_UUID
+					},
+					error: null
+				})
+			)
+			// 2) Replacement rebuild completes cleanly
+			.mockResolvedValueOnce(
+				Response.json({
+					id: REPLACEMENT_REBUILD_UUID,
+					kind: 'rebuild_embeddings',
+					status: 'complete',
+					result: { embeddings: 12, scored: 6 },
+					error: null
+				})
+			)
+			// 3) Coalesced score job hands off to REPLACEMENT_SCORE_UUID
+			.mockResolvedValueOnce(
+				Response.json({
+					id: COALESCED_SCORE_UUID,
+					kind: 'score',
+					status: 'complete',
+					result: {
+						scored: 0,
+						digest_job_id: null,
+						skipped: 'superseded_by_queued_job',
+						followup_job_id: REPLACEMENT_SCORE_UUID
+					},
+					error: null
+				})
+			)
+			// 4) Replacement score job completes cleanly
+			.mockResolvedValueOnce(
+				Response.json({
+					id: REPLACEMENT_SCORE_UUID,
+					kind: 'score',
+					status: 'complete',
+					result: { scored: 6, digest_job_id: null },
+					error: null
+				})
+			)
+			// 5) Multi-batch candidate_quality_recovery: batch 1 -> batch 2 + score
+			.mockResolvedValueOnce(
+				Response.json({
+					id: RECOVERY_B1_UUID,
+					kind: 'candidate_quality_recovery',
+					status: 'complete',
+					result: {
+						audited: 50,
+						remaining: 25,
+						status_changed: 50,
+						followup_job_id: RECOVERY_B2_UUID,
+						score_job_id: RECOVERY_SCORE_UUID
+					},
+					error: null
+				})
+			)
+			// 6) Batch 2 + batch 1 score complete
+			.mockResolvedValueOnce(
+				Response.json({
+					id: RECOVERY_B2_UUID,
+					kind: 'candidate_quality_recovery',
+					status: 'complete',
+					result: {
+						audited: 25,
+						remaining: 0,
+						status_changed: 25,
+						scored: 75,
+						followup_job_id: null,
+						score_job_id: null
+					},
+					error: null
+				})
+			)
+			.mockResolvedValueOnce(
+				Response.json({
+					id: RECOVERY_SCORE_UUID,
+					kind: 'score',
+					status: 'complete',
+					result: { scored: 50, digest_job_id: null },
+					error: null
+				})
+			);
+
+		let coordinator!: ReturnType<typeof createActionJobCoordinator>;
+		const tracker = createJobTracker({
+			fetchImpl: fetchMock as unknown as typeof fetch,
+			onCompletionNotice: (msg) => completionNotices.push(msg),
+			onSettled: async (batch) => {
+				await coordinator.handleSettledBatch(batch);
+			}
+		});
+		coordinator = createActionJobCoordinator({
+			getActiveView: () => 'discover',
+			getTrackerState: () => tracker.getState(),
+			pollActiveJobs: () => tracker.pollNow(),
+			applyDelta: () => {},
+			refreshDiscoverWorkspace: async (opts: {
+				resetPagination: boolean;
+				refreshDecisions: boolean;
+			}) => {
+				discoverRefreshes.push(opts);
+			},
+			invalidateReadingHistoryScores: () => {
+				scoreInvalidations += 1;
+			}
+		});
+
+		// Superseded rebuild_embeddings: holds scoringActive & rebuildEmbeddingsRunning, emits 0 notices/refreshes until replacement finishes
+		tracker.track({
+			jobIds: [SUPERSEDED_REBUILD_UUID],
+			actionKey: 'rebuild-embeddings',
+			announceCompletion: true
+		});
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(completionNotices).toEqual([]);
+		expect(discoverRefreshes).toEqual([]);
+		expect(scoreInvalidations).toBe(0);
+		expect(tracker.getState().rebuildEmbeddingsRunning).toBe(true);
+		expect(tracker.getState().scoringActive).toBe(true);
+
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(completionNotices).toEqual(['Embeddings rebuilt and recommendations refreshed.']);
+		expect(discoverRefreshes).toEqual([{ resetPagination: true, refreshDecisions: false }]);
+		expect(scoreInvalidations).toBe(1);
+		expect(tracker.getState().rebuildEmbeddingsRunning).toBe(false);
+		expect(tracker.getState().scoringActive).toBe(false);
+
+		// Coalesced score job: suppresses premature pagination reset while replacement is active
+		const fence = coordinator.beginScoreMutation('history-delete');
+		tracker.track({
+			jobIds: [COALESCED_SCORE_UUID],
+			actionKey: 'history-delete',
+			trackedSeq: fence.seq
+		});
+		fence.finish();
+
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(discoverRefreshes).toHaveLength(1);
+		expect(tracker.getState().scoringActive).toBe(true);
+
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(tracker.getState().scoringActive).toBe(false);
+		expect(discoverRefreshes).toEqual([
+			{ resetPagination: true, refreshDecisions: false },
+			{ resetPagination: true, refreshDecisions: false }
+		]);
+
+		// Multi-batch candidate_quality_recovery: announces completion once after batch 2
+		tracker.track({
+			jobIds: [RECOVERY_B1_UUID],
+			actionKey: 'catalog-audit-retry',
+			kindHint: 'candidate_quality_recovery',
+			announceCompletion: true
+		});
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(completionNotices).toEqual(['Embeddings rebuilt and recommendations refreshed.']);
+		expect(tracker.getState().catalogAuditRunning).toBe(true);
+
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(completionNotices).toEqual([
+			'Embeddings rebuilt and recommendations refreshed.',
+			'Catalog audit complete and recommendations queued for refresh.'
+		]);
+		expect(tracker.getState().catalogAuditRunning).toBe(false);
+		expect(tracker.getState().scoringActive).toBe(false);
+
+		tracker.destroy();
+	});
+
+
+	it('chains quality_job_id and metadata_job_id across >4 batches, updates SourcesView in place via sourceUpsert without Discover reloads, and drops stale source records', async () => {
+		const { createActionJobCoordinator } = await import('./job-tracker');
+
+		const QUALITY_BATCH_UUIDS = Array.from(
+			{ length: 6 },
+			(_, idx) => `11111111-2222-4333-8444-${String(idx + 1).padStart(12, '0')}`
+		);
+		const META_BATCH_1_UUID = '22222222-3333-4444-8555-000000000001';
+		const META_BATCH_2_UUID = '22222222-3333-4444-8555-000000000002';
+		const FINAL_SCORE_UUID = '33333333-4444-4555-8666-000000000001';
+
+		let activeView: 'discover' | 'sources' | 'settings' | 'decisions' | 'saved' = 'sources';
+		const appliedDeltas: Array<Record<string, unknown>> = [];
+		const discoverRefreshes: Array<{ resetPagination: boolean; refreshDecisions: boolean }> = [];
+
+		const fetchMock = vi
+			.fn()
+			// 1. Initial source:21 scan returns ok:60, chains quality_job_id -> QUALITY_BATCH_UUIDS[0]
+			.mockResolvedValueOnce(
+				Response.json({
+					id: SOURCE_UUID,
+					kind: 'source:21',
+					status: 'complete',
+					result: {
+						collected: 60,
+						scored: 50,
+						source_id: 21,
+						source: {
+							id: 21,
+							name: 'Large Sci-Fi Feed',
+							url: 'https://books.example/scifi.xml',
+							enabled: 1,
+							kind: 'web',
+							is_default: 0,
+							lifecycle: 'permanent',
+							last_status: 'ok:60',
+							last_scanned_at: '2026-12-06T00:00:00Z'
+						},
+						sources: [],
+						quality_job_id: QUALITY_BATCH_UUIDS[0]
+					},
+					error: null
+				})
+			);
+
+		// 2. Six candidate_quality_recovery batches (> MAX_FOLLOWUP_DEPTH = 4) chained via followup_job_id;
+		//    final recovery batch chains metadata_job_id -> META_BATCH_1_UUID and updates source #22 to unverified:0.
+		for (let i = 0; i < QUALITY_BATCH_UUIDS.length; i += 1) {
+			const isLast = i === QUALITY_BATCH_UUIDS.length - 1;
+			fetchMock.mockResolvedValueOnce(
+				Response.json({
+					id: QUALITY_BATCH_UUIDS[i],
+					kind: 'candidate_quality_recovery',
+					status: 'complete',
+					result: {
+						audited: 10,
+						followup_deferred: false,
+						followup_job_id: isLast ? null : QUALITY_BATCH_UUIDS[i + 1],
+						metadata_job_id: isLast ? META_BATCH_1_UUID : null,
+						sources: isLast
+							? [
+									{
+										id: 22,
+										name: 'Unverified Blog',
+										url: 'https://books.example/blog.xml',
+										enabled: 1,
+										kind: 'web',
+										is_default: 0,
+										lifecycle: 'permanent',
+										last_status: 'unverified:0',
+										last_scanned_at: '2026-12-06T00:00:00Z'
+									}
+								]
+							: []
+					},
+					error: null
+				})
+			);
+		}
+
+		// 3. Two metadata batches: batch 1 chains followup_job_id -> META_BATCH_2_UUID;
+		//    batch 2 transitions source #21 to filtered:0, includes stale source #23, and chains score_job_id.
+		fetchMock
+			.mockResolvedValueOnce(
+				Response.json({
+					id: META_BATCH_1_UUID,
+					kind: 'metadata',
+					status: 'complete',
+					result: {
+						metadata: 10,
+						remaining: 5,
+						followup_job_id: META_BATCH_2_UUID,
+						score_job_id: null,
+						sources: []
+					},
+					error: null
+				})
+			)
+			.mockResolvedValueOnce(
+				Response.json({
+					id: META_BATCH_2_UUID,
+					kind: 'metadata',
+					status: 'complete',
+					result: {
+						metadata: 5,
+						remaining: 0,
+						followup_job_id: null,
+						score_job_id: FINAL_SCORE_UUID,
+						sources: [
+							{
+								id: 21,
+								name: 'Large Sci-Fi Feed',
+								url: 'https://books.example/scifi.xml',
+								enabled: 1,
+								kind: 'web',
+								is_default: 0,
+								lifecycle: 'permanent',
+								last_status: 'filtered:0',
+								last_scanned_at: '2026-12-06T00:00:00Z'
+							},
+							{
+								id: 23,
+								name: 'Edited Newer Source',
+								url: 'https://books.example/stale.xml',
+								enabled: 1,
+								kind: 'web',
+								is_default: 0,
+								lifecycle: 'permanent',
+								last_status: 'filtered:0',
+								last_scanned_at: '2026-12-06T00:00:00Z'
+							}
+						]
+					},
+					error: null
+				})
+			)
+			.mockResolvedValueOnce(
+				Response.json({
+					id: FINAL_SCORE_UUID,
+					kind: 'score',
+					status: 'complete',
+					result: { scored: 40 },
+					error: null
+				})
+			);
+
+		let coordinator!: ReturnType<typeof createActionJobCoordinator>;
+		const tracker = createJobTracker({
+			fetchImpl: fetchMock as unknown as typeof fetch,
+			onSettled: async (batch) => {
+				await coordinator.handleSettledBatch(batch);
+			}
+		});
+
+		coordinator = createActionJobCoordinator({
+			getActiveView: () => activeView,
+			getTrackerState: () => tracker.getState(),
+			applyDelta: (delta) => appliedDeltas.push(delta as Record<string, unknown>),
+			refreshDiscoverWorkspace: async (opts) => {
+				discoverRefreshes.push(opts);
+			}
+		});
+
+		const initialSeq = coordinator.recordAction('refresh-source-21', { sourceId: 21 });
+		tracker.track({
+			jobIds: [SOURCE_UUID],
+			actionKey: 'refresh-source-21',
+			sourceId: 21,
+			trackedSeq: initialSeq
+		});
+
+		// Simulate a newer user edit on source #23 while the background chain is running:
+		coordinator.recordAction('update-source-23', { sourceId: 23 });
+
+		// Advance through all 10 chained jobs (1 source + 6 quality recovery + 2 metadata + 1 score):
+		for (let step = 0; step < 10; step += 1) {
+			await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		}
+
+		expect(fetchMock).toHaveBeenCalledTimes(10);
+		expect(tracker.getState().activeCount).toBe(0);
+		// Zero Discover reloads while user stays on SourcesView!
+		expect(discoverRefreshes).toEqual([]);
+		expect(coordinator.hasPendingDiscoverRefresh()).toBe(true);
+
+		const upsertedSources = appliedDeltas
+			.filter((delta) => 'sourceUpsert' in delta)
+			.map((delta) => delta.sourceUpsert as { id: number; last_status: string | null });
+		expect(upsertedSources).toEqual([
+			expect.objectContaining({
+				id: 21,
+				name: 'Large Sci-Fi Feed',
+				label: 'Large Sci-Fi Feed',
+				is_custom: true,
+				last_status: 'ok:60'
+			}),
+			expect.objectContaining({
+				id: 22,
+				name: 'Unverified Blog',
+				label: 'Unverified Blog',
+				is_custom: true,
+				last_status: 'unverified:0'
+			}),
+			expect.objectContaining({
+				id: 21,
+				name: 'Large Sci-Fi Feed',
+				label: 'Large Sci-Fi Feed',
+				is_custom: true,
+				last_status: 'filtered:0'
+			})
+		]);
+		// Source #23 had a newer sequence number and was NOT overwritten by the older background chain.
+		expect(upsertedSources.some((s) => s.id === 23)).toBe(false);
+
+		tracker.destroy();
+	});
+
 	it('tracks delayed csv-import and goodreads-csv jobs as active scoring and announces completion instead of clearing silently', async () => {
 		const CSV_SCORE_UUID = 'dd0e8400-e29b-41d4-a716-446655440008';
 		const GOODREADS_SCORE_UUID = 'ee0e8400-e29b-41d4-a716-446655440009';
@@ -1056,6 +1576,22 @@ describe('job-tracker', () => {
 		expect(tracker.getState().pendingNoticeCount).toBe(0);
 		expect(completionNotices).toEqual(['Recommendations refreshed.']);
 		expect(pendingClearedCount).toBe(0);
+
+		expect(
+			formatCompletedJobNotice({
+				id: GOODREADS_SCORE_UUID,
+				kind: 'score',
+				actionKey: 'goodreads-csv',
+				sourceId: null,
+				announceCompletion: true,
+				result: {
+					scored: 0,
+					skipped: 'superseded_by_queued_job',
+					followup_job_id: CSV_SCORE_UUID
+				},
+				error: null
+			})
+		).toBeNull();
 
 		expect(
 			formatCompletedJobNotice({
