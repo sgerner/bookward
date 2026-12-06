@@ -1,7 +1,9 @@
 import { fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
+import { SESSION_COOKIE, sessionCookieOptions } from '#lib/server/cookies.js';
 import { EngineError, engine, throwEngineUnavailable } from '#lib/server/engine.js';
 import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
+import { setCurrentSessionToken } from '#lib/server/request-context.js';
 
 type Account = {
 	id: string;
@@ -35,7 +37,10 @@ type IdentityBackupStatus = {
 	backups: Array<{ id: string; created_at: string; size_bytes: number }>;
 };
 const hasControlCharacters = (value: string) =>
-	[...value].some((character) => character.charCodeAt(0) < 32);
+	[...value].some((character) => {
+		const code = character.charCodeAt(0);
+		return code < 32 || code === 127;
+	});
 
 const failure = (
 	formId: string,
@@ -354,6 +359,103 @@ export const actions: Actions = {
 		return {
 			formId: 'deleteAccount',
 			message: `Account ${deletedLabel} deleted.`
+		};
+	},
+	setRole: async (event) => {
+		const { request, cookies, locals, url } = event;
+		const form = await request.formData();
+		const account_id = String(form.get('account_id') || '').trim();
+		const role = String(form.get('role') || '').trim();
+		const confirm_username = String(form.get('confirm_username') || '').trim();
+		const formId = account_id ? `setRole-${account_id}` : 'setRole';
+		if (!account_id) {
+			return fail(400, {
+				formId,
+				message: 'Choose a valid account.',
+				error: true as const,
+				fieldErrors: {}
+			});
+		}
+		if (role !== 'user' && role !== 'admin') {
+			return fail(400, {
+				formId,
+				message: 'Choose a valid account role.',
+				error: true as const,
+				fieldErrors: { role: 'Choose a valid account role.' }
+			});
+		}
+		const fieldErrors: Record<string, string> = {};
+		if (role === 'user' && !confirm_username) {
+			fieldErrors.confirm_username =
+				'Type the account identifier to confirm demoting this administrator.';
+		}
+		const outcome = await runPasswordConfirmedAction({
+			event,
+			form,
+			formId,
+			requireCurrentPassword: true,
+			fieldErrors,
+			validationMessage: (errors) =>
+				errors.confirm_username ?? errors.current_password ?? 'Account role could not be updated.',
+			fallbackMessage: 'Account role could not be updated.',
+			errorMatchers: [
+				{
+					status: 400,
+					pattern: /confirm demoting this administrator/i,
+					field: 'confirm_username'
+				}
+			],
+			execute: (current_password) =>
+				engine<{
+					updated: boolean;
+					account_id: string;
+					username: string;
+					has_local_username?: boolean;
+					display_name?: string;
+					role: 'user' | 'admin';
+					previous_role?: 'user' | 'admin';
+					revoked_sessions?: number;
+					session_token?: string;
+					max_age?: number;
+				}>(`/admin/accounts/${encodeURIComponent(account_id)}/role`, {
+					method: 'PUT',
+					body: JSON.stringify({
+						role,
+						current_password,
+						...(confirm_username ? { confirm_username } : {})
+					})
+				})
+		});
+		if (!outcome.ok) return outcome.failure;
+		const updated = outcome.data;
+		if (updated.session_token && typeof updated.max_age === 'number') {
+			cookies.set(
+				SESSION_COOKIE,
+				updated.session_token,
+				sessionCookieOptions(url, updated.max_age)
+			);
+			setCurrentSessionToken(updated.session_token);
+			if (locals?.user && locals.user.id === account_id) {
+				locals.user = { ...locals.user, role: updated.role };
+				if (updated.role !== 'admin') {
+					throw redirect(303, '/account');
+				}
+			}
+		}
+		const hasLocal =
+			typeof updated.has_local_username === 'boolean'
+				? updated.has_local_username
+				: Boolean(updated.username.trim()) &&
+					!updated.username.trim().toLowerCase().startsWith('oidc:');
+		const label = hasLocal
+			? updated.username
+			: updated.display_name?.trim() || 'SSO-only account';
+		return {
+			formId,
+			message:
+				updated.role === 'admin'
+					? `${label} is now an administrator.`
+					: `${label} is now a reader.`
 		};
 	},
 	createAuthBackup: async ({ setHeaders }) => {

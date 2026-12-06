@@ -326,4 +326,59 @@ describe('admin page SSR', () => {
 		expect(verifiedSsoAdmin.body).toContain('Single sign-on confirmed for the next 10 minutes.');
 		expect(verifiedSsoAdmin.body).not.toContain('Confirm with SSO');
 	});
+
+	it('renders per-account Make admin and Make reader disclosures with step-up auth and demotion confirmation', () => {
+		const { body } = render(AdminPage, {
+			props: {
+				data: {
+					theme: DEFAULT_THEME,
+					mode: DEFAULT_MODE,
+					themeCss: null,
+					themeColor: getThemeColor(DEFAULT_THEME, 'dark'),
+					user: {
+						id: 'admin-1',
+						profile_id: 'legacy',
+						username: 'owner',
+						has_local_username: true,
+						display_name: 'Owner Admin',
+						role: 'admin',
+						must_change_password: false
+					},
+					current_user_id: 'admin-1',
+					accounts: [
+						{
+							id: 'admin-1',
+							profile_id: 'legacy',
+							username: 'owner',
+							has_local_username: true,
+							display_name: 'Owner Admin',
+							role: 'admin',
+							status: 'active'
+						},
+						{
+							id: 'sso-reader',
+							profile_id: 'profile-sso',
+							username: 'oidc:opaque-reader',
+							has_local_username: false,
+							display_name: 'Casey SSO',
+							role: 'user',
+							status: 'active'
+						}
+					],
+					identityBackup: null,
+					password_enabled: true
+				},
+				form: null
+			}
+		});
+
+		expect(body).toContain('action="?/setRole"');
+		expect(body).toContain('aria-label="Demote Owner Admin to reader"');
+		expect(body).toContain('id="role-password-admin-1"');
+		expect(body).toContain('id="role-confirm-admin-1"');
+		expect(body).toContain('Type owner to confirm.');
+		expect(body).toContain('aria-label="Promote Casey SSO to administrator"');
+		expect(body).toContain('id="role-password-sso-reader"');
+		expect(body).not.toContain('id="role-confirm-sso-reader"');
+	});
 });

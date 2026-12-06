@@ -913,4 +913,146 @@ describe('admin page load and actions', () => {
 		});
 		expect(actions).not.toHaveProperty('clearRestoreJournal');
 	});
+
+	it('enforces step-up auth and demotion confirmation in setRole, rotates self-demotion sessions to /account, and never echoes passwords', async () => {
+		const adminCred = makeLongInput();
+
+		// Demotion without confirm_username fails client/server validation before calling engine
+		const missingConfirmForm = new FormData();
+		missingConfirmForm.set('account_id', 'admin-2');
+		missingConfirmForm.set('role', 'user');
+		missingConfirmForm.set('current_password', adminCred);
+		const missingConfirm = await actions.setRole!({
+			request: new Request('https://bookward.test/admin?/setRole', {
+				method: 'POST',
+				body: missingConfirmForm
+			}),
+			cookies: { set: vi.fn() },
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } },
+			url: new URL('https://bookward.test/admin')
+		} as never);
+		expect(missingConfirm).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'setRole-admin-2',
+				error: true,
+				fieldErrors: {
+					confirm_username:
+						'Type the account identifier to confirm demoting this administrator.'
+				}
+			}
+		});
+		assertNoPasswordEcho(missingConfirm, adminCred);
+		expect(engine).not.toHaveBeenCalled();
+
+		// Promoting a reader to admin succeeds without confirm_username
+		engine.mockResolvedValueOnce({
+			updated: true,
+			account_id: 'reader-2',
+			username: 'alice',
+			has_local_username: true,
+			display_name: 'Alice Reader',
+			role: 'admin',
+			previous_role: 'user',
+			revoked_sessions: 0
+		});
+		const promoteForm = new FormData();
+		promoteForm.set('account_id', 'reader-2');
+		promoteForm.set('role', 'admin');
+		promoteForm.set('current_password', adminCred);
+		const promoted = await actions.setRole!({
+			request: new Request('https://bookward.test/admin?/setRole', {
+				method: 'POST',
+				body: promoteForm
+			}),
+			cookies: { set: vi.fn() },
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } },
+			url: new URL('https://bookward.test/admin'),
+			getClientAddress: () => '198.51.100.55'
+		} as never);
+		expect(promoted).toEqual({
+			formId: 'setRole-reader-2',
+			message: 'alice is now an administrator.'
+		});
+
+		// Sole-active-administrator error scopes to setRole-${id} without echoing password
+		engine.mockRejectedValueOnce(
+			new EngineError('The installation must retain an active administrator', 400)
+		);
+		const soleForm = new FormData();
+		soleForm.set('account_id', 'admin-1');
+		soleForm.set('role', 'user');
+		soleForm.set('confirm_username', 'owner');
+		soleForm.set('current_password', adminCred);
+		const soleFailed = await actions.setRole!({
+			request: new Request('https://bookward.test/admin?/setRole', {
+				method: 'POST',
+				body: soleForm
+			}),
+			cookies: { set: vi.fn() },
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } },
+			url: new URL('https://bookward.test/admin'),
+			getClientAddress: () => '198.51.100.55'
+		} as never);
+		expect(soleFailed).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'setRole-admin-1',
+				error: true,
+				message: 'The installation must retain an active administrator'
+			}
+		});
+		assertNoPasswordEcho(soleFailed, adminCred);
+
+		// Self-demotion rotates bookward_session cookie and redirects 303 to /account
+		engine.mockResolvedValueOnce({
+			updated: true,
+			account_id: 'admin-1',
+			username: 'owner',
+			has_local_username: true,
+			display_name: 'Owner',
+			role: 'user',
+			previous_role: 'admin',
+			revoked_sessions: 1,
+			session_token: 'demoted-reader-session',
+			max_age: 3600
+		});
+		const cookiesSet = vi.fn();
+		const locals = {
+			user: {
+				id: 'admin-1',
+				profile_id: 'legacy',
+				username: 'owner',
+				display_name: 'Owner',
+				role: 'admin' as const,
+				must_change_password: false
+			}
+		};
+		const selfDemoteForm = new FormData();
+		selfDemoteForm.set('account_id', 'admin-1');
+		selfDemoteForm.set('role', 'user');
+		selfDemoteForm.set('confirm_username', 'owner');
+		selfDemoteForm.set('current_password', adminCred);
+		await withSessionToken('admin-session', async () => {
+			await expect(
+				actions.setRole!({
+					request: new Request('https://bookward.test/admin?/setRole', {
+						method: 'POST',
+						body: selfDemoteForm
+					}),
+					cookies: { set: cookiesSet },
+					locals,
+					url: new URL('https://bookward.test/admin'),
+					getClientAddress: () => '198.51.100.55'
+				} as never)
+			).rejects.toMatchObject({ status: 303, location: '/account' });
+			expect(currentSessionToken()).toBe('demoted-reader-session');
+			expect(locals.user.role).toBe('user');
+		});
+		expect(cookiesSet).toHaveBeenCalledWith(
+			'bookward_session',
+			'demoted-reader-session',
+			expect.objectContaining({ maxAge: 3600, path: '/' })
+		);
+	});
 });
