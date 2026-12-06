@@ -1207,6 +1207,19 @@
     tabindex="-1"
     class={`card preset-tonal-surface p-5 sm:p-6 lg:col-span-2 ${restoreFenced ? "border border-warning-500/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-warning-500" : ""}`}
   >
+    <StatusRegion
+      message={backupStatus ? "" : "Loading backup status…"}
+      immediate
+      announceOnMount
+      paused={activeView !== "settings"}
+    />
+    <StatusRegion
+      role="alert"
+      message={backupStatus?.last_error && (!restoreFenced || backupStatus.last_error !== restoreFenceDetail) ? backupStatus.last_error : ""}
+      immediate
+      announceOnMount
+      paused={activeView !== "settings"}
+    />
     {#if backupStatus}
     <div class="mb-5 flex items-start gap-3">
       <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"><Database size={19} /></span>
@@ -1270,11 +1283,6 @@
       </div>
     {/if}
 
-    <StatusRegion
-      message={backupStatus.last_error ?? ""}
-      immediate
-      paused={activeView !== "settings"}
-    />
     {#if backupStatus.last_error && (!restoreFenced || backupStatus.last_error !== restoreFenceDetail)}
       <p class="mb-4 border-l-2 border-warning-500 preset-tonal-warning p-3 text-sm">{backupStatus.last_error}</p>
     {/if}
@@ -1454,7 +1462,6 @@
     </div>
     {:else}
       <h2 class="text-lg font-semibold text-surface-950-50">Backup &amp; recovery</h2>
-      <StatusRegion message="Loading backup status…" immediate />
       <p class="mt-2 text-sm text-surface-700-300">Loading backup status…</p>
     {/if}
   </section>
