@@ -104,7 +104,10 @@ from .covers import canonical_book_source_url, fallback_cover_url, validate_goog
 from . import ingestion
 from .ingestion import (
     ExistingReadReconciler,
+    _parse_utc_timestamp,
     apply_eligible_source_attribution,
+    candidate_metadata_refresh_remaining,
+    candidate_untagged_and_awaiting_metadata_refresh,
     genres_match_source_filters,
     has_candidate_sources_table,
     import_csv,
@@ -117,7 +120,6 @@ from .ingestion import (
     normalize_source_filters,
     parse_pasted_book_list,
     preview_source,
-    candidate_metadata_refresh_remaining,
     read_metadata_refresh_remaining,
     read_identity_rows_with_current_verified_work_ids,
     refresh_read_metadata,
@@ -740,8 +742,19 @@ def source_sync_interval_hours(private=None):
     return max(SOURCE_SYNC_MIN_HOURS, min(SOURCE_SYNC_MAX_HOURS, value))
 
 
+def _one_time_source_completed(source) -> bool:
+    return bool(
+        source["last_scanned_at"]
+        or (
+            source["last_attempted_at"]
+            and str(source["last_status"] or "")
+            in {"empty:0", "filtered:0", "unverified:0"}
+        )
+    )
+
+
 def source_sync_due_sources(now=None):
-    """Return only enabled permanent sources due for a scheduled scan."""
+    """Return enabled permanent sources and retryable failed one_time web sources due for a scheduled scan."""
 
     interval = source_sync_interval_hours()
     if interval <= 0:
@@ -750,12 +763,19 @@ def source_sync_due_sources(now=None):
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
     sources = rows(
-        "SELECT * FROM sources WHERE enabled=1 "
-        "AND kind NOT IN ('builtin','association') AND lifecycle='permanent' "
+        "SELECT * FROM sources WHERE enabled=1 AND ("
+        "(kind NOT IN ('builtin','association','pasted') AND lifecycle='permanent') "
+        "OR ("
+        "kind='web' AND lifecycle='one_time' "
+        "AND last_scanned_at IS NULL "
+        "AND COALESCE(last_status,'') LIKE 'error:%'"
+        ")) "
         "ORDER BY id ASC"
     )
     due = []
     for source in sources:
+        if source["lifecycle"] == "one_time" and _one_time_source_completed(source):
+            continue
         attempt_at = source["last_attempted_at"] or source["last_scanned_at"]
         if not attempt_at:
             due.append(source)
@@ -773,7 +793,7 @@ def source_sync_due_sources(now=None):
             if now - last >= timedelta(seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS):
                 due.append(source)
             continue
-        if now - last >= timedelta(hours=interval):
+        if source["lifecycle"] == "permanent" and now - last >= timedelta(hours=interval):
             due.append(source)
     return due
 
@@ -1131,57 +1151,152 @@ def _load_association_job_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]
     return safe_association_settings(), rows("SELECT * FROM reads ORDER BY id")
 
 
-def sync_post_audit_source_health() -> int:
-    """Reconcile web source health after candidate quality audits complete."""
+def _reconcile_post_audit_sources() -> list[dict[str, Any]]:
+    """Reconcile web source health after candidate quality audits or metadata refreshes."""
 
-    updated = 0
+    reference_time = datetime.now(UTC)
+    changed_sources: list[dict[str, Any]] = []
     with transaction() as con:
-        candidates_by_source = con.execute(
-            """SELECT
-                s.id AS source_id,
-                s.last_status AS last_status,
-                COALESCE(SUM(CASE WHEN COALESCE(q.quality_status, 'pending') = 'accepted' THEN 1 ELSE 0 END), 0) AS accepted_count,
-                COALESCE(SUM(CASE WHEN COALESCE(q.quality_status, 'pending') = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count,
-                COUNT(c.id) AS total_count
+        target_sources = con.execute(
+            """SELECT * FROM sources
+            WHERE kind = 'web'
+              AND (last_status LIKE 'ok:%' OR last_status IN ('unverified:0', 'filtered:0'))
+            ORDER BY id ASC"""
+        ).fetchall()
+        if not target_sources:
+            return []
+        source_ids = [int(entry["id"]) for entry in target_sources]
+        placeholders = ",".join("?" for _ in source_ids)
+        linked_rows = con.execute(
+            f"""SELECT
+                s.id AS linked_source_id,
+                c.id AS id,
+                c.status AS status,
+                c.genres AS genres,
+                c.cover_url AS cover_url,
+                COALESCE(q.quality_status, 'pending') AS quality_status,
+                q.metadata_version AS metadata_version,
+                q.metadata_checked_at AS metadata_checked_at,
+                q.metadata_retry_status AS metadata_retry_status
             FROM sources s
-            LEFT JOIN candidates c ON (
+            JOIN candidates c ON (
                 EXISTS (
                     SELECT 1 FROM candidate_sources cs
                     WHERE cs.candidate_id = c.id AND cs.source_id = s.id
                 )
-                OR c.source_id = s.id
+                OR (
+                    c.source_id = s.id
+                    AND NOT EXISTS (
+                        SELECT 1 FROM candidate_sources cs2
+                        WHERE cs2.candidate_id = c.id
+                    )
+                )
             )
             LEFT JOIN candidate_quality q ON q.candidate_id = c.id
-            WHERE s.kind = 'web'
-              AND (s.last_status LIKE 'ok:%' OR s.last_status = 'unverified:0')
-            GROUP BY s.id, s.last_status"""
+            WHERE s.id IN ({placeholders})""",
+            source_ids,
         ).fetchall()
-        for entry in candidates_by_source:
+        candidates_by_source: dict[int, list[dict[str, Any]]] = {}
+        for item in linked_rows:
+            sid = int(item["linked_source_id"])
+            candidates_by_source.setdefault(sid, []).append(dict(item))
+
+        for entry in target_sources:
+            source_id = int(entry["id"])
             current_status = str(entry["last_status"] or "")
-            accepted_count = int(entry["accepted_count"] or 0)
-            pending_count = int(entry["pending_count"] or 0)
-            total_count = int(entry["total_count"] or 0)
+            source_candidates = candidates_by_source.get(source_id, [])
+            total_count = len(source_candidates)
+            pending_count = sum(
+                1 for item in source_candidates if item["quality_status"] == "pending"
+            )
+            accepted_rows = [
+                item for item in source_candidates if item["quality_status"] == "accepted"
+            ]
+            accepted_count = len(accepted_rows)
+            eligible_count = sum(
+                1
+                for item in accepted_rows
+                if genres_match_source_filters(
+                    item["genres"],
+                    entry["filters"],
+                    allow_untagged=False,
+                )
+            )
+            untagged_awaiting_metadata = sum(
+                1
+                for item in accepted_rows
+                if candidate_untagged_and_awaiting_metadata_refresh(
+                    item, now=reference_time
+                )
+            )
+            scanned_dt = _parse_utc_timestamp(entry["last_scanned_at"])
+            attempted_dt = _parse_utc_timestamp(entry["last_attempted_at"])
+            zero_match_attempt_after_scan = bool(
+                scanned_dt is not None
+                and attempted_dt is not None
+                and attempted_dt > scanned_dt
+            )
+
             next_status = current_status
             if current_status.startswith("ok:"):
                 if total_count > 0 and accepted_count == 0 and pending_count == 0:
                     next_status = "unverified:0"
-            elif current_status == "unverified:0" and accepted_count > 0:
-                next_status = f"ok:{accepted_count}"
+                elif (
+                    accepted_count > 0
+                    and pending_count == 0
+                    and untagged_awaiting_metadata == 0
+                    and eligible_count == 0
+                ):
+                    next_status = "filtered:0"
+            elif current_status == "unverified:0":
+                if eligible_count > 0:
+                    next_status = f"ok:{eligible_count}"
+                elif (
+                    accepted_count > 0
+                    and pending_count == 0
+                    and untagged_awaiting_metadata == 0
+                    and eligible_count == 0
+                ):
+                    next_status = "filtered:0"
+            elif current_status == "filtered:0":
+                if eligible_count > 0 and not zero_match_attempt_after_scan:
+                    next_status = f"ok:{eligible_count}"
+
             if next_status != current_status:
                 con.execute(
                     "UPDATE sources SET last_status=? WHERE id=?",
-                    (next_status, entry["source_id"]),
+                    (next_status, source_id),
                 )
-                updated += 1
-    return updated
+                updated_row = con.execute(
+                    "SELECT * FROM sources WHERE id=?",
+                    (source_id,),
+                ).fetchone()
+                if updated_row is not None:
+                    changed_sources.append(_serialize_source(updated_row))
+    return changed_sources
 
 
-def _enqueue_post_audit_jobs(*, check_followup: bool = True) -> None:
-    sync_post_audit_source_health()
-    if check_followup:
-        _enqueue_candidate_quality_followup()
-    _enqueue_metadata_if_remaining()
+def sync_post_audit_source_health() -> int:
+    """Reconcile web source health after candidate quality audits complete."""
+
+    return len(_reconcile_post_audit_sources())
+
+
+def _enqueue_post_audit_jobs(*, check_followup: bool = True) -> dict[str, Any]:
+    changed_sources = _reconcile_post_audit_sources()
+    raw_quality_followup = (
+        _enqueue_candidate_quality_followup() if check_followup else None
+    )
+    quality_job_id = (
+        raw_quality_followup if isinstance(raw_quality_followup, str) else None
+    )
+    metadata_job_id = _enqueue_metadata_if_remaining()
     enqueue_job("read_work_identities", dedupe=True)
+    return {
+        "sources": changed_sources,
+        "quality_job_id": quality_job_id,
+        "metadata_job_id": metadata_job_id,
+    }
 
 
 def _prune_stale_embeddings(
@@ -1219,17 +1334,23 @@ def _prune_stale_embeddings(
         )
 
 
-def _finish_candidate_metadata_job(has_metadata: bool) -> tuple[int, str | None]:
+def _finish_candidate_metadata_job(has_metadata: bool) -> dict[str, Any]:
+    changed_sources = _reconcile_post_audit_sources()
     remaining = candidate_metadata_refresh_remaining()
     score_job_id = enqueue_job("score", dedupe=True) if has_metadata else None
-    if remaining:
-        enqueue_followup_job("metadata")
-    return remaining, score_job_id
+    followup_job_id = enqueue_followup_job("metadata") if remaining else None
+    return {
+        "remaining": remaining,
+        "score_job_id": score_job_id,
+        "followup_job_id": followup_job_id,
+        "sources": changed_sources,
+    }
 
 
-def _enqueue_metadata_if_remaining() -> None:
+def _enqueue_metadata_if_remaining() -> str | None:
     if candidate_metadata_refresh_remaining():
-        enqueue_job("metadata", dedupe=True)
+        return enqueue_job("metadata", dedupe=True)
+    return None
 
 
 def _finish_candidate_quality_batch_job(
@@ -1239,7 +1360,7 @@ def _finish_candidate_quality_batch_job(
     started_at: str,
 ) -> dict[str, Any]:
     stopped = bool(quality.get("stopped"))
-    sync_post_audit_source_health()
+    changed_sources = _reconcile_post_audit_sources()
     normalized_started_at = started_at.strip() or None
     with connect() as read_con:
         if mode == "full":
@@ -1284,8 +1405,9 @@ def _finish_candidate_quality_batch_job(
         if remaining > 0
         else None
     )
+    metadata_job_id = None
     if quality.get("audited") or is_final_batch:
-        _enqueue_metadata_if_remaining()
+        metadata_job_id = _enqueue_metadata_if_remaining()
         enqueue_job("read_work_identities", dedupe=True)
     return {
         **quality,
@@ -1293,6 +1415,8 @@ def _finish_candidate_quality_batch_job(
         "remaining": remaining,
         "followup_job_id": followup_job_id,
         "score_job_id": score_job_id,
+        "metadata_job_id": metadata_job_id,
+        "sources": changed_sources,
         "quality_summary": quality_summary(
             due=(due_total, due_breakdown),
             remaining_counts=remaining_counts,
@@ -1325,14 +1449,15 @@ def _finish_candidate_quality_recovery_job(
     profile_key: str,
     started: float,
     quality: dict[str, Any],
-) -> tuple[bool, str | None]:
-    sync_post_audit_source_health()
+) -> dict[str, Any]:
+    changed_sources = _reconcile_post_audit_sources()
     after_ts = _recovery_clock()
     followup_deferred = False
     followup_job_id = None
     if _has_due_quality_recovery():
         if (after_ts - started) < QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS:
-            followup_job_id = _enqueue_candidate_quality_followup()
+            raw_followup = _enqueue_candidate_quality_followup()
+            followup_job_id = raw_followup if isinstance(raw_followup, str) else None
         else:
             _set_quality_recovery_settings(
                 **{
@@ -1354,8 +1479,9 @@ def _finish_candidate_quality_recovery_job(
                 QUALITY_RETRY_QUARANTINED_BEFORE_KEY: "",
             }
         )
+    metadata_job_id = None
     if quality.get("audited", 0) > 0:
-        _enqueue_metadata_if_remaining()
+        metadata_job_id = _enqueue_metadata_if_remaining()
         enqueue_job("read_work_identities", dedupe=True)
     pool_changed = bool(
         quality.get("status_changed", 0) > 0
@@ -1364,9 +1490,18 @@ def _finish_candidate_quality_recovery_job(
         or quality.get("enriched", 0) > 0
     )
     should_score_inline = followup_job_id is None and quality.get("audited", 0) > 0
-    if not should_score_inline and pool_changed:
+    score_job_id = (
         enqueue_job("score", dedupe=True)
-    return followup_deferred, followup_job_id
+        if not should_score_inline and pool_changed
+        else None
+    )
+    return {
+        "followup_deferred": followup_deferred,
+        "followup_job_id": followup_job_id,
+        "score_job_id": score_job_id,
+        "metadata_job_id": metadata_job_id,
+        "sources": changed_sources,
+    }
 
 
 def _load_source_job_context(
@@ -1546,10 +1681,13 @@ async def handle_job(kind: str):
         return {"scored": scored, "digest_job_id": digest_job_id}
     if kind == "metadata":
         metadata = await refresh_missing_candidate_metadata()
-        remaining, score_job_id = await asyncio.to_thread(
+        finished = await asyncio.to_thread(
             _finish_candidate_metadata_job, bool(metadata)
         )
-        return {"metadata": metadata, "remaining": remaining, "score_job_id": score_job_id}
+        return {
+            "metadata": metadata,
+            **finished,
+        }
     if kind == "candidate_quality":
         mode, started_at = await asyncio.to_thread(prepare_candidate_quality_batch)
         quality = await audit_candidates(
@@ -1578,12 +1716,13 @@ async def handle_job(kind: str):
             )
         else:
             quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
-        followup_deferred, followup_job_id = await asyncio.to_thread(
+        recovery_finished = await asyncio.to_thread(
             _finish_candidate_quality_recovery_job,
             profile_key,
             started,
             quality,
         )
+        followup_job_id = recovery_finished["followup_job_id"]
         if followup_job_id is None and quality.get("audited", 0) > 0:
             scored, _ = await _score_all_for_current_settings()
         else:
@@ -1592,7 +1731,7 @@ async def handle_job(kind: str):
         return {
             **quality,
             "scored": scored,
-            "followup_deferred": followup_deferred,
+            **recovery_finished,
             "quality_summary": summary,
         }
     if kind.startswith("source:"):
@@ -1637,7 +1776,10 @@ async def handle_job(kind: str):
                 {started_url, promoted_url} if promoted_url else {started_url}
             )
             url_changed = current["url"] not in allowed_urls
-            lifecycle_changed = current["lifecycle"] != started_lifecycle
+            lifecycle_changed = (
+                current["lifecycle"] != started_lifecycle
+                and current["lifecycle"] != "one_time"
+            )
             filters_changed = (
                 normalize_source_filters(current.get("filters")) != started_filters
             )
@@ -1716,9 +1858,9 @@ async def handle_job(kind: str):
             raise
         followup_job_id = await asyncio.to_thread(_reconcile_completed_source_scan)
         metadata = await refresh_missing_candidate_metadata()
-        await asyncio.to_thread(_enqueue_metadata_if_remaining)
+        metadata_job_id_before = await asyncio.to_thread(_enqueue_metadata_if_remaining)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
-        await asyncio.to_thread(_enqueue_post_audit_jobs)
+        post_audit = await asyncio.to_thread(_enqueue_post_audit_jobs)
         scored, score_superseded = await _score_all_for_current_settings()
         digest_job_id = (
             None
@@ -1726,6 +1868,8 @@ async def handle_job(kind: str):
             else await run_fenced_write_stage(queue_digest_if_due)
         )
         updated_source = await asyncio.to_thread(row, "SELECT * FROM sources WHERE id=?", (source_id,))
+        metadata_job_id = post_audit["metadata_job_id"] or metadata_job_id_before
+        quality_job_id = post_audit["quality_job_id"]
         return {
             "collected": collected,
             "metadata": metadata,
@@ -1734,7 +1878,10 @@ async def handle_job(kind: str):
             "source_id": source_id,
             "digest_job_id": digest_job_id,
             "source": _serialize_source(updated_source) if updated_source else None,
+            "sources": post_audit["sources"],
             **({"followup_job_id": followup_job_id} if followup_job_id else {}),
+            **({"quality_job_id": quality_job_id} if quality_job_id else {}),
+            **({"metadata_job_id": metadata_job_id} if metadata_job_id else {}),
         }
     if kind in {"sync", "sync_due"}:
         total = 0
@@ -1744,16 +1891,17 @@ async def handle_job(kind: str):
             if not sources:
                 return {"skipped": "not_due", "collected": 0, "errors": []}
         else:
-            sources = await asyncio.to_thread(
+            enabled_sources = await asyncio.to_thread(
                 rows,
                 "SELECT * FROM sources WHERE enabled=1 "
-                "AND kind NOT IN ('builtin','association') "
-                "AND (lifecycle='permanent' OR ("
-                "lifecycle='one_time' AND last_scanned_at IS NULL "
-                "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0','unverified:0'))"
-                ")) "
+                "AND kind NOT IN ('builtin','association','pasted') "
                 "ORDER BY id ASC",
             )
+            sources = [
+                item
+                for item in enabled_sources
+                if item["lifecycle"] == "permanent" or not _one_time_source_completed(item)
+            ]
         if sources:
             async with source_sync_context(len(sources)) as sync_batch:
                 async def _scan_synced_source(index: int, source: dict[str, Any]):
@@ -1801,9 +1949,9 @@ async def handle_job(kind: str):
                 "sources": [_serialize_source(item) for item in updated_sources],
             }
         metadata = await refresh_missing_candidate_metadata()
-        await asyncio.to_thread(_enqueue_metadata_if_remaining)
+        metadata_job_id_before = await asyncio.to_thread(_enqueue_metadata_if_remaining)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
-        await asyncio.to_thread(_enqueue_post_audit_jobs)
+        post_audit = await asyncio.to_thread(_enqueue_post_audit_jobs)
         scored, score_superseded = await _score_all_for_current_settings()
         digest_job_id = (
             None
@@ -1813,6 +1961,8 @@ async def handle_job(kind: str):
         updated_sources = await asyncio.to_thread(
             rows, "SELECT * FROM sources WHERE is_default=0 ORDER BY id ASC"
         )
+        metadata_job_id = post_audit["metadata_job_id"] or metadata_job_id_before
+        quality_job_id = post_audit["quality_job_id"]
         return {
             "collected": total,
             "metadata": metadata,
@@ -1821,6 +1971,8 @@ async def handle_job(kind: str):
             "errors": errors,
             "digest_job_id": digest_job_id,
             "sources": [_serialize_source(item) for item in updated_sources],
+            **({"quality_job_id": quality_job_id} if quality_job_id else {}),
+            **({"metadata_job_id": metadata_job_id} if metadata_job_id else {}),
         }
     raise ValueError(f"Unsupported job kind: {kind}")
 
@@ -10005,7 +10157,7 @@ def _is_builtin_demo_source(source) -> bool:
 
 
 def _completed_one_time_snapshot(source) -> bool:
-    return source["lifecycle"] == "one_time" and bool(source["last_scanned_at"])
+    return source["lifecycle"] == "one_time" and _one_time_source_completed(source)
 
 
 def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int]:
@@ -10020,12 +10172,16 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int
                 (source_id,),
             ).fetchone()["count"]
         )
+    reset_attempt = int(
+        became_enabled
+        and source["lifecycle"] == "one_time"
+        and not _one_time_source_completed(source)
+    )
     con.execute(
         "UPDATE sources SET enabled=1-enabled, "
-        "last_attempted_at=CASE WHEN enabled=0 AND lifecycle='one_time' "
-        "AND last_scanned_at IS NULL THEN NULL ELSE last_attempted_at END "
+        "last_attempted_at=CASE WHEN ?=1 THEN NULL ELSE last_attempted_at END "
         "WHERE id=?",
-        (source_id,),
+        (reset_attempt, source_id),
     )
     recompute_candidate_sources(con, source_id=source_id)
     if not became_enabled:
@@ -10058,7 +10214,8 @@ def _source_toggle_job_id(
 def toggle_default_source():
     with transaction() as con:
         source = con.execute(
-            "SELECT id,url,enabled,kind,lifecycle,last_scanned_at FROM sources WHERE is_default=1 ORDER BY name,id LIMIT 1"
+            "SELECT id,url,enabled,kind,lifecycle,last_scanned_at,last_attempted_at,last_status "
+            "FROM sources WHERE is_default=1 ORDER BY name,id LIMIT 1"
         ).fetchone()
         if not source:
             raise HTTPException(404, "Default source not found.")
@@ -10088,7 +10245,11 @@ def toggle_default_source():
 @app.put("/api/sources/{source_id}/toggle")
 def toggle_source(source_id:int):
     with transaction() as con:
-        source = con.execute("SELECT url,enabled,kind,lifecycle,last_scanned_at FROM sources WHERE id=?", (source_id,)).fetchone()
+        source = con.execute(
+            "SELECT id,url,enabled,kind,lifecycle,last_scanned_at,last_attempted_at,last_status "
+            "FROM sources WHERE id=?",
+            (source_id,),
+        ).fetchone()
         if not source: raise HTTPException(404,"Source not found")
         (
             became_enabled,
@@ -10143,17 +10304,6 @@ def update_nyt_settings(payload: NYTApiKeyIn):
         api_key = payload.api_key.strip()
     upsert_setting("nyt_api_key", api_key)
     return {"saved": True, "api_key_set": bool(api_key)}
-
-
-def _one_time_source_completed(source) -> bool:
-    return bool(
-        source["last_scanned_at"]
-        or (
-            source["last_attempted_at"]
-            and str(source["last_status"] or "")
-            in {"empty:0", "filtered:0", "unverified:0"}
-        )
-    )
 
 
 def _clear_google_books_metadata_lockouts(con) -> bool:
@@ -11171,6 +11321,13 @@ def update_source(source_id: int, payload: SourceUpdateIn):
             payload.lifecycle is not None
             and payload.lifecycle != source["lifecycle"]
         )
+        switched_to_completed_one_time = bool(
+            lifecycle_changed
+            and payload.lifecycle == "one_time"
+            and not url_changed
+            and payload.filters is None
+            and _one_time_source_completed(source)
+        )
         if lifecycle_changed:
             updates.append("lifecycle=?")
             values.append(payload.lifecycle)
@@ -11180,7 +11337,11 @@ def update_source(source_id: int, payload: SourceUpdateIn):
             updates.append("last_status=NULL")
         elif effective_lifecycle == "one_time" and (
             payload.filters is not None
-            or (lifecycle_changed and payload.lifecycle == "one_time")
+            or (
+                lifecycle_changed
+                and payload.lifecycle == "one_time"
+                and not switched_to_completed_one_time
+            )
         ):
             updates.append("last_scanned_at=NULL")
             updates.append("last_attempted_at=NULL")
@@ -11206,7 +11367,7 @@ def update_source(source_id: int, payload: SourceUpdateIn):
     needs_source_scan = (
         url_changed
         or payload.filters is not None
-        or lifecycle_changed
+        or (lifecycle_changed and not switched_to_completed_one_time)
     )
     job_id = None
     if (
