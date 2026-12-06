@@ -509,7 +509,9 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
         run_id = _insert_run_and_impression(con, cid, visible_at="2025-05-10T12:00:00Z", score=82.0)
 
     client = TestClient(app, headers=headers)
-    token = client.post("/api/settings/api-tokens", json={"name": "History Test"}).json()["token"]
+    token = client.post(
+        "/api/settings/api-tokens", json={"name": "History Test", "scope": "read_write"}
+    ).json()["token"]
     v1_headers = {"Authorization": f"Bearer {token}"}
 
     root_endpoints = client.get("/api/v1", headers=v1_headers).json()["endpoints"]
@@ -1230,7 +1232,10 @@ def test_delete_reading_history_purges_per_read_evidence_outcomes_metadata_and_r
 def test_delete_reading_history_move_to_shortlist_multi_edition_suppression_and_v1_isolation(database):
     headers = authenticated_headers()
     client = TestClient(app, headers=headers)
-    token_res = client.post("/api/settings/api-tokens", json={"name": "delete-history-script"})
+    token_res = client.post(
+        "/api/settings/api-tokens",
+        json={"name": "delete-history-script", "scope": "read_write"},
+    )
     assert token_res.status_code == 200
     v1_headers = {"authorization": f"Bearer {token_res.json()['token']}"}
 
@@ -1480,7 +1485,9 @@ def test_delete_reading_history_move_to_shortlist_multi_edition_suppression_and_
         initialize(seed_demo=False)
     bob_session, _ = profiles.create_session(bob["id"])
     bob_client = TestClient(app, headers={"x-bookward-session": bob_session})
-    bob_token = bob_client.post("/api/settings/api-tokens", json={"name": "bob-script"}).json()["token"]
+    bob_token = bob_client.post(
+        "/api/settings/api-tokens", json={"name": "bob-script", "scope": "read_write"}
+    ).json()["token"]
     bob_v1_headers = {"authorization": f"Bearer {bob_token}"}
 
     assert bob_client.delete(f"/api/reading-history/{owner_secret_read_id}").status_code == 404
@@ -4197,7 +4204,9 @@ def test_moving_historical_read_to_shortlist_records_save_without_fabricating_ou
 
     # 2. Moving unattributed CSV historical read to Shortlist (via /api/v1 alias) also leaves
     #    prior Discover impressions free of fabricated outcomes.
-    api_token = profiles.create_profile_api_token("legacy", "v1-hist-delete")["token"]
+    api_token = profiles.create_profile_api_token(
+        "legacy", "v1-hist-delete", scope="read_write"
+    )["token"]
     move_csv = TestClient(app).delete(
         f"/api/v1/reading-history/{csv_read_id}?target_status=shortlist",
         headers={"Authorization": f"Bearer {api_token}"},

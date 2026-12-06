@@ -59,6 +59,14 @@ import {
   INVALID_LLM_RERANK_MODE_MESSAGE,
   parseLlmRerankMode,
 } from "#lib/llm-rerank.js";
+import {
+  DEFAULT_API_TOKEN_EXPIRATION,
+  DEFAULT_API_TOKEN_SCOPE,
+  fallbackExpiresAtForPreset,
+  validateCustomApiTokenDate,
+  type ApiTokenExpirationPreset,
+  type ApiTokenScope,
+} from "#lib/api-tokens.js";
 import { IDLE_OVERVIEW_JOBS } from "#lib/job-tracker.js";
 
 type SourceFilters = {
@@ -166,6 +174,8 @@ type Overview = {
       id: number;
       name: string;
       token_prefix: string;
+      scope?: ApiTokenScope;
+      expires_at?: string | null;
       created_at: string;
       last_used_at: string | null;
       revoked_at: string | null;
@@ -238,6 +248,21 @@ const toProfileLlmRerank = (
   last_success_at: raw?.last_success_at ?? "",
   cooldown_until: raw?.cooldown_until ?? "",
 });
+
+const normalizeProfileApiTokens = (
+  tokens: Overview["settings"]["api_tokens"] | undefined,
+) =>
+  Array.isArray(tokens)
+    ? tokens
+        .filter((token) => Boolean(token) && !token.revoked_at)
+        .map((token) => ({
+          ...token,
+          scope: (token.scope === "read" ? "read" : "read_write") as ApiTokenScope,
+          expires_at: token.expires_at ?? null,
+          last_used_at: token.last_used_at ?? null,
+          revoked_at: null,
+        }))
+    : [];
 
 const NON_DISCOVER_VIEWS = new Set(["saved", "decisions", "sources", "settings"]);
 
@@ -592,9 +617,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       digest: overview.settings.digest,
       // Keep the UI compatible while an already-running engine is being
       // restarted onto the API-token migration.
-      api_tokens: Array.isArray(overview.settings.api_tokens)
-        ? overview.settings.api_tokens
-        : [],
+      api_tokens: normalizeProfileApiTokens(overview.settings.api_tokens),
       unreadable_secrets: Array.isArray(overview.settings.unreadable_secrets)
         ? overview.settings.unreadable_secrets
         : [],
@@ -1241,23 +1264,71 @@ export const actions: Actions = {
     }
   },
   createApiToken: async ({ request }) => {
-    const name = z.string().trim().min(1).max(100).safeParse(
-      (await request.formData()).get("name"),
-    );
+    const formData = await request.formData();
+    const name = z.string().trim().min(1).max(100).safeParse(formData.get("name"));
     if (!name.success) return fail(400, { message: "Give the API token a name." });
+
+    const rawScope = formData.get("scope");
+    let scope: ApiTokenScope = DEFAULT_API_TOKEN_SCOPE;
+    if (rawScope !== null && String(rawScope).trim() !== "") {
+      const parsedScope = z
+        .enum(["read", "read_write"])
+        .safeParse(String(rawScope).trim());
+      if (!parsedScope.success) {
+        return fail(400, { message: "Choose a valid API token access scope." });
+      }
+      scope = parsedScope.data;
+    }
+
+    const rawExpiration = formData.get("expiration");
+    let expiration: ApiTokenExpirationPreset = DEFAULT_API_TOKEN_EXPIRATION;
+    if (rawExpiration !== null && String(rawExpiration).trim() !== "") {
+      const parsedExpiration = z
+        .enum(["7d", "30d", "90d", "1y", "custom", "never"])
+        .safeParse(String(rawExpiration).trim());
+      if (!parsedExpiration.success) {
+        return fail(400, { message: "Choose a valid API token expiration." });
+      }
+      expiration = parsedExpiration.data;
+    }
+
+    let customExpiresAt: string | undefined;
+    let customExpiresAtUtc: string | null = null;
+    if (expiration === "custom") {
+      const validated = validateCustomApiTokenDate(
+        String(formData.get("expires_at") ?? ""),
+      );
+      if (!validated.ok) {
+        return fail(400, { message: validated.message });
+      }
+      customExpiresAt = validated.value;
+      customExpiresAtUtc = validated.expiresAtUtc;
+    }
+
     try {
       const result = await engine<{
         id?: number;
         name?: string;
         token_prefix?: string;
+        scope?: ApiTokenScope;
+        expires_at?: string | null;
         created_at?: string;
         last_used_at?: string | null;
         revoked_at?: string | null;
         token: string;
       }>("/api/settings/api-tokens", {
         method: "POST",
-        body: JSON.stringify({ name: name.data }),
+        body: JSON.stringify({
+          name: name.data,
+          scope,
+          expiration,
+          ...(customExpiresAt ? { expires_at: customExpiresAt } : {}),
+        }),
       });
+      const resolvedExpiresAt =
+        result.expires_at !== undefined
+          ? result.expires_at
+          : fallbackExpiresAtForPreset(expiration, customExpiresAtUtc);
       const tokenMetadata =
         typeof result.id === "number"
           ? {
@@ -1267,6 +1338,11 @@ export const actions: Actions = {
                 typeof result.token_prefix === "string"
                   ? result.token_prefix
                   : result.token.slice(0, 12),
+              scope:
+                result.scope === "read" || result.scope === "read_write"
+                  ? result.scope
+                  : scope,
+              expires_at: resolvedExpiresAt,
               created_at:
                 typeof result.created_at === "string"
                   ? result.created_at
@@ -1301,7 +1377,7 @@ export const actions: Actions = {
         delta: {
           apiTokenRevokedId: id.data,
           ...(Array.isArray(result?.tokens)
-            ? { profile: { api_tokens: result.tokens } }
+            ? { profile: { api_tokens: normalizeProfileApiTokens(result.tokens) } }
             : {}),
         },
       };

@@ -451,7 +451,9 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
     profiles.initialize_auth()
     owner_cred = f"cred-{uuid.uuid4().hex}"
     profiles.create_first_admin("owner", owner_cred)
-    api_token = profiles.create_profile_api_token("legacy", "SIGTERM token")["token"]
+    api_token = profiles.create_profile_api_token(
+        "legacy", "SIGTERM token", scope="read_write"
+    )["token"]
 
     embed_request_started = threading.Event()
     release_embed_server = threading.Event()

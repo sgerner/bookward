@@ -76,7 +76,7 @@ Choose the feeds that shape your recommendations. A permanent source can refresh
 
 ## API
 
-Bookward exposes a versioned API for automations and other applications. Open Settings → API access, name a token, and select **Generate token**. The full token is displayed only once; store it in the calling application and revoke it from the same screen if it is no longer needed.
+Bookward exposes a versioned API for automations and other applications. Open Settings → API access, name a token, choose read-only or read-and-write access and an expiration window, and select **Generate token**. The full token is displayed only once; store it in the calling application and revoke it from the same screen if it is no longer needed.
 
 When upgrading an existing install, restart the engine once so pending SQLite migrations are applied. Read history is preserved. The migration removes the old Up next, Reading, and Finished progress records.
 
@@ -106,7 +106,7 @@ The v1 API supports recommendations and feedback, source listing and management,
 
 The engine also publishes the complete interactive OpenAPI schema at `/openapi.json` and Swagger UI at `/docs` when it is run directly. The web application proxy keeps `/api/v1` available at the public Bookward URL.
 
-Keep the engine port private; the versioned web proxy is the intended external API boundary. API tokens currently grant the full v1 API and do not expire, so revoke them promptly if they are compromised.
+Keep the engine port private; the versioned web proxy is the intended external API boundary. New personal API tokens default to read-only access (`GET` endpoints only) with a 90-day expiration, and can also be created with read-and-write access and 7-day, 30-day, 1-year, custom (1–366 days), or no-expiration lifetimes; existing legacy tokens retain read-and-write access without expiration until revoked. Revoke unused or compromised tokens promptly in Settings.
 
 ## How recommendations work
 

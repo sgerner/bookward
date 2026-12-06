@@ -690,7 +690,10 @@ def test_bulk_feedback_records_run_attribution_and_supports_v1_bulk_undo(databas
             )
             assert outcome == {"label": 1.0, "confidence": 0.8}
 
-        token = client.post("/api/settings/api-tokens", json={"name": "Batch Undo"}).json()["token"]
+        token = client.post(
+            "/api/settings/api-tokens",
+            json={"name": "Batch Undo", "scope": "read_write"},
+        ).json()["token"]
         undone = client.post(
             "/api/v1/recommendations/bulk-undo",
             headers={"Authorization": f"Bearer {token}"},
@@ -4553,7 +4556,8 @@ def test_api_v1_feedback_and_undo_record_api_v1_provenance(database):
 
     with TestClient(app, headers=authenticated_headers()) as client:
         token = client.post(
-            "/api/settings/api-tokens", json={"name": "External Client"}
+            "/api/settings/api-tokens",
+            json={"name": "External Client", "scope": "read_write"},
         ).json()["token"]
         v1_headers = {"Authorization": f"Bearer {token}"}
 

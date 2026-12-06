@@ -3317,8 +3317,15 @@ class BulkUndoFeedbackIn(BaseModel):
     decisions: list[BulkUndoItemIn] = Field(min_length=1, max_length=100)
 
 
+ApiTokenScope = Literal["read", "read_write"]
+ApiTokenExpirationPreset = Literal["7d", "30d", "90d", "1y", "custom", "never"]
+
+
 class ApiTokenCreateIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
+    scope: ApiTokenScope = "read"
+    expiration: ApiTokenExpirationPreset | None = None
+    expires_at: str | None = Field(default=None, max_length=64)
 
 
 class EngineSettings(BaseModel):
@@ -12437,9 +12444,20 @@ def safe_settings(
     return result
 
 
-def _create_api_token(name: str):
+def _create_api_token(payload: ApiTokenCreateIn):
+    expires_arg = (
+        payload.expires_at
+        if "expires_at" in payload.model_fields_set
+        else identity_store._UNSET
+    )
     try:
-        return identity_store.create_profile_api_token(current_profile_id() or "legacy", name)
+        return identity_store.create_profile_api_token(
+            current_profile_id() or "legacy",
+            payload.name,
+            scope=payload.scope,
+            expiration=payload.expiration,
+            expires_at=expires_arg,
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -12461,7 +12479,7 @@ def list_api_tokens():
 @app.post("/api/settings/api-tokens")
 @app.post("/api/tokens")
 def create_api_token(payload: ApiTokenCreateIn):
-    return _create_api_token(payload.name)
+    return _create_api_token(payload)
 
 
 @app.delete("/api/settings/api-tokens/{token_id}")
@@ -12681,6 +12699,7 @@ async def update_settings(payload: EngineSettings, request: Request):
 
 
 bearer_scheme = HTTPBearer(auto_error=False)
+READ_ONLY_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 def require_api_token(
@@ -12697,22 +12716,30 @@ def require_api_token(
 
     cached = getattr(request.state, "api_token", None)
     if cached:
-        return cached
-    candidate = credentials.credentials.strip() if credentials else ""
-    api_key = x_api_key.strip() if x_api_key else ""
-    if candidate and api_key and not hmac.compare_digest(candidate.encode(), api_key.encode()):
+        found = cached
+    else:
+        candidate = credentials.credentials.strip() if credentials else ""
+        api_key = x_api_key.strip() if x_api_key else ""
+        if candidate and api_key and not hmac.compare_digest(candidate.encode(), api_key.encode()):
+            raise HTTPException(
+                status_code=401,
+                detail="A valid API token is required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        candidate = candidate or api_key
+        found = identity_store.authenticate_api_token(candidate)
+        if not found:
+            raise HTTPException(
+                status_code=401,
+                detail="A valid API token is required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    token_scope = found.get("scope") or "read_write"
+    if request.method.upper() not in READ_ONLY_HTTP_METHODS and token_scope != "read_write":
         raise HTTPException(
-            status_code=401,
-            detail="A valid API token is required",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    candidate = candidate or api_key
-    found = identity_store.authenticate_api_token(candidate)
-    if not found:
-        raise HTTPException(
-            status_code=401,
-            detail="A valid API token is required",
-            headers={"WWW-Authenticate": "Bearer"},
+            status_code=403,
+            detail="This API token has read-only access",
+            headers={"Cache-Control": "no-store"},
         )
     return found
 

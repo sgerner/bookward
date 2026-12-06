@@ -37,6 +37,15 @@
     type ApiTokenCopyStatus,
   } from "#lib/api-token-clipboard.js";
   import {
+    DEFAULT_API_TOKEN_EXPIRATION,
+    DEFAULT_API_TOKEN_SCOPE,
+    formatApiTokenTimestamp,
+    isApiTokenExpired,
+    utcDateInputOffset,
+    type ApiTokenExpirationPreset,
+    type ApiTokenScope,
+  } from "#lib/api-tokens.js";
+  import {
     fallbackBackupStatus,
     type BackupStatus,
   } from "#lib/backup-status.js";
@@ -742,8 +751,17 @@
   });
 
   let revokedApiTokenIds = $state(new Set<number>());
+  let apiTokenScope = $state<ApiTokenScope>(DEFAULT_API_TOKEN_SCOPE);
+  let apiTokenExpiration = $state<ApiTokenExpirationPreset>(
+    DEFAULT_API_TOKEN_EXPIRATION,
+  );
+  let customApiTokenDate = $state("");
+  const minCustomApiTokenDate = $derived(utcDateInputOffset(1));
+  const maxCustomApiTokenDate = $derived(utcDateInputOffset(366));
   const apiTokens = $derived(
-    profile.api_tokens.filter((token) => !revokedApiTokenIds.has(token.id)),
+    profile.api_tokens.filter(
+      (token) => !token.revoked_at && !revokedApiTokenIds.has(token.id),
+    ),
   );
 
   let digestEnabledOverride = $state<boolean | null>(null);
@@ -803,6 +821,10 @@
     digestPreviewLoading = false;
     digestDiscordExpanded = false;
     digestEmailExpanded = false;
+    revokedApiTokenIds = new Set();
+    apiTokenScope = DEFAULT_API_TOKEN_SCOPE;
+    apiTokenExpiration = DEFAULT_API_TOKEN_EXPIRATION;
+    customApiTokenDate = "";
   });
 
   const unreadableSecretSet = $derived(
@@ -2565,7 +2587,7 @@
       <div class="min-w-0 flex-1">
         <h2 class="text-reflow text-lg font-semibold text-surface-950-50">API access</h2>
         <p class="mt-1 text-sm leading-6 text-surface-700-300">
-          Connect automations and other apps to Bookward with a token. Tokens are shown only once when created.
+          Connect automations and other apps to Bookward with a personal token. New tokens default to read-only access and 90-day expiration, and are shown only once when created.
         </p>
       </div>
     </div>
@@ -2573,7 +2595,7 @@
     <div class="mb-5 min-w-0 border border-surface-300-700/50 p-3 text-sm">
       <span class="block text-xs font-semibold uppercase tracking-wide text-surface-600-400">API base URL</span>
       <code class="url-reflow mt-1 block text-surface-950-50">{page.url.origin}/api/v1</code>
-      <span class="mt-2 block text-xs leading-5 text-surface-700-300">Send the token as <code class="code-reflow">Authorization: Bearer &lt;token&gt;</code>.</span>
+      <span class="text-reflow mt-2 block text-xs leading-5 text-surface-700-300">Send the token as <code class="code-reflow wrap-anywhere">Authorization: Bearer &lt;token&gt;</code>. Read-only tokens allow <code class="code-reflow wrap-anywhere">GET</code> requests; read and write tokens can also manage sources, record choices, and run sync jobs.</span>
     </div>
 
     {#if revealedApiToken}
@@ -2607,15 +2629,52 @@
       <InlineAlert message={apiTokenCopyStatus.message} size="sm" class="mb-3" />
     {/if}
 
-    <form method="POST" action="?/createApiToken" use:enhance={setPending("create-api-token")} class="flex flex-col gap-3 sm:flex-row sm:items-end">
+    <form method="POST" action="?/createApiToken" use:enhance={setPending("create-api-token")} class="grid min-w-0 gap-3 sm:grid-cols-2">
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
-      <label class="block min-w-0 flex-1 text-sm font-medium text-surface-800-200">
+      <label class="block min-w-0 text-sm font-medium text-surface-800-200 sm:col-span-2">
         Token name
         <input class="input mt-2" name="name" maxlength="100" placeholder="Home Assistant" required />
       </label>
-      <button class="btn btn-reflow min-h-11 preset-filled-primary-500" type="submit" aria-disabled={isPending("create-api-token")} aria-busy={isPending("create-api-token")}>
-        {#if isPending("create-api-token")}<RefreshCw size={16} class="animate-spin" />{:else}<KeyRound size={16} />{/if} Generate token
-      </button>
+      <label class="block min-w-0 text-sm font-medium text-surface-800-200">
+        Access
+        <select class="select mt-2 min-h-11" name="scope" bind:value={apiTokenScope}>
+          <option value="read">Read-only</option>
+          <option value="read_write">Read and write</option>
+        </select>
+      </label>
+      <label class="block min-w-0 text-sm font-medium text-surface-800-200">
+        Expiration
+        <select class="select mt-2 min-h-11" name="expiration" bind:value={apiTokenExpiration}>
+          <option value="7d">7 days</option>
+          <option value="30d">30 days</option>
+          <option value="90d">90 days</option>
+          <option value="1y">1 year</option>
+          <option value="custom">Custom date</option>
+          <option value="never">No expiration</option>
+        </select>
+      </label>
+      {#if apiTokenExpiration === "custom"}
+        <label class="block min-w-0 text-sm font-medium text-surface-800-200 sm:col-span-2">
+          Custom expiration date (UTC)
+          <input
+            class="input mt-2 min-h-11"
+            type="date"
+            name="expires_at"
+            min={minCustomApiTokenDate}
+            max={maxCustomApiTokenDate}
+            bind:value={customApiTokenDate}
+            required
+          />
+          <span class="mt-1 block text-xs font-normal text-surface-700-300">
+            Choose a UTC date between 1 and 366 days from today.
+          </span>
+        </label>
+      {/if}
+      <div class="min-w-0 sm:col-span-2 sm:flex sm:justify-end">
+        <button class="btn btn-reflow min-h-11 w-full preset-filled-primary-500 sm:w-auto" type="submit" aria-disabled={isPending("create-api-token")} aria-busy={isPending("create-api-token")}>
+          {#if isPending("create-api-token")}<RefreshCw size={16} class="animate-spin" />{:else}<KeyRound size={16} />{/if} Generate token
+        </button>
+      </div>
     </form>
 
     {#if apiTokens.length}
@@ -2625,9 +2684,13 @@
           {#each apiTokens as token (token.id)}
             <li class="flex flex-wrap items-center gap-3 p-3">
               <div class="min-w-0 flex-1 basis-[8rem]">
-                <p class="text-reflow text-sm font-medium text-surface-950-50">{token.name}</p>
-                <p class="mt-1 text-xs text-surface-700-300"><code class="code-reflow">{token.token_prefix}…</code> · Created {token.created_at}</p>
-                {#if token.last_used_at}<p class="mt-1 text-xs text-surface-700-300">Last used {token.last_used_at}</p>{/if}
+                <div class="flex flex-wrap items-center gap-2">
+                  <p class="text-reflow text-sm font-medium text-surface-950-50">{token.name}</p>
+                  <span class="badge preset-tonal-surface">{token.scope === "read" ? "Read-only" : "Read and write"}</span>
+                  {#if isApiTokenExpired(token.expires_at)}<span class="badge preset-tonal-warning">Expired</span>{/if}
+                </div>
+                <p class="mt-1 text-xs leading-5 text-surface-700-300"><code class="code-reflow wrap-anywhere">{token.token_prefix}…</code> · Created {formatApiTokenTimestamp(token.created_at)}</p>
+                <p class="mt-1 text-xs leading-5 text-surface-700-300">Last used {token.last_used_at ? formatApiTokenTimestamp(token.last_used_at) : "Never"} · Expires {token.expires_at ? formatApiTokenTimestamp(token.expires_at) : "Never"}</p>
               </div>
               {#if token.revoked_at}
                 <span class="badge preset-tonal-error">Revoked</span>
