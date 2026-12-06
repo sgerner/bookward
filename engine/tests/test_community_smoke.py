@@ -650,3 +650,24 @@ def test_external_url_full_stack_mode_runs_all_69_requests_without_engine_port(m
         "CSV uploads, API authentication"
     )
     assert captured.err == ""
+
+
+def test_smoke_runner_and_ci_container_disable_background_loops(tmp_path):
+    env_record = tmp_path / "service-env.txt"
+    record_env_code = (
+        "import os, pathlib\n"
+        f"pathlib.Path({str(env_record)!r}).write_text("
+        "os.environ.get('AFTERWORD_ENABLE_BACKGROUND_LOOPS', '<unset>'))\n"
+    ) + IDLE_SERVICE_CODE
+
+    smoke.main(
+        engine_cmd=[sys.executable, "-c", record_env_code],
+        web_cmd=[sys.executable, "-c", MOCK_WEB_SERVER_CODE, "pass"],
+    )
+
+    assert env_record.read_text(encoding="utf-8") == "false"
+
+    ci_workflow = (SCRIPT.parents[1] / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "-e AFTERWORD_ENABLE_BACKGROUND_LOOPS=false \\" in ci_workflow

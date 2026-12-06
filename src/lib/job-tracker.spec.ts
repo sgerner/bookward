@@ -971,4 +971,104 @@ describe('job-tracker', () => {
 
 		tracker.destroy();
 	});
+
+	it('tracks delayed csv-import and goodreads-csv jobs as active scoring and announces completion instead of clearing silently', async () => {
+		const CSV_SCORE_UUID = 'dd0e8400-e29b-41d4-a716-446655440008';
+		const GOODREADS_SCORE_UUID = 'ee0e8400-e29b-41d4-a716-446655440009';
+		const completionNotices: string[] = [];
+		const failureNotices: string[] = [];
+		let pendingClearedCount = 0;
+
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(
+				Response.json({
+					id: CSV_SCORE_UUID,
+					kind: 'score',
+					status: 'running',
+					progress: 0.4,
+					result: null,
+					error: null
+				})
+			)
+			.mockResolvedValueOnce(
+				Response.json({
+					id: GOODREADS_SCORE_UUID,
+					kind: 'score',
+					status: 'failed',
+					progress: 0.2,
+					result: null,
+					error: null
+				})
+			)
+			.mockResolvedValueOnce(
+				Response.json({
+					id: CSV_SCORE_UUID,
+					kind: 'score',
+					status: 'complete',
+					progress: 1,
+					result: { scored: 18 },
+					error: null
+				})
+			);
+
+		const tracker = createJobTracker({
+			fetchImpl: fetchMock as unknown as typeof fetch,
+			onCompletionNotice: (msg) => completionNotices.push(msg),
+			onFailureNotice: (msg) => failureNotices.push(msg),
+			onPendingCleared: () => {
+				pendingClearedCount += 1;
+			}
+		});
+
+		// Even if a score job was tracked earlier under a non-generic history key, a delayed CSV import
+		// deduplicating onto the same job_id upgrades actionKey and enables completion announcement.
+		tracker.track({
+			jobIds: [CSV_SCORE_UUID],
+			actionKey: 'history-rating'
+		});
+		tracker.track({
+			jobIds: [CSV_SCORE_UUID],
+			actionKey: 'csv-import',
+			announceCompletion: true
+		});
+		tracker.track({
+			jobIds: [GOODREADS_SCORE_UUID],
+			actionKey: 'goodreads-csv',
+			announceCompletion: true
+		});
+
+		expect(tracker.getState().scoringActive).toBe(true);
+		expect(tracker.getState().pendingNoticeCount).toBe(2);
+		expect(tracker.getState().pendingActionKeys.has('csv-import')).toBe(true);
+		expect(tracker.getState().pendingActionKeys.has('goodreads-csv')).toBe(true);
+
+		// Poll 1: CSV_SCORE_UUID still running, GOODREADS_SCORE_UUID fails with fallback notice.
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(tracker.getState().scoringActive).toBe(true);
+		expect(tracker.getState().pendingNoticeCount).toBe(1);
+		expect(failureNotices).toEqual(['Recommendation refresh failed.']);
+		expect(pendingClearedCount).toBe(0);
+
+		// Poll 2: CSV_SCORE_UUID settles and announces completion notice rather than firing onPendingCleared silently.
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(tracker.getState().scoringActive).toBe(false);
+		expect(tracker.getState().pendingNoticeCount).toBe(0);
+		expect(completionNotices).toEqual(['Recommendations refreshed.']);
+		expect(pendingClearedCount).toBe(0);
+
+		expect(
+			formatCompletedJobNotice({
+				id: GOODREADS_SCORE_UUID,
+				kind: 'score',
+				actionKey: 'goodreads-csv',
+				sourceId: null,
+				announceCompletion: true,
+				result: { scored: 10 },
+				error: null
+			})
+		).toBe('Recommendations refreshed.');
+
+		tracker.destroy();
+	});
 });

@@ -3241,6 +3241,13 @@ def _select_read_work_identity_batch(
     return batch, len(targets)
 
 
+def read_work_identities_refresh_remaining() -> int:
+    """Count ISBN-bearing reads due for Open Library work-identity resolution."""
+
+    _batch, total_targets = _select_read_work_identity_batch(1)
+    return total_targets
+
+
 def _persist_read_work_identity_updates(updates: list[tuple[str, str, int]]) -> None:
     with transaction() as con:
         con.executemany(

@@ -119,6 +119,7 @@ from .ingestion import (
     preview_source,
     candidate_metadata_refresh_remaining,
     read_metadata_refresh_remaining,
+    read_work_identities_refresh_remaining,
     read_identity_rows_with_current_verified_work_ids,
     refresh_read_metadata,
     refresh_read_work_identities,
@@ -1904,15 +1905,28 @@ async def _engine_lifespan(app):
             continue
         try:
             with profile_scope(profile_id):
-                enqueue_job("metadata", dedupe=True)
+                if (
+                    not active_job("metadata")
+                    and candidate_metadata_refresh_remaining()
+                ):
+                    enqueue_job("metadata", dedupe=True)
                 if (
                     not active_job("candidate_quality")
+                    and not active_job("candidate_quality_recovery")
                     and not _is_quality_recovery_deferred()
                     and _has_due_quality_recovery()
                 ):
                     enqueue_job("candidate_quality_recovery", dedupe=True)
-                enqueue_job("read_work_identities", dedupe=True)
-                enqueue_job("read_metadata", dedupe=True)
+                if (
+                    not active_job("read_work_identities")
+                    and read_work_identities_refresh_remaining()
+                ):
+                    enqueue_job("read_work_identities", dedupe=True)
+                if (
+                    not active_job("read_metadata")
+                    and read_metadata_refresh_remaining()
+                ):
+                    enqueue_job("read_metadata", dedupe=True)
         except Exception:
             LOGGER.exception("Could not queue startup work for profile %s", profile_id)
     try:
@@ -8862,13 +8876,13 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         ]
         reconcile_hidden_candidates(con, candidate_ids=[candidate_id, *transitioned_shortlist_ids])
 
+    job_id = enqueue_job("score", dedupe=True)
     read_work_identities_job_id = (
         enqueue_job("read_work_identities", dedupe=True) if read["isbn"] else None
     )
     read_metadata_job_id = (
         enqueue_job("read_metadata", dedupe=True) if read["isbn"] else None
     )
-    job_id = enqueue_job("score", dedupe=True)
     raw_rating = read["rating"]
     normalized_rating = (
         int(raw_rating)
@@ -9543,6 +9557,7 @@ async def _import_csv_upload(file: UploadFile):
 
 def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
     result = import_csv(content, include_shelves=True)
+    job_id = enqueue_job("score", dedupe=True)
     enqueue_job("read_work_identities", dedupe=True)
     shelves = result["shelves"]
     return {
@@ -9550,7 +9565,7 @@ def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
         "source": result["source"],
         "shelves": shelves,
         "shelf_items": sum(int(v) for v in shelves.values()) if isinstance(shelves, dict) else 0,
-        "job_id": enqueue_job("score", dedupe=True),
+        "job_id": job_id,
     }
 
 
