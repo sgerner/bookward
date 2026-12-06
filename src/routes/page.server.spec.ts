@@ -7795,7 +7795,7 @@ describe("page actions", () => {
     ]);
     expect(readHistoryData.hydrated.decisions).toBe(false);
 
-    // 3. Settings starts overview, /api/backups, and /api/candidates/quality concurrently and degrades gracefully when side-requests fail
+    // 3. Settings starts overview, /api/backups, /api/candidates/quality, and /api/digest/deliveries concurrently and degrades gracefully when side-requests fail
     requestedPaths.length = 0;
     const settingsData = (await load({
       url: new URL("http://afterword.test/?view=settings&digest_period=2026-W40"),
@@ -7803,17 +7803,20 @@ describe("page actions", () => {
     } as never)) as {
       backupStatus: { backups: unknown[] };
       catalogQuality: { identifiers: { total: number } } | null;
+      digestDeliveries: unknown[] | null;
       hydrated: Record<string, boolean>;
       digestReview: { requested: boolean };
     };
     expect(requestedPaths.sort()).toEqual([
       "/api/backups",
       "/api/candidates/quality",
+      "/api/digest/deliveries",
       "/api/overview?recommendation_limit=24&decision_limit=24&view=settings",
     ]);
     expect(settingsData.hydrated.history).toBe(true);
     expect(settingsData.backupStatus.backups).toEqual([]);
     expect(settingsData.catalogQuality?.identifiers.total).toBe(0);
+    expect(settingsData.digestDeliveries).toEqual([]);
     expect(settingsData.digestReview.requested).toBe(false);
 
     // 4. Discover with digest_period requests /api/digest/review and suppresses Discover run tracking on /api/overview
@@ -7944,7 +7947,7 @@ describe("page actions", () => {
     expect(restored.delta).toEqual({ backupStatus: restoredStatus });
   });
 
-  it("scopes recommendation_run_id to recommended items and keeps digest=1 without digest_period free of digest review fetches", async () => {
+  it("scopes recommendation_run_id to recommended items and hydrates /api/digest/preview on digest=1 without digest_period", async () => {
     const overview = {
       recommendation_run_id: "run-discover-9000",
       recommendations: [
@@ -7997,13 +8000,42 @@ describe("page actions", () => {
         digest: {},
       },
     };
-    const fetchMock = vi.fn().mockImplementation(
-      () =>
-        new Response(JSON.stringify(overview), {
+    const previewPayload = {
+      period: "2026-W48",
+      count: 1,
+      minimum_score: 80,
+      maximum_books: 5,
+      items: [
+        {
+          id: 205,
+          title: "Only-New Digest Preview Pick",
+          author: "Author Three",
+          description: "Fresh preview candidate not yet in digest_items",
+          cover_url: "",
+          source_url: "https://books.example/205",
+          release_date: "2026-10-10",
+          date_kind: "day",
+          genres: ["Literary Fiction"],
+          score: 88,
+          metadata_confidence: 0.92,
+          explanation: ["Clears digest threshold"],
+          status: "recommended",
+          source_name: "Feed C",
+        },
+      ],
+    };
+    const fetchMock = vi.fn().mockImplementation((input: string | URL) => {
+      if (String(input).includes("/api/digest/preview")) {
+        return new Response(JSON.stringify(previewPayload), {
           status: 200,
           headers: { "content-type": "application/json" },
-        }),
-    );
+        });
+      }
+      return new Response(JSON.stringify(overview), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     const loaded = (await load({
@@ -8012,18 +8044,41 @@ describe("page actions", () => {
     } as never)) as {
       books: Array<{ id: number; status: string; recommendation_run_id: string }>;
       digestReview: { requested: boolean; ids: number[]; books: unknown[] };
+      digestPreview: {
+        requested: boolean;
+        ids: number[];
+        books: Array<{ id: number; title: string; recommendation_run_id: string }>;
+      };
     };
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(String(fetchMock.mock.calls[0][0])).toContain(
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=discover",
-    );
-    expect(String(fetchMock.mock.calls[0][0])).not.toContain("track_recommendations=false");
+    const calledUrls = fetchMock.mock.calls.map(([input]) => String(input));
+    expect(calledUrls).toHaveLength(2);
+    expect(
+      calledUrls.some((u) =>
+        u.includes("/api/overview?recommendation_limit=24&decision_limit=24&view=discover"),
+      ),
+    ).toBe(true);
+    expect(calledUrls.some((u) => u.includes("track_recommendations=false"))).toBe(false);
+    expect(calledUrls.some((u) => u.endsWith("/api/digest/preview"))).toBe(true);
+    expect(calledUrls.some((u) => u.includes("/api/digest/review"))).toBe(false);
     expect(loaded.digestReview).toEqual({
       requested: false,
       ids: [],
       books: [],
     });
+    expect(loaded.digestPreview.requested).toBe(true);
+    expect(loaded.digestPreview.ids).toEqual([205]);
+    expect(loaded.digestPreview.books.map((book) => ({
+      id: book.id,
+      title: book.title,
+      recommendation_run_id: book.recommendation_run_id,
+    }))).toEqual([
+      {
+        id: 205,
+        title: "Only-New Digest Preview Pick",
+        recommendation_run_id: "run-discover-9000",
+      },
+    ]);
     expect(loaded.books.map((book) => ({
       id: book.id,
       status: book.status,
@@ -8473,9 +8528,11 @@ describe("page actions", () => {
       locals: { user: null },
     } as never)) as {
       restoreFenced: boolean;
+      digestDeliveries: unknown[];
       profile: { unreadable_secrets: string[] };
     };
     expect(fenced.restoreFenced).toBe(true);
+    expect(fenced.digestDeliveries).toEqual([]);
     expect(fenced.profile.unreadable_secrets).toEqual([]);
   });
 
@@ -8713,4 +8770,122 @@ describe("page actions", () => {
       },
     });
   });
+
+  it("loads Settings digestDeliveries, validates cross-tab digest_period reloads, and ignores empty digest_period", async () => {
+    const overview = {
+      recommendations: [],
+      decisions: [],
+      history: [],
+      sources: [],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    const deliveries = [
+      {
+        id: "deliv-1",
+        period_key: "2026-W47",
+        channel: "discord",
+        status: "sent",
+        error: null,
+        created_at: "2026-11-28 09:00:00",
+        updated_at: "2026-11-28 09:00:00",
+        sent_at: "2026-11-28 09:00:00",
+      },
+      {
+        id: "deliv-2",
+        period_key: "2026-W47",
+        channel: "email",
+        status: "sent",
+        error: null,
+        created_at: "2026-11-28 09:01:00",
+        updated_at: "2026-11-28 09:01:00",
+        sent_at: "2026-11-28 09:01:00",
+      },
+    ];
+    const requestedPaths: string[] = [];
+    const fetchMock = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const target = String(input);
+      requestedPaths.push(target);
+      if (target.includes("/api/digest/deliveries")) {
+        return new Response(JSON.stringify({ deliveries }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (target.includes("/api/digest/review?period=2026-W47")) {
+        return new Response(
+          JSON.stringify({
+            period: "2026-W47",
+            found: true,
+            ids: [301],
+            items: [
+              {
+                id: 301,
+                title: "Week 47 Digest Pick",
+                author: "Author 47",
+                description: "Summary",
+                cover_url: "",
+                source_url: "https://books.example/301",
+                release_date: "2026-11-01",
+                date_kind: "day",
+                genres: ["Sci-Fi"],
+                score: 91,
+                metadata_confidence: 0.9,
+                explanation: ["Digest match"],
+                status: "recommended",
+                source_name: "Feed A",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify(overview), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const settingsLoaded = (await load({
+      url: new URL("http://afterword.test/?view=settings"),
+      locals: { user: null },
+    } as never)) as { digestDeliveries: typeof deliveries | null };
+    expect(settingsLoaded.digestDeliveries).toEqual(deliveries);
+
+    // Reloading on Shortlist while reviewing a digest validates and hydrates digestReview.
+    requestedPaths.length = 0;
+    const savedReload = (await load({
+      url: new URL("http://afterword.test/?view=saved&digest=1&digest_period=2026-W47"),
+      locals: { user: null },
+    } as never)) as {
+      digestReview: { requested: boolean; ids: number[]; books: Array<{ id: number }> };
+      digestPreview: { requested: boolean };
+    };
+    expect(savedReload.digestReview.requested).toBe(true);
+    expect(savedReload.digestReview.ids).toEqual([301]);
+    expect(savedReload.digestReview.books.map((b) => b.id)).toEqual([301]);
+    expect(savedReload.digestPreview.requested).toBe(false);
+
+    // Empty digest_period query parameter skips both /api/digest/review and /api/digest/preview.
+    requestedPaths.length = 0;
+    const emptyPeriod = (await load({
+      url: new URL("http://afterword.test/?view=discover&digest=1&digest_period="),
+      locals: { user: null },
+    } as never)) as {
+      digestReview: { requested: boolean };
+      digestPreview: { requested: boolean };
+    };
+    expect(emptyPeriod.digestReview.requested).toBe(false);
+    expect(emptyPeriod.digestPreview.requested).toBe(false);
+    expect(requestedPaths.some((p) => p.includes("/api/digest/review"))).toBe(false);
+    expect(requestedPaths.some((p) => p.includes("/api/digest/preview"))).toBe(false);  });
 });

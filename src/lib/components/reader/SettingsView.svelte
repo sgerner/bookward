@@ -63,8 +63,10 @@
     canTestDigestChannel,
     hasSavedDigestChannelCredentials,
     hasUnsavedDigestChanges,
+    sentDigestEditions,
     shouldShowDigestTestButton,
     visibleDigestDeliveries,
+    type DigestDeliverySummary,
   } from "#lib/digest-ui.js";
   import {
     applyLlmRerankFormOverrides,
@@ -123,6 +125,7 @@
     backupStatus = $bindable<BackupStatus | null>(null),
     catalogQuality = $bindable<CatalogQuality>(EMPTY_CATALOG_QUALITY),
     hasLoadedCatalogQuality = $bindable<boolean>(false),
+    digestDeliveries = $bindable<DigestDeliverySummary[] | null>(null),
     historyHydrated = true,
     historyHydrationError = "",
     onRetryHistoryHydration,
@@ -160,6 +163,7 @@
     backupStatus?: BackupStatus | null;
     catalogQuality?: CatalogQuality;
     hasLoadedCatalogQuality?: boolean;
+    digestDeliveries?: DigestDeliverySummary[] | null;
     historyHydrated?: boolean;
     historyHydrationError?: string;
     onRetryHistoryHydration?: () => void;
@@ -825,6 +829,36 @@
     apiTokenScope = DEFAULT_API_TOKEN_SCOPE;
     apiTokenExpiration = DEFAULT_API_TOKEN_EXPIRATION;
     customApiTokenDate = "";
+    digestDeliveries = data.digestDeliveries ?? null;
+  });
+
+  $effect(() => {
+    if (activeView !== "settings" || restoreFenced) return;
+    if (untrack(() => digestDeliveries !== null || Array.isArray(data.digestDeliveries))) {
+      return;
+    }
+    const capturedProfileId = data.user?.profile_id ?? "";
+    const headers = profileHeaders;
+    const controller = new AbortController();
+    void fetch("/api/digest/deliveries", { headers, signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) return;
+        const body = (await response.json().catch(() => null)) as {
+          deliveries?: DigestDeliverySummary[];
+        } | null;
+        if (
+          !controller.signal.aborted &&
+          (data.user?.profile_id ?? "") === capturedProfileId
+        ) {
+          digestDeliveries = Array.isArray(body?.deliveries)
+            ? body.deliveries
+            : [];
+        }
+      })
+      .catch(() => {
+        // Settings remains usable if delivery history is temporarily unavailable.
+      });
+    return () => controller.abort();
   });
 
   const unreadableSecretSet = $derived(
@@ -914,9 +948,15 @@
   const showEmailFields = $derived(
     digestEmail || digestEmailExpanded || hasUnreadableDigestSmtp,
   );
-  const digestDeliveries = $derived(visibleDigestDeliveries(digestSettings));
+  const channelDigestDeliveries = $derived(visibleDigestDeliveries(digestSettings));
+  const sentDigestEditionList = $derived(
+    sentDigestEditions(
+      digestDeliveries ?? data.digestDeliveries ?? null,
+      digestSettings,
+    ),
+  );
   const digestDeliveryStatusMessage = $derived(
-    digestDeliveries
+    channelDigestDeliveries
       .map(
         (delivery) =>
           `Last ${delivery.channel} delivery: ${delivery.status}${delivery.error ? `. ${delivery.error}` : ""}`,
@@ -2934,7 +2974,7 @@
             {/if}
           </p>
           <a
-            href="?view=discover&digest=1"
+            href="/?view=discover&digest=1"
             class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
           >
             <Compass size={14} /> Open in Discover
@@ -2959,9 +2999,9 @@
       immediate
       paused={activeView !== "settings"}
     />
-    {#if digestDeliveries.length > 0}
+    {#if channelDigestDeliveries.length > 0}
       <div class="mt-4 space-y-2">
-        {#each digestDeliveries as delivery (delivery.channel)}
+        {#each channelDigestDeliveries as delivery (delivery.channel)}
           {@const channelLabel = delivery.channel === "discord" ? "Discord" : "Email"}
           <div class={`flex min-w-0 flex-wrap items-center gap-3 border-l-2 p-3 text-sm ${delivery.status === "failed" ? "border-error-500 preset-tonal-error" : delivery.status === "sent" ? "border-success-500 preset-tonal-success" : "border-secondary-500 preset-tonal-secondary"}`}>
             {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<Clock size={16} class="shrink-0" aria-hidden="true" />{/if}
@@ -2970,6 +3010,27 @@
               <ProfileField profileId={data.user?.profile_id} view={activeView} /><input type="hidden" name="id" value={delivery.id} /><button class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary" type="submit" aria-label={`Retry ${delivery.channel} delivery`} aria-disabled={isPending(`digest-retry-${delivery.channel}`)} aria-busy={isPending(`digest-retry-${delivery.channel}`)}><RefreshCw size={14} class={isPending(`digest-retry-${delivery.channel}`) ? "animate-spin" : ""} /> Retry</button></form>{/if}
           </div>
         {/each}
+      </div>
+    {/if}
+    {#if sentDigestEditionList.length > 0}
+      <div class="mt-4 min-w-0 space-y-2 border border-surface-300-700/50 p-4 text-sm">
+        <p class="text-xs font-semibold tracking-wider text-surface-600-400 uppercase">Sent weekly editions</p>
+        <ul class="space-y-2">
+          {#each sentDigestEditionList as edition (edition.period_key)}
+            <li class="flex min-w-0 flex-wrap items-center justify-between gap-2 text-surface-800-200">
+              <span class="min-w-0 flex-1 break-words">
+                <strong class="font-medium text-surface-950-50">{edition.period_key}</strong>{#if edition.channels.length > 0}{` · ${edition.channels.map((channel) => (channel === "discord" ? "Discord" : "Email")).join(", ")}`}{/if}{#if edition.sent_at}{` · ${formatDeliveryDate(edition.sent_at)}`}{/if}
+              </span>
+              <a
+                href={edition.href}
+                aria-label={`Open digest ${edition.period_key}`}
+                class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
+              >
+                <Compass size={14} /> Open digest
+              </a>
+            </li>
+          {/each}
+        </ul>
       </div>
     {/if}
   </section>

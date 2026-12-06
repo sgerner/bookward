@@ -59,14 +59,6 @@ import {
   INVALID_LLM_RERANK_MODE_MESSAGE,
   parseLlmRerankMode,
 } from "#lib/llm-rerank.js";
-import {
-  DEFAULT_API_TOKEN_EXPIRATION,
-  DEFAULT_API_TOKEN_SCOPE,
-  fallbackExpiresAtForPreset,
-  validateCustomApiTokenDate,
-  type ApiTokenExpirationPreset,
-  type ApiTokenScope,
-} from "#lib/api-tokens.js";
 import { IDLE_OVERVIEW_JOBS } from "#lib/job-tracker.js";
 
 type SourceFilters = {
@@ -174,7 +166,7 @@ type Overview = {
       id: number;
       name: string;
       token_prefix: string;
-      scope?: ApiTokenScope;
+      scope?: "read" | "read_write";
       expires_at?: string | null;
       created_at: string;
       last_used_at: string | null;
@@ -249,21 +241,6 @@ const toProfileLlmRerank = (
   cooldown_until: raw?.cooldown_until ?? "",
 });
 
-const normalizeProfileApiTokens = (
-  tokens: Overview["settings"]["api_tokens"] | undefined,
-) =>
-  Array.isArray(tokens)
-    ? tokens
-        .filter((token) => Boolean(token) && !token.revoked_at)
-        .map((token) => ({
-          ...token,
-          scope: (token.scope === "read" ? "read" : "read_write") as ApiTokenScope,
-          expires_at: token.expires_at ?? null,
-          last_used_at: token.last_used_at ?? null,
-          revoked_at: null,
-        }))
-    : [];
-
 const NON_DISCOVER_VIEWS = new Set(["saved", "decisions", "sources", "settings"]);
 
 async function resolveExplicitLoadView(
@@ -334,6 +311,13 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     found?: boolean;
     recommendation_run_id?: string;
   };
+  type DigestPreviewResponse = {
+    period?: string;
+    items?: Overview["recommendations"];
+    count?: number;
+    minimum_score?: number;
+    maximum_books?: number;
+  };
   const explicitView = await resolveExplicitLoadView(url, request);
   const activeView = readView(explicitView);
   const trackImpressions = shouldTrackDiscoverImpressions(
@@ -365,36 +349,60 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         retention_paused: Boolean(status.retention_paused ?? status.recovery_hold),
       }))
       .catch(() => fallbackBackupStatus);
+  const digestFlagged = url.searchParams.get("digest") === "1";
+  const rawDigestPeriod = url.searchParams.get("digest_period")?.trim() ?? "";
   let digestPeriod =
-    activeView === "discover" ? url.searchParams.get("digest_period") : null;
+    rawDigestPeriod && (activeView === "discover" || digestFlagged)
+      ? rawDigestPeriod
+      : null;
   let review: DigestReviewResponse | null = null;
   if (digestPeriod) {
     review = await engine<DigestReviewResponse>(
       `/api/digest/review?period=${encodeURIComponent(digestPeriod)}`,
     ).catch(() => null);
-    if (review?.found === false) {
+    if (!review || review.found === false) {
       digestPeriod = null;
     }
   }
   const hasDigestReview = Boolean(digestPeriod && review);
+  const hasDigestReviewOnDiscover = activeView === "discover" && hasDigestReview;
   const shouldTrackDiscoverRun =
-    activeView === "discover" && !hasDigestReview && !isDataRequest && trackImpressions;
+    activeView === "discover" &&
+    !hasDigestReviewOnDiscover &&
+    !isDataRequest &&
+    trackImpressions;
   const isUntrackedDiscoverLoad =
-    activeView === "discover" && !hasDigestReview && !shouldTrackDiscoverRun;
+    activeView === "discover" &&
+    !hasDigestReviewOnDiscover &&
+    !shouldTrackDiscoverRun;
   const overviewPath = buildEngineOverviewPath({
     view: isUntrackedDiscoverLoad ? "sources" : activeView,
     filter: decisionFilter,
     recommendationLimit: 24,
     decisionLimit: 24,
-    trackRecommendations: !(digestPeriod && review),
+    trackImpressions:
+      activeView === "discover" && !hasDigestReviewOnDiscover
+        ? shouldTrackDiscoverRun
+        : undefined,
+    trackRecommendations: !hasDigestReview,
   });
   const overviewRequest = engine<Overview>(overviewPath);
+  const isDigestPreviewRequested =
+    digestFlagged && !url.searchParams.has("digest_period");
+  const digestPreviewRequest = isDigestPreviewRequested
+    ? engine<DigestPreviewResponse>("/api/digest/preview").catch(() => null)
+    : Promise.resolve(null);
   const isSettings = activeView === "settings";
   const backupStatusRequest = isSettings
     ? fetchBackupStatus()
     : Promise.resolve(null);
   const catalogQualityRequest = isSettings
     ? engine<unknown>("/api/candidates/quality").catch(() => null)
+    : Promise.resolve(null);
+  const digestDeliveriesRequest = isSettings
+    ? engine<{ deliveries?: DigestDelivery[] }>("/api/digest/deliveries").catch(
+        () => null,
+      )
     : Promise.resolve(null);
   let overview: Overview;
   try {
@@ -413,6 +421,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       const [initialBackupStatus] = await Promise.all([
         backupStatusRequest,
         catalogQualityRequest,
+        digestDeliveriesRequest,
+        digestPreviewRequest,
         decisionSliceRequest,
       ]);
       const backupStatus = initialBackupStatus ?? (await fetchBackupStatus());
@@ -452,7 +462,6 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         history: [],
         readCount: 0,
         shortlistCount: 0,
-        recommendedCandidateCount: 0,
         overviewJobs: IDLE_OVERVIEW_JOBS,
         hydrated: {
           discover: false,
@@ -462,7 +471,13 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         },
         backupStatus,
         catalogQuality: normalizeCatalogQuality(null),
+        digestDeliveries: [] as DigestDelivery[],
         digestReview: {
+          requested: false,
+          ids: [] as number[],
+          books: [],
+        },
+        digestPreview: {
           requested: false,
           ids: [] as number[],
           books: [],
@@ -497,9 +512,17 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     }
     throwEngineUnavailable(error);
   }
-  const [rawBackupStatus, rawCatalogQuality, rawDecisionSlice] = await Promise.all([
+  const [
+    rawBackupStatus,
+    rawCatalogQuality,
+    rawDigestDeliveries,
+    rawDigestPreview,
+    rawDecisionSlice,
+  ] = await Promise.all([
     backupStatusRequest,
     catalogQualityRequest,
+    digestDeliveriesRequest,
+    digestPreviewRequest,
     decisionSliceRequest,
   ]);
   const backupStatus: BackupStatus | null = rawBackupStatus
@@ -507,12 +530,14 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         ...rawBackupStatus,
         recovery_hold: Boolean(rawBackupStatus.recovery_hold),
         recovery_hold_at: rawBackupStatus.recovery_hold_at ?? null,
-        retention_paused: Boolean(
-          rawBackupStatus.retention_paused ?? rawBackupStatus.recovery_hold,
-        ),
       }
     : null;
   const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
+  const digestDeliveries: DigestDelivery[] | null = isSettings
+    ? Array.isArray(rawDigestDeliveries?.deliveries)
+      ? rawDigestDeliveries.deliveries
+      : []
+    : null;
   const builtIn = overview.sources.find((source) => source.is_default);
   const mappedOverview = mapOverviewSlicePayload(overview, {
     trackDiscoverRun: shouldTrackDiscoverRun,
@@ -560,6 +585,30 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         .filter((item): item is (typeof books)[number] => Boolean(item && item.status === "recommended"));
     }
   }
+  let digestPreviewRequested = false;
+  let digestPreviewIds: number[] = [];
+  let digestPreviewBooks: typeof books = [];
+  if (isDigestPreviewRequested && Array.isArray(rawDigestPreview?.items)) {
+    digestPreviewRequested = true;
+    digestPreviewBooks = rawDigestPreview.items.map((item) => {
+      const overviewMatch = overviewBooksById.get(item.id);
+      const itemStatus = item.status ?? "recommended";
+      const runId =
+        itemStatus === "recommended"
+          ? item.recommendation_run_id?.trim() ||
+            (overviewMatch?.status === "recommended"
+              ? overviewMatch.recommendation_run_id?.trim()
+              : "") ||
+            mappedOverview.recommendation_run_id
+          : "";
+      return toPageBook({
+        ...item,
+        status: itemStatus,
+        recommendation_run_id: runId,
+      });
+    });
+    digestPreviewIds = digestPreviewBooks.map((book) => book.id);
+  }
   return {
     user: locals.user,
     restoreFenced: false,
@@ -581,15 +630,22 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     priorDecisionCount: mappedOverview.priorDecisionCount,
     preparation: mappedOverview.preparation,
     overviewJobs: mappedOverview.overviewJobs,
-    hydrated: isUntrackedDiscoverLoad
-      ? { ...mappedOverview.hydrated, discover: true }
-      : mappedOverview.hydrated,
+    hydrated:
+      isUntrackedDiscoverLoad
+        ? { ...mappedOverview.hydrated, discover: true }
+        : mappedOverview.hydrated,
     backupStatus,
     catalogQuality,
+    digestDeliveries,
     digestReview: {
       requested: Boolean(digestPeriod),
       ids: digestReviewIds,
       books: digestReviewBooks,
+    },
+    digestPreview: {
+      requested: digestPreviewRequested,
+      ids: digestPreviewIds,
+      books: digestPreviewBooks,
     },
     sources: overview.sources
       .filter((source) => !source.is_default)
@@ -617,7 +673,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       digest: overview.settings.digest,
       // Keep the UI compatible while an already-running engine is being
       // restarted onto the API-token migration.
-      api_tokens: normalizeProfileApiTokens(overview.settings.api_tokens),
+      api_tokens: Array.isArray(overview.settings.api_tokens)
+        ? overview.settings.api_tokens
+        : [],
       unreadable_secrets: Array.isArray(overview.settings.unreadable_secrets)
         ? overview.settings.unreadable_secrets
         : [],
@@ -669,79 +727,6 @@ const comparableSourceUrl = (value: string) => {
   } catch {
     return value.trim();
   }
-};
-const sanitizeSourceLabel = (raw: string): string => {
-  let out = "";
-  let prevSpace = true;
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    const isIllegalControl =
-      code <= 0x08 ||
-      code === 0x0b ||
-      code === 0x0c ||
-      (code >= 0x0e && code <= 0x1f) ||
-      code === 0x7f;
-    const ch = isIllegalControl ? " " : raw[i];
-    if (
-      ch === " " ||
-      ch === "\t" ||
-      ch === "\n" ||
-      ch === "\r" ||
-      ch === "\f" ||
-      ch === "\v"
-    ) {
-      if (!prevSpace) {
-        out += " ";
-        prevSpace = true;
-      }
-    } else {
-      out += ch;
-      prevSpace = false;
-    }
-  }
-  return out.trim().slice(0, 100).trim();
-};
-const resolveDefaultSourceName = (rawTitle: unknown, sourceUrl: string): string => {
-  if (typeof rawTitle === "string") {
-    const cleanedTitle = sanitizeSourceLabel(rawTitle);
-    if (cleanedTitle.length >= 2) return cleanedTitle;
-  }
-  try {
-    let host = new URL(sourceUrl).hostname.toLowerCase();
-    while (host.endsWith(".")) {
-      host = host.slice(0, -1);
-    }
-    if (host.startsWith("www.") && host.length > 4) {
-      host = host.slice(4);
-    }
-    const cleanedHost = sanitizeSourceLabel(host);
-    if (cleanedHost.length >= 2) return cleanedHost;
-  } catch {
-    // Fall through to generic label.
-  }
-  return "Book feed";
-};
-const normalizePreviewSampleItems = (
-  rawSample: unknown,
-): Array<{ title: string; author: string }> => {
-  if (!Array.isArray(rawSample)) return [];
-  const items: Array<{ title: string; author: string }> = [];
-  for (const entry of rawSample) {
-    if (!entry || typeof entry !== "object") continue;
-    const candidate = entry as { title?: unknown; author?: unknown };
-    if (typeof candidate.title !== "string") continue;
-    const title = candidate.title.trim().slice(0, 500);
-    if (!title) continue;
-    const rawAuthor =
-      typeof candidate.author === "string" ? candidate.author.trim() : "";
-    const author =
-      rawAuthor && rawAuthor.toLowerCase() !== "unknown author"
-        ? rawAuthor.slice(0, 300)
-        : "";
-    items.push({ title, author });
-    if (items.length >= 5) break;
-  }
-  return items;
 };
 const message = (error: unknown) =>
   error instanceof Error
@@ -908,8 +893,6 @@ function formatSyncedShelvesSummary(
   return `${fallbackTotal} ${fallbackNoun}`;
 }
 
-const CSV_IMPORT_TIMEOUT_MS = 120_000;
-
 async function handleCsvImport(request: Request) {
   let incoming: FormData;
   try {
@@ -936,12 +919,7 @@ async function handleCsvImport(request: Request) {
       job_id?: string | number | null;
     }>(
       "/api/import/csv",
-      {
-        method: "POST",
-        body,
-        ...(request.signal ? { signal: request.signal } : {}),
-      },
-      CSV_IMPORT_TIMEOUT_MS,
+      { method: "POST", body },
     );
     const provider = formatReadingSourceProvider(result.source);
     const noun = result.imported === 1 ? "book" : "books";
@@ -970,11 +948,10 @@ async function handleCsvImport(request: Request) {
             `${importSummary}, but recommendation refresh failed.`,
         });
       }
-      const activeJobId = job.job_id || jobId;
       return {
-        message: `${importSummary}. Recommendation refresh is still running (${activeJobId.slice(0, 8)}).`,
+        message: `${importSummary}. Recommendation refresh is still running (${jobId.slice(0, 8)}).`,
         reloadWorkspace: true,
-        job_id: activeJobId,
+        job_id: jobId,
         pending: true,
       };
     }
@@ -1114,9 +1091,6 @@ export const actions: Actions = {
                     : {}),
                   ...("recovery_hold_at" in result.status
                     ? { recovery_hold_at: result.status.recovery_hold_at ?? null }
-                    : {}),
-                  ...(typeof result.status.retention_paused === "boolean"
-                    ? { retention_paused: Boolean(result.status.retention_paused) }
                     : {}),
                 },
               },
@@ -1264,71 +1238,23 @@ export const actions: Actions = {
     }
   },
   createApiToken: async ({ request }) => {
-    const formData = await request.formData();
-    const name = z.string().trim().min(1).max(100).safeParse(formData.get("name"));
+    const name = z.string().trim().min(1).max(100).safeParse(
+      (await request.formData()).get("name"),
+    );
     if (!name.success) return fail(400, { message: "Give the API token a name." });
-
-    const rawScope = formData.get("scope");
-    let scope: ApiTokenScope = DEFAULT_API_TOKEN_SCOPE;
-    if (rawScope !== null && String(rawScope).trim() !== "") {
-      const parsedScope = z
-        .enum(["read", "read_write"])
-        .safeParse(String(rawScope).trim());
-      if (!parsedScope.success) {
-        return fail(400, { message: "Choose a valid API token access scope." });
-      }
-      scope = parsedScope.data;
-    }
-
-    const rawExpiration = formData.get("expiration");
-    let expiration: ApiTokenExpirationPreset = DEFAULT_API_TOKEN_EXPIRATION;
-    if (rawExpiration !== null && String(rawExpiration).trim() !== "") {
-      const parsedExpiration = z
-        .enum(["7d", "30d", "90d", "1y", "custom", "never"])
-        .safeParse(String(rawExpiration).trim());
-      if (!parsedExpiration.success) {
-        return fail(400, { message: "Choose a valid API token expiration." });
-      }
-      expiration = parsedExpiration.data;
-    }
-
-    let customExpiresAt: string | undefined;
-    let customExpiresAtUtc: string | null = null;
-    if (expiration === "custom") {
-      const validated = validateCustomApiTokenDate(
-        String(formData.get("expires_at") ?? ""),
-      );
-      if (!validated.ok) {
-        return fail(400, { message: validated.message });
-      }
-      customExpiresAt = validated.value;
-      customExpiresAtUtc = validated.expiresAtUtc;
-    }
-
     try {
       const result = await engine<{
         id?: number;
         name?: string;
         token_prefix?: string;
-        scope?: ApiTokenScope;
-        expires_at?: string | null;
         created_at?: string;
         last_used_at?: string | null;
         revoked_at?: string | null;
         token: string;
       }>("/api/settings/api-tokens", {
         method: "POST",
-        body: JSON.stringify({
-          name: name.data,
-          scope,
-          expiration,
-          ...(customExpiresAt ? { expires_at: customExpiresAt } : {}),
-        }),
+        body: JSON.stringify({ name: name.data }),
       });
-      const resolvedExpiresAt =
-        result.expires_at !== undefined
-          ? result.expires_at
-          : fallbackExpiresAtForPreset(expiration, customExpiresAtUtc);
       const tokenMetadata =
         typeof result.id === "number"
           ? {
@@ -1338,11 +1264,6 @@ export const actions: Actions = {
                 typeof result.token_prefix === "string"
                   ? result.token_prefix
                   : result.token.slice(0, 12),
-              scope:
-                result.scope === "read" || result.scope === "read_write"
-                  ? result.scope
-                  : scope,
-              expires_at: resolvedExpiresAt,
               created_at:
                 typeof result.created_at === "string"
                   ? result.created_at
@@ -1377,7 +1298,7 @@ export const actions: Actions = {
         delta: {
           apiTokenRevokedId: id.data,
           ...(Array.isArray(result?.tokens)
-            ? { profile: { api_tokens: normalizeProfileApiTokens(result.tokens) } }
+            ? { profile: { api_tokens: result.tokens } }
             : {}),
         },
       };
@@ -1564,10 +1485,7 @@ export const actions: Actions = {
       });
     }
     if (!parsedReadAt.ok) {
-      return fail(400, {
-        message: parsedReadAt.message,
-        fieldErrors: { read_at: parsedReadAt.message },
-      });
+      return fail(400, { message: parsedReadAt.message });
     }
     try {
       const result = await engine<{
@@ -1575,8 +1493,6 @@ export const actions: Actions = {
         read_id?: number;
         title?: string;
         author?: string;
-        additional_authors?: string;
-        isbn?: string | null;
         rating?: number | null;
         read_at?: string | null;
         source?: string;
@@ -1626,12 +1542,6 @@ export const actions: Actions = {
                 candidate_id: id.data,
                 title: typeof result.title === "string" ? result.title : "",
                 author: typeof result.author === "string" ? result.author : "",
-                ...(typeof result.additional_authors === "string"
-                  ? { additional_authors: result.additional_authors }
-                  : {}),
-                ...(typeof result.isbn === "string" || result.isbn === null
-                  ? { isbn: result.isbn }
-                  : {}),
                 rating: result.rating ?? rating ?? null,
                 read_at:
                   result.read_at !== undefined
@@ -1684,22 +1594,17 @@ export const actions: Actions = {
     const confirmZeroMatch = ["1", "true"].includes(formText(data, "confirmZeroMatch").toLowerCase());
     if (!url.success || !label.success)
       return fail(400, { message: "Add a valid name and public URL." });
+    const name = label.data ?? new URL(url.data).hostname.replace(/^www\./i, "");
     try {
       const preview = await engine<{
         count: number;
         raw_count?: number;
         untagged_count?: number;
         url?: string;
-        title?: string;
       }>("/api/sources/preview", {
         method: "POST",
-        body: JSON.stringify({
-          url: url.data,
-          filters,
-          ...(lifecycle === "one_time" ? { lifecycle } : {}),
-        }),
+        body: JSON.stringify({ url: url.data, filters }),
       });
-      const name = label.data ?? resolveDefaultSourceName(preview.title, url.data);
       const untaggedCount =
         typeof preview.untagged_count === "number" ? preview.untagged_count : 0;
       const rawCount =
@@ -1916,13 +1821,7 @@ export const actions: Actions = {
           "/api/sources/preview",
           {
             method: "POST",
-            body: JSON.stringify({
-              url: url.data,
-              filters,
-              ...(current.lifecycle === "one_time"
-                ? { lifecycle: "one_time" }
-                : {}),
-            }),
+            body: JSON.stringify({ url: url.data, filters }),
           },
         );
         const untaggedCount =
@@ -2060,15 +1959,12 @@ export const actions: Actions = {
     const excludeGenresRaw = formText(data, "excludeGenres");
     const submittedUrlRaw = formText(data, "url");
     const currentUrlRaw = formText(data, "currentUrl");
-    const submittedLifecycleRaw = formText(data, "lifecycle");
     const intent = formText(data, "intent") || "save";
     const confirmZeroMatch = ["1", "true"].includes(
       formText(data, "confirmZeroMatch").toLowerCase(),
     );
 
     let targetUrl = "";
-    let previewLifecycle: "permanent" | "one_time" =
-      submittedLifecycleRaw === "one_time" ? "one_time" : "permanent";
     let skipLivePreview = false;
     if (submittedUrlRaw) {
       const parsedUrl = urlSchema.safeParse(submittedUrlRaw);
@@ -2083,9 +1979,6 @@ export const actions: Actions = {
         const sources = await engine<Overview["sources"]>("/api/sources");
         const existing = sources.find((item) => item.id === id.data);
         if (!existing) return fail(404, { message: "Source not found." });
-        if (existing.lifecycle === "one_time") {
-          previewLifecycle = "one_time";
-        }
         if (existing.kind === "association" || existing.kind === "builtin") {
           skipLivePreview = true;
         } else {
@@ -2104,7 +1997,6 @@ export const actions: Actions = {
           raw_count?: number;
           untagged_count?: number;
           url?: string;
-          sample?: Array<{ title?: unknown; author?: unknown }>;
         }>(
           "/api/sources/preview",
           {
@@ -2112,9 +2004,6 @@ export const actions: Actions = {
             body: JSON.stringify({
               url: targetUrl,
               filters,
-              ...(previewLifecycle === "one_time"
-                ? { lifecycle: "one_time" }
-                : {}),
             }),
           },
         );
@@ -2132,7 +2021,6 @@ export const actions: Actions = {
             : preview.count + previewUntaggedCount;
 
         if (intent === "preview") {
-          const sample = normalizePreviewSampleItems(preview.sample);
           const messageText =
             hasIncludeGenres && previewUntaggedCount > 0 && previewRawCount > 0
               ? previewCount === 0
@@ -2153,7 +2041,6 @@ export const actions: Actions = {
               untaggedCount: previewUntaggedCount,
               includeGenres: includeGenresRaw,
               excludeGenres: excludeGenresRaw,
-              sample,
             },
           };
         }
@@ -2846,7 +2733,6 @@ export const actions: Actions = {
       const queuedIds = collectQueuedJobIds(
         result.job_ids?.metadata,
         result.job_ids?.read_metadata,
-        result.job_ids?.candidate_quality_recovery,
       );
       if (result.validation_status === "deferred") {
         return {
@@ -3003,10 +2889,9 @@ export const actions: Actions = {
         return fail(502, {
           message: sanitizeJobError(job.error) || "Embedding rebuild failed.",
         });
-      const activeJobId = job.job_id || result.job_id;
       return {
-        message: `Embedding rebuild is still running (${activeJobId.slice(0, 8)}).`,
-        job_id: activeJobId,
+        message: `Embedding rebuild is still running (${result.job_id.slice(0, 8)}).`,
+        job_id: result.job_id,
         pending: true,
         reloadWorkspace: false,
       };
@@ -3042,10 +2927,9 @@ export const actions: Actions = {
         return fail(502, {
           message: sanitizeJobError(job.error) || "Recommendation refresh failed.",
         });
-      const activeJobId = job.job_id || result.job_id;
       return {
-        message: `Refresh is still running (${activeJobId.slice(0, 8)}).`,
-        job_id: activeJobId,
+        message: `Refresh is still running (${result.job_id.slice(0, 8)}).`,
+        job_id: result.job_id,
         pending: true,
         reloadWorkspace: false,
       };
@@ -3055,67 +2939,6 @@ export const actions: Actions = {
   },
   auditCatalog: async ({ request }) => {
     const data = await request.formData();
-    const retryQuarantined = ["true", "1", "on"].includes(
-      formText(data, "retryQuarantined").toLowerCase(),
-    );
-    if (retryQuarantined) {
-      try {
-        const queued = await engine<{
-          job_id: string;
-          mode?: string;
-          remaining?: number;
-          quality_summary?: unknown;
-        }>("/api/candidates/audit", {
-          method: "POST",
-          body: JSON.stringify({ retry_quarantined: true }),
-        });
-        const job = await waitForJob(queued.job_id, 2, 250);
-        if (job.status === "failed")
-          return fail(502, {
-            message:
-              sanitizeJobError(job.error) || "Quarantined book retry failed.",
-          });
-        const qualityDelta = extractAuditQualityDelta(
-          job.result,
-          queued.quality_summary,
-        );
-        if (job.status === "complete") {
-          const remaining = parseAuditRemaining(job.result);
-          const followupJobIds = parseAuditFollowupJobIds(job.result);
-          if (remaining !== null && remaining > 0)
-            return withQueuedJobIds(
-              {
-                message: `Quarantined book retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
-                reloadWorkspace: false,
-                ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
-              },
-              followupJobIds,
-            );
-          return withQueuedJobIds(
-            {
-              message:
-                "Quarantined book retry complete and recommendations queued for refresh.",
-              reloadWorkspace: true,
-              ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
-            },
-            followupJobIds,
-          );
-        }
-        const remainingSuffix =
-          typeof queued.remaining === "number" && queued.remaining > 0
-            ? ` (${queued.remaining} book${queued.remaining === 1 ? "" : "s"} remaining)`
-            : "";
-        return {
-          message: `Quarantined book retry queued in bounded 50-book batches${remainingSuffix}.`,
-          job_id: queued.job_id,
-          pending: true,
-          reloadWorkspace: false,
-          ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
-        };
-      } catch (error) {
-        return fail(engineStatus(error), { message: message(error) });
-      }
-    }
     const rawMode = formText(data, "mode") || "incremental";
     const parsedMode = z.enum(["incremental", "full"]).safeParse(rawMode);
     if (!parsedMode.success)
@@ -3133,9 +2956,7 @@ export const actions: Actions = {
         method: "POST",
         body: JSON.stringify({ mode }),
       });
-      const job = await waitForJob(queued.job_id, 2, 250, {
-        followContinuation: false,
-      });
+      const job = await waitForJob(queued.job_id, 2, 250);
       if (job.status === "failed")
         return fail(502, {
           message: sanitizeJobError(job.error) || `${modeLabel} failed.`,
@@ -3207,13 +3028,7 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
-  retryCatalogAudit: async (event) => {
-    const data = event?.request ? await event.request.formData() : null;
-    const retryQuarantined =
-      data !== null &&
-      ["true", "1", "on"].includes(
-        formText(data, "retryQuarantined").toLowerCase(),
-      );
+  retryCatalogAudit: async () => {
     try {
       const queued = await engine<{
         job_id: string;
@@ -3222,20 +3037,12 @@ export const actions: Actions = {
         quality_summary?: unknown;
       }>("/api/candidates/audit", {
         method: "POST",
-        body: JSON.stringify(
-          retryQuarantined ? { retry_quarantined: true } : { retry: true },
-        ),
+        body: JSON.stringify({ retry: true }),
       });
-      const job = await waitForJob(queued.job_id, 2, 250, {
-        followContinuation: false,
-      });
+      const job = await waitForJob(queued.job_id, 2, 250);
       if (job.status === "failed")
         return fail(502, {
-          message:
-            sanitizeJobError(job.error) ||
-            (retryQuarantined
-              ? "Quarantined book retry failed."
-              : "Catalog audit retry failed."),
+          message: sanitizeJobError(job.error) || "Catalog audit retry failed.",
         });
       const qualityDelta = extractAuditQualityDelta(
         job.result,
@@ -3248,9 +3055,7 @@ export const actions: Actions = {
         if (remaining !== null && remaining > 0)
           return withQueuedJobIds(
             {
-              message: retryQuarantined
-                ? `Quarantined book retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`
-                : `Catalog audit retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
+              message: `Catalog audit retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
               reloadWorkspace: false,
               delta: qualityDelta
                 ? { catalogQuality: qualityDelta }
@@ -3262,7 +3067,7 @@ export const actions: Actions = {
                       remaining,
                       job_id: queued.job_id,
                       last_error: null,
-                      ...(retryQuarantined ? {} : { can_retry: false }),
+                      can_retry: false,
                     },
                   },
             },
@@ -3270,43 +3075,12 @@ export const actions: Actions = {
           );
         return withQueuedJobIds(
           {
-            message: retryQuarantined
-              ? "Quarantined book retry complete and recommendations queued for refresh."
-              : "Catalog audit complete and recommendations queued for refresh.",
+            message: "Catalog audit complete and recommendations queued for refresh.",
             reloadWorkspace: true,
             ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
           },
           followupJobIds,
         );
-      }
-      if (retryQuarantined) {
-        const remainingSuffix =
-          typeof queued.remaining === "number" && queued.remaining > 0
-            ? ` (${queued.remaining} book${queued.remaining === 1 ? "" : "s"} remaining)`
-            : "";
-        return {
-          message: `Quarantined book retry queued in bounded 50-book batches${remainingSuffix}.`,
-          job_id: queued.job_id,
-          pending: true,
-          reloadWorkspace: false,
-          delta: qualityDelta
-            ? { catalogQuality: qualityDelta }
-            : {
-                catalogAuditPatch: {
-                  status:
-                    job.status === "running"
-                      ? ("running" as const)
-                      : ("queued" as const),
-                  active: true,
-                  mode: retryMode,
-                  ...(typeof queued.remaining === "number"
-                    ? { remaining: queued.remaining }
-                    : {}),
-                  job_id: queued.job_id,
-                  last_error: null,
-                },
-              },
-        };
       }
       return {
         message: `Catalog audit retry queued (${queued.job_id.slice(0, 8)}).`,
@@ -3625,52 +3399,17 @@ export const actions: Actions = {
   },
 };
 
-const MAX_SERVER_FOLLOWUP_DEPTH = 100;
-
-function parseContinuationJobId(result: string | null): string | null {
-  if (!result) return null;
-  try {
-    const parsed = JSON.parse(result) as { followup_job_id?: unknown };
-    return normalizeQueuedJobId(parsed?.followup_job_id);
-  } catch {
-    return null;
-  }
-}
-
-async function waitForJob(
-  jobId: string,
-  maxAttempts = 30,
-  delayMs = 500,
-  options: { followContinuation?: boolean } = {},
-) {
-  const followContinuation = options.followContinuation ?? true;
-  let currentJobId = jobId;
-  const seenJobIds = new Set<string>([currentJobId]);
-  let followupDepth = 0;
+async function waitForJob(jobId: string, maxAttempts = 30, delayMs = 500) {
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, delayMs));
     const job = await engine<{
       status: string;
       error: string | null;
       result: string | null;
-    }>(`/api/jobs/${currentJobId}`);
-    if (job.status === "failed") {
-      return { ...job, job_id: currentJobId };
-    }
-    if (job.status === "complete") {
-      if (followContinuation && followupDepth < MAX_SERVER_FOLLOWUP_DEPTH) {
-        const nextJobId = parseContinuationJobId(job.result);
-        if (nextJobId && !seenJobIds.has(nextJobId)) {
-          seenJobIds.add(nextJobId);
-          currentJobId = nextJobId;
-          followupDepth += 1;
-          continue;
-        }
-      }
-      return { ...job, job_id: currentJobId };
-    }
+    }>(`/api/jobs/${jobId}`);
+    if (job.status === "complete" || job.status === "failed") return job;
   }
-  return { status: "queued", error: null, result: null, job_id: currentJobId };
+  return { status: "queued", error: null, result: null };
 }
 
 type DigestJobResult = {

@@ -126,6 +126,7 @@
     applyReadHistoryDelta,
     applySourceEnabledToBookSlices,
     buildActiveWorkspaceReloadUrl,
+    buildViewUrl,
     collectShortlistBookIds,
     computeShortlistTotalCount,
     countDistinctStatusBooks,
@@ -150,6 +151,7 @@
     type View,
   } from "#lib/page-state.js";
   import type { MappedOverviewSlicePayload } from "#lib/server/overview.js";
+  import type { DigestDeliverySummary } from "#lib/digest-ui.js";
   import bookwardMark from "#lib/assets/bookward-mark.svg";
   import {
     buildReadDeletionFocusTargets,
@@ -199,12 +201,17 @@
   const restoreFenceDetail = $derived(
     typeof data.restoreFenceDetail === "string" ? data.restoreFenceDetail : "",
   );
+  function resolveServerDigestBooks(source: typeof data): PageBook[] | undefined {
+    if (source.digestReview.requested) return source.digestReview.books;
+    if (source.digestPreview?.requested) return source.digestPreview.books;
+    return source.digestReview.books;
+  }
   const initialSplitBooks = untrack(() => splitOverviewBooks(data.books));
   let workspaceDiscoverBooks = $state<PageBook[]>(initialSplitBooks.discoverBooks);
   let workspaceShortlistBooks = $state<PageBook[]>(initialSplitBooks.shortlistBooks);
   let workspaceDecisions = $state<PageBook[]>(untrack(() => data.decisions));
   let workspaceDigestBooks = $state<PageBook[] | undefined>(
-    untrack(() => data.digestReview.books),
+    untrack(() => resolveServerDigestBooks(data)),
   );
   let detachedBooks = $state(new Map<number, PageBook>());
   let workspaceRecommendationGenres = $state<string[]>(
@@ -241,7 +248,7 @@
         initialSplitBooks.shortlistBooks,
         initialSplitBooks.discoverBooks,
         data.decisions,
-        data.digestReview.books,
+        resolveServerDigestBooks(data) ?? [],
       ]),
     ),
   );
@@ -266,6 +273,9 @@
   );
   let workspaceCatalogQuality = $state<CatalogQuality>(
     untrack(() => data.catalogQuality ?? EMPTY_CATALOG_QUALITY),
+  );
+  let workspaceDigestDeliveries = $state<DigestDeliverySummary[] | null>(
+    untrack(() => data.digestDeliveries ?? null),
   );
   let localScanningQueued = $state(false);
   const initialUrlState = untrack(() =>
@@ -585,7 +595,10 @@
     () => data.decision_slice ?? null,
   );
   let previousDataDigestBooks: PageBook[] | undefined = untrack(
-    () => data.digestReview.books,
+    () => resolveServerDigestBooks(data),
+  );
+  let previousDataDigestDeliveries: DigestDeliverySummary[] | null = untrack(
+    () => data.digestDeliveries ?? null,
   );
   let previousDataHistory: PageHistoryItem[] | null = untrack(
     () => data.history,
@@ -838,13 +851,28 @@
     return "Update this book’s source genre filters in Sources to return it to Discover. You can still shortlist it—and remove it later—or mark it read.";
   }
   const digestSettings = $derived(workspaceProfile.digest);
+  const activeLocationUrl = $derived(page.shallow?.url ?? page.url);
+  const hasDigestPeriodQuery = $derived(
+    activeLocationUrl.searchParams.has("digest_period"),
+  );
+  const rawDigestPeriodQuery = $derived(
+    activeLocationUrl.searchParams.get("digest_period")?.trim() ?? "",
+  );
   const digestVisible = $derived(
     digestMode &&
-      (!(page.shallow?.url ?? page.url).searchParams.has("digest_period") ||
-        data.digestReview.requested),
+      (!hasDigestPeriodQuery ||
+        (Boolean(rawDigestPeriodQuery) && data.digestReview.requested)),
+  );
+  const digestPeriodRequested = $derived(
+    digestVisible && hasDigestPeriodQuery && data.digestReview.requested,
+  );
+  const digestPreviewRequested = $derived(
+    digestVisible &&
+      !hasDigestPeriodQuery &&
+      Boolean(data.digestPreview?.requested),
   );
   const digestRequested = $derived(
-    digestVisible && data.digestReview.requested,
+    digestPeriodRequested || digestPreviewRequested,
   );
   const allBooks = $derived.by(() => {
     const byId = new Map<number, PageBook>();
@@ -926,8 +954,11 @@
         .map((book) => withSliceStatusOverride(book, "digest"))
         .filter((book) => book.status === "recommended");
     }
+    const fallbackIds = data.digestReview.requested
+      ? data.digestReview.ids
+      : (data.digestPreview?.ids ?? []);
     return allBooks.filter(
-      (book) => book.status === "recommended" && data.digestReview.ids.includes(book.id),
+      (book) => book.status === "recommended" && fallbackIds.includes(book.id),
     );
   });
   const unfilteredDiscoverBooks = $derived.by(() => {
@@ -1638,9 +1669,8 @@
 
     const currentLocation = new URL(window.location.href);
     const preserveDigestPeriod =
-      activeView === "discover" &&
       digestMode &&
-      currentLocation.searchParams.has("digest_period") &&
+      Boolean(currentLocation.searchParams.get("digest_period")?.trim()) &&
       data.digestReview.requested;
     const targetUrl = buildActiveWorkspaceReloadUrl({
       baseUrl: currentLocation,
@@ -2060,9 +2090,17 @@
   }
   async function refreshCurrentView() {
     if (typeof window === "undefined") return;
-    const refreshUrl = new URL(window.location.href);
-    refreshUrl.searchParams.set("view", activeView);
-    if (activeView !== "discover") refreshUrl.searchParams.delete("digest");
+    const currentLocation = new URL(window.location.href);
+    const preserveDigestPeriod =
+      digestMode &&
+      Boolean(currentLocation.searchParams.get("digest_period")?.trim()) &&
+      data.digestReview.requested;
+    const refreshUrl = buildViewUrl(currentLocation, {
+      view: activeView,
+      decisionFilter,
+      digestMode,
+      clearDigestPeriod: !preserveDigestPeriod,
+    });
     await goto(refreshUrl, { replace: true, reset: false, refreshAll: true });
   }
   async function jumpToSettingsSection(
@@ -4642,10 +4680,15 @@
     digestMode = false;
     clearDigestSelection();
     if (typeof window !== "undefined") {
-      const url = new URL(window.location.href);
-      url.searchParams.delete("digest");
-      url.searchParams.delete("digest_period");
-      void goto(url, { shallow: true });
+      const currentLocation = new URL(window.location.href);
+      const nextUrl = buildViewUrl(currentLocation, {
+        view: activeView,
+        decisionFilter,
+        digestMode: false,
+        clearDigestPeriod: true,
+      });
+      void goto(nextUrl, { shallow: true });
+      ensureDiscoverRunLoaded();
     }
   }
 
@@ -5277,13 +5320,14 @@
       workspaceShortlistBooks,
       workspaceDiscoverBooks,
       workspaceDecisions,
-      data.digestReview.books,
+      resolveServerDigestBooks(data) ?? [],
     ]);
     detachedBooks = new Map();
     librarrNeedsInvalidate = false;
     workspaceBackupStatus = data.backupStatus;
     hasLoadedCatalogQuality = Boolean(data.catalogQuality);
     workspaceCatalogQuality = data.catalogQuality ?? EMPTY_CATALOG_QUALITY;
+    workspaceDigestDeliveries = data.digestDeliveries ?? null;
     catalogPollerControls?.reset();
     localScanningQueued = false;
     resetClientPagination();
@@ -5307,9 +5351,51 @@
     }
   });
 
+  let clientDigestPreviewLoading = false;
+
   $effect(() => {
     const currentUrl = page.shallow?.url ?? page.url;
     syncFromUrl(currentUrl);
+  });
+
+  $effect(() => {
+    if (typeof window === "undefined" || restoreFenced) return;
+    const currentUrl = page.shallow?.url ?? page.url;
+    if (!currentUrl.searchParams.has("digest_period")) return;
+    const rawPeriod = currentUrl.searchParams.get("digest_period")?.trim() ?? "";
+    if (rawPeriod && data.digestReview.requested) return;
+    const cleanedUrl = new URL(window.location.href);
+    if (!cleanedUrl.searchParams.has("digest_period")) return;
+    cleanedUrl.searchParams.delete("digest_period");
+    cleanedUrl.searchParams.delete("digest");
+    if (activeView === "discover") {
+      cleanedUrl.searchParams.delete("view");
+    }
+    void goto(cleanedUrl, { replace: true, shallow: true });
+  });
+
+  $effect(() => {
+    if (typeof window === "undefined" || restoreFenced) return;
+    if (
+      activeView === "discover" &&
+      digestMode &&
+      !hasDigestPeriodQuery &&
+      data.digestPreview !== undefined &&
+      !data.digestPreview.requested &&
+      !clientDigestPreviewLoading
+    ) {
+      clientDigestPreviewLoading = true;
+      const targetUrl = new URL(window.location.href);
+      targetUrl.searchParams.set("view", "discover");
+      targetUrl.searchParams.set("digest", "1");
+      void goto(targetUrl, {
+        replace: true,
+        reset: false,
+        refreshAll: true,
+      }).finally(() => {
+        clientDigestPreviewLoading = false;
+      });
+    }
   });
 
   $effect(() => {
@@ -5401,6 +5487,9 @@
         hasLoadedCatalogQuality = false;
         workspaceCatalogQuality = EMPTY_CATALOG_QUALITY;
         catalogPollerControls?.reset();
+      }
+      if (data.digestDeliveries == null) {
+        workspaceDigestDeliveries = null;
       }
     }
 
@@ -5566,16 +5655,23 @@
       workspaceShortlistBooks,
       workspaceDiscoverBooks,
       workspaceDecisions,
-      data.digestReview.books,
+      resolveServerDigestBooks(data) ?? [],
     ]);
     decisionsLoadError = "";
   });
 
   $effect(() => {
-    const nextDigestBooks = data.digestReview.books;
+    const nextDigestBooks = resolveServerDigestBooks(data);
     if (previousDataDigestBooks === nextDigestBooks) return;
     previousDataDigestBooks = nextDigestBooks;
     workspaceDigestBooks = nextDigestBooks;
+  });
+
+  $effect(() => {
+    const nextDigestDeliveries = data.digestDeliveries ?? null;
+    if (previousDataDigestDeliveries === nextDigestDeliveries) return;
+    previousDataDigestDeliveries = nextDigestDeliveries;
+    workspaceDigestDeliveries = nextDigestDeliveries;
   });
 
   $effect(() => {
@@ -6526,6 +6622,24 @@
           viewHasMoreDiscoverBooks && !viewEmptyRefillLoading}
         {@const viewShowDecisionFooter =
           viewHasMoreDecisions && !viewEmptyRefillLoading}
+        {@const totalDecisionBooks = unfilteredDecisionBooks.length}
+        {@const recommendationStatusMessage = formatRecommendationStatus({
+          view,
+          visibleCount: viewVisibleBooks.length,
+          matchedCount: viewBooks.length,
+          shortlistTotalCount,
+          totalDecisionCount: totalDecisionBooks,
+          hasActiveFilter: viewHasFilter,
+          decisionFilter,
+          digestVisible,
+          digestRequested: digestPeriodRequested,
+          discoverHasMore: effectiveDiscoverHasMore,
+          decisionsHasMore,
+          hydrating: viewUnhydratedLoading,
+          loading: viewInitialLoading,
+          hasError: Boolean(viewHydrationError || viewPaginationError),
+          emptyDiscoverState,
+        })}
         <section class="mb-8 flex min-w-0 flex-col gap-5 px-1 sm:px-0 xl:flex-row xl:items-end xl:justify-between">
           <h1
             tabindex="-1"
@@ -6970,8 +7084,8 @@
                   {/if}
                 </span>
                 <div>
-                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" ? "No past decisions" : digestRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
-                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : viewHasFilter ? "Change the search or genre filter to see more books." : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" ? "Books you pass on or set aside for later will appear here." : digestRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
+                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" ? "No past decisions" : digestPeriodRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
+                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : viewHasFilter ? "Change the search or genre filter to see more books." : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" ? "Books you pass on or set aside for later will appear here." : digestPeriodRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
                 </div>
                 {#if view === "saved" && shortlistTotalCount === 0}<button in:fly={{ y: 8, duration: motionDuration(220) }} type="button" class="btn btn-reflow preset-filled-primary-500" onclick={() => go("discover")}>Browse recommendations <ArrowRight size={16} /></button>{/if}
                 {#if view === "discover" && !viewHasFilter && !digestVisible && !effectiveDiscoverHasMore && !discoverLoadError}
@@ -7220,6 +7334,7 @@
                 bind:backupStatus={workspaceBackupStatus}
                 bind:catalogQuality={workspaceCatalogQuality}
                 bind:hasLoadedCatalogQuality
+                bind:digestDeliveries={workspaceDigestDeliveries}
                 historyHydrated={hydratedSlices.history}
                 historyHydrationError={sliceHydrationErrors.settings}
                 onRetryHistoryHydration={() => retrySliceHydration("settings")}

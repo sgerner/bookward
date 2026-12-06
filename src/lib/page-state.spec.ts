@@ -141,8 +141,22 @@ describe("URL view state helpers", () => {
       },
     );
     expect(digest.pathname + digest.search).toBe(
-      "/?digest_period=2026-W40&view=discover",
+      "/?digest_period=2026-W40&view=discover&digest=1",
     );
+    expect(readUrlViewState(digest, true)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: true,
+    });
+
+    const emptyPeriodUrl = new URL(
+      "http://bookward.test/?view=discover&digest=1&digest_period=",
+    );
+    expect(readUrlViewState(emptyPeriodUrl, true)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+    });
   });
 
   it("detects identical navigation URLs so active tabs do not push duplicate history entries", () => {
@@ -320,12 +334,13 @@ describe("URL view state helpers", () => {
     expect(historyStack).toHaveLength(9);
   });
 
-  it("clears digest selection when navigating away from Discover and restores digestMode on Browser Back", () => {
+  it("preserves digest=1, digest_period, and selection across tabs and History filters until goHome exits digest mode", () => {
     const historyStack: URL[] = [
       new URL("http://bookward.test/?view=discover&digest=1&digest_period=2026-W40"),
     ];
     let historyIndex = 0;
     let digestExitedCount = 0;
+    let selectedDigestIds = new Set<number>([101, 202]);
     let state: UrlViewState = readUrlViewState(historyStack[0], true);
 
     const controller = createUrlNavigationController({
@@ -342,6 +357,7 @@ describe("URL view state helpers", () => {
       },
       onExitDigestMode: () => {
         digestExitedCount += 1;
+        selectedDigestIds = new Set();
       },
     });
 
@@ -352,12 +368,53 @@ describe("URL view state helpers", () => {
     });
 
     controller.go("saved");
-    expect(digestExitedCount).toBe(1);
+    expect(digestExitedCount).toBe(0);
+    expect([...selectedDigestIds]).toEqual([101, 202]);
     expect(historyStack[historyIndex].pathname + historyStack[historyIndex].search).toBe(
-      "/?view=saved",
+      "/?view=saved&digest=1&digest_period=2026-W40",
     );
     expect(state).toEqual({
       view: "saved",
+      decisionFilter: "all",
+      digestMode: true,
+    });
+    // Browser refresh on Shortlist preserves active digest review state.
+    expect(readUrlViewState(historyStack[historyIndex], true)).toEqual({
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: true,
+    });
+
+    controller.go("decisions");
+    controller.selectDecisionFilter("maybe_later");
+    expect(historyStack[historyIndex].pathname + historyStack[historyIndex].search).toBe(
+      "/?view=decisions&digest=1&digest_period=2026-W40&filter=maybe_later",
+    );
+    expect(state).toEqual({
+      view: "decisions",
+      decisionFilter: "maybe_later",
+      digestMode: true,
+    });
+
+    controller.go("settings");
+    expect(historyStack[historyIndex].pathname + historyStack[historyIndex].search).toBe(
+      "/?view=settings&digest=1&digest_period=2026-W40",
+    );
+
+    controller.go("discover");
+    expect(digestExitedCount).toBe(0);
+    expect([...selectedDigestIds]).toEqual([101, 202]);
+    expect(historyStack[historyIndex].pathname + historyStack[historyIndex].search).toBe(
+      "/?view=discover&digest=1&digest_period=2026-W40",
+    );
+
+    // Explicit goHome exits digest mode, clears selection, and deletes digest & digest_period.
+    controller.goHome();
+    expect(digestExitedCount).toBe(1);
+    expect([...selectedDigestIds]).toEqual([]);
+    expect(historyStack[historyIndex].pathname + historyStack[historyIndex].search).toBe("/");
+    expect(state).toEqual({
+      view: "discover",
       decisionFilter: "all",
       digestMode: false,
     });

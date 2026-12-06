@@ -2014,4 +2014,303 @@ describe("+page.svelte URL state & Read history initial render", () => {
     );
     expect(pausedBody).toContain("Retry quarantined books");
   });
+
+  it("renders deduplicated Settings Open digest links, hydrates server digestPreview in Discover, and preserves digest mode and selection across tabs until exited", async () => {
+    // 1. Settings renders deduplicated Open digest links for every sent weekly edition from digestDeliveries
+    mockPage.url = new URL("http://bookward.test/?view=settings");
+    mockPage.shallow = null;
+
+    const settingsRaw = createPageData() as ReturnType<typeof createPageData> & {
+      digestDeliveries?: Array<Record<string, unknown>>;
+    };
+    settingsRaw.digestDeliveries = [
+      {
+        id: "deliv-w48-failed",
+        period_key: "2026-W48",
+        channel: "email",
+        status: "failed",
+        error: "SMTP timeout",
+        updated_at: "2026-11-30 09:02:00",
+      },
+      {
+        id: "deliv-w47-email",
+        period_key: "2026-W47",
+        channel: "email",
+        status: "sent",
+        error: null,
+        sent_at: "2026-11-28 09:01:00",
+      },
+      {
+        id: "deliv-w47-discord",
+        period_key: "2026-W47",
+        channel: "discord",
+        status: "sent",
+        error: null,
+        sent_at: "2026-11-28 09:00:00",
+      },
+      {
+        id: "deliv-w46-discord",
+        period_key: "2026-W46",
+        channel: "discord",
+        status: "sent",
+        error: null,
+        sent_at: "2026-11-21 09:00:00",
+      },
+    ];
+    const settingsData = await load({
+      url: mockPage.url,
+      data: settingsRaw as never,
+    } as never);
+    const settingsRender = render(Page, {
+      props: { data: settingsData as never, form: null },
+    });
+    expect(settingsRender.body).toContain("Sent weekly editions");
+    expect(settingsRender.body).toContain(
+      'href="/?view=discover&amp;digest=1&amp;digest_period=2026-W47"',
+    );
+    expect(settingsRender.body).toContain(
+      'href="/?view=discover&amp;digest=1&amp;digest_period=2026-W46"',
+    );
+    expect(settingsRender.body).not.toContain(
+      "digest_period=2026-W48",
+    );
+    // 2026-W47 was sent via both Email and Discord -> deduplicated to exactly 1 link.
+    const w47Matches = settingsRender.body.match(
+      /href="\/\?view=discover&amp;digest=1&amp;digest_period=2026-W47"/g,
+    );
+    expect(w47Matches).toHaveLength(1);
+
+    const makeBook = (overrides: {
+      id: number;
+      title: string;
+      author: string;
+      score: number;
+      status: string;
+      genres?: string[];
+    }) => ({
+      id: overrides.id,
+      recommendation_run_id: "run-digest-spec",
+      title: overrides.title,
+      author: overrides.author,
+      cover_url: null,
+      source_url: `https://books.example/${overrides.id}`,
+      source_id: 1,
+      source_name: "Feed A",
+      source_enabled: true,
+      quality_status: "accepted",
+      published_on: "2026-10-01",
+      published_kind: "day",
+      genres: overrides.genres ?? ["Science Fiction"],
+      score: overrides.score,
+      metadata_confidence: 0.9,
+      synopsis: `${overrides.title} synopsis`,
+      explanation: ["Matches rated books"],
+      reason: "Matches rated books",
+      status: overrides.status,
+    });
+
+    // 2. Visiting /?view=discover&digest=1 renders server-hydrated digestPreview items (excluding already-sent Discover books)
+    mockPage.url = new URL("http://bookward.test/?view=discover&digest=1");
+    mockPage.shallow = null;
+    const previewRaw = {
+      ...createPageData(),
+      books: [
+        makeBook({
+          id: 1,
+          title: "Already Sent High Score Pick",
+          author: "Old Digest Author",
+          score: 96,
+          status: "recommended",
+        }),
+        makeBook({
+          id: 2,
+          title: "Full Feed Regular Pick",
+          author: "Feed Author",
+          score: 74,
+          status: "recommended",
+        }),
+      ],
+      digestPreview: {
+        requested: true,
+        ids: [501],
+        books: [
+          makeBook({
+            id: 501,
+            title: "Server Filtered Only-New Preview Pick",
+            author: "Preview Author",
+            score: 88,
+            status: "recommended",
+          }),
+        ],
+      },
+    };
+    const previewRender = render(Page, {
+      props: { data: previewRaw as never, form: null },
+    });
+    expect(previewRender.body).toContain("Server Filtered Only-New Preview Pick");
+    expect(previewRender.body).not.toContain("Already Sent High Score Pick");
+    expect(previewRender.body).not.toContain("Full Feed Regular Pick");
+
+    // 3. Interactive browser check: preserves digest=1, digest_period, and selectedDigestIds across tabs until View all or Home
+    const crossTabData = {
+      ...createPageData(),
+      books: [
+        makeBook({
+          id: 90,
+          title: "Full Feed Restored Book",
+          author: "Catalog Author",
+          score: 82,
+          status: "recommended",
+        }),
+        makeBook({
+          id: 91,
+          title: "Shortlisted Tab Book",
+          author: "Saved Author",
+          score: 90,
+          status: "saved",
+        }),
+      ],
+      hydrated: {
+        discover: true,
+        saved: true,
+        decisions: true,
+        history: true,
+      },
+      digestReview: {
+        requested: true,
+        ids: [301, 302],
+        books: [
+          makeBook({
+            id: 301,
+            title: "Delivered Digest Pick One",
+            author: "Digest Writer One",
+            score: 92,
+            status: "recommended",
+          }),
+          makeBook({
+            id: 302,
+            title: "Delivered Digest Pick Two",
+            author: "Digest Writer Two",
+            score: 89,
+            status: "recommended",
+          }),
+        ],
+      },
+      digestPreview: {
+        requested: false,
+        ids: [],
+        books: [],
+      },
+    };
+
+    const bundle = await compileSvelteClientBundle({
+      entryFile: "src/routes/__digest_cross_tab_entry.ts",
+      files: {
+        "src/routes/__digest_cross_tab_entry.ts": `
+          import { mount } from 'svelte';
+          import { page } from '$app/state';
+          import Page from './+page.svelte';
+
+          window.fetch = async () =>
+            new Response('{}', {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          navigator.sendBeacon = () => true;
+
+          const initialUrl = new URL('http://bookward.test/?view=discover&digest=1&digest_period=2026-W47');
+          window.history.replaceState({}, '', initialUrl.toString());
+          page.url = initialUrl;
+          page.shallow = null;
+          page.data = ${JSON.stringify(crossTabData)};
+          mount(Page, {
+            target: document.getElementById('app'),
+            props: { data: page.data, form: null },
+          });
+        `,
+      },
+    });
+
+    const session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+    try {
+      await session.loadBundle(bundle);
+      const result = await session.evaluate<{
+        savedUrl: string;
+        decisionsUrl: string;
+        returnedDiscoverUrl: string;
+        selectedIdsAfterRoundTrip: string[];
+        urlAfterViewAll: string;
+        restoredFullFeedVisible: boolean;
+        digestBannerAfterViewAll: boolean;
+      }>(`
+        (async () => {
+          const firstCheckbox = document.querySelector(
+            'input[type="checkbox"][aria-label*="Select Delivered Digest Pick One"]',
+          );
+          if (!firstCheckbox) throw new Error('Digest checkbox not found');
+          firstCheckbox.click();
+          await new Promise((r) => setTimeout(r, 40));
+
+          const clickNav = (label) => {
+            const btn = Array.from(document.querySelectorAll('header nav button')).find(
+              (el) => (el.textContent || '').includes(label),
+            );
+            if (!btn) throw new Error('Nav button not found: ' + label);
+            btn.click();
+          };
+
+          clickNav('Shortlist');
+          await new Promise((r) => setTimeout(r, 50));
+          const savedUrl = window.location.pathname + window.location.search;
+
+          clickNav('History');
+          await new Promise((r) => setTimeout(r, 50));
+          const decisionsUrl = window.location.pathname + window.location.search;
+
+          clickNav('Discover');
+          await new Promise((r) => setTimeout(r, 50));
+          const returnedDiscoverUrl = window.location.pathname + window.location.search;
+
+          const bulkForm = document.querySelector('form[action="?/shortlistBulk"]');
+          const selectedIdsAfterRoundTrip = bulkForm
+            ? Array.from(bulkForm.querySelectorAll('input[name="ids"]')).map((el) => el.value)
+            : [];
+
+          const viewAllBtn = Array.from(document.querySelectorAll('button')).find(
+            (el) => (el.textContent || '').trim() === 'View all',
+          );
+          if (!viewAllBtn) throw new Error('View all button not found');
+          viewAllBtn.click();
+          await new Promise((r) => setTimeout(r, 60));
+
+          return {
+            savedUrl,
+            decisionsUrl,
+            returnedDiscoverUrl,
+            selectedIdsAfterRoundTrip,
+            urlAfterViewAll: window.location.pathname + window.location.search,
+            restoredFullFeedVisible: (document.body.textContent || '').includes(
+              'Full Feed Restored Book',
+            ),
+            digestBannerAfterViewAll: Boolean(
+              document.querySelector('section[aria-label="Digest review"]'),
+            ),
+          };
+        })()
+      `);
+
+      expect(result.savedUrl).toBe("/?view=saved&digest=1&digest_period=2026-W47");
+      expect(result.decisionsUrl).toBe(
+        "/?view=decisions&digest=1&digest_period=2026-W47",
+      );
+      expect(result.returnedDiscoverUrl).toBe(
+        "/?view=discover&digest=1&digest_period=2026-W47",
+      );
+      expect(result.selectedIdsAfterRoundTrip).toEqual(["301"]);
+      expect(result.urlAfterViewAll).toBe("/");
+      expect(result.restoredFullFeedVisible).toBe(true);
+      expect(result.digestBannerAfterViewAll).toBe(false);
+    } finally {
+      await session.close();
+    }  });
 });
