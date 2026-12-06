@@ -125,6 +125,8 @@ def is_caveat_explanation(text: str) -> bool:
         lowered.startswith("reduced:")
         or lowered.startswith("lowered ")
         or lowered.startswith("ranking confidence reduced")
+        or lowered.startswith("llm delta (-")
+        or lowered.startswith("llm rerank (-")
         or "mixed ratings in your reading history" in lowered
     )
 

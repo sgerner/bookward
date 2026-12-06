@@ -2024,3 +2024,75 @@ def test_placeholder_authors_never_qualify_as_shared_live_author_feature():
     ranked, diagnostics = personalize_recommendations(candidates, events, now=NOW)
     assert diagnostics["applied"] is False
     assert [item["score"] for item in ranked] == [55.0, 55.0]
+
+
+def test_ceiling_and_floor_cards_with_zero_post_clamp_delta_omit_reasons_and_counts():
+    events = [
+        {**interaction(idx, "save", "Solar myth"), "author": "Solar Master"}
+        for idx in range(1, 9)
+    ] + [
+        {**interaction(10 + idx, "reject", "Grimdark"), "author": "Grim Writer"}
+        for idx in range(1, 9)
+    ]
+
+    vec_pos = np.array([1.0, 0.0], dtype=np.float32)
+    vec_neg = np.array([0.0, 1.0], dtype=np.float32)
+    interaction_vectors = {
+        **{idx: vec_pos for idx in range(1, 9)},
+        **{10 + idx: vec_neg for idx in range(1, 9)},
+    }
+
+    ceiling_and_floor = [
+        {
+            **candidate(901, "Solar myth", 100.0),
+            "author": "Solar Master",
+            "explanation": ["Closest highly rated title: Dune", "From Feed"],
+        },
+        {
+            **candidate(902, "Solar myth", 99.98),
+            "author": "Solar Master",
+            "explanation": ["From Feed"],
+        },
+        {
+            **candidate(903, "Grimdark", 0.0),
+            "author": "Grim Writer",
+            "explanation": ["From Feed"],
+        },
+    ]
+    candidate_vectors = {901: vec_pos, 902: vec_pos, 903: vec_neg}
+
+    ranked, diag = personalize_recommendations(
+        ceiling_and_floor,
+        events,
+        now=NOW,
+        interaction_vectors=interaction_vectors,
+        candidate_vectors=candidate_vectors,
+    )
+    assert diag["applied"] is False
+    assert diag["adjusted_candidates"] == 0
+    assert diag["semantic_adjusted_candidates"] == 0
+    assert diag["max_score_adjustment"] == 0.0
+    by_id = {item["id"]: item for item in ranked}
+    assert by_id[901]["score"] == 100.0
+    assert by_id[901]["explanation"] == ["Closest highly rated title: Dune", "From Feed"]
+    assert by_id[902]["score"] == 99.98
+    assert by_id[902]["explanation"] == ["From Feed"]
+    assert by_id[903]["score"] == 0.0
+    assert by_id[903]["explanation"] == ["From Feed"]
+
+    # Legacy pre-v4 replay flag preserves historical pre-clamp reason & count behavior.
+    legacy_ranked, legacy_diag = personalize_recommendations(
+        ceiling_and_floor,
+        events,
+        now=NOW,
+        interaction_vectors=interaction_vectors,
+        candidate_vectors=candidate_vectors,
+        legacy_pre_clamp_delta=True,
+    )
+    assert legacy_diag["applied"] is True
+    assert legacy_diag["adjusted_candidates"] == 3
+    assert legacy_diag["semantic_adjusted_candidates"] == 3
+    legacy_by_id = {item["id"]: item for item in legacy_ranked}
+    assert any("Raised using" in line for line in legacy_by_id[901]["explanation"])
+    assert any("Lowered using" in line for line in legacy_by_id[903]["explanation"])
+

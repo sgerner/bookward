@@ -42,6 +42,7 @@ from .identity import (
     book_identity,
     book_row_exact_and_prefix_match_keys,
 )
+from .ranking import is_caveat_explanation
 from .security import (
     redact_url,
     resolve_public_target,
@@ -95,7 +96,7 @@ _RERANK_CACHE_BY_PROFILE: OrderedDict[
 _BACKGROUND_RERANK_EXECUTOR = ThreadPoolExecutor(
     max_workers=MAX_BACKGROUND_RERANK_JOBS, thread_name_prefix="bookward-llm-rerank"
 )
-_PENDING_RERANKS: dict[str, threading.Event] = {}
+_PENDING_RERANKS: dict[tuple[str, str], threading.Event] = {}
 
 _STATE_LOCK = threading.Lock()
 _CIRCUIT_BREAKER: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -837,6 +838,7 @@ def clear_llm_rerank_cache(profile_id: str | None = None) -> None:
             _RERANK_CACHE_BY_PROFILE.clear()
             for cancelled in _PENDING_RERANKS.values():
                 cancelled.set()
+            _PENDING_RERANKS.clear()
         else:
             scopes = {_profile_cache_scope(profile_id)}
             try:
@@ -854,7 +856,10 @@ def clear_llm_rerank_cache(profile_id: str | None = None) -> None:
                     pass
             for scope in scopes:
                 _RERANK_CACHE_BY_PROFILE.pop(scope, None)
-                cancelled = _PENDING_RERANKS.get(scope)
+            for pending_key in [
+                key for key in _PENDING_RERANKS if key[0] in scopes
+            ]:
+                cancelled = _PENDING_RERANKS.pop(pending_key, None)
                 if cancelled is not None:
                     cancelled.set()
     with _STATE_LOCK:
@@ -1391,12 +1396,41 @@ def build_rerank_prompt(
     return messages
 
 
+def _insert_llm_explanation(
+    existing_list: list[str],
+    message: str,
+    *,
+    positive: bool,
+    legacy_append: bool = False,
+) -> list[str]:
+    if message in existing_list:
+        return existing_list
+    if legacy_append or not positive or not existing_list:
+        return [*existing_list, message]
+    insert_at = next(
+        (
+            idx
+            for idx, line in enumerate(existing_list)
+            if line.strip().casefold().startswith("from ")
+            or line.strip().casefold().startswith("moved up ")
+            or is_caveat_explanation(line)
+        ),
+        len(existing_list),
+    )
+    return [
+        *existing_list[:insert_at],
+        message,
+        *existing_list[insert_at:],
+    ]
+
+
 def apply_llm_rerank_adjustments(
     candidates: Sequence[dict[str, Any]],
     adjustments: Sequence[dict[str, Any]],
     *,
     top_k: int = 24,
     max_delta: float = 1.2,
+    legacy_explanations: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply bounded calibrated LLM score adjustments without zero-delta noise or unnecessary resorts."""
     items = [
@@ -1440,8 +1474,18 @@ def apply_llm_rerank_adjustments(
             reason = " ".join(str(entry.get("reason") or "").split())[:140]
             if reason:
                 explanation = list(cand.get("explanation") or [])
-                explanation.append(f"LLM delta ({applied_delta:+.2f}): {reason}")
-                cand["explanation"] = explanation
+                positive = applied_delta > 0
+                formatted = (
+                    f"LLM delta ({applied_delta:+.2f}): {reason}"
+                    if legacy_explanations or positive
+                    else f"Reduced: LLM delta ({applied_delta:+.2f}): {reason}"
+                )
+                cand["explanation"] = _insert_llm_explanation(
+                    explanation,
+                    formatted,
+                    positive=positive,
+                    legacy_append=legacy_explanations,
+                )
             validated_adjustments.append(
                 {
                     "id": cid,
@@ -1485,6 +1529,7 @@ def apply_llm_rerank_order(
     *,
     top_k: int = 24,
     max_nudge: float = 1.2,
+    legacy_explanations: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply validated LLM listwise ordering with a bounded score nudge (backward compatibility)."""
     items = [
@@ -1534,8 +1579,18 @@ def apply_llm_rerank_order(
             cand["score"] = new_score
             if cid in reasons:
                 explanation = list(cand.get("explanation") or [])
-                explanation.append(f"LLM rerank: {reasons[cid]}")
-                cand["explanation"] = explanation
+                positive = applied_nudge > 0
+                formatted = (
+                    f"LLM rerank: {reasons[cid]}"
+                    if legacy_explanations or positive
+                    else f"Reduced: LLM rerank ({applied_nudge:+.2f}): {reasons[cid]}"
+                )
+                cand["explanation"] = _insert_llm_explanation(
+                    explanation,
+                    formatted,
+                    positive=positive,
+                    legacy_append=legacy_explanations,
+                )
 
     reranked_head = [
         row
@@ -2385,16 +2440,25 @@ def _submit_rerank_refresh(
     *,
     api_key: str = "",
 ) -> bool:
+    pending_key = (scope, cache_key)
     cancelled = threading.Event()
     with _RERANK_CACHE_LOCK:
         cached = _RERANK_CACHE_BY_PROFILE.get(scope, {}).get(cache_key)
-        if (
-            scope in _PENDING_RERANKS
-            or len(_PENDING_RERANKS) >= MAX_BACKGROUND_RERANK_JOBS
-            or (cached is not None and cached[0] > time.monotonic())
+        if pending_key in _PENDING_RERANKS or (
+            cached is not None and cached[0] > time.monotonic()
         ):
             return False
-        _PENDING_RERANKS[scope] = cancelled
+        for superseded_key in [
+            key
+            for key in _PENDING_RERANKS
+            if key[0] == scope and key[1] != cache_key
+        ]:
+            superseded = _PENDING_RERANKS.pop(superseded_key, None)
+            if superseded is not None:
+                superseded.set()
+        if len(_PENDING_RERANKS) >= MAX_BACKGROUND_RERANK_JOBS:
+            return False
+        _PENDING_RERANKS[pending_key] = cancelled
 
     caller_context = contextvars.copy_context()
 
@@ -2409,15 +2473,15 @@ def _submit_rerank_refresh(
             )
         finally:
             with _RERANK_CACHE_LOCK:
-                if _PENDING_RERANKS.get(scope) is cancelled:
-                    _PENDING_RERANKS.pop(scope, None)
+                if _PENDING_RERANKS.get(pending_key) is cancelled:
+                    _PENDING_RERANKS.pop(pending_key, None)
 
     try:
         _BACKGROUND_RERANK_EXECUTOR.submit(run)
     except RuntimeError:
         with _RERANK_CACHE_LOCK:
-            if _PENDING_RERANKS.get(scope) is cancelled:
-                _PENDING_RERANKS.pop(scope, None)
+            if _PENDING_RERANKS.get(pending_key) is cancelled:
+                _PENDING_RERANKS.pop(pending_key, None)
         return False
     return True
 
@@ -2982,7 +3046,7 @@ def try_cached_rerank(
     if _recorded_db_restore_epoch(db_path) > restore_epoch:
         return None
     kind, payload_items = cached_hit
-    return _apply_parsed_payload(
+    reranked, diag = _apply_parsed_payload(
         safe_candidates,
         kind,
         payload_items,
@@ -2990,6 +3054,68 @@ def try_cached_rerank(
         max_delta=delta,
         cached=True,
     )
+    return reranked, {
+        **diag,
+        "cache_key": cache_key,
+        "restore_epoch": restore_epoch,
+    }
+
+
+def resolve_rerank_restore_epoch(
+    profile_id: str | None = None,
+    database_path: str | Path | None = None,
+) -> tuple[Path, int, bool]:
+    """Resolve canonical database path and current restore epoch for seed-run fencing."""
+    db_path = _resolve_cache_database_path(profile_id, database_path)
+    epoch, epoch_current = _resolve_cache_restore_epoch(db_path)
+    if epoch_current and _recorded_db_restore_epoch(db_path) > epoch:
+        epoch_current = False
+    return db_path.resolve(), int(epoch), bool(epoch_current)
+
+
+def replay_cached_rerank_by_key(
+    candidates: Sequence[dict[str, Any]],
+    *,
+    cache_key: str,
+    profile_id: str | None = None,
+    database_path: str | Path | None = None,
+    expected_restore_epoch: int | None = None,
+    top_k: int | None = None,
+    max_delta: float | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+    """Replay cached LLM adjustments or rankings by exact cache key under restore-epoch fencing."""
+    cleaned_key = str(cache_key or "").strip()
+    if not cleaned_key or not re.fullmatch(r"[0-9a-f]{64}", cleaned_key):
+        return None
+    db_path, current_epoch, epoch_current = resolve_rerank_restore_epoch(
+        profile_id, database_path
+    )
+    if not epoch_current:
+        return None
+    if expected_restore_epoch is not None and int(expected_restore_epoch) != current_epoch:
+        return None
+    scope = _profile_cache_scope(profile_id, db_path)
+    cached_hit = _cache_get(scope, cleaned_key)
+    if cached_hit is None:
+        return None
+    if _recorded_db_restore_epoch(db_path) > current_epoch:
+        return None
+    k = top_k if top_k is not None else settings.llm_rerank_top_k
+    delta = max_delta if max_delta is not None else settings.llm_rerank_max_delta
+    kind, payload_items = cached_hit
+    reranked, diag = _apply_parsed_payload(
+        [dict(c) for c in candidates],
+        kind,
+        payload_items,
+        top_k=k,
+        max_delta=delta,
+        cached=True,
+    )
+    return reranked, {
+        **diag,
+        "cache_key": cleaned_key,
+        "restore_epoch": current_epoch,
+    }
 
 
 def _request_rerank_payload(
@@ -3124,7 +3250,7 @@ def rerank_with_llm_sync(
                 and _recorded_db_restore_epoch(db_path) <= expected_restore_epoch
             ):
                 kind, payload_items = cached_hit
-                return _apply_parsed_payload(
+                reranked, diag = _apply_parsed_payload(
                     safe_candidates,
                     kind,
                     payload_items,
@@ -3132,6 +3258,11 @@ def rerank_with_llm_sync(
                     max_delta=delta,
                     cached=True,
                 )
+                return reranked, {
+                    **diag,
+                    "cache_key": cache_key,
+                    "restore_epoch": expected_restore_epoch,
+                }
 
         def call_provider() -> tuple[str, list[dict[str, Any]]]:
             if norm_mode:
@@ -3164,6 +3295,8 @@ def rerank_with_llm_sync(
                     "reason": "cache_miss",
                     "cached": False,
                     "queued": False,
+                    "cache_key": cache_key,
+                    "restore_epoch": expected_restore_epoch,
                 }
             # Keep only the prepared prompt and slate fields needed to validate the result.
             head = [
@@ -3238,6 +3371,8 @@ def rerank_with_llm_sync(
                 "reason": "cache_miss",
                 "cached": False,
                 "queued": queued,
+                "cache_key": cache_key,
+                "restore_epoch": expected_restore_epoch,
             }
 
         if not epoch_current:
@@ -3268,7 +3403,11 @@ def rerank_with_llm_sync(
                 db_path=db_path,
                 expected_restore_epoch=expected_restore_epoch,
             )
-        return reranked, diag
+        return reranked, {
+            **diag,
+            "cache_key": cache_key,
+            "restore_epoch": expected_restore_epoch,
+        }
     except Exception as exc:
         err = sanitize_llm_error(exc, api_key=key)
         _set_last_rerank_error(err)
