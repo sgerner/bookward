@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { goto } from "$app/navigation";
   import { page } from "$app/state";
   import { onDestroy, tick, untrack } from "svelte";
   import { fade, fly, slide } from "svelte/transition";
@@ -2785,6 +2786,20 @@
           <a
             href="?view=discover&digest=1"
             class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
+            onclick={(event) => {
+              if (
+                event.defaultPrevented ||
+                event.button !== 0 ||
+                event.metaKey ||
+                event.ctrlKey ||
+                event.shiftKey ||
+                event.altKey
+              ) {
+                return;
+              }
+              event.preventDefault();
+              void goto("?view=discover&digest=1", { shallow: true });
+            }}
           >
             <Compass size={14} /> Open in Discover
           </a>
