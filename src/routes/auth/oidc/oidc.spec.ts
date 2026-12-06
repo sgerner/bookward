@@ -84,6 +84,64 @@ describe('OIDC enrollment verification routes', () => {
 		).rejects.toMatchObject({ status: 303, location: '/account?enroll_error=1' });
 	});
 
+	it('forwards allowlisted prompt=select_account on login starts, drops other prompts, and routes upstream prompt errors to /login?error=sso', async () => {
+		const cookies = {
+			get: vi.fn(),
+			set: vi.fn(),
+			delete: vi.fn()
+		};
+		engine.mockResolvedValueOnce({
+			authorization_url: 'https://idp.example/authorize?state=s-select&prompt=select_account',
+			csrf: 'csrf-select'
+		});
+
+		await expect(
+			startGet({
+				url: new URL(
+					'https://bookward.test/auth/oidc/start?intent=login&next=%2F&prompt=select_account'
+				),
+				cookies
+			} as never)
+		).rejects.toMatchObject({
+			status: 302,
+			location: 'https://idp.example/authorize?state=s-select&prompt=select_account'
+		});
+		expect(engine).toHaveBeenLastCalledWith('/auth/oidc/start?intent=login&prompt=select_account');
+
+		for (const rejectedUrl of [
+			'https://bookward.test/auth/oidc/start?intent=login&prompt=none',
+			'https://bookward.test/auth/oidc/start?intent=login&prompt=consent',
+			'https://bookward.test/auth/oidc/start?intent=link&prompt=select_account',
+			'https://bookward.test/auth/oidc/start?intent=enroll&prompt=select_account'
+		]) {
+			const parsed = new URL(rejectedUrl);
+			const expectedIntent = parsed.searchParams.get('intent') ?? 'login';
+			engine.mockResolvedValueOnce({
+				authorization_url: 'https://idp.example/authorize?state=s-filtered',
+				csrf: 'csrf-filtered'
+			});
+			await expect(
+				startGet({
+					url: parsed,
+					cookies
+				} as never)
+			).rejects.toMatchObject({ status: 302 });
+			expect(engine).toHaveBeenLastCalledWith(`/auth/oidc/start?intent=${expectedIntent}`);
+		}
+
+		await expect(
+			callbackGet({
+				url: new URL('https://bookward.test/auth/oidc/callback?error=account_selection_required'),
+				cookies: {
+					get: (name: string) =>
+						({ oidc_state: 'csrf-select', oidc_intent: 'login', oidc_next: '/account' })[name],
+					set: vi.fn(),
+					delete: vi.fn()
+				}
+			} as never)
+		).rejects.toMatchObject({ status: 303, location: '/login?error=sso&next=%2Faccount' });
+	});
+
 	it('redirects verified enrollment callbacks to /account?enroll=1 and errors to /account?enroll_error=1', async () => {
 		const cookieJar = (values: Record<string, string>) => ({
 			get: (name: string) => values[name],

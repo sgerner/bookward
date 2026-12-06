@@ -17,6 +17,7 @@ import {
   createUrlNavigationController,
   fetchRecommendationsPage,
   isSameNavigationUrl,
+  isScoreReadingHistorySort,
   normalizeHydratedSlices,
   parseReadingHistoryScoreIds,
   readUrlViewState,
@@ -140,8 +141,22 @@ describe("URL view state helpers", () => {
       },
     );
     expect(digest.pathname + digest.search).toBe(
-      "/?digest_period=2026-W40&view=discover",
+      "/?digest_period=2026-W40&view=discover&digest=1",
     );
+    expect(readUrlViewState(digest, true)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: true,
+    });
+
+    const emptyPeriodUrl = new URL(
+      "http://bookward.test/?view=discover&digest=1&digest_period=",
+    );
+    expect(readUrlViewState(emptyPeriodUrl, true)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+    });
   });
 
   it("detects identical navigation URLs so active tabs do not push duplicate history entries", () => {
@@ -319,12 +334,13 @@ describe("URL view state helpers", () => {
     expect(historyStack).toHaveLength(9);
   });
 
-  it("clears digest selection when navigating away from Discover and restores digestMode on Browser Back", () => {
+  it("preserves digest=1, digest_period, and selection across tabs and History filters until goHome exits digest mode", () => {
     const historyStack: URL[] = [
       new URL("http://bookward.test/?view=discover&digest=1&digest_period=2026-W40"),
     ];
     let historyIndex = 0;
     let digestExitedCount = 0;
+    let selectedDigestIds = new Set<number>([101, 202]);
     let state: UrlViewState = readUrlViewState(historyStack[0], true);
 
     const controller = createUrlNavigationController({
@@ -341,6 +357,7 @@ describe("URL view state helpers", () => {
       },
       onExitDigestMode: () => {
         digestExitedCount += 1;
+        selectedDigestIds = new Set();
       },
     });
 
@@ -351,12 +368,53 @@ describe("URL view state helpers", () => {
     });
 
     controller.go("saved");
-    expect(digestExitedCount).toBe(1);
+    expect(digestExitedCount).toBe(0);
+    expect([...selectedDigestIds]).toEqual([101, 202]);
     expect(historyStack[historyIndex].pathname + historyStack[historyIndex].search).toBe(
-      "/?view=saved",
+      "/?view=saved&digest=1&digest_period=2026-W40",
     );
     expect(state).toEqual({
       view: "saved",
+      decisionFilter: "all",
+      digestMode: true,
+    });
+    // Browser refresh on Shortlist preserves active digest review state.
+    expect(readUrlViewState(historyStack[historyIndex], true)).toEqual({
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: true,
+    });
+
+    controller.go("decisions");
+    controller.selectDecisionFilter("maybe_later");
+    expect(historyStack[historyIndex].pathname + historyStack[historyIndex].search).toBe(
+      "/?view=decisions&digest=1&digest_period=2026-W40&filter=maybe_later",
+    );
+    expect(state).toEqual({
+      view: "decisions",
+      decisionFilter: "maybe_later",
+      digestMode: true,
+    });
+
+    controller.go("settings");
+    expect(historyStack[historyIndex].pathname + historyStack[historyIndex].search).toBe(
+      "/?view=settings&digest=1&digest_period=2026-W40",
+    );
+
+    controller.go("discover");
+    expect(digestExitedCount).toBe(0);
+    expect([...selectedDigestIds]).toEqual([101, 202]);
+    expect(historyStack[historyIndex].pathname + historyStack[historyIndex].search).toBe(
+      "/?view=discover&digest=1&digest_period=2026-W40",
+    );
+
+    // Explicit goHome exits digest mode, clears selection, and deletes digest & digest_period.
+    controller.goHome();
+    expect(digestExitedCount).toBe(1);
+    expect([...selectedDigestIds]).toEqual([]);
+    expect(historyStack[historyIndex].pathname + historyStack[historyIndex].search).toBe("/");
+    expect(state).toEqual({
+      view: "discover",
       decisionFilter: "all",
       digestMode: false,
     });
@@ -369,6 +427,62 @@ describe("URL view state helpers", () => {
       decisionFilter: "all",
       digestMode: true,
     });
+  });
+
+  it("reports viewChanged=false on same-view syncFromUrl and viewChanged=true only on actual view transitions", () => {
+    const evaluations: Array<{
+      view: View;
+      viewChanged: boolean | undefined;
+      source: string | undefined;
+    }> = [];
+    const readingHistoryRequests: Array<boolean | undefined> = [];
+    let state: UrlViewState = {
+      view: "sources",
+      decisionFilter: "all",
+      digestMode: false,
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL("http://bookward.test/?view=sources"),
+      pushUrl: () => {},
+      onViewEvaluated: (view, meta) => {
+        evaluations.push({
+          view,
+          viewChanged: meta?.viewChanged,
+          source: meta?.source,
+        });
+      },
+      onRequestReadingHistoryLoad: (meta) => {
+        readingHistoryRequests.push(meta?.clearError);
+      },
+    });
+
+    // Initial mount / repeated URL sync on ?view=sources has viewChanged: false
+    controller.syncFromUrl(new URL("http://bookward.test/?view=sources"));
+    controller.syncFromUrl(new URL("http://bookward.test/?view=sources&foo=1"));
+    expect(evaluations).toEqual([
+      { view: "sources", viewChanged: false, source: "sync" },
+      { view: "sources", viewChanged: false, source: "sync" },
+    ]);
+
+    // Navigating to settings sets viewChanged: true
+    controller.go("settings");
+    // Subsequent shallow URL sync after state updated to settings has viewChanged: false
+    controller.syncFromUrl(new URL("http://bookward.test/?view=settings"));
+    expect(evaluations.slice(2)).toEqual([
+      { view: "settings", viewChanged: true, source: "navigate" },
+      { view: "settings", viewChanged: false, source: "sync" },
+    ]);
+
+    // Navigating to History -> Read sets clearError: true; duplicate Read filter click sets clearError: false
+    controller.go("decisions", "read");
+    controller.selectDecisionFilter("read");
+    expect(readingHistoryRequests).toEqual([true, false]);
   });
 });
 
@@ -527,6 +641,128 @@ describe("batched reading-history score buffering and sorting", () => {
     expect(
       sortReadingHistory(scored, "score_low", false).map((item) => item.id),
     ).toEqual([1, 3, 2]);
+  });
+
+  it("sorts Lowest rating ascending with unrated books last and sorts Author A–Z with title tie-breaks without triggering score-sort mode", async () => {
+    expect(isScoreReadingHistorySort("rating_low")).toBe(false);
+    expect(isScoreReadingHistorySort("author")).toBe(false);
+
+    const items = [
+      {
+        id: 1,
+        title: "Unrated Zebra",
+        author: "Octavia E. Butler",
+        rating: null as number | null,
+        read_at: "2026-04-01",
+        created_at: "2026-04-01T00:00:00Z",
+        algorithm_score: 70,
+        algorithm_explanation: [] as string[],
+        metadata_confidence: 1,
+      },
+      {
+        id: 2,
+        title: "Quarter Star",
+        author: "Becky Chambers",
+        rating: 0.25,
+        read_at: "2026-03-01",
+        created_at: "2026-03-01T00:00:00Z",
+        algorithm_score: 65,
+        algorithm_explanation: [] as string[],
+        metadata_confidence: 1,
+      },
+      {
+        id: 3,
+        title: "Unrated Alpha",
+        author: "Ann Leckie",
+        rating: 0,
+        read_at: "2026-02-01",
+        created_at: "2026-02-01T00:00:00Z",
+        algorithm_score: 60,
+        algorithm_explanation: [] as string[],
+        metadata_confidence: 1,
+      },
+      {
+        id: 4,
+        title: "Five Star",
+        author: "Becky Chambers",
+        rating: 5,
+        read_at: "2026-01-15",
+        created_at: "2026-01-15T00:00:00Z",
+        algorithm_score: 92,
+        algorithm_explanation: [] as string[],
+        metadata_confidence: 1,
+      },
+      {
+        id: 5,
+        title: "Low Tie B",
+        author: "Ursula K. Le Guin",
+        rating: 1.5,
+        read_at: "2026-01-10",
+        created_at: "2026-01-10T00:00:00Z",
+        algorithm_score: 75,
+        algorithm_explanation: [] as string[],
+        metadata_confidence: 1,
+      },
+      {
+        id: 6,
+        title: "Low Tie A",
+        author: "Amal El-Mohtar",
+        rating: 1.5,
+        read_at: "2026-01-05",
+        created_at: "2026-01-05T00:00:00Z",
+        algorithm_score: 74,
+        algorithm_explanation: [] as string[],
+        metadata_confidence: 1,
+      },
+    ];
+
+    expect(
+      sortReadingHistory(items, "rating_low").map((item) => item.id),
+    ).toEqual([2, 6, 5, 4, 3, 1]);
+
+    expect(
+      sortReadingHistory(items, "author").map((item) => item.id),
+    ).toEqual([6, 3, 4, 2, 1, 5]);
+
+    // Switching between non-score sorts (recent -> rating_low -> author) on already-scored visible items
+    // issues zero network requests even if off-screen items remain unscored.
+    let currentItems = [
+      ...items,
+      {
+        id: 99,
+        title: "Offscreen Unscored",
+        author: "Zadie Smith",
+        rating: 4,
+        read_at: "2025-01-01",
+        created_at: "2025-01-01T00:00:00Z",
+        algorithm_score: null as number | null,
+        algorithm_explanation: [] as string[],
+        metadata_confidence: null as number | null,
+      },
+    ];
+    let currentSort: "recent" | "rating_low" | "author" = "recent";
+    const fetchBatch = vi.fn(async () => ({ ok: true, status: 200, scores: [] }));
+    const controller = createReadingHistoryScoreController({
+      getItems: () => currentItems,
+      setItems: (next) => {
+        currentItems = next;
+      },
+      getContext: () => ({
+        isOpen: true,
+        ready: true,
+        sort: currentSort,
+        visibleItems: items,
+        matchingItems: currentItems,
+      }),
+      fetchBatch,
+    });
+
+    await controller.sync();
+    currentSort = "rating_low";
+    await controller.sync();
+    currentSort = "author";
+    await controller.sync();
+    expect(fetchBatch).not.toHaveBeenCalled();
   });
 
   it("keeps dated reads ahead of undated past reads under recent, oldest, and pending score sorts", () => {
@@ -871,6 +1107,42 @@ describe("action state deltas across initial, paginated, and filtered slices", (
     });
     expect(updatedExisting.readCount).toBe(11);
     expect(updatedExisting.history[0].rating).toBe(4);
+
+    const withMetadata = applyReadHistoryDelta({
+      history: [
+        {
+          id: 1,
+          title: "Dune",
+          author: "Frank Herbert",
+          additional_authors: "",
+          isbn: null as string | null,
+          rating: 5 as number | null,
+          read_at: "2026-01-01" as string | null,
+        },
+      ],
+      readCount: 1,
+      delta: {
+        id: 3,
+        candidate_id: 77,
+        title: "Good Omens",
+        author: "Terry Pratchett",
+        additional_authors: "Neil Gaiman",
+        isbn: "9780060853983",
+        rating: 4.5,
+        read_at: "2026-11-29",
+        source: "manual",
+        created_at: "2026-11-29T10:00:00Z",
+      },
+    });
+    expect(withMetadata.history[0]).toMatchObject({
+      id: 3,
+      title: "Good Omens",
+      author: "Terry Pratchett",
+      additional_authors: "Neil Gaiman",
+      isbn: "9780060853983",
+      rating: 4.5,
+      read_at: "2026-11-29",
+    });
   });
 
   it("polls catalog quality only on settings while audit is active and reloads once on completion", () => {
@@ -1380,6 +1652,27 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
     });
     expect(errorMessage).toBe("Database locked");
     expect(loadedCards).toEqual([]);
+
+    // Offline network TypeError maps to view-specific fallback copy instead of raw "Failed to fetch".
+    const offlineOutcome = await runPagedRecommendationsRequest<TrackedTestBook>({
+      query: { status: "decisions", limit: 24, offset: 0 },
+      fallbackError: "Past decisions could not be loaded.",
+      fetchFn: vi
+        .fn<typeof fetch>()
+        .mockRejectedValueOnce(new TypeError("Failed to fetch")),
+      getController: () => controller,
+      setController: (next) => {
+        controller = next;
+      },
+      setError: (next) => {
+        errorMessage = next;
+      },
+    });
+    expect(offlineOutcome).toEqual({
+      status: "error",
+      message: "Past decisions could not be loaded.",
+    });
+    expect(errorMessage).toBe("Past decisions could not be loaded.");
   });
 
   it("serializes seed_run_id, reads recommendation headers, and clears recommendation_run_id on non-recommended deltas", async () => {
@@ -1969,6 +2262,38 @@ describe("on-demand reading-history score controller and ID batching", () => {
     expect(scoreState.scoredCount).toBe(450);
     expect(requestedBatches.map((b) => b.length)).toEqual([200, 200, 200, 50]);
     expect(items.every((item) => item.algorithm_score !== null)).toBe(true);
+
+    // Offline network TypeError in fetchBatch normalizes to fallback copy instead of "Failed to fetch".
+    const offlineItems = makeReadItems(5);
+    let offlineScoreState: ReadingHistoryScoreControllerState = {
+      state: "idle",
+      error: "",
+      scoredCount: 0,
+      bufferedCount: 0,
+      attemptedIds: new Set(),
+    };
+    const offlineController = createReadingHistoryScoreController<MockReadItem>({
+      getItems: () => offlineItems,
+      setItems: () => {},
+      getContext: () => ({
+        isOpen: true,
+        ready: true,
+        sort: "recent",
+        visibleItems: offlineItems,
+        matchingItems: offlineItems,
+      }),
+      fetchBatch: async () => {
+        throw new TypeError("Failed to fetch");
+      },
+      onStateChange: (next) => {
+        offlineScoreState = next;
+      },
+    });
+    await offlineController.onHistoryLoaded(offlineItems);
+    expect(offlineScoreState.state).toBe("error");
+    expect(offlineScoreState.error).toBe(
+      "Reading history scores could not be loaded.",
+    );
   });
 
   it("reuses one continuation contract across exact-full final pages, mixed pages, zero-exposure pages, and status transitions", async () => {
@@ -2975,5 +3300,74 @@ describe("per-slice Undo recommendation_run_id restoration and cross-filter isol
     expect(undoneInFilterA.filteredDiscoverBooks[1].recommendation_run_id).toBe(
       "run-filter-scifi-2",
     );
+  });
+
+  it("filters queriedDecisionBooks insertions and queriedDecisionOffset counts by active search and genre predicates", () => {
+    const scifiQueried = Array.from({ length: 24 }, (_, idx) =>
+      scopedBook(600 + idx + 1, "rejected", 80 - idx, ["Science Fiction"]),
+    );
+    const romanceSaved = scopedBook(701, "saved", 91, ["Romance"]);
+    const scifiSaved = scopedBook(702, "saved", 92, ["Science Fiction"]);
+    const scifiMaybeLater = scopedBook(703, "maybe_later", 88, ["Science Fiction"]);
+
+    // Undoing a Romance shortlist action back to rejected while Past Decisions is filtered to Science Fiction + Passed
+    const afterNonMatchingUndo = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [],
+        serverShortlistBooks: [romanceSaved, scifiSaved],
+        serverDecisions: [...scifiQueried],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [...scifiQueried],
+        detachedBooks: new Map(),
+      },
+      [
+        { id: 701, status: "rejected" },
+        { id: 703, status: "maybe_later" },
+      ],
+      {
+        fallbackSnapshots: new Map([[703, scifiMaybeLater]]),
+        queriedDecisionApiStatus: "rejected",
+        hasLoadedQueriedDecisions: true,
+        queriedDecisionMatcher: (item) => item.genres.includes("Science Fiction"),
+      },
+    );
+
+    expect(
+      afterNonMatchingUndo.serverDecisions.some((item) => item.id === 701),
+    ).toBe(true);
+    expect(
+      afterNonMatchingUndo.queriedDecisionBooks.some((item) => item.id === 701),
+    ).toBe(false);
+    expect(
+      afterNonMatchingUndo.queriedDecisionBooks.some((item) => item.id === 703),
+    ).toBe(false);
+    expect(afterNonMatchingUndo.queriedDecisionOffset).toBe(24);
+
+    // Undoing a matching Science Fiction book into rejected inserts it and increments queriedDecisionOffset
+    const afterMatchingUndo = applyBookStatusDeltas<RunScopedBook>(
+      {
+        serverBooks: [],
+        serverShortlistBooks: afterNonMatchingUndo.serverShortlistBooks ?? [],
+        serverDecisions: afterNonMatchingUndo.serverDecisions,
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: afterNonMatchingUndo.queriedDecisionBooks,
+        detachedBooks: afterNonMatchingUndo.detachedBooks,
+      },
+      [{ id: 702, status: "rejected" }],
+      {
+        queriedDecisionApiStatus: "rejected",
+        hasLoadedQueriedDecisions: true,
+        queriedDecisionMatcher: (item) => item.genres.includes("Science Fiction"),
+      },
+    );
+
+    expect(afterMatchingUndo.queriedDecisionBooks[0]?.id).toBe(702);
+    expect(afterMatchingUndo.queriedDecisionOffset).toBe(25);
   });
 });

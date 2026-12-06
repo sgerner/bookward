@@ -95,8 +95,14 @@
         type="button"
         class="btn btn-icon btn-sm min-h-11 min-w-11 shrink-0 rounded-full preset-tonal-surface"
         aria-label="Close Remove from read dialog"
-        disabled={pending}
-        onclick={onClose}
+        aria-disabled={pending}
+        onclick={(event) => {
+          if (pending) {
+            event.preventDefault();
+            return;
+          }
+          onClose();
+        }}
       >
         <X size={17} />
       </button>
@@ -142,6 +148,7 @@
           bind:value={
             () => targetStatus,
             (next) => {
+              if (pending) return;
               if (next === "discover" || next === "shortlist") {
                 targetStatus = next;
               }
@@ -150,8 +157,7 @@
           getValue={(entry) => entry.value}
           getLabel={(entry) => entry.label}
           labelledBy="remove-read-target-label"
-          selectOnMove
-          disabled={pending}
+          selectOnMove={!pending}
           busy={pending}
           class="mt-2 grid gap-2"
         >
@@ -159,9 +165,10 @@
             <button
               type="button"
               role="radio"
-              disabled={pending}
+              aria-disabled={pending}
               aria-checked={state.checked}
               tabindex={state.tabIndex}
+              data-pending-trigger
               data-active={state.checked ? "true" : "false"}
               data-remove-read-option={entry.value}
               data-modal-initial-focus={state.checked ? "" : undefined}
@@ -170,7 +177,13 @@
                   ? "border-primary-500 bg-primary-500/12 text-surface-950-50 shadow-sm"
                   : "border-surface-300-700/60 preset-tonal-surface text-surface-900-100"
               }`}
-              onclick={state.select}
+              onclick={(event) => {
+                if (pending) {
+                  event.preventDefault();
+                  return;
+                }
+                state.select();
+              }}
             >
               <span
                 aria-hidden="true"
@@ -208,8 +221,14 @@
       <button
         type="button"
         class="btn btn-reflow min-h-11 preset-tonal-surface"
-        disabled={pending}
-        onclick={onClose}
+        aria-disabled={pending}
+        onclick={(event) => {
+          if (pending) {
+            event.preventDefault();
+            return;
+          }
+          onClose();
+        }}
       >
         Cancel
       </button>
@@ -217,9 +236,15 @@
         type="button"
         data-remove-read-submit
         class="btn btn-reflow min-h-11 preset-filled-error-500"
-        disabled={pending}
+        aria-disabled={pending}
         aria-busy={pending}
-        onclick={onConfirm}
+        onclick={(event) => {
+          if (pending) {
+            event.preventDefault();
+            return;
+          }
+          onConfirm();
+        }}
       >
         {#if pending}
           <RefreshCw size={16} class="animate-spin" /> Removing…

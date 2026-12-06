@@ -228,6 +228,11 @@ html:has([data-sticky-shell]) {
 }
 
 @layer components {
+	:where(code):not(pre code) {
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+
 	.header-reflow {
 		display: flex;
 		flex-wrap: wrap;
@@ -246,6 +251,12 @@ html:has([data-sticky-shell]) {
 		white-space: normal;
 		overflow-wrap: anywhere;
 		word-break: break-word;
+	}
+
+	.code-reflow {
+		min-width: 0;
+		white-space: normal;
+		overflow-wrap: anywhere;
 	}
 }
 
