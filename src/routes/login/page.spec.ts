@@ -93,4 +93,31 @@ describe('login page SSR', () => {
 		});
 		expect(loginRender.body).not.toContain('id="setup-display-name"');
 	});
+
+	it('renders OIDC recovery InlineAlert banner while keeping local password sign-in available', () => {
+		const recoveryMessage =
+			'The SSO callback URL must use HTTPS. Update AFTERWORD_PUBLIC_URL or set OIDC_REDIRECT_URI to an https:// URL, or sign in below with your local password.';
+		const { body } = render(LoginPage, {
+			props: {
+				data: {
+					...layoutThemeData,
+					setup_required: false,
+					local_login_enabled: true,
+					oidc_enabled: true,
+					next: '/account',
+					auto_sso: true,
+					manual_login: false,
+					error: recoveryMessage,
+					error_tone: 'error',
+					notice: ''
+				},
+				form: null
+			}
+		});
+		expect(body).toContain('role="alert"');
+		expect(body).toContain(recoveryMessage);
+		expect(body).toContain('name="username"');
+		expect(body).toContain('name="password"');
+		expect(body).toContain('Continue with single sign-on');
+	});
 });

@@ -93,6 +93,30 @@
 					message:
 						'Too many single sign-on attempts are in progress. Wait a moment before confirming again.'
 				};
+			case 'callback_https':
+				return {
+					tone: 'error',
+					message:
+						'The SSO callback URL must use HTTPS. Update AFTERWORD_PUBLIC_URL or set OIDC_REDIRECT_URI to an https:// URL before confirming with SSO.'
+				};
+			case 'issuer_https':
+				return {
+					tone: 'error',
+					message:
+						'The configured SSO issuer must use HTTPS. Update OIDC_ISSUER to an https:// URL before confirming with SSO.'
+				};
+			case 'misconfigured':
+				return {
+					tone: 'error',
+					message:
+						'Single sign-on is misconfigured on this server. Check your OIDC_* settings before confirming with SSO.'
+				};
+			case 'provider_error':
+				return {
+					tone: 'error',
+					message:
+						'The SSO provider returned an invalid discovery, token, or key response. Verify your OIDC_ISSUER and client credentials before confirming again.'
+				};
 			case 'unavailable':
 				return {
 					tone: 'error',

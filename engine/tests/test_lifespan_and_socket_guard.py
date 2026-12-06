@@ -560,13 +560,20 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
         env.pop("AFTERWORD_SECRET_KEY", None)
 
         subprocess_bootstrap = (
-            "import signal, sys, uvicorn; "
-            "sys.path.insert(0, \"tests\"); "
-            "import pytest, conftest; "
-            "_mp = pytest.MonkeyPatch(); "
-            "conftest.install_non_loopback_socket_guard(_mp); "
-            "signal.signal(signal.SIGTERM, lambda *_: None); "
-            "sys.exit(uvicorn.main())"
+            "import signal, sys, uvicorn\n"
+            "sys.path.insert(0, \"tests\")\n"
+            "import pytest, conftest\n"
+            "import afterword_engine.main as m\n"
+            "async def _noop_meta(*a, **k): return 0\n"
+            "async def _noop_reads(*a, **k): return {'matched': 0, 'updated': 0, 'remaining': 0}\n"
+            "m.refresh_missing_candidate_metadata = _noop_meta\n"
+            "m.candidate_metadata_refresh_remaining = lambda *a, **k: 0\n"
+            "m.refresh_read_work_identities = _noop_reads\n"
+            "m.refresh_read_metadata = _noop_reads\n"
+            "_mp = pytest.MonkeyPatch()\n"
+            "conftest.install_non_loopback_socket_guard(_mp)\n"
+            "signal.signal(signal.SIGTERM, lambda *_: None)\n"
+            "sys.exit(uvicorn.main())\n"
         )
         engine_dir = Path(__file__).resolve().parents[1]
         proc = subprocess.Popen(

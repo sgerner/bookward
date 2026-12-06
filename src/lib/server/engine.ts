@@ -216,7 +216,8 @@ const SAFE_EXACT_5XX_MESSAGES = new Set([
   SELF_DELETE_DEFERRED_MESSAGE,
   ADMIN_DELETE_DEFERRED_MESSAGE,
   'The configured SSO issuer must use HTTPS',
-  'The SSO callback URL must use HTTPS'
+  'The SSO callback URL must use HTTPS',
+  'Invalid OIDC maximum response size configuration'
 ]);
 
 const SAFE_INTEGRATION_502_PREFIX =
@@ -393,6 +394,7 @@ function recordResponseVerification(
     const cacheControl = response.headers.get('cache-control')?.toLowerCase() ?? '';
     const postAuthError =
       code === 'restore_fence' ||
+      Boolean(code?.startsWith('oidc_')) ||
       sanitizedMessage !== ENGINE_UNAVAILABLE_MESSAGE ||
       cacheControl.includes('private');
     recordEngineVerification(postAuthError ? 'authenticated' : 'unavailable');

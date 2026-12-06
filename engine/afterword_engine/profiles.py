@@ -771,35 +771,31 @@ def initialize_auth(display_name: str | None = None) -> None:
             if display_name is not None
             else os.getenv("AFTERWORD_AUTH_DISPLAY_NAME", settings.auth_display_name)
         )
-        if count == 0 and supplied_password:
-            # Existing Basic-auth deployments may already use a shorter
-            # password. Preserve that credential during migration; new local
-            # passwords still follow the stronger minimum.
-            clean = supplied_username.strip()
-            if not clean or len(clean) > 160 or len(supplied_password) > 1024:
-                raise ValueError("The existing Basic-auth credentials are invalid.")
-            try:
-                clean_display = validate_display_name(supplied_display_name)
-            except ValueError as exc:
-                raise ValueError("The existing Basic-auth credentials are invalid.") from exc
-            resolved_display = clean_display or clean
-            encoded = PASSWORD_HASHER.hash(supplied_password)
-            con.execute(
-                "UPDATE profiles SET display_name=? WHERE id='legacy'",
-                (resolved_display,),
-            )
-            con.execute(
-                "INSERT INTO accounts(id,profile_id,username,normalized_username,display_name,role,password_hash) "
-                "VALUES(?,?,?,?,?,'admin',?)",
-                (
-                    uuid.uuid4().hex,
-                    "legacy",
-                    clean,
-                    normalize_username(clean),
-                    resolved_display,
-                    encoded,
-                ),
-            )
+        if count == 0:
+            if supplied_password.strip():
+                # Existing Basic-auth deployments may already use a shorter
+                # password. Preserve that credential during migration; new local
+                # passwords still follow the stronger minimum.
+                clean = validate_username(supplied_username)
+                if len(supplied_password) > 1024:
+                    raise ValueError("AFTERWORD_AUTH_PASSWORD must not exceed 1024 characters.")
+                try:
+                    clean_display = validate_display_name(supplied_display_name)
+                except ValueError as exc:
+                    raise ValueError("The existing Basic-auth credentials are invalid.") from exc
+                resolved_display = clean_display or clean
+                encoded = PASSWORD_HASHER.hash(supplied_password)
+                con.execute(
+                    "UPDATE profiles SET display_name=? WHERE id='legacy'",
+                    (resolved_display,),
+                )
+                con.execute(
+                    "INSERT INTO accounts(id,profile_id,username,normalized_username,display_name,role,password_hash) "
+                    "VALUES(?,?,?,?,?,'admin',?)",
+                    (uuid.uuid4().hex, "legacy", clean, normalize_username(clean), resolved_display, encoded),
+                )
+            elif supplied_username.strip():
+                validate_username(supplied_username)
         # Older releases stored a setup-token digest here. First-admin setup
         # is now an atomic first-visitor claim, so remove any obsolete digest.
         con.execute("DELETE FROM auth_meta WHERE key='setup_token_hash'")

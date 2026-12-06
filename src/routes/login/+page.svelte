@@ -14,7 +14,11 @@
 	} from '#lib/form-errors.js';
 	import bookwardMark from '#lib/assets/bookward-mark.svg';
 
-	let { data, form: serverForm }: { data: PageData; form: ActionData } = $props();
+	type LoginPageData = Omit<PageData, 'error_tone'> & {
+		error_tone?: PageData['error_tone'];
+	};
+
+	let { data, form: serverForm }: { data: LoginPageData; form: ActionData } = $props();
 	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
 	const form = $derived(hookForm && hookForm.base === serverForm ? hookForm.state : serverForm);
 	const setHookFormError = (next: NonNullable<StructuredFormState> | null) => {
@@ -182,7 +186,13 @@
 					<h1 id="login-title" class="text-3xl font-semibold tracking-tight text-surface-950-50 sm:text-4xl">Sign in</h1>
 					<p class="mt-3 text-base leading-7 text-surface-700-300">Your Bookward profile opens automatically after you sign in.</p>
 					{#if data.notice}<p class="mt-5 rounded-xl border border-surface-300-700/60 p-3 text-sm leading-6 preset-tonal-surface" role="status">{data.notice}</p>{/if}
-					{#if data.error}<InlineAlert message={data.error} class="mt-5 border border-error-500/30 leading-6" />{/if}
+					{#if data.error}
+						<InlineAlert
+							tone={data.error_tone ?? 'error'}
+							message={data.error}
+							class={`mt-5 border ${data.error_tone === 'warning' ? 'border-warning-500/30' : 'border-error-500/30'} leading-6`}
+						/>
+					{/if}
 					<form class="mt-8 grid gap-5" method="POST" action="?/login" use:enhanceValidatedForm={loginEnhanceOptions}>
 						<input type="hidden" name="next" value={data.next} />
 						{#if loginBanner}
