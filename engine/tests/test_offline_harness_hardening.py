@@ -11,6 +11,7 @@ import sys
 
 import numpy as np
 import pytest
+from threadpoolctl import threadpool_limits
 
 ENGINE = Path(__file__).parents[1]
 SCRIPTS = ENGINE / "scripts"
@@ -1085,17 +1086,18 @@ def test_single_day_corpora_100_to_168_and_quarter_stars_complete_replays_and_pr
         )
         assert exp_eval["split"]["minimum_history"] == min_hist
 
-        _, _, ord_ratings, ord_dates, base_X, current, _, ord_runtime = ordinal.extract_features(
-            records, min_history=min_hist
-        )
-        assert ord_runtime["exact_ranker_parity"]["mismatches_at_served_precision"] == 0
-        usable = np.isfinite(current)
-        train_idx = np.flatnonzero(usable & (np.arange(len(records)) < cuts[0]))
-        ord_model = ordinal.fit_ordinal(base_X[train_idx], ord_ratings[train_idx])
-        assert ord_model["optimizer_success"] is True
-        _, exp_expected, _ = ordinal.expanding_ordinal_replay(
-            records, ord_dates, base_X, ord_ratings, usable, cuts[0], cuts[1]
-        )
+        with threadpool_limits(limits=1):
+            _, _, ord_ratings, ord_dates, base_X, current, _, ord_runtime = ordinal.extract_features(
+                records, min_history=min_hist
+            )
+            assert ord_runtime["exact_ranker_parity"]["mismatches_at_served_precision"] == 0
+            usable = np.isfinite(current)
+            train_idx = np.flatnonzero(usable & (np.arange(len(records)) < cuts[0]))
+            ord_model = ordinal.fit_ordinal(base_X[train_idx], ord_ratings[train_idx])
+            assert ord_model["optimizer_success"] is True
+            _, exp_expected, _ = ordinal.expanding_ordinal_replay(
+                records, ord_dates, base_X, ord_ratings, usable, cuts[0], cuts[1]
+            )
         assert np.isfinite(exp_expected[cuts[0]:]).all()
 
         out_dir = tmp_path / f"next5_{total_works}"
