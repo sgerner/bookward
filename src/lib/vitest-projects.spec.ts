@@ -22,11 +22,113 @@ import { buildVitestProjects, CHROMIUM_SPEC_FILES } from '../../vite.config';
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const VITEST_CLI_PATH = join(REPO_ROOT, 'node_modules/vitest/vitest.mjs');
 const EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const MIN_ROOT_DEPENDENCIES = 15;
 const SPEC_SUFFIXES = ['.spec.ts', '.spec.js', '.test.ts', '.test.js'] as const;
 const BROWSER_HARNESS_TARGETS = new Set([
 	join(REPO_ROOT, 'src/lib/test-chrome.ts'),
 	join(REPO_ROOT, 'src/lib/components/svelte-dom-test-harness.ts'),
 ]);
+
+interface RootPackageJson {
+	dependencies?: Record<string, string>;
+	devDependencies?: Record<string, string>;
+}
+
+interface PackageLockEntry {
+	version?: string;
+	dependencies?: Record<string, string>;
+	devDependencies?: Record<string, string>;
+}
+
+interface PackageLockManifest {
+	packages?: Record<string, PackageLockEntry>;
+}
+
+function validateRootDependencyPins(
+	packageJson: RootPackageJson,
+	packageLock: PackageLockManifest,
+): string[] {
+	const errors: string[] = [];
+	const dependencies = packageJson.dependencies ?? {};
+	const devDependencies = packageJson.devDependencies ?? {};
+	const allDeclaredNames = new Set([
+		...Object.keys(dependencies),
+		...Object.keys(devDependencies),
+	]);
+
+	if (allDeclaredNames.size < MIN_ROOT_DEPENDENCIES) {
+		errors.push(
+			`package.json must declare at least ${MIN_ROOT_DEPENDENCIES} root dependencies, found ${allDeclaredNames.size}`,
+		);
+	}
+
+	for (const pkgName of Object.keys(dependencies)) {
+		if (Object.hasOwn(devDependencies, pkgName)) {
+			errors.push(
+				`${pkgName} must not be declared in both dependencies and devDependencies`,
+			);
+		}
+	}
+
+	const vitestSpec = devDependencies.vitest;
+	if (typeof vitestSpec !== 'string' || vitestSpec.length === 0) {
+		errors.push('package.json devDependencies.vitest must be declared');
+	}
+
+	for (const section of ['dependencies', 'devDependencies'] as const) {
+		const declaredSection = packageJson[section] ?? {};
+		for (const [pkgName, versionSpec] of Object.entries(declaredSection)) {
+			if (typeof versionSpec !== 'string' || !EXACT_SEMVER_RE.test(versionSpec)) {
+				errors.push(
+					`${pkgName} must use an exact semver pin, got ${JSON.stringify(versionSpec)}`,
+				);
+			}
+			const lockedDeclared = packageLock.packages?.['']?.[section]?.[pkgName];
+			if (lockedDeclared !== versionSpec) {
+				errors.push(
+					`packages[""].${section}.${pkgName} (${JSON.stringify(lockedDeclared)}) must match package.json ${section}.${pkgName} (${JSON.stringify(versionSpec)})`,
+				);
+			}
+			const resolvedVersion = packageLock.packages?.[`node_modules/${pkgName}`]?.version;
+			if (resolvedVersion !== versionSpec) {
+				errors.push(
+					`packages["node_modules/${pkgName}"].version (${JSON.stringify(resolvedVersion)}) must match package.json ${section}.${pkgName} (${JSON.stringify(versionSpec)})`,
+				);
+			}
+		}
+	}
+
+	return errors;
+}
+
+function rotatePatchVersion(version: string): string {
+	const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
+	if (!match) {
+		throw new Error(`Expected semver version, got ${JSON.stringify(version)}`);
+	}
+	return `${match[1]}.${match[2]}.${Number(match[3]) + 1}`;
+}
+
+function setPinnedDependencyVersion(
+	packageJson: RootPackageJson,
+	packageLock: PackageLockManifest,
+	section: 'dependencies' | 'devDependencies',
+	pkgName: string,
+	version: string,
+): void {
+	packageJson[section] = { ...(packageJson[section] ?? {}), [pkgName]: version };
+	const packages = packageLock.packages ?? {};
+	const rootEntry = packages[''] ?? {};
+	packages[''] = {
+		...rootEntry,
+		[section]: { ...(rootEntry[section] ?? {}), [pkgName]: version },
+	};
+	packages[`node_modules/${pkgName}`] = {
+		...(packages[`node_modules/${pkgName}`] ?? {}),
+		version,
+	};
+	packageLock.packages = packages;
+}
 
 function toPosix(filePath: string): string {
 	return sep === '/' ? filePath : filePath.split(sep).join('/');
@@ -234,44 +336,200 @@ function runVitestInWorkspace(
 
 describe('Vitest project routing and dependency pinning', () => {
 	it('pins vitest and every root dependency in package.json and package-lock.json to exact semver versions', () => {
-		const packageJson = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as {
-			dependencies?: Record<string, string>;
-			devDependencies?: Record<string, string>;
-		};
+		const packageJson = JSON.parse(
+			readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'),
+		) as RootPackageJson;
 		const packageLock = JSON.parse(
 			readFileSync(join(REPO_ROOT, 'package-lock.json'), 'utf8'),
-		) as {
-			packages?: Record<
-				string,
-				{
-					version?: string;
-					dependencies?: Record<string, string>;
-					devDependencies?: Record<string, string>;
+		) as PackageLockManifest;
+
+		expect(validateRootDependencyPins(packageJson, packageLock)).toEqual([]);
+	});
+
+	it('accepts rotated exact semver and prerelease pins and rejects ranges, missing vitest, or lockfile mismatches', () => {
+		const livePackageJson = JSON.parse(
+			readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'),
+		) as RootPackageJson;
+		const livePackageLock = JSON.parse(
+			readFileSync(join(REPO_ROOT, 'package-lock.json'), 'utf8'),
+		) as PackageLockManifest;
+
+		const cloneFixture = (): {
+			packageJson: RootPackageJson;
+			packageLock: PackageLockManifest;
+		} => {
+			const dependencies = { ...(livePackageJson.dependencies ?? {}) };
+			const devDependencies = { ...(livePackageJson.devDependencies ?? {}) };
+			const packages: Record<string, PackageLockEntry> = {
+				'': {
+					dependencies: { ...(livePackageLock.packages?.['']?.dependencies ?? {}) },
+					devDependencies: {
+						...(livePackageLock.packages?.['']?.devDependencies ?? {}),
+					},
+				},
+			};
+			for (const pkgName of [...Object.keys(dependencies), ...Object.keys(devDependencies)]) {
+				const key = `node_modules/${pkgName}`;
+				const entry = livePackageLock.packages?.[key];
+				if (entry) {
+					packages[key] = { ...entry };
 				}
-			>;
+			}
+			return {
+				packageJson: { dependencies, devDependencies },
+				packageLock: { packages },
+			};
 		};
 
-		expect(packageJson.devDependencies?.vitest).toBe('5.1.2');
-		expect(packageLock.packages?.['']?.devDependencies?.vitest).toBe('5.1.2');
-		expect(packageLock.packages?.['node_modules/vitest']?.version).toBe('5.1.2');
+		const liveVitest = livePackageJson.devDependencies?.vitest ?? '';
+		const liveVite = livePackageJson.devDependencies?.vite ?? '';
+		const liveZod = livePackageJson.dependencies?.zod ?? '';
 
-		const allDeclared = {
-			...(packageJson.dependencies ?? {}),
-			...(packageJson.devDependencies ?? {}),
-		};
-		expect(Object.keys(allDeclared).length).toBeGreaterThanOrEqual(15);
+		const rotatedGroup = cloneFixture();
+		const rotatedVitest = rotatePatchVersion(liveVitest);
+		const rotatedVite = rotatePatchVersion(liveVite);
+		const rotatedZod = rotatePatchVersion(liveZod);
+		expect(rotatedVitest).not.toBe(liveVitest);
+		expect(rotatedVite).not.toBe(liveVite);
+		expect(rotatedZod).not.toBe(liveZod);
+		setPinnedDependencyVersion(
+			rotatedGroup.packageJson,
+			rotatedGroup.packageLock,
+			'devDependencies',
+			'vitest',
+			rotatedVitest,
+		);
+		setPinnedDependencyVersion(
+			rotatedGroup.packageJson,
+			rotatedGroup.packageLock,
+			'devDependencies',
+			'vite',
+			rotatedVite,
+		);
+		setPinnedDependencyVersion(
+			rotatedGroup.packageJson,
+			rotatedGroup.packageLock,
+			'dependencies',
+			'zod',
+			rotatedZod,
+		);
+		expect(
+			validateRootDependencyPins(rotatedGroup.packageJson, rotatedGroup.packageLock),
+		).toEqual([]);
 
-		for (const [pkgName, versionSpec] of Object.entries(allDeclared)) {
-			expect(
-				EXACT_SEMVER_RE.test(versionSpec),
-				`${pkgName} must use an exact semver pin, got ${JSON.stringify(versionSpec)}`,
-			).toBe(true);
-			const lockedDeclared =
-				packageLock.packages?.['']?.dependencies?.[pkgName] ??
-				packageLock.packages?.['']?.devDependencies?.[pkgName];
-			expect(lockedDeclared, `${pkgName} lockfile root spec`).toBe(versionSpec);
-			expect(packageLock.packages?.[`node_modules/${pkgName}`]?.version).toBe(versionSpec);
-		}
+		const prereleaseFixture = cloneFixture();
+		const prereleaseVitest =
+			liveVitest === '5.2.0-beta.1' ? '5.2.0-beta.2' : '5.2.0-beta.1';
+		setPinnedDependencyVersion(
+			prereleaseFixture.packageJson,
+			prereleaseFixture.packageLock,
+			'devDependencies',
+			'vitest',
+			prereleaseVitest,
+		);
+		expect(
+			validateRootDependencyPins(
+				prereleaseFixture.packageJson,
+				prereleaseFixture.packageLock,
+			),
+		).toEqual([]);
+
+		const caretFixture = cloneFixture();
+		caretFixture.packageJson.devDependencies!.vitest = `^${rotatedVitest}`;
+		caretFixture.packageLock.packages![''].devDependencies!.vitest = `^${rotatedVitest}`;
+		caretFixture.packageLock.packages!['node_modules/vitest'].version = rotatedVitest;
+		expect(
+			validateRootDependencyPins(caretFixture.packageJson, caretFixture.packageLock),
+		).toEqual([
+			`vitest must use an exact semver pin, got "^${rotatedVitest}"`,
+			`packages["node_modules/vitest"].version ("${rotatedVitest}") must match package.json devDependencies.vitest ("^${rotatedVitest}")`,
+		]);
+
+		const tildeFixture = cloneFixture();
+		tildeFixture.packageJson.devDependencies!.vite = `~${rotatedVite}`;
+		tildeFixture.packageLock.packages![''].devDependencies!.vite = `~${rotatedVite}`;
+		tildeFixture.packageLock.packages!['node_modules/vite'].version = rotatedVite;
+		expect(
+			validateRootDependencyPins(tildeFixture.packageJson, tildeFixture.packageLock),
+		).toEqual([
+			`vite must use an exact semver pin, got "~${rotatedVite}"`,
+			`packages["node_modules/vite"].version ("${rotatedVite}") must match package.json devDependencies.vite ("~${rotatedVite}")`,
+		]);
+
+		const missingVitestBelowFloor = cloneFixture();
+		delete missingVitestBelowFloor.packageJson.devDependencies!.vitest;
+		expect(
+			validateRootDependencyPins(
+				missingVitestBelowFloor.packageJson,
+				missingVitestBelowFloor.packageLock,
+			),
+		).toEqual([
+			'package.json must declare at least 15 root dependencies, found 14',
+			'package.json devDependencies.vitest must be declared',
+		]);
+
+		const missingVitestWithFloorMet = cloneFixture();
+		delete missingVitestWithFloorMet.packageJson.devDependencies!.vitest;
+		setPinnedDependencyVersion(
+			missingVitestWithFloorMet.packageJson,
+			missingVitestWithFloorMet.packageLock,
+			'devDependencies',
+			'eslint',
+			'9.0.0',
+		);
+		expect(
+			validateRootDependencyPins(
+				missingVitestWithFloorMet.packageJson,
+				missingVitestWithFloorMet.packageLock,
+			),
+		).toEqual(['package.json devDependencies.vitest must be declared']);
+
+		const misplacedVitest = cloneFixture();
+		delete misplacedVitest.packageJson.devDependencies!.vitest;
+		delete misplacedVitest.packageLock.packages![''].devDependencies!.vitest;
+		setPinnedDependencyVersion(
+			misplacedVitest.packageJson,
+			misplacedVitest.packageLock,
+			'dependencies',
+			'vitest',
+			rotatedVitest,
+		);
+		expect(
+			validateRootDependencyPins(misplacedVitest.packageJson, misplacedVitest.packageLock),
+		).toEqual(['package.json devDependencies.vitest must be declared']);
+
+		const staleLockfile = cloneFixture();
+		staleLockfile.packageJson.devDependencies!.vitest = rotatedVitest;
+		expect(
+			validateRootDependencyPins(staleLockfile.packageJson, staleLockfile.packageLock),
+		).toEqual([
+			`packages[""].devDependencies.vitest ("${liveVitest}") must match package.json devDependencies.vitest ("${rotatedVitest}")`,
+			`packages["node_modules/vitest"].version ("${liveVitest}") must match package.json devDependencies.vitest ("${rotatedVitest}")`,
+		]);
+
+		const staleResolvedVitest = cloneFixture();
+		staleResolvedVitest.packageJson.devDependencies!.vitest = rotatedVitest;
+		staleResolvedVitest.packageLock.packages![''].devDependencies!.vitest = rotatedVitest;
+		expect(
+			validateRootDependencyPins(
+				staleResolvedVitest.packageJson,
+				staleResolvedVitest.packageLock,
+			),
+		).toEqual([
+			`packages["node_modules/vitest"].version ("${liveVitest}") must match package.json devDependencies.vitest ("${rotatedVitest}")`,
+		]);
+
+		const staleSiblingNodeModules = cloneFixture();
+		staleSiblingNodeModules.packageJson.dependencies!.zod = rotatedZod;
+		staleSiblingNodeModules.packageLock.packages![''].dependencies!.zod = rotatedZod;
+		expect(
+			validateRootDependencyPins(
+				staleSiblingNodeModules.packageJson,
+				staleSiblingNodeModules.packageLock,
+			),
+		).toEqual([
+			`packages["node_modules/zod"].version ("${liveZod}") must match package.json dependencies.zod ("${rotatedZod}")`,
+		]);
 	});
 
 	it('routes every repo spec and naming-convention/exception pattern to exactly one project and keeps browser harness specs out of parallel Node projects', () => {
