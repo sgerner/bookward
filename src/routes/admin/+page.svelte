@@ -93,6 +93,30 @@
 					message:
 						'Too many single sign-on attempts are in progress. Wait a moment before confirming again.'
 				};
+			case 'callback_https':
+				return {
+					tone: 'error',
+					message:
+						'The SSO callback URL must use HTTPS. Update AFTERWORD_PUBLIC_URL or set OIDC_REDIRECT_URI to an https:// URL before confirming with SSO.'
+				};
+			case 'issuer_https':
+				return {
+					tone: 'error',
+					message:
+						'The configured SSO issuer must use HTTPS. Update OIDC_ISSUER to an https:// URL before confirming with SSO.'
+				};
+			case 'misconfigured':
+				return {
+					tone: 'error',
+					message:
+						'Single sign-on is misconfigured on this server. Check your OIDC_* settings before confirming with SSO.'
+				};
+			case 'provider_error':
+				return {
+					tone: 'error',
+					message:
+						'The SSO provider returned an invalid discovery, token, or key response. Verify your OIDC_ISSUER and client credentials before confirming again.'
+				};
 			case 'unavailable':
 				return {
 					tone: 'error',
@@ -129,12 +153,41 @@
 			(account) =>
 				form.formId === `setStatus-${account.id}` ||
 				form.formId === `unlock-${account.id}` ||
+				form.formId === `setRole-${account.id}` ||
 				(account.id !== data.current_user_id &&
 					(form.formId === `resetPassword-${account.id}` ||
 						form.formId === `deleteAccount-${account.id}`))
 		);
 		if (renderedInRow) return undefined;
 		return typeof form.message === 'string' && form.message.trim() ? form.message.trim() : undefined;
+	});
+
+	const unattachedProfiles = $derived.by(() => {
+		const byId = new Map<
+			string,
+			{
+				profile_id: string;
+				profile_display_name?: string;
+				profile_status?: string;
+				has_restore_journal?: boolean;
+				has_recovery_hold?: boolean;
+			}
+		>();
+		for (const item of data.unattached_fenced_profiles ?? []) {
+			if (!item?.profile_id) continue;
+			byId.set(item.profile_id, { ...item });
+		}
+		for (const item of data.unattached_held_profiles ?? []) {
+			if (!item?.profile_id) continue;
+			const prev = byId.get(item.profile_id);
+			byId.set(item.profile_id, {
+				...prev,
+				...item,
+				has_restore_journal: Boolean(prev?.has_restore_journal || item.has_restore_journal),
+				has_recovery_hold: Boolean(prev?.has_recovery_hold || item.has_recovery_hold)
+			});
+		}
+		return [...byId.values()];
 	});
 </script>
 
@@ -267,6 +320,17 @@
 			{@const failedCount = account.recent_failed_attempts ?? 0}
 			{@const statusFormId = `setStatus-${account.id}`}
 			{@const unlockFormId = `unlock-${account.id}`}
+			{@const roleFormId = `setRole-${account.id}`}
+			{@const nextRole = account.role === 'admin' ? 'user' : 'admin'}
+			{@const demoteConfirmTarget = hasLocalUsername ? account.username : account.display_name.trim() || 'DEMOTE'}
+			{@const roleHasError = Boolean(
+				fieldError(form, roleFormId, 'current_password') ||
+					fieldError(form, roleFormId, 'confirm_username') ||
+					formErrorBanner(form, roleFormId)
+			)}
+			{@const roleRateLimited = Boolean(
+				form && form.formId === roleFormId && 'rateLimited' in form && form.rateLimited
+			)}
 			{@const resetFormId = `resetPassword-${account.id}`}
 			{@const deleteFormId = `deleteAccount-${account.id}`}
 			{@const deleteHasError = Boolean(
@@ -285,6 +349,9 @@
 							{#if account.has_restore_journal}
 								<span class="badge text-reflow max-w-full whitespace-normal leading-tight preset-tonal-warning">Restore fenced</span>
 							{/if}
+							{#if account.has_recovery_hold}
+								<span class="badge text-reflow max-w-full whitespace-normal leading-tight preset-tonal-warning">Recovery hold</span>
+							{/if}
 							{#if lockedCount > 0}
 								<span class="badge max-w-full whitespace-normal text-left leading-tight preset-tonal-warning">
 									<span class="text-reflow">Rate-limited ({lockedCount} {lockedCount === 1 ? 'source' : 'sources'} <span aria-hidden="true">·</span> {formatWaitDuration(account.lockout_retry_after_seconds)} left)</span>
@@ -292,8 +359,13 @@
 							{/if}
 						</div>
 						<p class="text-reflow text-sm text-surface-700-300">
-							{loginLabel} <span aria-hidden="true">·</span> {account.role} <span aria-hidden="true">·</span> {account.status}{#if failedCount > 0}{' '}<span aria-hidden="true">·</span> {failedCount} recent failed sign-in attempt{failedCount === 1 ? '' : 's'}{/if}
+							{loginLabel} <span aria-hidden="true">·</span> {account.role} <span aria-hidden="true">·</span> {account.status}{#if account.profile_id}{' '}<span aria-hidden="true">·</span> Profile ID: {account.profile_id}{/if}{#if failedCount > 0}{' '}<span aria-hidden="true">·</span> {failedCount} recent failed sign-in attempt{failedCount === 1 ? '' : 's'}{/if}
 						</p>
+						{#if account.has_recovery_hold}
+							<p class="url-reflow mt-1.5 font-mono text-xs text-surface-600-400 select-all">
+								Release on host CLI: python -m afterword_engine.auth_admin release-hold {account.profile_id} --confirm
+							</p>
+						{/if}
 					</div>
 					<div class="flex min-w-0 max-w-full flex-wrap items-start gap-2">
 						<form method="POST" action="?/unlock" use:enhanceValidatedForm={adminEnhanceOptions} class="min-w-0 max-w-full">
@@ -307,6 +379,84 @@
 								Unlock
 							</button>
 						</form>
+
+						<details open={roleHasError} class="min-w-0 max-w-full">
+							<summary
+								class="btn btn-sm btn-reflow cursor-pointer {nextRole === 'admin' ? 'preset-tonal-primary' : 'preset-tonal-warning'}"
+								aria-label={nextRole === 'admin' ? `Promote ${headingLabel} to administrator` : `Demote ${headingLabel} to reader`}
+							>
+								{nextRole === 'admin' ? 'Make admin' : 'Make reader'}
+							</summary>
+							<form
+								method="POST"
+								action="?/setRole"
+								use:enhanceValidatedForm={adminEnhanceOptions}
+								class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3"
+							>
+								<ProfileField profileId={data.user?.profile_id} />
+								<input type="hidden" name="account_id" value={account.id} />
+								<input type="hidden" name="role" value={nextRole} />
+								<p class="text-reflow text-xs text-surface-700-300">
+									{#if nextRole === 'admin'}
+										Grants account management access while keeping reading history and API tokens intact.
+									{:else}
+										Removes administrator access and signs out active sessions while keeping reading history and API tokens intact.
+									{/if}
+								</p>
+								{#if data.password_enabled !== false}
+									<FormField
+										id={`role-password-${account.id}`}
+										label="Your password"
+										srLabel={`to change role for ${headingLabel}`}
+										error={fieldError(form, roleFormId, 'current_password')}
+										class="grid min-w-0 gap-1"
+										labelClass="text-reflow block text-xs font-medium text-surface-800-200"
+										errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
+									>
+										{#snippet children(field)}
+											<input {...field} class="input min-w-0 text-sm" type="password" name="current_password" autocomplete="current-password" required />
+										{/snippet}
+									</FormField>
+								{:else if recentAuthVerified}
+									<p class="text-reflow text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
+								{:else}
+									<div class="grid min-w-0 justify-items-start gap-2">
+										<p class="text-reflow text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before changing account roles.</p>
+										<a
+											class="btn btn-sm btn-reflow preset-tonal-primary"
+											href="/auth/oidc/start?intent=enroll&amp;profile_id={encodeURIComponent(data.user?.profile_id ?? '')}&amp;next=%2Fadmin"
+										>Confirm with SSO</a>
+									</div>
+								{/if}
+								{#if nextRole === 'user'}
+									<FormField
+										id={`role-confirm-${account.id}`}
+										label={hasLocalUsername ? 'Confirm username' : 'Confirm account'}
+										srLabel={`to demote ${headingLabel}`}
+										hint={`Type ${demoteConfirmTarget} to confirm.`}
+										error={fieldError(form, roleFormId, 'confirm_username')}
+										class="grid min-w-0 gap-1"
+										labelClass="text-reflow block text-xs font-medium text-surface-800-200"
+										hintClass="text-reflow text-xs leading-5 text-surface-700-300"
+										errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
+									>
+										{#snippet children(field)}
+											<input {...field} class="input min-w-0 text-sm" name="confirm_username" autocomplete="off" required />
+										{/snippet}
+									</FormField>
+								{/if}
+								{#if formErrorBanner(form, roleFormId)}
+									<p class="text-reflow rounded-xl p-2 text-xs {roleRateLimited ? 'preset-tonal-warning' : 'preset-tonal-error'}" role="alert">{formErrorBanner(form, roleFormId)}</p>
+								{/if}
+								<button
+									class="btn btn-sm btn-reflow {nextRole === 'admin' ? 'preset-filled-primary-500' : 'preset-filled-warning-500'} justify-self-start"
+									type="submit"
+									aria-label={nextRole === 'admin' ? `Confirm promoting ${headingLabel} to administrator` : `Confirm demoting ${headingLabel} to reader`}
+								>
+									{nextRole === 'admin' ? 'Promote to admin' : 'Demote to reader'}
+								</button>
+							</form>
+						</details>
 
 						{#if account.id !== data.current_user_id}
 							{@const confirmTarget = hasLocalUsername ? account.username : account.display_name.trim() || 'DELETE'}
@@ -382,6 +532,9 @@
 				{#if formErrorBanner(form, statusFormId)}
 					<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, statusFormId)}</p>
 				{/if}
+				{#if formSuccessBanner(form, roleFormId)}
+					<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, roleFormId)}</p>
+				{/if}
 				{#if account.id !== data.current_user_id}
 					{#if formSuccessBanner(form, resetFormId)}
 						<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, resetFormId)}</p>
@@ -442,16 +595,26 @@
 				{/if}
 			</article>
 		{/each}
-		{#each data.unattached_fenced_profiles ?? [] as profile}
+		{#each unattachedProfiles as profile (profile.profile_id)}
 			<article class="min-w-0 rounded-2xl border border-warning-500/40 p-5">
 				<div class="min-w-0">
 					<div class="flex min-w-0 flex-wrap items-center gap-2">
-						<h3 class="text-reflow font-semibold">Profile {profile.profile_id}</h3>
-						<span class="badge text-reflow max-w-full whitespace-normal leading-tight preset-tonal-warning">Restore fenced</span>
+						<h3 class="url-reflow font-mono font-semibold">Profile {profile.profile_id}</h3>
+						{#if profile.has_restore_journal}
+							<span class="badge text-reflow max-w-full whitespace-normal leading-tight preset-tonal-warning">Restore fenced</span>
+						{/if}
+						{#if profile.has_recovery_hold}
+							<span class="badge text-reflow max-w-full whitespace-normal leading-tight preset-tonal-warning">Recovery hold</span>
+						{/if}
 					</div>
 					<p class="text-reflow text-sm text-surface-700-300">
-						Unattached profile <span aria-hidden="true">·</span> {profile.profile_status || 'disabled'}
+						Unattached profile <span aria-hidden="true">·</span> {profile.profile_status || (profile.has_recovery_hold && !profile.has_restore_journal ? 'unattached' : 'disabled')}
 					</p>
+					{#if profile.has_recovery_hold}
+						<p class="url-reflow mt-1.5 font-mono text-xs text-surface-600-400 select-all">
+							Release on host CLI: python -m afterword_engine.auth_admin release-hold {profile.profile_id} --confirm
+						</p>
+					{/if}
 				</div>
 			</article>
 		{/each}
@@ -482,6 +645,8 @@
 			<p class="text-reflow mt-3 text-sm text-surface-700-300">
 				{#if backup.recovery_hold}
 					Scheduled identity-registry snapshots and retention pruning are paused to protect existing snapshots.
+				{:else if backup.retention_paused}
+					{backup.enabled ? `Scheduled every ${backup.interval_hours} hours` : 'Scheduled backups are off'} <span aria-hidden="true">·</span> Retention pruning paused.
 				{:else}
 					{backup.enabled ? `Scheduled every ${backup.interval_hours} hours.` : 'Scheduled backups are off.'}
 				{/if}
@@ -500,6 +665,13 @@
 							Bookward could not read recovery-hold status from the account registry, so scheduled identity snapshots and retention pruning are paused to protect existing snapshots until registry access recovers.
 						</p>
 					{/if}
+				</div>
+			{:else if backup.retention_paused}
+				<div class="mt-4 min-w-0 border-l-2 border-warning-500 preset-tonal-warning p-4 text-sm leading-6" role="status">
+					<p class="text-reflow font-semibold">Retention pruning paused while profile recovery holds are active</p>
+					<p class="text-reflow mt-1">
+						{backup.enabled ? `Scheduled ${backup.interval_hours}-hour registry backups and manual snapshots` : 'Manual registry snapshots'} continue normally, while older snapshots in <code class="code-reflow url-reflow">auth-registry</code> stay retained until a host operator releases all profile holds via <code class="code-reflow url-reflow">afterword_engine.auth_admin release-hold &lt;profile-id&gt; --confirm</code>.
+					</p>
 				</div>
 			{/if}
 			{#if backup.last_success_at}

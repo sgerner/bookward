@@ -1260,3 +1260,324 @@ def test_fenced_restore_across_key_migration_recovers_and_unfences_cleanly(
     # Dedicated auth_registry.secret.key remained completely untouched across all fenced restores.
     assert reg_path.read_bytes() == dedicated_registry_bytes
     assert auth_registry_key() == root_key
+
+
+def test_restore_tolerates_known_unreadable_secrets_across_7_retained_snapshots_and_rejects_mismatched_keys(
+    isolated_env, monkeypatch
+):
+    reader_pw = f"reader-pw-{uuid.uuid4().hex}"  # ggignore
+    reader = profiles.create_account("reader-unreadable", reader_pw)
+    profiles.update_password(reader["id"], reader_pw)
+    pid = reader["profile_id"]
+
+    stale_key = Fernet.generate_key()
+    stale_nyt = _fernet_token(stale_key, "stale-nyt-val")
+    stale_lt = _fernet_token(stale_key, "stale-lt-val")
+
+    with profile_scope(pid):
+        initialize(seed_demo=False)
+        monkeypatch.setattr(settings, "backup_retention_count", 7)
+        # Seed ONLY unreadable secrets first (no readable secrets!) and take 4 snapshots,
+        # then add a readable secret and take 3 more snapshots (7 total retained snapshots).
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES('nyt_api_key',?,1),"
+                "('association_librarything_api_key',?,1),"
+                "('association_librarything_enabled','1',0) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret",
+                (stale_nyt, stale_lt),
+            )
+        only_unreadable_snaps = [
+            backups.create_backup(trigger="scheduled" if idx % 2 == 0 else "manual")
+            for idx in range(4)
+        ]
+
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES('librarr_api_key',?,1) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret",
+                (seal("live-librarr-val"),),
+            )
+        mixed_snaps = [
+            backups.create_backup(trigger="scheduled" if idx % 2 == 0 else "manual")
+            for idx in range(3)
+        ]
+        all_snaps = [*only_unreadable_snaps, *mixed_snaps]
+        assert len(backups.list_backups()) == 7
+        for item in backups.list_backups():
+            assert item["unreadable_secrets_count"] == 2
+
+    # 1. Generated-key mode: restoring both unreadable-only and mixed snapshots returns HTTP 200,
+    # while a tampered .secret.key sidecar is rejected with HTTP 400 without touching live DB/key.
+    with TestClient(app) as client:
+        headers = _login_headers(client, "reader-unreadable", reader_pw)
+        resp_only = client.post(
+            f"/api/backups/{only_unreadable_snaps[0]['id']}/restore", headers=headers
+        )
+        assert resp_only.status_code == 200
+        overview_only = client.get("/api/overview", headers=headers)
+        assert overview_only.status_code == 200
+        assert overview_only.json()["settings"]["unreadable_secrets"] == [
+            "association_librarything_api_key",
+            "nyt_api_key",
+        ]
+
+        resp_mixed = client.post(
+            f"/api/backups/{mixed_snaps[-1]['id']}/restore", headers=headers
+        )
+        assert resp_mixed.status_code == 200
+        overview_mixed = client.get("/api/overview", headers=headers)
+        assert overview_mixed.status_code == 200
+        assert overview_mixed.json()["settings"]["librarr_api_key_set"] is True
+        assert overview_mixed.json()["settings"]["unreadable_secrets"] == [
+            "association_librarything_api_key",
+            "nyt_api_key",
+        ]
+
+        # Tamper with one snapshot's .secret.key sidecar -> HTTP 400 and live DB/key stay intact.
+        with profile_scope(pid):
+            bdir = backups.backup_directory()
+            tampered_id = only_unreadable_snaps[1]["id"]
+            sidecar = bdir / f"{tampered_id}.secret.key"
+            original_sidecar_bytes = sidecar.read_bytes()
+            live_key_before = installation_key_path().read_bytes()
+            sidecar.write_bytes(Fernet.generate_key())
+            sidecar.chmod(0o600)
+
+        tampered_resp = client.post(
+            f"/api/backups/{tampered_id}/restore", headers=headers
+        )
+        assert tampered_resp.status_code == 400
+        with profile_scope(pid):
+            assert installation_key_path().read_bytes() == live_key_before
+            assert private_settings()["librarr_api_key"] == "live-librarr-val"
+            sidecar.write_bytes(original_sidecar_bytes)
+            sidecar.chmod(0o600)
+
+            # Also verify an unexpected unreadable row NOT listed in manifest is rejected.
+            extra_unreadable_snap = backups.create_backup()
+            extra_sqlite = bdir / f"{extra_unreadable_snap['id']}.sqlite3"
+            con = sqlite3.connect(extra_sqlite)
+            try:
+                con.execute(
+                    "INSERT INTO settings(key,value,secret) VALUES('embedding_api_key',?,1) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1",
+                    (_fernet_token(Fernet.generate_key(), "unexpected-corrupt-row"),),
+                )
+                con.commit()
+            finally:
+                con.close()
+        unexpected_resp = client.post(
+            f"/api/backups/{extra_unreadable_snap['id']}/restore", headers=headers
+        )
+        assert unexpected_resp.status_code == 400
+        with profile_scope(pid):
+            for suffix in (".sqlite3", ".secret.key", ".manifest.json"):
+                (bdir / f"{extra_unreadable_snap['id']}{suffix}").unlink(
+                    missing_ok=True
+                )
+
+    # 2. Configured-key mode (AFTERWORD_SECRET_KEY): sidecar-less snapshot with unreadable rows
+    # restores with HTTP 200 under matching key, and fails with HTTP 400 under wrong key!
+    configured_root = Fernet.generate_key()
+    monkeypatch.setenv("AFTERWORD_SECRET_KEY", configured_root.decode("ascii"))
+    with profile_scope(pid):
+        migrate_profile_secrets()
+        configured_snap = backups.create_backup()
+        assert not (
+            backups.backup_directory() / f"{configured_snap['id']}.secret.key"
+        ).exists()
+
+    with TestClient(app) as client:
+        headers = _login_headers(client, "reader-unreadable", reader_pw)
+        ok_cfg = client.post(
+            f"/api/backups/{configured_snap['id']}/restore", headers=headers
+        )
+        assert ok_cfg.status_code == 200
+
+    # Wrong AFTERWORD_SECRET_KEY (keep dedicated auth registry key readable so login works)
+    auth_registry_key_path().write_bytes(configured_root)
+    auth_registry_key_path().chmod(0o600)
+    clear_auth_registry_key_cache()
+    wrong_root = Fernet.generate_key()
+    monkeypatch.setenv("AFTERWORD_SECRET_KEY", wrong_root.decode("ascii"))
+    with profile_scope(pid):
+        # Simulate configured_snap belonging to a different external AFTERWORD_SECRET_KEY
+        other_hkdf = derive_profile_key(Fernet.generate_key(), pid)
+        other_snap_path = backups.backup_directory() / f"{configured_snap['id']}.sqlite3"
+        snapshot_manifests.write_snapshot_manifest(
+            other_snap_path,
+            trigger="manual",
+            created_at=configured_snap["created_at"],
+            counts={"reads_count": 0, "shortlist_count": 0, "sources_count": 0},
+            unreadable_secrets=["association_librarything_api_key", "nyt_api_key"],
+            key_check=snapshot_manifests.create_snapshot_key_check(other_hkdf),
+        )
+    with pytest.raises(backups.BackupError, match="encryption key"):
+        with profile_scope(pid):
+            backups.restore_backup(configured_snap["id"])
+
+
+def test_manifestless_unreadable_only_snapshot_requires_matching_live_installation_key(
+    isolated_env, monkeypatch
+):
+    reader_pw = f"manifestless-pw-{uuid.uuid4().hex}"  # ggignore
+    reader = profiles.create_account("reader-manifestless", reader_pw)
+    pid = reader["profile_id"]
+    stale_cipher_token = _fernet_token(Fernet.generate_key(), "only-unreadable-row")
+
+    with profile_scope(pid):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES('nyt_api_key',?,1) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret",
+                (stale_cipher_token,),
+            )
+        snap = backups.create_backup()
+        bdir = backups.backup_directory()
+        sqlite_path = bdir / f"{snap['id']}.sqlite3"
+        sidecar_path = bdir / f"{snap['id']}.secret.key"
+        manifest_path = bdir / f"{snap['id']}.manifest.json"
+        # Remove manifest to simulate an older pre-manifest snapshot with 0 readable encrypted rows.
+        manifest_path.unlink()
+
+        # Sidecar matches live installation_key_path() -> allowed when allow_unreadable=True.
+        secret_migration.validate_snapshot_secrets(
+            sqlite_path, sidecar_path, allow_unreadable=True
+        )
+
+        # Mismatched sidecar -> rejected even with allow_unreadable=True!
+        wrong_sidecar = bdir / "wrong.secret.key"
+        wrong_sidecar.write_bytes(Fernet.generate_key())
+        wrong_sidecar.chmod(0o600)
+        with pytest.raises(secret_migration.SnapshotSecretError):
+            secret_migration.validate_snapshot_secrets(
+                sqlite_path, wrong_sidecar, allow_unreadable=True
+            )
+
+        # Configured-key mode (sidecar=None) with 0 readable rows and no manifest key_check -> rejected!
+        monkeypatch.setenv("AFTERWORD_SECRET_KEY", Fernet.generate_key().decode("ascii"))
+        with pytest.raises(secret_migration.SnapshotSecretError):
+            secret_migration.validate_snapshot_secrets(
+                sqlite_path, None, allow_unreadable=True
+            )
+
+
+def test_inline_rollback_and_clear_journal_recover_generated_key_with_unreadable_secrets(
+    isolated_env, monkeypatch
+):
+    from afterword_engine import auth_admin
+
+    op_pw = f"op-pw-{uuid.uuid4().hex}"  # ggignore
+    op_user = profiles.create_account("reader-rollback", op_pw)
+    profiles.update_password(op_user["id"], op_pw)
+    pid = op_user["profile_id"]
+    stale_nyt = _fernet_token(Fernet.generate_key(), "stale-unreadable-nyt")
+
+    with profile_scope(pid):
+        initialize(seed_demo=False)
+        key_path = installation_key_path()
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES('nyt_api_key',?,1),"
+                "('librarr_api_key',?,1) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=excluded.secret",
+                (stale_nyt, seal("v1-librarr")),
+            )
+        snap_v1 = backups.create_backup()
+
+        # Rotate live generated key & readable secret so restoring snap_v1 swaps key files.
+        live_v2_key = Fernet.generate_key()
+        key_path.write_bytes(live_v2_key)
+        key_path.chmod(0o600)
+        with transaction() as con:
+            con.execute(
+                "UPDATE settings SET value=? WHERE key='librarr_api_key'",
+                (seal("v2-live-librarr"),),
+            )
+
+        # 1. Simulate a crash inside _replace_live_database during restore_backup:
+        # inline rollback must tolerate stale_nyt in safety_backup and restore live_v2_key!
+        real_replace = backups._replace_live_database
+        fail_once = {"armed": True}
+
+        def crash_first_replace(*args, **kwargs):
+            if fail_once["armed"]:
+                fail_once["armed"] = False
+                raise OSError("simulated mid-swap disk error")
+            return real_replace(*args, **kwargs)
+
+        monkeypatch.setattr(backups, "_replace_live_database", crash_first_replace)
+        with pytest.raises(backups.BackupError):
+            backups.restore_backup(snap_v1["id"])
+        monkeypatch.setattr(backups, "_replace_live_database", real_replace)
+
+        assert not backups.has_restore_journal()
+        assert key_path.read_bytes().strip() == live_v2_key
+        assert private_settings()["librarr_api_key"] == "v2-live-librarr"
+
+    with TestClient(app) as client:
+        headers = _login_headers(client, "reader-rollback", op_pw)
+        overview = client.get("/api/overview", headers=headers)
+        assert overview.status_code == 200
+        assert overview.json()["settings"]["librarr_api_key_set"] is True
+        assert overview.json()["settings"]["unreadable_secrets"] == ["nyt_api_key"]
+
+    # 2. Simulate an unrecoverable journal in generated-key mode where crash happened
+    # AFTER key swap (key_path overwritten with snap_v1's key) and BEFORE DB swap:
+    # .bookward-restore-in-progress.json.key holds live_v2_key (decrypts 1 live secret vs 0).
+    with profile_scope(pid):
+        journal = backups._restore_journal_path()
+        jkey = backups._restore_journal_key_path(journal)
+        journal.write_text(
+            json.dumps(
+                {
+                    "safety_backup": "bookward-20261130T000000Z-missing0",
+                    "selected_backup": snap_v1["id"],
+                    "had_key_file": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        journal.chmod(0o600)
+        jkey.write_bytes(live_v2_key)
+        jkey.chmod(0o600)
+        # Overwrite live key_path with snap_v1's key (simulating crash right after key swap)
+        snap_v1_key = (
+            backups.backup_directory() / f"{snap_v1['id']}.secret.key"
+        ).read_bytes()
+        key_path.write_bytes(snap_v1_key)
+
+    auth_admin.main(["clear-journal", pid, "--confirm"])
+
+    with profile_scope(pid):
+        assert not backups.has_restore_journal()
+        assert not jkey.exists()
+        assert key_path.read_bytes().strip() == live_v2_key
+        assert os.stat(key_path).st_mode & 0o777 == 0o600
+        assert private_settings()["librarr_api_key"] == "v2-live-librarr"
+        assert backups.recovery_hold_active() is True
+
+        # 3. Conversely, if crash happened AFTER both key swap and DB swap (so live key_path
+        # already decrypts more live secrets than the old journal key), clear-journal keeps live key!
+        journal.write_text(
+            json.dumps(
+                {
+                    "safety_backup": "bookward-20261130T010000Z-missing1",
+                    "selected_backup": snap_v1["id"],
+                    "had_key_file": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        journal.chmod(0o600)
+        jkey.write_bytes(Fernet.generate_key())
+        jkey.chmod(0o600)
+
+    auth_admin.main(["clear-journal", pid, "--confirm"])
+    with profile_scope(pid):
+        assert not backups.has_restore_journal()
+        assert not jkey.exists()
+        assert key_path.read_bytes().strip() == live_v2_key
+        assert private_settings()["librarr_api_key"] == "v2-live-librarr"

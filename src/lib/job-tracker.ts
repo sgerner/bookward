@@ -227,6 +227,7 @@ export type SettledJobRecord = {
 	sourceId: number | null;
 	announceCompletion: boolean;
 	trackedSeq?: number;
+	chainedFollowup?: boolean;
 	result: Record<string, unknown> | null;
 	error: string | null;
 };
@@ -239,6 +240,7 @@ type TrackedJobEntry = {
 	announceCompletion: boolean;
 	trackedSeq: number;
 	followupDepth: number;
+	batchDepth: number;
 	consecutivePollErrors: number;
 	inFlight: boolean;
 	abortController: AbortController | null;
@@ -325,8 +327,12 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 	if (!job.announceCompletion) return null;
 	const kind = job.kind;
 	const result = job.result;
+	const hasChainedFollowup =
+		job.chainedFollowup ??
+		(isUuidJobId(result?.followup_job_id) && result.followup_job_id.trim() !== job.id);
 
 	if (kind === 'sync' || job.actionKey === 'sync') {
+		if (hasChainedFollowup) return null;
 		const errors = Array.isArray(result?.errors) ? result.errors : [];
 		if (errors.length > 0) {
 			return `Sources refreshed with ${errors.length} source${errors.length === 1 ? '' : 's'} needing attention.`;
@@ -334,7 +340,11 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 		return 'Sources scanned and recommendations refreshed.';
 	}
 	if (kind === 'rebuild_embeddings' || job.actionKey === 'rebuild-embeddings') {
+		if (result?.skipped || hasChainedFollowup) return null;
 		return 'Embeddings rebuilt and recommendations refreshed.';
+	}
+	if (job.actionKey === 'csv-import' || job.actionKey === 'goodreads-csv') {
+		return 'Recommendations refreshed.';
 	}
 	if (kind.startsWith('digest:test:') || job.actionKey.startsWith('digest-test-')) {
 		const channel = kind.startsWith('digest:test:')
@@ -366,9 +376,16 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 		if (result?.duplicate) return 'Digest delivery was already sent.';
 		return 'Digest delivery sent.';
 	}
-	if (kind === 'candidate_quality' || job.actionKey.startsWith('catalog-audit-')) {
+	if (
+		kind === 'candidate_quality' ||
+		kind === 'candidate_quality_recovery' ||
+		job.actionKey.startsWith('catalog-audit-')
+	) {
+		if (result?.skipped || Boolean(result?.followup_deferred)) {
+			return null;
+		}
 		const remaining = typeof result?.remaining === 'number' ? result.remaining : null;
-		if (remaining !== null && remaining > 0) return null;
+		if ((remaining !== null && remaining > 0) || hasChainedFollowup) return null;
 		return 'Catalog audit complete and recommendations queued for refresh.';
 	}
 	return null;
@@ -377,7 +394,12 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 export function formatFailedJobNotice(job: SettledJobRecord): string {
 	const cleaned = job.error?.trim();
 	if (cleaned) return cleaned;
-	if (job.kind === 'sync' || job.actionKey === 'sync') {
+	if (
+		job.kind === 'sync' ||
+		job.actionKey === 'sync' ||
+		job.actionKey === 'csv-import' ||
+		job.actionKey === 'goodreads-csv'
+	) {
 		return 'Recommendation refresh failed.';
 	}
 	if (job.kind === 'rebuild_embeddings' || job.actionKey === 'rebuild-embeddings') {
@@ -386,7 +408,11 @@ export function formatFailedJobNotice(job: SettledJobRecord): string {
 	if (job.kind.startsWith('source:') || job.sourceId !== null) {
 		return 'Source scan failed.';
 	}
-	if (job.kind === 'candidate_quality' || job.actionKey.startsWith('catalog-audit-')) {
+	if (
+		job.kind === 'candidate_quality' ||
+		job.kind === 'candidate_quality_recovery' ||
+		job.actionKey.startsWith('catalog-audit-')
+	) {
 		return 'Catalog audit failed.';
 	}
 	if (
@@ -401,6 +427,8 @@ export function formatFailedJobNotice(job: SettledJobRecord): string {
 
 function isScoreActionKey(actionKey: string): boolean {
 	return (
+		actionKey === 'csv-import' ||
+		actionKey === 'goodreads-csv' ||
 		actionKey === 'history-rating' ||
 		actionKey === 'history-date' ||
 		actionKey === 'history-delete' ||
@@ -540,7 +568,8 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 				entry.kind === 'score' ||
 				entry.kind === 'metadata' ||
 				entry.kind === 'goodreads_rss' ||
-				entry.kind.startsWith('association:')
+				entry.kind.startsWith('association:') ||
+				(!entry.kind && isScoreActionKey(entry.actionKey))
 			) {
 				scoringActive = true;
 			}
@@ -598,14 +627,15 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 	function registerSingleJob(
 		rawId: string,
 		input: Omit<TrackJobInput, 'jobIds'>,
-		followupDepth = 0
+		followupDepth = 0,
+		batchDepth = 0
 	): boolean {
 		const trimmed = rawId.trim();
 		if (!isUuidJobId(trimmed)) return false;
-		if ((followupDepth > 0 || input.skipIfSettled) && settledIds.has(trimmed)) {
+		if ((followupDepth > 0 || batchDepth > 0 || input.skipIfSettled) && settledIds.has(trimmed)) {
 			return false;
 		}
-		if (followupDepth === 0 && !input.skipIfSettled) {
+		if (followupDepth === 0 && batchDepth === 0 && !input.skipIfSettled) {
 			settledIds.delete(trimmed);
 		}
 		const incomingSeq = input.trackedSeq ?? 0;
@@ -617,13 +647,16 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 				existing.actionKey === 'form';
 			if (input.announceCompletion) existing.announceCompletion = true;
 			if (incomingSeq > existing.trackedSeq) existing.trackedSeq = incomingSeq;
+			if (followupDepth > existing.followupDepth) existing.followupDepth = followupDepth;
 			if (
 				input.actionKey &&
 				input.actionKey !== 'passive' &&
 				input.actionKey !== 'form' &&
 				(hadGenericActionKey ||
 					input.actionKey === 'sync' ||
-					input.actionKey === 'rebuild-embeddings')
+					input.actionKey === 'rebuild-embeddings' ||
+					input.actionKey === 'csv-import' ||
+					input.actionKey === 'goodreads-csv')
 			) {
 				existing.actionKey = input.actionKey;
 			}
@@ -657,6 +690,7 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 			announceCompletion: Boolean(input.announceCompletion),
 			trackedSeq: incomingSeq,
 			followupDepth,
+			batchDepth,
 			consecutivePollErrors: 0,
 			inFlight: false,
 			abortController: null
@@ -801,15 +835,17 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 
 					completed.push(settled);
 
+					let chainedFollowup = false;
 					if (result) {
 						const rawBatchFollowup = result.followup_job_id;
 						if (
 							isUuidJobId(rawBatchFollowup) &&
 							rawBatchFollowup.trim() !== entry.id &&
-							entry.followupDepth < MAX_BATCH_FOLLOWUP_DEPTH
+							entry.batchDepth < MAX_BATCH_FOLLOWUP_DEPTH
 						) {
-							registerSingleJob(
-								rawBatchFollowup,
+							const followupId = rawBatchFollowup.trim();
+							const wasAdded = registerSingleJob(
+								followupId,
 								{
 									actionKey: entry.actionKey,
 									kindHint: entry.kind || undefined,
@@ -817,31 +853,46 @@ export function createJobTracker(options: CreateJobTrackerOptions = {}) {
 									announceCompletion: entry.announceCompletion,
 									trackedSeq: entry.trackedSeq
 								},
-								entry.followupDepth + 1
+								entry.followupDepth,
+								entry.batchDepth + 1
 							);
+							chainedFollowup = wasAdded || jobs.has(followupId);
 						}
 
 						if (entry.followupDepth < MAX_FOLLOWUP_DEPTH) {
-							for (const followupKey of ['score_job_id', 'job_id'] as const) {
+							for (const followupKey of [
+								'quality_job_id',
+								'metadata_job_id',
+								'score_job_id',
+								'job_id'
+							] as const) {
 								const followupId = result[followupKey];
 								if (isUuidJobId(followupId) && followupId.trim() !== entry.id) {
+									const kindHint =
+										followupKey === 'quality_job_id'
+											? 'candidate_quality_recovery'
+											: followupKey === 'metadata_job_id'
+												? 'metadata'
+												: followupKey === 'score_job_id' || entry.kind === 'goodreads_rss'
+													? 'score'
+													: undefined;
 									registerSingleJob(
 										followupId,
 										{
 											actionKey: entry.actionKey,
-											kindHint:
-												followupKey === 'score_job_id' || entry.kind === 'goodreads_rss'
-													? 'score'
-													: undefined,
+											kindHint,
+											sourceId: null,
 											announceCompletion: false,
 											trackedSeq: entry.trackedSeq
 										},
-										entry.followupDepth + 1
+										entry.followupDepth + 1,
+										0
 									);
 								}
 							}
 						}
 					}
+					settled.chainedFollowup = chainedFollowup;
 				} catch {
 					if (
 						destroyed ||
@@ -1141,6 +1192,20 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 		return trackedSeq >= minSeq;
 	}
 
+	function applySettledSources(
+		rawSources: unknown,
+		seq: number,
+		skipSourceId: number | null = null
+	): void {
+		if (!Array.isArray(rawSources)) return;
+		for (const rawSource of rawSources) {
+			const upserted = toSettledSourceRecord(rawSource);
+			if (upserted && upserted.id !== skipSourceId && isSourceFresh(upserted.id, seq)) {
+				options.applyDelta({ sourceUpsert: upserted });
+			}
+		}
+	}
+
 	function recordAction(
 		actionKey: string,
 		meta: { sourceId?: number | null } = {}
@@ -1276,6 +1341,7 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			}
 
 			if (kind === 'candidate_quality' || kind === 'candidate_quality_recovery') {
+				applySettledSources(result?.sources, seq);
 				if (seq >= catalogQualitySeq) {
 					if (result?.quality_summary) {
 						options.applyDelta({
@@ -1309,8 +1375,13 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			}
 
 			if (kind === 'metadata') {
+				applySettledSources(result?.sources, seq);
 				const updatedCount = typeof result?.metadata === 'number' ? result.metadata : 0;
-				if (!isUuidJobId(result?.score_job_id) && updatedCount > 0) {
+				if (
+					!isUuidJobId(result?.followup_job_id) &&
+					!isUuidJobId(result?.score_job_id) &&
+					updatedCount > 0
+				) {
 					needsDiscoverRefresh = true;
 				}
 				continue;
@@ -1335,10 +1406,12 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 					job.sourceId ??
 					parseSourceJobKind(kind) ??
 					(typeof result?.source_id === 'number' ? result.source_id : null);
+				let appliedPrimary = false;
 				if (sourceId !== null && isSourceFresh(sourceId, seq)) {
 					const upserted = toSettledSourceRecord(result?.source);
 					if (upserted) {
 						options.applyDelta({ sourceUpsert: upserted });
+						appliedPrimary = true;
 					} else if (!result?.skipped && typeof result?.collected === 'number') {
 						options.applyDelta({
 							sourcePatch: {
@@ -1346,8 +1419,10 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 								last_status: result.collected > 0 ? `ok:${result.collected}` : 'empty:0'
 							}
 						});
+						appliedPrimary = true;
 					}
 				}
+				applySettledSources(result?.sources, seq, appliedPrimary ? sourceId : null);
 				if (!isUuidJobId(result?.score_job_id)) {
 					const changed =
 						didSourceJobChangeCandidates(result) ||
@@ -1365,14 +1440,7 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			}
 
 			if (kind === 'sync' || kind === 'sync_due') {
-				if (Array.isArray(result?.sources)) {
-					for (const rawSource of result.sources) {
-						const upserted = toSettledSourceRecord(rawSource);
-						if (upserted && isSourceFresh(upserted.id, seq)) {
-							options.applyDelta({ sourceUpsert: upserted });
-						}
-					}
-				}
+				applySettledSources(result?.sources, seq);
 				if (result?.skipped !== 'not_due' && result?.skipped !== 'all_sources_failed') {
 					needsDiscoverRefresh = true;
 					resetsPagination = true;
@@ -1390,6 +1458,9 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			}
 
 			if (kind === 'score' || kind === 'rebuild_embeddings') {
+				if (result?.skipped) {
+					continue;
+				}
 				if (kind === 'score' && seq > 0 && seq < latestFlushedScoreSeq) {
 					continue;
 				}
@@ -1472,13 +1543,8 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 				}
 			}
 
-			if ((kind === 'sync' || kind === 'sync_due') && Array.isArray(result?.sources)) {
-				for (const rawSource of result.sources) {
-					const upserted = toSettledSourceRecord(rawSource);
-					if (upserted && isSourceFresh(upserted.id, seq)) {
-						options.applyDelta({ sourceUpsert: upserted });
-					}
-				}
+			if (kind === 'sync' || kind === 'sync_due') {
+				applySettledSources(result?.sources, seq);
 			}
 
 			// If initial SSR load reported preparation active and the background job failed,

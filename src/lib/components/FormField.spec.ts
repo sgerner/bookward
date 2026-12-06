@@ -117,4 +117,53 @@ describe('FormField', () => {
 		expect(html).toContain('aria-invalid="true"');
 		expect(html).not.toContain('id="login-username-error"');
 	});
+
+	it('renders optional labelMeta beside the label without nesting meta text inside <label> and supports explicit errorRole', () => {
+		const { body: html } = render(FormField, {
+			props: {
+				id: 'mark-read-date',
+				label: 'Completion date',
+				labelMeta: 'Optional',
+				hint: 'Enter YYYY, YYYY-MM, or YYYY-MM-DD. Future dates are not allowed.',
+				error: 'Completion date cannot be in the future.',
+				errorRole: 'alert',
+				children: inputSnippet('type="text" name="read_at"')
+			}
+		});
+		const ast = parse(html, { modern: true });
+		const labels = findElements(ast.fragment.nodes, 'label');
+
+		expect(labels).toHaveLength(1);
+		expect(collectText(labels[0]!.fragment.nodes)).toBe('Completion date');
+		expect(html).toContain('<span class="text-xs text-surface-600-400">Optional</span>');
+		expect(html).toContain('aria-describedby="mark-read-date-error mark-read-date-hint"');
+		expect(html).toContain('aria-invalid="true"');
+		expect(html).toContain(
+			'<p id="mark-read-date-error" class="text-xs font-medium leading-5 text-error-600-400" role="alert">Completion date cannot be in the future.</p>'
+		);
+	});
+
+	it('omits duplicate sibling label when label is null so composite full-height label wrappers keep hints and errors outside <label>', () => {
+		const { body: html } = render(FormField, {
+			props: {
+				id: 'librarr-search-query',
+				hint: 'Enter at least two characters to search by title or author.',
+				error: 'Enter at least two characters.',
+				errorRole: 'alert',
+				children: createRawSnippet<[FormFieldControlAttrs]>((getAttrs) => ({
+					render: () => {
+						const attrs = getAttrs();
+						return `<label for="${attrs.id}" class="input min-h-12"><span class="sr-only">Search Librarr</span><input id="${attrs.id}" class="input-ghost" aria-describedby="${attrs['aria-describedby'] ?? ''}" aria-invalid="${attrs['aria-invalid'] ?? ''}" /></label>`;
+					}
+				}))
+			}
+		});
+		const ast = parse(html, { modern: true });
+		const labels = findElements(ast.fragment.nodes, 'label');
+
+		expect(labels).toHaveLength(1);
+		expect(collectText(labels[0]!.fragment.nodes)).toBe('Search Librarr');
+		expect(html).toContain('aria-describedby="librarr-search-query-error librarr-search-query-hint"');
+		expect(html).toContain('role="alert"');
+	});
 });

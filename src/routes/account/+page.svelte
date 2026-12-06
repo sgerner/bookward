@@ -182,7 +182,110 @@
 	{:else if data.enrollConfirmed}
 		<p class="text-reflow mt-5 rounded-xl p-4 text-sm preset-tonal-success" role="status">Single sign-on confirmed for the next 10 minutes.</p>
 	{/if}
-	<section class="mt-8 min-w-0 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-password-heading">
+	{#if !data.forcePasswordChange}
+	<section class="mt-8 min-w-0 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-profile-heading">
+		<h2 id="account-profile-heading" class="text-reflow text-xl font-semibold">Profile</h2>
+		<p class="text-reflow mt-1 text-sm text-surface-700-300">
+			Shown in menus and account settings. Leave blank to display {hasLocalUsername ? `your username (${data.user.username})` : 'SSO user'}.
+		</p>
+		{#if formSuccessBanner(form, 'updateProfile')}
+			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'updateProfile')}</p>
+		{/if}
+		{#if formErrorBanner(form, 'updateProfile')}
+			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, 'updateProfile')}</p>
+		{/if}
+		<form method="POST" action="?/updateProfile" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid min-w-0 gap-4">
+			<ProfileField profileId={data.user?.profile_id} />
+			<FormField
+				id="account-display-name"
+				label="Display name"
+				hint="Optional — up to 160 characters."
+				error={fieldError(form, 'updateProfile', 'display_name')}
+				class="grid min-w-0 gap-2"
+				labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+				hintClass="text-reflow text-xs leading-5 text-surface-700-300"
+				errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
+			>
+				{#snippet children(field)}
+					<input
+						{...field}
+						class="input"
+						name="display_name"
+						value={formValue(form, 'updateProfile', 'display_name') ?? data.user.display_name}
+						autocomplete="name"
+						maxlength="160"
+					/>
+				{/snippet}
+			</FormField>
+			<button class="btn btn-reflow preset-filled-primary-500 justify-self-start" type="submit">Save display name</button>
+		</form>
+	</section>
+	{#if hasLocalUsername}
+		<section class="mt-6 min-w-0 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-username-heading">
+			<h2 id="account-username-heading" class="text-reflow text-xl font-semibold">Username</h2>
+			<p class="text-reflow mt-1 text-sm text-surface-700-300">
+				Current local username: <strong>{data.user.username}</strong>. Renaming rotates your browser session while keeping reading history and personal API tokens intact.
+			</p>
+			{#if formSuccessBanner(form, 'changeUsername')}
+				<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'changeUsername')}</p>
+			{/if}
+			<form method="POST" action="?/changeUsername" use:enhanceValidatedForm={accountEnhanceOptions} class="mt-5 grid min-w-0 gap-4">
+				<ProfileField profileId={data.user?.profile_id} />
+				<FormField
+					id="account-rename-username"
+					label="New username"
+					hint="Choose a unique case-insensitive username for local sign-in."
+					error={fieldError(form, 'changeUsername', 'username')}
+					class="grid min-w-0 gap-2"
+					labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+					hintClass="text-reflow text-xs leading-5 text-surface-700-300"
+					errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
+				>
+					{#snippet children(field)}
+						<input
+							{...field}
+							class="input"
+							name="username"
+							value={formValue(form, 'changeUsername', 'username') ?? data.user.username}
+							autocomplete="username"
+							autocapitalize="none"
+							spellcheck="false"
+							maxlength="160"
+							required
+						/>
+					{/snippet}
+				</FormField>
+				{#if data.methods.password_enabled}
+					<FormField
+						id="account-username-current-password"
+						label="Current password"
+						srLabel="to change your username"
+						error={fieldError(form, 'changeUsername', 'current_password')}
+						class="grid min-w-0 gap-2"
+						labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+						errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
+					>
+						{#snippet children(field)}
+							<input {...field} class="input" type="password" name="current_password" autocomplete="current-password" required />
+						{/snippet}
+					</FormField>
+				{:else if recentAuthVerified}
+					<p class="text-reflow text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
+				{:else}
+					<div class="grid min-w-0 justify-items-start gap-2">
+						<p class="text-reflow text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before renaming your username.</p>
+						{#if data.oidcEnabled}
+							<a class="btn btn-sm btn-reflow preset-tonal-primary" href={stepUpEnrollOidcHref}>Confirm with SSO</a>
+						{/if}
+					</div>
+				{/if}
+				<PasswordActionAlert {form} formId="changeUsername" />
+				<button class="btn btn-reflow preset-filled-primary-500 justify-self-start" type="submit">Update username</button>
+			</form>
+		</section>
+	{/if}
+	{/if}
+	<section class="{data.forcePasswordChange ? 'mt-8' : 'mt-6'} min-w-0 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="account-password-heading">
 		<h2 id="account-password-heading" class="text-reflow text-xl font-semibold">Password</h2>
 		<p class="text-reflow mt-1 text-sm text-surface-700-300">
 			{#if data.forcePasswordChange}
