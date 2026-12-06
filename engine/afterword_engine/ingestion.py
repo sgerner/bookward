@@ -15,7 +15,7 @@ import time
 import unicodedata
 import weakref
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -43,6 +43,7 @@ from .covers import (
 from .database import (
     DEFAULT_SOURCE_URLS,
     RestoreEpochError,
+    _CANDIDATE_SOURCE_PRIORITY_ORDER,
     bind_request_restore_epoch,
     database_lock,
     demote_orphaned_recommended_candidates,
@@ -582,14 +583,16 @@ def resolve_eligible_candidate_sources(
         placeholders = ",".join("?" for _ in batch_ids)
         if has_cs:
             union_sql = (
-                "SELECT candidate_id, id, name, url, weight, kind, enabled, filters FROM ("
-                f"SELECT cs.candidate_id AS candidate_id, s.id, s.name, {url_expr} AS url, {weight_expr} AS weight, "
+                "SELECT candidate_id, id, name, url, candidate_source_url, weight, kind, enabled, filters FROM ("
+                f"SELECT cs.candidate_id AS candidate_id, s.id, s.name, {url_expr} AS url, "
+                f"cs.source_url AS candidate_source_url, {weight_expr} AS weight, "
                 f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
                 "FROM candidate_sources cs "
                 "JOIN sources s ON s.id = cs.source_id "
                 f"WHERE cs.candidate_id IN ({placeholders}) AND {enabled_expr} = 1 "
                 "UNION "
-                f"SELECT c.id AS candidate_id, s.id, s.name, {url_expr} AS url, {weight_expr} AS weight, "
+                f"SELECT c.id AS candidate_id, s.id, s.name, {url_expr} AS url, "
+                f"c.source_url AS candidate_source_url, {weight_expr} AS weight, "
                 f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
                 "FROM candidates c "
                 "JOIN sources s ON s.id = c.source_id "
@@ -604,7 +607,8 @@ def resolve_eligible_candidate_sources(
                 return [dict(row_item) for row_item in con.execute(union_sql, params).fetchall()]
             return rows(union_sql, params)
         fallback_sql = (
-            f"SELECT c.id AS candidate_id, s.id, s.name, {url_expr} AS url, {weight_expr} AS weight, "
+            f"SELECT c.id AS candidate_id, s.id, s.name, {url_expr} AS url, "
+            f"c.source_url AS candidate_source_url, {weight_expr} AS weight, "
             f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
             "FROM candidates c "
             "JOIN sources s ON s.id = c.source_id "
@@ -644,17 +648,34 @@ def resolve_eligible_candidate_sources(
 
 
 def apply_eligible_source_attribution(item: dict, eligible_source: dict) -> dict:
-    """Apply an eligible owning source's identity, weight, and explanation label to ``item``."""
+    """Apply an eligible owning source's identity, link, weight, and explanation label to ``item``."""
 
     previous_name = str(item.get("source_name") or "").strip()
+    was_disabled_owner = "source_enabled" in item and not bool(item.get("source_enabled"))
     next_name = str(eligible_source.get("name") or "").strip()
     item["source_id"] = int(eligible_source["id"])
     item["source_name"] = next_name
     raw_weight = eligible_source.get("weight")
     item["source_weight"] = 1.0 if raw_weight is None else float(raw_weight)
     item["source_enabled"] = 1
-    if "_source_feed_url" in item and eligible_source.get("url"):
-        item["_eligible_source_feed_url"] = str(eligible_source.get("url") or "")
+    candidate_source_url = str(eligible_source.get("candidate_source_url") or "").strip()
+    eligible_feed_url = str(eligible_source.get("url") or "").strip()
+    if candidate_source_url:
+        item["source_url"] = candidate_source_url
+    elif was_disabled_owner or not str(item.get("source_url") or "").strip():
+        if eligible_feed_url.startswith(("https://", "http://")):
+            item["source_url"] = eligible_feed_url
+        elif was_disabled_owner:
+            item["source_url"] = ""
+    if "_source_feed_url" in item:
+        if eligible_feed_url:
+            item["_eligible_source_feed_url"] = eligible_feed_url
+        if was_disabled_owner:
+            item["_source_feed_url"] = (
+                eligible_feed_url
+                if eligible_feed_url.startswith(("https://", "http://"))
+                else ""
+            )
     raw_explanation = item.get("explanation")
     if next_name and raw_explanation and previous_name != next_name:
         was_string = isinstance(raw_explanation, str)
@@ -6973,9 +6994,10 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
     async with metadata_client() as client:
         async def enrich(item):
             async with semaphore:
-                isbn13, isbn10 = isbn_parts_from_source(
+                isbn13, isbn10 = _extract_isbn_parts_from_urls(
                     [item.get("isbn13"), item.get("isbn10"), item.get("isbn")],
                     item.get("source_url", ""),
+                    *(item.get("_enabled_source_urls") or ()),
                 )
                 item_feed_url = item.get("_feed_url") or feed_url
                 resolve_kwargs = {}
@@ -7071,9 +7093,47 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
         return await asyncio.gather(*(enrich(item) for item in items))
 
 
-def _penguin_random_house_book_url(value):
-    """Accept only HTTPS Penguin Random House product pages for detail fetches."""
+def _extract_isbn_parts_from_urls(
+    raw_values: Sequence[object],
+    *source_urls: object,
+) -> tuple[str, str]:
+    seen: set[str] = set()
+    urls = [
+        cleaned
+        for raw_url in source_urls
+        if (cleaned := str(raw_url or "").strip()) and not (cleaned in seen or seen.add(cleaned))
+    ]
+    if not urls:
+        return isbn_parts_from_source(raw_values, "")
+    isbn13, isbn10 = isbn_parts_from_source(raw_values, urls[0])
+    if isbn13 or isbn10:
+        return isbn13, isbn10
+    for extra_url in urls[1:]:
+        isbn13, isbn10 = isbn_parts_from_source((), extra_url)
+        if isbn13 or isbn10:
+            return isbn13, isbn10
+    return "", ""
 
+
+def _extract_openlibrary_work_id_from_urls(
+    item: Mapping[str, object] | None,
+    *source_urls: object,
+) -> str:
+    if item is not None:
+        direct = book_openlibrary_work_id(item)
+        if direct:
+            return direct
+    for raw_url in source_urls:
+        cleaned = str(raw_url or "").strip()
+        if not cleaned:
+            continue
+        work_id = book_openlibrary_work_id({"source_url": cleaned})
+        if work_id:
+            return work_id
+    return ""
+
+
+def _is_single_penguin_random_house_book_url(value: object) -> bool:
     try:
         parsed = urlparse(str(value or ""))
         host = (parsed.hostname or "").casefold().rstrip(".")
@@ -7088,6 +7148,72 @@ def _penguin_random_house_book_url(value):
         and not parsed.password
         and re.match(r"^/books/\d+(?:/|$)", parsed.path)
     )
+
+
+def _first_penguin_random_house_book_url(
+    value: object,
+    extra_urls: Iterable[object] = (),
+) -> str:
+    candidates: list[object] = []
+    if isinstance(value, Mapping):
+        candidates.append(value.get("source_url", ""))
+        enabled_urls = value.get("_enabled_source_urls")
+        if isinstance(enabled_urls, Iterable) and not isinstance(enabled_urls, (str, bytes)):
+            candidates.extend(enabled_urls)
+    elif isinstance(value, Iterable) and not isinstance(value, (str, bytes)):
+        candidates.extend(value)
+    else:
+        candidates.append(value)
+    candidates.extend(extra_urls)
+    seen: set[str] = set()
+    for raw_url in candidates:
+        cleaned = str(raw_url or "").strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        if _is_single_penguin_random_house_book_url(cleaned):
+            return cleaned
+    return ""
+
+
+def _penguin_random_house_book_url(value):
+    """Accept only HTTPS Penguin Random House product pages for detail fetches."""
+
+    return bool(_first_penguin_random_house_book_url(value))
+
+
+def _load_enabled_candidate_source_urls_for_ids(
+    candidate_ids: Sequence[int],
+    *,
+    con=None,
+) -> dict[int, list[str]]:
+    unique_ids = list(dict.fromkeys(int(cid) for cid in candidate_ids))
+    if not unique_ids or not has_candidate_sources_table(con):
+        return {}
+    by_id: dict[int, list[str]] = {}
+    for start in range(0, len(unique_ids), 400):
+        batch = unique_ids[start : start + 400]
+        placeholders = ",".join("?" for _ in batch)
+        sql = (
+            "SELECT cs.candidate_id, cs.source_url "
+            "FROM candidate_sources cs "
+            "JOIN sources s ON s.id = cs.source_id "
+            f"WHERE cs.candidate_id IN ({placeholders}) AND s.enabled = 1 AND cs.source_url != '' "
+            f"ORDER BY cs.candidate_id ASC, {_CANDIDATE_SOURCE_PRIORITY_ORDER}"
+        )
+        fetched = (
+            [dict(record) for record in con.execute(sql, batch).fetchall()]
+            if con is not None
+            else rows(sql, tuple(batch))
+        )
+        for record in fetched:
+            cid = int(record["candidate_id"])
+            url = str(record.get("source_url") or "").strip()
+            if url:
+                bucket = by_id.setdefault(cid, [])
+                if url not in bucket:
+                    bucket.append(url)
+    return by_id
 
 
 def _penguin_random_house_page_metadata(content, source_url):
@@ -7164,12 +7290,29 @@ async def resolve_penguin_random_house_product_description(item, client=None):
     provenance needed by private pilot cards and metadata storage.
     """
 
-    source_url = str(item.get("source_url") or "")
-    if not (
-        _penguin_random_house_book_url(source_url)
-        and item.get("title")
-        and item.get("author")
-    ):
+    if not (item.get("title") and item.get("author")):
+        return {}
+    source_url = _first_penguin_random_house_book_url(item)
+    if not source_url and profile_database_path().exists():
+        def _lookup_stored_prh_urls() -> list[str]:
+            try:
+                if item.get("id") is not None:
+                    cid = int(item["id"])
+                    return _load_enabled_candidate_source_urls_for_ids([cid]).get(cid, [])
+                key = normalize_key(item.get("title", ""), item.get("author", ""))
+                found = row("SELECT id FROM candidates WHERE normalized_key=?", (key,))
+                if not found:
+                    return []
+                cid = int(found["id"])
+                return _load_enabled_candidate_source_urls_for_ids([cid]).get(cid, [])
+            except sqlite3.OperationalError:
+                return []
+
+        source_url = _first_penguin_random_house_book_url(
+            (),
+            await asyncio.to_thread(_lookup_stored_prh_urls),
+        )
+    if not source_url:
         return {}
     detail_items = await _load_penguin_random_house_product_items(source_url, client=client)
     matches = [
@@ -7222,37 +7365,71 @@ async def enrich_penguin_random_house_items(items):
 
     if not items:
         return []
-    candidate_items = [
+    eligible_items = [
         item
         for item in items
-        if item.get("title")
-        and item.get("author")
-        and _penguin_random_house_book_url(item.get("source_url"))
+        if item.get("title") and item.get("author")
     ]
-    if not candidate_items:
+    if not eligible_items:
         return items
     book_keys = list(
         dict.fromkeys(
             normalize_key(item.get("title", ""), item.get("author", ""))
-            for item in candidate_items
+            for item in eligible_items
         )
     )
     existing_metadata = {}
-    if book_keys:
-        placeholders = ",".join("?" for _ in book_keys)
-        existing_rows = await asyncio.to_thread(
-            rows,
-            "SELECT normalized_key,description,cover_url FROM candidates "
-            f"WHERE normalized_key IN ({placeholders})",
-            tuple(book_keys),
+    stored_urls_by_key: dict[str, list[str]] = {}
+    has_direct_prh = any(_penguin_random_house_book_url(item) for item in eligible_items)
+    if book_keys and (has_direct_prh or profile_database_path().exists()):
+        def _load_existing_prh_context() -> tuple[dict[str, dict], dict[str, list[str]]]:
+            metadata_by_key: dict[str, dict] = {}
+            id_to_key: dict[int, str] = {}
+            try:
+                for start in range(0, len(book_keys), 400):
+                    key_batch = book_keys[start : start + 400]
+                    placeholders = ",".join("?" for _ in key_batch)
+                    for record in rows(
+                        "SELECT id,normalized_key,description,cover_url FROM candidates "
+                        f"WHERE normalized_key IN ({placeholders})",
+                        tuple(key_batch),
+                    ):
+                        nkey = str(record["normalized_key"])
+                        cid = int(record["id"])
+                        id_to_key[cid] = nkey
+                        metadata_by_key[nkey] = {
+                            "description": record.get("description", ""),
+                            "cover_url": record.get("cover_url", ""),
+                        }
+                urls_by_id = _load_enabled_candidate_source_urls_for_ids(list(id_to_key))
+                urls_by_key = {
+                    id_to_key[cid]: urls
+                    for cid, urls in urls_by_id.items()
+                    if cid in id_to_key
+                }
+                return metadata_by_key, urls_by_key
+            except sqlite3.OperationalError:
+                return metadata_by_key, {}
+
+        existing_metadata, stored_urls_by_key = await asyncio.to_thread(
+            _load_existing_prh_context
         )
-        existing_metadata = {
-            record["normalized_key"]: {
-                "description": record.get("description", ""),
-                "cover_url": record.get("cover_url", ""),
-            }
-            for record in existing_rows
-        }
+
+    def resolved_prh_url(item) -> str:
+        key = normalize_key(item.get("title", ""), item.get("author", ""))
+        return _first_penguin_random_house_book_url(
+            item,
+            stored_urls_by_key.get(key, ()),
+        )
+
+    candidate_items = [
+        item
+        for item in eligible_items
+        if resolved_prh_url(item)
+    ]
+    if not candidate_items:
+        return items
+
     def missing_detail_fields(item):
         existing = existing_metadata.get(
             normalize_key(item.get("title", ""), item.get("author", "")), {}
@@ -7287,12 +7464,13 @@ async def enrich_penguin_random_house_items(items):
                     return []
 
         async def enrich(item):
-            key = normalize_key(item.get("title", ""), item.get("author", ""))
+            if not (item.get("title") and item.get("author")):
+                return item
             need_description, need_cover = missing_detail_fields(item)
             if not need_description and not need_cover:
                 return item
-            url = str(item.get("source_url") or "")
-            if not _penguin_random_house_book_url(url):
+            url = resolved_prh_url(item)
+            if not url:
                 return item
             task = page_tasks.get(url)
             if task is None:
@@ -7859,6 +8037,18 @@ def _persist_missing_candidate_metadata(
                     item["id"],
                 ),
             )
+            if cover_changed and (
+                str(item.get("_cover_url_provider") or metadata_provider or "")
+                .strip()
+                .lower()
+                not in {"", "source", "penguinrandomhouse"}
+            ):
+                con.execute(
+                    "DELETE FROM metadata_field_provenance "
+                    "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url' "
+                    "AND provider='source'",
+                    (int(item["id"]),),
+                )
             for field, contributed in (
                 ("description", description_changed),
                 ("cover_url", cover_changed),
@@ -7958,9 +8148,10 @@ def _parse_utc_timestamp(value) -> datetime | None:
 def _scan_item_needs_enrichment(item):
     author = _clean_text(item.get("author") or "", 300)
     if not author or _UNKNOWN_SOURCE_AUTHOR_RE.fullmatch(author):
-        isbn13, isbn10 = isbn_parts_from_source(
+        isbn13, isbn10 = _extract_isbn_parts_from_urls(
             [item.get("isbn13"), item.get("isbn10"), item.get("isbn")],
             item.get("source_url", ""),
+            *(item.get("_enabled_source_urls") or ()),
         )
         if isbn13 or isbn10:
             return True
@@ -8001,17 +8192,85 @@ def _scan_item_due_for_enrichment(
     return checked_at <= reference_now - timedelta(days=max(1, int(retry_days)))
 
 
+def _source_priority_tuple(source_row: Mapping[str, object] | sqlite3.Row) -> tuple[int, int, float, int]:
+    enabled = 1 if int(source_row["enabled"] if source_row["enabled"] is not None else 1) else 0
+    non_assoc = 1 if str(source_row["kind"] or "web") != "association" else 0
+    raw_weight = source_row["weight"]
+    weight = 1.0 if raw_weight is None else float(raw_weight)
+    return (enabled, non_assoc, weight, -int(source_row["id"]))
+
+
 def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: str | None = None):
+    has_cs = has_candidate_sources_table(con)
+    source_priority_cache: dict[int, tuple[int, int, float, int]] = {}
+    if isinstance(source, Mapping) and source.get("id") is not None:
+        source_id_int = int(source["id"])
+        db_source = con.execute(
+            "SELECT id, enabled, kind, weight FROM sources WHERE id=?",
+            (source_id_int,),
+        ).fetchone()
+        if db_source is not None:
+            source_priority_cache[source_id_int] = _source_priority_tuple(db_source)
+        else:
+            source_priority_cache[source_id_int] = (
+                1 if bool(source.get("enabled", 1)) else 0,
+                1 if str(source.get("kind", "web") or "web") != "association" else 0,
+                1.0 if source.get("weight") is None else float(source.get("weight")),
+                -source_id_int,
+            )
+
+    def _priority_for_source_id(sid: int) -> tuple[int, int, float, int] | None:
+        if sid in source_priority_cache:
+            return source_priority_cache[sid]
+        found = con.execute(
+            "SELECT id, enabled, kind, weight FROM sources WHERE id=?",
+            (sid,),
+        ).fetchone()
+        if found is None:
+            return None
+        prio = _source_priority_tuple(found)
+        source_priority_cache[sid] = prio
+        return prio
+
     for item in batch_items:
         key = normalize_key(item["title"], item.get("author", "Unknown author"))
-        isbn13, isbn10 = isbn_parts_from_source(
-            [item.get("isbn13"), item.get("isbn10"), item.get("isbn")],
-            item.get("source_url", source["url"]),
-        )
+        incoming_source_url = str(item.get("source_url", source["url"]) or "")
         existing = con.execute(
-            "SELECT id,isbn13,isbn10,description,cover_url,release_date,date_kind,genres FROM candidates WHERE normalized_key=?",
+            "SELECT id,source_id,source_url,isbn13,isbn10,description,cover_url,release_date,date_kind,genres "
+            "FROM candidates WHERE normalized_key=?",
             (key,),
         ).fetchone()
+        enabled_source_urls = [
+            str(url).strip()
+            for url in (item.get("_enabled_source_urls") or ())
+            if str(url).strip()
+        ]
+        if existing and not enabled_source_urls and has_cs:
+            enabled_source_urls = _load_enabled_candidate_source_urls_for_ids(
+                [int(existing["id"])], con=con
+            ).get(int(existing["id"]), [])
+        existing_primary_url = ""
+        if existing and existing["source_url"]:
+            existing_owner_id = existing["source_id"]
+            owner_prio = (
+                _priority_for_source_id(int(existing_owner_id))
+                if existing_owner_id is not None
+                else None
+            )
+            if owner_prio is None or owner_prio[0] == 1:
+                existing_primary_url = str(existing["source_url"])
+        isbn13, isbn10 = _extract_isbn_parts_from_urls(
+            [item.get("isbn13"), item.get("isbn10"), item.get("isbn")],
+            incoming_source_url,
+            *enabled_source_urls,
+            existing_primary_url,
+        )
+        openlibrary_work_id = _extract_openlibrary_work_id_from_urls(
+            item,
+            incoming_source_url,
+            *enabled_source_urls,
+            existing_primary_url,
+        )
         genres = normalize_subjects(
             _stored_genre_values(existing["genres"] if existing else [])
             + normalize_subjects(item.get("genres", []), limit=METADATA_GENRE_LIMIT),
@@ -8047,6 +8306,72 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                 )
             )
         )
+        existing_cover = str(existing["cover_url"] or "").strip() if existing else ""
+        incoming_cover = str(item.get("cover_url") or "").strip()
+        has_existing_real_cover = bool(
+            existing_cover
+            and not is_weak_cover_url(existing_cover)
+            and not _is_apple_spacer_image(existing_cover)
+        )
+        has_incoming_real_cover = bool(
+            incoming_cover
+            and not is_weak_cover_url(incoming_cover)
+            and not _is_apple_spacer_image(incoming_cover)
+        )
+        incoming_cover_provider = str(item.get("_cover_url_provider") or "").strip().lower()
+        incoming_is_catalog_cover = bool(
+            incoming_cover_provider
+            and incoming_cover_provider not in {"source", "penguinrandomhouse"}
+        )
+        apple_cover_upgrade = (
+            _apple_artwork_dimension(incoming_cover) > _apple_artwork_dimension(existing_cover)
+            and _apple_artwork_dimension(existing_cover) > 0
+        )
+        existing_cover_prov_rows = (
+            con.execute(
+                "SELECT provider, provider_id FROM metadata_field_provenance "
+                "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url'",
+                (existing["id"],),
+            ).fetchall()
+            if existing and has_existing_real_cover
+            else []
+        )
+        existing_cover_providers = {
+            str(prov["provider"] or "").strip().lower()
+            for prov in existing_cover_prov_rows
+            if str(prov["provider"] or "").strip()
+        }
+        existing_has_catalog_cover = any(
+            provider not in {"source", "penguinrandomhouse"}
+            for provider in existing_cover_providers
+        )
+        if not has_incoming_real_cover:
+            allow_cover_update = False
+        elif not has_existing_real_cover:
+            allow_cover_update = True
+        elif existing_has_catalog_cover:
+            allow_cover_update = False
+        elif incoming_is_catalog_cover or apple_cover_upgrade:
+            allow_cover_update = True
+        elif "cover_url" in source_fields and existing_cover_providers == {"source"}:
+            scanning_prio = _priority_for_source_id(int(source["id"]))
+            owner_prios: list[tuple[int, int, float, int]] = []
+            for prov in existing_cover_prov_rows:
+                raw_pid = str(prov["provider_id"] or "").strip()
+                if raw_pid.isdigit():
+                    owner_prio = _priority_for_source_id(int(raw_pid))
+                    if owner_prio is not None:
+                        owner_prios.append(owner_prio)
+            if not owner_prios and existing is not None and existing["source_id"] is not None:
+                fallback_owner_prio = _priority_for_source_id(int(existing["source_id"]))
+                if fallback_owner_prio is not None:
+                    owner_prios.append(fallback_owner_prio)
+            allow_cover_update = bool(
+                scanning_prio is not None
+                and (not owner_prios or scanning_prio >= max(owner_prios))
+            )
+        else:
+            allow_cover_update = False
         existing_release_date = str(existing["release_date"] or "").strip() if existing else ""
         existing_date_kind = str(existing["date_kind"] or "").strip().lower() if existing else ""
         incoming_release_date = str(item.get("release_date") or "").strip() or None
@@ -8078,8 +8403,8 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             """INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,release_date,date_kind,genres,isbn13,isbn10,normalized_key)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(normalized_key) DO UPDATE SET
             description=CASE WHEN ?=1 THEN excluded.description ELSE description END,
-            cover_url=CASE WHEN length(excluded.cover_url)>0 AND excluded.cover_url NOT LIKE 'https://placehold.co/%' AND excluded.cover_url NOT LIKE '%/b/isbn/%' THEN excluded.cover_url ELSE cover_url END,
-            source_url=CASE WHEN length(excluded.source_url)>0 THEN excluded.source_url ELSE source_url END,
+            cover_url=CASE WHEN ?=1 THEN excluded.cover_url ELSE cover_url END,
+            source_url=CASE WHEN length(source_url)>0 THEN source_url ELSE excluded.source_url END,
             release_date=CASE WHEN ?=1 THEN excluded.release_date ELSE release_date END,
             date_kind=CASE WHEN ?=1 THEN excluded.date_kind ELSE date_kind END,
             genres=CASE WHEN excluded.genres!='[]' THEN excluded.genres ELSE genres END,
@@ -8091,7 +8416,7 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                 item.get("author", "Unknown author"),
                 item.get("description", ""),
                 item.get("cover_url", ""),
-                item.get("source_url", source["url"]),
+                incoming_source_url,
                 source["id"],
                 incoming_release_date,
                 incoming_date_kind,
@@ -8100,6 +8425,7 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                 isbn10,
                 key,
                 int(allow_description_update),
+                int(allow_cover_update),
                 int(allow_release_update),
                 int(allow_release_update),
             ),
@@ -8113,7 +8439,7 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                 con,
                 int(candidate["id"]),
                 int(source["id"]),
-                str(item.get("source_url", source["url"]) or ""),
+                incoming_source_url,
             )
             description_added = bool(
                 item.get("description")
@@ -8136,6 +8462,21 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                 and candidate["cover_url"] == item.get("cover_url")
                 and (not existing or existing["cover_url"] != candidate["cover_url"])
             )
+            if cover_added:
+                if incoming_is_catalog_cover:
+                    con.execute(
+                        "DELETE FROM metadata_field_provenance "
+                        "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url' "
+                        "AND provider='source'",
+                        (int(candidate["id"]),),
+                    )
+                elif existing:
+                    con.execute(
+                        "DELETE FROM metadata_field_provenance "
+                        "WHERE entity_type='candidate' AND entity_id=? AND field='cover_url' "
+                        "AND provider='source' AND provider_id!=?",
+                        (int(candidate["id"]), str(source["id"])),
+                    )
             stored_release_date = str(candidate["release_date"] or "").strip()
             stored_date_kind = str(candidate["date_kind"] or "").strip().lower()
             release_added = bool(
@@ -8202,14 +8543,23 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                     field,
                     item,
                 )
-        if candidate and (isbn13 or isbn10):
+        if candidate and (openlibrary_work_id or isbn13 or isbn10):
             con.execute(
                 """UPDATE candidate_quality SET
-                    isbn13=CASE WHEN isbn13='' THEN ? ELSE isbn13 END,
-                    isbn10=CASE WHEN isbn10='' THEN ? ELSE isbn10 END,
+                    openlibrary_work_id=CASE WHEN openlibrary_work_id='' AND ?!='' THEN ? ELSE openlibrary_work_id END,
+                    isbn13=CASE WHEN isbn13='' AND ?!='' THEN ? ELSE isbn13 END,
+                    isbn10=CASE WHEN isbn10='' AND ?!='' THEN ? ELSE isbn10 END,
                     updated_at=CURRENT_TIMESTAMP
                 WHERE candidate_id=?""",
-                (isbn13, isbn10, candidate["id"]),
+                (
+                    openlibrary_work_id,
+                    openlibrary_work_id,
+                    isbn13,
+                    isbn13,
+                    isbn10,
+                    isbn10,
+                    candidate["id"],
+                ),
             )
         if candidate and checked_at:
             retry_status = (
@@ -8384,22 +8734,55 @@ async def preview_source(url, filters=None):
     }
 
 def _load_stored_scan_candidates(possible_keys: list[str]) -> dict[str, dict]:
-    stored_candidates = {}
+    stored_candidates: dict[str, dict] = {}
+    id_to_key: dict[int, str] = {}
     for start in range(0, len(possible_keys), 400):
         key_batch = possible_keys[start : start + 400]
         if not key_batch:
             continue
         placeholders = ",".join("?" for _ in key_batch)
         for candidate in rows(
-            "SELECT c.normalized_key,c.description,c.cover_url,c.release_date,c.date_kind,c.genres,"
+            "SELECT c.id,c.normalized_key,c.source_url,c.description,c.cover_url,c.release_date,c.date_kind,c.genres,"
+            "COALESCE(s.enabled, 1) AS source_enabled,COALESCE(s.url, '') AS source_feed_url,"
             "COALESCE(NULLIF(c.isbn13,''),NULLIF(q.isbn13,''),'') AS isbn13,"
             "COALESCE(NULLIF(c.isbn10,''),NULLIF(q.isbn10,''),'') AS isbn10,"
+            "COALESCE(q.openlibrary_work_id,'') AS openlibrary_work_id,"
             "q.metadata_checked_at,q.metadata_version "
-            "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "FROM candidates c "
+            "LEFT JOIN sources s ON s.id=c.source_id "
+            "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             f"WHERE c.normalized_key IN ({placeholders})",
             tuple(key_batch),
         ):
-            stored_candidates[candidate["normalized_key"]] = candidate
+            nkey = str(candidate["normalized_key"])
+            stored_candidates[nkey] = candidate
+            if candidate.get("id") is not None:
+                id_to_key[int(candidate["id"])] = nkey
+    if id_to_key and has_candidate_sources_table():
+        candidate_ids = list(id_to_key)
+        for start in range(0, len(candidate_ids), 400):
+            batch_ids = candidate_ids[start : start + 400]
+            placeholders = ",".join("?" for _ in batch_ids)
+            for cs_row in rows(
+                "SELECT cs.candidate_id, cs.source_url, s.url AS feed_url "
+                "FROM candidate_sources cs "
+                "JOIN sources s ON s.id=cs.source_id "
+                f"WHERE cs.candidate_id IN ({placeholders}) AND s.enabled=1 "
+                f"ORDER BY cs.candidate_id ASC, {_CANDIDATE_SOURCE_PRIORITY_ORDER}",
+                tuple(batch_ids),
+            ):
+                nkey = id_to_key.get(int(cs_row["candidate_id"]))
+                if not nkey:
+                    continue
+                target = stored_candidates[nkey]
+                src_urls = target.setdefault("_enabled_source_urls", [])
+                feed_urls = target.setdefault("_enabled_feed_urls", [])
+                cs_url = str(cs_row.get("source_url") or "").strip()
+                feed_url = str(cs_row.get("feed_url") or "").strip()
+                if cs_url and cs_url not in src_urls:
+                    src_urls.append(cs_url)
+                if feed_url and feed_url not in feed_urls:
+                    feed_urls.append(feed_url)
     return stored_candidates
 
 
@@ -8582,9 +8965,27 @@ async def scan_source(source):
             normalize_key(item["title"], item.get("author", "Unknown author")),
             {},
         )
-        known_isbn13, known_isbn10 = isbn_parts(
-            stored.get("isbn13", ""),
-            stored.get("isbn10", ""),
+        enabled_source_urls = list(stored.get("_enabled_source_urls") or [])
+        if (
+            stored.get("source_enabled", 1)
+            and stored.get("source_url")
+            and str(stored["source_url"]) not in enabled_source_urls
+        ):
+            enabled_source_urls.append(str(stored["source_url"]))
+        if enabled_source_urls:
+            item["_enabled_source_urls"] = tuple(enabled_source_urls)
+        enabled_feed_urls = list(stored.get("_enabled_feed_urls") or [])
+        if (
+            stored.get("source_enabled", 1)
+            and stored.get("source_feed_url")
+            and str(stored["source_feed_url"]) not in enabled_feed_urls
+        ):
+            enabled_feed_urls.append(str(stored["source_feed_url"]))
+        if enabled_feed_urls:
+            item["_enabled_feed_urls"] = tuple(enabled_feed_urls)
+        known_isbn13, known_isbn10 = _extract_isbn_parts_from_urls(
+            [stored.get("isbn13", ""), stored.get("isbn10", "")],
+            *enabled_source_urls,
         )
         source_isbn13, source_isbn10 = isbn_parts_from_source(
             [item.get("isbn13"), item.get("isbn10"), item.get("isbn")],
@@ -8606,14 +9007,23 @@ async def scan_source(source):
             # Keep the stored candidate's identifier as the cover identity.
             isbn13, isbn10 = known_isbn13, known_isbn10
         else:
-            isbn13, isbn10 = isbn_parts_from_source(
+            isbn13, isbn10 = _extract_isbn_parts_from_urls(
                 [item.get("isbn13"), item.get("isbn10"), item.get("isbn"), known_isbn13, known_isbn10],
                 item.get("source_url", source["url"]),
+                *enabled_source_urls,
             )
         if isbn13:
             item["isbn13"] = isbn13
         if isbn10:
             item["isbn10"] = isbn10
+        known_work_id = _extract_openlibrary_work_id_from_urls(
+            item,
+            stored.get("openlibrary_work_id", ""),
+            item.get("source_url", source["url"]),
+            *enabled_source_urls,
+        )
+        if known_work_id and not item.get("openlibrary_work_id"):
+            item["openlibrary_work_id"] = known_work_id
         stored_description = str(stored.get("description") or "")
         if (
             not _clean_text(item.get("description"), 4000)
@@ -8642,18 +9052,17 @@ async def scan_source(source):
             and not is_weak_cover_url(stored_cover)
             and not _is_apple_spacer_image(stored_cover)
             and not apple_cover_upgrade
-            and (
-                not incoming_cover
-                or is_weak_cover_url(incoming_cover)
-                or not _scan_item_due_for_enrichment(
-                    {**item, "cover_url": stored_cover},
-                    stored,
-                    now=scan_started_at,
-                    has_new_source_isbn=has_new_source_isbn,
-                )
-            )
         ):
             item["cover_url"] = stored_cover
+            if (
+                stored_cover != incoming_cover
+                and "cover_url" in item["_source_provided_fields"]
+            ):
+                item["_source_provided_fields"] = [
+                    field
+                    for field in item["_source_provided_fields"]
+                    if field != "cover_url"
+                ]
         if _scan_item_due_for_enrichment(
             item,
             stored,
@@ -8681,15 +9090,34 @@ async def scan_source(source):
         scan_feed_urls[0] if len(scan_feed_urls) == 1 else scan_feed_urls
     )
 
+    def _item_allowed_feed_urls(item):
+        extra = tuple(
+            dict.fromkeys(
+                url
+                for url in (
+                    *scan_feed_urls,
+                    *(item.get("_enabled_source_urls") or ()),
+                    *(item.get("_enabled_feed_urls") or ()),
+                )
+                if url
+            )
+        )
+        return extra[0] if len(extra) == 1 else extra
+
+    for item in possible:
+        if item.get("_enabled_source_urls") or item.get("_enabled_feed_urls"):
+            item["_feed_url"] = _item_allowed_feed_urls(item)
+
     def enrichment_priority(item):
-        isbn13, isbn10 = isbn_parts_from_source(
+        isbn13, isbn10 = _extract_isbn_parts_from_urls(
             [item.get("isbn13"), item.get("isbn10"), item.get("isbn")],
             item.get("source_url", source["url"]),
+            *(item.get("_enabled_source_urls") or ()),
         )
         source_cover = safe_cover_url(
             item.get("cover_url", ""),
             item.get("source_url", ""),
-            scan_feed_url,
+            item.get("_feed_url") or scan_feed_url,
         )
         return (
             bool(item.get("genres")) if configured_filters["include_genres"] else False,
