@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
-import { build, type Plugin, type Rollup } from "vite";
+import { build, type Plugin, type Rolldown } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import {
@@ -318,7 +318,7 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
         write: false,
         minify: false,
         target: "esnext",
-        rollupOptions: {
+        rolldownOptions: {
           preserveEntrySignatures: "strict",
           input: {
             layout: join(rootDir, "src/routes/+layout.svelte"),
@@ -333,10 +333,10 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
     });
 
     const outputs = Array.isArray(buildResult) ? buildResult : [buildResult];
-    const chunksByFile = new Map<string, Rollup.OutputChunk>();
+    const chunksByFile = new Map<string, Rolldown.OutputChunk>();
     for (const out of outputs) {
       if (!("output" in out)) continue;
-      for (const item of (out as Rollup.RollupOutput).output) {
+      for (const item of out.output) {
         if (item.type === "chunk") {
           chunksByFile.set(item.fileName, item);
         }
