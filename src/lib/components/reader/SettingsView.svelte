@@ -1574,7 +1574,7 @@
       >
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Import completed books, ratings, and read dates from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing exports, and sync <code>to-read</code> boosts and <code>currently-reading</code> shelf priors outside Read History and Shortlist. Bookward detects the format automatically.
+      Import completed books, ratings, and read dates from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing exports, and sync <code>to-read</code> boosts and <code>currently-reading</code> shelf priors outside Read History and Shortlist. Bookward detects the format automatically, including plain-text <code>.txt</code> TSV exports.
     </p>
     <label
       class="mt-5 block min-w-0 text-sm font-medium text-surface-800-200"
@@ -1582,7 +1582,7 @@
         class="input mt-2"
         name="file"
         type="file"
-        accept=".csv,.tsv,text/csv,text/tab-separated-values"
+        accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
         required
       /></label
     ><button
