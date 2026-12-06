@@ -100,13 +100,15 @@ def valid_oidc_url(value: str, *, allow_local_http: bool = False) -> bool:
 
 
 def resolve_oidc_config() -> OidcConfig:
-    if not (settings.oidc_issuer and settings.oidc_client_id and settings.oidc_client_secret):
+    issuer = (settings.oidc_issuer or "").strip()
+    client_id = (settings.oidc_client_id or "").strip()
+    client_secret = (settings.oidc_client_secret or "").strip()
+    if not (issuer and client_id and client_secret):
         raise CodedHTTPException(
             404,
             "Single sign-on is not configured",
             code="oidc_not_configured",
         )
-    issuer = settings.oidc_issuer
     if not valid_oidc_url(issuer, allow_local_http=True) or "?" in issuer:
         raise CodedHTTPException(
             500,
@@ -119,10 +121,12 @@ def resolve_oidc_config() -> OidcConfig:
         and parsed_issuer.hostname in {"localhost", "127.0.0.1"}
     )
     discovery_url = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
+    configured_redirect_uri = (settings.oidc_redirect_uri or "").strip()
+    public_url = (settings.public_url or "").strip()
     redirect_uri = (
-        settings.oidc_redirect_uri or f"{settings.public_url.rstrip('/')}/auth/oidc/callback"
+        configured_redirect_uri or f"{public_url.rstrip('/')}/auth/oidc/callback"
     )
-    if not valid_oidc_url(redirect_uri, allow_local_http=True):
+    if not valid_oidc_url(redirect_uri, allow_local_http=allow_local_http):
         raise CodedHTTPException(
             500,
             "The SSO callback URL must use HTTPS",
@@ -146,7 +150,7 @@ def build_authorization_url(
     intent: str,
 ) -> str:
     query_values: dict[str, str] = {
-        "client_id": settings.oidc_client_id,
+        "client_id": (settings.oidc_client_id or "").strip(),
         "response_type": "code",
         "scope": "openid profile email",
         "redirect_uri": redirect_uri,
@@ -171,9 +175,17 @@ def _validate_discovery_payload(
     issuer: str,
     allow_local_http: bool,
 ) -> dict[str, Any]:
-    if not isinstance(metadata, dict) or metadata.get("issuer") != issuer or not all(
-        isinstance(metadata.get(field), str) and metadata[field]
-        for field in ("authorization_endpoint", "token_endpoint", "jwks_uri")
+    discovered_issuer = metadata.get("issuer") if isinstance(metadata, dict) else None
+    if (
+        not isinstance(metadata, dict)
+        or not isinstance(discovered_issuer, str)
+        or not valid_oidc_url(discovered_issuer, allow_local_http=allow_local_http)
+        or "?" in discovered_issuer
+        or discovered_issuer.rstrip("/") != issuer.rstrip("/")
+        or not all(
+            isinstance(metadata.get(field), str) and metadata[field]
+            for field in ("authorization_endpoint", "token_endpoint", "jwks_uri")
+        )
     ):
         raise CodedHTTPException(
             502,
@@ -215,12 +227,14 @@ def _resolve_token_client_auth(
             "The SSO provider returned invalid token authentication metadata",
             code="oidc_provider_error",
         )
+    client_id = (settings.oidc_client_id or "").strip()
+    client_secret = (settings.oidc_client_secret or "").strip()
     if "client_secret_basic" in auth_methods:
-        return (settings.oidc_client_id, settings.oidc_client_secret), {}
+        return (client_id, client_secret), {}
     if "client_secret_post" in auth_methods:
         return None, {
-            "client_id": settings.oidc_client_id,
-            "client_secret": settings.oidc_client_secret,
+            "client_id": client_id,
+            "client_secret": client_secret,
         }
     raise CodedHTTPException(
         502,
@@ -589,14 +603,27 @@ class OidcClient:
             kid=raw_kid,
         )
 
+        client_id = (settings.oidc_client_id or "").strip()
+        allowed_issuers = [config.issuer]
+        discovered_issuer = metadata.get("issuer")
+        if (
+            isinstance(discovered_issuer, str)
+            and discovered_issuer
+            and discovered_issuer not in allowed_issuers
+        ):
+            allowed_issuers.append(discovered_issuer)
+        stripped_issuer = config.issuer.rstrip("/")
+        if stripped_issuer and stripped_issuer not in allowed_issuers:
+            allowed_issuers.append(stripped_issuer)
+
         try:
             signing_key = jwt.PyJWK.from_dict(jwk).key
             claims = jwt.decode(
                 id_token,
                 signing_key,
                 algorithms=list(ALLOWED_ID_TOKEN_ALGORITHMS),
-                audience=settings.oidc_client_id,
-                issuer=config.issuer,
+                audience=client_id,
+                issuer=allowed_issuers,
                 leeway=60,
                 options={"require": ["exp", "iat", "iss", "sub", "aud", "nonce"]},
             )
@@ -604,12 +631,12 @@ class OidcClient:
                 raise ValueError("Invalid nonce")
             audience = claims.get("aud")
             authorized_party = claims.get("azp")
-            if authorized_party is not None and authorized_party != settings.oidc_client_id:
+            if authorized_party is not None and authorized_party != client_id:
                 raise ValueError("Invalid authorized party")
             if (
                 isinstance(audience, list)
                 and len(audience) > 1
-                and authorized_party != settings.oidc_client_id
+                and authorized_party != client_id
             ):
                 raise ValueError("Invalid authorized party")
             subject = claims.get("sub")

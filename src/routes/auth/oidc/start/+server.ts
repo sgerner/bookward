@@ -6,6 +6,7 @@ import {
 	accountLocationWithContext,
 	accountOidcStartErrorLocation,
 	loginOidcErrorLocation,
+	loginOidcStartErrorLocation,
 	persistOidcStartCookies
 } from '#lib/server/oidc-recovery.js';
 import { safeNext } from '#lib/server/safe-next.js';
@@ -21,7 +22,7 @@ export const GET: RequestHandler = async ({ url, cookies, locals }) => {
 			`/auth/oidc/start?intent=${intent}`
 		);
 	} catch (error) {
-		if (intent === 'login') throw redirect(303, loginOidcErrorLocation('sso', next));
+		if (intent === 'login') throw redirect(303, loginOidcStartErrorLocation(error, next));
 		throw redirect(303, accountOidcStartErrorLocation(intent, error, accountContext));
 	}
 	let destination: URL;

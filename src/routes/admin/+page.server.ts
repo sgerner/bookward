@@ -1,5 +1,6 @@
 import { fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
+import { parseEnrollError, type EnrollErrorCode } from '#lib/oidc-account-state.js';
 import { EngineError, engine, throwEngineUnavailable } from '#lib/server/engine.js';
 import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
 
@@ -57,30 +58,10 @@ const failure = (
 	});
 };
 
-export type AdminEnrollErrorCode =
-	| '1'
-	| 'no_identity'
-	| 'mismatch'
-	| 'stale_auth'
-	| 'expired'
-	| 'rate_limited'
-	| 'unavailable';
-
-const ADMIN_ENROLL_ERROR_CODES = new Set<AdminEnrollErrorCode>([
-	'1',
-	'no_identity',
-	'mismatch',
-	'stale_auth',
-	'expired',
-	'rate_limited',
-	'unavailable'
-]);
+export type AdminEnrollErrorCode = EnrollErrorCode;
 
 function parseAdminEnrollError(raw: string | null): AdminEnrollErrorCode | false {
-	if (!raw) return false;
-	return ADMIN_ENROLL_ERROR_CODES.has(raw as AdminEnrollErrorCode)
-		? (raw as AdminEnrollErrorCode)
-		: '1';
+	return parseEnrollError(raw);
 }
 
 export const load: PageServerLoad = async ({ locals, url }) => {

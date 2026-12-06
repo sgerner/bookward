@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 from pathlib import Path
 import time
 from typing import Any
@@ -15,11 +16,16 @@ import jwt
 import pytest
 import respx
 
-from afterword_engine import backups, profiles
+from afterword_engine import backups, main, profiles
 from afterword_engine.config import settings
 from afterword_engine.database import initialize
 from afterword_engine.main import app
-from afterword_engine.oidc import CodedHTTPException, OidcClient, clear_oidc_cache
+from afterword_engine.oidc import (
+    CodedHTTPException,
+    OidcClient,
+    clear_oidc_cache,
+    resolve_oidc_config,
+)
 
 
 class CountingAsyncStream(httpx.AsyncByteStream):
@@ -110,8 +116,10 @@ def oidc_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         profiles.create_first_admin("owner", "owner-password-with-enough-length")
     initialize(seed_demo=False)
     clear_oidc_cache()
+    main._reset_oidc_warning_state()
     yield data_dir
     clear_oidc_cache()
+    main._reset_oidc_warning_state()
 
 
 def _mock_standard_provider(
@@ -796,3 +804,198 @@ def test_oidc_cache_invalidates_when_auth_registry_file_identity_changes(
     assert claims["sub"] == "subject-1"
     assert discovery_route.call_count == 2
     assert jwks_route.call_count == 2
+
+
+def test_resolve_oidc_config_rejects_local_http_callback_when_issuer_uses_https(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "oidc_issuer", "  https://idp.example.com  ")
+    monkeypatch.setattr(settings, "oidc_client_id", "  bookward-client  ")
+    monkeypatch.setattr(settings, "oidc_client_secret", "  super-secret-value  ")
+    monkeypatch.setattr(settings, "oidc_redirect_uri", "   ")
+    monkeypatch.setattr(settings, "public_url", "  http://127.0.0.1:3000  ")
+
+    with pytest.raises(CodedHTTPException) as exc_info:
+        resolve_oidc_config()
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.code == "oidc_misconfigured"
+    assert exc_info.value.detail == "The SSO callback URL must use HTTPS"
+
+    # Local loopback HTTP issuer continues to allow local HTTP callback for dev/tests
+    monkeypatch.setattr(settings, "oidc_issuer", "http://127.0.0.1:9000")
+    local_config = resolve_oidc_config()
+    assert local_config.redirect_uri == "http://127.0.0.1:3000/auth/oidc/callback"
+
+
+def test_auth_config_treats_whitespace_only_oidc_fields_as_disabled(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "oidc_issuer", "   ")
+    monkeypatch.setattr(settings, "oidc_client_id", "bookward-client")
+    monkeypatch.setattr(settings, "oidc_client_secret", "secret")
+
+    with TestClient(app) as http_client:
+        res = http_client.get("/auth/config")
+    assert res.status_code == 200
+    assert res.json()["oidc_enabled"] is False
+
+
+@pytest.mark.parametrize(
+    ("configured_issuer", "metadata_issuer", "token_issuer"),
+    [
+        (
+            "https://identity.example/application/o/bookward",
+            "https://identity.example/application/o/bookward/",
+            "https://identity.example/application/o/bookward/",
+        ),
+        (
+            "https://identity.example/application/o/bookward/",
+            "https://identity.example/application/o/bookward",
+            "https://identity.example/application/o/bookward",
+        ),
+    ],
+)
+@respx.mock
+def test_discovery_and_token_validation_tolerate_trailing_issuer_slash(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured_issuer: str,
+    metadata_issuer: str,
+    token_issuer: str,
+) -> None:
+    monkeypatch.setattr(settings, "oidc_issuer", configured_issuer)
+    canonical = configured_issuer.rstrip("/")
+    private_key, jwk = _make_rsa_jwk("kid-slash")
+
+    respx.get(f"{canonical}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": metadata_issuer,
+                "authorization_endpoint": f"{canonical}/authorize",
+                "token_endpoint": f"{canonical}/token",
+                "jwks_uri": f"{canonical}/jwks",
+            },
+        )
+    )
+    respx.get(f"{canonical}/jwks").mock(
+        return_value=httpx.Response(200, json={"keys": [jwk]})
+    )
+    respx.post(f"{canonical}/token").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id_token": _sign_id_token(
+                    private_key,
+                    kid="kid-slash",
+                    issuer=token_issuer,
+                    nonce="nonce-slash",
+                )
+            },
+        )
+    )
+
+    client = OidcClient()
+    verified_issuer, claims = asyncio.run(
+        client.exchange_code_and_verify(
+            code="slash-code",
+            code_verifier="verifier",
+            expected_nonce="nonce-slash",
+            purpose="login",
+        )
+    )
+    assert verified_issuer == configured_issuer.strip()
+    assert claims["sub"] == "subject-1"
+
+
+@respx.mock
+def test_oidc_coded_exceptions_emit_rate_limited_sanitized_warnings(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake_now = [1_000.0]
+    monkeypatch.setattr(main, "_oidc_warn_clock", lambda: fake_now[0])
+    secret_marker = "oidc-super-secret-do-not-log"
+    monkeypatch.setattr(settings, "oidc_client_secret", secret_marker)
+    monkeypatch.setattr(settings, "oidc_redirect_uri", "")
+    monkeypatch.setattr(settings, "public_url", "http://127.0.0.1:3000")
+
+    caplog.set_level(logging.WARNING, logger="afterword_engine.main")
+    with TestClient(app) as http_client:
+        first = http_client.get(
+            "/auth/oidc/start?intent=login&code=secret-code&nonce=secret-nonce"
+        )
+        second = http_client.get(
+            "/auth/oidc/start?intent=login&code=secret-code-2&nonce=secret-nonce-2"
+        )
+        assert first.status_code == 500
+        assert first.json() == {
+            "detail": "The SSO callback URL must use HTTPS",
+            "code": "oidc_misconfigured",
+        }
+        assert second.status_code == 500
+
+        warnings = [
+            rec.getMessage()
+            for rec in caplog.records
+            if rec.name == "afterword_engine.main"
+            and rec.levelno >= logging.WARNING
+            and rec.getMessage().startswith("OIDC request failed")
+        ]
+        assert len(warnings) == 1
+        assert "code=oidc_misconfigured" in warnings[0]
+        assert "on /auth/oidc/start:" in warnings[0]
+        assert "The SSO callback URL must use HTTPS" in warnings[0]
+
+        # Advance past 60s cooldown -> logs suppressed count
+        fake_now[0] += 61.0
+        third = http_client.get("/auth/oidc/start?intent=login&token=secret-token")
+        assert third.status_code == 500
+
+        # Also verify oidc_provider_error and oidc_provider_unavailable log warnings
+        monkeypatch.setattr(
+            settings,
+            "oidc_redirect_uri",
+            "https://bookward.example/auth/oidc/callback",
+        )
+        clear_oidc_cache()
+        respx.get("https://identity.example/.well-known/openid-configuration").mock(
+            return_value=httpx.Response(200, json={"issuer": "https://wrong.example"})
+        )
+        provider_err = http_client.get("/auth/oidc/start?intent=login&state=secret-state")
+        assert provider_err.status_code == 502
+        assert provider_err.json()["code"] == "oidc_provider_error"
+
+        clear_oidc_cache()
+        respx.get("https://identity.example/.well-known/openid-configuration").mock(
+            side_effect=httpx.ConnectError("connection refused")
+        )
+        unavail_err = http_client.get("/auth/oidc/start?intent=login&nonce=secret-nonce-3")
+        assert unavail_err.status_code == 502
+        assert unavail_err.json()["code"] == "oidc_provider_unavailable"
+
+    oidc_warnings = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.name == "afterword_engine.main"
+        and rec.levelno >= logging.WARNING
+        and rec.getMessage().startswith("OIDC request failed")
+    ]
+    assert len(oidc_warnings) == 4
+    assert "(1 similar OIDC failures suppressed)." in oidc_warnings[1]
+    assert any("code=oidc_provider_error" in msg for msg in oidc_warnings)
+    assert any("code=oidc_provider_unavailable" in msg for msg in oidc_warnings)
+    combined = "\n".join(rec.getMessage() for rec in caplog.records)
+    for forbidden in (
+        secret_marker,
+        "secret-code",
+        "secret-nonce",
+        "secret-token",
+        "secret-state",
+        "?intent=",
+    ):
+        assert forbidden not in combined
+
