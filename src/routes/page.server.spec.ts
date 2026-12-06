@@ -3083,6 +3083,15 @@ describe("page actions", () => {
 
   it("fails closed on POST and x-sveltekit-invalidated loads without an explicit view", async () => {
     const overview = {
+      counts: {
+        recommended_candidates: 7,
+      },
+      hydrated: {
+        discover: false,
+        saved: false,
+        decisions: false,
+        history: false,
+      },
       recommendation_run_id: "",
       recommendations: [],
       decisions: [],
@@ -3109,12 +3118,17 @@ describe("page actions", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
+    const overviewUrlPath = () => {
+      const parsed = new URL(String(fetchMock.mock.calls[0][0]));
+      return `${parsed.pathname}${parsed.search}`;
+    };
+
     // 1. POST form submission lacking `view` in both query string and FormData fails closed
     // even when Referer points to Discover.
     const formWithoutView = new FormData();
     formWithoutView.set("id", "42");
     formWithoutView.set("status", "saved");
-    await load({
+    const postResult = await load({
       url: new URL("http://afterword.test/?/decide"),
       request: new Request("http://afterword.test/?/decide", {
         method: "POST",
@@ -3123,7 +3137,13 @@ describe("page actions", () => {
       }),
       locals: { user: null },
     } as never);
-    expect(fetchMock.mock.calls[0][0]).toContain("track_impressions=false");
+    expect(overviewUrlPath()).toBe(
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+    );
+    expect(postResult).toMatchObject({
+      hydrated: { discover: true, saved: false, decisions: false, history: false },
+      recommendedCandidateCount: 7,
+    });
 
     // 2. POST without a form body and without `view` fails closed.
     fetchMock.mockClear();
@@ -3135,7 +3155,9 @@ describe("page actions", () => {
       }),
       locals: { user: null },
     } as never);
-    expect(fetchMock.mock.calls[0][0]).toContain("track_impressions=false");
+    expect(overviewUrlPath()).toBe(
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+    );
 
     // 3. POST with an unrecognized `view` value fails closed on mutation re-renders.
     fetchMock.mockClear();
@@ -3149,7 +3171,9 @@ describe("page actions", () => {
       }),
       locals: { user: null },
     } as never);
-    expect(fetchMock.mock.calls[0][0]).toContain("track_impressions=false");
+    expect(overviewUrlPath()).toBe(
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+    );
 
     // 4. x-sveltekit-invalidated on request.url (__data.json) without explicit ?view= fails closed.
     fetchMock.mockClear();
@@ -3161,7 +3185,9 @@ describe("page actions", () => {
       ),
       locals: { user: null },
     } as never);
-    expect(fetchMock.mock.calls[0][0]).toContain("track_impressions=false");
+    expect(overviewUrlPath()).toBe(
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+    );
 
     // 5. x-sveltekit-invalidated directly on load `url` without explicit ?view= fails closed.
     fetchMock.mockClear();
@@ -3170,7 +3196,9 @@ describe("page actions", () => {
       request: new Request("http://afterword.test/?x-sveltekit-invalidated=11"),
       locals: { user: null },
     } as never);
-    expect(fetchMock.mock.calls[0][0]).toContain("track_impressions=false");
+    expect(overviewUrlPath()).toBe(
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+    );
 
     // 6. x-sveltekit-invalidated header without explicit ?view= fails closed.
     fetchMock.mockClear();
@@ -3181,16 +3209,37 @@ describe("page actions", () => {
       }),
       locals: { user: null },
     } as never);
-    expect(fetchMock.mock.calls[0][0]).toContain("track_impressions=false");
+    expect(overviewUrlPath()).toBe(
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+    );
 
-    // 7. Standard initial GET / without x-sveltekit-invalidated still tracks Discover impressions.
+    // 7. Client data reload (`isDataRequest: true`) on Discover requests metadata-only `view=sources`
+    // while keeping `hydrated.discover = true` and propagating `recommendedCandidateCount`.
+    fetchMock.mockClear();
+    const dataReloadResult = await load({
+      url: new URL("http://afterword.test/?view=discover"),
+      isDataRequest: true,
+      locals: { user: null },
+    } as never);
+    expect(overviewUrlPath()).toBe(
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources",
+    );
+    expect(dataReloadResult).toMatchObject({
+      recommendation_run_id: "",
+      hydrated: { discover: true, saved: false, decisions: false, history: false },
+      recommendedCandidateCount: 7,
+    });
+
+    // 8. Standard initial GET / without x-sveltekit-invalidated still requests `view=discover`.
     fetchMock.mockClear();
     await load({
       url: new URL("http://afterword.test/"),
       request: new Request("http://afterword.test/"),
       locals: { user: null },
     } as never);
-    expect(fetchMock.mock.calls[0][0]).not.toContain("track_impressions=false");
+    expect(overviewUrlPath()).toBe(
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=discover",
+    );
   });
 
   it("marks unknown digest periods unrequested and returns an empty digestReview.books slice", async () => {
