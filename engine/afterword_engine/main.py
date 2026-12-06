@@ -272,6 +272,7 @@ from .quality import (
     _HIDDEN_USER_DISMISSAL_GUARD_SQL,
     _due_candidate_quality_breakdown,
     _parse_flags_list,
+    _parse_quality_flags,
     _scan_due_candidate_quality,
     _strip_dynamic_flags,
     _utc_audit_timestamp,
@@ -6471,11 +6472,11 @@ def delete_reading_history_entry(
                 (read_id,),
             ).fetchall()
         ]
-        deleted_identity_rows = read_identity_rows_with_current_verified_work_ids(
+        deleted_enriched_reads = read_identity_rows_with_current_verified_work_ids(
             [deleted_read],
             target_meta_rows,
         )
-        deleted_index = ReadIdentityIndex.from_reads(deleted_identity_rows)
+        deleted_index = ReadIdentityIndex.from_reads(deleted_enriched_reads)
 
         remaining_reads = [
             dict(item)
@@ -6492,12 +6493,16 @@ def delete_reading_history_entry(
                 (read_id,),
             ).fetchall()
         ]
-        remaining_index = ReadIdentityIndex.from_reads(
-            read_identity_rows_with_current_verified_work_ids(
-                remaining_reads,
-                remaining_meta_rows,
-            )
+        remaining_enriched_reads = read_identity_rows_with_current_verified_work_ids(
+            remaining_reads,
+            remaining_meta_rows,
         )
+        remaining_index = ReadIdentityIndex.from_reads(remaining_enriched_reads)
+        deleted_read_still_suppressed = any(
+            remaining_index.matches(rem) for rem in deleted_enriched_reads
+        ) or any(deleted_index.matches(rem) for rem in remaining_enriched_reads)
+        if deleted_read_still_suppressed:
+            still_suppressed_by_other_read = True
 
         exact_key = f"read:{read_id:08d}"
         prefix_glob = f"read:{read_id:08d}:*"
@@ -6533,15 +6538,12 @@ def delete_reading_history_entry(
             is not None
         )
         if not had_attributed_read_outcome and deleted_event_ids:
-            ordered_check_eids = sorted(deleted_event_ids)
-            check_eid_marks = ",".join("?" for _ in ordered_check_eids)
-            had_attributed_read_outcome = (
-                con.execute(
-                    f"SELECT 1 FROM recommendation_outcomes WHERE event_id IN ({check_eid_marks}) LIMIT 1",
-                    ordered_check_eids,
-                ).fetchone()
-                is not None
-            )
+            check_eids = sorted(deleted_event_ids)
+            check_marks = ",".join("?" for _ in check_eids)
+            had_attributed_read_outcome = con.execute(
+                f"SELECT 1 FROM recommendation_outcomes WHERE event_id IN ({check_marks}) LIMIT 1",
+                check_eids,
+            ).fetchone() is not None
         deleted_source_lower = str(deleted_read.get("source") or "").strip().casefold()
         is_unattributed_historical_read = had_historical_read_event or (
             deleted_source_lower in HISTORICAL_READ_SOURCES
@@ -6582,58 +6584,54 @@ def delete_reading_history_entry(
         }
 
         projection = _candidate_quality_identity_projection(con)
+        has_cs = has_candidate_sources_table(con)
+        source_enabled_expr = (
+            "CASE WHEN s.enabled=1 OR EXISTS ("
+            "SELECT 1 FROM candidate_sources cs JOIN sources s2 ON s2.id=cs.source_id "
+            "WHERE cs.candidate_id=c.id AND s2.enabled=1"
+            ") THEN 1 ELSE 0 END"
+            if has_cs
+            else "CASE WHEN s.enabled=1 THEN 1 ELSE 0 END"
+        )
         read_candidates = [
             dict(item)
             for item in con.execute(
                 f"SELECT c.*, {projection}, "
-                "COALESCE(q.flags_json, '[]') AS flags_json, "
                 "COALESCE(q.quality_score, 0) AS quality_score, "
+                "COALESCE(q.flags_json, '[]') AS flags_json, "
                 "CASE WHEN q.candidate_id IS NOT NULL THEN 1 ELSE 0 END AS has_quality_row, "
-                "COALESCE(s.enabled, 0) AS source_enabled, "
-                "s.name AS source_name "
+                f"{source_enabled_expr} AS source_enabled "
                 "FROM candidates c "
                 "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                 "LEFT JOIN sources s ON s.id=c.source_id "
-                f"WHERE c.status='read' OR (c.status='hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL}) "
-                "ORDER BY CASE WHEN c.status='read' THEN 0 ELSE 1 END, "
-                "COALESCE(q.quality_score, 0) DESC, c.score DESC, c.id"
+                "WHERE c.status='read' "
+                "ORDER BY c.id"
             ).fetchall()
         ]
-        reconcile_scope_ids: set[int] = set()
+        initial_statuses: dict[int, str] = {}
+        intrinsically_rejected_overlaps: list[dict[str, Any]] = []
+        suppressed_read_ids: list[int] = []
+        discover_reconcile_ids: list[int] = []
         unmatched_candidates: list[dict[str, Any]] = []
-        unmatched_rejected_read_candidates: list[dict[str, Any]] = []
-        discover_candidate_index = WorkIdentityIndex()
         for cand in read_candidates:
             cid = int(cand["id"])
             projected_cand = _projected_verified_identity_row(cand)
-            matched_deleted = (
-                cid in deleted_linked_candidate_ids or deleted_index.matches(projected_cand)
-            )
+            matched_deleted = cid in deleted_linked_candidate_ids or deleted_index.matches(projected_cand)
             if not matched_deleted:
                 continue
-            reconcile_scope_ids.add(cid)
             matched_remaining = (
-                cid in remaining_linked_candidate_ids or remaining_index.matches(projected_cand)
+                deleted_read_still_suppressed
+                or cid in remaining_linked_candidate_ids
+                or remaining_index.matches(projected_cand)
             )
             if matched_remaining:
                 still_suppressed_by_other_read = True
                 continue
-            cand_status = str(cand["status"])
+            initial_statuses[cid] = "read"
             if is_intrinsically_rejected_candidate(cand, check_local_defects=True):
-                if cand_status == "read":
-                    unmatched_rejected_read_candidates.append(cand)
-                continue
-            if effective_target == "shortlist":
-                if cand_status == "read":
-                    unmatched_candidates.append(cand)
+                intrinsically_rejected_overlaps.append(cand)
             else:
-                if cand_status == "read" or cand_status == "hidden":
-                    if cand_status == "hidden" and discover_candidate_index.matches(
-                        projected_cand
-                    ):
-                        continue
-                    discover_candidate_index.add(projected_cand)
-                    unmatched_candidates.append(cand)
+                unmatched_candidates.append(cand)
 
         already_shortlisted_candidates: list[dict[str, Any]] = []
         if effective_target == "shortlist" and not unmatched_candidates:
@@ -6641,23 +6639,25 @@ def delete_reading_history_entry(
                 dict(item)
                 for item in con.execute(
                     f"SELECT c.*, {projection}, "
+                    "COALESCE(q.quality_score, 0) AS quality_score, "
                     "COALESCE(q.flags_json, '[]') AS flags_json, "
-                "COALESCE(q.quality_score, 0) AS quality_score, "
                     "CASE WHEN q.candidate_id IS NOT NULL THEN 1 ELSE 0 END AS has_quality_row, "
-                    "COALESCE(s.enabled, 0) AS source_enabled, "
-                    "s.name AS source_name "
+                    f"{source_enabled_expr} AS source_enabled "
                     "FROM candidates c "
                     "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                     "LEFT JOIN sources s ON s.id=c.source_id "
                     "WHERE c.status IN ('saved', 'imported', 'recommended', 'maybe_later', 'new', 'rejected') "
-                    f"OR (c.status='hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL}) "
-                    "ORDER BY CASE "
-                    "WHEN c.status IN ('saved', 'imported') THEN 0 "
-                    "WHEN c.status = 'recommended' THEN 1 "
-                    f"WHEN c.status = 'hidden' AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL} THEN 1 "
-                    "WHEN c.status = 'maybe_later' THEN 2 "
-                    "WHEN c.status = 'new' THEN 3 "
-                    "ELSE 4 END, c.score DESC, COALESCE(q.quality_score, 0) DESC, c.id DESC"
+                    f"OR (c.status='hidden' AND ({_HIDDEN_USER_DISMISSAL_GUARD_SQL})) "
+                    "ORDER BY CASE c.status "
+                    "WHEN 'saved' THEN 0 WHEN 'imported' THEN 0 "
+                    "WHEN 'recommended' THEN 1 WHEN 'hidden' THEN 1 "
+                    "WHEN 'maybe_later' THEN 2 "
+                    "WHEN 'new' THEN 3 ELSE 4 END, "
+                    "CASE WHEN COALESCE(q.quality_status, '')='accepted' THEN 1 ELSE 0 END DESC, "
+                    "COALESCE(q.quality_score, 0) DESC, "
+                    "CASE WHEN COALESCE(c.description, '')!='' THEN 1 ELSE 0 END DESC, "
+                    "CASE WHEN COALESCE(c.cover_url, '')!='' THEN 1 ELSE 0 END DESC, "
+                    "c.score DESC, c.id DESC"
                 ).fetchall()
             ]
             eligible_catalog_sources = resolve_eligible_candidate_sources(
@@ -6665,9 +6665,6 @@ def delete_reading_history_entry(
                     cand
                     for cand in catalog_candidates
                     if cand["status"] not in {"saved", "imported"}
-                    and not is_intrinsically_rejected_candidate(
-                        cand, check_local_defects=True
-                    )
                 ],
                 con=con,
             )
@@ -6676,12 +6673,13 @@ def delete_reading_history_entry(
             for cand in catalog_candidates:
                 cid = int(cand["id"])
                 projected_cand = _projected_verified_identity_row(cand)
-                if not (
-                    cid in deleted_linked_candidate_ids or deleted_index.matches(projected_cand)
-                ):
+                if not (cid in deleted_linked_candidate_ids or deleted_index.matches(projected_cand)):
                     continue
-                reconcile_scope_ids.add(cid)
-                if cid in remaining_linked_candidate_ids or remaining_index.matches(projected_cand):
+                if (
+                    deleted_read_still_suppressed
+                    or cid in remaining_linked_candidate_ids
+                    or remaining_index.matches(projected_cand)
+                ):
                     still_suppressed_by_other_read = True
                     continue
                 if cand["status"] in {"saved", "imported"}:
@@ -6689,20 +6687,128 @@ def delete_reading_history_entry(
                         {"id": cid, "status": str(cand["status"])}
                     )
                     continue
+                if is_intrinsically_rejected_candidate(cand, check_local_defects=True):
+                    if str(cand["status"]) == "hidden":
+                        intrinsically_rejected_overlaps.append(cand)
+                    continue
                 if (
                     best_promotable is None
                     and cid in eligible_catalog_sources
                     and str(cand.get("quality_status") or "pending") == "accepted"
                 ):
                     best_promotable = cand
-                elif fallback_promotable is None and not is_intrinsically_rejected_candidate(
-                    cand, check_local_defects=True
-                ):
+                elif fallback_promotable is None:
                     fallback_promotable = cand
             if not already_shortlisted_candidates:
                 chosen = best_promotable if best_promotable is not None else fallback_promotable
                 if chosen is not None:
+                    initial_statuses[int(chosen["id"])] = str(chosen["status"])
                     unmatched_candidates.append(chosen)
+        elif effective_target == "discover":
+            currently_reading_rows: list[dict[str, Any]] = []
+            try:
+                currently_reading_rows = [
+                    dict(srow)
+                    for srow in con.execute(
+                        "SELECT title, author, additional_authors, isbn, openlibrary_work_id "
+                        "FROM goodreads_shelf_items WHERE shelf IN ('currently-reading', 'did-not-finish')"
+                    ).fetchall()
+                ]
+            except sqlite3.OperationalError as exc:
+                if "no such table: goodreads_shelf_items" not in str(exc).casefold():
+                    raise
+            currently_reading_index = WorkIdentityIndex.from_items(currently_reading_rows)
+
+            shortlisted_index = WorkIdentityIndex()
+            for srow in con.execute(
+                f"SELECT c.title, c.author, c.isbn13, c.isbn10, c.source_url, {projection} "
+                "FROM candidates c "
+                "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                "WHERE c.status IN ('saved', 'imported')"
+            ).fetchall():
+                projected_srow = _projected_verified_identity_row(dict(srow))
+                if not remaining_index.matches(projected_srow):
+                    shortlisted_index.add(projected_srow)
+
+            eligible_read_unmatched: list[dict[str, Any]] = []
+            for rcand in unmatched_candidates:
+                rcid = int(rcand["id"])
+                discover_reconcile_ids.append(rcid)
+                projected_rcand = _projected_verified_identity_row(rcand)
+                if currently_reading_index.matches(projected_rcand) or shortlisted_index.matches(
+                    projected_rcand
+                ):
+                    suppressed_read_ids.append(rcid)
+                else:
+                    eligible_read_unmatched.append(rcand)
+            unmatched_candidates = eligible_read_unmatched
+
+            hidden_candidates = [
+                dict(item)
+                for item in con.execute(
+                    f"SELECT c.*, {projection}, "
+                    "COALESCE(q.quality_score, 0) AS quality_score, "
+                    "COALESCE(q.flags_json, '[]') AS flags_json, "
+                    "CASE WHEN q.candidate_id IS NOT NULL THEN 1 ELSE 0 END AS has_quality_row, "
+                    f"{source_enabled_expr} AS source_enabled "
+                    "FROM candidates c "
+                    "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+                    "LEFT JOIN sources s ON s.id=c.source_id "
+                    f"WHERE c.status='hidden' AND ({_HIDDEN_USER_DISMISSAL_GUARD_SQL}) "
+                    "ORDER BY c.id"
+                ).fetchall()
+            ]
+            matched_hidden_candidates: list[dict[str, Any]] = []
+            for hcand in hidden_candidates:
+                hcid = int(hcand["id"])
+                projected_hcand = _projected_verified_identity_row(hcand)
+                if not (
+                    hcid in deleted_linked_candidate_ids
+                    or deleted_index.matches(projected_hcand)
+                ):
+                    continue
+                if (
+                    deleted_read_still_suppressed
+                    or hcid in remaining_linked_candidate_ids
+                    or remaining_index.matches(projected_hcand)
+                ):
+                    still_suppressed_by_other_read = True
+                    continue
+                initial_statuses[hcid] = "hidden"
+                if is_intrinsically_rejected_candidate(hcand, check_local_defects=True):
+                    intrinsically_rejected_overlaps.append(hcand)
+                    continue
+                discover_reconcile_ids.append(hcid)
+                if currently_reading_index.matches(projected_hcand) or shortlisted_index.matches(
+                    projected_hcand
+                ):
+                    continue
+                matched_hidden_candidates.append(hcand)
+
+            if matched_hidden_candidates:
+                eligible_hidden_sources = set(
+                    resolve_eligible_candidate_sources(matched_hidden_candidates, con=con)
+                )
+                matched_hidden_candidates.sort(
+                    key=lambda item: (
+                        -int(int(item["id"]) in eligible_hidden_sources),
+                        -int(item["source_enabled"] or 0),
+                        -int(str(item.get("quality_status") or "") == "accepted"),
+                        -float(item.get("quality_score") or 0),
+                        -int(bool(item.get("description"))),
+                        -int(bool(item.get("cover_url"))),
+                        -float(item.get("score") or 0),
+                        int(item["id"]),
+                    )
+                )
+                covered_work_index = WorkIdentityIndex()
+                for rcand in unmatched_candidates:
+                    covered_work_index.add(_projected_verified_identity_row(rcand))
+                for hcand in matched_hidden_candidates:
+                    projected_hcand = _projected_verified_identity_row(hcand)
+                    if not covered_work_index.matches(projected_hcand):
+                        covered_work_index.add(projected_hcand)
+                        unmatched_candidates.append(hcand)
 
         if not still_suppressed_by_other_read and any(
             remaining_index.matches(rem) for rem in [deleted_read]
@@ -6753,83 +6859,60 @@ def delete_reading_history_entry(
 
         _scrub_deleted_read_explanations_in_connection(con, deleted_read, remaining_reads)
 
-        currently_reading_index = WorkIdentityIndex()
-        if effective_target == "discover" and unmatched_candidates:
-            currently_reading_rows: list[dict[str, Any]] = []
-            try:
-                for shelf_row in con.execute(
-                    "SELECT title, author, additional_authors, isbn, openlibrary_work_id "
-                    "FROM goodreads_shelf_items WHERE shelf IN ('currently-reading', 'did-not-finish')"
-                ).fetchall():
-                    currently_reading_rows.append(dict(shelf_row))
-            except sqlite3.OperationalError as exc:
-                if "no such table: goodreads_shelf_items" not in str(exc).casefold():
-                    raise
-            currently_reading_index = WorkIdentityIndex.from_items(currently_reading_rows)
-
         # ON DELETE CASCADE and AFTER DELETE triggers clean association_evidence,
         # read_metadata, metadata_field_provenance, and read embeddings.
         con.execute("DELETE FROM reads WHERE id=?", (read_id,))
 
-        for rrow in con.execute(
-            f"SELECT c.*, {projection}, q.flags_json AS flags_json "
-            "FROM candidates c "
-            "JOIN candidate_quality q ON q.candidate_id=c.id "
-            "WHERE c.status='rejected' AND q.flags_json LIKE '%read_overlap%'"
-        ).fetchall():
-            rcand = dict(rrow)
-            rcid = int(rcand["id"])
-            projected_rcand = _projected_verified_identity_row(rcand)
-            if not (
-                rcid in deleted_linked_candidate_ids
-                or deleted_index.matches(projected_rcand)
-            ):
+        seen_rejected_ids: set[int] = set()
+        for bad_cand in intrinsically_rejected_overlaps:
+            bad_cid = int(bad_cand["id"])
+            if bad_cid in seen_rejected_ids:
                 continue
-            if (
-                rcid in remaining_linked_candidate_ids
-                or remaining_index.matches(projected_rcand)
-            ):
-                continue
-            stripped = _strip_dynamic_flags(rcand.get("flags_json"))
-            if stripped != str(rcand.get("flags_json") or "[]"):
-                con.execute(
-                    "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
-                    "WHERE candidate_id=?",
-                    (stripped, rcid),
-                )
-
-        for rej_cand in unmatched_rejected_read_candidates:
-            rcid = int(rej_cand["id"])
-            local_reject = intrinsic_local_rejection_flags(rej_cand)
+            seen_rejected_ids.add(bad_cid)
             con.execute(
                 "UPDATE candidates SET status='rejected', score=0, explanation='[]', "
                 "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (rcid,),
+                (bad_cid,),
             )
+            local_reject = intrinsic_local_rejection_flags(bad_cand)
             merged_reject = [
                 flag
-                for flag in _parse_flags_list(rej_cand.get("flags_json"))
+                for flag in _parse_flags_list(bad_cand.get("flags_json"))
                 if flag not in DYNAMIC_OVERLAP_FLAGS
             ]
             for flag in local_reject:
                 if flag not in merged_reject:
                     merged_reject.append(flag)
             encoded_reject = json.dumps(merged_reject, separators=(",", ":"))
-            con.execute(
-                "INSERT INTO candidate_quality("
-                "candidate_id, quality_status, quality_score, flags_json, updated_at"
-                ") VALUES(?, 'rejected', 0, ?, CURRENT_TIMESTAMP) "
-                "ON CONFLICT(candidate_id) DO UPDATE SET "
-                "quality_status='rejected', quality_score=0, "
-                "flags_json=excluded.flags_json, updated_at=CURRENT_TIMESTAMP",
-                (rcid, encoded_reject),
+            if str(bad_cand.get("quality_status") or "").strip().casefold() != "rejected":
+                con.execute(
+                    "INSERT INTO candidate_quality("
+                    "candidate_id, quality_status, quality_score, flags_json, updated_at"
+                    ") VALUES(?, 'rejected', 0, ?, CURRENT_TIMESTAMP) "
+                    "ON CONFLICT(candidate_id) DO UPDATE SET "
+                    "quality_status='rejected', quality_score=0, "
+                    "flags_json=excluded.flags_json, updated_at=CURRENT_TIMESTAMP",
+                    (bad_cid, encoded_reject),
+                )
+            elif int(bad_cand.get("has_quality_row") or 0) == 1 and encoded_reject != str(
+                bad_cand.get("flags_json") or "[]"
+            ):
+                con.execute(
+                    "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
+                    "WHERE candidate_id=?",
+                    (encoded_reject, bad_cid),
+                )
+
+        if suppressed_read_ids:
+            con.executemany(
+                "UPDATE candidates SET status='hidden', score_batch_id=NULL, "
+                "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                [(rcid,) for rcid in suppressed_read_ids],
             )
 
         restored_candidates.extend(already_shortlisted_candidates)
-        discover_restored_ids: list[int] = []
         for cand in unmatched_candidates:
             cid = int(cand["id"])
-            reconcile_scope_ids.add(cid)
             if int(cand.get("has_quality_row") or 0) == 1:
                 stripped_flags = _strip_dynamic_flags(cand.get("flags_json"))
                 if stripped_flags != str(cand.get("flags_json") or "[]"):
@@ -6916,9 +6999,7 @@ def delete_reading_history_entry(
                         save_confidence,
                         rebind_outcome_id,
                     ) = _resolve_shortlist_save_provenance(
-                        con,
-                        cid,
-                        unattributed_historical_read=is_unattributed_historical_read,
+                        con, cid, unattributed_historical_read=is_unattributed_historical_read
                     )
                     if not prior_was_saved:
                         _clear_explicit_feedback_outcomes(
@@ -6952,15 +7033,6 @@ def delete_reading_history_entry(
                 updated_candidate_ids.append(cid)
                 restored_candidates.append({"id": cid, "status": next_status})
             else:
-                if currently_reading_index.matches(_projected_verified_identity_row(cand)):
-                    if str(cand["status"]) != "hidden":
-                        con.execute(
-                            "UPDATE candidates SET status='hidden', score_batch_id=NULL, "
-                            "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                            (cid,),
-                        )
-                        updated_candidate_ids.append(cid)
-                    continue
                 if _is_candidate_restorable(cand, con=con) and float(cand.get("score") or 0) > 0:
                     next_status = "recommended"
                     con.execute(
@@ -6994,34 +7066,57 @@ def delete_reading_history_entry(
                     event_type="restore",
                     source="ui",
                 )
-                updated_candidate_ids.append(cid)
-                discover_restored_ids.append(cid)
 
-        reconciled_unhidden_ids: set[int] = set()
-        reconcile_hidden_candidates(
-            con,
-            candidate_ids=reconcile_scope_ids,
-            extra_work_rows=deleted_identity_rows,
-            unhidden_ids_out=reconciled_unhidden_ids,
-        )
-        if effective_target == "discover":
-            tracked_discover_ids = list(
-                dict.fromkeys([*discover_restored_ids, *sorted(reconciled_unhidden_ids)])
+        if effective_target == "shortlist":
+            shortlist_reconcile_ids = list(
+                dict.fromkeys(
+                    [
+                        *(int(item["id"]) for item in unmatched_candidates),
+                        *(int(item["id"]) for item in already_shortlisted_candidates),
+                    ]
+                )
             )
-            if tracked_discover_ids:
-                marks = ",".join("?" for _ in tracked_discover_ids)
+            if shortlist_reconcile_ids:
+                reconcile_hidden_candidates(con, candidate_ids=shortlist_reconcile_ids)
+        else:
+            reconciled_unhidden_ids: set[int] = set()
+            reconciled_promoted_ids: list[int] = []
+            scoped_discover_ids = list(dict.fromkeys(discover_reconcile_ids))
+            if scoped_discover_ids:
+                reconcile_hidden_candidates(
+                    con,
+                    candidate_ids=scoped_discover_ids,
+                    extra_work_rows=deleted_enriched_reads,
+                    read_identities=deleted_enriched_reads,
+                    unhidden_ids_out=reconciled_unhidden_ids,
+                    promoted_ids_out=reconciled_promoted_ids,
+                )
+            inspect_ids = list(
+                dict.fromkeys(
+                    [
+                        *scoped_discover_ids,
+                        *sorted(reconciled_unhidden_ids),
+                        *reconciled_promoted_ids,
+                    ]
+                )
+            )
+            if inspect_ids:
+                id_marks = ",".join("?" for _ in inspect_ids)
                 post_statuses = {
                     int(item["id"]): str(item["status"])
                     for item in con.execute(
-                        f"SELECT id, status FROM candidates WHERE id IN ({marks})",
-                        tracked_discover_ids,
+                        f"SELECT id, status FROM candidates WHERE id IN ({id_marks})",
+                        inspect_ids,
                     ).fetchall()
                 }
-                for cid in tracked_discover_ids:
+                for cid in inspect_ids:
                     final_status = post_statuses.get(cid)
+                    if final_status is None:
+                        continue
+                    prior_status = initial_statuses.get(cid, "hidden")
+                    if final_status != prior_status:
+                        updated_candidate_ids.append(cid)
                     if final_status in {"recommended", "new", "saved", "imported"}:
-                        if cid not in updated_candidate_ids:
-                            updated_candidate_ids.append(cid)
                         restored_candidates.append({"id": cid, "status": final_status})
 
     _evict_profile_rated_read_vector_cache()
@@ -9237,7 +9332,12 @@ def _undo_feedback_in_connection(
         if decision["action"] == "restore"
         else {expected_status}
     )
-    if str(current["status"]) not in expected_statuses:
+    is_hidden_duplicate_after_restore = (
+        decision["action"] == "restore"
+        and str(current["status"]) == "hidden"
+        and "duplicate_identity" in _parse_quality_flags(current["flags_json"])
+    )
+    if str(current["status"]) not in expected_statuses and not is_hidden_duplicate_after_restore:
         raise HTTPException(409, "The recommendation changed after this decision")
     if raw_previous_status in {"new", "recommended", "hidden"} and is_intrinsically_rejected_candidate(
         current, check_local_defects=True
@@ -9256,6 +9356,14 @@ def _undo_feedback_in_connection(
             )
     else:
         previous_status = "new" if raw_previous_status == "hidden" else raw_previous_status
+    if is_hidden_duplicate_after_restore and str(current["quality_status"]).strip().casefold() != "rejected":
+        stripped_undo_flags = _strip_dynamic_flags(current["flags_json"])
+        if stripped_undo_flags != str(current["flags_json"] or "[]"):
+            con.execute(
+                "UPDATE candidate_quality SET flags_json=?, updated_at=CURRENT_TIMESTAMP "
+                "WHERE candidate_id=?",
+                (stripped_undo_flags, candidate_id),
+            )
     con.execute(
         "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
         (previous_status, candidate_id),
@@ -9528,7 +9636,11 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             )
             if cid != candidate_id
         ]
-        reconcile_hidden_candidates(con, candidate_ids=[candidate_id, *transitioned_shortlist_ids])
+        reconcile_hidden_candidates(
+            con,
+            candidate_ids=[candidate_id, *transitioned_shortlist_ids],
+            read_identities=[shortlist_read],
+        )
 
     read_work_identities_job_id = (
         enqueue_followup_job("read_work_identities") if read["isbn"] else None
