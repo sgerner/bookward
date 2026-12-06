@@ -1188,6 +1188,7 @@ def personalize_recommendations(
     candidate_vectors: dict[int, np.ndarray] | None = None,
     legacy_author_keys: bool = False,
     legacy_v3_policy: bool = False,
+    legacy_pre_clamp_delta: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply bounded live score adjustments and return aggregate diagnostics.
 
@@ -1253,28 +1254,49 @@ def personalize_recommendations(
         if not math.isfinite(metadata_confidence):
             metadata_confidence = 0.0
         confidence_scale = max(0.0, min(1.0, metadata_confidence))
-        if abs(semantic_delta * confidence_scale) >= 0.05:
-            semantic_adjusted_count += 1
+        scaled_semantic = semantic_delta * confidence_scale
         delta *= confidence_scale
-        if abs(delta) >= 0.05:
-            try:
-                base_score = float(item.get("score") or 0.0)
-            except (TypeError, ValueError):
-                base_score = 0.0
-            item["score"] = round(max(0.0, min(100.0, base_score + delta)), 1)
+        try:
+            base_score = float(item.get("score") or 0.0)
+        except (TypeError, ValueError):
+            base_score = 0.0
+        if not math.isfinite(base_score):
+            base_score = 0.0
+        new_score = round(max(0.0, min(100.0, base_score + delta)), 1)
+        if legacy_pre_clamp_delta:
+            if abs(scaled_semantic) >= 0.05:
+                semantic_adjusted_count += 1
+            effective_delta = delta
+            meaningful_movement = abs(delta) >= 0.05
+        else:
+            clamped_base = round(max(0.0, min(100.0, base_score)), 1)
+            effective_delta = round(new_score - clamped_base, 1)
+            meaningful_movement = abs(effective_delta) >= 0.05
+            if meaningful_movement and abs(scaled_semantic) >= 0.05:
+                semantic_new_score = round(
+                    max(0.0, min(100.0, base_score + scaled_semantic)), 1
+                )
+                if abs(round(semantic_new_score - clamped_base, 1)) >= 0.05:
+                    semantic_adjusted_count += 1
+        if meaningful_movement:
+            item["score"] = new_score
             explanation = item.get("explanation")
             if not isinstance(explanation, list):
                 explanation = []
             message = (
                 "Raised using books you shortlisted, added to Librarr, or rated highly"
-                if delta > 0
+                if effective_delta > 0
                 else "Lowered using books you rejected or rated poorly"
             )
             # Name a contributing feature only when its learned effect agrees
             # with the actual movement; semantic-only changes retain the
             # general explanation rather than inventing a seed-book match.
             contributing = sorted(
-                (feature for feature in feature_keys if effects.get(feature, 0.0) * delta > 0),
+                (
+                    feature
+                    for feature in feature_keys
+                    if effects.get(feature, 0.0) * effective_delta > 0
+                ),
                 key=lambda feature: (-abs(effects[feature]), feature),
             )
             if contributing:
@@ -1311,11 +1333,11 @@ def personalize_recommendations(
                 item["explanation"] = _insert_personalization_explanation(
                     explanation,
                     message,
-                    positive=delta > 0,
+                    positive=effective_delta > 0,
                     legacy_append=legacy_author_keys,
                 )
             adjusted_count += 1
-            max_movement = max(max_movement, abs(delta))
+            max_movement = max(max_movement, abs(effective_delta))
         adjusted.append(item)
 
     recommended = [item for item in adjusted if item.get("status") == "recommended"]

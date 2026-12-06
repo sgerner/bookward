@@ -92,7 +92,7 @@ LOGGER = logging.getLogger(__name__)
 
 POLICY = "rating-neighborhood"
 POLICY_VERSION = "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
-_LEGACY_V1_V2_DECISION_POLICY_VERSIONS = frozenset(
+_LEGACY_AUTHOR_POLICY_VERSIONS = frozenset(
     {
         "",
         "v1",
@@ -101,9 +101,11 @@ _LEGACY_V1_V2_DECISION_POLICY_VERSIONS = frozenset(
         "rating-kernel-recency-era-confidence-interaction-installation-slate-v2",
     }
 )
+_LEGACY_V1_V2_DECISION_POLICY_VERSIONS = _LEGACY_AUTHOR_POLICY_VERSIONS
 _LEGACY_DECISION_POLICY_VERSIONS = frozenset(
     {
-        *_LEGACY_V1_V2_DECISION_POLICY_VERSIONS,
+        *_LEGACY_AUTHOR_POLICY_VERSIONS,
+        "v3",
         "rating-kernel-recency-era-confidence-interaction-installation-slate-v3",
     }
 )
@@ -2212,16 +2214,23 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
         if isinstance(policy, Mapping)
         else ""
     )
-    use_legacy_policy = (
+    use_legacy_author_policy = (
         policy_version != POLICY_VERSION
         and (
-            policy_version in _LEGACY_V1_V2_DECISION_POLICY_VERSIONS
+            policy_version in _LEGACY_AUTHOR_POLICY_VERSIONS
             or policy_version.endswith(("-v1", "-v2"))
+        )
+    )
+    use_legacy_explanation_policy = (
+        policy_version != POLICY_VERSION
+        and (
+            policy_version in _LEGACY_DECISION_POLICY_VERSIONS
+            or policy_version.endswith(("-v1", "-v2", "-v3"))
         )
     )
     use_v3_policy = (
         policy_version != POLICY_VERSION
-        and not use_legacy_policy
+        and not use_legacy_author_policy
         and (
             policy_version in _LEGACY_DECISION_POLICY_VERSIONS
             or policy_version.endswith("-v3")
@@ -2232,7 +2241,7 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
     slate_policy_version = str(slate_policy.get("policy_version") or "").strip()
     use_legacy_slate = (
         slate_policy_version == "discovery-slate-v1"
-        or (not slate_policy_version and use_legacy_policy)
+        or (not slate_policy_version and use_legacy_author_policy)
     )
     use_v2_slate = (
         not use_legacy_slate
@@ -2250,8 +2259,9 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
         now=ranking_at,
         interaction_vectors=interaction_vectors,
         candidate_vectors=vector_map,
-        legacy_author_keys=use_legacy_policy,
+        legacy_author_keys=use_legacy_author_policy,
         legacy_v3_policy=use_v3_policy,
+        **({"legacy_pre_clamp_delta": True} if use_legacy_explanation_policy else {}),
     )
 
     stage_inputs = decision.get("stage_inputs") if schema_version >= 2 else {}
@@ -2302,6 +2312,7 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
                     list(llm_stage.get("adjustments") or []),
                     top_k=top_k,
                     max_delta=max_delta,
+                    **({"legacy_explanations": True} if use_legacy_explanation_policy else {}),
                 )
             elif llm_stage.get("mode") == "listwise":
                 recommended, llm_diag = apply_llm_rerank_order(
@@ -2309,12 +2320,17 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
                     list(llm_stage.get("rankings") or []),
                     top_k=top_k,
                     max_nudge=max_delta,
+                    **({"legacy_explanations": True} if use_legacy_explanation_policy else {}),
                 )
         if slate_policy.get("reason") == "digest_review":
             slate_diag = empty_slate_diagnostics(
                 "digest_review",
                 policy_version=(
-                    "discovery-slate-v1" if use_legacy_slate else "discovery-slate-v2"
+                    "discovery-slate-v1"
+                    if use_legacy_slate
+                    else "discovery-slate-v2"
+                    if use_v2_slate
+                    else SLATE_POLICY_VERSION
                 ),
             )
             replayed_final = recommended + [

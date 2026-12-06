@@ -447,3 +447,96 @@ def test_slate_caps_mixed_accented_bylines_retains_mononyms_and_ignores_non_auth
     assert diagnostics["applied"] is True
     assert diagnostics["author_repeat_swaps"] == 2
 
+
+def test_author_search_exempts_matched_contributors_while_retaining_unfiltered_and_genre_swaps(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "author-search-slate.db"))
+    monkeypatch.setattr(settings, "exploration_enabled", False)
+    initialize()
+    author_slate = [
+        book(1, "Iain M. Banks (Goodreads Author)", 99.0),
+        book(2, "Iain M. Banks", 98.5),
+        book(3, "Iain M. Banks & Coauthor", 98.0),
+        book(4, "Iain M. Banks, Jr.", 97.5),
+        book(5, "Distinct Author One", 97.2),
+        book(6, "Distinct Author Two", 97.0),
+    ]
+    unfiltered_out, unfiltered_diag = diversify_discovery_slate(author_slate)
+    assert unfiltered_diag["author_repeat_swaps"] == 2
+    assert [item["id"] for item in unfiltered_out[:4]] == [1, 2, 5, 6]
+
+    for query in ("Banks", "Iain M. Banks", "iain banks"):
+        searched_out, searched_diag = diversify_discovery_slate(
+            author_slate, search=query
+        )
+        assert searched_diag["author_repeat_swaps"] == 0
+        assert [item["id"] for item in searched_out] == [1, 2, 3, 4, 5, 6]
+        for item in searched_out:
+            assert not any("Moved up for variety" in line for line in item.get("explanation", []))
+
+    # Non-matching topic search still enforces MAX_BOOKS_PER_AUTHOR.
+    topic_out, topic_diag = diversify_discovery_slate(author_slate, search="culture")
+    assert topic_diag["author_repeat_swaps"] == 2
+    assert [item["id"] for item in topic_out[:4]] == [1, 2, 5, 6]
+
+    # End-to-end serving: author search keeps all 4 books in descending score order,
+    # whereas genre-only and unfiltered requests apply diversity swaps.
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("UPDATE candidates SET status='rejected'")
+        seeded = [
+            ("Consider Phlebas", "Iain M. Banks", 99.0, ["Space Opera"]),
+            ("The Player of Games", "Iain M. Banks", 98.5, ["Space Opera"]),
+            ("Use of Weapons", "Iain M. Banks", 98.0, ["Space Opera"]),
+            ("Excession", "Iain M. Banks", 97.5, ["Space Opera"]),
+            ("House of Suns", "Alastair Reynolds", 97.0, ["Space Opera"]),
+            ("A Fire Upon the Deep", "Vernor Vinge", 96.5, ["Space Opera"]),
+        ]
+        seeded_ids = []
+        for idx, (title, author, score, genres) in enumerate(seeded, start=1):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,genres,normalized_key) "
+                "VALUES(?,?,?,'recommended',?,?,?)",
+                (title, author, score, source_id, json.dumps(genres), f"banks-e2e-{idx}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+            seeded_ids.append(cid)
+
+    vectors = {cid: [0.0] * len(seeded_ids) for cid in seeded_ids}
+    for pos, cid in enumerate(seeded_ids):
+        vectors[cid][pos] = 1.0
+    monkeypatch.setattr(
+        "afterword_engine.main.load_cached_candidate_vectors",
+        lambda items, connection=None: vectors,
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        author_res = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "search": "Banks", "limit": 6},
+        )
+        assert author_res.status_code == 200
+        assert [item["id"] for item in author_res.json()] == seeded_ids[:4]
+        assert [item["score"] for item in author_res.json()] == [99.0, 98.5, 98.0, 97.5]
+        for item in author_res.json():
+            assert not any("Moved up for variety" in line for line in item["explanation"])
+
+        genre_res = client.get(
+            "/api/recommendations",
+            params={"status": "recommended", "genre": "Space Opera", "limit": 6},
+        )
+        assert genre_res.status_code == 200
+        assert [item["id"] for item in genre_res.json()[:4]] == [
+            seeded_ids[0],
+            seeded_ids[1],
+            seeded_ids[4],
+            seeded_ids[5],
+        ]
+

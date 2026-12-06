@@ -3714,3 +3714,289 @@ def test_delete_reading_history_scopes_preserved_runs_and_retains_untainted_batc
         assert verify_decision_evidence_replay(loaded_final)["matches_archived"] is True
 
 
+def test_replay_decision_evidence_legacy_v3_and_v4_explanation_and_post_clamp_parity(
+    database, monkeypatch
+) -> None:
+    from afterword_engine.llm_reranker import (
+        apply_llm_rerank_adjustments,
+        apply_llm_rerank_order,
+    )
+
+    legacy_v3 = "rating-kernel-recency-era-confidence-interaction-installation-slate-v3"
+    assert (
+        decision_evidence_module.POLICY_VERSION
+        == "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
+    )
+
+    with transaction() as con:
+        ceiling_cand = _candidate(con, "Ceiling Star", "Ada Prime", score=100.0)
+        rising_cand = _candidate(con, "Rising Orbit", "Beck Nova", score=82.0)
+        falling_cand = _candidate(con, "Fading Echo", "Cora Vale", score=83.0)
+        liked_anchor = _candidate(con, "Anchor Star", "Ada Prime", score=88.0)
+        disliked_anchor = _candidate(con, "Anchor Drift", "Dax Thorn", score=65.0)
+        pool = [ceiling_cand, falling_cand, rising_cand]
+        all_items = [*pool, liked_anchor, disliked_anchor]
+
+        vectors = {
+            int(ceiling_cand["id"]): [1.0, 0.0, 0.0, 0.0],
+            int(liked_anchor["id"]): [0.99, 0.05, 0.0, 0.0],
+            int(rising_cand["id"]): [0.96, 0.1, 0.0, 0.0],
+            int(falling_cand["id"]): [0.0, 1.0, 0.0, 0.0],
+            int(disliked_anchor["id"]): [0.0, 1.0, 0.0, 0.0],
+        }
+        _set_embeddings(con, all_items, vectors)
+
+    events = []
+    for idx in range(12):
+        ts = f"2026-09-{10 + idx:02d}T12:00:00+00:00"
+        events.append(
+            {
+                "id": idx + 1,
+                "candidate_id": int(liked_anchor["id"])
+                if idx < 6
+                else int(disliked_anchor["id"]),
+                "event_type": "save" if idx < 6 else "reject",
+                "value": 1.0,
+                "occurred_at": ts,
+                "created_at": ts,
+                "title": f"Observed {idx + 1}",
+                "author": "Ada Prime" if idx < 6 else "Dax Thorn",
+                "genres": ["Science fiction"],
+                "source_id": ceiling_cand["source_id"],
+                "release_date": "2026-11-01",
+                "first_publication_year": 2026,
+            }
+        )
+
+    ranking_now = datetime.fromisoformat("2026-10-02T19:37:00-07:00")
+    vec_arrays = {
+        cid: np.asarray(vec, dtype=np.float32) for cid, vec in vectors.items()
+    }
+    llm_adjustments = [
+        {
+            "id": int(rising_cand["id"]),
+            "delta": 0.9,
+            "reason": "Strong contemporary thematic match",
+        },
+        {
+            "id": int(falling_cand["id"]),
+            "delta": -1.1,
+            "reason": "Slower pacing than recent favorites",
+        },
+    ]
+
+    # 1. Legacy v3 run: ceiling 100.0 candidate gets pre-clamp boost reason & negative LLM delta has no caveat prefix
+    v3_personalized, v3_rank_meta = personalize_recommendations(
+        [dict(item, explanation=list(item["explanation"])) for item in pool],
+        events,
+        now=ranking_now,
+        interaction_vectors=vec_arrays,
+        candidate_vectors=vec_arrays,
+        legacy_pre_clamp_delta=True,
+    )
+    v3_ceiling = next(
+        item for item in v3_personalized if int(item["id"]) == int(ceiling_cand["id"])
+    )
+    assert v3_ceiling["score"] == 100.0
+    assert any(
+        line.startswith("Raised using") for line in v3_ceiling["explanation"]
+    )
+
+    v3_reranked, v3_llm_meta = apply_llm_rerank_adjustments(
+        v3_personalized,
+        llm_adjustments,
+        max_delta=1.2,
+        legacy_explanations=True,
+    )
+    v3_falling = next(
+        item for item in v3_reranked if int(item["id"]) == int(falling_cand["id"])
+    )
+    assert "LLM delta (-1.10): Slower pacing than recent favorites" in v3_falling["explanation"]
+
+    v3_final, v3_slate_meta = diversify_discovery_slate(v3_reranked)
+    with monkeypatch.context() as mp:
+        mp.setattr(decision_evidence_module, "POLICY_VERSION", legacy_v3)
+        with connect() as con:
+            v3_evidence = build_decision_evidence(
+                con,
+                base_pool=pool,
+                personalized_pool=v3_personalized,
+                final_pool=v3_final,
+                interaction_events=events,
+                cached_vectors=vec_arrays,
+                ranking_metadata=v3_rank_meta,
+                discovery_slate_metadata=v3_slate_meta,
+                llm_rerank_settings={
+                    "enabled": True,
+                    "configured": True,
+                    "model": "gpt-4o-mini",
+                    "top_k": 24,
+                    "max_delta": 1.2,
+                },
+                llm_rerank_output=v3_llm_meta,
+                llm_rerank_adjustments=llm_adjustments,
+                request_context={
+                    "status": "recommended",
+                    "limit": 8,
+                    "offset": 0,
+                    "ranking_at": ranking_now.isoformat(),
+                    "exploration_enabled": False,
+                    "exploration_epsilon": 0.0,
+                    "exploration_stable_top_k": 8,
+                },
+            )
+    v3_run_id = create_recommendation_run(
+        v3_final,
+        status="recommended",
+        limit=8,
+        offset=0,
+        decision_evidence=v3_evidence,
+    )
+    with connect() as con:
+        loaded_v3 = load_decision_evidence(con, v3_run_id)
+    assert loaded_v3 is not None
+    assert loaded_v3["decision"]["policy"]["version"] == legacy_v3
+    v3_replay = verify_decision_evidence_replay(loaded_v3)
+    assert v3_replay["matches_archived"] is True
+    assert v3_replay["max_score_drift"] == 0.0
+
+    # 2. Current v4 run: ceiling 100.0 omits zero-movement personalization reason; negative LLM delta & nudge use Reduced: caveat
+    v4_personalized, v4_rank_meta = personalize_recommendations(
+        [dict(item, explanation=list(item["explanation"])) for item in pool],
+        events,
+        now=ranking_now,
+        interaction_vectors=vec_arrays,
+        candidate_vectors=vec_arrays,
+    )
+    v4_ceiling = next(
+        item for item in v4_personalized if int(item["id"]) == int(ceiling_cand["id"])
+    )
+    assert v4_ceiling["score"] == 100.0
+    assert not any(
+        line.startswith(("Raised using", "Lowered using"))
+        for line in v4_ceiling["explanation"]
+    )
+    assert v4_rank_meta["adjusted_candidates"] == v3_rank_meta["adjusted_candidates"] - 1
+
+    v4_reranked, v4_llm_meta = apply_llm_rerank_adjustments(
+        v4_personalized,
+        llm_adjustments,
+        max_delta=1.2,
+    )
+    v4_rising = next(
+        item for item in v4_reranked if int(item["id"]) == int(rising_cand["id"])
+    )
+    v4_falling = next(
+        item for item in v4_reranked if int(item["id"]) == int(falling_cand["id"])
+    )
+    assert v4_rising["explanation"].index(
+        "LLM delta (+0.90): Strong contemporary thematic match"
+    ) < v4_rising["explanation"].index("From the default source")
+    assert (
+        v4_falling["explanation"][-1]
+        == "Reduced: LLM delta (-1.10): Slower pacing than recent favorites"
+    )
+
+    v4_final, v4_slate_meta = diversify_discovery_slate(v4_reranked)
+    with connect() as con:
+        v4_evidence = build_decision_evidence(
+            con,
+            base_pool=pool,
+            personalized_pool=v4_personalized,
+            final_pool=v4_final,
+            interaction_events=events,
+            cached_vectors=vec_arrays,
+            ranking_metadata=v4_rank_meta,
+            discovery_slate_metadata=v4_slate_meta,
+            llm_rerank_settings={
+                "enabled": True,
+                "configured": True,
+                "model": "gpt-4o-mini",
+                "top_k": 24,
+                "max_delta": 1.2,
+            },
+            llm_rerank_output=v4_llm_meta,
+            llm_rerank_adjustments=llm_adjustments,
+            request_context={
+                "status": "recommended",
+                "limit": 8,
+                "offset": 0,
+                "ranking_at": ranking_now.isoformat(),
+                "exploration_enabled": False,
+                "exploration_epsilon": 0.0,
+                "exploration_stable_top_k": 8,
+            },
+        )
+    v4_run_id = create_recommendation_run(
+        v4_final,
+        status="recommended",
+        limit=8,
+        offset=0,
+        decision_evidence=v4_evidence,
+    )
+    with connect() as con:
+        loaded_v4 = load_decision_evidence(con, v4_run_id)
+    assert loaded_v4 is not None
+    assert (
+        loaded_v4["decision"]["policy"]["version"]
+        == decision_evidence_module.POLICY_VERSION
+    )
+    v4_replay = verify_decision_evidence_replay(loaded_v4)
+    assert v4_replay["matches_archived"] is True
+    assert v4_replay["max_score_drift"] == 0.0
+
+    # 3. Listwise rankings replay parity under v4 with negative rank-nudge caveat
+    v4_rankings = [
+        {"id": int(rising_cand["id"]), "reason": "Top momentum fit"},
+        {"id": int(ceiling_cand["id"]), "reason": "High ceiling anchor"},
+        {"id": int(falling_cand["id"]), "reason": "Lower priority tone"},
+    ]
+    v4_order_reranked, v4_order_meta = apply_llm_rerank_order(
+        v4_personalized,
+        v4_rankings,
+        top_k=24,
+        max_nudge=4.0,
+    )
+    v4_order_final, v4_order_slate_meta = diversify_discovery_slate(v4_order_reranked)
+    with connect() as con:
+        v4_order_evidence = build_decision_evidence(
+            con,
+            base_pool=pool,
+            personalized_pool=v4_personalized,
+            final_pool=v4_order_final,
+            interaction_events=events,
+            cached_vectors=vec_arrays,
+            ranking_metadata=v4_rank_meta,
+            discovery_slate_metadata=v4_order_slate_meta,
+            llm_rerank_settings={
+                "enabled": True,
+                "configured": True,
+                "model": "gpt-4o-mini",
+                "top_k": 24,
+                "max_delta": 4.0,
+            },
+            llm_rerank_output=v4_order_meta,
+            llm_rerank_rankings=v4_rankings,
+            request_context={
+                "status": "recommended",
+                "limit": 8,
+                "offset": 0,
+                "ranking_at": ranking_now.isoformat(),
+                "exploration_enabled": False,
+                "exploration_epsilon": 0.0,
+                "exploration_stable_top_k": 8,
+            },
+        )
+    v4_order_run_id = create_recommendation_run(
+        v4_order_final,
+        status="recommended",
+        limit=8,
+        offset=0,
+        decision_evidence=v4_order_evidence,
+    )
+    with connect() as con:
+        loaded_v4_order = load_decision_evidence(con, v4_order_run_id)
+    assert loaded_v4_order is not None
+    assert verify_decision_evidence_replay(loaded_v4_order)["matches_archived"] is True
+
+

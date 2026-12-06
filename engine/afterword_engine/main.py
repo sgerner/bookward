@@ -221,7 +221,9 @@ from .digest import (
     validate_digest_config,
 )
 from .decision_evidence import (
+    POLICY_VERSION as DECISION_POLICY_VERSION,
     archive_recommendation_event,
+    load_decision_evidence,
     purge_recommendation_evidence,
     retract_recommendation_outcome_evidence,
 )
@@ -306,6 +308,8 @@ from .quality import (
 )
 from . import llm_reranker
 from .llm_reranker import (
+    apply_llm_rerank_adjustments,
+    apply_llm_rerank_order,
     clear_llm_rerank_cache,
     is_custom_llm_endpoint,
     rerank_with_llm_sync as _default_rerank_with_llm_sync,
@@ -4398,6 +4402,329 @@ def _extract_owned_discovery_seed(
     return None
 
 
+def _extract_owned_seed_rerank_state(
+    run_row: Any,
+    *,
+    caller_profile_id: str,
+    caller_session_id: str,
+    expected_database_path: Path,
+    expected_restore_epoch: int,
+    epoch_current: bool,
+) -> dict[str, Any] | None:
+    if (
+        not epoch_current
+        or run_row is None
+        or not caller_profile_id
+        or not caller_session_id
+    ):
+        return None
+    if not _EXPLORATION_PROFILE_ID_RE.fullmatch(caller_profile_id):
+        return None
+    raw_session = run_row["session_id"]
+    if not isinstance(raw_session, str) or raw_session.strip() != caller_session_id:
+        return None
+    raw_metadata = run_row["metadata"]
+    if (
+        not raw_metadata
+        or not isinstance(raw_metadata, str)
+        or not is_discovery_run_metadata(raw_metadata)
+    ):
+        return None
+    try:
+        parsed = json.loads(raw_metadata)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    stored_profile = parsed.get("profile_id")
+    if (
+        not isinstance(stored_profile, str)
+        or not stored_profile.strip()
+        or stored_profile.strip() != caller_profile_id
+    ):
+        return None
+    raw_rerank = parsed.get("llm_rerank")
+    if not isinstance(raw_rerank, Mapping):
+        return None
+    applied = raw_rerank.get("applied")
+    if not isinstance(applied, bool):
+        return None
+    stored_db = raw_rerank.get("database_path")
+    if not isinstance(stored_db, str) or not stored_db.strip():
+        return None
+    try:
+        if Path(stored_db).resolve() != expected_database_path.resolve():
+            return None
+    except (OSError, ValueError):
+        return None
+    stored_epoch = raw_rerank.get("restore_epoch")
+    if (
+        isinstance(stored_epoch, bool)
+        or not isinstance(stored_epoch, int)
+        or int(stored_epoch) != int(expected_restore_epoch)
+    ):
+        return None
+    raw_source = raw_rerank.get("source_run_id") or run_row["id"]
+    if not isinstance(raw_source, str) or not raw_source.strip():
+        return None
+    try:
+        source_run_id = _validate_identifier(raw_source.strip(), "recommendation run")
+    except ValueError:
+        return None
+    raw_cache_key = str(raw_rerank.get("cache_key") or "").strip()
+    cache_key = (
+        raw_cache_key if re.fullmatch(r"[0-9a-f]{64}", raw_cache_key) else ""
+    )
+    raw_mode = str(raw_rerank.get("mode") or "").strip()
+    mode = raw_mode if raw_mode in {"adjustments", "listwise"} else ""
+    raw_top_k = raw_rerank.get("top_k")
+    top_k = (
+        int(raw_top_k)
+        if isinstance(raw_top_k, int) and not isinstance(raw_top_k, bool) and raw_top_k >= 0
+        else None
+    )
+    raw_max_delta = raw_rerank.get("max_delta")
+    max_delta = (
+        float(raw_max_delta)
+        if isinstance(raw_max_delta, (int, float))
+        and not isinstance(raw_max_delta, bool)
+        and math.isfinite(float(raw_max_delta))
+        and float(raw_max_delta) >= 0.0
+        else None
+    )
+    state: dict[str, Any] = {
+        "applied": applied,
+        "reason": str(raw_rerank.get("reason") or "")[:64],
+        "cache_key": cache_key,
+        "database_path": str(expected_database_path.resolve()),
+        "restore_epoch": int(expected_restore_epoch),
+        "source_run_id": source_run_id,
+    }
+    if mode:
+        state["mode"] = mode
+    if top_k is not None:
+        state["top_k"] = top_k
+    if max_delta is not None:
+        state["max_delta"] = max_delta
+    raw_payload = raw_rerank.get("payload")
+    if isinstance(raw_payload, Mapping):
+        state["payload"] = dict(raw_payload)
+    return state
+
+
+def _resolve_seed_rerank_state(
+    connection,
+    *,
+    offset: int,
+    profile_id: str = "",
+    session_id: str = "",
+    seed_run_id: str | None = None,
+    llm_profile_id: str = "",
+    llm_database_path: Path,
+) -> dict[str, Any] | None:
+    if not seed_run_id or int(offset) <= 0:
+        return None
+    caller_profile_id = (profile_id or "").strip()
+    caller_session_id = (session_id or "").strip()
+    if caller_session_id:
+        _validate_identifier(caller_session_id, "session identifier")
+    validated_seed = _validate_identifier(seed_run_id, "seed recommendation run")
+    if (
+        not caller_profile_id
+        or not caller_session_id
+        or not _connection_matches_profile(connection, caller_profile_id)
+    ):
+        return None
+    resolved_db_path, current_epoch, epoch_current = (
+        llm_reranker.resolve_rerank_restore_epoch(
+            llm_profile_id or caller_profile_id, llm_database_path
+        )
+    )
+    if not epoch_current:
+        return None
+    if connection is not None:
+        run_row = connection.execute(
+            "SELECT id, session_id, metadata FROM recommendation_runs "
+            "WHERE id=? AND session_id=?",
+            (validated_seed, caller_session_id),
+        ).fetchone()
+    else:
+        with profile_scope(caller_profile_id):
+            run_row = row(
+                "SELECT id, session_id, metadata FROM recommendation_runs "
+                "WHERE id=? AND session_id=?",
+                (validated_seed, caller_session_id),
+            )
+    return _extract_owned_seed_rerank_state(
+        run_row,
+        caller_profile_id=caller_profile_id,
+        caller_session_id=caller_session_id,
+        expected_database_path=resolved_db_path,
+        expected_restore_epoch=current_epoch,
+        epoch_current=epoch_current,
+    )
+
+
+def _replay_owned_seed_rerank(
+    connection,
+    candidates: Sequence[dict[str, Any]],
+    seed_state: Mapping[str, Any],
+    *,
+    caller_profile_id: str,
+    caller_session_id: str,
+    llm_profile_id: str,
+    llm_database_path: Path,
+) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+    if not seed_state.get("applied"):
+        return None
+    seed_top_k = (
+        int(seed_state["top_k"])
+        if seed_state.get("top_k") is not None
+        else int(settings.llm_rerank_top_k)
+    )
+    seed_max_delta = (
+        float(seed_state["max_delta"])
+        if seed_state.get("max_delta") is not None
+        else float(settings.llm_rerank_max_delta)
+    )
+    cache_key = str(seed_state.get("cache_key") or "").strip()
+    expected_epoch = int(seed_state["restore_epoch"])
+    if cache_key:
+        cached_replay = llm_reranker.replay_cached_rerank_by_key(
+            candidates,
+            cache_key=cache_key,
+            profile_id=llm_profile_id or caller_profile_id,
+            database_path=llm_database_path,
+            expected_restore_epoch=expected_epoch,
+            top_k=seed_top_k,
+            max_delta=seed_max_delta,
+        )
+        if cached_replay is not None:
+            return cached_replay
+
+    resolved_db_path, current_epoch, epoch_current = (
+        llm_reranker.resolve_rerank_restore_epoch(
+            llm_profile_id or caller_profile_id, llm_database_path
+        )
+    )
+    if not epoch_current or current_epoch != expected_epoch:
+        return None
+
+    def _apply_stage_payload(
+        kind: str,
+        items: Sequence[dict[str, Any]],
+        *,
+        top_k_val: int,
+        max_delta_val: float,
+        legacy_explanations: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        if kind == "adjustments":
+            reranked, diag = apply_llm_rerank_adjustments(
+                candidates,
+                items,
+                top_k=top_k_val,
+                max_delta=max_delta_val,
+                **({"legacy_explanations": True} if legacy_explanations else {}),
+            )
+        else:
+            reranked, diag = apply_llm_rerank_order(
+                candidates,
+                items,
+                top_k=top_k_val,
+                max_nudge=max_delta_val,
+                **({"legacy_explanations": True} if legacy_explanations else {}),
+            )
+        return reranked, {
+            **diag,
+            "cached": True,
+            **({"cache_key": cache_key} if cache_key else {}),
+            "restore_epoch": current_epoch,
+        }
+
+    source_run_id = str(seed_state.get("source_run_id") or "").strip()
+    source_state: dict[str, Any] | None = None
+    if source_run_id:
+        def _load_from_con(con):
+            src_row = con.execute(
+                "SELECT id, session_id, metadata FROM recommendation_runs "
+                "WHERE id=? AND session_id=?",
+                (source_run_id, caller_session_id),
+            ).fetchone()
+            verified_src = _extract_owned_seed_rerank_state(
+                src_row,
+                caller_profile_id=caller_profile_id,
+                caller_session_id=caller_session_id,
+                expected_database_path=resolved_db_path,
+                expected_restore_epoch=current_epoch,
+                epoch_current=epoch_current,
+            )
+            if verified_src is None:
+                return None, None
+            return verified_src, load_decision_evidence(con, source_run_id)
+
+        if connection is not None:
+            source_state, evidence = _load_from_con(connection)
+        else:
+            with profile_scope(caller_profile_id), connect() as scoped_con:
+                source_state, evidence = _load_from_con(scoped_con)
+
+        if isinstance(evidence, Mapping) and evidence.get("capture_status") == "complete":
+            decision_doc = evidence.get("decision")
+            if not isinstance(decision_doc, Mapping):
+                decision_doc = evidence
+            policy = decision_doc.get("policy") or {}
+            policy_ver = (
+                str(policy.get("version") or "").strip()
+                if isinstance(policy, Mapping)
+                else ""
+            )
+            use_legacy_exp = policy_ver != DECISION_POLICY_VERSION and policy_ver.endswith(
+                ("-v1", "-v2", "-v3")
+            )
+            stage_inputs = decision_doc.get("stage_inputs") or {}
+            llm_stage = (
+                stage_inputs.get("llm_rerank")
+                if isinstance(stage_inputs, Mapping)
+                else None
+            )
+            if isinstance(llm_stage, Mapping) and llm_stage.get("mode") in {
+                "adjustments",
+                "listwise",
+            }:
+                stage_cfg = llm_stage.get("settings") or {}
+                stage_top_k = int(stage_cfg.get("top_k", seed_top_k))
+                stage_max_delta = float(stage_cfg.get("max_delta", seed_max_delta))
+                stage_mode = str(llm_stage["mode"])
+                stage_items = list(
+                    llm_stage.get(
+                        "adjustments" if stage_mode == "adjustments" else "rankings"
+                    )
+                    or []
+                )
+                return _apply_stage_payload(
+                    stage_mode,
+                    stage_items,
+                    top_k_val=stage_top_k,
+                    max_delta_val=stage_max_delta,
+                    legacy_explanations=use_legacy_exp,
+                )
+
+    inline_payload = seed_state.get("payload")
+    if not isinstance(inline_payload, Mapping) and isinstance(source_state, Mapping):
+        inline_payload = source_state.get("payload")
+    if isinstance(inline_payload, Mapping):
+        kind = str(inline_payload.get("kind") or "")
+        items = inline_payload.get("items")
+        if kind in {"adjustments", "listwise"} and isinstance(items, list):
+            return _apply_stage_payload(
+                kind,
+                [dict(entry) for entry in items if isinstance(entry, Mapping)],
+                top_k_val=seed_top_k,
+                max_delta_val=seed_max_delta,
+            )
+    return None
+
+
 def _resolve_exploration_seed(
     connection,
     *,
@@ -4679,6 +5006,7 @@ def _prepare_tracked_recommendations(
     llm_active = False
     llm_needs_network = False
     cached_llm_result: tuple[list[dict[str, Any]], dict[str, Any]] | None = None
+    seed_rerank_state: dict[str, Any] | None = None
     profile_key = (
         llm_reranker.current_llm_profile_key()
         if conn_matches_active
@@ -4720,6 +5048,16 @@ def _prepare_tracked_recommendations(
                 track_impressions=effective_track,
             )
         )
+        if effective_track and seed_run_id and int(offset) > 0:
+            seed_rerank_state = _resolve_seed_rerank_state(
+                connection,
+                offset=offset,
+                profile_id=authenticated_profile_id,
+                session_id=effective_session_id,
+                seed_run_id=seed_run_id,
+                llm_profile_id=llm_profile_id,
+                llm_database_path=llm_database_path,
+            )
         try:
             # Score the full eligible recommendation pool before pagination so
             # a learned preference can promote a strong match from below the
@@ -4823,7 +5161,66 @@ def _prepare_tracked_recommendations(
                             or not llm_adapter.requires_api_key
                         )
                     )
-                    if llm_ready:
+                    if seed_rerank_state is not None:
+                        if not seed_rerank_state["applied"]:
+                            if llm_ready or seed_rerank_state.get("reason") not in {
+                                "",
+                                "disabled",
+                            }:
+                                learning_metadata["llm_rerank"] = {
+                                    "applied": False,
+                                    "reason": "pinned_seed_unreranked",
+                                }
+                        elif len(recommended_candidates) < 2:
+                            learning_metadata["llm_rerank"] = {
+                                "applied": False,
+                                "reason": "insufficient_candidates",
+                            }
+                        else:
+                            cached_llm_result = _replay_owned_seed_rerank(
+                                connection,
+                                recommended_candidates,
+                                seed_rerank_state,
+                                caller_profile_id=authenticated_profile_id,
+                                caller_session_id=effective_session_id,
+                                llm_profile_id=llm_profile_id,
+                                llm_database_path=llm_database_path,
+                            )
+                            if (
+                                cached_llm_result is None
+                                and llm_ready
+                                and rerank_with_llm_sync is _default_rerank_with_llm_sync
+                            ):
+                                read_rows, llm_events = _load_llm_rerank_inputs(
+                                    connection,
+                                    interaction_events,
+                                    projected_reads=projected_reads,
+                                )
+                                cached_llm_result = llm_reranker.try_cached_rerank(
+                                    read_rows,
+                                    recommended_candidates,
+                                    interaction_events=llm_events,
+                                    profile_id=llm_profile_id,
+                                    database_path=llm_database_path,
+                                    api_url=llm_cfg["api_url"],
+                                    api_key=llm_cfg["api_key"],
+                                    model=llm_cfg["model"],
+                                    top_k=seed_rerank_state.get("top_k") or top_k,
+                                    max_delta=(
+                                        seed_rerank_state["max_delta"]
+                                        if seed_rerank_state.get("max_delta") is not None
+                                        else settings.llm_rerank_max_delta
+                                    ),
+                                    mode=llm_cfg.get("mode", ""),
+                                )
+                            llm_needs_network = False
+                            llm_active = cached_llm_result is not None
+                            if not llm_active:
+                                learning_metadata["llm_rerank"] = {
+                                    "applied": False,
+                                    "reason": "seed_rerank_unavailable",
+                                }
+                    elif llm_ready:
                         skip_zero_head = (
                             top_k <= 0
                             or (
@@ -4843,7 +5240,7 @@ def _prepare_tracked_recommendations(
                                 "reason": "insufficient_candidates",
                             }
                         else:
-                            cache_only = is_filtered or int(offset) >= top_k
+                            cache_only = int(offset) >= top_k
                             circuit = (
                                 None
                                 if cache_only or rerank_with_llm_sync is not _default_rerank_with_llm_sync
@@ -4885,7 +5282,7 @@ def _prepare_tracked_recommendations(
                                     )
                                 llm_needs_network = not cache_only and cached_llm_result is None
                                 llm_active = llm_needs_network or cached_llm_result is not None
-                                if not llm_active and not is_filtered:
+                                if not llm_active:
                                     learning_metadata["llm_rerank"] = {
                                         "applied": False,
                                         "reason": "skipped_offset",
@@ -5003,6 +5400,7 @@ def _prepare_tracked_recommendations(
         "llm_active": llm_active,
         "llm_needs_network": llm_needs_network,
         "cached_llm_result": cached_llm_result,
+        "seed_rerank_state": seed_rerank_state,
         "llm_cfg": llm_cfg,
         "read_rows": read_rows,
         "llm_events": llm_events,
@@ -5274,7 +5672,13 @@ def _complete_tracked_recommendations(
                     learning_metadata["llm_rerank"] = {
                         key: value
                         for key, value in llm_diag.items()
-                        if key not in {"adjustments", "rankings"}
+                        if key
+                        not in {
+                            "adjustments",
+                            "rankings",
+                            "cache_key",
+                            "restore_epoch",
+                        }
                     }
             if pool_summary is not None:
                 pool_summary["recommended_total"] = len(recommended)
@@ -5315,7 +5719,7 @@ def _complete_tracked_recommendations(
                 )
             elif recommended:
                 diversified, discovery_metadata = diversify_discovery_slate(
-                    recommended, cached_vectors
+                    recommended, cached_vectors, search=search
                 )
                 # Sample the discovery pool before pagination so shortlist/imported
                 # candidates never inflate tail_size and paginated discovery slices
@@ -5485,6 +5889,82 @@ def _complete_tracked_recommendations(
             "reason": "base_ranker_fallback" if can_personalize else "non_ranking_request",
             "captured_at": ranking_at.isoformat(),
         }
+    llm_rerank_state: dict[str, Any] | None = None
+    try:
+        resolved_db_path, current_epoch, _epoch_ok = (
+            llm_reranker.resolve_rerank_restore_epoch(
+                prepared.get("llm_profile_id"), prepared.get("llm_database_path")
+            )
+        )
+        prior_seed_state = prepared.get("seed_rerank_state")
+        if int(offset) > 0 and isinstance(prior_seed_state, Mapping):
+            llm_rerank_state = {
+                k: v for k, v in prior_seed_state.items() if k != "payload"
+            }
+        elif int(offset) == 0 and planned_run_id:
+            diag_source: Mapping[str, Any] = (
+                llm_rerank_output
+                if isinstance(llm_rerank_output, Mapping)
+                else (
+                    learning_metadata.get("llm_rerank")
+                    if isinstance(learning_metadata.get("llm_rerank"), Mapping)
+                    else {}
+                )
+            )
+            applied_rerank = bool(diag_source.get("applied"))
+            reason_val = str(
+                diag_source.get("reason")
+                or (
+                    "cached"
+                    if applied_rerank and diag_source.get("cached")
+                    else "applied"
+                    if applied_rerank
+                    else "disabled"
+                )
+            )[:64]
+            raw_ck = str(diag_source.get("cache_key") or "").strip()
+            recorded_epoch = (
+                int(diag_source["restore_epoch"])
+                if isinstance(diag_source.get("restore_epoch"), int)
+                and not isinstance(diag_source.get("restore_epoch"), bool)
+                else int(current_epoch)
+            )
+            llm_rerank_state = {
+                "applied": applied_rerank,
+                "reason": reason_val,
+                "cache_key": raw_ck if re.fullmatch(r"[0-9a-f]{64}", raw_ck) else "",
+                "database_path": str(resolved_db_path),
+                "restore_epoch": recorded_epoch,
+                "source_run_id": planned_run_id,
+            }
+            if applied_rerank:
+                mode_val = str(diag_source.get("mode") or "")
+                if mode_val in {"adjustments", "listwise"}:
+                    llm_rerank_state["mode"] = mode_val
+                llm_rerank_state["top_k"] = int(
+                    diag_source.get("top_k", prepared.get("top_k", settings.llm_rerank_top_k))
+                )
+                llm_rerank_state["max_delta"] = float(
+                    diag_source.get("max_delta", settings.llm_rerank_max_delta)
+                )
+                if decision_evidence.get("capture_status") != "complete":
+                    if mode_val == "adjustments" and isinstance(
+                        diag_source.get("adjustments"), list
+                    ):
+                        llm_rerank_state["payload"] = {
+                            "kind": "adjustments",
+                            "items": list(diag_source["adjustments"]),
+                        }
+                    elif mode_val == "listwise" and isinstance(
+                        diag_source.get("rankings"), list
+                    ):
+                        llm_rerank_state["payload"] = {
+                            "kind": "listwise",
+                            "items": list(diag_source["rankings"]),
+                        }
+    except Exception:
+        llm_rerank_state = None
+
     persist_started = time.perf_counter()
     run_id = create_recommendation_run(
         discovery_slice,
@@ -5499,6 +5979,7 @@ def _complete_tracked_recommendations(
         surface=surface,
         ranking_metadata=learning_metadata,
         discovery_slate_metadata=discovery_metadata,
+        llm_rerank_state=llm_rerank_state,
         candidate_match_keys=prepared.get("candidate_match_keys"),
     )
     performance_logger.info(
@@ -6578,6 +7059,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
     job_id = enqueue_followup_job("score")
     raw_rating = updated.get("rating")
     normalized_rating = (
@@ -9765,6 +10247,7 @@ def _apply_feedback(
         check_ids = _collect_rescore_check_ids(con, [candidate_id, *sorted(unhidden_ids)])
         if check_ids:
             needs_rescore = _candidates_need_rescore(con, check_ids)
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
     if needs_rescore:
         schedule_eager_rescore_if_needed()
     result = {
@@ -10060,6 +10543,7 @@ def _apply_undo_feedback(
         check_ids = _collect_rescore_check_ids(con, [candidate_id, *sorted(unhidden_ids)])
         if check_ids:
             needs_rescore = _candidates_need_rescore(con, check_ids)
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
     if needs_rescore:
         schedule_eager_rescore_if_needed()
     return restored
@@ -10151,6 +10635,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         )
 
     job_id = enqueue_followup_job("score")
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
     read_work_identities_job_id = (
         enqueue_followup_job("read_work_identities") if read["isbn"] else None
     )
@@ -10335,6 +10820,7 @@ def _apply_bulk_feedback(
             )
         check_ids = _collect_rescore_check_ids(con, [*found, *sorted(unhidden_ids)])
         needs_rescore = bool(check_ids) and _candidates_need_rescore(con, check_ids)
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
     if needs_rescore:
         schedule_eager_rescore_if_needed()
     effective_status = (
@@ -10408,6 +10894,7 @@ def _apply_bulk_undo_feedback(
         )
         if check_ids:
             needs_rescore = _candidates_need_rescore(con, check_ids)
+    clear_llm_rerank_cache(current_profile_id() or "legacy")
     if needs_rescore:
         schedule_eager_rescore_if_needed()
     return {"undone": len(restored), "items": restored}

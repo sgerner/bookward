@@ -244,6 +244,7 @@ def create_recommendation_run(
     surface: str | None = None,
     ranking_metadata: dict[str, Any] | None = None,
     discovery_slate_metadata: dict[str, Any] | None = None,
+    llm_rerank_state: dict[str, Any] | None = None,
     decision_evidence: dict[str, Any] | None = None,
     candidate_match_keys: Mapping[int, Any] | None = None,
 ) -> str:
@@ -304,6 +305,22 @@ def create_recommendation_run(
         metadata["interaction_learning"] = ranking_metadata
     if discovery_slate_metadata:
         metadata["discovery_slate"] = discovery_slate_metadata
+    if llm_rerank_state:
+        rerank_state_copy = dict(llm_rerank_state)
+        metadata["llm_rerank"] = rerank_state_copy
+        try:
+            encoded_probe = json.dumps(
+                metadata, sort_keys=True, separators=(",", ":"), allow_nan=False
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Event metadata must be JSON serializable") from exc
+        if (
+            len(encoded_probe.encode("utf-8")) > MAX_METADATA_BYTES
+            and "payload" in rerank_state_copy
+        ):
+            metadata["llm_rerank"] = {
+                k: v for k, v in rerank_state_copy.items() if k != "payload"
+            }
     now = utc_now()
     with transaction() as con:
         con.execute(

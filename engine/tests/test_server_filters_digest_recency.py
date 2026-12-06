@@ -207,11 +207,18 @@ def test_filtered_recommendations_skip_llm_reranker_and_full_slate_evidence(
     import afterword_engine.llm_reranker as llm_reranker
 
     rerank_calls = 0
+    seen_background_flags: list[bool] = []
 
     def fake_rerank(reads, candidates, **kwargs):
         nonlocal rerank_calls
         rerank_calls += 1
-        return list(candidates), {"applied": True, "reranked_count": len(candidates)}
+        seen_background_flags.append(bool(kwargs.get("background_on_miss")))
+        return list(candidates), {
+            "applied": False,
+            "reason": "cache_miss",
+            "cached": False,
+            "queued": True,
+        }
 
     monkeypatch.setattr(llm_reranker, "rerank_with_llm_sync", fake_rerank)
     with transaction() as con:
@@ -245,10 +252,11 @@ def test_filtered_recommendations_skip_llm_reranker_and_full_slate_evidence(
         )
         assert filtered.status_code == 200
         assert len(filtered.json()) == 1
-        assert rerank_calls == 1  # External LLM reranker was NOT called for filtered query
+        assert rerank_calls == 2
+        assert seen_background_flags == [True, True]
 
         latest_filtered = row(
-            "SELECT e.capture_status, e.reason, e.payload_bytes, e.vector_count "
+            "SELECT r.metadata, e.capture_status, e.reason, e.payload_bytes, e.vector_count "
             "FROM recommendation_run_evidence e "
             "JOIN recommendation_runs r ON r.id = e.run_id "
             "ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1"
@@ -257,6 +265,13 @@ def test_filtered_recommendations_skip_llm_reranker_and_full_slate_evidence(
         assert latest_filtered["reason"] == "filtered_query"
         assert latest_filtered["vector_count"] == 0
         assert latest_filtered["payload_bytes"] < latest_unfiltered["payload_bytes"]
+        filtered_meta = json.loads(latest_filtered["metadata"])
+        assert filtered_meta["interaction_learning"]["llm_rerank"] == {
+            "applied": False,
+            "reason": "cache_miss",
+            "cached": False,
+            "queued": True,
+        }
 
         runs_before_empty = row("SELECT COUNT(*) count FROM recommendation_runs")["count"]
         empty_filtered = client.get(
@@ -1356,3 +1371,43 @@ def test_digest_review_preserves_delivery_order_without_variety_notes_and_isolat
         assert evidence_outcomes[0]["label"] == 1.0
         assert evidence_outcomes[0]["label_kind"] == "explicit_feedback"
 
+
+
+def test_select_digest_reason_skips_negative_llm_deltas_and_nudges():
+    from afterword_engine.digest import _select_digest_reason
+
+    with_positive = {
+        "explanation": [
+            "Reduced: LLM delta (-1.20): Older classic canon",
+            "Reduced: LLM rerank (-0.90): Lower fit",
+            "Closest highly rated title: Piranesi",
+            "From Speculative Feed",
+        ],
+        "source_name": "Speculative Feed",
+    }
+    assert _select_digest_reason(with_positive) == "Closest highly rated title: Piranesi"
+
+    only_caveats_and_source = {
+        "explanation": [
+            "Reduced: LLM delta (-1.20): Older classic canon",
+            "LLM delta (-0.75): Legacy negative reason",
+            "Reduced: LLM rerank (-1.10): Lower fit",
+            "Moved up for variety so one author does not crowd your top picks",
+            "From Speculative Feed",
+        ],
+        "source_name": "Speculative Feed",
+    }
+    assert _select_digest_reason(only_caveats_and_source) == "From Speculative Feed"
+
+    positive_llm_wins = {
+        "explanation": [
+            "Reduced: LLM delta (-1.20): Older classic canon",
+            "LLM delta (+1.05): Matches recent space opera favorites",
+            "From Speculative Feed",
+        ],
+        "source_name": "Speculative Feed",
+    }
+    assert (
+        _select_digest_reason(positive_llm_wins)
+        == "LLM delta (+1.05): Matches recent space opera favorites"
+    )
