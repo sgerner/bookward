@@ -309,6 +309,13 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     found?: boolean;
     recommendation_run_id?: string;
   };
+  type DigestPreviewResponse = {
+    period?: string;
+    items?: Overview["recommendations"];
+    count?: number;
+    minimum_score?: number;
+    maximum_books?: number;
+  };
   const explicitView = await resolveExplicitLoadView(url, request);
   const activeView = readView(explicitView);
   const trackImpressions = shouldTrackDiscoverImpressions(
@@ -339,35 +346,56 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         recovery_hold_at: status.recovery_hold_at ?? null,
       }))
       .catch(() => fallbackBackupStatus);
+  const digestFlagged = url.searchParams.get("digest") === "1";
+  const rawDigestPeriod = url.searchParams.get("digest_period")?.trim() ?? "";
   let digestPeriod =
-    activeView === "discover" ? url.searchParams.get("digest_period") : null;
+    rawDigestPeriod && (activeView === "discover" || digestFlagged)
+      ? rawDigestPeriod
+      : null;
   let review: DigestReviewResponse | null = null;
   if (digestPeriod) {
     review = await engine<DigestReviewResponse>(
       `/api/digest/review?period=${encodeURIComponent(digestPeriod)}`,
     ).catch(() => null);
-    if (review?.found === false) {
+    if (!review || review.found === false) {
       digestPeriod = null;
     }
   }
   const hasDigestReview = Boolean(digestPeriod && review);
+  const hasDigestReviewOnDiscover = activeView === "discover" && hasDigestReview;
   const shouldTrackDiscoverRun =
-    activeView === "discover" && !hasDigestReview && !isDataRequest && trackImpressions;
+    activeView === "discover" &&
+    !hasDigestReviewOnDiscover &&
+    !isDataRequest &&
+    trackImpressions;
   const overviewPath = buildEngineOverviewPath({
     view: activeView,
     filter: decisionFilter,
     recommendationLimit: 24,
     decisionLimit: 24,
-    trackImpressions: activeView === "discover" && !hasDigestReview ? shouldTrackDiscoverRun : undefined,
-    trackRecommendations: !(digestPeriod && review),
+    trackImpressions:
+      activeView === "discover" && !hasDigestReviewOnDiscover
+        ? shouldTrackDiscoverRun
+        : undefined,
+    trackRecommendations: !hasDigestReviewOnDiscover,
   });
   const overviewRequest = engine<Overview>(overviewPath);
+  const isDigestPreviewRequested =
+    digestFlagged && !url.searchParams.has("digest_period");
+  const digestPreviewRequest = isDigestPreviewRequested
+    ? engine<DigestPreviewResponse>("/api/digest/preview").catch(() => null)
+    : Promise.resolve(null);
   const isSettings = activeView === "settings";
   const backupStatusRequest = isSettings
     ? fetchBackupStatus()
     : Promise.resolve(null);
   const catalogQualityRequest = isSettings
     ? engine<unknown>("/api/candidates/quality").catch(() => null)
+    : Promise.resolve(null);
+  const digestDeliveriesRequest = isSettings
+    ? engine<{ deliveries?: DigestDelivery[] }>("/api/digest/deliveries").catch(
+        () => null,
+      )
     : Promise.resolve(null);
   let overview: Overview;
   try {
@@ -386,6 +414,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       const [initialBackupStatus] = await Promise.all([
         backupStatusRequest,
         catalogQualityRequest,
+        digestDeliveriesRequest,
+        digestPreviewRequest,
         decisionSliceRequest,
       ]);
       const backupStatus = initialBackupStatus ?? (await fetchBackupStatus());
@@ -434,7 +464,13 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         },
         backupStatus,
         catalogQuality: normalizeCatalogQuality(null),
+        digestDeliveries: [] as DigestDelivery[],
         digestReview: {
+          requested: false,
+          ids: [] as number[],
+          books: [],
+        },
+        digestPreview: {
           requested: false,
           ids: [] as number[],
           books: [],
@@ -469,9 +505,17 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     }
     throwEngineUnavailable(error);
   }
-  const [rawBackupStatus, rawCatalogQuality, rawDecisionSlice] = await Promise.all([
+  const [
+    rawBackupStatus,
+    rawCatalogQuality,
+    rawDigestDeliveries,
+    rawDigestPreview,
+    rawDecisionSlice,
+  ] = await Promise.all([
     backupStatusRequest,
     catalogQualityRequest,
+    digestDeliveriesRequest,
+    digestPreviewRequest,
     decisionSliceRequest,
   ]);
   const backupStatus: BackupStatus | null = rawBackupStatus
@@ -482,6 +526,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       }
     : null;
   const catalogQuality = isSettings ? normalizeCatalogQuality(rawCatalogQuality) : null;
+  const digestDeliveries: DigestDelivery[] | null = isSettings
+    ? Array.isArray(rawDigestDeliveries?.deliveries)
+      ? rawDigestDeliveries.deliveries
+      : []
+    : null;
   const builtIn = overview.sources.find((source) => source.is_default);
   const mappedOverview = mapOverviewSlicePayload(overview, {
     trackDiscoverRun: shouldTrackDiscoverRun,
@@ -529,6 +578,30 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         .filter((item): item is (typeof books)[number] => Boolean(item && item.status === "recommended"));
     }
   }
+  let digestPreviewRequested = false;
+  let digestPreviewIds: number[] = [];
+  let digestPreviewBooks: typeof books = [];
+  if (isDigestPreviewRequested && Array.isArray(rawDigestPreview?.items)) {
+    digestPreviewRequested = true;
+    digestPreviewBooks = rawDigestPreview.items.map((item) => {
+      const overviewMatch = overviewBooksById.get(item.id);
+      const itemStatus = item.status ?? "recommended";
+      const runId =
+        itemStatus === "recommended"
+          ? item.recommendation_run_id?.trim() ||
+            (overviewMatch?.status === "recommended"
+              ? overviewMatch.recommendation_run_id?.trim()
+              : "") ||
+            mappedOverview.recommendation_run_id
+          : "";
+      return toPageBook({
+        ...item,
+        status: itemStatus,
+        recommendation_run_id: runId,
+      });
+    });
+    digestPreviewIds = digestPreviewBooks.map((book) => book.id);
+  }
   return {
     user: locals.user,
     restoreFenced: false,
@@ -550,15 +623,21 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     preparation: mappedOverview.preparation,
     overviewJobs: mappedOverview.overviewJobs,
     hydrated:
-      activeView === "discover" && !hasDigestReview && !shouldTrackDiscoverRun
+      activeView === "discover" && !hasDigestReviewOnDiscover && !shouldTrackDiscoverRun
         ? { ...mappedOverview.hydrated, discover: true }
         : mappedOverview.hydrated,
     backupStatus,
     catalogQuality,
+    digestDeliveries,
     digestReview: {
       requested: Boolean(digestPeriod),
       ids: digestReviewIds,
       books: digestReviewBooks,
+    },
+    digestPreview: {
+      requested: digestPreviewRequested,
+      ids: digestPreviewIds,
+      books: digestPreviewBooks,
     },
     sources: overview.sources
       .filter((source) => !source.is_default)
