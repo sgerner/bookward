@@ -1259,7 +1259,7 @@ def _emit_rate_limit_warning(
 
 def _parse_attempt_time(raw: str, fallback: datetime) -> datetime:
     try:
-        parsed = datetime.fromisoformat(str(raw).replace(" ", "T").replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(raw))
     except ValueError:
         return fallback
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
@@ -1772,7 +1772,7 @@ def _session_timestamp_active(raw_expiry: str | None, now: datetime) -> bool:
     if not raw_expiry:
         return False
     try:
-        parsed = datetime.fromisoformat(str(raw_expiry).replace(" ", "T").replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(raw_expiry))
     except ValueError:
         return False
     if parsed.tzinfo is None:
