@@ -97,6 +97,20 @@ function createRoot(): FakeRoot & { classes: Set<string> } {
 	};
 }
 
+function resolveOptions(importer: string, ssr = false) {
+	return {
+		attributes: {},
+		importerRawId: importer,
+		importerAttributes: {},
+		isEntry: false,
+		ssr,
+	};
+}
+
+function loadOptions(id: string, ssr = false) {
+	return { rawId: id, attributes: {}, ssr };
+}
+
 describe('theme preferences', () => {
 	let storage: ReturnType<typeof createStorage>;
 	let root: ReturnType<typeof createRoot>;
@@ -164,7 +178,7 @@ describe('theme preferences', () => {
 				clientCtx as never,
 				`@skeletonlabs/skeleton/themes/${DEFAULT_THEME}`,
 				'/app/src/lib/theme.ts',
-				{ attributes: {}, isEntry: false, ssr: false },
+				resolveOptions('/app/src/lib/theme.ts'),
 			),
 		).toBeNull();
 		expect(
@@ -172,7 +186,7 @@ describe('theme preferences', () => {
 				clientCtx as never,
 				'@skeletonlabs/skeleton/themes/sahara',
 				'/app/src/routes/layout.css',
-				{ attributes: {}, isEntry: false, ssr: false },
+				resolveOptions('/app/src/routes/layout.css'),
 			),
 		).toBeNull();
 		expect(
@@ -180,17 +194,21 @@ describe('theme preferences', () => {
 				clientCtx as never,
 				'@skeletonlabs/skeleton/themes/sahara',
 				'/app/src/routes/__placeholder__.ts',
-				{ attributes: {}, isEntry: false, ssr: false },
+				resolveOptions('/app/src/routes/__placeholder__.ts'),
 			),
 		).toBeNull();
 		const clientVirtualId = resolveHook!.call(
 			clientCtx as never,
 			'@skeletonlabs/skeleton/themes/sahara',
 			'/app/src/lib/theme.ts',
-			{ attributes: {}, isEntry: false, ssr: false },
+			resolveOptions('/app/src/lib/theme.ts'),
 		);
 		expect(clientVirtualId).toEqual(expect.stringMatching(/\/sahara\.css$/));
-		const clientLoadedCss = loadHook!.call(clientCtx as never, String(clientVirtualId));
+		const clientLoadedCss = loadHook!.call(
+			clientCtx as never,
+			String(clientVirtualId),
+			loadOptions(String(clientVirtualId)),
+		);
 		expect(clientLoadedCss).toEqual(
 			expect.stringContaining(':root[data-theme="sahara"], [data-theme="sahara"]'),
 		);
@@ -200,10 +218,14 @@ describe('theme preferences', () => {
 			serverCtx as never,
 			'@skeletonlabs/skeleton/themes/sahara',
 			'/app/src/lib/theme.ts',
-			{ attributes: {}, isEntry: false, ssr: true },
+			resolveOptions('/app/src/lib/theme.ts', true),
 		);
 		expect(ssrVirtualId).toEqual(expect.stringMatching(/\/sahara\.js$/));
-		const ssrLoadedJs = loadHook!.call(serverCtx as never, String(ssrVirtualId));
+		const ssrLoadedJs = loadHook!.call(
+			serverCtx as never,
+			String(ssrVirtualId),
+			loadOptions(String(ssrVirtualId), true),
+		);
 		expect(String(ssrLoadedJs)).toMatch(/^export default "/);
 
 		const stylesheetPath = join(process.cwd(), 'src/routes/layout.css');
@@ -565,16 +587,28 @@ describe('theme preferences', () => {
 				clientCtx as never,
 				`@skeletonlabs/skeleton/themes/${theme.id}`,
 				'/app/src/lib/theme.ts',
-				{ attributes: {}, isEntry: false, ssr: false },
+				resolveOptions('/app/src/lib/theme.ts'),
 			);
 			const ssrVirtualId = resolveHook!.call(
 				serverCtx as never,
 				`@skeletonlabs/skeleton/themes/${theme.id}`,
 				'/app/src/lib/theme.ts',
-				{ attributes: {}, isEntry: false, ssr: true },
+				resolveOptions('/app/src/lib/theme.ts', true),
 			);
-			const clientLoadedCss = String(loadHook!.call(clientCtx as never, String(clientVirtualId)));
-			const ssrLoadedJs = String(loadHook!.call(serverCtx as never, String(ssrVirtualId)));
+			const clientLoadedCss = String(
+				loadHook!.call(
+					clientCtx as never,
+					String(clientVirtualId),
+					loadOptions(String(clientVirtualId)),
+				),
+			);
+			const ssrLoadedJs = String(
+				loadHook!.call(
+					serverCtx as never,
+					String(ssrVirtualId),
+					loadOptions(String(ssrVirtualId), true),
+				),
+			);
 			const ssrExportedCss = JSON.parse(
 				ssrLoadedJs.replace(/^export default /, '').replace(/;$/, ''),
 			) as string;
