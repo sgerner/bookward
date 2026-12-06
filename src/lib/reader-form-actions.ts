@@ -6,6 +6,7 @@ import {
 	type PendingFocusDocumentLike
 } from '#lib/pending-focus.js';
 import {
+	parseOptionalReadAtInput,
 	READ_DATE_INPUT_VALIDATION_MESSAGE,
 	resolveBrowserTimeZone,
 } from '#lib/reading-history-dates.js';
@@ -354,11 +355,32 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 				| undefined;
 			if (dateInput?.validity?.badInput) {
 				options.setError(READ_DATE_INPUT_VALIDATION_MESSAGE);
+				dateInput.focus?.();
 				return false;
 			}
-			if (!String(formData.get('timezone') ?? '').trim()) {
-				const timezone = resolveBrowserTimeZone();
-				if (timezone) formData.set('timezone', timezone);
+			let timezone = String(formData.get('timezone') ?? '').trim();
+			if (!timezone) {
+				const resolvedTimezone = resolveBrowserTimeZone();
+				if (resolvedTimezone) formData.set('timezone', resolvedTimezone);
+				timezone = String(formData.get('timezone') ?? '').trim();
+			}
+			const rawReadAtEntry = formData.get('read_at');
+			if (rawReadAtEntry !== null && typeof rawReadAtEntry !== 'string') {
+				options.setError(READ_DATE_INPUT_VALIDATION_MESSAGE);
+				dateInput?.focus?.();
+				return false;
+			}
+			const rawReadAt =
+				typeof rawReadAtEntry === 'string'
+					? rawReadAtEntry
+					: typeof dateInput?.value === 'string'
+						? dateInput.value
+						: '';
+			const parsedReadAt = parseOptionalReadAtInput(rawReadAt, timezone || undefined);
+			if (!parsedReadAt.ok) {
+				options.setError(parsedReadAt.message);
+				dateInput?.focus?.();
+				return false;
 			}
 			return true;
 		},
@@ -381,8 +403,18 @@ export function createMarkReadSubmit<TData = Record<string, unknown>>(options: {
 			options.onSuccess(successData as TData | undefined, ctx.formData);
 			options.onSuccessResult?.(successData);
 		},
-		onFinally: async ({ failed, state }) => {
-			if (failed) await restoreSubmitterFocusAfterUpdate(state);
+		onFinally: async ({ failed, ctx, state }) => {
+			if (!failed) return;
+			await tick();
+			const dateInput = ctx.formElement?.querySelector?.('input[name="read_at"]') as
+				| HTMLInputElement
+				| null
+				| undefined;
+			if (dateInput?.getAttribute?.('aria-invalid') === 'true') {
+				dateInput.focus?.();
+			} else {
+				await restoreSubmitterFocusAfterUpdate(state);
+			}
 		}
 	});
 }
@@ -392,6 +424,11 @@ export function createLibrarrWaitlistSubmit<TData = Record<string, unknown>>(opt
 	isPending?: (key: string) => boolean;
 	setError: (message: string) => void;
 	setMessage?: (message: string) => void;
+	announceToast?: (
+		message: string,
+		meta: { appliedByFormUpdate: boolean }
+	) => void;
+	onClose?: () => void;
 	setPending: (key: string, pending: boolean) => void;
 	startOptimistic?: (formData: FormData) => OptimisticChange | void;
 	flushTelemetry?: () => Promise<void> | void;
@@ -422,26 +459,37 @@ export function createLibrarrWaitlistSubmit<TData = Record<string, unknown>>(opt
 				formData: ctx.formData,
 				resultData: successData
 			});
+			const hasFormMessage =
+				typeof successData?.message === 'string' && Boolean(successData.message.trim());
+			const resolvedMessage = hasFormMessage
+				? (successData!.message as string).trim()
+				: 'Book added to the Librarr wishlist.';
+			if (options.onClose) {
+				options.onSuccess?.(successData as TData | undefined, ctx.formData);
+				options.onClose();
+				await tick();
+			}
 			await runWorkspaceUpdate({
 				update,
 				reload: reloadWorkspace,
 				onBeforeReload: options.onBeforeReload,
 				reloadWorkspace: options.reloadWorkspace
 			});
-			const resolvedMessage =
-				typeof successData?.message === 'string' && successData.message.trim()
-					? successData.message.trim()
-					: 'Book added to the Librarr wishlist.';
-			options.setMessage?.(resolvedMessage);
-			options.onSuccess?.(successData as TData | undefined, ctx.formData);
+			if (!options.onClose) {
+				options.setMessage?.(resolvedMessage);
+				options.onSuccess?.(successData as TData | undefined, ctx.formData);
+			}
+			options.announceToast?.(resolvedMessage, { appliedByFormUpdate: hasFormMessage });
 		},
-		onFinally: ({ ctx, state }) =>
-			restoreSubmitterFocusAfterUpdate(state, [
+		onFinally: ({ failed, ctx, state }) => {
+			if (!failed && options.onClose) return;
+			return restoreSubmitterFocusAfterUpdate(state, [
 				() =>
 					ctx.formElement?.querySelector<HTMLElement>(
 						'button[type="submit"]:not(:disabled)'
 					) ?? null
-			])
+			]);
+		}
 	});
 }
 
