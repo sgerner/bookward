@@ -42,6 +42,7 @@
   import ProfileField from "#lib/components/ProfileField.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import ThemePicker from "#lib/components/ThemePicker.svelte";
+  import ToggleButtonGroup from "#lib/components/ToggleButtonGroup.svelte";
   import type { ApiTokenCopyStatus } from "#lib/api-token-clipboard.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
@@ -1087,7 +1088,7 @@
     return unfilteredDiscoverBooks;
   });
   const effectiveDiscoverHasMore = $derived(
-    digestRequested
+    digestVisible
       ? false
       : hasActiveDiscoverFilter
         ? filteredDiscoverLoadedKey === activeDiscoverFilterKey && filteredDiscoverHasMore
@@ -4896,19 +4897,44 @@
     selectedDigestIds = next;
   }
 
+  let digestReviewSectionEl = $state<HTMLElement | null>(null);
+  let digestSelectAllButtonEl = $state<HTMLButtonElement | null>(null);
+  let digestClearButtonEl = $state<HTMLButtonElement | null>(null);
+  let digestViewAllButtonEl = $state<HTMLButtonElement | null>(null);
+
   function selectVisibleDigestBooks(books: Array<{ id: number; status: string }>) {
     selectedDigestIds = new Set(
       books.filter((book) => book.status === "recommended").map((book) => book.id),
     );
   }
 
-  function clearDigestSelection() {
+  function clearDigestSelection(options: { restoreFocus?: boolean } = { restoreFocus: true }) {
+    const shouldRestoreFocus =
+      options.restoreFocus !== false &&
+      typeof document !== "undefined" &&
+      digestClearButtonEl !== null &&
+      document.activeElement === digestClearButtonEl;
     selectedDigestIds = new Set();
+    if (shouldRestoreFocus) {
+      (digestSelectAllButtonEl ?? digestViewAllButtonEl)?.focus();
+    }
   }
 
   function exitDigestMode() {
+    const hadDigestFocus =
+      typeof document !== "undefined" &&
+      digestReviewSectionEl !== null &&
+      document.activeElement instanceof Node &&
+      digestReviewSectionEl.contains(document.activeElement);
+    if (hadDigestFocus) {
+      resolveFocusTarget([
+        "#main-content article [data-card-action]",
+        "#main-content input[type='search']",
+        "[data-view-heading]",
+      ])?.focus({ preventScroll: true });
+    }
     digestMode = false;
-    clearDigestSelection();
+    clearDigestSelection({ restoreFocus: false });
     if (typeof window !== "undefined") {
       const currentLocation = new URL(window.location.href);
       const nextUrl = buildViewUrl(currentLocation, {
@@ -4919,6 +4945,21 @@
       });
       void goto(nextUrl, { shallow: true });
       ensureDiscoverRunLoaded();
+    }
+    if (hadDigestFocus) {
+      void tick().then(() => {
+        if (
+          typeof document === "undefined" ||
+          document.activeElement === document.body ||
+          document.activeElement?.hasAttribute("data-view-heading")
+        ) {
+          resolveFocusTarget([
+            "#main-content article [data-card-action]",
+            "#main-content input[type='search']",
+            "[data-view-heading]",
+          ])?.focus({ preventScroll: true });
+        }
+      });
     }
   }
 
@@ -5585,7 +5626,7 @@
 
   $effect(() => {
     const currentUrl = page.shallow?.url ?? page.url;
-    syncFromUrl(currentUrl);
+    untrack(() => syncFromUrl(currentUrl));
   });
 
   $effect(() => {
@@ -6919,12 +6960,18 @@
         </section>
         {#if view === "decisions"}
           <section class="mb-6" aria-label="History filters">
-            <div class="flex flex-wrap gap-2" role="group" aria-label="Filter history">
-              <button type="button" class={`btn btn-sm min-h-10 ${decisionFilter === "all" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "all"} onclick={() => selectDecisionFilter("all")}>All</button>
-              <button type="button" class={`btn btn-sm btn-reflow min-h-10 ${decisionFilter === "maybe_later" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "maybe_later"} onclick={() => selectDecisionFilter("maybe_later")}>Maybe later</button>
-              <button type="button" class={`btn btn-sm min-h-10 ${decisionFilter === "rejected" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "rejected"} onclick={() => selectDecisionFilter("rejected")}>Passed</button>
-              <button type="button" class={`btn btn-sm btn-reflow min-h-10 ${decisionFilter === "read" ? "preset-filled-primary-500" : "preset-tonal-surface"}`} aria-pressed={decisionFilter === "read"} onclick={() => selectDecisionFilter("read")}>Read ({workspaceReadCount})</button>
-            </div>
+            <ToggleButtonGroup
+              ariaLabel="Filter history"
+              class="flex flex-wrap gap-2"
+              value={decisionFilter}
+              options={[
+                { value: "all", label: "All" },
+                { value: "maybe_later", label: "Maybe later" },
+                { value: "rejected", label: "Passed" },
+                { value: "read", label: `Read (${workspaceReadCount})` },
+              ]}
+              onSelect={(next) => selectDecisionFilter(next)}
+            />
             {#if decisionFilter === "maybe_later" || decisionFilter === "all"}
               <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
                 <strong>Maybe later</strong> never expires — books set aside are permanently hidden from Discover and weekly digests until you shortlist, mark read, pass, or return them to Discover.
@@ -6935,6 +6982,7 @@
         {#if view !== "decisions" || decisionFilter !== "read"}
         {#if view === "discover" && digestVisible}
           <section
+            bind:this={digestReviewSectionEl}
             in:fade={{ duration: motionDuration(260) }}
             class="mb-6 flex flex-col gap-4 border border-secondary-500/25 preset-tonal-secondary p-4 sm:flex-row sm:items-center sm:justify-between"
             aria-label="Digest review"
@@ -6947,7 +6995,7 @@
               </div>
             </div>
             <div class="flex flex-wrap gap-2 sm:shrink-0">
-              <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => selectVisibleDigestBooks(viewVisibleBooks)}>Select all visible</button>
+              <button bind:this={digestSelectAllButtonEl} type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => selectVisibleDigestBooks(viewVisibleBooks)}>Select all visible</button>
               {#if selectedDigestCount > 0}
                 <form method="POST" action="?/shortlistBulk" use:enhance={setPendingDigestBulk()}>
                   <ProfileField profileId={data.user?.profile_id} view={activeView} />
@@ -6956,9 +7004,9 @@
                     {#if isPending("shortlist-bulk")}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Add {selectedDigestCount} to shortlist
                   </button>
                 </form>
-                <button type="button" class="btn btn-sm min-h-10 preset-tonal-surface" onclick={clearDigestSelection}>Clear</button>
+                <button bind:this={digestClearButtonEl} type="button" class="btn btn-sm min-h-10 preset-tonal-surface" onclick={() => clearDigestSelection()}>Clear</button>
               {/if}
-              <button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" onclick={exitDigestMode}>View all</button>
+              <button bind:this={digestViewAllButtonEl} type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" onclick={exitDigestMode}>View all</button>
             </div>
           </section>
         {/if}
@@ -7024,6 +7072,7 @@
                 score={book.score}
                 hasCover={Boolean(book.cover_url)}
                 expanded={expandedRecommendationDetails.has(book.id)}
+                ariaControls={`book-rationale-${book.id}`}
                 class="aspect-[2/3] self-start"
                 onclick={() => toggleRecommendationDetails(book.id)}
               >
@@ -7092,6 +7141,7 @@
                   </div>
                 {/if}
                 <details
+                  id={`book-rationale-${book.id}`}
                   class="group/details text-base text-surface-700-300"
                   open={expandedRecommendationDetails.has(book.id)}
                   ontoggle={(event) => {

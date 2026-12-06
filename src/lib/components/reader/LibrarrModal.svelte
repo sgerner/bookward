@@ -126,6 +126,9 @@
   let librarrAddingKey = $state<string | null>(null);
   let librarrBulkAdding = $state(false);
   let librarrAdded = $state<Set<string>>(new Set());
+  let searchInputEl = $state<HTMLInputElement | null>(null);
+  let searchSubmitButtonEl = $state<HTMLButtonElement | null>(null);
+  let searchErrorContainerEl = $state<HTMLDivElement | null>(null);
   let librarrSearchAbortController: AbortController | null = null;
   let librarrSearchFormEl = $state<HTMLFormElement | null>(null);
   let handledSearchTrigger = -1;
@@ -295,13 +298,19 @@
       : null;
   }
 
-  const highConfidenceLibrarrResults = $derived(
+  const allHighConfidenceLibrarrResults = $derived(
     librarrResults
       .map((result, index) => ({ result, index, score: resultScore(result) }))
       .filter(
         (item): item is { result: LibrarrResult; index: number; score: number } =>
           item.score !== null && item.score >= 90,
       ),
+  );
+
+  const highConfidenceLibrarrResults = $derived(
+    allHighConfidenceLibrarrResults.filter(
+      (item) => !librarrAdded.has(resultIdentity(item.result)),
+    ),
   );
 
   const librarrStatusMessage = $derived(
@@ -336,6 +345,17 @@
     return `${resultIdentity(result)}-${index}`;
   }
 
+  function moveFocusBeforeSearchErrorUnmount() {
+    if (
+      typeof document !== "undefined" &&
+      searchErrorContainerEl &&
+      document.activeElement instanceof Node &&
+      searchErrorContainerEl.contains(document.activeElement)
+    ) {
+      (searchSubmitButtonEl ?? searchInputEl)?.focus();
+    }
+  }
+
   function handleLibrarrMediaTypeChange(event: Event) {
     const nextMediaType: MediaType =
       (event.currentTarget as HTMLSelectElement).value === "ebook"
@@ -348,6 +368,7 @@
       void searchLibrarr();
       return;
     }
+    moveFocusBeforeSearchErrorUnmount();
     librarrSearchedMediaType = action.searchedMediaType;
     librarrResults = [];
     librarrAdded = new Set();
@@ -387,6 +408,7 @@
       focusFirstInvalidControl(librarrSearchFormEl);
       return;
     }
+    moveFocusBeforeSearchErrorUnmount();
     const searchedMediaType = librarrMediaType;
     librarrSearchedMediaType = searchedMediaType;
     librarrSearchedQuery = query;
@@ -607,7 +629,8 @@
     let added = 0;
     let alreadyAdded = 0;
     let failed = 0;
-    for (const item of highConfidenceLibrarrResults) {
+    const pendingMatches = [...highConfidenceLibrarrResults];
+    for (const item of pendingMatches) {
       const outcome = await addLibrarrResult(item.result, item.index, false);
       if (outcome === "added") added += 1;
       else if (outcome === "already_added") alreadyAdded += 1;
@@ -746,6 +769,7 @@
           ></select
         >
         <button
+          bind:this={searchSubmitButtonEl}
           type="submit"
           data-librarr-search-submit
           class="btn btn-reflow min-h-12 preset-filled-primary-500"
@@ -793,6 +817,7 @@
         </div>{/if}
       {#if librarrSearchError}<div
           id="librarr-search-error"
+          bind:this={searchErrorContainerEl}
           in:fly={{ y: -8, duration: motionDuration(180) }}
           class="mt-4 flex flex-wrap items-center justify-between gap-3 preset-tonal-error p-3 text-sm"
           role={librarrQueryInvalid ? undefined : "alert"}
@@ -876,7 +901,7 @@
         </div>
       {/if}
       {#if librarrResults.length}
-        {#if highConfidenceLibrarrResults.length > 1}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence matches</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" onclick={() => void addHighConfidenceLibrarrResults()} aria-label={`Add ${highConfidenceLibrarrResults.length} high-confidence matches to Librarr`} aria-disabled={waitlistDisabled} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
+        {#if allHighConfidenceLibrarrResults.length > 1 && highConfidenceLibrarrResults.length > 0}<div class="mt-5 flex flex-wrap items-center justify-between gap-3 border border-primary-500/30 preset-tonal-primary p-3 text-sm"><span><strong>{highConfidenceLibrarrResults.length} high-confidence {highConfidenceLibrarrResults.length === 1 ? "match" : "matches"}</strong><span class="ml-1 text-surface-700-300">(Librarr score ≥ 90)</span></span><button type="button" class="btn btn-sm btn-reflow min-h-11 preset-filled-primary-500" onclick={() => void addHighConfidenceLibrarrResults()} aria-disabled={waitlistDisabled || librarrAddingKey !== null || librarrBulkAdding} aria-busy={librarrBulkAdding}>{#if librarrBulkAdding}<RefreshCw size={14} class="animate-spin" /> Adding…{:else}<Library size={14} /> Add high-confidence matches{/if}</button></div>{/if}
         {#if librarrWaitlistAllowed && book}<div
             class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-surface-200-800/80 preset-tonal-surface p-3 text-sm"
           >

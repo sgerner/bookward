@@ -648,6 +648,11 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
             "SELECT status,lease_token,attempts FROM jobs WHERE id=?",
             (foreign_job_id,),
         ).fetchone()
+        failed_jobs = con.execute(
+            "SELECT kind,error FROM jobs WHERE status='failed'"
+        ).fetchall()
+
+    assert not failed_jobs, [dict(item) for item in failed_jobs]
 
     assert score_row["status"] == "queued"
     assert score_row["lease_token"] is None
