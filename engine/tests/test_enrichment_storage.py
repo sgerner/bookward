@@ -4,7 +4,9 @@ import sqlite3
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
+import respx
 
 from afterword_engine.config import settings
 from afterword_engine.covers import METADATA_NORMALIZATION_VERSION
@@ -280,6 +282,7 @@ def test_read_metadata_normalizes_work_url_before_storing(database, monkeypatch)
             "genres": ["Fantasy"],
             "work_id": normalized_work_id,
             "catalog_title": "URL form work",
+            "catalog_author": "A Writer",
             "metadata_provenance": {
                 "fetched_at": "2026-10-02T12:00:00Z",
                 "fields": {
@@ -307,6 +310,7 @@ def test_read_metadata_normalizes_work_url_before_storing(database, monkeypatch)
                     "payload": {
                         "key": normalized_work_id,
                         "title": "URL form work",
+                        "authors": ["A Writer"],
                         "description": "A verified synopsis.",
                         "genres": ["Fantasy"],
                     },
@@ -409,6 +413,7 @@ def test_read_metadata_upgrades_only_same_verified_opening_sentence(database, mo
             "description_provider_id": "/works/OL900W",
             "work_id": "/works/OL900W",
             "catalog_title": "The Cache Book",
+            "catalog_author": "A Writer",
             "metadata_provenance": {
                 "fetched_at": "2026-10-02T12:00:00Z",
                 "fields": {
@@ -431,6 +436,7 @@ def test_read_metadata_upgrades_only_same_verified_opening_sentence(database, mo
                     "payload": {
                         "key": "/works/OL900W",
                         "title": "The Cache Book",
+                        "authors": ["A Writer"],
                         "description": description if kind == "synopsis" else "",
                         "opening_sentence": opening_sentence,
                     },
@@ -3683,3 +3689,161 @@ def test_metadata_job_scrubs_stored_candidate_subjects_and_queues_single_deduped
     assert second["metadata"] == 0
     assert provider_calls == []
     assert row("SELECT COUNT(*) AS count FROM jobs WHERE kind='score' AND status='queued'")["count"] == 1
+
+
+@respx.mock
+def test_refresh_read_metadata_clears_homonym_poisoned_work_id_falls_back_and_preserves_on_outages(
+    database, monkeypatch
+):
+    pinned_ip = "207.241.239.14"
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *_args, **_kwargs: [(2, 1, 6, "", (pinned_ip, 443))],
+    )
+    monkeypatch.setattr("afterword_engine.covers.OPEN_LIBRARY_MIN_REQUEST_INTERVAL_SECONDS", 0)
+
+    read_isbn = "9780307474278"
+    outage_isbn = "9780143127550"
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        poisoned_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,isbn,read_at,source,openlibrary_work_id) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("The Trial", "Franz Kafka", 5.0, read_isbn, "2023-11-10", "goodreads_csv", "/works/OL999W"),
+        ).lastrowid
+        # Simulate legacy cached metadata whose source_payload lacked verified authors.
+        legacy_read = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (poisoned_read_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,identity_provider_id,"
+            "identity_hash,description,description_kind,genres,metadata_provenance,metadata_checked_at) "
+            "VALUES(?,?,?,?,?,'Wrong author synopsis.','synopsis','[\"Thriller\"]',?,?)",
+            (
+                poisoned_read_id,
+                "/works/OL999W",
+                "openlibrary",
+                "/works/OL999W",
+                read_metadata_identity_hash(legacy_read),
+                json.dumps(
+                    {
+                        "source_payloads": [
+                            {
+                                "provider": "openlibrary",
+                                "provider_id": "/works/OL999W",
+                                "payload": {"key": "/works/OL999W", "title": "The Trial"},
+                            }
+                        ]
+                    }
+                ),
+                datetime.now(UTC).isoformat(),
+            ),
+        )
+
+        outage_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,isbn,read_at,source,openlibrary_work_id) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("The Glass Hotel", "Emily St. John Mandel", 4.5, outage_isbn, "2024-01-15", "goodreads_csv", "/works/OL500W"),
+        ).lastrowid
+        outage_read = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (outage_read_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata(read_id,verified_work_id,identity_provider,identity_provider_id,"
+            "identity_evidence,identity_hash,description,description_kind,genres,metadata_provenance,metadata_checked_at) "
+            "VALUES(?,?,?,?,?,?,'Preserved verified description.','synopsis','[\"Sci-Fi\"]',?,?)",
+            (
+                outage_read_id,
+                "/works/OL500W",
+                "openlibrary",
+                "/works/OL500W",
+                json.dumps({"kind": "verified_work_id", "provider": "openlibrary", "provider_id": "/works/OL500W"}),
+                read_metadata_identity_hash(outage_read),
+                json.dumps(
+                    {
+                        "source_payloads": [
+                            {
+                                "provider": "openlibrary",
+                                "provider_id": "/works/OL500W",
+                                "payload": {
+                                    "key": "/works/OL500W",
+                                    "title": "The Glass Hotel",
+                                    "authors": ["Emily St. John Mandel"],
+                                },
+                            }
+                        ]
+                    }
+                ),
+                (datetime.now(UTC) - timedelta(days=35)).isoformat(),
+            ),
+        )
+        con.execute(
+            "INSERT INTO metadata_field_provenance(entity_type,entity_id,field,provider,provider_id,confidence) "
+            "VALUES('read',?,'description','openlibrary','/works/OL500W',1.0)",
+            (outage_read_id,),
+        )
+
+    assert ingestion.read_metadata_refresh_remaining() == 2
+
+    respx.get(f"https://{pinned_ip}/works/OL999W.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "key": "/works/OL999W",
+                "title": "The Trial",
+                "description": "A courtroom thriller by a homonym author.",
+                "authors": [{"author": {"key": "/authors/OL99A"}}],
+            },
+        )
+    )
+    respx.get(f"https://{pinned_ip}/authors/OL99A.json").mock(
+        return_value=httpx.Response(200, json={"name": "Robert Whitlow"})
+    )
+    respx.get(f"https://{pinned_ip}/works/OL500W.json").mock(
+        return_value=httpx.Response(503, text="Service Unavailable")
+    )
+
+    async def fallback_book_metadata(title, author, *, isbn13="", **_kwargs):
+        assert title == "The Trial"
+        assert author == "Franz Kafka"
+        assert isbn13 == read_isbn
+        return _catalog_result("The Trial", "Franz Kafka", read_isbn)
+
+    monkeypatch.setattr(ingestion, "resolve_book_metadata", fallback_book_metadata)
+
+    result = asyncio.run(handle_job("read_metadata"))
+    assert result["checked"] == 2
+    assert result["updated"] == 1
+
+    healed_read = row(
+        "SELECT title,author,isbn,rating,read_at,openlibrary_work_id FROM reads WHERE id=?",
+        (poisoned_read_id,),
+    )
+    assert healed_read == {
+        "title": "The Trial",
+        "author": "Franz Kafka",
+        "isbn": read_isbn,
+        "rating": 5.0,
+        "read_at": "2023-11-10",
+        "openlibrary_work_id": "",
+    }
+    healed_meta = row("SELECT description,identity_provider FROM read_metadata WHERE read_id=?", (poisoned_read_id,))
+    assert healed_meta["description"] != "Wrong author synopsis."
+    assert healed_meta["description"] != ""
+
+    # Outage on /works/OL500W must NOT clear reads.openlibrary_work_id or wipe read_metadata / provenance.
+    assert row("SELECT openlibrary_work_id FROM reads WHERE id=?", (outage_read_id,)) == {
+        "openlibrary_work_id": "/works/OL500W"
+    }
+    assert row("SELECT description,verified_work_id FROM read_metadata WHERE read_id=?", (outage_read_id,)) == {
+        "description": "Preserved verified description.",
+        "verified_work_id": "/works/OL500W",
+    }
+    assert (
+        row(
+            "SELECT COUNT(*) AS count FROM metadata_field_provenance WHERE entity_type='read' AND entity_id=?",
+            (outage_read_id,),
+        )["count"]
+        == 1
+    )
+

@@ -605,6 +605,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         "COALESCE(q.isbn_verified, 0) AS quality_isbn_verified, "
         "COALESCE(q.quality_status, '') AS quality_status, "
         "COALESCE(q.audit_version, '') AS quality_audit_version, "
+        "COALESCE(q.flags_json, '[]') AS flags_json, "
         "CASE WHEN COALESCE(q.quality_score, 0)>0 THEN q.quality_score "
         "WHEN q.quality_status='accepted' THEN 0.85 ELSE 0 END AS catalog_confidence "
         "FROM candidates c "

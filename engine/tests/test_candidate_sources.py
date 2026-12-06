@@ -964,6 +964,8 @@ def test_scoring_work_lookup_serving_and_digest_include_shared_active_candidate(
         return httpx.Response(
             200,
             json={
+                "title": "Earlier Voyage",
+                "authors": [{"name": "Elena Vance"}],
                 "isbn_13": ["9780306406157"],
                 "works": [{"key": "/works/OL11111W"}],
             },
