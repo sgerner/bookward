@@ -1323,6 +1323,7 @@ async def resolve_book_metadata(
         result["genres_provider"] = genre_sources[0]["provider"]
         result["genres_provider_id"] = genre_sources[0]["provider_id"]
 
+    verified_title_record = None
     if title_is_blank and has_source_isbn:
         verified_title_record = next(
             (
@@ -1340,6 +1341,7 @@ async def resolve_book_metadata(
                 verified_title_record.get("catalog_title"), 500
             )
 
+    verified_author_record = None
     if author_is_unknown and has_source_isbn:
         verified_author_record = next(
             (
@@ -1368,7 +1370,7 @@ async def resolve_book_metadata(
     ) or next(
         (record for record in records if record.get("provider") == result["release_date_provider"] and record.get("provider_id") == result["release_date_provider_id"]),
         None,
-    ) or (records[0] if records else None)
+    ) or verified_title_record or verified_author_record
     if primary_record:
         result["provider"] = primary_record.get("provider", "")
         result["provider_id"] = primary_record.get("provider_id", "")
