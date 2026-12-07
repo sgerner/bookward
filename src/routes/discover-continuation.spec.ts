@@ -1,11 +1,13 @@
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { svelte } from "@sveltejs/vite-plugin-svelte";
 import tailwindcss from "@tailwindcss/vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { build, type Plugin } from "vite";
-import { CdpBrowserSession } from "../lib/components/svelte-dom-test-harness";
+import {
+  CdpBrowserSession,
+  createTestBuildPlugins,
+} from "../lib/components/svelte-dom-test-harness";
 
 const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const ROUTES_DIR = join(PROJECT_ROOT, "src/routes");
@@ -390,12 +392,7 @@ async function buildDiscoverContinuationBundle(): Promise<{ js: string; css: str
     plugins: [
       virtualKitPlugin,
       tailwindcss(),
-      ...(svelte({
-        compilerOptions: {
-          runes: ({ filename }) =>
-            filename.split(/[/\\]/).includes("node_modules") ? undefined : true,
-        },
-      }) as Plugin[]),
+      ...createTestBuildPlugins({ rootDir: PROJECT_ROOT }),
     ],
     build: {
       write: false,

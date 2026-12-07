@@ -1,12 +1,12 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { build, type Plugin, type Rolldown } from "vite";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import {
   CdpBrowserSession,
   compileSvelteClientBundle,
+  createTestBuildPlugins,
 } from "#lib/components/svelte-dom-test-harness.js";
 
 const { mockPage } = vi.hoisted(() => ({
@@ -303,13 +303,7 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
       logLevel: "silent",
       plugins: [
         shimPlugin,
-        ...(svelte({
-          compilerOptions: {
-            dev: false,
-            runes: ({ filename }) =>
-              filename.split(/[/\\]/).includes("node_modules") ? undefined : true,
-          },
-        }) as Plugin[]),
+        ...createTestBuildPlugins({ rootDir }),
       ],
       resolve: {
         conditions: ["browser", "import", "module", "default"],
