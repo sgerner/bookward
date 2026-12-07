@@ -36,6 +36,7 @@ __all__ = [
     "calibrate_publication_era_with_profile",
     "empty_read_profile",
     "format_era_explanation",
+    "insert_ranked_explanation",
     "is_caveat_explanation",
     "normalize_explanation_items",
     "normalized_vector_matrix",
@@ -215,6 +216,35 @@ def normalize_explanation_items(
             positives.append(item)
 
     return [*positives, *sources, *serving_notes, *caveats]
+
+
+def insert_ranked_explanation(
+    existing_list: list[str],
+    message: str,
+    *,
+    positive: bool,
+    legacy_append: bool = False,
+) -> list[str]:
+    """Insert an explanation ahead of source notes and caveats unless appended."""
+    if message in existing_list:
+        return existing_list
+    if legacy_append or not positive or not existing_list:
+        return [*existing_list, message]
+    insert_at = next(
+        (
+            idx
+            for idx, line in enumerate(existing_list)
+            if line.strip().casefold().startswith("from ")
+            or line.strip().casefold().startswith("moved up ")
+            or is_caveat_explanation(line)
+        ),
+        len(existing_list),
+    )
+    return [
+        *existing_list[:insert_at],
+        message,
+        *existing_list[insert_at:],
+    ]
 
 
 def _top_weighted(values: np.ndarray, default: float = 0.0) -> np.ndarray:
