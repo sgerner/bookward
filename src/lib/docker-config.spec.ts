@@ -373,6 +373,7 @@ const REQUIRED_DOCKERIGNORE_RULES = [
 	'**/*.spec.js',
 	'**/*.test.js',
 	'src/lib/test-chrome.ts',
+	'src/lib/test-workflow-yaml.ts',
 	'src/lib/components/svelte-dom-test-harness.ts',
 ];
 
@@ -414,6 +415,7 @@ const EXCLUDED_DOCKER_CONTEXT_PATHS = [
 	'src/lib/motion.spec.ts',
 	'src/routes/api/librarr/search/stream.spec.ts',
 	'src/lib/test-chrome.ts',
+	'src/lib/test-workflow-yaml.ts',
 	'src/lib/components/svelte-dom-test-harness.ts',
 ];
 
@@ -729,6 +731,7 @@ describe.skipIf(!hasDockerConfig)('root Docker web build configuration', () => {
 			['**/*.spec.js', 'src/lib/unit.spec.js'],
 			['**/*.test.js', 'src/lib/unit.test.js'],
 			['src/lib/test-chrome.ts', 'src/lib/test-chrome.ts'],
+			['src/lib/test-workflow-yaml.ts', 'src/lib/test-workflow-yaml.ts'],
 			[
 				'src/lib/components/svelte-dom-test-harness.ts',
 				'src/lib/components/svelte-dom-test-harness.ts',

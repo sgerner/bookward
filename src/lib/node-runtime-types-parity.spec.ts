@@ -1,8 +1,9 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { readWorkflowFiles, unquoteYamlScalar } from "./test-workflow-yaml";
 
 function readRepoFile(pathFromRepoRoot: string): string {
   return readFileSync(
@@ -19,20 +20,6 @@ function parseMajor(versionSpec: string | undefined): number {
 function parseNodeEngineMajor(rangeSpec: string | undefined): number {
   const match = rangeSpec?.trim().match(/^(?:\^([1-9]\d*)\.0\.0|([1-9]\d*)\.x(?:\.x)?)$/);
   return match ? Number(match[1] ?? match[2]) : Number.NaN;
-}
-
-function parseYamlScalar(rawValue: string): string {
-  const trimmed = rawValue.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1);
-  }
-  if (trimmed.startsWith("@")) {
-    throw new Error(`Unquoted leading '@' is invalid YAML scalar syntax: ${trimmed}`);
-  }
-  return trimmed;
 }
 
 function findNpmUpdateBlock(dependabotSource: string): string | undefined {
@@ -67,7 +54,7 @@ function parseIgnoreRules(ecosystemBlock: string): Map<string, string[]> {
 
     const depMatch = line.match(/^ {6}-\s+dependency-name:\s*(.+)$/);
     if (depMatch) {
-      currentDependency = parseYamlScalar(depMatch[1]);
+      currentDependency = unquoteYamlScalar(depMatch[1], { rejectUnquotedLeadingAt: true });
       rules.set(currentDependency, []);
       inVersions = false;
       continue;
@@ -86,76 +73,14 @@ function parseIgnoreRules(ecosystemBlock: string): Map<string, string[]> {
     if (inVersions && currentDependency) {
       const versionMatch = line.match(/^ {10}-\s+(.+)$/);
       if (versionMatch) {
-        rules.get(currentDependency)?.push(parseYamlScalar(versionMatch[1]));
+        rules
+          .get(currentDependency)
+          ?.push(unquoteYamlScalar(versionMatch[1], { rejectUnquotedLeadingAt: true }));
       }
     }
   }
 
   return rules;
-}
-
-function isWorkflowFilename(fileName: string): boolean {
-  const lower = fileName.toLowerCase();
-  return lower.endsWith(".yml") || lower.endsWith(".yaml");
-}
-
-function readWorkflowFiles(
-  workflowsDirPath = fileURLToPath(new URL("../../.github/workflows", import.meta.url)),
-): Map<string, string> {
-  const names = readdirSync(workflowsDirPath, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && isWorkflowFilename(entry.name))
-    .map((entry) => entry.name)
-    .sort();
-  const workflows = new Map<string, string>();
-  for (const name of names) {
-    workflows.set(name, readFileSync(join(workflowsDirPath, name), "utf8"));
-  }
-  return workflows;
-}
-
-function stripYamlCommentOutsideQuotes(raw: string): string {
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i];
-    if (quote === '"') {
-      if (ch === "\\") {
-        i += 1;
-      } else if (ch === '"') {
-        quote = null;
-      }
-      continue;
-    }
-    if (quote === "'") {
-      if (ch === "'") {
-        if (raw[i + 1] === "'") {
-          i += 1;
-        } else {
-          quote = null;
-        }
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (ch === "#" && (i === 0 || /\s/.test(raw[i - 1]))) {
-      return raw.slice(0, i).trimEnd();
-    }
-  }
-  return raw.trim();
-}
-
-function parseWorkflowScalar(rawValue: string): string {
-  const cleaned = stripYamlCommentOutsideQuotes(rawValue);
-  if (cleaned.startsWith('"') || cleaned.startsWith("'")) {
-    const quote = cleaned[0];
-    if (cleaned.length < 2 || !cleaned.endsWith(quote)) {
-      return cleaned;
-    }
-    return cleaned.slice(1, -1);
-  }
-  return cleaned;
 }
 
 function extractWorkflowNodeVersions(workflowSource: string): string[] {
@@ -172,7 +97,7 @@ function extractWorkflowNodeVersions(workflowSource: string): string[] {
 
     const keyIndent = line.length - line.trimStart().length;
     const rawValue = withoutDash.slice("node-version:".length);
-    const parsed = parseWorkflowScalar(rawValue);
+    const parsed = unquoteYamlScalar(rawValue);
     if (parsed.length > 0) {
       specs.push(parsed);
       continue;
@@ -187,7 +112,7 @@ function extractWorkflowNodeVersions(workflowSource: string): string[] {
       if (nextIndent <= keyIndent || !nextTrimmed.startsWith("-")) {
         break;
       }
-      sequenceItems.push(parseWorkflowScalar(nextTrimmed.slice(1)));
+      sequenceItems.push(unquoteYamlScalar(nextTrimmed.slice(1)));
       i = j;
     }
 

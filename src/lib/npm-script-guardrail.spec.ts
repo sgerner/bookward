@@ -1,8 +1,14 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import {
+  parseWorkflowJobs,
+  readWorkflowFiles,
+  stripYamlInlineComment,
+  unquoteYamlScalar,
+} from "./test-workflow-yaml";
 
 interface LockfilePackageEntry {
   name?: string;
@@ -757,75 +763,6 @@ const NPM_VALUE_FLAGS = new Set([
   "-w",
 ]);
 
-function isWorkflowFilename(fileName: string): boolean {
-  const lower = fileName.toLowerCase();
-  return lower.endsWith(".yml") || lower.endsWith(".yaml");
-}
-
-function readWorkflowFiles(
-  workflowsDirPath = fileURLToPath(new URL("../../.github/workflows", import.meta.url)),
-): Map<string, string> {
-  const names = readdirSync(workflowsDirPath, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && isWorkflowFilename(entry.name))
-    .map((entry) => entry.name)
-    .sort();
-  const workflows = new Map<string, string>();
-  for (const name of names) {
-    workflows.set(name, readFileSync(join(workflowsDirPath, name), "utf8"));
-  }
-  return workflows;
-}
-
-function stripInlineCommentOutsideQuotes(input: string): string {
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i];
-    if (quote === '"') {
-      if (ch === "\\") {
-        i += 1;
-      } else if (ch === '"') {
-        quote = null;
-      }
-      continue;
-    }
-    if (quote === "'") {
-      if (ch === "'") {
-        if (input[i + 1] === "'") {
-          i += 1;
-        } else {
-          quote = null;
-        }
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (ch === "#" && (i === 0 || /\s/.test(input[i - 1]))) {
-      return input.slice(0, i).trimEnd();
-    }
-  }
-  return input.trim();
-}
-
-function unquoteYamlFlowScalar(raw: string): string {
-  const withoutComment = stripInlineCommentOutsideQuotes(raw);
-  if (withoutComment.length >= 2 && withoutComment.startsWith('"') && withoutComment.endsWith('"')) {
-    return withoutComment
-      .slice(1, -1)
-      .replace(/\\n/g, "\n")
-      .replace(/\\r/g, "\r")
-      .replace(/\\t/g, "\t")
-      .replace(/\\"/g, '"')
-      .replace(/\\\\/g, "\\");
-  }
-  if (withoutComment.length >= 2 && withoutComment.startsWith("'") && withoutComment.endsWith("'")) {
-    return withoutComment.slice(1, -1).replace(/''/g, "'");
-  }
-  return withoutComment;
-}
-
 function splitShellSegments(line: string): string[] {
   const segments: string[] = [];
   let current = "";
@@ -961,15 +898,15 @@ function extractNpmInstallCommands(source: string): string[] {
       if (!rhs || /^[|>][-+]?(?:\s+#.*)?$/.test(rhs)) {
         continue;
       }
-      for (const unfoldedLine of unquoteYamlFlowScalar(rhs).split(/\r?\n/)) {
-        const cleanUnfolded = stripInlineCommentOutsideQuotes(unfoldedLine.trim());
+      for (const unfoldedLine of unquoteYamlScalar(rhs).split(/\r?\n/)) {
+        const cleanUnfolded = stripYamlInlineComment(unfoldedLine.trim());
         if (cleanUnfolded) candidateLines.push(cleanUnfolded);
       }
       continue;
     }
 
     const withoutDockerfileRun = /^RUN\s+/i.test(trimmed) ? trimmed.slice(4).trim() : trimmed;
-    const withoutComment = stripInlineCommentOutsideQuotes(withoutDockerfileRun);
+    const withoutComment = stripYamlInlineComment(withoutDockerfileRun);
     if (withoutComment) {
       candidateLines.push(withoutComment);
     }
@@ -986,7 +923,7 @@ function extractNpmInstallCommands(source: string): string[] {
         ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
           (cleaned.startsWith("'") && cleaned.endsWith("'")))
       ) {
-        const inner = unquoteYamlFlowScalar(cleaned);
+        const inner = unquoteYamlScalar(cleaned);
         if (inner !== cleaned) {
           commands.push(...extractNpmInstallCommands(inner));
           continue;
@@ -1041,38 +978,6 @@ function hasStrictIgnoreScriptsFlag(command: string): boolean {
       token.startsWith("--allow-scripts"),
   );
   return hasIgnoreScripts && !disablesIgnoreScripts;
-}
-
-function parseWorkflowJobs(workflowSource: string): Map<string, string> {
-  const lines = workflowSource.split(/\r?\n/);
-  const jobs = new Map<string, string>();
-  let inJobs = false;
-  let currentJob: string | null = null;
-  let currentLines: string[] = [];
-
-  for (const line of lines) {
-    if (!inJobs) {
-      if (/^jobs:\s*$/.test(line)) inJobs = true;
-      continue;
-    }
-    if (/^\S/.test(line) && !line.startsWith("#")) {
-      break;
-    }
-    const jobMatch = /^  ([A-Za-z0-9_-]+):\s*$/.exec(line);
-    if (jobMatch) {
-      if (currentJob) jobs.set(currentJob, currentLines.join("\n"));
-      currentJob = jobMatch[1];
-      currentLines = [];
-      continue;
-    }
-    if (currentJob) currentLines.push(line);
-  }
-
-  if (currentJob) {
-    jobs.set(currentJob, currentLines.join("\n"));
-  }
-
-  return jobs;
 }
 
 describe("npm install-script policy guardrails", () => {
