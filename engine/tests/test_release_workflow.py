@@ -1707,9 +1707,160 @@ def _validate_publish_oci_annotations(publish: dict) -> list[str]:
     return errors
 
 
+def _parse_csv_kv(raw: object) -> dict[str, str]:
+    entries: dict[str, str] = {}
+    for part in str(raw or "").split(","):
+        trimmed = part.strip()
+        if not trimmed:
+            continue
+        if "=" not in trimmed:
+            entries[trimmed] = ""
+            continue
+        key, val = trimmed.split("=", 1)
+        entries[key.strip()] = val.strip()
+    return entries
+
+
+def _validate_publish_multiplatform_policy(publish: dict) -> list[str]:
+    errors: list[str] = []
+    publish_job = publish.get("jobs", {}).get("publish", {})
+    if not isinstance(publish_job, dict):
+        return ["publish.yml missing jobs.publish mapping"]
+
+    timeout_minutes = publish_job.get("timeout-minutes")
+    if (
+        isinstance(timeout_minutes, bool)
+        or not isinstance(timeout_minutes, int)
+        or not (45 <= timeout_minutes <= MAX_JOB_TIMEOUT_MINUTES)
+    ):
+        errors.append(
+            "publish.yml jobs.publish timeout-minutes must be an integer "
+            f"from 45 to {MAX_JOB_TIMEOUT_MINUTES}, got {timeout_minutes!r}"
+        )
+
+    steps = publish_job.get("steps", [])
+    if not isinstance(steps, list):
+        return [*errors, "publish.yml jobs.publish.steps must be a list"]
+
+    external_steps = [
+        step
+        for step in steps
+        if isinstance(step, dict)
+        and isinstance(step.get("uses"), str)
+        and not step["uses"].startswith("./")
+    ]
+    if len(external_steps) != 8:
+        errors.append(
+            f"Expected 8 external action steps in jobs.publish, found {len(external_steps)}"
+        )
+    for step in external_steps:
+        uses = step["uses"]
+        if PINNED_EXTERNAL_ACTION_RE.fullmatch(uses) is None:
+            errors.append(
+                f"External action {uses!r} in jobs.publish must be pinned to a 40-char commit SHA"
+            )
+
+    qemu_indices = [
+        idx
+        for idx, step in enumerate(steps)
+        if isinstance(step, dict)
+        and str(step.get("uses", "")).startswith("docker/setup-qemu-action@")
+    ]
+    buildx_indices = [
+        idx
+        for idx, step in enumerate(steps)
+        if isinstance(step, dict)
+        and str(step.get("uses", "")).startswith("docker/setup-buildx-action@")
+    ]
+    if len(qemu_indices) != 1:
+        errors.append("jobs.publish must define exactly one docker/setup-qemu-action step")
+    if len(buildx_indices) != 1:
+        errors.append("jobs.publish must define exactly one docker/setup-buildx-action step")
+
+    step_index_by_id = {
+        step["id"]: idx
+        for idx, step in enumerate(steps)
+        if isinstance(step, dict) and isinstance(step.get("id"), str)
+    }
+
+    if len(qemu_indices) == 1 and len(buildx_indices) == 1:
+        qemu_idx = qemu_indices[0]
+        buildx_idx = buildx_indices[0]
+        if not (qemu_idx < buildx_idx):
+            errors.append("docker/setup-qemu-action must run before docker/setup-buildx-action")
+        for build_id in ("web-build", "engine-build", "promote-tags"):
+            if build_id in step_index_by_id and not (buildx_idx < step_index_by_id[build_id]):
+                errors.append(f"docker/setup-buildx-action must run before {build_id}")
+
+        qemu_with = steps[qemu_idx].get("with")
+        raw_qemu_platforms = (
+            qemu_with.get("platforms") if isinstance(qemu_with, dict) else None
+        )
+        qemu_platforms = [
+            part.strip()
+            for part in str("all" if raw_qemu_platforms is None else raw_qemu_platforms).split(",")
+            if part.strip()
+        ]
+        if (raw_qemu_platforms is not None and not qemu_platforms) or not (
+            {"all", "arm64", "linux/arm64"} & set(qemu_platforms)
+        ):
+            errors.append("docker/setup-qemu-action must enable arm64 emulation")
+
+    for build_id, ci_scope, release_scope in (
+        ("web-build", "bookward", "bookward-release"),
+        ("engine-build", "bookward-engine", "bookward-engine-release"),
+    ):
+        if build_id not in step_index_by_id:
+            errors.append(f"Missing build step {build_id!r}")
+            continue
+        build_with = steps[step_index_by_id[build_id]].get("with")
+        if not isinstance(build_with, dict):
+            errors.append(f"{build_id} missing with inputs")
+            continue
+
+        platforms = [
+            part.strip()
+            for part in str(build_with.get("platforms", "")).split(",")
+            if part.strip()
+        ]
+        if len(platforms) != 2 or set(platforms) != {"linux/amd64", "linux/arm64"}:
+            errors.append(f"{build_id} must set platforms to linux/amd64,linux/arm64")
+
+        cache_from_entries = [
+            _parse_csv_kv(line)
+            for line in str(build_with.get("cache-from", "")).splitlines()
+            if line.strip()
+        ]
+        has_ci_cache = any(
+            entry.get("type") == "gha" and entry.get("scope") == ci_scope
+            for entry in cache_from_entries
+        )
+        has_release_cache = any(
+            entry.get("type") == "gha" and entry.get("scope") == release_scope
+            for entry in cache_from_entries
+        )
+        if not (has_ci_cache and has_release_cache):
+            errors.append(
+                f"{build_id} cache-from must include type=gha scopes {ci_scope!r} and {release_scope!r}"
+            )
+
+        cache_to = _parse_csv_kv(build_with.get("cache-to", ""))
+        if (
+            cache_to.get("type") != "gha"
+            or cache_to.get("mode") != "max"
+            or cache_to.get("scope") != release_scope
+        ):
+            errors.append(
+                f"{build_id} cache-to must export type=gha,mode=max,scope={release_scope}"
+            )
+
+    return errors
+
+
 def test_publish_job_determines_latest_release_after_lock_with_full_tag_history():
     publish = _load_workflow(PUBLISH_WORKFLOW_PATH)
     assert _validate_publish_oci_annotations(publish) == []
+    assert _validate_publish_multiplatform_policy(publish) == []
     steps = publish["jobs"]["publish"]["steps"]
 
     step_indices = {
@@ -1719,6 +1870,8 @@ def test_publish_job_determines_latest_release_after_lock_with_full_tag_history(
 
     checkout_idx = step_indices["Check out source"]
     release_idx = step_indices["release"]
+    qemu_idx = step_indices["Set up QEMU"]
+    buildx_idx = step_indices["Set up Buildx"]
     web_meta_idx = step_indices["web-metadata"]
     engine_meta_idx = step_indices["engine-metadata"]
     push_web_idx = step_indices["web-build"]
@@ -1735,6 +1888,7 @@ def test_publish_job_determines_latest_release_after_lock_with_full_tag_history(
         < push_engine_idx
         < promote_idx
     )
+    assert qemu_idx < buildx_idx < push_web_idx < push_engine_idx < promote_idx
     assert release_idx < engine_meta_idx < push_engine_idx < promote_idx
 
     for build_idx, meta_id in (
@@ -1745,6 +1899,7 @@ def test_publish_job_determines_latest_release_after_lock_with_full_tag_history(
         assert "tags" not in build_with
         assert "push" not in build_with
         assert "provenance" not in build_with
+        assert build_with["platforms"] == "linux/amd64,linux/arm64"
         assert build_with["sbom"] is True
         assert build_with["labels"] == f"${{{{ steps.{meta_id}.outputs.labels }}}}"
         assert build_with["annotations"] == f"${{{{ steps.{meta_id}.outputs.annotations }}}}"
@@ -1792,6 +1947,116 @@ def test_publish_job_determines_latest_release_after_lock_with_full_tag_history(
     assert (
         "web-build must set annotations to ${{ steps.web-metadata.outputs.annotations }}"
         in _validate_publish_oci_annotations(missing_build_annotations)
+    )
+
+
+def test_publish_workflow_enforces_qemu_multiplatform_builds_and_ci_cache_alignment():
+    publish_raw = PUBLISH_WORKFLOW_PATH.read_text(encoding="utf-8")
+    publish = _load_workflow(PUBLISH_WORKFLOW_PATH)
+    ci = _load_workflow(CI_WORKFLOW_PATH)
+
+    assert publish["jobs"]["publish"]["timeout-minutes"] == 45
+    assert _validate_publish_multiplatform_policy(publish) == []
+
+    # Weekly Dependabot 40-char SHA rotations remain valid.
+    rotated_publish_raw = _rotate_action_shas(publish_raw)
+    assert rotated_publish_raw != publish_raw
+    assert _validate_publish_multiplatform_policy(yaml.safe_load(rotated_publish_raw)) == []
+
+    # Verify ci.yml containers job stays single-platform (load: true) and exports the
+    # warm Linux x64 GHA cache scopes read by publish.yml.
+    ci_build_steps = [
+        step
+        for step in ci["jobs"]["containers"]["steps"]
+        if str(step.get("uses", "")).startswith("docker/build-push-action@")
+    ]
+    assert len(ci_build_steps) == 2
+    expected_ci_scopes = {"bookward", "bookward-engine"}
+    observed_ci_scopes: set[str] = set()
+    for ci_step in ci_build_steps:
+        ci_with = ci_step["with"]
+        assert ci_with.get("load") is True
+        assert ci_with.get("push") is False
+        assert "platforms" not in ci_with
+        ci_cache_to = _parse_csv_kv(ci_with.get("cache-to", ""))
+        assert ci_cache_to.get("type") == "gha"
+        assert ci_cache_to.get("mode") == "max"
+        observed_ci_scopes.add(ci_cache_to.get("scope", ""))
+    assert observed_ci_scopes == expected_ci_scopes
+
+    # Reject omitted QEMU setup.
+    no_qemu = copy.deepcopy(publish)
+    no_qemu["jobs"]["publish"]["steps"] = [
+        step
+        for step in no_qemu["jobs"]["publish"]["steps"]
+        if not str(step.get("uses", "")).startswith("docker/setup-qemu-action@")
+    ]
+    no_qemu_errors = _validate_publish_multiplatform_policy(no_qemu)
+    assert "jobs.publish must define exactly one docker/setup-qemu-action step" in no_qemu_errors
+
+    # Reject QEMU registered after Buildx.
+    swapped_order = copy.deepcopy(publish)
+    steps = swapped_order["jobs"]["publish"]["steps"]
+    qemu_idx = next(
+        idx
+        for idx, s in enumerate(steps)
+        if str(s.get("uses", "")).startswith("docker/setup-qemu-action@")
+    )
+    buildx_idx = next(
+        idx
+        for idx, s in enumerate(steps)
+        if str(s.get("uses", "")).startswith("docker/setup-buildx-action@")
+    )
+    steps[qemu_idx], steps[buildx_idx] = steps[buildx_idx], steps[qemu_idx]
+    assert (
+        "docker/setup-qemu-action must run before docker/setup-buildx-action"
+        in _validate_publish_multiplatform_policy(swapped_order)
+    )
+
+    # Reject QEMU platforms omitting arm64.
+    qemu_no_arm64 = copy.deepcopy(publish)
+    qemu_no_arm64["jobs"]["publish"]["steps"][qemu_idx]["with"] = {"platforms": "amd64"}
+    assert (
+        "docker/setup-qemu-action must enable arm64 emulation"
+        in _validate_publish_multiplatform_policy(qemu_no_arm64)
+    )
+
+    # Reject missing linux/arm64 on either image build.
+    for build_id in ("web-build", "engine-build"):
+        single_arch = copy.deepcopy(publish)
+        for step in single_arch["jobs"]["publish"]["steps"]:
+            if step.get("id") == build_id:
+                step["with"]["platforms"] = "linux/amd64"
+        assert (
+            f"{build_id} must set platforms to linux/amd64,linux/arm64"
+            in _validate_publish_multiplatform_policy(single_arch)
+        )
+
+    # Reject missing multi-arch cache export or missing warm CI cache import.
+    missing_cache_to = copy.deepcopy(publish)
+    for step in missing_cache_to["jobs"]["publish"]["steps"]:
+        if step.get("id") == "web-build":
+            step["with"].pop("cache-to", None)
+    assert (
+        "web-build cache-to must export type=gha,mode=max,scope=bookward-release"
+        in _validate_publish_multiplatform_policy(missing_cache_to)
+    )
+
+    missing_ci_cache = copy.deepcopy(publish)
+    for step in missing_ci_cache["jobs"]["publish"]["steps"]:
+        if step.get("id") == "engine-build":
+            step["with"]["cache-from"] = "type=gha,scope=bookward-engine-release"
+    assert (
+        "engine-build cache-from must include type=gha scopes 'bookward-engine' and 'bookward-engine-release'"
+        in _validate_publish_multiplatform_policy(missing_ci_cache)
+    )
+
+    # Reject timeout below 45 minutes.
+    short_timeout = copy.deepcopy(publish)
+    short_timeout["jobs"]["publish"]["timeout-minutes"] = 30
+    assert any(
+        "timeout-minutes must be an integer from 45 to 60" in err
+        for err in _validate_publish_multiplatform_policy(short_timeout)
     )
 
 
