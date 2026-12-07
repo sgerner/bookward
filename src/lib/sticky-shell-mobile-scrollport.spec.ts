@@ -541,6 +541,59 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     expect(css).not.toMatch(/(?:^|\n)\s*html\s*\{[^}]*scroll-padding/s);
   });
 
+  it("keeps scripts/reflow_overlay_audit.py aligned with prefix undo selectors, Discover Shift+Tab focus order, and view-change banner clearance", () => {
+    const auditScript = readRelative("../../scripts/reflow_overlay_audit.py");
+
+    expect(auditScript).not.toContain('[aria-label="Decision undo notification"]');
+    expect(auditScript).toContain('[aria-label^="Decision undo notification"]');
+
+    const sectionStart = auditScript.indexOf(
+      "# 3. Active undoBanner clearance on Shift+Tab and goToLibrarrSettings (#librarr-settings)",
+    );
+    const sectionEnd = auditScript.indexOf('results["mobile_390x844"]');
+    expect(sectionStart).toBeGreaterThanOrEqual(0);
+    expect(sectionEnd).toBeGreaterThan(sectionStart);
+
+    const mobileUndoSection = auditScript.slice(sectionStart, sectionEnd);
+    const shortlistIdx = mobileUndoSection.indexOf('article button[aria-label^="Shortlist:"]');
+    const waitUndoIdx = mobileUndoSection.indexOf(
+      'wait_for_selector(\'[aria-label^="Decision undo notification"]\')',
+    );
+    const summaryIdx = mobileUndoSection.indexOf("article summary");
+    const shiftTabIdx = mobileUndoSection.indexOf('press("Shift+Tab")');
+    const settingsNavIdx = mobileUndoSection.indexOf(
+      'nav[aria-label="Mobile navigation"] button:has-text("Settings")',
+    );
+    const savedNavIdx = mobileUndoSection.indexOf(
+      'nav[aria-label="Mobile navigation"] button:has-text("Saved")',
+    );
+    const setupLibrarrIdx = mobileUndoSection.indexOf('button:has-text("Set up Librarr")');
+
+    for (const idx of [
+      shortlistIdx,
+      waitUndoIdx,
+      summaryIdx,
+      shiftTabIdx,
+      settingsNavIdx,
+      savedNavIdx,
+      setupLibrarrIdx,
+    ]) {
+      expect(idx).toBeGreaterThanOrEqual(0);
+    }
+
+    expect(shortlistIdx).toBeLessThan(waitUndoIdx);
+    expect(waitUndoIdx).toBeLessThan(summaryIdx);
+    expect(summaryIdx).toBeLessThan(shiftTabIdx);
+    expect(shiftTabIdx).toBeLessThan(settingsNavIdx);
+    expect(settingsNavIdx).toBeLessThan(savedNavIdx);
+    expect(savedNavIdx).toBeLessThan(setupLibrarrIdx);
+
+    expect(mobileUndoSection).toContain("#librarr-settings h2");
+    expect(mobileUndoSection).toContain("if (!heading || banner) return false;");
+    expect(mobileUndoSection).toContain("undoBannerCleared: !banner");
+    expect(auditScript).toContain('assert mlc["undoBannerCleared"]');
+  });
+
   const shouldSkipLocalBrowserSuite =
     !process.env.CHROME_BIN?.trim() &&
     process.env.CI !== "true" &&
