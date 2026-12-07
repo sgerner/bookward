@@ -165,7 +165,7 @@ docker compose --env-file /dev/null -p bookward-smoke down -v
 
 ## Engine dependencies and lockfiles
 
-`engine/uv.lock` is the single canonical Python lockfile. `engine/pyproject.toml` sets `[tool.uv]` `required-version = "~=0.13.0"` to bound compatible `uv` CLI releases, while `.github/workflows/ci.yml` (`astral-sh/setup-uv`) and `engine/Dockerfile` (`ghcr.io/astral-sh/uv`) share an exact `0.13.10` `uv` pin. `engine/Dockerfile` exports SHA-256 wheel hashes from `engine/uv.lock` in an isolated stage, installs build and runtime packages with `pip install --require-hashes`, and builds the `bookward-engine` wheel offline (`--no-build-isolation --no-index`).
+`engine/uv.lock` is the single canonical Python lockfile. `engine/pyproject.toml` sets `[tool.uv]` `required-version = "~=0.13.0"` to bound compatible `uv` CLI releases, while `.github/workflows/ci.yml` (`astral-sh/setup-uv`) and `engine/Dockerfile` (`ghcr.io/astral-sh/uv`) share an exact `0.13.10` `uv` pin. `engine/Dockerfile` exports SHA-256 hashes from `engine/uv.lock` in an isolated stage, installs build and runtime packages with `pip install --require-hashes --only-binary=:all:`, builds the `bookward-engine` wheel offline (`--no-build-isolation --no-index`), and installs `/wheels` offline with `--no-index --only-binary=:all:`.
 
 When modifying `engine/pyproject.toml`, `uv` tooling, or updating Python dependencies:
 
