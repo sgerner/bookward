@@ -35,7 +35,9 @@ interface ParsedPublishWorkflow {
 const GHA_EXPRESSION_RE = /\$\{\{[\s\S]*?\}\}/;
 const PINNED_EXTERNAL_ACTION_RE = /^[a-z0-9-]+\/[a-z0-9._-]+@[0-9a-f]{40}$/;
 const POSITIVE_INTEGER_RE = /^[1-9][0-9]*$/;
+const MIN_PUBLISH_TIMEOUT_MINUTES = 45;
 const MAX_JOB_TIMEOUT_MINUTES = 60;
+const REQUIRED_BUILD_PLATFORMS = ["linux/amd64", "linux/arm64"] as const;
 const SAMPLE_WEB_DIGEST = `sha256:${"a".repeat(64)}`;
 const SAMPLE_ENGINE_DIGEST = `sha256:${"b".repeat(64)}`;
 
@@ -427,6 +429,10 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
         errors.push(
           `${jobId} job must set a positive integer timeout-minutes up to ${MAX_JOB_TIMEOUT_MINUTES}`,
         );
+      } else if (jobId === "publish" && parsedTimeout < MIN_PUBLISH_TIMEOUT_MINUTES) {
+        errors.push(
+          `publish job timeout-minutes must be at least ${MIN_PUBLISH_TIMEOUT_MINUTES} for multi-platform QEMU builds`,
+        );
       }
     }
 
@@ -538,6 +544,36 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
   const engineBuildIdx = stepIndexById.get("engine-build")!;
   const promoteIdx = stepIndexById.get("promote-tags")!;
 
+  const qemuIdx = steps.findIndex((step) => step.uses?.startsWith("docker/setup-qemu-action@"));
+  const buildxIdx = steps.findIndex((step) => step.uses?.startsWith("docker/setup-buildx-action@"));
+  if (qemuIdx === -1) {
+    errors.push("publish job must register QEMU with docker/setup-qemu-action");
+  }
+  if (buildxIdx === -1) {
+    errors.push("publish job must initialize Buildx with docker/setup-buildx-action");
+  }
+  if (qemuIdx !== -1 && buildxIdx !== -1 && !(qemuIdx < buildxIdx)) {
+    errors.push("docker/setup-qemu-action must run before docker/setup-buildx-action");
+  }
+  if (buildxIdx !== -1 && !(buildxIdx < webBuildIdx && buildxIdx < engineBuildIdx)) {
+    errors.push("docker/setup-buildx-action must run before web-build and engine-build");
+  }
+  if (qemuIdx !== -1) {
+    const rawQemuPlatforms = steps[qemuIdx].with.platforms;
+    const qemuPlatforms = (rawQemuPlatforms ?? "all")
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    if (
+      (rawQemuPlatforms !== undefined && qemuPlatforms.length === 0) ||
+      !qemuPlatforms.some(
+        (entry) => entry === "all" || entry === "arm64" || entry === "linux/arm64",
+      )
+    ) {
+      errors.push("docker/setup-qemu-action must enable arm64 emulation");
+    }
+  }
+
   if (!(releaseIdx < webMetaIdx && webMetaIdx < webBuildIdx)) {
     errors.push("release and web-metadata must run before web-build");
   }
@@ -566,6 +602,8 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
     metaIdx: number;
     context: string;
     repoPath: string;
+    ciCacheScope: string;
+    releaseCacheScope: string;
   }> = [
     {
       id: "web-build",
@@ -574,6 +612,8 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
       metaIdx: webMetaIdx,
       context: ".",
       repoPath: "bookward",
+      ciCacheScope: "bookward",
+      releaseCacheScope: "bookward-release",
     },
     {
       id: "engine-build",
@@ -582,6 +622,8 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
       metaIdx: engineMetaIdx,
       context: "./engine",
       repoPath: "bookward-engine",
+      ciCacheScope: "bookward-engine",
+      releaseCacheScope: "bookward-engine-release",
     },
   ];
 
@@ -630,6 +672,16 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
     if (step.with.context !== spec.context) {
       errors.push(`${spec.id} must set context to "${spec.context}"`);
     }
+    const buildPlatforms = (step.with.platforms ?? "")
+      .split(",")
+      .map((platform) => platform.trim())
+      .filter(Boolean);
+    if (
+      buildPlatforms.length !== REQUIRED_BUILD_PLATFORMS.length ||
+      !REQUIRED_BUILD_PLATFORMS.every((platform) => buildPlatforms.includes(platform))
+    ) {
+      errors.push(`${spec.id} must set platforms to linux/amd64,linux/arm64`);
+    }
     if ("push" in step.with) {
       errors.push(`${spec.id} must omit top-level push input when pushing by digest via outputs`);
     }
@@ -666,6 +718,34 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
     }
     if (outputs.get("push") !== "true") {
       errors.push(`${spec.id} outputs must set push=true`);
+    }
+
+    const cacheFromEntries = (step.with["cache-from"] ?? "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => parseCsvMap(line));
+    const hasWarmCiCache = cacheFromEntries.some(
+      (entry) => entry.get("type") === "gha" && entry.get("scope") === spec.ciCacheScope,
+    );
+    const hasReleaseCache = cacheFromEntries.some(
+      (entry) => entry.get("type") === "gha" && entry.get("scope") === spec.releaseCacheScope,
+    );
+    if (!hasWarmCiCache || !hasReleaseCache) {
+      errors.push(
+        `${spec.id} cache-from must read type=gha scopes "${spec.ciCacheScope}" and "${spec.releaseCacheScope}"`,
+      );
+    }
+
+    const cacheTo = parseCsvMap(step.with["cache-to"] ?? "");
+    if (
+      cacheTo.get("type") !== "gha" ||
+      cacheTo.get("mode") !== "max" ||
+      cacheTo.get("scope") !== spec.releaseCacheScope
+    ) {
+      errors.push(
+        `${spec.id} cache-to must export type=gha,mode=max,scope=${spec.releaseCacheScope}`,
+      );
     }
   }
 
@@ -867,7 +947,7 @@ describe("GHCR publish workflow digest-before-tag guardrails", () => {
     });
 
     const publishJob = workflow.jobs.get("publish");
-    expect(publishJob?.timeoutMinutes).toBe("30");
+    expect(publishJob?.timeoutMinutes).toBe("45");
     expect(publishJob?.permissions).toEqual({
       kind: "map",
       scopes: { contents: "read", packages: "write" },
@@ -876,12 +956,22 @@ describe("GHCR publish workflow digest-before-tag guardrails", () => {
     const externalActionSteps = (publishJob?.steps ?? []).filter(
       (step) => step.uses !== undefined && !step.uses.startsWith("./"),
     );
-    expect(externalActionSteps.length).toBe(7);
+    expect(externalActionSteps.length).toBe(8);
     for (const step of externalActionSteps) {
       expect(step.uses).toMatch(PINNED_EXTERNAL_ACTION_RE);
     }
 
     const steps = publishJob?.steps ?? [];
+    const qemuIdx = steps.findIndex((step) => step.uses?.startsWith("docker/setup-qemu-action@"));
+    const buildxIdx = steps.findIndex((step) =>
+      step.uses?.startsWith("docker/setup-buildx-action@"),
+    );
+    const webBuildIdx = steps.findIndex((step) => step.id === "web-build");
+    expect(qemuIdx).toBeGreaterThanOrEqual(0);
+    expect(buildxIdx).toBeGreaterThan(qemuIdx);
+    expect(webBuildIdx).toBeGreaterThan(buildxIdx);
+    expect(steps[qemuIdx]?.with.platforms).toBe("arm64");
+
     const webMeta = steps.find((step) => step.id === "web-metadata");
     const engineMeta = steps.find((step) => step.id === "engine-metadata");
     const webBuild = steps.find((step) => step.id === "web-build");
@@ -896,6 +986,10 @@ describe("GHCR publish workflow digest-before-tag guardrails", () => {
     expect(engineMeta?.with.annotations?.trim()).toBe(
       "org.opencontainers.image.title=bookward-engine",
     );
+    expect(webBuild?.with.platforms).toBe("linux/amd64,linux/arm64");
+    expect(engineBuild?.with.platforms).toBe("linux/amd64,linux/arm64");
+    expect(webBuild?.with["cache-to"]).toBe("type=gha,mode=max,scope=bookward-release");
+    expect(engineBuild?.with["cache-to"]).toBe("type=gha,mode=max,scope=bookward-engine-release");
     expect(webBuild?.with.annotations).toBe("${{ steps.web-metadata.outputs.annotations }}");
     expect(engineBuild?.with.annotations).toBe("${{ steps.engine-metadata.outputs.annotations }}");
     expect(webBuild?.with.provenance).toBeUndefined();
@@ -1204,7 +1298,7 @@ describe("GHCR publish workflow digest-before-tag guardrails", () => {
     );
 
     const regressedExcessivePublishTimeout = publishSource.replace(
-      "    timeout-minutes: 30",
+      "    timeout-minutes: 45",
       "    timeout-minutes: 61",
     );
     expect(validatePublishWorkflowPolicy(regressedExcessivePublishTimeout)).toContain(
@@ -1212,12 +1306,82 @@ describe("GHCR publish workflow digest-before-tag guardrails", () => {
     );
 
     const regressedZeroPublishTimeout = publishSource.replace(
-      "    timeout-minutes: 30",
+      "    timeout-minutes: 45",
       "    timeout-minutes: 0",
     );
     expect(validatePublishWorkflowPolicy(regressedZeroPublishTimeout)).toContain(
       "publish job must set a positive integer timeout-minutes up to 60",
     );
+
+    const regressedTightPublishTimeout = publishSource.replace(
+      "    timeout-minutes: 45",
+      "    timeout-minutes: 30",
+    );
+    expect(validatePublishWorkflowPolicy(regressedTightPublishTimeout)).toContain(
+      "publish job timeout-minutes must be at least 45 for multi-platform QEMU builds",
+    );
+
+    const regressedMissingQemu = publishSource.replace(
+      /      - name: Set up QEMU\n        uses: docker\/setup-qemu-action@[0-9a-f]{40} # v4\n        with:\n          platforms: arm64\n\n/,
+      "",
+    );
+    expect(validatePublishWorkflowPolicy(regressedMissingQemu)).toContain(
+      "publish job must register QEMU with docker/setup-qemu-action",
+    );
+
+    const regressedQemuAfterBuildx = publishSource.replace(
+      /      - name: Set up QEMU\n        uses: (docker\/setup-qemu-action@[0-9a-f]{40} # v4)\n        with:\n          platforms: arm64\n\n      - name: Set up Buildx\n        uses: (docker\/setup-buildx-action@[0-9a-f]{40} # v4)/,
+      "      - name: Set up Buildx\n        uses: $2\n\n      - name: Set up QEMU\n        uses: $1\n        with:\n          platforms: arm64",
+    );
+    expect(validatePublishWorkflowPolicy(regressedQemuAfterBuildx)).toContain(
+      "docker/setup-qemu-action must run before docker/setup-buildx-action",
+    );
+
+    const regressedQemuMissingArm64 = publishSource.replace(
+      "          platforms: arm64",
+      "          platforms: amd64",
+    );
+    expect(validatePublishWorkflowPolicy(regressedQemuMissingArm64)).toContain(
+      "docker/setup-qemu-action must enable arm64 emulation",
+    );
+
+    const regressedWebMissingArm64 = publishSource.replace(
+      "          context: .\n          platforms: linux/amd64,linux/arm64",
+      "          context: .\n          platforms: linux/amd64",
+    );
+    expect(validatePublishWorkflowPolicy(regressedWebMissingArm64)).toContain(
+      "web-build must set platforms to linux/amd64,linux/arm64",
+    );
+
+    const regressedEngineMissingPlatforms = publishSource.replace(
+      "          context: ./engine\n          platforms: linux/amd64,linux/arm64",
+      "          context: ./engine",
+    );
+    expect(validatePublishWorkflowPolicy(regressedEngineMissingPlatforms)).toContain(
+      "engine-build must set platforms to linux/amd64,linux/arm64",
+    );
+
+    const regressedMissingCacheTo = publishSource.replace(
+      "          cache-to: type=gha,mode=max,scope=bookward-release\n",
+      "",
+    );
+    expect(validatePublishWorkflowPolicy(regressedMissingCacheTo)).toContain(
+      "web-build cache-to must export type=gha,mode=max,scope=bookward-release",
+    );
+
+    const regressedMissingCiCacheFrom = publishSource.replace(
+      "            type=gha,scope=bookward\n",
+      "",
+    );
+    expect(validatePublishWorkflowPolicy(regressedMissingCiCacheFrom)).toContain(
+      'web-build cache-from must read type=gha scopes "bookward" and "bookward-release"',
+    );
+
+    const rotatedShasSource = publishSource.replace(/@([0-9a-f]{40})/g, (_, sha: string) =>
+      `@${[...sha].map((ch) => (ch === "a" ? "b" : "a")).join("")}`,
+    );
+    expect(rotatedShasSource).not.toBe(publishSource);
+    expect(validatePublishWorkflowPolicy(rotatedShasSource)).toEqual([]);
 
     const regressedReusableCallerTimeout = publishSource.replace(
       "    uses: ./.github/workflows/ci.yml",
