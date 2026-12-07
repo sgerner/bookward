@@ -1,12 +1,14 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { svelte } from "@sveltejs/vite-plugin-svelte";
 import tailwindcss from "@tailwindcss/vite";
 import { parse } from "svelte/compiler";
 import { build, type Plugin } from "vite";
 import { describe, expect, it } from "vitest";
-import { CdpBrowserSession } from "./components/svelte-dom-test-harness";
+import {
+  CdpBrowserSession,
+  createTestBuildPlugins,
+} from "./components/svelte-dom-test-harness";
 import { findChromeBinary, resolveChromeBinary } from "./test-chrome";
 
 const LIB_DIR = dirname(fileURLToPath(import.meta.url));
@@ -260,12 +262,7 @@ async function buildReaderShellBundle(): Promise<{ js: string; css: string }> {
     plugins: [
       virtualKitPlugin,
       tailwindcss(),
-      ...(svelte({
-        compilerOptions: {
-          runes: ({ filename }) =>
-            filename.split(/[/\\]/).includes("node_modules") ? undefined : true,
-        },
-      }) as Plugin[]),
+      ...createTestBuildPlugins({ rootDir: PROJECT_ROOT }),
     ],
     build: {
       write: false,

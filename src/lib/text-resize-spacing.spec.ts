@@ -4,12 +4,12 @@ import http from "node:http";
 import { dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { compile } from "@tailwindcss/node";
 import tailwindcss from "@tailwindcss/vite";
 import { render } from "svelte/server";
 import { build, type Plugin } from "vite";
 import { describe, expect, it } from "vitest";
+import { createTestBuildPlugins } from "./components/svelte-dom-test-harness";
 import ThemePicker from "./components/ThemePicker.svelte";
 import { resolveChromeBinary, spawnIsolatedChrome } from "./test-chrome";
 
@@ -352,12 +352,7 @@ async function buildRealComponentHarnessUncached(): Promise<HarnessAssets> {
     plugins: [
       virtualKitPlugin,
       tailwindcss(),
-      svelte({
-        compilerOptions: {
-          runes: ({ filename }) =>
-            filename.split(/[/\\]/).includes("node_modules") ? undefined : true,
-        },
-      }),
+      ...createTestBuildPlugins({ rootDir: PROJECT_ROOT }),
     ],
     build: {
       write: false,
