@@ -227,6 +227,7 @@ function validateServerStartParity(params: {
   packageStartScript: string | undefined;
   dockerfileSource: string;
   smokeScriptSource: string;
+  reflowAuditScriptSource: string;
 }): string[] {
   const errors: string[] = [];
   if (params.packageStartScript !== "node server.js") {
@@ -251,6 +252,25 @@ function validateServerStartParity(params: {
   ) {
     errors.push(
       'scripts/community_smoke.py must launch the default web service with ["node", str(root / "server.js")]',
+    );
+  }
+
+  if (
+    !params.reflowAuditScriptSource.includes('["node", str(root / "server.js")]') ||
+    params.reflowAuditScriptSource.includes('["node", "build"]')
+  ) {
+    errors.push(
+      'scripts/reflow_overlay_audit.py must launch the web service with ["node", str(root / "server.js")]',
+    );
+  }
+
+  if (
+    !params.reflowAuditScriptSource.includes('env.pop("PROTOCOL_HEADER", None)') ||
+    !params.reflowAuditScriptSource.includes('env.pop("HOST_HEADER", None)') ||
+    params.reflowAuditScriptSource.includes("x-forwarded-proto")
+  ) {
+    errors.push(
+      "scripts/reflow_overlay_audit.py must clear PROTOCOL_HEADER and HOST_HEADER without x-forwarded-proto overrides",
     );
   }
 
@@ -286,12 +306,14 @@ describe("Node runtime and @types/node parity", () => {
       devDependencies?: Record<string, string>;
     };
     const smokeScript = readRepoFile("scripts/community_smoke.py");
+    const reflowAuditScript = readRepoFile("scripts/reflow_overlay_audit.py");
     expect(packageJson.scripts?.start).toBe("node server.js");
     expect(
       validateServerStartParity({
         packageStartScript: packageJson.scripts?.start,
         dockerfileSource: dockerfile,
         smokeScriptSource: smokeScript,
+        reflowAuditScriptSource: reflowAuditScript,
       }),
     ).toEqual([]);
 
@@ -382,12 +404,14 @@ describe("Node runtime and @types/node parity", () => {
 
     const dockerfile = readRepoFile("Dockerfile");
     const smokeScript = readRepoFile("scripts/community_smoke.py");
+    const reflowAuditScript = readRepoFile("scripts/reflow_overlay_audit.py");
 
     expect(
       validateServerStartParity({
         packageStartScript: "node build",
         dockerfileSource: dockerfile,
         smokeScriptSource: smokeScript,
+        reflowAuditScriptSource: reflowAuditScript,
       }),
     ).toEqual(['package.json scripts.start must be "node server.js", got "node build"']);
 
@@ -399,6 +423,7 @@ describe("Node runtime and @types/node parity", () => {
           'CMD ["node", "build"]',
         ),
         smokeScriptSource: smokeScript,
+        reflowAuditScriptSource: reflowAuditScript,
       }),
     ).toEqual(['Dockerfile must end with CMD ["node", "server.js"], got "CMD [\\"node\\", \\"build\\"]"']);
 
@@ -407,9 +432,38 @@ describe("Node runtime and @types/node parity", () => {
         packageStartScript: "node server.js",
         dockerfileSource: dockerfile,
         smokeScriptSource: smokeScript.replace('root / "server.js"', 'root / "build/index.js"'),
+        reflowAuditScriptSource: reflowAuditScript,
       }),
     ).toEqual([
       'scripts/community_smoke.py must launch the default web service with ["node", str(root / "server.js")]',
+    ]);
+
+    expect(
+      validateServerStartParity({
+        packageStartScript: "node server.js",
+        dockerfileSource: dockerfile,
+        smokeScriptSource: smokeScript,
+        reflowAuditScriptSource: reflowAuditScript.replace(
+          '["node", str(root / "server.js")]',
+          '["node", "build"]',
+        ),
+      }),
+    ).toEqual([
+      'scripts/reflow_overlay_audit.py must launch the web service with ["node", str(root / "server.js")]',
+    ]);
+
+    expect(
+      validateServerStartParity({
+        packageStartScript: "node server.js",
+        dockerfileSource: dockerfile,
+        smokeScriptSource: smokeScript,
+        reflowAuditScriptSource: reflowAuditScript.replace(
+          'env.pop("PROTOCOL_HEADER", None)',
+          'env["PROTOCOL_HEADER"] = "x-forwarded-proto"',
+        ),
+      }),
+    ).toEqual([
+      "scripts/reflow_overlay_audit.py must clear PROTOCOL_HEADER and HOST_HEADER without x-forwarded-proto overrides",
     ]);
   });
 

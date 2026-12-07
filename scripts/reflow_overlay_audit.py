@@ -41,8 +41,6 @@ import time
 import urllib.parse
 import urllib.request
 
-from playwright.sync_api import Error as PlaywrightError, sync_playwright
-
 
 class FormBindings(HTMLParser):
     def __init__(self) -> None:
@@ -96,11 +94,11 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _launch_chromium(playwright):
+def _launch_chromium(playwright, playwright_error: type[Exception]):
     launch_args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
     try:
         return playwright.chromium.launch(headless=True, args=launch_args)
-    except PlaywrightError:
+    except playwright_error:
         pass
     for candidate in ("google-chrome", "chromium", "chromium-browser"):
         found = shutil.which(candidate)
@@ -109,7 +107,7 @@ def _launch_chromium(playwright):
                 return playwright.chromium.launch(
                     headless=True, executable_path=found, args=launch_args
                 )
-            except PlaywrightError:
+            except playwright_error:
                 continue
     return playwright.chromium.launch(headless=True, args=launch_args)
 
@@ -191,6 +189,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = arg_parser.parse_args(argv)
 
+    from playwright.sync_api import Error as PlaywrightError, sync_playwright
+
     root = Path(__file__).resolve().parents[1]
     engine_python = root / "engine/.venv/bin/python"
     engine_cmd_prefix = (
@@ -233,9 +233,10 @@ def main(argv: list[str] | None = None) -> None:
             HOST="127.0.0.1",
             PORT=str(web_port),
             OIDC_AUTO_LOGIN="false",
-            PROTOCOL_HEADER="x-forwarded-proto",
             PYTHONUNBUFFERED="1",
         )
+        env.pop("PROTOCOL_HEADER", None)
+        env.pop("HOST_HEADER", None)
         processes: list[subprocess.Popen] = []
         with tempfile.TemporaryFile(mode="w+") as logs:
             try:
@@ -261,7 +262,7 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 processes.append(
                     subprocess.Popen(
-                        ["node", "build"],
+                        ["node", str(root / "server.js")],
                         cwd=root,
                         env=env,
                         stdout=logs,
@@ -278,7 +279,7 @@ def main(argv: list[str] | None = None) -> None:
                     try:
                         req = urllib.request.Request(
                             f"{origin}/login",
-                            headers={"accept": "text/html", "x-forwarded-proto": "http"},
+                            headers={"accept": "text/html"},
                         )
                         with opener.open(req, timeout=5) as resp:
                             if resp.status == 200:
@@ -303,7 +304,6 @@ def main(argv: list[str] | None = None) -> None:
                         "accept": "text/html",
                         "content-type": "application/x-www-form-urlencoded",
                         "origin": origin,
-                        "x-forwarded-proto": "http",
                     },
                     method="POST",
                 )
@@ -349,7 +349,7 @@ def main(argv: list[str] | None = None) -> None:
 
                 results: dict[str, object] = {}
                 with sync_playwright() as p:
-                    browser = _launch_chromium(p)
+                    browser = _launch_chromium(p, PlaywrightError)
 
                     # --- Context 0: 390x844 Bounded Mobile Scrollport, Nav Targets, Read Menu & Undo Clearance ---
                     mobile_ctx = browser.new_context(viewport={"width": 390, "height": 844})
@@ -512,16 +512,17 @@ def main(argv: list[str] | None = None) -> None:
                           const main = document.getElementById('main-content');
                           const banner = document.querySelector('[aria-label^="Decision undo notification"]');
                           if (!banner) return;
-                          const targets = Array.from(main.querySelectorAll('article button[aria-label^="Shortlist:"]'));
-                          const target = targets.find((button) =>
-                            button.getBoundingClientRect().top > banner.getBoundingClientRect().bottom + 8
-                          ) ?? targets.at(-1);
+                          main.scrollTop = main.scrollHeight;
+                          const summaries = Array.from(main.querySelectorAll('article summary'));
+                          const target = summaries.at(-1);
                           if (!target) return;
                           const rect = target.getBoundingClientRect();
-                          main.scrollTop = Math.max(
-                            0,
-                            main.scrollTop + rect.top - (banner.getBoundingClientRect().bottom + 8),
-                          );
+                          if (rect.top <= banner.getBoundingClientRect().bottom + 8) {
+                            main.scrollTop = Math.max(
+                              0,
+                              main.scrollTop + rect.top - (banner.getBoundingClientRect().bottom + 8),
+                            );
+                          }
                           target.focus({ preventScroll: true });
                         }"""
                     )

@@ -1240,13 +1240,19 @@ def test_ci_workflow_engine_compiles_all_python_trees_and_verifies_clis():
     agents_md = AGENTS_DOC_PATH.read_text(encoding="utf-8")
     pyproject = tomllib.loads(ENGINE_PYPROJECT_PATH.read_text(encoding="utf-8"))
 
-    # Keep playwright out of engine dependencies while compiling root scripts/.
+    # Keep playwright out of engine dependencies while compiling and importing root scripts/.
     declared_deps = [
         *pyproject["project"]["dependencies"],
         *(
             dep
             for group in pyproject["project"].get("optional-dependencies", {}).values()
             for dep in group
+        ),
+        *(
+            dep
+            for group in pyproject.get("dependency-groups", {}).values()
+            for dep in group
+            if isinstance(dep, str)
         ),
     ]
     assert all("playwright" not in dep.lower() for dep in declared_deps)
@@ -1290,10 +1296,15 @@ def test_ci_workflow_engine_compiles_all_python_trees_and_verifies_clis():
 
     scripts_cmd = steps_by_name["Verify engine scripts"].strip()
     assert "importlib.import_module" in scripts_cmd
+    assert "len(set(stems))" in scripts_cmd
     assert "ArgumentParser" in scripts_cmd
     assert "--help" in scripts_cmd
     assert "refresh_embedding_representation_private_aggregate.py" in scripts_cmd
+    assert "community_smoke.py" in scripts_cmd
+    assert "reflow_overlay_audit.py" in scripts_cmd
+    assert '"playwright" not in sys.modules' in scripts_cmd
     assert scripts_cmd in agents_md
+    assert 'name = "playwright"' not in ENGINE_UV_LOCK_PATH.read_text(encoding="utf-8").lower()
 
     # Execute the exact CI steps offline against the active interpreter.
     python_bin = shlex.quote(sys.executable)

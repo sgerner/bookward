@@ -8,6 +8,7 @@ Or against an already-running disposable stack:
     BOOKWARD_SMOKE_URL=http://127.0.0.1:3000 BOOKWARD_SMOKE_FULL_STACK=1 uv run --project engine python scripts/community_smoke.py
 """
 
+import argparse
 from dataclasses import dataclass
 from html.parser import HTMLParser
 import os
@@ -543,12 +544,17 @@ def run_smoke_checks(
 
 
 def main(
+    argv: list[str] | None = None,
     *,
     engine_cmd=None,
     web_cmd=None,
     ready_attempts: int = 100,
     ready_interval: float = 0.1,
 ):
+    if argv is not None:
+        arg_parser = argparse.ArgumentParser(description=__doc__)
+        arg_parser.parse_args(argv)
+
     if engine_cmd is None and web_cmd is None:
         external_url = os.environ.get("BOOKWARD_SMOKE_URL", "").strip()
         if external_url:
@@ -667,4 +673,4 @@ def main(
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])
