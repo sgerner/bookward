@@ -1244,10 +1244,13 @@ def test_outage_scan_records_deferred_status_and_source_refresh_resets_only_outa
         row("SELECT last_status FROM sources WHERE id=?", (one_time_id,))["last_status"]
         == "deferred:2"
     )
-    assert asyncio.run(handle_job(f"source:{one_time_id}")) == {
-        "source_id": one_time_id,
-        "skipped": "already_scanned",
-    }
+    # Deferred one_time sources are not considered completed and remain retryable.
+    one_time_retry = asyncio.run(handle_job(f"source:{one_time_id}"))
+    assert "skipped" not in one_time_retry
+    assert (
+        row("SELECT last_status FROM sources WHERE id=?", (one_time_id,))["last_status"]
+        == "deferred:2"
+    )
 
     # Add non-outage quarantined books on perm_id to verify refresh keeps them on 14-day schedule.
     with transaction() as con:
@@ -1387,6 +1390,14 @@ def test_outage_scan_records_deferred_status_and_source_refresh_resets_only_outa
         "Project Hail Mary": "accepted",
         "Unmatched Post": "quarantine",
         "Ambiguous Post": "quarantine",
+    }
+
+    # Deferred one_time source also recovers via handle_job("source:{id}"), and once ok:N it is completed.
+    asyncio.run(handle_job(f"source:{one_time_id}"))
+    assert row("SELECT last_status FROM sources WHERE id=?", (one_time_id,))["last_status"] == "ok:2"
+    assert asyncio.run(handle_job(f"source:{one_time_id}")) == {
+        "source_id": one_time_id,
+        "skipped": "already_scanned",
     }
 
 
@@ -2346,3 +2357,345 @@ def test_one_time_error_retry_and_completed_snapshot_lifecycle_toggle_contracts(
             ]
             is None
         )
+
+
+@respx.mock
+def test_global_sync_recovers_deferred_permanent_and_one_time_sources_and_skips_failed_resets(
+    database, monkeypatch
+):
+    from afterword_engine.main import _one_time_source_completed
+    from afterword_engine.quality import APPLE_BOOKS_SEARCH, QUALITY_VERSION
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    now_iso = datetime.now(UTC).isoformat(timespec="microseconds")
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+        perm_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES(?,?,1,'web','permanent','deferred:1',?,?)",
+            ("Deferred Perm", "https://feed.example.test/perm.xml", now_iso, now_iso),
+        ).lastrowid
+        one_time_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES(?,?,1,'web','one_time','deferred:1',?,?)",
+            ("Deferred One-Time", "https://feed.example.test/one-time.xml", now_iso, now_iso),
+        ).lastrowid
+        failing_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES(?,?,1,'web','permanent','deferred:1',?,?)",
+            ("Failing Perm", "https://feed.example.test/failing.xml", now_iso, now_iso),
+        ).lastrowid
+
+        perm_cand_id = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+            ("Children of Time", "Adrian Tchaikovsky", perm_id, "new", "children of time adrian tchaikovsky"),
+        ).lastrowid
+        one_time_cand_id = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+            ("Project Hail Mary", "Andy Weir", one_time_id, "new", "project hail mary andy weir"),
+        ).lastrowid
+        failing_cand_id = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+            ("Piranesi", "Susanna Clarke", failing_id, "new", "piranesi susanna clarke"),
+        ).lastrowid
+
+        for cid in (perm_cand_id, one_time_cand_id, failing_cand_id):
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='quarantine',audit_version=?,audited_at=?,"
+                "flags_json='[\"catalog_provider_unavailable\"]' WHERE candidate_id=?",
+                (QUALITY_VERSION, now_iso, cid),
+            )
+
+    assert _one_time_source_completed(row("SELECT * FROM sources WHERE id=?", (one_time_id,))) is False
+
+    def feed_response(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/perm.xml"):
+            xml = """<?xml version="1.0"?>
+            <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+              <channel><title>Perm</title>
+                <item>
+                  <title>Children of Time</title>
+                  <dc:creator>Adrian Tchaikovsky</dc:creator>
+                  <link>https://feed.example.test/books/children-of-time</link>
+                </item>
+              </channel>
+            </rss>"""
+            return httpx.Response(200, headers={"content-type": "application/rss+xml"}, text=xml)
+        if path.endswith("/one-time.xml"):
+            xml = """<?xml version="1.0"?>
+            <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+              <channel><title>One-Time</title>
+                <item>
+                  <title>Project Hail Mary</title>
+                  <dc:creator>Andy Weir</dc:creator>
+                  <link>https://feed.example.test/books/project-hail-mary</link>
+                </item>
+              </channel>
+            </rss>"""
+            return httpx.Response(200, headers={"content-type": "application/rss+xml"}, text=xml)
+        return httpx.Response(500, text="Internal Server Error")
+
+    respx.get(url__regex=r"^https://93\.184\.216\.34/.*").mock(side_effect=feed_response)
+
+    def healthy_ol(request: httpx.Request) -> httpx.Response:
+        q = str(request.url)
+        if "Children" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL17352669W",
+                            "title": "Children of Time",
+                            "author_name": ["Adrian Tchaikovsky"],
+                            "isbn": ["9780316452502"],
+                        }
+                    ]
+                },
+            )
+        if "Hail+Mary" in q or "Hail%20Mary" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL20877610W",
+                            "title": "Project Hail Mary",
+                            "author_name": ["Andy Weir"],
+                            "isbn": ["9780593135204"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=healthy_ol)
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    result = asyncio.run(handle_job("sync"))
+    assert len(result["errors"]) == 1
+    assert result["errors"][0]["id"] == failing_id
+
+    assert row("SELECT last_status FROM sources WHERE id=?", (perm_id,))["last_status"] == "ok:1"
+    assert row("SELECT last_status FROM sources WHERE id=?", (one_time_id,))["last_status"] == "ok:1"
+    assert str(row("SELECT last_status FROM sources WHERE id=?", (failing_id,))["last_status"]).startswith("error:")
+
+    assert (
+        row("SELECT quality_status FROM candidate_quality WHERE candidate_id=?", (perm_cand_id,))["quality_status"]
+        == "accepted"
+    )
+    assert (
+        row("SELECT quality_status FROM candidate_quality WHERE candidate_id=?", (one_time_cand_id,))["quality_status"]
+        == "accepted"
+    )
+    assert (
+        row("SELECT quality_status FROM candidate_quality WHERE candidate_id=?", (failing_cand_id,))["quality_status"]
+        == "quarantine"
+    )
+    assert _one_time_source_completed(row("SELECT * FROM sources WHERE id=?", (one_time_id,))) is True
+
+
+@respx.mock
+def test_sync_due_retries_deferred_permanent_and_one_time_web_sources_after_retry_window(
+    database, monkeypatch
+):
+    from afterword_engine.main import (
+        SOURCE_SYNC_ERROR_RETRY_SECONDS,
+        source_sync_due_sources,
+    )
+    from afterword_engine.quality import APPLE_BOOKS_SEARCH, QUALITY_VERSION
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+
+    now = datetime.now(UTC)
+    recent_attempt = (now - timedelta(seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS - 60)).isoformat()
+    due_attempt = (now - timedelta(seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS + 60)).isoformat()
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+        recent_perm_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES(?,?,1,'web','permanent','deferred:1',?,?)",
+            ("Recent Deferred Perm", "https://feed.example.test/recent-perm.xml", recent_attempt, recent_attempt),
+        ).lastrowid
+        due_perm_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES(?,?,1,'web','permanent','deferred:1',?,?)",
+            ("Due Deferred Perm", "https://feed.example.test/due-perm.xml", due_attempt, due_attempt),
+        ).lastrowid
+        recent_one_time_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES(?,?,1,'web','one_time','deferred:1',?,?)",
+            ("Recent Deferred One-Time", "https://feed.example.test/recent-ot.xml", recent_attempt, recent_attempt),
+        ).lastrowid
+        due_one_time_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES(?,?,1,'web','one_time','deferred:1',?,?)",
+            ("Due Deferred One-Time", "https://feed.example.test/due-ot.xml", due_attempt, due_attempt),
+        ).lastrowid
+        pasted_deferred_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES(?,?,1,'pasted','one_time','deferred:1',?,?)",
+            ("Pasted Deferred", "pasted://deferred-1", due_attempt, due_attempt),
+        ).lastrowid
+
+        perm_cand_id = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+            ("Children of Time", "Adrian Tchaikovsky", due_perm_id, "new", "children of time adrian tchaikovsky"),
+        ).lastrowid
+        ot_cand_id = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+            ("Project Hail Mary", "Andy Weir", due_one_time_id, "new", "project hail mary andy weir"),
+        ).lastrowid
+        for cid in (perm_cand_id, ot_cand_id):
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='quarantine',audit_version=?,audited_at=?,"
+                "flags_json='[\"catalog_provider_unavailable\"]' WHERE candidate_id=?",
+                (QUALITY_VERSION, due_attempt, cid),
+            )
+
+    due_ids = [s["id"] for s in source_sync_due_sources(now=now)]
+    assert due_ids == [due_perm_id, due_one_time_id]
+    assert recent_perm_id not in due_ids
+    assert recent_one_time_id not in due_ids
+    assert pasted_deferred_id not in due_ids
+
+    def feed_response(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/due-perm.xml"):
+            xml = """<?xml version="1.0"?>
+            <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+              <channel><title>Due Perm</title>
+                <item>
+                  <title>Children of Time</title>
+                  <dc:creator>Adrian Tchaikovsky</dc:creator>
+                  <link>https://feed.example.test/books/children-of-time</link>
+                </item>
+              </channel>
+            </rss>"""
+            return httpx.Response(200, headers={"content-type": "application/rss+xml"}, text=xml)
+        xml = """<?xml version="1.0"?>
+        <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <channel><title>Due One-Time</title>
+            <item>
+              <title>Project Hail Mary</title>
+              <dc:creator>Andy Weir</dc:creator>
+              <link>https://feed.example.test/books/project-hail-mary</link>
+            </item>
+          </channel>
+        </rss>"""
+        return httpx.Response(200, headers={"content-type": "application/rss+xml"}, text=xml)
+
+    respx.get(url__regex=r"^https://93\.184\.216\.34/.*").mock(side_effect=feed_response)
+
+    def healthy_ol(request: httpx.Request) -> httpx.Response:
+        q = str(request.url)
+        if "Children" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL17352669W",
+                            "title": "Children of Time",
+                            "author_name": ["Adrian Tchaikovsky"],
+                            "isbn": ["9780316452502"],
+                        }
+                    ]
+                },
+            )
+        if "Hail+Mary" in q or "Hail%20Mary" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL20877610W",
+                            "title": "Project Hail Mary",
+                            "author_name": ["Andy Weir"],
+                            "isbn": ["9780593135204"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=healthy_ol)
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    result = asyncio.run(handle_job("sync_due"))
+    assert result["errors"] == []
+    assert row("SELECT last_status FROM sources WHERE id=?", (due_perm_id,))["last_status"] == "ok:1"
+    assert row("SELECT last_status FROM sources WHERE id=?", (due_one_time_id,))["last_status"] == "ok:1"
+    assert row("SELECT last_status FROM sources WHERE id=?", (recent_perm_id,))["last_status"] == "deferred:1"
+    assert row("SELECT last_status FROM sources WHERE id=?", (recent_one_time_id,))["last_status"] == "deferred:1"
+
+
+def test_reconcile_post_audit_sources_preserves_deferred_for_mixed_quarantines(database):
+    from afterword_engine.main import _reconcile_post_audit_sources
+    from afterword_engine.quality import QUALITY_VERSION
+
+    now_iso = datetime.now(UTC).isoformat(timespec="microseconds")
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+        mixed_source_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_status,last_scanned_at) "
+            "VALUES('Mixed Quarantine Feed','https://feed.example.test/mixed.xml',1,'web','permanent','ok:3',?)",
+            (now_iso,),
+        ).lastrowid
+        unverified_source_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,last_status,last_scanned_at) "
+            "VALUES('Unverified Only Feed','https://feed.example.test/unverified.xml',1,'web','permanent','ok:2',?)",
+            (now_iso,),
+        ).lastrowid
+
+        for idx, flags in enumerate(
+            [
+                '["catalog_provider_unavailable"]',
+                '["catalog_provider_unavailable"]',
+                '["catalog_unverified"]',
+            ]
+        ):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+                (f"Mixed Book {idx}", f"Author {idx}", mixed_source_id, "new", f"mixed book {idx} author {idx}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='quarantine',audit_version=?,audited_at=?,flags_json=? "
+                "WHERE candidate_id=?",
+                (QUALITY_VERSION, now_iso, flags, cid),
+            )
+
+        for idx in range(2):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+                (f"Unverified Book {idx}", f"Writer {idx}", unverified_source_id, "new", f"unverified book {idx} writer {idx}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='quarantine',audit_version=?,audited_at=?,"
+                "flags_json='[\"catalog_unverified\"]' WHERE candidate_id=?",
+                (QUALITY_VERSION, now_iso, cid),
+            )
+
+    _reconcile_post_audit_sources()
+    assert row("SELECT last_status FROM sources WHERE id=?", (mixed_source_id,))["last_status"] == "deferred:2"
+    assert row("SELECT last_status FROM sources WHERE id=?", (unverified_source_id,))["last_status"] == "unverified:0"
+
