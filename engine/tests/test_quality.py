@@ -3144,7 +3144,7 @@ def test_audit_skips_apple_books_for_isbn_when_primaries_healthy_but_falls_back_
 
 @respx.mock
 def test_complete_frontlist_isbn_runs_title_and_apple_fallbacks_and_preserves_source_health(database):
-    from afterword_engine.main import sync_post_audit_source_health
+    from afterword_engine.main import _reconcile_post_audit_sources
     from afterword_engine.quality import _candidate_fields_complete
 
     with transaction() as con:
@@ -3270,7 +3270,7 @@ def test_complete_frontlist_isbn_runs_title_and_apple_fallbacks_and_preserves_so
     assert audit_result["accepted"] == 3
     assert audit_result["quarantine"] == 0
 
-    assert sync_post_audit_source_health() == 0
+    assert _reconcile_post_audit_sources() == []
     assert row("SELECT last_status FROM sources WHERE id=?", (web_source_id,))["last_status"] == "ok:3"
 
     q_stage2_unverified = row("SELECT * FROM candidate_quality WHERE candidate_id=?", (stage2_unverified_id,))
