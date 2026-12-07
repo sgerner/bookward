@@ -535,6 +535,7 @@ function createPageLoadManifestWorkspace(extraFiles: Record<string, string> = {}
     "vite.config.ts",
     "src/app.html",
     "src/lib/server/theme-contrast.ts",
+    "src/lib/components/svelte-dom-test-harness.ts",
     "src/routes/page-load.spec.ts",
   ]) {
     const dest = join(sandbox, relPath);
@@ -548,12 +549,11 @@ function createPageLoadManifestWorkspace(extraFiles: Record<string, string> = {}
 
   const stubFiles: Record<string, string> = {
     "src/lib/test-chrome.ts":
-      "export function resolveChromeBinary(): string { return '/stub/chrome'; }\n",
-    "src/lib/components/svelte-dom-test-harness.ts": [
-      "export class CdpBrowserSession {}",
-      "export async function compileSvelteClientBundle(): Promise<string> { return ''; }",
-      "",
-    ].join("\n"),
+      [
+        "export function resolveChromeBinary(): string { return '/stub/chrome'; }",
+        "export function spawnIsolatedChrome(): never { throw new Error('chrome stubbed'); }",
+        "",
+      ].join("\n"),
     "src/routes/+layout.svelte": [
       "<script lang=\"ts\">",
       "  let { children }: { children?: () => unknown } = $props();",
