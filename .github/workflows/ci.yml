@@ -34,14 +34,15 @@ jobs:
       - name: Type and Svelte checks
         run: npm run check
 
+      - name: Production build
+        run: npm run build
+
       - name: Unit tests
         env:
+          BOOKWARD_REQUIRE_CLIENT_MANIFEST: "1"
           DBUS_SESSION_BUS_ADDRESS: /dev/null
           DBUS_SYSTEM_BUS_ADDRESS: /dev/null
         run: npm test
-
-      - name: Production build
-        run: npm run build
 
       - name: Save production build for integration smoke
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

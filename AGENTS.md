@@ -21,8 +21,8 @@ Run the same local checks enforced by `.github/workflows/ci.yml` before opening 
 # npx vitest run --project <server|runes|chromium|chromium-runes> <spec>)
 npm ci
 npm run check
-npm test
 npm run build
+BOOKWARD_REQUIRE_CLIENT_MANIFEST=1 npm test
 
 # Engine
 uv sync --project engine --extra dev --locked

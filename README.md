@@ -331,8 +331,8 @@ Run the same checks used by CI before opening a pull request:
 ~~~
 # Frontend (npm test requires headless Chrome or Chromium; set CHROME_BIN to override)
 npm run check
-npm test
 npm run build
+BOOKWARD_REQUIRE_CLIENT_MANIFEST=1 npm test
 
 # Engine
 uv sync --project engine --extra dev --locked

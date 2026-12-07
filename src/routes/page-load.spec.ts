@@ -422,7 +422,21 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
 
     const clientDir = join(rootDir, ".svelte-kit/output/client");
     const manifestPath = join(clientDir, ".vite/manifest.json");
-    if (!existsSync(manifestPath)) return;
+    const requireClientManifest =
+      process.env.BOOKWARD_REQUIRE_CLIENT_MANIFEST?.trim();
+    const hasClientManifest = existsSync(manifestPath);
+    if (!requireClientManifest) {
+      if (!hasClientManifest) return;
+    } else {
+      expect(
+        requireClientManifest,
+        'BOOKWARD_REQUIRE_CLIENT_MANIFEST must be unset or "1"',
+      ).toBe("1");
+      expect(
+        hasClientManifest,
+        "Expected .svelte-kit/output/client/.vite/manifest.json to exist when BOOKWARD_REQUIRE_CLIENT_MANIFEST=1 (run npm run build before npm test)",
+      ).toBe(true);
+    }
 
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<
       string,
