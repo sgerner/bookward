@@ -1390,7 +1390,7 @@
                     {#if checkBookValidationError || checkBookNeedsAuthor}
                       <p
                         id="check-book-validation-guidance"
-                        role={checkBookValidationError ? "alert" : "status"}
+                        role={checkBookValidationError ? "alert" : undefined}
                         class="text-xs font-medium text-warning-700-300"
                       >
                         {checkBookValidationError || "Enter an author alongside the title, or provide an ISBN instead."}
