@@ -1567,6 +1567,120 @@ def _fit_verdict(score: float, has_reads: bool) -> str:
     return "Weak fit"
 
 
+def _resolve_single_book_library_status(
+    item: dict,
+    reads: list[dict],
+) -> tuple[str | None, float | None, dict | None]:
+    """Check local library tables and return (library_status, library_rating, matched_row)."""
+    from .event_reversals import (
+        active_rejected_candidate_sql,
+        event_not_undone_feedback_sql,
+        feedback_active_sql,
+    )
+
+    if reads:
+        read_index = ReadIdentityIndex.from_reads(reads)
+        if read_index.matches(item):
+            matched_reads = [
+                read_row
+                for read_row in reads
+                if ReadIdentityIndex.from_reads([read_row]).matches(item)
+            ]
+            chosen_read = next(
+                (r for r in reversed(matched_reads) if r.get("rating") is not None),
+                matched_reads[-1] if matched_reads else None,
+            )
+            rating_val = chosen_read.get("rating") if chosen_read else None
+            rating = float(rating_val) if rating_val is not None else None
+            return "read", rating, chosen_read
+
+    with connect() as con:
+        shelf_rows = [
+            dict(srow)
+            for srow in con.execute(
+                "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
+                "FROM goodreads_shelf_items "
+                "WHERE shelf IN ('currently-reading', 'did-not-finish', 'to-read')"
+            ).fetchall()
+        ]
+        candidate_rows = [
+            dict(crow)
+            for crow in con.execute(
+                "SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10, c.genres, c.status, "
+                "COALESCE(q.openlibrary_work_id, '') AS quality_openlibrary_work_id, "
+                "COALESCE(q.work_id, '') AS quality_work_id, "
+                "COALESCE(q.provider, '') AS quality_provider, "
+                "COALESCE(q.provider_id, '') AS quality_provider_id, "
+                "COALESCE(q.isbn13, '') AS quality_isbn13, "
+                "COALESCE(q.isbn10, '') AS quality_isbn10 "
+                "FROM candidates c "
+                "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
+                f"WHERE c.status IN ('saved', 'imported', 'maybe_later') "
+                f"OR {active_rejected_candidate_sql('c', 'f')} "
+                "OR ("
+                "c.status = 'rejected' "
+                f"AND NOT EXISTS (SELECT 1 FROM feedback f2 WHERE f2.candidate_id = c.id AND {feedback_active_sql('f2')}) "
+                "AND ("
+                "SELECT e.event_type FROM recommendation_events e "
+                f"WHERE e.candidate_id = c.id AND {event_not_undone_feedback_sql('e', 'ef')} "
+                "ORDER BY e.id DESC LIMIT 1"
+                ") = 'reject'"
+                ")"
+            ).fetchall()
+        ]
+
+    matched_shelves = (
+        AsymmetricIdentityLookup.from_rows(shelf_rows).matching_rows(item)
+        if shelf_rows
+        else []
+    )
+    if not matched_shelves and shelf_rows:
+        shelf_read_index = ReadIdentityIndex.from_reads(shelf_rows)
+        if shelf_read_index.matches(item):
+            matched_shelves = [
+                srow
+                for srow in shelf_rows
+                if ReadIdentityIndex.from_reads([srow]).matches(item)
+            ]
+
+    matched_candidates = (
+        AsymmetricIdentityLookup.from_rows(candidate_rows).matching_rows(item)
+        if candidate_rows
+        else []
+    )
+    if not matched_candidates and candidate_rows:
+        cand_read_index = ReadIdentityIndex.from_reads(candidate_rows)
+        if cand_read_index.matches(item):
+            matched_candidates = [
+                crow
+                for crow in candidate_rows
+                if ReadIdentityIndex.from_reads([crow]).matches(item)
+            ]
+
+    shelf_by_name: dict[str, dict] = {}
+    for srow in matched_shelves:
+        if isinstance(srow, dict):
+            shelf_by_name.setdefault(str(srow.get("shelf") or ""), srow)
+
+    cand_by_status: dict[str, dict] = {}
+    for crow in matched_candidates:
+        if isinstance(crow, dict):
+            cand_by_status.setdefault(str(crow.get("status") or ""), crow)
+
+    for status_name in ("currently-reading", "did-not-finish"):
+        if status_name in shelf_by_name:
+            return status_name, None, shelf_by_name[status_name]
+    for status_name in ("imported", "saved"):
+        if status_name in cand_by_status:
+            return status_name, None, cand_by_status[status_name]
+    if "to-read" in shelf_by_name:
+        return "to-read", None, shelf_by_name["to-read"]
+    for status_name in ("maybe_later", "rejected"):
+        if status_name in cand_by_status:
+            return status_name, None, cand_by_status[status_name]
+    return None, None, None
+
+
 async def score_single_book(
     *,
     title: str,
@@ -1600,14 +1714,31 @@ async def score_single_book(
             if enriched_list:
                 enriched = enriched_list[0]
                 for field in ("title", "author", "description", "cover_url", "release_date", "date_kind", "isbn13", "isbn10"):
-                    if enriched.get(field) and (not item.get(field) or (field == "author" and item["author"] == "Unknown author")):
+                    if enriched.get(field) and (
+                        not item.get(field)
+                        or (field == "author" and item["author"] == "Unknown author")
+                        or (field == "date_kind" and item["date_kind"] == "unknown")
+                    ):
                         item[field] = enriched[field]
                 if enriched.get("genres"):
                     item["genres"] = list(enriched["genres"])
+                if enriched.get("_metadata_work_id") and not item.get("openlibrary_work_id"):
+                    item["openlibrary_work_id"] = enriched["_metadata_work_id"]
         except Exception:
             pass
 
     reads = await asyncio.to_thread(rows, "SELECT * FROM reads")
+    library_status, library_rating, matched_library_row = await asyncio.to_thread(
+        _resolve_single_book_library_status, item, reads
+    )
+    if matched_library_row:
+        if not item["title"] and matched_library_row.get("title"):
+            item["title"] = str(matched_library_row["title"]).strip()
+        if item["author"] == "Unknown author" and matched_library_row.get("author"):
+            matched_author = str(matched_library_row["author"]).strip()
+            if matched_author:
+                item["author"] = matched_author
+
     if embedder is None:
         embedder = await asyncio.to_thread(get_embedder)
 
@@ -1636,6 +1767,7 @@ async def score_single_book(
             read_profile,
             [item],
             [candidate_vector],
+            exclude_candidate_identity=True,
         )
         scored = ranked[0] if ranked else item
         score_value = round(float(scored.get("score", 0.0)), 1)
@@ -1645,7 +1777,7 @@ async def score_single_book(
         explanation = ["Import or mark a few books as read to personalize match scores."]
 
     return {
-        "title": item["title"],
+        "title": item["title"] or item.get("isbn13") or item.get("isbn10") or isbn.strip(),
         "author": item["author"],
         "description": item.get("description", ""),
         "cover_url": item.get("cover_url", ""),
@@ -1657,5 +1789,7 @@ async def score_single_book(
         "verdict": _fit_verdict(score_value, bool(reads)),
         "explanation": explanation,
         "has_reads": bool(reads),
+        "library_status": library_status,
+        "library_rating": library_rating,
     }
 

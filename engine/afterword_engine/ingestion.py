@@ -8837,6 +8837,12 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
                     **resolve_kwargs,
                 )
                 enriched = {**item, "cover_url": metadata["cover_url"]}
+                resolved_title = _clean_text(
+                    metadata.get("resolved_title") or metadata.get("catalog_title") or "",
+                    500,
+                )
+                if resolved_title and not _clean_text(enriched.get("title") or "", 500):
+                    enriched["title"] = resolved_title
                 resolved_author = _clean_text(metadata.get("resolved_author") or "", 300)
                 if resolved_author and (
                     not _clean_text(enriched.get("author") or "", 300)

@@ -112,6 +112,10 @@
     ),
   );
   let pasteText = $state("");
+  let checkBookTitle = $state("");
+  let checkBookAuthor = $state("");
+  let checkBookIsbn = $state("");
+  let checkBookValidationError = $state("");
   let sourceSearch = $state("");
   let statusFilter = $state<SourceStatusFilter>("all");
   let filterStatusImmediate = $state(false);
@@ -126,6 +130,70 @@
   let opmlExportError = $state("");
   let opmlExporting = $state(false);
   let sourceScheduleOverride = $state<number | null>(null);
+
+  const checkBookHasIsbn = $derived(checkBookIsbn.trim().length > 0);
+  const checkBookNeedsAuthor = $derived(
+    checkBookTitle.trim().length > 0 &&
+      checkBookAuthor.trim().length === 0 &&
+      !checkBookHasIsbn,
+  );
+
+  const handleCheckBookSubmit: SubmitFunction = (input) => {
+    const title = String(input.formData.get("title") ?? "").trim();
+    const author = String(input.formData.get("author") ?? "").trim();
+    const isbn = String(input.formData.get("isbn") ?? "").trim();
+    if (!title && !isbn) {
+      checkBookValidationError = "Enter a book title and author, or an ISBN.";
+      input.cancel();
+      return;
+    }
+    if (title && !author && !isbn) {
+      checkBookValidationError =
+        "Enter an author alongside the title, or provide an ISBN instead.";
+      input.cancel();
+      return;
+    }
+    checkBookValidationError = "";
+    return setPending("check-book")(input);
+  };
+
+  function libraryStatusLabel(
+    status: string | null | undefined,
+    rating: number | null | undefined,
+  ): string {
+    switch (status) {
+      case "read":
+        return rating != null
+          ? `Already read · ${Number.isInteger(rating) ? rating : rating.toFixed(1)}/5`
+          : "Already read";
+      case "currently-reading":
+        return "Currently reading";
+      case "did-not-finish":
+        return "Did not finish";
+      case "to-read":
+        return "Want to read";
+      case "saved":
+        return "Saved to shortlist";
+      case "imported":
+        return "Imported";
+      case "maybe_later":
+        return "Maybe later";
+      case "rejected":
+        return "Dismissed";
+      default:
+        return "";
+    }
+  }
+
+  function libraryStatusBadgeClass(status: string | null | undefined): string {
+    if (status === "read" || status === "imported") {
+      return "preset-tonal-success";
+    }
+    if (status === "rejected" || status === "did-not-finish") {
+      return "preset-tonal-warning";
+    }
+    return "preset-tonal-primary";
+  }
 
   const sourceSyncIntervalHours = $derived(
     sourceScheduleOverride ?? profile.source_sync_interval_hours,
@@ -1267,9 +1335,13 @@
                       method="POST"
                       action="?/checkBook"
                       aria-labelledby="sources-check-book-heading"
-                      use:enhance={setPending("check-book")}
+                      novalidate
+                      use:enhance={handleCheckBookSubmit}
                     >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                    <p id="check-book-guidance" class="text-xs text-surface-600-400">
+                      Enter both a title and author, or enter an ISBN alone.
+                    </p>
                     <div class="grid gap-3 sm:grid-cols-2">
                       <label class="block text-sm font-medium text-surface-800-200">
                         Title
@@ -1278,15 +1350,26 @@
                           name="title"
                           maxlength={300}
                           placeholder="e.g. Dune Messiah"
+                          bind:value={checkBookTitle}
+                          oninput={() => {
+                            if (checkBookValidationError) checkBookValidationError = "";
+                          }}
+                          aria-describedby="check-book-guidance"
                         />
                       </label>
                       <label class="block text-sm font-medium text-surface-800-200">
-                        Author (optional)
+                        Author (required without ISBN)
                         <input
                           class="input mt-1.5 w-full min-w-0 max-w-full"
                           name="author"
                           maxlength={200}
                           placeholder="e.g. Frank Herbert"
+                          bind:value={checkBookAuthor}
+                          oninput={() => {
+                            if (checkBookValidationError) checkBookValidationError = "";
+                          }}
+                          aria-invalid={checkBookNeedsAuthor || Boolean(checkBookValidationError) ? "true" : undefined}
+                          aria-describedby={checkBookNeedsAuthor || checkBookValidationError ? "check-book-validation-guidance" : "check-book-guidance"}
                         />
                       </label>
                     </div>
@@ -1297,12 +1380,26 @@
                         name="isbn"
                         maxlength={32}
                         placeholder="978…"
+                        bind:value={checkBookIsbn}
+                        oninput={() => {
+                          if (checkBookValidationError) checkBookValidationError = "";
+                        }}
+                        aria-describedby="check-book-guidance"
                       />
                     </label>
+                    {#if checkBookValidationError || checkBookNeedsAuthor}
+                      <p
+                        id="check-book-validation-guidance"
+                        role={checkBookValidationError ? "alert" : "status"}
+                        class="text-xs font-medium text-warning-700-300"
+                      >
+                        {checkBookValidationError || "Enter an author alongside the title, or provide an ISBN instead."}
+                      </p>
+                    {/if}
                     <button
                       class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
                       type="submit"
-                      aria-disabled={isPending("check-book")}
+                      aria-disabled={isPending("check-book") || checkBookNeedsAuthor}
                       aria-busy={isPending("check-book")}
                     >
                       {#if isPending("check-book")}
@@ -1335,15 +1432,25 @@
                             </h3>
                             <p class="text-xs text-surface-600-400">{check.author}</p>
                           </div>
-                          <span
-                            class={`badge text-xs font-semibold ${check.score >= 75 ? "preset-filled-success-500" : check.score >= 60 ? "preset-filled-primary-500" : check.score >= 45 ? "preset-filled-warning-500" : "preset-tonal-surface"}`}
-                          >
-                            {#if check.has_reads}
-                              {Math.round(check.score)}% · {check.verdict}
-                            {:else}
-                              {check.verdict}
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            {#if check.library_status}
+                              <span
+                                data-library-status={check.library_status}
+                                class={`badge text-xs font-medium ${libraryStatusBadgeClass(check.library_status)}`}
+                              >
+                                {libraryStatusLabel(check.library_status, check.library_rating)}
+                              </span>
                             {/if}
-                          </span>
+                            <span
+                              class={`badge text-xs font-semibold ${check.score >= 75 ? "preset-filled-success-500" : check.score >= 60 ? "preset-filled-primary-500" : check.score >= 45 ? "preset-filled-warning-500" : "preset-tonal-surface"}`}
+                            >
+                              {#if check.has_reads}
+                                {Math.round(check.score)}% · {check.verdict}
+                              {:else}
+                                {check.verdict}
+                              {/if}
+                            </span>
+                          </div>
                         </div>
                         {#if check.explanation.length > 0}
                           <ul class="space-y-1 text-xs leading-5 text-surface-700-300">

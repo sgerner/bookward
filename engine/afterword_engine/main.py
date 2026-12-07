@@ -11666,9 +11666,14 @@ async def check_book(payload: CheckBookIn):
     author = " ".join(payload.author.split()).strip()
     isbn = payload.isbn.strip()
     if not title and not isbn:
-        raise HTTPException(400, "Enter a book title or ISBN.")
+        raise HTTPException(400, "Enter a book title and author, or an ISBN.")
+    if title and not author and not isbn:
+        raise HTTPException(
+            400,
+            "Enter an author alongside the title, or provide an ISBN instead.",
+        )
     return await score_single_book(
-        title=title or isbn,
+        title=title,
         author=author,
         isbn=isbn,
     )
