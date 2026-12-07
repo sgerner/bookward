@@ -21,8 +21,8 @@ Run the same local checks enforced by `.github/workflows/ci.yml` before opening 
 # npx vitest run --project <server|runes|chromium|chromium-runes> <spec>)
 npm ci
 npm run check
-npm test
 npm run build
+BOOKWARD_REQUIRE_CLIENT_MANIFEST=1 npm test
 
 # Engine
 uv sync --project engine --extra dev --locked
@@ -85,13 +85,20 @@ uv run --project engine python - <<'PY'
 import ast, contextlib, importlib, io, pathlib, runpy, sys
 
 engine_dir = pathlib.Path("engine").resolve()
-scripts_dir = (engine_dir / "scripts").resolve()
-for entry in (str(scripts_dir), str(engine_dir)):
+engine_scripts_dir = (engine_dir / "scripts").resolve()
+root_scripts_dir = pathlib.Path("scripts").resolve()
+for entry in (str(root_scripts_dir), str(engine_scripts_dir), str(engine_dir)):
     if entry not in sys.path:
         sys.path.insert(0, entry)
 
-script_paths = sorted(scripts_dir.glob("*.py"))
-assert len(script_paths) >= 24, f"Expected >= 24 engine scripts, found {len(script_paths)}"
+engine_script_paths = sorted(engine_scripts_dir.glob("*.py"))
+root_script_paths = sorted(root_scripts_dir.glob("*.py"))
+assert len(engine_script_paths) >= 24, f"Expected >= 24 engine scripts, found {len(engine_script_paths)}"
+assert len(root_script_paths) >= 2, f"Expected >= 2 root scripts, found {len(root_script_paths)}"
+
+script_paths = [*engine_script_paths, *root_script_paths]
+stems = [path.stem for path in script_paths]
+assert len(stems) == len(set(stems)), f"Duplicate script stems across script directories: {stems}"
 
 argparse_scripts = []
 for path in script_paths:
@@ -108,10 +115,14 @@ for path in script_paths:
     if uses_argparse:
         argparse_scripts.append(path)
 
-assert any(
-    path.name == "refresh_embedding_representation_private_aggregate.py"
-    for path in argparse_scripts
-), "Expected refresh_embedding_representation_private_aggregate.py in argparse scripts"
+for expected_script in (
+    "refresh_embedding_representation_private_aggregate.py",
+    "community_smoke.py",
+    "reflow_overlay_audit.py",
+):
+    assert any(
+        path.name == expected_script for path in argparse_scripts
+    ), f"Expected {expected_script} in argparse scripts"
 
 saved_argv = sys.argv[:]
 try:
@@ -128,6 +139,8 @@ try:
         assert "usage:" in buffer.getvalue().lower(), f"{path.name} --help missing usage"
 finally:
     sys.argv = saved_argv
+
+assert "playwright" not in sys.modules, "Offline script verification must not import playwright"
 PY
 
 # First-run web/engine integration (requires npm run build)
@@ -165,7 +178,7 @@ docker compose --env-file /dev/null -p bookward-smoke down -v
 
 ## Engine dependencies and lockfiles
 
-`engine/uv.lock` is the single canonical Python lockfile. `engine/pyproject.toml` sets `[tool.uv]` `required-version = "~=0.13.0"` to bound compatible `uv` CLI releases, while `.github/workflows/ci.yml` (`astral-sh/setup-uv`) and `engine/Dockerfile` (`ghcr.io/astral-sh/uv`) share an exact `0.13.10` `uv` pin. `engine/Dockerfile` exports SHA-256 wheel hashes from `engine/uv.lock` in an isolated stage, installs build and runtime packages with `pip install --require-hashes`, and builds the `bookward-engine` wheel offline (`--no-build-isolation --no-index`).
+`engine/uv.lock` is the single canonical Python lockfile. `engine/pyproject.toml` sets `[tool.uv]` `required-version = "~=0.13.0"` to bound compatible `uv` CLI releases, while `.github/workflows/ci.yml` (`astral-sh/setup-uv`) and `engine/Dockerfile` (`ghcr.io/astral-sh/uv`) share an exact `0.13.10` `uv` pin. `engine/Dockerfile` exports SHA-256 hashes from `engine/uv.lock` in an isolated stage, installs build and runtime packages with `pip install --require-hashes --only-binary=:all:`, builds the `bookward-engine` wheel offline (`--no-build-isolation --no-index`), and installs `/wheels` offline with `--no-index --only-binary=:all:`.
 
 When modifying `engine/pyproject.toml`, `uv` tooling, or updating Python dependencies:
 

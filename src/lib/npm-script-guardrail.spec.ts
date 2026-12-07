@@ -561,10 +561,12 @@ function matchesPlatformList(list: string[] | undefined, target: string): boolea
   return positives.length === 0 || positives.includes(target) || positives.includes("any");
 }
 
+const TARGET_LINUX_CPUS = ["x64", "arm64"] as const;
+
 function matchesCurrentLinuxPlatform(entry: LockfilePackageEntry): boolean {
   return (
     matchesPlatformList(entry.os, "linux") &&
-    matchesPlatformList(entry.cpu, "x64") &&
+    TARGET_LINUX_CPUS.some((cpu) => matchesPlatformList(entry.cpu, cpu)) &&
     matchesPlatformList(entry.libc, "glibc")
   );
 }
@@ -1223,6 +1225,14 @@ describe("npm install-script policy guardrails", () => {
           libc: ["musl"],
           hasInstallScript: true,
         },
+        "node_modules/s390x-native-addon": {
+          version: "1.4.2",
+          resolved: "https://registry.npmjs.org/s390x-native-addon/-/s390x-native-addon-1.4.2.tgz",
+          optional: true,
+          os: ["linux"],
+          cpu: ["s390x"],
+          hasInstallScript: true,
+        },
         "node_modules/@scope/native-addon": {
           version: "1.4.2",
           resolved: "https://registry.npmjs.org/@scope/native-addon/-/native-addon-1.4.2.tgz",
@@ -1232,16 +1242,26 @@ describe("npm install-script policy guardrails", () => {
     };
 
     expect(findUnreviewedLinuxInstallScripts(fixtureLockfile, {})).toEqual([
+      "node_modules/arm64-native-addon (arm64-native-addon@1.4.2)",
       "node_modules/@scope/native-addon (@scope/native-addon@1.4.2)",
     ]);
     expect(
-      findUnreviewedLinuxInstallScripts(fixtureLockfile, { "@scope/native-addon@1.4.1": false }),
+      findUnreviewedLinuxInstallScripts(fixtureLockfile, {
+        "arm64-native-addon@1.4.2": false,
+        "@scope/native-addon@1.4.1": false,
+      }),
     ).toEqual(["node_modules/@scope/native-addon (@scope/native-addon@1.4.2)"]);
     expect(
-      findUnreviewedLinuxInstallScripts(fixtureLockfile, { "@scope/native-addon@1.4.2": false }),
+      findUnreviewedLinuxInstallScripts(fixtureLockfile, {
+        "arm64-native-addon@1.4.2": false,
+        "@scope/native-addon@1.4.2": false,
+      }),
     ).toEqual([]);
     expect(
-      findUnreviewedLinuxInstallScripts(fixtureLockfile, { "@scope/native-addon": true }),
+      findUnreviewedLinuxInstallScripts(fixtureLockfile, {
+        "arm64-native-addon": true,
+        "@scope/native-addon": true,
+      }),
     ).toEqual([]);
     expect(findStaleAllowScriptsEntries(fixtureLockfile, { esbuild: false })).toEqual([
       "esbuild",
@@ -1358,6 +1378,26 @@ describe("npm install-script policy guardrails", () => {
     expect(
       validateNpmOverridesPolicy({ "@sveltejs/kit": { cookie: ">=0.7.2" } }, blockingLockfile),
     ).toEqual([]);
+
+    // Optional linux/arm64 glibc packages are included in override validation too.
+    const arm64BlockingLockfile: PackageLockfile = {
+      packages: {
+        "": { name: "bookward", version: "0.0.1" },
+        "node_modules/arm64-bundler": {
+          version: "1.0.0",
+          resolved: "https://registry.npmjs.org/arm64-bundler/-/arm64-bundler-1.0.0.tgz",
+          optional: true,
+          os: ["linux"],
+          cpu: ["arm64"],
+          dependencies: { cookie: "^0.6.0" },
+        },
+        "node_modules/cookie": {
+          version: "0.7.2",
+          resolved: "https://registry.npmjs.org/cookie/-/cookie-0.7.2.tgz",
+        },
+      },
+    };
+    expect(validateNpmOverridesPolicy({ cookie: ">=0.7.2" }, arm64BlockingLockfile)).toEqual([]);
 
     // Exact pins and upper-bounded ranges are rejected because they block Dependabot updates.
     expect(validateNpmOverridesPolicy({ cookie: "0.7.2" }, blockingLockfile)[0]).toContain(

@@ -17,6 +17,7 @@
 		onLoadMore: () => void;
 	} = $props();
 
+	let footerEl: HTMLDivElement | undefined = $state();
 	let buttonEl: HTMLButtonElement | undefined = $state();
 	let previousError = '';
 
@@ -24,14 +25,35 @@
 		const currentError = error;
 		const becameErrored = Boolean(currentError) && !previousError;
 		previousError = currentError;
-		if (
-			becameErrored &&
-			buttonEl &&
-			typeof document !== 'undefined' &&
-			document.activeElement === buttonEl &&
-			typeof buttonEl.scrollIntoView === 'function'
-		) {
+		if (!becameErrored || typeof document === 'undefined') return;
+
+		const active = document.activeElement;
+		if (buttonEl && active === buttonEl && typeof buttonEl.scrollIntoView === 'function') {
 			buttonEl.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+			return;
+		}
+
+		if (
+			footerEl &&
+			active instanceof HTMLElement &&
+			active !== document.body &&
+			active !== document.documentElement &&
+			typeof footerEl.compareDocumentPosition === 'function' &&
+			(footerEl.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0 &&
+			!active.closest('dialog, [popover], [data-popover-root][data-popover-open="true"]') &&
+			typeof window !== 'undefined' &&
+			window.innerHeight > 0 &&
+			typeof active.getBoundingClientRect === 'function' &&
+			typeof active.scrollIntoView === 'function'
+		) {
+			const rect = active.getBoundingClientRect();
+			if (
+				rect.width > 0 &&
+				rect.height > 0 &&
+				(rect.top < 0 || rect.bottom > window.innerHeight)
+			) {
+				active.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+			}
 		}
 	});
 
@@ -45,6 +67,7 @@
 </script>
 
 <div
+	bind:this={footerEl}
 	data-pagination-footer
 	use:discoverSentinel={{
 		enabled: observeEnabled,

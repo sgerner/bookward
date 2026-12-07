@@ -275,6 +275,7 @@ describe('DiscoverLoadMoreFooter real Svelte 5 client DOM interactions', () => {
 						};
 					</script>
 
+					<div id="scroll-spacer" style="display: none; height: 1400px;"></div>
 					<DiscoverLoadMoreFooter
 						observeEnabled={false}
 						{loading}
@@ -282,6 +283,12 @@ describe('DiscoverLoadMoreFooter real Svelte 5 client DOM interactions', () => {
 						onLoadMore={handleLoadMore}
 					/>
 					<output id="footer-state">{loadCount}:{String(loading)}:{error}</output>
+					<nav id="demoted-mobile-nav" aria-label="Mobile navigation" style="display: none;">
+						<button id="following-nav-btn" type="button" style="height: 128px;">Sources</button>
+					</nav>
+					<dialog id="following-dialog">
+						<button id="dialog-close-btn" type="button">Close</button>
+					</dialog>
 				`,
 				'src/lib/components/__virtual_footer_entry.ts': `
 					import { flushSync, mount } from 'svelte';
@@ -449,5 +456,92 @@ describe('DiscoverLoadMoreFooter real Svelte 5 client DOM interactions', () => {
 			ariaDisabledAfterSuccess: 'false',
 			labelAfterSuccess: 'Load more'
 		});
+	});
+
+	it('scrolls a focused control following the footer back into view when an inline error alert pushes it below the viewport', async () => {
+		const displacement = await session.evaluate<{
+			innerHeight: number;
+			beforeScrollY: number;
+			beforeBottom: number;
+			alertHeight: number;
+			afterScrollY: number;
+			afterTop: number;
+			afterBottom: number;
+			stillFocused: boolean;
+			dialogScrollUnchanged: boolean;
+			dialogStillFocused: boolean;
+		}>(`
+			(() => {
+				const spacer = document.getElementById('scroll-spacer');
+				const nav = document.getElementById('demoted-mobile-nav');
+				const navBtn = document.getElementById('following-nav-btn');
+				const dialog = document.getElementById('following-dialog');
+				const dialogBtn = document.getElementById('dialog-close-btn');
+				try {
+					window.__settleSuccess();
+					window.__flush();
+
+					spacer.style.display = 'block';
+					spacer.style.height = String(window.innerHeight + 600) + 'px';
+					nav.style.display = 'block';
+
+					navBtn.focus();
+					navBtn.scrollIntoView({ block: 'end', behavior: 'instant' });
+					const beforeScrollY = window.scrollY;
+					const beforeBottom = navBtn.getBoundingClientRect().bottom;
+
+					window.__settleError(
+						'Recommendations could not be loaded (404). Bookward could not reach the pagination endpoint.'
+					);
+					window.__flush();
+
+					const alertEl = document.querySelector('[data-pagination-footer] [role="alert"]');
+					const alertHeight = alertEl ? alertEl.getBoundingClientRect().height : 0;
+					const afterRect = navBtn.getBoundingClientRect();
+					const afterScrollY = window.scrollY;
+					const stillFocused = document.activeElement === navBtn;
+
+					// Reset and verify focus inside an open modal <dialog> is not scrolled
+					window.__settleSuccess();
+					window.__flush();
+					window.scrollTo(0, beforeScrollY);
+					dialog.showModal();
+					dialogBtn.focus();
+					const dialogScrollBefore = window.scrollY;
+					window.__settleError('Engine unavailable.');
+					window.__flush();
+					const dialogScrollUnchanged = window.scrollY === dialogScrollBefore;
+					const dialogStillFocused = document.activeElement === dialogBtn;
+					dialog.close();
+
+					return {
+						innerHeight: window.innerHeight,
+						beforeScrollY,
+						beforeBottom,
+						alertHeight,
+						afterScrollY,
+						afterTop: afterRect.top,
+						afterBottom: afterRect.bottom,
+						stillFocused,
+						dialogScrollUnchanged,
+						dialogStillFocused
+					};
+				} finally {
+					if (dialog.open) dialog.close();
+					spacer.style.display = 'none';
+					nav.style.display = 'none';
+					window.scrollTo(0, 0);
+				}
+			})()
+		`);
+
+		expect(displacement.alertHeight).toBeGreaterThan(0);
+		expect(displacement.stillFocused).toBe(true);
+		expect(displacement.beforeBottom).toBeLessThanOrEqual(displacement.innerHeight + 1);
+		expect(displacement.afterScrollY).toBeGreaterThan(displacement.beforeScrollY);
+		expect(displacement.afterTop).toBeGreaterThanOrEqual(0);
+		expect(displacement.afterBottom).toBeLessThanOrEqual(displacement.innerHeight + 1);
+		expect(displacement.dialogScrollUnchanged).toBe(true);
+		expect(displacement.dialogStillFocused).toBe(true);
 	});
 });

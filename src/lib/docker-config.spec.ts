@@ -88,6 +88,183 @@ function joinContinuedLines(dockerfileLines: string[]): string[] {
 	return joined;
 }
 
+function extractPipRequirementTarget(tokens: string[]): string | null {
+	for (let i = 0; i < tokens.length; i += 1) {
+		const token = tokens[i];
+		if ((token === '-r' || token === '--requirement') && i + 1 < tokens.length) {
+			return tokens[i + 1].replace(/^\.\//, '');
+		}
+		if (token.startsWith('--requirement=')) {
+			return token.slice('--requirement='.length).replace(/^\.\//, '');
+		}
+	}
+	return null;
+}
+
+function isPipWheelsInstall(tokens: string[]): boolean {
+	for (let i = 0; i < tokens.length; i += 1) {
+		const token = tokens[i];
+		if ((token === '--find-links' || token === '-f') && tokens[i + 1] === '/wheels') {
+			return true;
+		}
+		if (token === '--find-links=/wheels' || token.startsWith('/wheels/')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function hasStrictOnlyBinaryAll(tokens: string[]): boolean {
+	if (!tokens.includes('--only-binary=:all:')) {
+		return false;
+	}
+	return !tokens.some(
+		(token) =>
+			token === '--no-binary' ||
+			token.startsWith('--no-binary=') ||
+			token === '--prefer-binary' ||
+			token === '--only-binary' ||
+			(token.startsWith('--only-binary=') && token !== '--only-binary=:all:'),
+	);
+}
+
+function validateEngineDockerConfig(dockerfileLines: string[]): string[] {
+	const errors: string[] = [];
+	const joinedLines = joinContinuedLines(dockerfileLines);
+
+	const stageNames: string[] = [];
+	const seenStages = new Set<string>();
+	for (const line of joinedLines) {
+		const fromMatch = /^FROM\s+\S+(?:\s+AS\s+(\S+))?$/i.exec(line);
+		if (!fromMatch) continue;
+		const stageName = fromMatch[1] ?? '';
+		if (!stageName) {
+			errors.push('engine/Dockerfile must name every FROM stage');
+		} else if (seenStages.has(stageName)) {
+			errors.push(`engine/Dockerfile defines duplicate stage ${stageName}`);
+		}
+		if (!seenStages.has(stageName)) {
+			seenStages.add(stageName);
+			stageNames.push(stageName);
+		}
+	}
+
+	for (const requiredStage of ['export', 'build', 'runtime']) {
+		if (parseStageInstructions(joinedLines, requiredStage).length === 0) {
+			errors.push(`engine/Dockerfile missing ${requiredStage} stage`);
+		}
+	}
+
+	let sawBuildRequirementsInstall = false;
+	let sawRuntimeRequirementsInstall = false;
+	let sawWheelsInstall = false;
+
+	for (const stageName of stageNames) {
+		const stageLabel = stageName || '<unnamed>';
+		const instructions = parseStageInstructions(joinedLines, stageName);
+		for (const instruction of instructions) {
+			if (!/^RUN\s+/i.test(instruction)) continue;
+			const subcommands = instruction
+				.replace(/^RUN\s+/i, '')
+				.split(/&&|\|\||;/)
+				.map((part) => part.trim())
+				.filter(Boolean);
+
+			for (const subcommand of subcommands) {
+				if (!/\bpip3?\s+install(?:\s|$)/.test(subcommand)) continue;
+				const tokens = subcommand.split(/\s+/).filter(Boolean);
+				const requirementTarget = extractPipRequirementTarget(tokens);
+
+				if (stageName === 'build' && requirementTarget === 'build-requirements.txt') {
+					sawBuildRequirementsInstall = true;
+					if (!tokens.includes('--no-deps')) {
+						errors.push(
+							'engine/Dockerfile build stage pip install for build-requirements.txt must pass --no-deps',
+						);
+					}
+					if (!tokens.includes('--require-hashes')) {
+						errors.push(
+							'engine/Dockerfile build stage pip install for build-requirements.txt must pass --require-hashes',
+						);
+					}
+					if (!hasStrictOnlyBinaryAll(tokens)) {
+						errors.push(
+							'engine/Dockerfile build stage pip install for build-requirements.txt must pass --only-binary=:all:',
+						);
+					}
+				} else if (stageName === 'runtime' && requirementTarget === 'requirements.txt') {
+					sawRuntimeRequirementsInstall = true;
+					if (!tokens.includes('--no-deps')) {
+						errors.push(
+							'engine/Dockerfile runtime stage pip install for requirements.txt must pass --no-deps',
+						);
+					}
+					if (!tokens.includes('--require-hashes')) {
+						errors.push(
+							'engine/Dockerfile runtime stage pip install for requirements.txt must pass --require-hashes',
+						);
+					}
+					if (!hasStrictOnlyBinaryAll(tokens)) {
+						errors.push(
+							'engine/Dockerfile runtime stage pip install for requirements.txt must pass --only-binary=:all:',
+						);
+					}
+				} else if (
+					stageName === 'runtime' &&
+					requirementTarget === null &&
+					isPipWheelsInstall(tokens)
+				) {
+					sawWheelsInstall = true;
+					if (!tokens.includes('--no-deps')) {
+						errors.push(
+							'engine/Dockerfile runtime stage pip install for /wheels must pass --no-deps',
+						);
+					}
+					if (!tokens.includes('--no-index')) {
+						errors.push(
+							'engine/Dockerfile runtime stage pip install for /wheels must pass --no-index',
+						);
+					}
+					if (!hasStrictOnlyBinaryAll(tokens)) {
+						errors.push(
+							'engine/Dockerfile runtime stage pip install for /wheels must pass --only-binary=:all:',
+						);
+					}
+				} else {
+					errors.push(
+						`engine/Dockerfile ${stageLabel} stage contains unexpected pip install command: ${subcommand}`,
+					);
+					if (!tokens.includes('--no-deps')) {
+						errors.push(`engine/Dockerfile ${stageLabel} stage pip install must pass --no-deps`);
+					}
+					if (!tokens.includes('--require-hashes')) {
+						errors.push(
+							`engine/Dockerfile ${stageLabel} stage pip install must pass --require-hashes`,
+						);
+					}
+					if (!hasStrictOnlyBinaryAll(tokens)) {
+						errors.push(
+							`engine/Dockerfile ${stageLabel} stage pip install must pass --only-binary=:all:`,
+						);
+					}
+				}
+			}
+		}
+	}
+
+	if (seenStages.has('build') && !sawBuildRequirementsInstall) {
+		errors.push('engine/Dockerfile build stage must install build-requirements.txt with pip install');
+	}
+	if (seenStages.has('runtime') && !sawRuntimeRequirementsInstall) {
+		errors.push('engine/Dockerfile runtime stage must install requirements.txt with pip install');
+	}
+	if (seenStages.has('runtime') && !sawWheelsInstall) {
+		errors.push('engine/Dockerfile runtime stage must install /wheels with pip install');
+	}
+
+	return errors;
+}
+
 function validateEngineRuntimeAndCiBackupConfig(
 	dockerfileLines: string[],
 	ciWorkflowSource: string,
@@ -803,6 +980,132 @@ describe.skipIf(!hasEngineDockerConfig)('engine Docker build configuration (./en
 		expect(userAfterwordIndex).toBeGreaterThan(wheelsInstallIndex);
 		expect(userAfterwordIndex).toBeGreaterThan(storagePrepIndex);
 		expect(volumeIndex).toBeGreaterThan(userAfterwordIndex);
+		expect(validateEngineDockerConfig(engineDockerfileLines)).toEqual([]);
+	});
+
+	it('enforces --only-binary=:all:, --require-hashes, --no-deps, and --no-index across all engine pip install commands', () => {
+		expect(validateEngineDockerConfig(engineDockerfileLines)).toEqual([]);
+
+		const buildWithoutOnlyBinary = engineDockerfileLines.map((line) =>
+			line.includes('build-requirements.txt') && line.includes('pip install')
+				? line.replace(/\s+--only-binary=:all:/, '')
+				: line,
+		);
+		expect(validateEngineDockerConfig(buildWithoutOnlyBinary)).toContain(
+			'engine/Dockerfile build stage pip install for build-requirements.txt must pass --only-binary=:all:',
+		);
+
+		const buildWithoutRequireHashes = engineDockerfileLines.map((line) =>
+			line.includes('build-requirements.txt') && line.includes('pip install')
+				? line.replace(/\s+--require-hashes/, '')
+				: line,
+		);
+		expect(validateEngineDockerConfig(buildWithoutRequireHashes)).toContain(
+			'engine/Dockerfile build stage pip install for build-requirements.txt must pass --require-hashes',
+		);
+
+		const buildWithoutNoDeps = engineDockerfileLines.map((line) =>
+			line.includes('build-requirements.txt') && line.includes('pip install')
+				? line.replace(/\s+--no-deps/, '')
+				: line,
+		);
+		expect(validateEngineDockerConfig(buildWithoutNoDeps)).toContain(
+			'engine/Dockerfile build stage pip install for build-requirements.txt must pass --no-deps',
+		);
+
+		const runtimeRequirementsWithoutOnlyBinary = engineDockerfileLines.map((line) =>
+			line.includes('-r requirements.txt') && line.includes('pip install')
+				? line.replace(/\s+--only-binary=:all:/, '')
+				: line,
+		);
+		expect(validateEngineDockerConfig(runtimeRequirementsWithoutOnlyBinary)).toContain(
+			'engine/Dockerfile runtime stage pip install for requirements.txt must pass --only-binary=:all:',
+		);
+
+		const runtimeRequirementsWithoutRequireHashes = engineDockerfileLines.map((line) =>
+			line.includes('-r requirements.txt') && line.includes('pip install')
+				? line.replace(/\s+--require-hashes/, '')
+				: line,
+		);
+		expect(validateEngineDockerConfig(runtimeRequirementsWithoutRequireHashes)).toContain(
+			'engine/Dockerfile runtime stage pip install for requirements.txt must pass --require-hashes',
+		);
+
+		const runtimeRequirementsWithoutNoDeps = engineDockerfileLines.map((line) =>
+			line.includes('-r requirements.txt') && line.includes('pip install')
+				? line.replace(/\s+--no-deps/, '')
+				: line,
+		);
+		expect(validateEngineDockerConfig(runtimeRequirementsWithoutNoDeps)).toContain(
+			'engine/Dockerfile runtime stage pip install for requirements.txt must pass --no-deps',
+		);
+
+		const wheelsWithoutOnlyBinary = engineDockerfileLines.map((line) =>
+			line.includes('/wheels') && line.includes('pip install')
+				? line.replace(/\s+--only-binary=:all:/, '')
+				: line,
+		);
+		expect(validateEngineDockerConfig(wheelsWithoutOnlyBinary)).toContain(
+			'engine/Dockerfile runtime stage pip install for /wheels must pass --only-binary=:all:',
+		);
+
+		const wheelsWithoutNoIndex = engineDockerfileLines.map((line) =>
+			line.includes('/wheels') && line.includes('pip install')
+				? line.replace(/\s+--no-index/, '')
+				: line,
+		);
+		expect(validateEngineDockerConfig(wheelsWithoutNoIndex)).toContain(
+			'engine/Dockerfile runtime stage pip install for /wheels must pass --no-index',
+		);
+
+		const wheelsWithoutNoDeps = engineDockerfileLines.map((line) =>
+			line.includes('/wheels') && line.includes('pip install')
+				? line.replace(/\s+--no-deps/, '')
+				: line,
+		);
+		expect(validateEngineDockerConfig(wheelsWithoutNoDeps)).toContain(
+			'engine/Dockerfile runtime stage pip install for /wheels must pass --no-deps',
+		);
+
+		const weakenedNoBinaryOverride = engineDockerfileLines.map((line) =>
+			line.includes('-r requirements.txt') && line.includes('pip install')
+				? line.replace(
+						'--only-binary=:all:',
+						'--only-binary=:all: --no-binary=hatchling',
+					)
+				: line,
+		);
+		expect(validateEngineDockerConfig(weakenedNoBinaryOverride)).toContain(
+			'engine/Dockerfile runtime stage pip install for requirements.txt must pass --only-binary=:all:',
+		);
+
+		const chainedUnhashedRuntimeInstall = engineDockerfileLines.map((line) =>
+			line === '&& pip check \\' ? '&& pip install setuptools && pip check \\' : line,
+		);
+		const chainedErrors = validateEngineDockerConfig(chainedUnhashedRuntimeInstall);
+		expect(chainedErrors).toContain(
+			'engine/Dockerfile runtime stage contains unexpected pip install command: pip install setuptools',
+		);
+		expect(chainedErrors).toContain(
+			'engine/Dockerfile runtime stage pip install must pass --require-hashes',
+		);
+		expect(chainedErrors).toContain(
+			'engine/Dockerfile runtime stage pip install must pass --only-binary=:all:',
+		);
+
+		const exportStageUnhardenedInstall = (() => {
+			const mutated = engineDockerfileLines.slice();
+			const buildFromIdx = mutated.findIndex((line) => /\bAS\s+build$/i.test(line));
+			mutated.splice(buildFromIdx, 0, 'RUN pip install --no-deps -r extra.txt');
+			return mutated;
+		})();
+		const exportStageErrors = validateEngineDockerConfig(exportStageUnhardenedInstall);
+		expect(exportStageErrors).toContain(
+			'engine/Dockerfile export stage pip install must pass --require-hashes',
+		);
+		expect(exportStageErrors).toContain(
+			'engine/Dockerfile export stage pip install must pass --only-binary=:all:',
+		);
 	});
 
 	it.skipIf(!hasCiWorkflow)(

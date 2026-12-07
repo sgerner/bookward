@@ -1,13 +1,757 @@
 import type { ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from 'node:fs';
+import { dirname, isAbsolute, join, posix, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import tailwindcss from '@tailwindcss/vite';
-import { build, type Plugin, type PluginOption, type Rollup } from 'vite';
+import { VERSION as SVELTE_COMPILER_VERSION } from 'svelte/compiler';
+import ts from 'typescript';
+import { build, normalizePath, type Plugin, type PluginOption } from 'vite';
 import { resolveChromeBinary, spawnIsolatedChrome } from '../test-chrome';
 
 export { resolveChromeBinary };
+
+export const DEFAULT_TEST_BUNDLE_CACHE_SUBDIR =
+	'node_modules/.cache/bookward-vitest-bundles';
+
+const CACHE_SCHEMA_VERSION = 'v1';
+const LUCIDE_BARREL_SPECIFIERS = new Set(['@lucide/svelte', '@lucide/svelte/icons']);
+
+export type LucideResolvedTarget = {
+	path: string;
+	imported: string;
+};
+
+export type LucideExportRegistry = {
+	runtimeExports: Map<string, LucideResolvedTarget>;
+	typeExports: Set<string>;
+};
+
+export type SvelteCompileCacheEvent = {
+	id: string;
+	kind: 'compile' | 'compile-module';
+	cached: boolean;
+};
+
+export type TestBuildPluginOptions = {
+	rootDir?: string;
+	cacheDir?: string;
+	dev?: boolean;
+	onSvelteCompile?: (event: SvelteCompileCacheEvent) => void;
+};
+
+type CachedTransformOutput = {
+	code: string;
+	map: unknown;
+	moduleType?: string;
+	meta?: Record<string, unknown>;
+};
+
+type CachedBundleRecord = {
+	js: string;
+	css: string;
+	inputs: Array<{ path: string; sha256: string }>;
+};
+
+type ToolchainFingerprint = {
+	svelte: string;
+	vitePluginSvelte: string;
+	vite: string;
+	tailwindcssVite: string;
+	lucideSvelte: string;
+	skeleton: string;
+};
+
+const toolchainCache = new Map<string, ToolchainFingerprint>();
+const lucideRegistryCache = new Map<string, LucideExportRegistry>();
+const memoryTransformCache = new Map<string, CachedTransformOutput>();
+const memoryBundleCache = new Map<string, CachedBundleRecord>();
+
+function sha256Hex(content: string | Buffer): string {
+	return createHash('sha256').update(content).digest('hex');
+}
+
+function canonicalizeValue(value: unknown): unknown {
+	if (Array.isArray(value)) {
+		return value.map((item) => canonicalizeValue(item));
+	}
+	if (value !== null && typeof value === 'object') {
+		const record = value as Record<string, unknown>;
+		const sorted: Record<string, unknown> = {};
+		for (const key of Object.keys(record).sort()) {
+			const entry = record[key];
+			if (entry !== undefined) {
+				sorted[key] = canonicalizeValue(entry);
+			}
+		}
+		return sorted;
+	}
+	return value;
+}
+
+function canonicalJson(value: unknown): string {
+	return JSON.stringify(canonicalizeValue(value));
+}
+
+function hasPathSegment(filePath: string, segment: string): boolean {
+	return normalizePath(filePath).split('/').includes(segment);
+}
+
+function stripModuleQuery(id: string): string {
+	const queryIndex = id.indexOf('?');
+	return queryIndex === -1 ? id : id.slice(0, queryIndex);
+}
+
+function countNewlines(text: string): number {
+	let count = 0;
+	for (let i = 0; i < text.length; i += 1) {
+		if (text.charCodeAt(i) === 10) {
+			count += 1;
+		}
+	}
+	return count;
+}
+
+function writeCacheFileAtomic(targetPath: string, payload: string): void {
+	const dir = dirname(targetPath);
+	mkdirSync(dir, { recursive: true });
+	const tmpPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+	try {
+		writeFileSync(tmpPath, payload, 'utf8');
+		renameSync(tmpPath, targetPath);
+	} catch {
+		try {
+			rmSync(tmpPath, { force: true });
+		} catch {
+			// Best-effort cleanup if atomic persistence failed.
+		}
+	}
+}
+
+function readPackageVersion(rootDir: string, packageName: string): string {
+	const pkgJsonPath = join(rootDir, 'node_modules', packageName, 'package.json');
+	try {
+		const parsed = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as { version?: unknown };
+		return typeof parsed.version === 'string' ? parsed.version : 'unknown';
+	} catch {
+		return 'unknown';
+	}
+}
+
+function getToolchainFingerprint(rootDir: string): ToolchainFingerprint {
+	const normalizedRoot = normalizePath(rootDir);
+	const cached = toolchainCache.get(normalizedRoot);
+	if (cached) return cached;
+	const fingerprint: ToolchainFingerprint = {
+		svelte: SVELTE_COMPILER_VERSION,
+		vitePluginSvelte: readPackageVersion(rootDir, '@sveltejs/vite-plugin-svelte'),
+		vite: readPackageVersion(rootDir, 'vite'),
+		tailwindcssVite: readPackageVersion(rootDir, '@tailwindcss/vite'),
+		lucideSvelte: readPackageVersion(rootDir, '@lucide/svelte'),
+		skeleton: readPackageVersion(rootDir, '@skeletonlabs/skeleton'),
+	};
+	toolchainCache.set(normalizedRoot, fingerprint);
+	return fingerprint;
+}
+
+export function resolveTestBundleCacheDir(rootDir = process.cwd(), cacheDir?: string): string {
+	return cacheDir ?? join(rootDir, DEFAULT_TEST_BUNDLE_CACHE_SUBDIR);
+}
+
+function collectExportedTypeNames(dtsPath: string, targetSet: Set<string>): void {
+	if (!existsSync(dtsPath)) return;
+	const sourceText = readFileSync(dtsPath, 'utf8');
+	const sourceFile = ts.createSourceFile(
+		dtsPath,
+		sourceText,
+		ts.ScriptTarget.Latest,
+		false,
+		ts.ScriptKind.TS,
+	);
+	for (const stmt of sourceFile.statements) {
+		const isExported =
+			ts.canHaveModifiers(stmt) &&
+			(ts.getModifiers(stmt)?.some((mod) => mod.kind === ts.SyntaxKind.ExportKeyword) ??
+				false);
+		if (isExported && (ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt))) {
+			targetSet.add(stmt.name.text);
+		} else if (
+			ts.isExportDeclaration(stmt) &&
+			stmt.exportClause &&
+			ts.isNamedExports(stmt.exportClause)
+		) {
+			for (const el of stmt.exportClause.elements) {
+				targetSet.add(el.name.text);
+			}
+		}
+	}
+}
+
+function resolveLucideWrapperModule(
+	wrapperPath: string,
+	memo: Map<string, string>,
+): string {
+	const cached = memo.get(wrapperPath);
+	if (cached) return cached;
+
+	if (wrapperPath.endsWith('.js')) {
+		const svelteSibling = `${wrapperPath.slice(0, -3)}.svelte`;
+		if (existsSync(svelteSibling)) {
+			const normalizedSibling = normalizePath(svelteSibling);
+			memo.set(wrapperPath, normalizedSibling);
+			return normalizedSibling;
+		}
+	}
+
+	let resolvedPath = normalizePath(wrapperPath);
+	if (existsSync(wrapperPath)) {
+		const code = readFileSync(wrapperPath, 'utf8');
+		const sf = ts.createSourceFile(
+			wrapperPath,
+			code,
+			ts.ScriptTarget.Latest,
+			false,
+			ts.ScriptKind.JS,
+		);
+		if (sf.statements.length === 1 && ts.isExportDeclaration(sf.statements[0])) {
+			const stmt = sf.statements[0];
+			if (
+				stmt.moduleSpecifier &&
+				ts.isStringLiteral(stmt.moduleSpecifier) &&
+				stmt.exportClause &&
+				ts.isNamedExports(stmt.exportClause) &&
+				stmt.exportClause.elements.length === 1
+			) {
+				const el = stmt.exportClause.elements[0];
+				const imported = (el.propertyName ?? el.name).text;
+				if (imported === 'default' && el.name.text === 'default') {
+					const candidate = resolve(dirname(wrapperPath), stmt.moduleSpecifier.text);
+					if (existsSync(candidate)) {
+						resolvedPath = normalizePath(candidate);
+					}
+				}
+			}
+		}
+	}
+
+	memo.set(wrapperPath, resolvedPath);
+	return resolvedPath;
+}
+
+export function getLucideExportRegistry(
+	rootDir = process.cwd(),
+	cacheDir?: string,
+): LucideExportRegistry {
+	const distDir = join(rootDir, 'node_modules/@lucide/svelte/dist');
+	const normalizedDistDir = normalizePath(distDir);
+	const resolvedCacheDir = resolveTestBundleCacheDir(rootDir, cacheDir);
+	const memoKey = `${normalizedDistDir}\0${normalizePath(resolvedCacheDir)}`;
+	const inMemory = lucideRegistryCache.get(memoKey);
+	if (inMemory) return inMemory;
+
+	const toolchain = getToolchainFingerprint(rootDir);
+	const diskKey = sha256Hex(
+		canonicalJson({
+			schema: CACHE_SCHEMA_VERSION,
+			lucideVersion: toolchain.lucideSvelte,
+		}),
+	);
+	const diskPath = join(resolvedCacheDir, `lucide-exports-${diskKey}.json`);
+
+	if (existsSync(diskPath)) {
+		try {
+			const raw = JSON.parse(readFileSync(diskPath, 'utf8')) as {
+				runtimeExports?: unknown;
+				typeExports?: unknown;
+			};
+			if (Array.isArray(raw.runtimeExports) && Array.isArray(raw.typeExports)) {
+				const runtimeExports = new Map<string, LucideResolvedTarget>();
+				let valid = true;
+				for (const item of raw.runtimeExports) {
+					if (
+						!Array.isArray(item) ||
+						item.length !== 2 ||
+						typeof item[0] !== 'string' ||
+						!item[1] ||
+						typeof item[1] !== 'object'
+					) {
+						valid = false;
+						break;
+					}
+					const meta = item[1] as { relPath?: unknown; imported?: unknown };
+					if (typeof meta.relPath !== 'string' || typeof meta.imported !== 'string') {
+						valid = false;
+						break;
+					}
+					runtimeExports.set(item[0], {
+						path: normalizePath(join(distDir, meta.relPath)),
+						imported: meta.imported,
+					});
+				}
+				const typeExports = new Set<string>();
+				if (valid) {
+					for (const name of raw.typeExports) {
+						if (typeof name !== 'string') {
+							valid = false;
+							break;
+						}
+						typeExports.add(name);
+					}
+				}
+				if (valid && runtimeExports.size > 0) {
+					const hydrated: LucideExportRegistry = { runtimeExports, typeExports };
+					lucideRegistryCache.set(memoKey, hydrated);
+					return hydrated;
+				}
+			}
+		} catch {
+			// Rebuild registry on unreadable or malformed cache file.
+		}
+	}
+
+	const runtimeExports = new Map<string, LucideResolvedTarget>();
+	const typeExports = new Set<string>();
+	const wrapperMemo = new Map<string, string>();
+	const visited = new Set<string>();
+
+	const walkBarrelModule = (modulePath: string): void => {
+		const normalizedModule = normalizePath(modulePath);
+		if (visited.has(normalizedModule) || !existsSync(modulePath)) return;
+		visited.add(normalizedModule);
+
+		const code = readFileSync(modulePath, 'utf8');
+		const sf = ts.createSourceFile(
+			modulePath,
+			code,
+			ts.ScriptTarget.Latest,
+			false,
+			ts.ScriptKind.JS,
+		);
+		const moduleDir = dirname(modulePath);
+
+		for (const stmt of sf.statements) {
+			if (ts.isExportDeclaration(stmt)) {
+				if (!stmt.moduleSpecifier || !ts.isStringLiteral(stmt.moduleSpecifier)) {
+					continue;
+				}
+				const targetAbs = resolve(moduleDir, stmt.moduleSpecifier.text);
+				if (!stmt.exportClause) {
+					walkBarrelModule(targetAbs);
+				} else if (ts.isNamespaceExport(stmt.exportClause)) {
+					// Leave namespace barrel exports (e.g. `export * as icons`) on standard resolution.
+					continue;
+				} else if (ts.isNamedExports(stmt.exportClause)) {
+					for (const el of stmt.exportClause.elements) {
+						const imported = (el.propertyName ?? el.name).text;
+						const exported = el.name.text;
+						const finalPath =
+							imported === 'default' && targetAbs.endsWith('.js')
+								? resolveLucideWrapperModule(targetAbs, wrapperMemo)
+								: normalizePath(targetAbs);
+						runtimeExports.set(exported, {
+							path: finalPath,
+							imported,
+						});
+					}
+				}
+			} else if (
+				ts.isVariableStatement(stmt) &&
+				(stmt.modifiers?.some((mod) => mod.kind === ts.SyntaxKind.ExportKeyword) ?? false)
+			) {
+				for (const decl of stmt.declarationList.declarations) {
+					if (ts.isIdentifier(decl.name)) {
+						runtimeExports.set(decl.name.text, {
+							path: normalizedModule,
+							imported: decl.name.text,
+						});
+					}
+				}
+			} else if (
+				ts.isFunctionDeclaration(stmt) &&
+				stmt.name &&
+				(stmt.modifiers?.some((mod) => mod.kind === ts.SyntaxKind.ExportKeyword) ?? false)
+			) {
+				runtimeExports.set(stmt.name.text, {
+					path: normalizedModule,
+					imported: stmt.name.text,
+				});
+			}
+		}
+	};
+
+	walkBarrelModule(join(distDir, 'lucide-svelte.js'));
+	collectExportedTypeNames(join(distDir, 'types.d.ts'), typeExports);
+	collectExportedTypeNames(join(distDir, 'utils/types.d.ts'), typeExports);
+
+	if (runtimeExports.size > 0) {
+		const serializableRuntime = Array.from(runtimeExports.entries()).map(([name, target]) => [
+			name,
+			{
+				relPath: posix.relative(normalizedDistDir, target.path),
+				imported: target.imported,
+			},
+		]);
+		writeCacheFileAtomic(
+			diskPath,
+			JSON.stringify({
+				runtimeExports: serializableRuntime,
+				typeExports: Array.from(typeExports).sort(),
+			}),
+		);
+	}
+
+	const built: LucideExportRegistry = { runtimeExports, typeExports };
+	lucideRegistryCache.set(memoKey, built);
+	return built;
+}
+
+export function rewriteLucideModuleImports(
+	code: string,
+	id: string,
+	registry: LucideExportRegistry,
+): string | null {
+	if (!code.includes('@lucide/svelte')) return null;
+
+	const cleanId = stripModuleQuery(id);
+	const normalizedCleanId = normalizePath(cleanId);
+	if (normalizedCleanId.includes('/node_modules/@lucide/svelte/')) return null;
+	if (
+		cleanId.endsWith('.css') ||
+		cleanId.endsWith('.json') ||
+		cleanId.endsWith('.svg') ||
+		id.includes('type=style') ||
+		id.includes('lang.css')
+	) {
+		return null;
+	}
+
+	const sf = ts.createSourceFile(
+		cleanId,
+		code,
+		ts.ScriptTarget.Latest,
+		false,
+		ts.ScriptKind.TS,
+	);
+
+	const edits: Array<{ start: number; end: number; replacement: string }> = [];
+
+	for (const stmt of sf.statements) {
+		if (ts.isImportDeclaration(stmt)) {
+			if (
+				stmt.attributes ||
+				!ts.isStringLiteral(stmt.moduleSpecifier) ||
+				!LUCIDE_BARREL_SPECIFIERS.has(stmt.moduleSpecifier.text)
+			) {
+				continue;
+			}
+			const clause = stmt.importClause;
+			if (!clause || clause.name) {
+				continue;
+			}
+			const start = stmt.getStart(sf);
+			const end = stmt.end;
+			const trailingNewlines = '\n'.repeat(countNewlines(code.slice(start, end)));
+
+			if (clause.isTypeOnly) {
+				edits.push({ start, end, replacement: trailingNewlines });
+				continue;
+			}
+			if (!clause.namedBindings || ts.isNamespaceImport(clause.namedBindings)) {
+				continue;
+			}
+			if (ts.isNamedImports(clause.namedBindings)) {
+				const rewrittenStatements: string[] = [];
+				const passthroughSpecs: string[] = [];
+				let changed = false;
+
+				for (const el of clause.namedBindings.elements) {
+					if (el.isTypeOnly) {
+						changed = true;
+						continue;
+					}
+					const importedName = (el.propertyName ?? el.name).text;
+					const localName = el.name.text;
+					const resolved = registry.runtimeExports.get(importedName);
+					if (resolved) {
+						changed = true;
+						if (resolved.imported === 'default') {
+							rewrittenStatements.push(
+								`import ${localName} from ${JSON.stringify(resolved.path)};`,
+							);
+						} else if (resolved.imported === localName) {
+							rewrittenStatements.push(
+								`import { ${localName} } from ${JSON.stringify(resolved.path)};`,
+							);
+						} else {
+							rewrittenStatements.push(
+								`import { ${resolved.imported} as ${localName} } from ${JSON.stringify(resolved.path)};`,
+							);
+						}
+					} else if (registry.typeExports.has(importedName)) {
+						changed = true;
+					} else {
+						passthroughSpecs.push(
+							importedName === localName ? localName : `${importedName} as ${localName}`,
+						);
+					}
+				}
+
+				if (!changed) continue;
+				if (passthroughSpecs.length > 0) {
+					rewrittenStatements.push(
+						`import { ${passthroughSpecs.join(', ')} } from ${JSON.stringify(stmt.moduleSpecifier.text)};`,
+					);
+				}
+				edits.push({
+					start,
+					end,
+					replacement: `${rewrittenStatements.join(' ')}${trailingNewlines}`,
+				});
+			}
+		} else if (ts.isExportDeclaration(stmt)) {
+			if (
+				stmt.attributes ||
+				!stmt.moduleSpecifier ||
+				!ts.isStringLiteral(stmt.moduleSpecifier) ||
+				!LUCIDE_BARREL_SPECIFIERS.has(stmt.moduleSpecifier.text)
+			) {
+				continue;
+			}
+			const start = stmt.getStart(sf);
+			const end = stmt.end;
+			const trailingNewlines = '\n'.repeat(countNewlines(code.slice(start, end)));
+
+			if (stmt.isTypeOnly) {
+				edits.push({ start, end, replacement: trailingNewlines });
+				continue;
+			}
+			if (!stmt.exportClause || ts.isNamespaceExport(stmt.exportClause)) {
+				continue;
+			}
+			if (ts.isNamedExports(stmt.exportClause)) {
+				const rewrittenStatements: string[] = [];
+				const passthroughSpecs: string[] = [];
+				let changed = false;
+
+				for (const el of stmt.exportClause.elements) {
+					if (el.isTypeOnly) {
+						changed = true;
+						continue;
+					}
+					const importedName = (el.propertyName ?? el.name).text;
+					const exportedName = el.name.text;
+					const resolved = registry.runtimeExports.get(importedName);
+					if (resolved) {
+						changed = true;
+						const spec =
+							resolved.imported === exportedName
+								? exportedName
+								: `${resolved.imported} as ${exportedName}`;
+						rewrittenStatements.push(
+							`export { ${spec} } from ${JSON.stringify(resolved.path)};`,
+						);
+					} else if (registry.typeExports.has(importedName)) {
+						changed = true;
+					} else {
+						passthroughSpecs.push(
+							importedName === exportedName
+								? exportedName
+								: `${importedName} as ${exportedName}`,
+						);
+					}
+				}
+
+				if (!changed) continue;
+				if (passthroughSpecs.length > 0) {
+					rewrittenStatements.push(
+						`export { ${passthroughSpecs.join(', ')} } from ${JSON.stringify(stmt.moduleSpecifier.text)};`,
+					);
+				}
+				edits.push({
+					start,
+					end,
+					replacement: `${rewrittenStatements.join(' ')}${trailingNewlines}`,
+				});
+			}
+		}
+	}
+
+	if (edits.length === 0) return null;
+
+	edits.sort((a, b) => b.start - a.start);
+	let rewritten = code;
+	for (const edit of edits) {
+		rewritten = `${rewritten.slice(0, edit.start)}${edit.replacement}${rewritten.slice(edit.end)}`;
+	}
+	return rewritten;
+}
+
+export function createLucideSubpathPlugin(options: {
+	rootDir?: string;
+	cacheDir?: string;
+} = {}): Plugin {
+	const rootDir = options.rootDir ?? process.cwd();
+	const resolvedCacheDir = resolveTestBundleCacheDir(rootDir, options.cacheDir);
+	let registry: LucideExportRegistry | null = null;
+
+	return {
+		name: 'bookward-lucide-direct-subpaths',
+		transform(code, id) {
+			if (!code.includes('@lucide/svelte')) return null;
+			registry ??= getLucideExportRegistry(rootDir, resolvedCacheDir);
+			const rewritten = rewriteLucideModuleImports(code, id, registry);
+			return rewritten === null ? null : { code: rewritten, map: null };
+		},
+	};
+}
+
+function isValidCachedTransformOutput(candidate: unknown): candidate is CachedTransformOutput {
+	if (!candidate || typeof candidate !== 'object') return false;
+	const rec = candidate as Record<string, unknown>;
+	if (typeof rec.code !== 'string') return false;
+	if (rec.moduleType !== undefined && typeof rec.moduleType !== 'string') return false;
+	if (rec.meta !== undefined && (rec.meta === null || typeof rec.meta !== 'object')) {
+		return false;
+	}
+	return true;
+}
+
+function wrapSveltePluginTransformWithCache(
+	plugin: Plugin,
+	kind: 'compile' | 'compile-module',
+	context: {
+		resolvedCacheDir: string;
+		toolchain: ToolchainFingerprint;
+		dev: boolean;
+		onSvelteCompile?: (event: SvelteCompileCacheEvent) => void;
+	},
+): void {
+	const rawTransform = plugin.transform;
+	if (!rawTransform || typeof rawTransform !== 'object' || !('handler' in rawTransform)) {
+		return;
+	}
+	const hookObject = rawTransform as {
+		handler: (
+			this: { environment?: { config?: { consumer?: string; isProduction?: boolean } } },
+			code: string,
+			id: string,
+			hookOptions?: { ssr?: boolean },
+		) => Promise<unknown> | unknown;
+	};
+	const originalHandler = hookObject.handler;
+	const normalizedCacheRoot = normalizePath(context.resolvedCacheDir);
+
+	hookObject.handler = async function cachedSvelteTransformHandler(code, id, hookOptions) {
+		const ssr =
+			this.environment?.config?.consumer === 'server' || Boolean(hookOptions?.ssr);
+		const isDev =
+			context.dev ||
+			(this.environment?.config?.isProduction !== undefined
+				? !this.environment.config.isProduction
+				: false);
+		const runesMode = hasPathSegment(id, 'node_modules') ? 'auto' : 'true';
+		const cacheKey = sha256Hex(
+			canonicalJson({
+				schema: CACHE_SCHEMA_VERSION,
+				svelteVersion: context.toolchain.svelte,
+				vitePluginSvelteVersion: context.toolchain.vitePluginSvelte,
+				kind,
+				ssr,
+				dev: isDev,
+				emitCss: true,
+				runesMode,
+				id: normalizePath(id),
+				codeSha256: sha256Hex(code),
+			}),
+		);
+		const memoryKey = `${normalizedCacheRoot}\0${cacheKey}`;
+		const memoryHit = memoryTransformCache.get(memoryKey);
+		if (memoryHit) {
+			context.onSvelteCompile?.({ id, kind, cached: true });
+			return structuredClone(memoryHit);
+		}
+
+		const diskPath = join(
+			context.resolvedCacheDir,
+			'transforms',
+			cacheKey.slice(0, 2),
+			`${cacheKey}.json`,
+		);
+		if (existsSync(diskPath)) {
+			try {
+				const parsed = JSON.parse(readFileSync(diskPath, 'utf8')) as unknown;
+				if (isValidCachedTransformOutput(parsed)) {
+					memoryTransformCache.set(memoryKey, parsed);
+					context.onSvelteCompile?.({ id, kind, cached: true });
+					return structuredClone(parsed);
+				}
+			} catch {
+				// Recompile on corrupt or unreadable disk entry.
+			}
+		}
+
+		const rawResult = await originalHandler.call(this, code, id, hookOptions);
+		if (!isValidCachedTransformOutput(rawResult)) {
+			return rawResult;
+		}
+
+		const serializable: CachedTransformOutput = {
+			code: rawResult.code,
+			map: rawResult.map ?? null,
+			...(rawResult.moduleType !== undefined ? { moduleType: rawResult.moduleType } : {}),
+			...(rawResult.meta !== undefined ? { meta: rawResult.meta } : {}),
+		};
+		memoryTransformCache.set(memoryKey, serializable);
+		writeCacheFileAtomic(diskPath, JSON.stringify(serializable));
+		context.onSvelteCompile?.({ id, kind, cached: false });
+		return structuredClone(serializable);
+	};
+}
+
+export function createTestBuildPlugins(options: TestBuildPluginOptions = {}): Plugin[] {
+	const rootDir = options.rootDir ?? process.cwd();
+	const resolvedCacheDir = resolveTestBundleCacheDir(rootDir, options.cacheDir);
+	const dev = options.dev ?? false;
+	const toolchain = getToolchainFingerprint(rootDir);
+
+	const sveltePlugins = svelte({
+		compilerOptions: {
+			dev,
+			runes: ({ filename }) => (hasPathSegment(filename, 'node_modules') ? undefined : true),
+		},
+	}) as Plugin[];
+
+	for (const plugin of sveltePlugins) {
+		if (plugin.name === 'vite-plugin-svelte:compile') {
+			wrapSveltePluginTransformWithCache(plugin, 'compile', {
+				resolvedCacheDir,
+				toolchain,
+				dev,
+				onSvelteCompile: options.onSvelteCompile,
+			});
+		} else if (plugin.name === 'vite-plugin-svelte:compile-module') {
+			wrapSveltePluginTransformWithCache(plugin, 'compile-module', {
+				resolvedCacheDir,
+				toolchain,
+				dev,
+				onSvelteCompile: options.onSvelteCompile,
+			});
+		}
+	}
+
+	return [
+		...sveltePlugins,
+		createLucideSubpathPlugin({ rootDir, cacheDir: resolvedCacheDir }),
+	];
+}
 
 type VirtualFiles = Record<string, string>;
 
@@ -327,6 +1071,38 @@ const NON_DEFAULT_SKELETON_THEME_RE =
 
 const ROOT_LAYOUT_HOST_VIRTUAL_ID = '\0shim:root-layout-host.svelte';
 
+const HARNESS_SHIMS_HASH = sha256Hex(canonicalJson(SVELTEKIT_SHIMS_BY_ID));
+
+function isValidCachedBundleRecord(candidate: unknown): candidate is CachedBundleRecord {
+	if (!candidate || typeof candidate !== 'object') return false;
+	const rec = candidate as Record<string, unknown>;
+	if (typeof rec.js !== 'string' || typeof rec.css !== 'string') return false;
+	if (!Array.isArray(rec.inputs) || rec.inputs.length === 0) return false;
+	for (const input of rec.inputs) {
+		if (!input || typeof input !== 'object') return false;
+		const item = input as Record<string, unknown>;
+		if (typeof item.path !== 'string' || typeof item.sha256 !== 'string') return false;
+	}
+	return true;
+}
+
+function tryHashFileSha256(filePath: string): string | null {
+	try {
+		return sha256Hex(readFileSync(filePath));
+	} catch {
+		return null;
+	}
+}
+
+function bundleInputsStillMatch(inputs: ReadonlyArray<{ path: string; sha256: string }>): boolean {
+	for (const input of inputs) {
+		if (tryHashFileSha256(input.path) !== input.sha256) {
+			return false;
+		}
+	}
+	return true;
+}
+
 export async function compileSvelteClientBundle(options: {
 	entryFile: string;
 	files: VirtualFiles;
@@ -334,11 +1110,16 @@ export async function compileSvelteClientBundle(options: {
 	mountWithRootLayout?: boolean;
 	layoutData?: Record<string, unknown>;
 	plugins?: Plugin[];
+	cacheDir?: string;
+	onSvelteCompile?: (event: SvelteCompileCacheEvent) => void;
+	onBundleCache?: (event: { cached: boolean }) => void;
 }): Promise<{ js: string; css: string }> {
 	resolveChromeBinary();
 	const rootDir = process.cwd();
+	const resolvedCacheDir = resolveTestBundleCacheDir(rootDir, options.cacheDir);
 	const rootLayoutPath = join(rootDir, 'src/routes/+layout.svelte');
 	const layoutCssPath = join(rootDir, 'src/routes/layout.css');
+	const themeCalibrationCssPath = join(rootDir, 'src/routes/theme-calibration.css');
 	const virtualMap = new Map<string, string>();
 	for (const [relPath, code] of Object.entries(options.files)) {
 		virtualMap.set(join(rootDir, relPath), code);
@@ -392,6 +1173,52 @@ export async function compileSvelteClientBundle(options: {
 			{/snippet}
 		</RootLayout>
 	`;
+
+	const canCacheAssembledBundle = !options.plugins || options.plugins.length === 0;
+	const toolchain = getToolchainFingerprint(rootDir);
+	const bundleCacheKey = canCacheAssembledBundle
+		? sha256Hex(
+				canonicalJson({
+					schema: CACHE_SCHEMA_VERSION,
+					toolchain,
+					shimsHash: HARNESS_SHIMS_HASH,
+					rootLayoutHostHash: sha256Hex(rootLayoutHostCode),
+					entryFile: options.entryFile,
+					files: options.files,
+					includeTailwindAndLayoutCss: Boolean(options.includeTailwindAndLayoutCss),
+					mountWithRootLayout: Boolean(options.mountWithRootLayout),
+					layoutData: options.layoutData ?? null,
+				}),
+			)
+		: '';
+	const memoryBundleKey = canCacheAssembledBundle
+		? `${normalizePath(resolvedCacheDir)}\0${bundleCacheKey}`
+		: '';
+	const diskBundlePath = canCacheAssembledBundle
+		? join(resolvedCacheDir, 'bundles', bundleCacheKey.slice(0, 2), `${bundleCacheKey}.json`)
+		: '';
+
+	if (canCacheAssembledBundle) {
+		const memBundle = memoryBundleCache.get(memoryBundleKey);
+		if (memBundle && bundleInputsStillMatch(memBundle.inputs)) {
+			options.onBundleCache?.({ cached: true });
+			return { js: memBundle.js, css: memBundle.css };
+		}
+		if (existsSync(diskBundlePath)) {
+			try {
+				const parsed = JSON.parse(readFileSync(diskBundlePath, 'utf8')) as unknown;
+				if (isValidCachedBundleRecord(parsed) && bundleInputsStillMatch(parsed.inputs)) {
+					memoryBundleCache.set(memoryBundleKey, parsed);
+					options.onBundleCache?.({ cached: true });
+					return { js: parsed.js, css: parsed.css };
+				}
+			} catch {
+				// Rebuild bundle when cached manifest cannot be parsed.
+			}
+		}
+	}
+
+	const resolvedDiskFiles = new Set<string>();
 
 	const virtualPlugin: Plugin = {
 		name: 'bookward-virtual-svelte-dom-harness',
@@ -471,17 +1298,24 @@ export async function compileSvelteClientBundle(options: {
 			}
 			return null;
 		},
+		buildEnd() {
+			if (!canCacheAssembledBundle) return;
+			for (const moduleId of this.getModuleIds()) {
+				if (moduleId.startsWith('\0')) continue;
+				const cleanPath = stripModuleQuery(moduleId);
+				if (!isAbsolute(cleanPath) || virtualMap.has(cleanPath)) continue;
+				resolvedDiskFiles.add(cleanPath);
+			}
+		},
 	};
 
 	const plugins: PluginOption[] = [
 		virtualPlugin,
 		...(options.includeTailwindAndLayoutCss ? tailwindcss() : []),
-		svelte({
-			compilerOptions: {
-				dev: false,
-				runes: ({ filename }) =>
-					filename.split(/[/\\]/).includes('node_modules') ? undefined : true,
-			},
+		...createTestBuildPlugins({
+			rootDir,
+			cacheDir: resolvedCacheDir,
+			onSvelteCompile: options.onSvelteCompile,
 		}),
 		...(options.plugins ?? []),
 	];
@@ -521,6 +1355,27 @@ export async function compileSvelteClientBundle(options: {
 			}
 		}
 	}
+
+	if (canCacheAssembledBundle) {
+		if (options.includeTailwindAndLayoutCss) {
+			resolvedDiskFiles.add(layoutCssPath);
+			resolvedDiskFiles.add(themeCalibrationCssPath);
+		}
+		const inputs: Array<{ path: string; sha256: string }> = [];
+		for (const filePath of Array.from(resolvedDiskFiles).sort()) {
+			const sha256 = tryHashFileSha256(filePath);
+			if (sha256 !== null) {
+				inputs.push({ path: filePath, sha256 });
+			}
+		}
+		if (inputs.length > 0) {
+			const record: CachedBundleRecord = { js, css, inputs };
+			memoryBundleCache.set(memoryBundleKey, record);
+			writeCacheFileAtomic(diskBundlePath, JSON.stringify(record));
+		}
+		options.onBundleCache?.({ cached: false });
+	}
+
 	return { js, css };
 }
 
