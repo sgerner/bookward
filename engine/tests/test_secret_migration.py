@@ -1,7 +1,9 @@
 import json
+import logging
 import os
 import socket
 import sqlite3
+import stat
 import uuid
 from pathlib import Path
 
@@ -1581,3 +1583,117 @@ def test_inline_rollback_and_clear_journal_recover_generated_key_with_unreadable
         assert not jkey.exists()
         assert key_path.read_bytes().strip() == live_v2_key
         assert private_settings()["librarr_api_key"] == "v2-live-librarr"
+
+
+def test_profile_key_creation_cleans_stale_tmp_enforces_profiles_mode_and_fsyncs_parent(
+    isolated_env, monkeypatch
+):
+    alice = profiles.create_account("alice-priv", f"alice-pw-{uuid.uuid4().hex}")  # ggignore
+    pid = alice["profile_id"]
+    with profile_scope(pid):
+        initialize(seed_demo=False)
+        key_path = installation_key_path()
+        profiles_dir = key_path.parent
+        assert profiles_dir.name == "profiles"
+        profiles_dir.chmod(0o755)
+        key_path.unlink(missing_ok=True)
+
+        stale_tmp = profiles_dir / f".{key_path.name}.interrupted123.tmp"
+        stale_tmp.write_bytes(b"partial-key-bytes")
+        unrelated_tmp = profiles_dir / ".other.secret.key.keep.tmp"
+        unrelated_tmp.write_bytes(b"unrelated")
+
+        fsynced_dirs: list[Path] = []
+        real_fsync_parent = registry_keys._fsync_parent_directory
+
+        def spy_fsync_parent(directory: Path) -> None:
+            fsynced_dirs.append(directory)
+            real_fsync_parent(directory)
+
+        monkeypatch.setattr(registry_keys, "_fsync_parent_directory", spy_fsync_parent)
+
+        generated = installation_key()
+        Fernet(generated)
+        assert key_path.is_file()
+        assert key_path.read_bytes().strip() == generated
+        assert not stale_tmp.exists()
+        assert unrelated_tmp.is_file()
+        assert stat.S_IMODE(profiles_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+        assert fsynced_dirs == [profiles_dir]
+
+    # Legacy root secret.key also cleans stale .tmp files and tolerates OSError from parent fsync.
+    with profile_scope("legacy"):
+        legacy_key_path = root_profile_key_path()
+        legacy_key_path.unlink(missing_ok=True)
+        legacy_stale = legacy_key_path.parent / f".{legacy_key_path.name}.crash456.tmp"
+        legacy_stale.write_bytes(b"legacy-partial")
+
+        real_os_fsync = os.fsync
+        dir_fsync_attempts = 0
+
+        def fail_dir_fsync(fd: int) -> None:
+            nonlocal dir_fsync_attempts
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                dir_fsync_attempts += 1
+                raise OSError("simulated unsupported directory fsync")
+            real_os_fsync(fd)
+
+        monkeypatch.setattr(registry_keys, "_fsync_parent_directory", real_fsync_parent)
+        monkeypatch.setattr(os, "fsync", fail_dir_fsync)
+
+        legacy_generated = installation_key()
+        Fernet(legacy_generated)
+        assert legacy_key_path.is_file()
+        assert not legacy_stale.exists()
+        assert stat.S_IMODE(legacy_key_path.stat().st_mode) == 0o600
+        assert dir_fsync_attempts == 1
+
+
+def test_profile_key_rejects_symlinks_and_preserves_corrupt_keys(
+    isolated_env, monkeypatch, caplog
+):
+    alice = profiles.create_account("alice-edge", f"alice-pw-{uuid.uuid4().hex}")  # ggignore
+    pid = alice["profile_id"]
+    with profile_scope(pid):
+        initialize(seed_demo=False)
+        key_path = installation_key_path()
+        key_path.unlink(missing_ok=True)
+
+        # 1. Symlink at profile key path raises RuntimeError without touching target.
+        target_file = key_path.parent / "outside-target.key"
+        target_file.write_bytes(b"do-not-touch")
+        key_path.symlink_to(target_file)
+        with pytest.raises(RuntimeError, match="Secret key file cannot be a symlink"):
+            installation_key()
+        assert target_file.read_bytes() == b"do-not-touch"
+        key_path.unlink()
+
+        # 2. Existing corrupt profile key stays untouched on disk, tightens permissions to 0600,
+        # and raises ValueError during Fernet validation.
+        corrupt_bytes = b"corrupt-profile-key-payload"
+        key_path.write_bytes(corrupt_bytes)
+        key_path.chmod(0o644)
+        with pytest.raises(ValueError):
+            seal("must-not-overwrite-corrupt-key")
+        assert key_path.read_bytes() == corrupt_bytes
+        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+
+        # 3. OSError during chmod(0o600) on existing key logs warning and still returns key bytes.
+        valid_key = Fernet.generate_key()
+        key_path.write_bytes(valid_key)
+        real_chmod = Path.chmod
+
+        def fail_key_chmod(self: Path, mode: int, *args, **kwargs) -> None:
+            if self == key_path:
+                raise OSError("simulated read-only mount chmod")
+            return real_chmod(self, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "chmod", fail_key_chmod)
+        with caplog.at_level(logging.WARNING, logger="afterword_engine.secrets"):
+            assert installation_key() == valid_key
+        assert any(
+            "Could not restrict permissions on existing key file" in record.message
+            for record in caplog.records
+        )
+
