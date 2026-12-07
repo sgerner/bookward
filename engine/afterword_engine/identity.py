@@ -1269,6 +1269,11 @@ def _folded_author_identity_keys_uncached(*values: object) -> set[str]:
                 )
                 if is_secondary and secondary:
                     secondary_fallback_segments.append(secondary)
+                else:
+                    cleaned_credit = _LEADING_CREDIT_ROLE.sub("", segment).strip()
+                    cleaned_credit = _TRAILING_CREDIT_ROLE.sub("", cleaned_credit).strip()
+                    if cleaned_credit:
+                        secondary_fallback_segments.append(cleaned_credit)
                 continue
             cleaned = _strip_contributor_author_tags(segment)
             if cleaned:
@@ -1902,6 +1907,40 @@ def _maybe_yield_worker_thread() -> None:
         time.sleep(0.0002)
 
 
+def _resolved_author_identity_state(
+    author: object,
+    additional_authors: object = "",
+) -> tuple[frozenset[str] | set[str], str | None]:
+    needs_folded, _ = _row_needs_folded_read_identity("", author, additional_authors)
+    if not needs_folded:
+        return _author_identity_state(author, additional_authors)
+    return _folded_author_identity_state(author, additional_authors)
+
+
+def _resolved_title_and_author_identity_state(
+    title: object,
+    author: object,
+    additional_authors: object = "",
+) -> tuple[
+    frozenset[str] | set[str],
+    frozenset[str] | set[str],
+    frozenset[str] | set[str],
+    str | None,
+]:
+    needs_folded, _ = _row_needs_folded_read_identity(title, author, additional_authors)
+    if not needs_folded:
+        exact_titles, prefix_titles = _split_title_keys_readonly(title)
+        author_keys, unknown_author_key = _author_identity_state(
+            author, additional_authors
+        )
+        return exact_titles, prefix_titles, author_keys, unknown_author_key
+    exact_titles, prefix_titles = _folded_split_title_keys_readonly(title)
+    author_keys, unknown_author_key = _folded_author_identity_state(
+        author, additional_authors
+    )
+    return exact_titles, prefix_titles, author_keys, unknown_author_key
+
+
 def _parse_row_identity(
     item,
 ) -> tuple[
@@ -1916,9 +1955,8 @@ def _parse_row_identity(
     title = _row_value(item, "title")
     author = _row_value(item, "author")
     additional_authors = _row_value(item, "additional_authors")
-    exact_titles, prefix_titles = _split_title_keys_readonly(title)
-    author_keys, unknown_author_key = _author_identity_state(
-        author, additional_authors
+    exact_titles, prefix_titles, author_keys, unknown_author_key = (
+        _resolved_title_and_author_identity_state(title, author, additional_authors)
     )
     exact_keys: set[tuple[str, ...]] = _author_title_keys_from_state(
         exact_titles,
@@ -2151,7 +2189,7 @@ def read_metadata_identity_hash(read) -> str:
 
 
 def _is_unknown_author_row(item) -> bool:
-    _, unknown_author_key = _author_identity_state(
+    _, unknown_author_key = _resolved_author_identity_state(
         _row_value(item, "author"),
         _row_value(item, "additional_authors"),
     )
@@ -2165,9 +2203,8 @@ def book_identity_match_keys(
 ) -> set[tuple[str, str]]:
     """Return indexed keys used by the conservative same-work matcher."""
 
-    exact_titles, prefix_titles = _split_title_keys_readonly(title)
-    author_keys, unknown_author_key = _author_identity_state(
-        author, additional_authors
+    exact_titles, prefix_titles, author_keys, unknown_author_key = (
+        _resolved_title_and_author_identity_state(title, author, additional_authors)
     )
     return _author_title_keys_from_state(
         exact_titles,
@@ -2421,73 +2458,16 @@ class ReadIdentityIndex:
             if row_keys_out is not None:
                 row_keys_out.append((read_exact, read_prefix))
 
-            title = _row_value(read, "title")
-            author = _row_value(read, "author")
-            additional_authors = _row_value(read, "additional_authors")
-            needs_folded, has_role_override = _row_needs_folded_read_identity(
-                title, author, additional_authors
-            )
-            if not needs_folded:
-                exact_match_keys.update(read_exact)
-                all_match_keys.update(read_exact)
-                all_match_keys.update(read_prefix)
-                exact_title_keys.update(exact_titles)
-                all_title_keys.update(exact_titles)
-                all_title_keys.update(prefix_titles)
-                if unknown_author_key is not None:
-                    unknown_exact_titles.update(exact_titles)
-                    unknown_all_titles.update(exact_titles)
-                    unknown_all_titles.update(prefix_titles)
-                continue
-
-            folded_exact_titles, folded_prefix_titles = _folded_split_title_keys_readonly(
-                title
-            )
-            folded_author_keys, folded_unknown_key = _folded_author_identity_state(
-                author, additional_authors
-            )
-            folded_exact: set[tuple[str, ...]] = _author_title_keys_from_state(
-                folded_exact_titles,
-                folded_author_keys,
-                folded_unknown_key,
-                include_individual_contributors=True,
-            )
-            folded_prefix: set[tuple[str, ...]] = (
-                _author_title_keys_from_state(
-                    folded_prefix_titles,
-                    folded_author_keys,
-                    folded_unknown_key,
-                    include_individual_contributors=False,
-                )
-                - folded_exact
-            )
-            if has_role_override:
-                for key in read_exact:
-                    if key and key[0] in {"isbn", "work"}:
-                        folded_exact.add(key)
-            else:
-                folded_exact.update(read_exact)
-                for key in read_prefix:
-                    if key not in folded_exact:
-                        folded_prefix.add(key)
-                exact_title_keys.update(exact_titles)
-                all_title_keys.update(exact_titles)
-                all_title_keys.update(prefix_titles)
-
-            exact_match_keys.update(folded_exact)
-            all_match_keys.update(folded_exact)
-            all_match_keys.update(folded_prefix)
-            exact_title_keys.update(folded_exact_titles)
-            all_title_keys.update(folded_exact_titles)
-            all_title_keys.update(folded_prefix_titles)
-            if folded_unknown_key is not None:
-                unknown_exact_titles.update(folded_exact_titles)
-                unknown_all_titles.update(folded_exact_titles)
-                unknown_all_titles.update(folded_prefix_titles)
-                if not has_role_override:
-                    unknown_exact_titles.update(exact_titles)
-                    unknown_all_titles.update(exact_titles)
-                    unknown_all_titles.update(prefix_titles)
+            exact_match_keys.update(read_exact)
+            all_match_keys.update(read_exact)
+            all_match_keys.update(read_prefix)
+            exact_title_keys.update(exact_titles)
+            all_title_keys.update(exact_titles)
+            all_title_keys.update(prefix_titles)
+            if unknown_author_key is not None:
+                unknown_exact_titles.update(exact_titles)
+                unknown_all_titles.update(exact_titles)
+                unknown_all_titles.update(prefix_titles)
         return cls(
             match_keys=frozenset(all_match_keys),
             title_keys=frozenset(all_title_keys),
@@ -2510,86 +2490,17 @@ class ReadIdentityIndex:
         """Return whether a provider result identifies a known read."""
 
         if candidate_keys is None:
-            title = _row_value(candidate, "title")
-            author = _row_value(candidate, "author")
-            additional_authors = _row_value(candidate, "additional_authors")
-            needs_folded, has_role_override = _row_needs_folded_read_identity(
-                title, author, additional_authors
-            )
-            if not needs_folded:
-                (
-                    cand_exact,
-                    cand_prefix,
-                    cand_exact_titles,
-                    cand_prefix_titles,
-                    author_keys,
-                    unknown_author_key,
-                ) = _parse_row_identity(candidate)
-                if (cand_exact & self.match_keys) or (
-                    cand_prefix & self.exact_match_keys
-                ):
-                    return True
-                if unknown_author_key is not None:
-                    return bool(
-                        (cand_exact_titles & self.title_keys)
-                        or (cand_prefix_titles & self.exact_title_keys)
-                    )
-                if author_keys and self.unknown_author_title_keys:
-                    return bool(
-                        (cand_exact_titles & self.unknown_author_title_keys)
-                        or (
-                            cand_prefix_titles
-                            & self.unknown_author_exact_title_keys
-                        )
-                    )
-                return False
-
-            cand_exact_titles, cand_prefix_titles = _folded_split_title_keys_readonly(
-                title
-            )
-            author_keys, unknown_author_key = _folded_author_identity_state(
-                author, additional_authors
-            )
-            cand_exact: set[tuple[str, ...]] = _author_title_keys_from_state(
+            (
+                cand_exact,
+                cand_prefix,
                 cand_exact_titles,
+                cand_prefix_titles,
                 author_keys,
                 unknown_author_key,
-                include_individual_contributors=True,
-            )
-            cand_exact.update(_isbn_match_keys(candidate))
-            cand_exact.update(_work_match_keys(candidate))
-            cand_prefix: set[tuple[str, ...]] = (
-                _author_title_keys_from_state(
-                    cand_prefix_titles,
-                    author_keys,
-                    unknown_author_key,
-                    include_individual_contributors=False,
-                )
-                - cand_exact
-            )
-            if not has_role_override:
-                raw_exact_titles, raw_prefix_titles = _split_title_keys_readonly(title)
-                raw_authors, raw_unknown = _author_identity_state(
-                    author, additional_authors
-                )
-                raw_exact = _author_title_keys_from_state(
-                    raw_exact_titles,
-                    raw_authors,
-                    raw_unknown,
-                    include_individual_contributors=True,
-                )
-                raw_prefix = (
-                    _author_title_keys_from_state(
-                        raw_prefix_titles,
-                        raw_authors,
-                        raw_unknown,
-                        include_individual_contributors=False,
-                    )
-                    - raw_exact
-                )
-                cand_exact.update(raw_exact)
-                cand_prefix.update(raw_prefix - cand_exact)
-            if (cand_exact & self.match_keys) or (cand_prefix & self.exact_match_keys):
+            ) = _parse_row_identity(candidate)
+            if (cand_exact & self.match_keys) or (
+                cand_prefix & self.exact_match_keys
+            ):
                 return True
             if unknown_author_key is not None:
                 return bool(
@@ -2599,7 +2510,10 @@ class ReadIdentityIndex:
             if author_keys and self.unknown_author_title_keys:
                 return bool(
                     (cand_exact_titles & self.unknown_author_title_keys)
-                    or (cand_prefix_titles & self.unknown_author_exact_title_keys)
+                    or (
+                        cand_prefix_titles
+                        & self.unknown_author_exact_title_keys
+                    )
                 )
             return False
 
@@ -2611,85 +2525,34 @@ class ReadIdentityIndex:
         else:
             cand_exact, cand_prefix = candidate_keys
 
-        title = _row_value(candidate, "title")
-        author = _row_value(candidate, "author")
-        additional_authors = _row_value(candidate, "additional_authors")
-        needs_folded, has_role_override = _row_needs_folded_read_identity(
-            title, author, additional_authors
-        )
-        if not has_role_override:
-            if (cand_exact & self.match_keys) or (cand_prefix & self.exact_match_keys):
-                return True
-            if not self.title_keys:
-                return False
-            if not needs_folded:
-                author_keys, unknown_author_key = _author_identity_state(
-                    author, additional_authors
-                )
-                if unknown_author_key is not None:
-                    cand_exact_titles, cand_prefix_titles = _split_title_keys_readonly(
-                        title
-                    )
-                    return bool(
-                        (cand_exact_titles & self.title_keys)
-                        or (cand_prefix_titles & self.exact_title_keys)
-                    )
-                if author_keys and self.unknown_author_title_keys:
-                    cand_exact_titles, cand_prefix_titles = _split_title_keys_readonly(
-                        title
-                    )
-                    return bool(
-                        (cand_exact_titles & self.unknown_author_title_keys)
-                        or (
-                            cand_prefix_titles
-                            & self.unknown_author_exact_title_keys
-                        )
-                    )
-                return False
-
-        if has_role_override:
-            for key in cand_exact:
-                if key and key[0] in {"isbn", "work"} and key in self.match_keys:
-                    return True
-            if not self.title_keys and not self.match_keys:
-                return False
-
-        folded_exact_titles, folded_prefix_titles = _folded_split_title_keys_readonly(
-            title
-        )
-        author_keys, unknown_author_key = _folded_author_identity_state(
-            author, additional_authors
-        )
-        folded_exact = _author_title_keys_from_state(
-            folded_exact_titles,
-            author_keys,
-            unknown_author_key,
-            include_individual_contributors=True,
-        )
-        folded_prefix = (
-            _author_title_keys_from_state(
-                folded_prefix_titles,
-                author_keys,
-                unknown_author_key,
-                include_individual_contributors=False,
-            )
-            - folded_exact
-        )
-        if (folded_exact & self.match_keys) or (
-            folded_prefix & self.exact_match_keys
-        ):
+        if (cand_exact & self.match_keys) or (cand_prefix & self.exact_match_keys):
             return True
         if not self.title_keys:
             return False
+        title = _row_value(candidate, "title")
+        author = _row_value(candidate, "author")
+        additional_authors = _row_value(candidate, "additional_authors")
+        author_keys, unknown_author_key = _resolved_author_identity_state(
+            author, additional_authors
+        )
         if unknown_author_key is not None:
+            cand_exact_titles, cand_prefix_titles = _folded_split_title_keys_readonly(
+                title
+            )
             return bool(
-                (folded_exact_titles & self.title_keys)
-                or (folded_prefix_titles & self.exact_title_keys)
+                (cand_exact_titles & self.title_keys)
+                or (cand_prefix_titles & self.exact_title_keys)
             )
         if author_keys and self.unknown_author_title_keys:
+            cand_exact_titles, cand_prefix_titles = _folded_split_title_keys_readonly(
+                title
+            )
             return bool(
-                (folded_exact_titles & self.unknown_author_title_keys)
-                or (folded_prefix_titles & self.unknown_author_exact_title_keys)
+                (cand_exact_titles & self.unknown_author_title_keys)
+                or (
+                    cand_prefix_titles
+                    & self.unknown_author_exact_title_keys
+                )
             )
         return False
 
@@ -2725,12 +2588,14 @@ def book_identity_matches(
 
     if book_identity(left_title, left_author) == book_identity(right_title, right_author):
         return True
-    left_authors = book_author_identity_keys(left_author)
-    right_authors = book_author_identity_keys(right_author)
-    if not left_authors or not right_authors or not (left_authors & right_authors):
+    left_authors, _ = _resolved_author_identity_state(left_author)
+    if not left_authors:
         return False
-    left_exact, left_prefix = _split_title_match_keys(left_title)
-    right_exact, right_prefix = _split_title_match_keys(right_title)
+    right_authors, _ = _resolved_author_identity_state(right_author)
+    if not right_authors or not (left_authors & right_authors):
+        return False
+    left_exact, left_prefix = _folded_split_title_keys_readonly(left_title)
+    right_exact, right_prefix = _folded_split_title_keys_readonly(right_title)
     if left_exact & right_exact:
         return True
     if left_authors == right_authors:

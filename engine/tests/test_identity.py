@@ -3212,3 +3212,411 @@ def test_read_identity_index_suppresses_accented_mononym_and_role_tagged_reads_i
     assert digest_ids.isdisjoint(suppressed_ids)
     assert set(kept_ids).issubset(digest_ids)
 
+
+def test_unified_folded_role_filtered_matchers_across_all_identity_apis(database):
+    from afterword_engine import identity as identity_mod
+    from afterword_engine.database import connect
+    from afterword_engine.identity import (
+        AsymmetricIdentityLookup,
+        WorkIdentityIndex,
+        book_identity,
+        book_identity_match_keys,
+        book_identity_matches,
+        book_row_exact_and_prefix_match_keys,
+        book_rows_match_asymmetrically,
+        normalize_key,
+    )
+
+    # Ten representative Latin diacritic, stroke, ligature, and role-tagged edition pairs.
+    edition_pairs = [
+        (
+            {"title": "Les Misérables", "author": "Victor Hugo"},
+            {"title": "Les Miserables", "author": "Victor Hugo"},
+        ),
+        (
+            {"title": "Solaris", "author": "Stanisław Lem"},
+            {"title": "Solaris: A Novel", "author": "Stanislaw Lem"},
+        ),
+        (
+            {"title": "Blindness", "author": "Jose Saramago"},
+            {
+                "title": "Blindness",
+                "author": "José Saramago, Giovanni Pontiero (Translator)",
+            },
+        ),
+        (
+            {"title": "The Odyssey", "author": "Homer"},
+            {
+                "title": "The Odyssey",
+                "author": "Homer, Robert Fagles (Translator), Ian McKellen [Narrator]",
+            },
+        ),
+        (
+            {"title": "The Blue Fox", "author": "Sjón, Victoria Cribb (Translator)"},
+            {"title": "The Blue Fox", "author": "Sjon"},
+        ),
+        (
+            {
+                "title": "One Hundred Years of Solitude",
+                "author": "Gabriel García Márquez [Author], Edith Grossman [Translator]",
+            },
+            {
+                "title": "One Hundred Years of Solitude",
+                "author": "Gabriel Garcia Marquez",
+            },
+        ),
+        (
+            {"title": "The Snowman", "author": "Jo Nesbø"},
+            {"title": "The Snowman", "author": "Jo Nesbo"},
+        ),
+        (
+            {"title": "My Struggle", "author": "Karl Ove Knausgård"},
+            {"title": "My Struggle", "author": "Karl Ove Knausgard"},
+        ),
+        (
+            {"title": "Æon & Œuvre", "author": "Große Straße"},
+            {"title": "Aeon & Oeuvre", "author": "Grosse Strasse"},
+        ),
+        (
+            {
+                "title": "Crime and Punishment",
+                "author": "Fyodor Dostoevsky, Translated by Richard Pevear",
+            },
+            {"title": "Crime and Punishment", "author": "Fyodor Dostoevsky"},
+        ),
+        (
+            {"title": "The Sagas", "author": "Þórbergur Þórðarson"},
+            {"title": "The Sagas", "author": "Thorbergur Thordarson"},
+        ),
+    ]
+
+    with connect() as con:
+        for left, right in edition_pairs:
+            # WorkIdentityIndex (both directions)
+            assert WorkIdentityIndex.from_items([left]).matches(right), (left, right)
+            assert WorkIdentityIndex.from_items([right]).matches(left), (left, right)
+
+            # AsymmetricIdentityLookup (both directions)
+            left_lookup = AsymmetricIdentityLookup.from_rows([left])
+            right_lookup = AsymmetricIdentityLookup.from_rows([right])
+            assert left_lookup.matches(right), (left, right)
+            assert right_lookup.matches(left), (left, right)
+            assert left_lookup.matching_rows(right) == [left], (left, right)
+
+            # Pairwise asymmetric row matcher (both directions)
+            assert book_rows_match_asymmetrically(left, right), (left, right)
+            assert book_rows_match_asymmetrically(right, left), (left, right)
+
+            # book_identity_match_keys intersection
+            left_keys = book_identity_match_keys(left["title"], left["author"])
+            right_keys = book_identity_match_keys(right["title"], right["author"])
+            assert left_keys & right_keys, (left, right)
+
+            # Python and SQLite book_identity_matches (both directions)
+            assert book_identity_matches(
+                left["title"], left["author"], right["title"], right["author"]
+            ), (left, right)
+            assert book_identity_matches(
+                right["title"], right["author"], left["title"], left["author"]
+            ), (left, right)
+            sql_match = con.execute(
+                "SELECT book_identity_matches(?, ?, ?, ?)",
+                (left["title"], left["author"], right["title"], right["author"]),
+            ).fetchone()[0]
+            assert bool(sql_match), (left, right)
+
+            # ReadIdentityIndex (both direct and precomputed candidate_keys)
+            read_idx = ReadIdentityIndex.from_reads([left])
+            assert read_idx.matches(right), (left, right)
+            assert read_idx.matches(
+                right, candidate_keys=book_row_exact_and_prefix_match_keys(right)
+            ), (left, right)
+
+        # Fallback when a row contains ONLY excluded contributor roles.
+        fallback_rows = [
+            {"title": "Anonymous Classic", "author": "Emily Wilson (Translator)"},
+            {"title": "Anonymous Classic", "author": "Emily Wilson [Translator]"},
+            {"title": "Anonymous Classic", "author": "Translated by Emily Wilson"},
+            {"title": "Anonymous Classic", "author": "Emily Wilson - Translator"},
+        ]
+        base_fallback = fallback_rows[0]
+        for other in fallback_rows[1:]:
+            assert WorkIdentityIndex.from_items([base_fallback]).matches(other)
+            assert AsymmetricIdentityLookup.from_rows([base_fallback]).matches(other)
+            assert book_rows_match_asymmetrically(base_fallback, other)
+            assert book_identity_matches(
+                base_fallback["title"],
+                base_fallback["author"],
+                other["title"],
+                other["author"],
+            )
+
+        # Distinct works sharing only a non-author role contributor must NEVER collide.
+        excluded_roles = (
+            "Translator",
+            "Narrator",
+            "Editor",
+            "Illustrator",
+            "Introduction",
+            "Foreword",
+            "Afterword",
+        )
+        for role in excluded_roles:
+            row_a = {
+                "title": f"Shared Anthology {role}",
+                "author": f"Author Alpha, Shared Contributor ({role})",
+            }
+            row_b = {
+                "title": f"Shared Anthology {role}",
+                "author": f"Author Beta, Shared Contributor [{role}]",
+            }
+            assert not WorkIdentityIndex.from_items([row_a]).matches(row_b), role
+            assert not AsymmetricIdentityLookup.from_rows([row_a]).matches(row_b), role
+            assert not book_rows_match_asymmetrically(row_a, row_b), role
+            assert not book_identity_matches(
+                row_a["title"], row_a["author"], row_b["title"], row_b["author"]
+            ), role
+            assert not bool(
+                con.execute(
+                    "SELECT book_identity_matches(?, ?, ?, ?)",
+                    (row_a["title"], row_a["author"], row_b["title"], row_b["author"]),
+                ).fetchone()[0]
+            ), role
+
+        # Distinct subtitled series volumes continue to reject prefix-to-prefix matches.
+        sequel_pairs = [
+            (
+                {
+                    "title": "The Dark Tower: The Gunslinger",
+                    "author": "Stephen King",
+                },
+                {
+                    "title": "The Dark Tower: The Drawing of the Three",
+                    "author": "Stephen King",
+                },
+            ),
+            (
+                {
+                    "title": "Les Misérables: The First Chronicle",
+                    "author": "Victor Hugo",
+                },
+                {
+                    "title": "Les Miserables: The Second Chronicle",
+                    "author": "Victor Hugo",
+                },
+            ),
+        ]
+        for left_seq, right_seq in sequel_pairs:
+            assert not WorkIdentityIndex.from_items([left_seq]).matches(right_seq)
+            assert not AsymmetricIdentityLookup.from_rows([left_seq]).matches(right_seq)
+            assert not book_rows_match_asymmetrically(left_seq, right_seq)
+            assert not book_identity_matches(
+                left_seq["title"],
+                left_seq["author"],
+                right_seq["title"],
+                right_seq["author"],
+            )
+
+        # Non-Latin scripts remain intact across all matchers.
+        for non_latin in (
+            {"title": "Война и мир", "author": "Лев Толстой"},
+            {"title": "バトル・ロワイアル", "author": "高見広春"},
+        ):
+            assert WorkIdentityIndex.from_items([non_latin]).matches(non_latin)
+            assert AsymmetricIdentityLookup.from_rows([non_latin]).matches(non_latin)
+            assert book_identity_matches(
+                non_latin["title"],
+                non_latin["author"],
+                non_latin["title"],
+                non_latin["author"],
+            )
+
+    # Guardrails: book_identity and normalize_key remain untouched.
+    assert book_identity("Les Misérables", "Stanisław Lem") == "les misérables\x1fstanisław lem"
+    assert normalize_key("Les Misérables", "Stanisław Lem") == "les mis rables stanis aw lem"
+
+    # Pure-ASCII fast path reuses the bounded ASCII caches without invoking folded caches.
+    identity_mod._cached_book_author_identity_keys.cache_clear()
+    identity_mod._cached_split_title_match_keys.cache_clear()
+    identity_mod._cached_folded_author_identity_keys.cache_clear()
+    identity_mod._cached_folded_split_title_match_keys.cache_clear()
+
+    ascii_row = {"title": "Piranesi", "author": "Susanna Clarke"}
+    _ = book_row_exact_and_prefix_match_keys(ascii_row)
+    _ = book_row_exact_and_prefix_match_keys(ascii_row)
+    assert identity_mod._cached_book_author_identity_keys.cache_info().hits >= 1
+    assert identity_mod._cached_split_title_match_keys.cache_info().hits >= 1
+    assert identity_mod._cached_folded_author_identity_keys.cache_info().currsize == 0
+    assert identity_mod._cached_folded_split_title_match_keys.cache_info().currsize == 0
+
+
+def test_unified_folded_identity_suppresses_editions_in_discover_digest_decisions_and_shelves(
+    database,
+):
+    from afterword_engine import main as main_mod
+    from afterword_engine.database import connect
+    from afterword_engine.digest import _candidate_rows
+    from afterword_engine.identity import AsymmetricIdentityLookup, WorkIdentityIndex
+    from afterword_engine.quality import (
+        _DECISION_IDENTITY_CACHE,
+        active_decision_identity_index,
+    )
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM feedback")
+        con.execute("DELETE FROM goodreads_shelf_items")
+
+    # 1) Shortlisted accented edition should suppress plain-ASCII edition in Discover & Digest.
+    shortlisted_id = add_candidate("Les Misérables", "Victor Hugo", status="saved", score=95.0)
+    shortlisted_dupe_id = add_candidate(
+        "Les Miserables", "Victor Hugo", status="recommended", score=94.0
+    )
+
+    # 2) Dismissed (rejected) accented + role-tagged edition should suppress plain-ASCII edition.
+    dismissed_id = add_candidate(
+        "One Hundred Years of Solitude",
+        "Gabriel García Márquez [Author], Edith Grossman [Translator]",
+        status="rejected",
+        score=93.0,
+    )
+    dismissed_dupe_id = add_candidate(
+        "One Hundred Years of Solitude",
+        "Gabriel Garcia Marquez",
+        status="recommended",
+        score=92.0,
+    )
+
+    # 3) Deferred (maybe_later) accented edition should suppress plain-ASCII subtitled edition.
+    deferred_id = add_candidate("Solaris", "Stanisław Lem", status="maybe_later", score=91.0)
+    deferred_dupe_id = add_candidate(
+        "Solaris: A Novel", "Stanislaw Lem", status="recommended", score=90.0
+    )
+
+    # 4) Duplicate recommended editions differing by accent & translator role should dedupe to one.
+    dedupe_primary_id = add_candidate(
+        "Blindness",
+        "José Saramago, Giovanni Pontiero (Translator)",
+        status="recommended",
+        score=89.0,
+    )
+    dedupe_secondary_id = add_candidate(
+        "Blindness", "Jose Saramago", status="recommended", score=88.0
+    )
+
+    # 5) Unrelated work sharing only a translator must remain visible.
+    unrelated_id = add_candidate(
+        "The Story of the Stone",
+        "Cao Xueqin, Edith Grossman [Translator]",
+        status="recommended",
+        score=87.0,
+    )
+
+    all_cids = (
+        shortlisted_id,
+        shortlisted_dupe_id,
+        dismissed_id,
+        dismissed_dupe_id,
+        deferred_id,
+        deferred_dupe_id,
+        dedupe_primary_id,
+        dedupe_secondary_id,
+        unrelated_id,
+    )
+    with transaction() as con:
+        for cid in all_cids:
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.92 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action) VALUES(?, 'reject')",
+            (dismissed_id,),
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, additional_authors) "
+            "VALUES(?, 'goodreads_csv', ?, ?, ?)",
+            [
+                (
+                    "currently-reading",
+                    "The Snowman",
+                    "Jo Nesbø [Author]",
+                    "Don Bartlett [Translator]",
+                ),
+                (
+                    "did-not-finish",
+                    "Crime and Punishment",
+                    "Fyodor Dostoevsky, Translated by Richard Pevear",
+                    "",
+                ),
+            ],
+        )
+
+    main_mod._READ_IDENTITY_CACHE.clear()
+    _DECISION_IDENTITY_CACHE.clear()
+
+    # Decision suppression check (quality.active_decision_identity_index)
+    decision_idx = active_decision_identity_index()
+    assert decision_idx.matches(
+        {"title": "One Hundred Years of Solitude", "author": "Gabriel Garcia Marquez"}
+    )
+    assert decision_idx.matches({"title": "Solaris: A Novel", "author": "Stanislaw Lem"})
+    assert not decision_idx.matches(
+        {
+            "title": "The Story of the Stone",
+            "author": "Cao Xueqin, Edith Grossman [Translator]",
+        }
+    )
+
+    # Discover check (main.recommendation_list)
+    discover_ids = {item["id"] for item in recommendation_list(status="recommended", limit=50)}
+    assert shortlisted_dupe_id not in discover_ids
+    assert dismissed_dupe_id not in discover_ids
+    assert deferred_dupe_id not in discover_ids
+    assert len(discover_ids & {dedupe_primary_id, dedupe_secondary_id}) == 1
+    assert unrelated_id in discover_ids
+
+    # Weekly Digest check (digest._candidate_rows)
+    digest_ids = {
+        item["id"]
+        for item in _candidate_rows(
+            {"minimum_score": 80.0, "only_new": False, "maximum_books": 20},
+            include_seen=True,
+        )
+    }
+    assert shortlisted_dupe_id not in digest_ids
+    assert dismissed_dupe_id not in digest_ids
+    assert deferred_dupe_id not in digest_ids
+    assert len(digest_ids & {dedupe_primary_id, dedupe_secondary_id}) == 1
+    assert unrelated_id in digest_ids
+
+    # Active-shelf filtering check (database.py WorkIdentityIndex & scoring.py AsymmetricIdentityLookup)
+    with connect() as con:
+        shelf_rows = [
+            dict(row)
+            for row in con.execute(
+                "SELECT shelf, source, title, author, additional_authors, isbn, openlibrary_work_id "
+                "FROM goodreads_shelf_items WHERE shelf IN ('currently-reading', 'did-not-finish')"
+            ).fetchall()
+        ]
+    shelf_work_index = WorkIdentityIndex.from_items(shelf_rows)
+    shelf_asym_lookup = AsymmetricIdentityLookup.from_rows(shelf_rows)
+
+    for candidate in (
+        {"title": "The Snowman", "author": "Jo Nesbo"},
+        {"title": "Crime and Punishment", "author": "Fyodor Dostoevsky"},
+    ):
+        assert shelf_work_index.matches(candidate)
+        assert shelf_asym_lookup.matches(candidate)
+
+    # Unrelated book sharing only the translator on an active shelf must not match.
+    unrelated_translator_book = {
+        "title": "The Snowman",
+        "author": "Another Author, Don Bartlett (Translator)",
+    }
+    assert not shelf_work_index.matches(unrelated_translator_book)
+    assert not shelf_asym_lookup.matches(unrelated_translator_book)
+
+
