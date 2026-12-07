@@ -1,6 +1,5 @@
 import json
 import sqlite3
-import statistics
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -1200,7 +1199,7 @@ def test_five_thousand_events_equivalence_and_speedup():
 
     eager_samples = []
     deferred_samples = []
-    for _ in range(3):
+    for _ in range(5):
         start = time.perf_counter()
         _eager_reference_observations(events, now=NOW, interaction_vectors=vectors)
         eager_samples.append(time.perf_counter() - start)
@@ -1209,7 +1208,7 @@ def test_five_thousand_events_equivalence_and_speedup():
         _latest_observations(events, now=NOW, interaction_vectors=vectors)
         deferred_samples.append(time.perf_counter() - start)
 
-    assert statistics.median(deferred_samples) < statistics.median(eager_samples)
+    assert min(deferred_samples) < min(eager_samples)
 
     original_fn = ip._latest_observations
     ip._latest_observations = _eager_reference_observations
