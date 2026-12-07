@@ -496,5 +496,9 @@ describe('svelte-dom-test-harness Lucide subpath resolution and atomic bundle ca
 		expect(diskEdited.js).toContain('beta-v2');
 		expect(diskEdited.js).not.toContain('alpha-v1');
 		expect(bundleEvents).toEqual([false, true, true, false, false, false]);
+
+		// Deleting a resolved on-disk input invalidates the cached bundle instead of serving stale JS
+		rmSync(probeAbsPath, { force: true });
+		await expect(buildProbeBundle(worker2CacheDir, 'Hello', false)).rejects.toThrow();
 	});
 });

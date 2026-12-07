@@ -6,10 +6,9 @@ import {
 	readFileSync,
 	renameSync,
 	rmSync,
-	statSync,
 	writeFileSync,
 } from 'node:fs';
-import { dirname, join, posix, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import tailwindcss from '@tailwindcss/vite';
@@ -1087,16 +1086,17 @@ function isValidCachedBundleRecord(candidate: unknown): candidate is CachedBundl
 	return true;
 }
 
+function tryHashFileSha256(filePath: string): string | null {
+	try {
+		return sha256Hex(readFileSync(filePath));
+	} catch {
+		return null;
+	}
+}
+
 function bundleInputsStillMatch(inputs: ReadonlyArray<{ path: string; sha256: string }>): boolean {
 	for (const input of inputs) {
-		try {
-			if (!existsSync(input.path) || !statSync(input.path).isFile()) {
-				return false;
-			}
-			if (sha256Hex(readFileSync(input.path)) !== input.sha256) {
-				return false;
-			}
-		} catch {
+		if (tryHashFileSha256(input.path) !== input.sha256) {
 			return false;
 		}
 	}
@@ -1299,17 +1299,12 @@ export async function compileSvelteClientBundle(options: {
 			return null;
 		},
 		buildEnd() {
+			if (!canCacheAssembledBundle) return;
 			for (const moduleId of this.getModuleIds()) {
 				if (moduleId.startsWith('\0')) continue;
 				const cleanPath = stripModuleQuery(moduleId);
-				if (virtualMap.has(cleanPath)) continue;
-				try {
-					if (existsSync(cleanPath) && statSync(cleanPath).isFile()) {
-						resolvedDiskFiles.add(cleanPath);
-					}
-				} catch {
-					// Ignore transient virtual/synthetic identifiers.
-				}
+				if (!isAbsolute(cleanPath) || virtualMap.has(cleanPath)) continue;
+				resolvedDiskFiles.add(cleanPath);
 			}
 		},
 	};
@@ -1363,18 +1358,16 @@ export async function compileSvelteClientBundle(options: {
 
 	if (canCacheAssembledBundle) {
 		if (options.includeTailwindAndLayoutCss) {
-			for (const cssDep of [layoutCssPath, themeCalibrationCssPath]) {
-				if (existsSync(cssDep) && statSync(cssDep).isFile()) {
-					resolvedDiskFiles.add(cssDep);
-				}
+			resolvedDiskFiles.add(layoutCssPath);
+			resolvedDiskFiles.add(themeCalibrationCssPath);
+		}
+		const inputs: Array<{ path: string; sha256: string }> = [];
+		for (const filePath of Array.from(resolvedDiskFiles).sort()) {
+			const sha256 = tryHashFileSha256(filePath);
+			if (sha256 !== null) {
+				inputs.push({ path: filePath, sha256 });
 			}
 		}
-		const inputs = Array.from(resolvedDiskFiles)
-			.sort()
-			.map((filePath) => ({
-				path: filePath,
-				sha256: sha256Hex(readFileSync(filePath)),
-			}));
 		if (inputs.length > 0) {
 			const record: CachedBundleRecord = { js, css, inputs };
 			memoryBundleCache.set(memoryBundleKey, record);
