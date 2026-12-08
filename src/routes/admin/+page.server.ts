@@ -1,7 +1,7 @@
 import { fail, redirect } from '@sveltejs/kit';
 import type { Actions, PageServerLoad } from './$types';
 import { SESSION_COOKIE, sessionCookieOptions } from '#lib/server/cookies.js';
-import { parseEnrollError, type EnrollErrorCode } from '#lib/oidc-account-state.js';
+import { parseEnrollError } from '#lib/oidc-account-state.js';
 import { EngineError, engine, throwEngineUnavailable } from '#lib/server/engine.js';
 import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
 import { setCurrentSessionToken } from '#lib/server/request-context.js';
@@ -72,12 +72,6 @@ const failure = (
 		...(error instanceof EngineError && error.code ? { code: error.code } : {})
 	});
 };
-
-export type AdminEnrollErrorCode = EnrollErrorCode;
-
-function parseAdminEnrollError(raw: string | null): AdminEnrollErrorCode | false {
-	return parseEnrollError(raw);
-}
 
 export const load: PageServerLoad = async ({ locals, url }) => {
 	if (locals?.engineUnavailable) {
@@ -162,7 +156,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		enrollment_verified: enrollmentVerified,
 		recent_auth_verified: recentAuthVerified,
 		enrollConfirmed: url?.searchParams.get('enroll') === '1',
-		enrollError: parseAdminEnrollError(url?.searchParams.get('enroll_error') ?? null)
+		enrollError: parseEnrollError(url?.searchParams.get('enroll_error') ?? null)
 	};
 };
 

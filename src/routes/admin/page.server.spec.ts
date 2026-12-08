@@ -231,7 +231,81 @@ describe('admin page load and actions', () => {
 		} as never);
 		expect(loaded).toMatchObject({
 			current_user_id: 'admin-1',
-			password_enabled: true
+			password_enabled: true,
+			enrollConfirmed: false,
+			enrollError: false
+		});
+	});
+
+	it('parses enroll_error query parameters via the shared enrollment parser and detects enroll=1 confirmation', async () => {
+		const validCodes = [
+			'1',
+			'no_identity',
+			'mismatch',
+			'stale_auth',
+			'expired',
+			'rate_limited',
+			'callback_https',
+			'issuer_https',
+			'misconfigured',
+			'provider_error',
+			'unavailable'
+		] as const;
+
+		for (const code of validCodes) {
+			engine
+				.mockResolvedValueOnce({ accounts: [{ id: 'admin-1', username: 'owner' }] })
+				.mockResolvedValueOnce(null)
+				.mockResolvedValueOnce({ password_enabled: false });
+
+			const loaded = await load({
+				locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } },
+				url: new URL(`https://bookward.test/admin?enroll_error=${encodeURIComponent(code)}`)
+			} as never);
+			expect(loaded).toMatchObject({
+				enrollConfirmed: false,
+				enrollError: code
+			});
+		}
+
+		engine
+			.mockResolvedValueOnce({ accounts: [{ id: 'admin-1', username: 'owner' }] })
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce({ password_enabled: false });
+		const unknownError = await load({
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } },
+			url: new URL('https://bookward.test/admin?enroll_error=unexpected_code')
+		} as never);
+		expect(unknownError).toMatchObject({
+			enrollConfirmed: false,
+			enrollError: '1'
+		});
+
+		engine
+			.mockResolvedValueOnce({ accounts: [{ id: 'admin-1', username: 'owner' }] })
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce({ password_enabled: false });
+		const blankError = await load({
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } },
+			url: new URL('https://bookward.test/admin?enroll_error=%20%20')
+		} as never);
+		expect(blankError).toMatchObject({
+			enrollConfirmed: false,
+			enrollError: false
+		});
+
+		engine
+			.mockResolvedValueOnce({ accounts: [{ id: 'admin-1', username: 'owner' }] })
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce({ password_enabled: false, recent_auth_verified: true });
+		const confirmed = await load({
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } },
+			url: new URL('https://bookward.test/admin?enroll=1')
+		} as never);
+		expect(confirmed).toMatchObject({
+			enrollConfirmed: true,
+			enrollError: false,
+			recent_auth_verified: true
 		});
 	});
 

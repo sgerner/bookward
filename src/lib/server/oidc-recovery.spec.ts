@@ -38,6 +38,9 @@ describe('OIDC account state and recovery helpers', () => {
 		expect(
 			buildAccountOidcStartHref('enroll', 'alice-profile', { forcePasswordChange: false })
 		).toBe('/auth/oidc/start?intent=enroll&profile_id=alice-profile');
+		expect(buildAccountOidcStartHref('enroll', 'admin-profile', { next: '/admin' })).toBe(
+			'/auth/oidc/start?intent=enroll&profile_id=admin-profile&next=%2Fadmin'
+		);
 
 		expect(parseLinkError(null)).toBe(false);
 		expect(parseLinkError('conflict')).toBe('conflict');
@@ -51,6 +54,114 @@ describe('OIDC account state and recovery helpers', () => {
 		expect(resolveLinkAlert('conflict')?.message).toContain('already linked');
 		expect(resolveEnrollAlert(false)).toBeNull();
 		expect(resolveEnrollAlert('mismatch')?.message).toContain('not linked');
+	});
+
+	it('resolves all 11 enroll alert branches with exact per-surface messages and tones', () => {
+		expect(resolveEnrollAlert(false)).toBeNull();
+		expect(resolveEnrollAlert(undefined)).toBeNull();
+		expect(resolveEnrollAlert(false, 'admin')).toBeNull();
+		expect(resolveEnrollAlert(undefined, 'admin')).toBeNull();
+
+		const sharedCases = [
+			{
+				code: 'expired',
+				tone: 'error',
+				message:
+					'The single sign-on confirmation expired or could not be verified. Select Confirm with SSO to try again.'
+			},
+			{
+				code: 'rate_limited',
+				tone: 'warning',
+				message:
+					'Too many single sign-on attempts are in progress. Wait a moment before confirming again.'
+			},
+			{
+				code: 'callback_https',
+				tone: 'error',
+				message:
+					'The SSO callback URL must use HTTPS. Update AFTERWORD_PUBLIC_URL or set OIDC_REDIRECT_URI to an https:// URL before confirming with SSO.'
+			},
+			{
+				code: 'issuer_https',
+				tone: 'error',
+				message:
+					'The configured SSO issuer must use HTTPS. Update OIDC_ISSUER to an https:// URL before confirming with SSO.'
+			},
+			{
+				code: 'misconfigured',
+				tone: 'error',
+				message:
+					'Single sign-on is misconfigured on this server. Check your OIDC_* settings before confirming with SSO.'
+			},
+			{
+				code: 'provider_error',
+				tone: 'error',
+				message:
+					'The SSO provider returned an invalid discovery, token, or key response. Verify your OIDC_ISSUER and client credentials before confirming again.'
+			},
+			{
+				code: '1',
+				tone: 'error',
+				message:
+					'Single sign-on could not be confirmed. Complete a fresh sign-in with your connected SSO account and try again.'
+			}
+		] as const;
+
+		for (const { code, tone, message } of sharedCases) {
+			expect(resolveEnrollAlert(code)).toEqual({ tone, message });
+			expect(resolveEnrollAlert(code, 'account')).toEqual({ tone, message });
+			expect(resolveEnrollAlert(code, 'admin')).toEqual({ tone, message });
+		}
+
+		expect(resolveEnrollAlert(true)).toEqual({
+			tone: 'error',
+			message:
+				'Single sign-on could not be confirmed. Complete a fresh sign-in with your connected SSO account and try again.'
+		});
+		expect(resolveEnrollAlert(true, 'admin')).toEqual({
+			tone: 'error',
+			message:
+				'Single sign-on could not be confirmed. Complete a fresh sign-in with your connected SSO account and try again.'
+		});
+
+		const surfaceSpecificCases = [
+			{
+				code: 'mismatch',
+				tone: 'error',
+				account:
+					'That single sign-on identity is not linked to this account. Confirm using an SSO identity already connected below.',
+				admin:
+					'That single sign-on identity is not linked to this account. Confirm using your connected SSO account.'
+			},
+			{
+				code: 'no_identity',
+				tone: 'error',
+				account:
+					'Link a single sign-on identity to this account before confirming enrollment with SSO.',
+				admin: 'Link a single sign-on identity in Account settings before confirming with SSO.'
+			},
+			{
+				code: 'stale_auth',
+				tone: 'error',
+				account:
+					'The SSO provider did not confirm a fresh sign-in (missing or older authentication time). Sign in again at your provider when prompted.',
+				admin:
+					'The SSO provider did not confirm a fresh sign-in. Sign in again at your provider when prompted.'
+			},
+			{
+				code: 'unavailable',
+				tone: 'error',
+				account:
+					'Single sign-on confirmation is temporarily unavailable because the provider could not be reached or returned an invalid response. Try again shortly.',
+				admin: 'Single sign-on confirmation is temporarily unavailable. Try again shortly.'
+			}
+		] as const;
+
+		for (const { code, tone, account, admin } of surfaceSpecificCases) {
+			expect(resolveEnrollAlert(code)).toEqual({ tone, message: account });
+			expect(resolveEnrollAlert(code, 'account')).toEqual({ tone, message: account });
+			expect(resolveEnrollAlert(code, 'admin')).toEqual({ tone, message: admin });
+		}
 	});
 
 	it('resolves safe authenticated /login redirects while preventing /login self-redirect loops', () => {
