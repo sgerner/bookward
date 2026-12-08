@@ -6840,40 +6840,8 @@ def _match_candidates_by_read_id(
 
 
 def _non_quarantine_quality_identity_projection(connection) -> str:
-    available = {
-        str(col[1])
-        for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
-    }
-    ol_expr = (
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN COALESCE(q.openlibrary_work_id,'') ELSE '' END"
-        if "openlibrary_work_id" in available
-        else "''"
-    )
-    provider_id_expr = (
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN COALESCE(q.provider_id,'') ELSE '' END"
-        if "provider_id" in available
-        else "''"
-    )
-    verified_expr = (
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN COALESCE(q.isbn_verified,0) ELSE 0 END"
-        if "isbn_verified" in available
-        else "0"
-    )
-    version_expr = (
-        "COALESCE(q.audit_version,'')"
-        if "audit_version" in available
-        else "''"
-    )
-    return (
-        f"{ol_expr} AS quality_openlibrary_work_id,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
-        f"{provider_id_expr} AS quality_provider_id,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10,"
-        f"{verified_expr} AS quality_isbn_verified,"
-        "COALESCE(q.quality_status,'') AS quality_status,"
-        f"{version_expr} AS quality_audit_version"
+    return candidate_quality_identity_projection(
+        connection, exclude_quarantined=True
     )
 
 

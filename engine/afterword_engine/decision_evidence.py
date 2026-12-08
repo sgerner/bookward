@@ -56,6 +56,7 @@ from .evidence_archive import (
     validate_vector_artifacts,
     wrap_tracked as _wrap_tracked,
 )
+from .identity import candidate_quality_identity_projection
 from .run_metadata import is_discovery_exposure_item
 from .scoring import (
     TO_READ_SHELF_EXPLANATIONS,
@@ -135,7 +136,7 @@ POOL_FIELDS = (
     "isbn13", "isbn10", "catalog_confidence",
     "quality_score", "quality_status", "quality_work_id", "quality_openlibrary_work_id",
     "quality_provider", "quality_provider_id", "quality_isbn13", "quality_isbn10",
-    "quality_isbn_verified", "quality_audit_version", "score_batch_id",
+    "quality_isbn_verified", "quality_audit_version", "flags_json", "score_batch_id",
     "metadata_confidence", "release_date", "date_kind", "propensity",
     "first_publication_year", "publication_work_id", "publication_era",
     "fatigue_penalty",
@@ -2726,50 +2727,23 @@ def _iter_live_candidate_identities(connection, existing_tables: set[str], cols_
     c_isbn13_expr = "c.isbn13" if "isbn13" in cand_cols else "''"
     c_isbn10_expr = "c.isbn10" if "isbn10" in cand_cols else "''"
     explanation_expr = "c.explanation" if "explanation" in cand_cols else "'[]'"
-    if has_quality:
-        ol_expr = (
-            "q.openlibrary_work_id"
-            if "openlibrary_work_id" in quality_cols
-            else "''"
-        )
-        work_id_expr = "q.work_id" if "work_id" in quality_cols else "''"
-        provider_expr = "q.provider" if "provider" in quality_cols else "''"
-        provider_id_expr = "q.provider_id" if "provider_id" in quality_cols else "''"
-        q_isbn13_expr = "q.isbn13" if "isbn13" in quality_cols else "''"
-        q_isbn10_expr = "q.isbn10" if "isbn10" in quality_cols else "''"
-        verified_expr = (
-            "COALESCE(q.isbn_verified, 0)"
-            if "isbn_verified" in quality_cols
-            else "NULL"
-        )
-        status_expr = "q.quality_status" if "quality_status" in quality_cols else "NULL"
-        version_expr = "q.audit_version" if "audit_version" in quality_cols else "''"
-        join_clause = "LEFT JOIN candidate_quality q ON q.candidate_id=c.id"
-    else:
-        ol_expr = "''"
-        work_id_expr = "''"
-        provider_expr = "''"
-        provider_id_expr = "''"
-        q_isbn13_expr = "''"
-        q_isbn10_expr = "''"
-        verified_expr = "NULL"
-        status_expr = "NULL"
-        version_expr = "''"
-        join_clause = ""
+    quality_projection = candidate_quality_identity_projection(
+        available_columns=quality_cols,
+        has_quality_table=has_quality,
+        missing_verified_expr="NULL",
+        missing_status_expr="NULL",
+    )
+    join_clause = (
+        "LEFT JOIN candidate_quality q ON q.candidate_id=c.id"
+        if has_quality
+        else ""
+    )
     cand_cursor = connection.execute(
         f"SELECT c.id, c.title, c.author, {source_url_expr} AS source_url, "
         f"{score_batch_expr} AS score_batch_id, "
         f"{c_isbn13_expr} AS isbn13, {c_isbn10_expr} AS isbn10, "
         f"{explanation_expr} AS explanation, "
-        f"{ol_expr} AS quality_openlibrary_work_id, "
-        f"{work_id_expr} AS quality_work_id, "
-        f"{provider_expr} AS quality_provider, "
-        f"{provider_id_expr} AS quality_provider_id, "
-        f"{q_isbn13_expr} AS quality_isbn13, "
-        f"{q_isbn10_expr} AS quality_isbn10, "
-        f"{verified_expr} AS quality_isbn_verified, "
-        f"{status_expr} AS quality_status, "
-        f"{version_expr} AS quality_audit_version "
+        f"{quality_projection} "
         f"FROM candidates c {join_clause}"
     )
     col_names = [desc[0] for desc in cand_cursor.description]
