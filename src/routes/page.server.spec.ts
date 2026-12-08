@@ -5155,6 +5155,20 @@ describe("page actions", () => {
         type: "text/tab-separated-values",
         expected: "Imported 1 book from LibraryThing.",
       },
+      {
+        source: "hardcover_csv",
+        imported: 3,
+        filename: "hardcover.csv",
+        type: "text/csv",
+        expected: "Imported 3 books from Hardcover.",
+      },
+      {
+        source: "fable_csv",
+        imported: 2,
+        filename: "fable.csv",
+        type: "text/csv",
+        expected: "Imported 2 books from Fable.",
+      },
     ];
 
     for (const item of cases) {

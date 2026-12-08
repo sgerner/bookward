@@ -4444,9 +4444,8 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
 
     assert REVERSIBLE_OVERLAP_MIGRATION_VERSION in dict(MIGRATIONS)
-    assert MIGRATIONS[-1][0] >= REVERSIBLE_OVERLAP_MIGRATION_VERSION
+    assert MIGRATIONS[-1][0] >= GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION
     assert [version for version, _ in MIGRATIONS] == list(range(1, len(MIGRATIONS) + 1))
-    assert GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION == MIGRATIONS[-1][0]
     db_module._validate_migrations()
 
     for invalid_migrations in (

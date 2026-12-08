@@ -1203,14 +1203,16 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
     from afterword_engine import database as db_module
     from afterword_engine.database import (
         GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION,
+        HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION,
         MIGRATIONS,
         rows,
     )
     from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
 
     assert REVERSIBLE_OVERLAP_MIGRATION_VERSION <= len(MIGRATIONS)
+    assert GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION <= len(MIGRATIONS)
     assert (
-        GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION
+        HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION
         == MIGRATIONS[-1][0]
         == len(MIGRATIONS)
     )
