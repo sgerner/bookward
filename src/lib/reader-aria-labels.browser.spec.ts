@@ -844,7 +844,8 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 			'OPML or XML file',
 			'Source type for OPML import',
 			'Include genres for OPML import',
-			'Exclude genres for OPML import'
+			'Exclude genres for OPML import',
+			'Override embedded Bookward feed settings (paused state, source type, and genre filters) with the form defaults above.'
 		]);
 
 		// Even if all controls across Permanent, One-time, Pasted, and all 4 Import modes are pooled together,

@@ -138,20 +138,31 @@ export function mapOverviewSlicePayload(
   const tracked = options.trackDiscoverRun !== false;
   const rawRunId = tracked ? overview.recommendation_run_id?.trim() ?? "" : "";
   const books = (overview.recommendations ?? []).map((book) => {
+    const itemRunId =
+      (book as { recommendation_run_id?: string }).recommendation_run_id?.trim() ??
+      "";
+    const resolvedRunId =
+      book.status === "recommended"
+        ? tracked
+          ? itemRunId || rawRunId
+          : ""
+        : book.status === "saved" || book.status === "imported"
+          ? itemRunId
+          : "";
     const pageBook = toPageBook({
       ...book,
-      recommendation_run_id:
-        tracked && book.status === "recommended"
-          ? (book as { recommendation_run_id?: string }).recommendation_run_id?.trim() ||
-            rawRunId
-          : "",
+      recommendation_run_id: resolvedRunId,
     });
     return {
       ...pageBook,
       recommendation_run_id:
         pageBook.status === "recommended"
-          ? pageBook.recommendation_run_id.trim() || rawRunId
-          : "",
+          ? tracked
+            ? pageBook.recommendation_run_id.trim() || rawRunId
+            : ""
+          : pageBook.status === "saved" || pageBook.status === "imported"
+            ? pageBook.recommendation_run_id.trim()
+            : "",
     };
   });
   const hasEligibleExposure = books.some((book) => book.status === "recommended");

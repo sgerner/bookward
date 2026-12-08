@@ -20,13 +20,51 @@ from .read_dates import _parse_read_datetime, read_day as _read_day
 
 
 __all__ = [
+    "NEGATIVE_RATING_MAX",
+    "POSITIVE_RATING_MIN",
     "ReadProfile",
     "empty_read_profile",
+    "is_negative_rating",
+    "is_non_negative_rating",
+    "is_positive_rating",
     "is_usable_embedding_vector",
     "normalized_vector_matrix",
+    "parse_valid_read_rating",
     "prepare_read_profile",
     "rehydrate_read_profile_rows",
 ]
+
+POSITIVE_RATING_MIN = 3.5
+NEGATIVE_RATING_MAX = 2.5
+
+
+def parse_valid_read_rating(raw: Any) -> float | None:
+    """Return a finite rating in ``(0, 5]``, or ``None`` when invalid/unrated."""
+    if raw is None or isinstance(raw, (bool, np.bool_)):
+        return None
+    try:
+        rating_val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return rating_val if math.isfinite(rating_val) and 0.0 < rating_val <= 5.0 else None
+
+
+def is_positive_rating(raw: Any) -> bool:
+    """Return True when ``raw`` is a valid read rating in the positive tier (>= 3.5)."""
+    rating_val = parse_valid_read_rating(raw)
+    return rating_val is not None and rating_val >= POSITIVE_RATING_MIN
+
+
+def is_negative_rating(raw: Any) -> bool:
+    """Return True when ``raw`` is a valid read rating in the negative tier ((0, 2.5])."""
+    rating_val = parse_valid_read_rating(raw)
+    return rating_val is not None and 0.0 < rating_val <= NEGATIVE_RATING_MAX
+
+
+def is_non_negative_rating(raw: Any) -> bool:
+    """Return True when ``raw`` is a valid read rating above the negative tier (> 2.5)."""
+    rating_val = parse_valid_read_rating(raw)
+    return rating_val is not None and rating_val > NEGATIVE_RATING_MAX
 
 
 def normalized_vector_matrix(
@@ -159,13 +197,19 @@ class ReadProfile:
         rating_sum = float(rating_values.sum())
         read_ordinals = _freeze_array(self.read_ordinals[idx])
         positive_history_indices = _freeze_array(
-            np.flatnonzero(rating_values >= 3.5).astype(np.int64, copy=False)
+            np.flatnonzero(rating_values >= POSITIVE_RATING_MIN).astype(
+                np.int64, copy=False
+            )
         )
         negative_history_indices = _freeze_array(
-            np.flatnonzero((rating_values > 0) & (rating_values <= 2.5)).astype(np.int64, copy=False)
+            np.flatnonzero(
+                (rating_values > 0) & (rating_values <= NEGATIVE_RATING_MAX)
+            ).astype(np.int64, copy=False)
         )
         non_negative_history_indices = _freeze_array(
-            np.flatnonzero(rating_values > 2.5).astype(np.int64, copy=False)
+            np.flatnonzero(rating_values > NEGATIVE_RATING_MAX).astype(
+                np.int64, copy=False
+            )
         )
         pos_matrix = (
             _freeze_array(all_matrix[positive_history_indices])
@@ -330,14 +374,7 @@ def empty_read_profile(
 
 
 def _valid_read_rating(read: Mapping[str, Any]) -> float | None:
-    raw = read.get("rating")
-    if isinstance(raw, (bool, np.bool_)):
-        return None
-    try:
-        rating_val = float(raw or 0)
-    except (TypeError, ValueError):
-        return None
-    return rating_val if math.isfinite(rating_val) and 0 < rating_val <= 5 else None
+    return parse_valid_read_rating(read.get("rating"))
 
 
 def _duplicate_read_sort_key(
@@ -653,13 +690,19 @@ def prepare_read_profile(
         np.fromiter((entry[3] for entry in history), dtype=np.float64, count=size)
     )
     positive_history_indices = _freeze_array(
-        np.flatnonzero(rating_values >= 3.5).astype(np.int64, copy=False)
+        np.flatnonzero(rating_values >= POSITIVE_RATING_MIN).astype(
+            np.int64, copy=False
+        )
     )
     negative_history_indices = _freeze_array(
-        np.flatnonzero((rating_values > 0) & (rating_values <= 2.5)).astype(np.int64, copy=False)
+        np.flatnonzero(
+            (rating_values > 0) & (rating_values <= NEGATIVE_RATING_MAX)
+        ).astype(np.int64, copy=False)
     )
     non_negative_history_indices = _freeze_array(
-        np.flatnonzero(rating_values > 2.5).astype(np.int64, copy=False)
+        np.flatnonzero(rating_values > NEGATIVE_RATING_MAX).astype(
+            np.int64, copy=False
+        )
     )
     pos_matrix = (
         _freeze_array(all_matrix[positive_history_indices])

@@ -1,10 +1,10 @@
-FROM ghcr.io/astral-sh/uv:0.13.10-python3.12-trixie-slim@sha256:a3fdff607889036fef414975e3701d14a2b6734ffec10cbdd5ce60d2b6c8853a AS export
+FROM --platform=$BUILDPLATFORM ghcr.io/astral-sh/uv:0.13.10-python3.12-trixie-slim@sha256:a3fdff607889036fef414975e3701d14a2b6734ffec10cbdd5ce60d2b6c8853a AS export
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv export --locked --offline --no-dev --format requirements.txt --no-annotate --no-header --no-emit-project -o requirements.txt \
     && uv export --locked --offline --only-group build --format requirements.txt --no-annotate --no-header -o build-requirements.txt
 
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS build
+FROM --platform=$BUILDPLATFORM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS build
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY --from=export /app/build-requirements.txt ./

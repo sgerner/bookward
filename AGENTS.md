@@ -185,6 +185,7 @@ When modifying `engine/pyproject.toml`, `uv` tooling, or updating Python depende
 1. Keep `[build-system].requires` and `[dependency-groups].build` identical and version-pinned.
 2. Refresh `engine/uv.lock` with `uv lock --project engine`; CI syncs with `--locked` and fails if the manifest and lockfile drift.
 3. Keep the `0.13.10` `uv` pin aligned across `.github/workflows/ci.yml` (`astral-sh/setup-uv` with `require-checksums: true`, supplying `checksum` when the pinned `uv` release is newer than `setup-uv`'s bundled table) and `engine/Dockerfile`, and compatible with `[tool.uv]` `required-version` (`~=0.13.0`).
+4. Ensure every runtime and `build`-group package in `engine/uv.lock` provides compatible CPython 3.12 glibc `linux_aarch64` and `linux_x86_64` binary wheels with `sha256` hashes; `engine/tests/test_release_workflow.py` verifies this offline under `uv run --project engine pytest -q -n auto --dist worksteal engine/tests` both locally and in `.github/workflows/ci.yml`.
 
 ## Hygiene and security
 

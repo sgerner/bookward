@@ -5155,6 +5155,20 @@ describe("page actions", () => {
         type: "text/tab-separated-values",
         expected: "Imported 1 book from LibraryThing.",
       },
+      {
+        source: "hardcover_csv",
+        imported: 3,
+        filename: "hardcover.csv",
+        type: "text/csv",
+        expected: "Imported 3 books from Hardcover.",
+      },
+      {
+        source: "fable_csv",
+        imported: 2,
+        filename: "fable.csv",
+        type: "text/csv",
+        expected: "Imported 2 books from Fable.",
+      },
     ];
 
     for (const item of cases) {
@@ -6018,7 +6032,7 @@ describe("page actions", () => {
     };
     expect(savedOnlyLoad.recommendation_run_id).toBe("");
     expect(savedOnlyLoad.recommendations_has_more).toBe(false);
-    expect(savedOnlyLoad.books[0]?.recommendation_run_id).toBe("");
+    expect(savedOnlyLoad.books[0]?.recommendation_run_id).toBe("run-stale-bogus");
 
     activeOverview = {
       ...baseOverview,
@@ -8211,7 +8225,7 @@ describe("page actions", () => {
       {
         id: 102,
         status: "saved",
-        recommendation_run_id: "",
+        recommendation_run_id: "run-stale-saved",
       },
     ]);
 
@@ -8276,7 +8290,7 @@ describe("page actions", () => {
       {
         id: 102,
         status: "saved",
-        recommendation_run_id: "",
+        recommendation_run_id: "run-stale-saved",
       },
     ]);
   });
@@ -9309,6 +9323,68 @@ describe("page actions", () => {
     expect(failed429.data.message).toContain("HTTP 429: rate limit exceeded");
   });
 
+  it("tests Librarr connections via ?/testLibrar without mutating saved settings", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            checked: true,
+            media_type: "audiobook",
+            latency_ms: 23,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: "Librarr rejected the API key (HTTP 401).",
+          }),
+          { status: 401, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const okForm = new FormData();
+    okForm.set("url", "http://librarr:5050");
+    okForm.set("apiKey", "librarr-k1");
+    okForm.set("mediaType", "audiobook");
+    const ok = await actions.testLibrar!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: okForm,
+      }),
+    } as never);
+    expect(ok).toEqual({
+      message: "Librarr connection verified (audiobook · 23 ms).",
+    });
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "http://127.0.0.1:8000/api/settings/librarr/test",
+    );
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body)),
+    ).toEqual({
+      url: "http://librarr:5050",
+      api_key: "librarr-k1",
+      media_type: "audiobook",
+    });
+
+    const badForm = new FormData();
+    badForm.set("url", "http://librarr:5050");
+    badForm.set("apiKey", "wrong-k1");
+    badForm.set("mediaType", "audiobook");
+    const failed = (await actions.testLibrar!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: badForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(failed.status).toBe(401);
+    expect(failed.data.message).toContain("HTTP 401");
+  });
+
   it("reports singular and plural source error counts when a sync completes with errors", async () => {
     vi.useFakeTimers();
     const fetchMock = vi
@@ -9657,7 +9733,74 @@ describe("page actions", () => {
     });
   });
 
-  it("validates checkBook title-without-author with HTTP 400 and forwards ISBN-only and library_status", async () => {
+  it("validates searchBook empty query and returns catalog search results", async () => {
+    const requests: Array<{ url: string; method: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        requests.push({ url, method: init?.method ?? "GET" });
+        return new Response(
+          JSON.stringify({
+            query: "Dune",
+            results: [
+              {
+                title: "Dune",
+                author: "Frank Herbert",
+                description: "Set on Arrakis.",
+                cover_url: "https://covers.openlibrary.org/b/id/123456-M.jpg",
+                genres: ["science fiction"],
+                release_date: "1965-01-01",
+                date_kind: "year",
+                publish_year: 1965,
+                isbn13: "9780441172719",
+                isbn10: "",
+                provider: "openlibrary",
+                provider_id: "/works/OL893415W",
+                library_status: "read",
+                library_rating: 5,
+                candidate_id: 42,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+
+    const emptyForm = new FormData();
+    const emptyRes = (await actions.searchBook!({
+      request: new Request("http://localhost/?/searchBook", {
+        method: "POST",
+        body: emptyForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(emptyRes.status).toBe(400);
+    expect(requests).toHaveLength(0);
+
+    const queryForm = new FormData();
+    queryForm.set("q", "Dune");
+    const okRes = (await actions.searchBook!({
+      request: new Request("http://localhost/?/searchBook", {
+        method: "POST",
+        body: queryForm,
+      }),
+    } as never)) as {
+      message: string;
+      bookSearch: {
+        query: string;
+        results: Array<{ title: string; library_status?: string | null; candidate_id?: number | null }>;
+      };
+    };
+    expect(requests).toHaveLength(1);
+    expect(requests[0].url).toMatch(/\/api\/check-book\/search\?q=Dune&limit=5$/);
+    expect(okRes.bookSearch.query).toBe("Dune");
+    expect(okRes.bookSearch.results).toHaveLength(1);
+    expect(okRes.bookSearch.results[0].library_status).toBe("read");
+    expect(okRes.bookSearch.results[0].candidate_id).toBe(42);
+  });
+
+  it("validates checkBook title-without-author with HTTP 400 and forwards ISBN-only, candidate_id, and metadata", async () => {
     const requests: Array<{ url: string; method: string; body: unknown }> = [];
     vi.stubGlobal(
       "fetch",
@@ -9670,11 +9813,17 @@ describe("page actions", () => {
         });
         return new Response(
           JSON.stringify({
+            candidate_id: 77,
+            candidate_status: "checked",
             title: "Dune",
             author: "Frank Herbert",
             description: "Set on Arrakis.",
             cover_url: "",
             genres: ["science fiction"],
+            release_date: "1965-01-01",
+            date_kind: "year",
+            isbn13: "9780441172719",
+            isbn10: "",
             score: 48.0,
             verdict: "Mixed fit",
             explanation: ["Shares science fiction themes with your read history."],
@@ -9720,7 +9869,10 @@ describe("page actions", () => {
     } as never)) as {
       message: string;
       bookCheck: {
+        candidate_id: number;
         title: string;
+        release_date?: string | null;
+        isbn13?: string;
         library_status?: string | null;
         library_rating?: number | null;
       };
@@ -9731,7 +9883,10 @@ describe("page actions", () => {
       method: "POST",
       body: { title: "", author: "", isbn: "9780441172719" },
     });
+    expect(isbnRes.bookCheck.candidate_id).toBe(77);
     expect(isbnRes.bookCheck.title).toBe("Dune");
+    expect(isbnRes.bookCheck.release_date).toBe("1965-01-01");
+    expect(isbnRes.bookCheck.isbn13).toBe("9780441172719");
     expect(isbnRes.bookCheck.library_status).toBe("read");
     expect(isbnRes.bookCheck.library_rating).toBe(5);
   });
@@ -9955,5 +10110,416 @@ describe("page actions", () => {
     });
     expect(filterRes.job_id).toBe("job-score-1");
     expect(requests.some((req) => req.url.includes("/api/sources/preview"))).toBe(false);
+  });
+
+  it("forwards run_id from markRead FormData to the engine and omits it when blank", async () => {
+    const requests: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        requests.push({
+          url,
+          method: init?.method ?? "GET",
+          body: init?.body ? JSON.parse(String(init.body)) : {},
+        });
+        return new Response(
+          JSON.stringify({
+            id: 401,
+            read_id: 901,
+            status: "read",
+            rating: 5,
+            read_at: "2026-10-15",
+            read: {
+              id: 901,
+              title: "Orbital",
+              author: "Samantha Harvey",
+              rating: 5,
+              read_at: "2026-10-15",
+              genres: ["Literary Fiction"],
+              source: "bookward",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+
+    const withRunId = new FormData();
+    withRunId.set("id", "401");
+    withRunId.set("rating", "5");
+    withRunId.set("read_at", "2026-10-15");
+    withRunId.set("run_id", "run-rank-12");
+    await actions.markRead!({
+      request: new Request("http://localhost/?/markRead", {
+        method: "POST",
+        body: withRunId,
+      }),
+    } as never);
+
+    const withoutRunId = new FormData();
+    withoutRunId.set("id", "401");
+    withoutRunId.set("rating", "4");
+    withoutRunId.set("read_at", "2026-10-15");
+    withoutRunId.set("run_id", "   ");
+    await actions.markRead!({
+      request: new Request("http://localhost/?/markRead", {
+        method: "POST",
+        body: withoutRunId,
+      }),
+    } as never);
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0].url).toMatch(/\/api\/recommendations\/401\/read$/);
+    expect(requests[0].body).toEqual({
+      rating: 5,
+      read_at: "2026-10-15",
+      run_id: "run-rank-12",
+    });
+    expect(requests[1].body).toEqual({
+      rating: 4,
+      read_at: "2026-10-15",
+    });
+  });
+
+  it("passes track_impressions=false to /api/digest/review on SvelteKit data reloads and preserves shortlist run_id", async () => {
+    const calledUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        calledUrls.push(url);
+        if (url.includes("/api/digest/review")) {
+          return new Response(
+            JSON.stringify({
+              period: "2026-W40",
+              found: true,
+              recommendation_run_id: url.includes("track_impressions=false") ? "" : "run-digest-1",
+              ids: [301],
+              items: [
+                {
+                  id: 301,
+                  title: "Digest Pick",
+                  author: "Author",
+                  description: "Desc",
+                  cover_url: "",
+                  source_url: "https://books.example/301",
+                  release_date: "2026-10-01",
+                  date_kind: "day",
+                  genres: ["Sci-Fi"],
+                  score: 90,
+                  metadata_confidence: 0.9,
+                  explanation: ["Match"],
+                  status: "recommended",
+                  source_name: "Feed",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            counts: { reads: 1, candidates: 2, sources: 1 },
+            recommendation_run_id: "run-discover-latest",
+            recommendations: [
+              {
+                id: 101,
+                title: "Discover Pick",
+                author: "A",
+                description: "",
+                cover_url: "",
+                source_url: "",
+                release_date: "",
+                date_kind: "unknown",
+                genres: [],
+                score: 85,
+                metadata_confidence: 0.8,
+                explanation: [],
+                status: "recommended",
+                source_name: "Feed",
+              },
+              {
+                id: 102,
+                title: "Shortlist Pick",
+                author: "B",
+                description: "",
+                cover_url: "",
+                source_url: "",
+                release_date: "",
+                date_kind: "unknown",
+                genres: [],
+                score: 80,
+                metadata_confidence: 0.8,
+                explanation: [],
+                status: "saved",
+                recommendation_run_id: "run-original-save",
+                source_name: "Feed",
+              },
+            ],
+            history: [],
+            sources: [],
+            settings: {
+              embedding_backend: "local",
+              embedding_model: "hashing-768",
+              embedding_url: "",
+              embedding_api_key_set: false,
+              librarr_url: "",
+              librarr_api_key_set: false,
+              librarr_media_type: "audiobook",
+              digest: {},
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+
+    const initial = (await load({
+      url: new URL("http://afterword.test/?view=discover&digest_period=2026-W40"),
+      locals: { user: null },
+      isDataRequest: false,
+    } as never)) as {
+      books: Array<{ id: number; status: string; recommendation_run_id?: string }>;
+    };
+    expect(
+      calledUrls.some(
+        (u) =>
+          u.includes("/api/digest/review?period=2026-W40") &&
+          !u.includes("track_impressions=false"),
+      ),
+    ).toBe(true);
+    expect(initial.books.find((b) => b.id === 102)?.recommendation_run_id).toBe(
+      "run-original-save",
+    );
+
+    calledUrls.length = 0;
+    await load({
+      url: new URL("http://afterword.test/?view=discover&digest_period=2026-W40"),
+      locals: { user: null },
+      isDataRequest: true,
+    } as never);
+    expect(
+      calledUrls.some(
+        (u) =>
+          u.includes("/api/digest/review?period=2026-W40") &&
+          u.includes("track_impressions=false"),
+      ),
+    ).toBe(true);
+
+    calledUrls.length = 0;
+    await load({
+      url: new URL("http://afterword.test/?digest=1&digest_period=2026-W40"),
+      locals: { user: null },
+      isDataRequest: false,
+      request: new Request(
+        "http://afterword.test/?digest=1&digest_period=2026-W40&x-sveltekit-invalidated=1",
+      ),
+    } as never);
+    expect(
+      calledUrls.some(
+        (u) =>
+          u.includes("/api/digest/review?period=2026-W40") &&
+          u.includes("track_impressions=false"),
+      ),
+    ).toBe(true);
+  });
+
+  it("returns job_id, delta.sourceUpsert, and pastedSourceImport from pasteSource", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          id: 42,
+          imported: 2,
+          job_id: "11111111-2222-3333-4444-555555555555",
+          source: {
+            id: 42,
+            name: "NYT Notable Books 2026",
+            url: "pasted://abc123",
+            enabled: 1,
+            kind: "pasted",
+            is_default: 0,
+            is_custom: false,
+            lifecycle: "one_time",
+            filters: { include_genres: [], exclude_genres: [] },
+            last_status: "ok:2",
+            last_scanned_at: "2026-12-07T18:00:00Z",
+            last_attempted_at: "2026-12-07T18:00:00Z",
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const form = new FormData();
+    form.set("name", "NYT Notable Books 2026");
+    form.set("text", "1. The Fifth Season by N. K. Jemisin\n2. James — Percival Everett");
+
+    const res = await actions.pasteSource!({
+      request: new Request("http://afterword.test/?/pasteSource", {
+        method: "POST",
+        body: form,
+      }),
+    } as never);
+
+    expect(res).toEqual({
+      message: "Imported 2 books from NYT Notable Books 2026.",
+      job_id: "11111111-2222-3333-4444-555555555555",
+      delta: {
+        sourceUpsert: {
+          id: 42,
+          name: "NYT Notable Books 2026",
+          label: "NYT Notable Books 2026",
+          url: "pasted://abc123",
+          enabled: 1,
+          kind: "pasted",
+          is_default: 0,
+          is_custom: false,
+          lifecycle: "one_time",
+          filters: { include_genres: [], exclude_genres: [] },
+          last_status: "ok:2",
+          last_scanned_at: "2026-12-07T18:00:00Z",
+          last_attempted_at: "2026-12-07T18:00:00Z",
+        },
+      },
+      pastedSourceImport: {
+        id: 42,
+        name: "NYT Notable Books 2026",
+        imported: 2,
+        skipped: 0,
+        skipReasons: [],
+      },
+    });
+  });
+
+  it("forwards overrideMetadata on OPML import and omits scan notice when only paused feeds are added", async () => {
+    let capturedOverride: FormDataEntryValue | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/sources/opml") && init?.method === "POST") {
+          const form = init.body as FormData;
+          capturedOverride = form.get("override_metadata");
+          return new Response(
+            JSON.stringify({
+              imported: 2,
+              imported_paused: 2,
+              reactivated: 0,
+              duplicates: 0,
+              skipped: 0,
+              skip_reasons: [],
+              job_id: null,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ detail: "Unexpected" }), { status: 404 });
+      }),
+    );
+
+    const xml =
+      '<opml version="2.0"><body><outline xmlUrl="https://paused.example/rss.xml"/></body></opml>';
+    const form = new FormData();
+    form.set("file", new File([xml], "paused.opml", { type: "application/xml" }));
+    form.set("overrideMetadata", "1");
+
+    const res = await actions.importOpml!({
+      request: new Request("http://afterword.test", { method: "POST", body: form }),
+    } as never);
+
+    expect(capturedOverride).toBe("true");
+    expect(res).toEqual({
+      message: "Added 2 permanent sources (2 paused).",
+      reloadWorkspace: true,
+      opmlImport: {
+        imported: 2,
+        importedPaused: 2,
+        duplicates: 0,
+        skipped: 0,
+        skipReasons: [],
+      },
+    });
+  });
+
+  it("executes bulkToggleSources in one request and returns sourceUpserts, sourceToggles, and reloadWorkspace when pausing demotes recommendations", async () => {
+    let sentBody: unknown = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/sources/bulk-toggle") && init?.method === "PUT") {
+          sentBody = JSON.parse(String(init.body));
+          return new Response(
+            JSON.stringify({
+              enabled: 0,
+              updated_ids: [11, 12],
+              updated_count: 2,
+              unchanged_count: 0,
+              demoted_candidates: 3,
+              affected_recommended: 3,
+              purged_demo: 0,
+              job_id: null,
+              sources: [
+                {
+                  id: 11,
+                  name: "Feed One",
+                  url: "https://one.example/rss",
+                  enabled: 0,
+                  kind: "web",
+                  is_default: 0,
+                  is_custom: true,
+                  lifecycle: "permanent",
+                  filters: { include_genres: [], exclude_genres: [] },
+                  last_status: "error:timeout",
+                  last_scanned_at: null,
+                  last_attempted_at: null,
+                },
+                {
+                  id: 12,
+                  name: "Feed Two",
+                  url: "https://two.example/rss",
+                  enabled: 0,
+                  kind: "web",
+                  is_default: 0,
+                  is_custom: true,
+                  lifecycle: "permanent",
+                  filters: { include_genres: [], exclude_genres: [] },
+                  last_status: "error:timeout",
+                  last_scanned_at: null,
+                  last_attempted_at: null,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ detail: "Unexpected" }), { status: 404 });
+      }),
+    );
+
+    const form = new FormData();
+    form.set("enabled", "0");
+    form.set("sourceIds", "11,12,11");
+
+    const res = (await actions.bulkToggleSources!({
+      request: new Request("http://afterword.test", { method: "POST", body: form }),
+    } as never)) as {
+      message: string;
+      reloadWorkspace?: boolean;
+      bulkSourceToggle?: { enabled: boolean; updatedCount: number };
+      delta?: {
+        sourceUpserts?: Array<{ id: number; enabled: number }>;
+        sourceToggles?: Array<{ id: number; enabled: number }>;
+      };
+    };
+
+    expect(sentBody).toEqual({ source_ids: [11, 12], enabled: false });
+    expect(res.message).toBe("Paused 2 sources.");
+    expect(res.reloadWorkspace).toBe(true);
+    expect(res.bulkSourceToggle).toEqual({ enabled: false, updatedCount: 2 });
+    expect(res.delta?.sourceUpserts?.map((s) => s.id)).toEqual([11, 12]);
+    expect(res.delta?.sourceToggles?.map((t) => t.id)).toEqual([11, 12]);
   });
 });

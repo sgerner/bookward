@@ -238,7 +238,12 @@ describe('login page loader', () => {
 	it('omits Secure on HTTP setup and login session cookies and sets Secure on HTTPS', async () => {
 		engine.mockResolvedValue({ session_token: 'admin-session', max_age: 86400 });
 		const httpCookies = { set: vi.fn() };
-		const body = new URLSearchParams({ username: 'admin', password: makeLongInput() });
+		const setupCred = makeLongInput();
+		const body = new URLSearchParams({
+			username: 'admin',
+			password: setupCred,
+			confirm_password: setupCred
+		});
 
 		await expect(
 			actions.setup({
@@ -432,6 +437,7 @@ describe('login page actions', () => {
 		const rejectedBody = new FormData();
 		rejectedBody.set('username', 'admin');
 		rejectedBody.set('password', rejectedCandidate);
+		rejectedBody.set('confirm_password', rejectedCandidate);
 		const rejectedResult = await actions.setup!({
 			request: new Request('https://bookward.test/login', { method: 'POST', body: rejectedBody }),
 			cookies: { set: vi.fn() },
@@ -454,6 +460,7 @@ describe('login page actions', () => {
 		const engineBody = new FormData();
 		engineBody.set('username', 'admin');
 		engineBody.set('password', lockedSetupCandidate);
+		engineBody.set('confirm_password', lockedSetupCandidate);
 		const engineResult = await actions.setup!({
 			request: new Request('https://bookward.test/login', { method: 'POST', body: engineBody }),
 			cookies: { set: vi.fn() },
@@ -484,6 +491,7 @@ describe('login page actions', () => {
 		const mismatchSetupBody = new FormData();
 		mismatchSetupBody.set('username', 'admin');
 		mismatchSetupBody.set('password', mismatchSetupCandidate);
+		mismatchSetupBody.set('confirm_password', mismatchSetupCandidate);
 		const mismatchSetupResult = await actions.setup!({
 			request: new Request('https://bookward.test/login?/setup', {
 				method: 'POST',
@@ -537,6 +545,7 @@ describe('login page actions', () => {
 		const setupForm = new FormData();
 		setupForm.set('username', 'admin');
 		setupForm.set('password', setupCandidate);
+		setupForm.set('confirm_password', setupCandidate);
 		const setupHeaders = vi.fn();
 		engine.mockRejectedValueOnce(new EngineError(busyMessage, 503, 1));
 
@@ -618,6 +627,7 @@ describe('login page actions', () => {
 		overlongForm.set('username', 'admin');
 		overlongForm.set('display_name', 'x'.repeat(161));
 		overlongForm.set('password', candidate);
+		overlongForm.set('confirm_password', candidate);
 
 		const overlongResult = await actions.setup!({
 			request: new Request('https://bookward.test/login?/setup', {
@@ -643,6 +653,7 @@ describe('login page actions', () => {
 		controlForm.set('username', 'admin');
 		controlForm.set('display_name', 'Bad\x07Name');
 		controlForm.set('password', candidate);
+		controlForm.set('confirm_password', candidate);
 		const controlResult = await actions.setup!({
 			request: new Request('https://bookward.test/login?/setup', {
 				method: 'POST',
@@ -666,6 +677,7 @@ describe('login page actions', () => {
 		validForm.set('username', '  owner  ');
 		validForm.set('display_name', '  Library Steward  ');
 		validForm.set('password', candidate);
+		validForm.set('confirm_password', candidate);
 		await expect(
 			actions.setup!({
 				request: new Request('https://bookward.test/login?/setup', {
@@ -684,5 +696,36 @@ describe('login page actions', () => {
 				password: candidate
 			})
 		});
+	});
+
+	it('rejects mismatched or missing confirm_password during first-time setup without echoing passwords', async () => {
+		const first = makeLongInput();
+		const second = makeLongInput();
+		const form = new FormData();
+		form.set('username', 'owner');
+		form.set('password', first);
+		form.set('confirm_password', second);
+
+		const result = await actions.setup!({
+			request: new Request('https://bookward.test/login?/setup', { method: 'POST', body: form }),
+			cookies: { set: vi.fn() },
+			url: new URL('https://bookward.test/login')
+		} as never);
+
+		expect(result).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'setup',
+				error: true,
+				message: 'Passwords do not match.',
+				fieldErrors: {
+					confirm_password: 'Passwords do not match.'
+				},
+				values: { username: 'owner' }
+			}
+		});
+		expect(engine).not.toHaveBeenCalled();
+		assertNoPasswordEcho(result, first);
+		assertNoPasswordEcho(result, second);
 	});
 });

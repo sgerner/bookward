@@ -1810,3 +1810,263 @@ async def validate_google_books_api_key(
             "warning": "Google Books returned an unexpected verification response; key saved.",
         }
     return {"status": "verified", "warning": ""}
+
+
+def _extract_publish_year(release_date: str | None, fallback_year: object = None) -> int | None:
+    max_year = _max_work_publication_year()
+    if release_date:
+        match = re.match(r"^(\d{4})", str(release_date).strip())
+        if match:
+            year = int(match.group(1))
+            if _MIN_WORK_PUBLICATION_YEAR <= year <= max_year:
+                return year
+    if isinstance(fallback_year, int) and _MIN_WORK_PUBLICATION_YEAR <= fallback_year <= max_year:
+        return fallback_year
+    if isinstance(fallback_year, str) and fallback_year.strip().isdigit():
+        year = int(fallback_year.strip())
+        if _MIN_WORK_PUBLICATION_YEAR <= year <= max_year:
+            return year
+    return None
+
+
+def _normalized_openlibrary_work_id(raw_key: object) -> str:
+    text = str(raw_key or "").strip()
+    if not text:
+        return ""
+    match = re.search(r"(OL\d+W)", text, re.IGNORECASE)
+    return match.group(1).upper() if match else ""
+
+
+async def _search_open_library_matches(
+    query: str,
+    *,
+    isbn_query: str,
+    limit: int,
+    client: httpx.AsyncClient,
+) -> list[dict[str, object]]:
+    params: dict[str, object] = {
+        ("isbn" if isbn_query else "q"): isbn_query or query[:300],
+        "limit": max(limit, 8),
+        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13",
+    }
+    try:
+        response = await _openlibrary_request(client, OPEN_LIBRARY_SEARCH, params=params)
+        if response.is_error:
+            return []
+        payload = response.json()
+    except Exception:
+        return []
+    docs = payload.get("docs", []) if isinstance(payload, dict) else []
+    if not isinstance(docs, list):
+        return []
+    results: list[dict[str, object]] = []
+    for doc in docs:
+        if not isinstance(doc, dict):
+            continue
+        catalog_title = _clean_metadata_text(doc.get("title"), 300)
+        if not catalog_title:
+            continue
+        returned_isbns = [doc.get("isbn13"), doc.get("isbn")]
+        if isbn_query:
+            evidence, _verified = _isbn_identifier_evidence(isbn_query, returned_isbns)
+            if evidence == "mismatch":
+                continue
+        isbn13, isbn10 = isbn_parts(doc.get("isbn13"), doc.get("isbn"))
+        if isbn_query and not isbn13 and not isbn10:
+            isbn13, isbn10 = isbn_parts(isbn_query)
+        catalog_author = _author_display(doc.get("author_name")) or "Unknown author"
+        release_date, date_kind, _source_field = _openlibrary_publication_date(doc)
+        synopsis = _clean_metadata_text(doc.get("description"))
+        opening_sentence = _clean_metadata_text(doc.get("first_sentence"), 1500)
+        description = synopsis or opening_sentence
+        provider_id = str(doc.get("key") or "").strip()
+        results.append({
+            "title": catalog_title,
+            "author": catalog_author,
+            "description": description,
+            "cover_url": cover_url_from_open_library(doc.get("cover_i")),
+            "genres": _catalog_genres(doc.get("subject"), limit=METADATA_GENRE_LIMIT),
+            "release_date": release_date or None,
+            "date_kind": date_kind or "unknown",
+            "publish_year": _extract_publish_year(release_date, doc.get("first_publish_year")),
+            "isbn13": isbn13,
+            "isbn10": isbn10,
+            "provider": "openlibrary",
+            "provider_id": provider_id,
+            "openlibrary_work_id": _normalized_openlibrary_work_id(provider_id),
+        })
+    return results
+
+
+async def _search_google_books_matches(
+    query: str,
+    *,
+    isbn_query: str,
+    limit: int,
+    client: httpx.AsyncClient,
+    google_books_api_key: str = "",
+) -> list[dict[str, object]]:
+    params: dict[str, object] = {
+        "q": f"isbn:{isbn_query}" if isbn_query else query[:300],
+        "maxResults": max(limit, 8),
+    }
+    if google_books_api_key:
+        params["key"] = google_books_api_key
+    try:
+        response = await stream_response_async(
+            client,
+            "GET",
+            GOOGLE_BOOKS_SEARCH,
+            params=params,
+            max_bytes=settings.source_max_bytes,
+            allowed_content_types=JSON_CONTENT_TYPES,
+            allow_missing_content_type=True,
+            raise_for_status=False,
+            content_type_error="Google Books returned an unsupported content type",
+            size_error="Google Books response is too large",
+        )
+        if response.is_error:
+            return []
+        payload = response.json()
+    except Exception:
+        return []
+    items = payload.get("items", []) if isinstance(payload, dict) else []
+    if not isinstance(items, list):
+        return []
+    results: list[dict[str, object]] = []
+    for item in items:
+        info = item.get("volumeInfo", {}) if isinstance(item, dict) else {}
+        if not isinstance(info, dict):
+            continue
+        catalog_title = _clean_metadata_text(info.get("title"), 300)
+        if not catalog_title:
+            continue
+        identifiers = [
+            value.get("identifier")
+            for value in info.get("industryIdentifiers", [])
+            if isinstance(value, dict) and value.get("type") in {"ISBN_10", "ISBN_13"}
+        ]
+        if isbn_query:
+            evidence, _verified = _isbn_identifier_evidence(isbn_query, identifiers)
+            if evidence == "mismatch":
+                continue
+        isbn13, isbn10 = isbn_parts(*identifiers)
+        if isbn_query and not isbn13 and not isbn10:
+            isbn13, isbn10 = isbn_parts(isbn_query)
+        catalog_author = _author_display(info.get("authors")) or "Unknown author"
+        release_date, date_kind = _publication_date(info.get("publishedDate"))
+        results.append({
+            "title": catalog_title,
+            "author": catalog_author,
+            "description": _clean_metadata_text(info.get("description")),
+            "cover_url": _google_cover_url(info.get("imageLinks")),
+            "genres": _catalog_genres(info.get("categories"), limit=METADATA_GENRE_LIMIT),
+            "release_date": release_date or None,
+            "date_kind": date_kind or "unknown",
+            "publish_year": _extract_publish_year(release_date),
+            "isbn13": isbn13,
+            "isbn10": isbn10,
+            "provider": "google_books",
+            "provider_id": str(item.get("id") or "").strip(),
+            "openlibrary_work_id": "",
+        })
+    return results
+
+
+def _merge_catalog_match(target: dict[str, object], incoming: dict[str, object]) -> None:
+    if not target.get("cover_url") and incoming.get("cover_url"):
+        target["cover_url"] = incoming["cover_url"]
+    if len(str(incoming.get("description") or "")) > len(str(target.get("description") or "")):
+        target["description"] = incoming["description"]
+    if not target.get("genres") and incoming.get("genres"):
+        target["genres"] = list(incoming["genres"])  # type: ignore[arg-type]
+    if not target.get("release_date") and incoming.get("release_date"):
+        target["release_date"] = incoming["release_date"]
+        target["date_kind"] = incoming.get("date_kind") or "unknown"
+    if target.get("publish_year") is None and incoming.get("publish_year") is not None:
+        target["publish_year"] = incoming["publish_year"]
+    if not target.get("isbn13") and incoming.get("isbn13"):
+        target["isbn13"] = incoming["isbn13"]
+    if not target.get("isbn10") and incoming.get("isbn10"):
+        target["isbn10"] = incoming["isbn10"]
+    if not target.get("openlibrary_work_id") and incoming.get("openlibrary_work_id"):
+        target["openlibrary_work_id"] = incoming["openlibrary_work_id"]
+    if target.get("author") == "Unknown author" and incoming.get("author") not in ("", "Unknown author"):
+        target["author"] = incoming["author"]
+
+
+async def search_catalog_books(
+    query: str,
+    *,
+    limit: int = 5,
+    client: httpx.AsyncClient | None = None,
+    google_books_api_key: str = "",
+) -> list[dict[str, object]]:
+    """Search Open Library and Google Books and return up to ``limit`` normalized matches."""
+    cleaned_query = " ".join(str(query or "").split()).strip()
+    if not cleaned_query:
+        return []
+    bounded_limit = max(1, min(int(limit), 10))
+    isbn13_q, isbn10_q = isbn_parts(cleaned_query)
+    isbn_query = isbn13_q or isbn10_q
+
+    async def _run(active_client: httpx.AsyncClient) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        ol_matches, gb_matches = await asyncio.gather(
+            _search_open_library_matches(
+                cleaned_query,
+                isbn_query=isbn_query,
+                limit=bounded_limit,
+                client=active_client,
+            ),
+            _search_google_books_matches(
+                cleaned_query,
+                isbn_query=isbn_query,
+                limit=bounded_limit,
+                client=active_client,
+                google_books_api_key=google_books_api_key,
+            ),
+        )
+        return ol_matches, gb_matches
+
+    if client is None:
+        async with metadata_client() as owned_client:
+            ol_matches, gb_matches = await _run(owned_client)
+    else:
+        ol_matches, gb_matches = await _run(client)
+
+    deduped: list[dict[str, object]] = []
+    by_isbn: dict[str, dict[str, object]] = {}
+    by_title_author: dict[tuple[str, str], dict[str, object]] = {}
+
+    for match in [*ol_matches, *gb_matches]:
+        m_isbn13 = str(match.get("isbn13") or "")
+        m_isbn10 = str(match.get("isbn10") or "")
+        title_key = _normalized_title(str(match.get("title") or ""))
+        author_raw = str(match.get("author") or "")
+        author_key = "" if _is_unknown_cover_author(author_raw) else " ".join(author_raw.casefold().split())
+        ta_key = (title_key, author_key)
+
+        existing = (
+            (by_isbn.get(m_isbn13) if m_isbn13 else None)
+            or (by_isbn.get(m_isbn10) if m_isbn10 else None)
+            or (by_title_author.get(ta_key) if title_key else None)
+        )
+        if existing is not None:
+            _merge_catalog_match(existing, match)
+            if m_isbn13:
+                by_isbn.setdefault(m_isbn13, existing)
+            if m_isbn10:
+                by_isbn.setdefault(m_isbn10, existing)
+            continue
+
+        entry = dict(match)
+        deduped.append(entry)
+        if m_isbn13:
+            by_isbn[m_isbn13] = entry
+        if m_isbn10:
+            by_isbn[m_isbn10] = entry
+        if title_key:
+            by_title_author[ta_key] = entry
+
+    return deduped[:bounded_limit]
+

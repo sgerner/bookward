@@ -18,8 +18,11 @@ export type ParsedPermissions =
 export interface WorkflowJob {
   name?: string;
   uses?: string;
+  needs?: string[];
+  runsOn?: string;
   timeoutMinutes?: string;
   permissions?: ParsedPermissions;
+  outputs?: Record<string, string>;
   steps: WorkflowStep[];
   rawBody: string;
 }
@@ -321,6 +324,102 @@ export function parseJobSteps(jobBody: string): WorkflowStep[] {
   return steps;
 }
 
+function parseStringSequenceBlock(
+  lines: string[],
+  startIndex: number,
+  parentIndent: number,
+  rawScalar: string,
+): [string[], number] {
+  const scalar = unquoteYamlScalar(rawScalar);
+  if (scalar.length > 0) {
+    if (scalar === "[]") {
+      return [[], startIndex - 1];
+    }
+    if (scalar.startsWith("[") && scalar.endsWith("]")) {
+      const items = scalar
+        .slice(1, -1)
+        .split(",")
+        .map((entry) => unquoteYamlScalar(entry))
+        .filter(Boolean);
+      return [items, startIndex - 1];
+    }
+    return [[scalar], startIndex - 1];
+  }
+
+  const items: string[] = [];
+  let idx = startIndex;
+  while (idx < lines.length) {
+    const candidate = lines[idx];
+    const trimmed = stripYamlInlineComment(candidate);
+    if (!trimmed) {
+      idx += 1;
+      continue;
+    }
+    const indent = /^(\s*)/.exec(candidate)?.[1].length ?? 0;
+    if (indent <= parentIndent) {
+      break;
+    }
+    const itemMatch = /^-\s+(.*)$/.exec(trimmed);
+    if (itemMatch) {
+      const item = unquoteYamlScalar(itemMatch[1]);
+      if (item) items.push(item);
+    }
+    idx += 1;
+  }
+  return [items, idx - 1];
+}
+
+function parseKeyValueMapBlock(
+  lines: string[],
+  startIndex: number,
+  parentIndent: number,
+  rawScalar: string,
+): [Record<string, string>, number] {
+  const scalar = unquoteYamlScalar(rawScalar);
+  if (scalar.length > 0) {
+    if (scalar === "{}") {
+      return [{}, startIndex - 1];
+    }
+    if (scalar.startsWith("{") && scalar.endsWith("}")) {
+      const entries: Record<string, string> = {};
+      for (const entry of scalar.slice(1, -1).split(",")) {
+        const trimmed = entry.trim();
+        if (!trimmed) continue;
+        const colonIdx = trimmed.indexOf(":");
+        if (colonIdx === -1) continue;
+        const key = trimmed.slice(0, colonIdx).trim();
+        const val = unquoteYamlScalar(trimmed.slice(colonIdx + 1));
+        if (key) entries[key] = val;
+      }
+      return [entries, startIndex - 1];
+    }
+    return [{}, startIndex - 1];
+  }
+
+  const entries: Record<string, string> = {};
+  let idx = startIndex;
+  while (idx < lines.length) {
+    const candidate = lines[idx];
+    const trimmed = stripYamlInlineComment(candidate);
+    if (!trimmed) {
+      idx += 1;
+      continue;
+    }
+    const indent = /^(\s*)/.exec(candidate)?.[1].length ?? 0;
+    if (indent <= parentIndent) {
+      break;
+    }
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx !== -1) {
+      const key = trimmed.slice(0, colonIdx).trim();
+      const val = unquoteYamlScalar(trimmed.slice(colonIdx + 1));
+      if (key) entries[key] = val;
+    }
+    idx += 1;
+  }
+  return [entries, idx - 1];
+}
+
 export function parseJobConfig(jobBody: string): WorkflowJob {
   const lines = jobBody.split(/\r?\n/);
   const job: WorkflowJob = {
@@ -360,11 +459,21 @@ export function parseJobConfig(jobBody: string): WorkflowJob {
       job.name = unquoteYamlScalar(rawVal);
     } else if (key === "uses") {
       job.uses = unquoteYamlScalar(rawVal);
+    } else if (key === "needs") {
+      const [needs, nextIdx] = parseStringSequenceBlock(lines, i + 1, 4, rawVal);
+      job.needs = needs;
+      i = nextIdx;
+    } else if (key === "runs-on") {
+      job.runsOn = unquoteYamlScalar(rawVal);
     } else if (key === "timeout-minutes") {
       job.timeoutMinutes = unquoteYamlScalar(rawVal);
     } else if (key === "permissions") {
       const [perms, nextIdx] = parsePermissionsBlock(lines, i + 1, 4, rawVal);
       job.permissions = perms;
+      i = nextIdx;
+    } else if (key === "outputs") {
+      const [outputs, nextIdx] = parseKeyValueMapBlock(lines, i + 1, 4, rawVal);
+      job.outputs = outputs;
       i = nextIdx;
     }
   }

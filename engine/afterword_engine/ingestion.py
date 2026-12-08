@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import NamedTuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
 import feedparser
@@ -40,7 +40,6 @@ from .covers import (
     resolve_book_metadata,
     resolve_openlibrary_work_metadata,
     safe_cover_url,
-    wait_for_openlibrary_request_slot,
 )
 from .database import (
     DEFAULT_SOURCE_URLS,
@@ -92,7 +91,9 @@ from .read_dates import read_day, read_recency_key
 from . import security as _security_module
 from .security import (
     BLOCKED_HOSTS,
+    pinned_stream_async,
     redact_url,
+    resolve_pinned_target_async,
     resolve_public_target,
     sanitize_pinned_error_message,
     validate_public_url,
@@ -1916,12 +1917,6 @@ def _parse_generic_single_headings(soup, source_url, feed_url="", max_items=None
     return items
 
 
-def _parse_editorial_html(content, source_url):
-    """Parse single-heading editorial book lists."""
-
-    soup = BeautifulSoup(content, "html.parser")
-    return _parse_generic_single_headings(soup, source_url)
-
 def metadata_url(value, fallback=""):
     for candidate in (value, fallback):
         try:
@@ -1934,7 +1929,7 @@ def metadata_url(value, fallback=""):
 
 SUPPORTED_IMPORT_FORMATS_ERROR = (
     "CSV or TSV must match Goodreads, The StoryGraph, BookWyrm, Calibre, "
-    "Open Library, OpenReads, or LibraryThing export format"
+    "Open Library, OpenReads, LibraryThing, Hardcover, or Fable export format"
 )
 STORYGRAPH_IDENTIFYING_HEADERS = frozenset(
     {"read status", "isbn/uid", "star rating", "last date read", "dates read"}
@@ -2017,14 +2012,46 @@ OPENREADS_IDENTIFYING_HEADERS = frozenset(
         "start_date_0",
     }
 )
-GOODREADS_IDENTIFYING_HEADERS = frozenset(
+GOODREADS_EXCLUSIVE_HEADERS = frozenset(
     {
         "exclusive shelf",
         "my rating",
         "author l-f",
-        "bookshelves",
         "bookshelves with positions",
         "additional authors",
+        "date read",
+        "date_read",
+        "book id",
+        "isbn13",
+        "average rating",
+        "number of pages",
+        "original publication year",
+        "read count",
+        "owned copies",
+        "my review",
+    }
+)
+GOODREADS_IDENTIFYING_HEADERS = GOODREADS_EXCLUSIVE_HEADERS | frozenset({"bookshelves"})
+HARDCOVER_IDENTIFYING_HEADERS = frozenset(
+    {
+        "hardcover id",
+        "hardcover_id",
+        "date finished",
+        "date_finished",
+        "date started",
+        "date_started",
+        "isbn 13",
+        "isbn 10",
+        "reading format",
+        "reading_format",
+    }
+)
+FABLE_IDENTIFYING_HEADERS = frozenset(
+    {
+        "date_finished",
+        "date_started",
+        "num_pages",
+        "date_published",
     }
 )
 CALIBRE_EXCLUSIVE_HEADERS = frozenset(
@@ -2090,6 +2117,8 @@ SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
     "librarything_tsv": frozenset(
         {"collections", "collection", "tags", "to read", "currently reading", "wishlist"}
     ),
+    "hardcover_csv": frozenset({"status", "read status", "shelf"}),
+    "fable_csv": frozenset({"bookshelves"}),
 }
 _COMPLETED_STATUS_VALUES = frozenset(
     {
@@ -2232,17 +2261,44 @@ def _detect_csv_source(fieldnames) -> str:
         return "storygraph_csv"
     if has_author_col and (headers & OPENLIBRARY_IDENTIFYING_HEADERS):
         return "openlibrary_csv"
-    if has_author_col and (
-        (headers & OPENREADS_IDENTIFYING_HEADERS)
-        or ("status" in headers and "author" in headers and not (headers & GOODREADS_IDENTIFYING_HEADERS))
+    if (
+        has_author_col
+        and not (headers & GOODREADS_EXCLUSIVE_HEADERS)
+        and (
+            (
+                "bookshelves" in headers
+                and (headers & (FABLE_IDENTIFYING_HEADERS | {"rating", "isbn", "review"}))
+            )
+            or (
+                (headers & {"num_pages", "date_published"})
+                and (headers & {"date_finished", "date_started"})
+            )
+        )
     ):
+        return "fable_csv"
+    if (
+        has_author_col
+        and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
+        and (
+            (headers & HARDCOVER_IDENTIFYING_HEADERS)
+            or ("status" in headers and ("date added" in headers or "date_added" in headers))
+        )
+    ):
+        return "hardcover_csv"
+    if has_author_col and (headers & OPENREADS_IDENTIFYING_HEADERS):
         return "openreads_csv"
     if "authors" in headers and (
-        (headers & CALIBRE_IDENTIFYING_HEADERS)
+        (headers & CALIBRE_EXCLUSIVE_HEADERS)
+        or (headers & {"pubdate", "identifiers", "formats"})
         or any(header.startswith("#") for header in headers)
+        or (
+            "rating" in headers
+            and "isbn" in headers
+            and headers <= ({"title", "authors", "id"} | CALIBRE_IDENTIFYING_HEADERS)
+        )
     ):
         return "calibre_csv"
-    if "author" in headers:
+    if "author" in headers and (headers & GOODREADS_EXCLUSIVE_HEADERS):
         return "goodreads_csv"
     raise ValueError(SUPPORTED_IMPORT_FORMATS_ERROR)
 
@@ -2509,10 +2565,6 @@ def _storygraph_authors(authors_value, contributors_value=None) -> tuple[str, st
     return primary, ", ".join(secondary)[:500]
 
 
-def _storygraph_primary_author(value) -> str:
-    return _storygraph_authors(value)[0]
-
-
 def _storygraph_isbn(value) -> str | None:
     cleaned = str(value or "").strip().strip('="').strip()
     if not cleaned or not _STORYGRAPH_ISBN_CANDIDATE_RE.fullmatch(cleaned):
@@ -2650,24 +2702,6 @@ def _is_abandoned_goodreads_shelf(shelf: str) -> bool:
         return True
     normalized = " ".join(tokens)
     return any(phrase in normalized for phrase in _GOODREADS_ABANDONED_SHELF_PHRASES)
-
-
-def _extract_csv_openlibrary_work_id(row_map: dict[str, str]) -> str:
-    for key in ("work id", "work_id", "openlibrary_key", "olid"):
-        raw = row_map.get(key, "")
-        if not raw:
-            continue
-        direct = book_openlibrary_work_id({"openlibrary_work_id": raw})
-        if direct:
-            return direct
-        for token in re.split(r"[,;|]+", raw):
-            cleaned = token.strip().strip("=\"[]'").strip()
-            if not cleaned:
-                continue
-            normalized = book_openlibrary_work_id({"openlibrary_work_id": cleaned})
-            if normalized:
-                return normalized
-    return ""
 
 
 def _csv_read_work_key(title: str, author: str) -> tuple[str, ...]:
@@ -3328,6 +3362,59 @@ def import_csv(
                     )
                 else:
                     shelf = "skip"
+            elif source == "hardcover_csv":
+                author, additional_authors = _split_author_contributors(
+                    _first_present(row_map, "authors", "author")
+                )
+                isbn = _extract_canonical_isbn(
+                    row_map.get("isbn 13"),
+                    row_map.get("isbn_13"),
+                    row_map.get("isbn13"),
+                    row_map.get("isbn 10"),
+                    row_map.get("isbn_10"),
+                    row_map.get("isbn10"),
+                    row_map.get("isbn"),
+                )
+                rating_raw = row_map.get("rating", "")
+                read_at = _latest_read_date(
+                    row_map.get("date finished"),
+                    row_map.get("date_finished"),
+                    row_map.get("date read"),
+                    row_map.get("date_read"),
+                    row_map.get("last date read"),
+                )
+                added_at = _latest_read_date(
+                    row_map.get("date added"),
+                    row_map.get("date_added"),
+                    row_map.get("date started"),
+                    row_map.get("date_started"),
+                )
+                shelf = _classify_exclusive_shelf(
+                    _first_present(row_map, "status", "read status", "shelf")
+                )
+            elif source == "fable_csv":
+                author, additional_authors = _split_author_contributors(
+                    _first_present(row_map, "author", "authors")
+                )
+                isbn = _extract_canonical_isbn(
+                    row_map.get("isbn"),
+                    row_map.get("isbn_13"),
+                    row_map.get("isbn13"),
+                    row_map.get("isbn_10"),
+                    row_map.get("isbn10"),
+                )
+                rating_raw = row_map.get("rating", "")
+                read_at = _latest_read_date(
+                    row_map.get("date_finished"),
+                    row_map.get("date finished"),
+                )
+                added_at = _latest_read_date(
+                    row_map.get("date_started"),
+                    row_map.get("date started"),
+                    row_map.get("date_added"),
+                    row_map.get("date added"),
+                )
+                shelf = _classify_exclusive_shelf(row_map.get("bookshelves", ""))
             else:
                 author = row_map.get("author", "")[:300]
                 additional_authors = _first_present(
@@ -3368,11 +3455,8 @@ def import_csv(
                     )
                 )
                 continue
-            is_custom_goodreads_shelf = False
-            if shelf and shelf != "read":
-                if shelf == "skip":
-                    continue
-                is_custom_goodreads_shelf = source == "goodreads_csv"
+            if shelf == "skip":
+                continue
             rating = (
                 pre_parsed_rating
                 if has_pre_parsed_rating
@@ -3540,39 +3624,14 @@ async def _wait_for_source_commit_gate() -> None:
 
 @asynccontextmanager
 async def _request_pinned(client, method, url, *, params=None, allow_http=False):
-    _, address, hostname = resolve_public_target(url, allow_http=allow_http)
-    original = httpx.URL(url)
-    pinned = original.copy_with(host=address)
-    default_port = 443 if original.scheme == "https" else 80
-    host_header = hostname if original.port in (None, default_port) else f"{hostname}:{original.port}"
-    unpinned_url = client.build_request(method, original, params=params).url
-    public_request = client.build_request(method, redact_url(unpinned_url))
-    request = client.build_request(
+    target = await resolve_pinned_target_async(url, allow_http=allow_http)
+    async with pinned_stream_async(
+        client,
         method,
-        pinned,
+        target,
         params=params,
-        headers={"Host": host_header},
-        extensions={"sni_hostname": hostname},
-    )
-    response = None
-    try:
-        response = await client.send(request, stream=True)
-        response.request = public_request
+    ) as (response, _active_address):
         yield response
-    except httpx.RequestError as exc:
-        sanitized = sanitize_pinned_error_message(
-            exc,
-            address=address,
-            hostname=hostname,
-        )
-        try:
-            rewritten = type(exc)(sanitized, request=public_request)
-        except TypeError:
-            rewritten = httpx.RequestError(sanitized, request=public_request)
-        raise rewritten from None
-    finally:
-        if response is not None:
-            await response.aclose()
 
 
 async def _request_openlibrary_json(
@@ -5746,6 +5805,10 @@ def _validate_public_source_url(url: str) -> str:
     return validator(url)
 
 
+async def _validate_public_source_url_async(url: str) -> str:
+    return await asyncio.to_thread(_validate_public_source_url, url)
+
+
 def _has_inline_nyt_api_key(url: str) -> bool:
     try:
         parsed = urlparse(url)
@@ -5858,7 +5921,7 @@ async def _discover_best_html_feed(
             if _has_inline_nyt_api_key(candidate_url):
                 continue
             try:
-                _validate_public_source_url(candidate_url)
+                await _validate_public_source_url_async(candidate_url)
             except ValueError:
                 continue
             fetched_feeds += 1
@@ -7560,11 +7623,6 @@ def _generic_metadata_from_line(value):
     return "", ""
 
 
-def _generic_author_from_line(value):
-    author, _ = _generic_metadata_from_line(value)
-    return author
-
-
 def _parse_generic_heading_pairs(soup, source_url, feed_url="", max_items=None):
     item_limit = settings.source_max_items if max_items is None else max_items
     items = []
@@ -8260,11 +8318,6 @@ def _resolve_xml_entry_title_and_author(
             if names:
                 byline = ", ".join(dict.fromkeys(names))[:300]
     return cleaned_title, (byline or "Unknown author"), None, bool(raw_book_title)
-
-
-def _xml_entry_title_and_author(entry, source_url: str) -> tuple[str, str]:
-    title, author, _, _ = _resolve_xml_entry_title_and_author(entry, source_url)
-    return title, author
 
 
 def _parse_xml_feed_items(entries, source_url: str, *, feed_link: str = ""):
@@ -9525,12 +9578,6 @@ def _normalize_stored_candidate_subject_ids() -> set[int]:
     return updated_ids
 
 
-def normalize_stored_candidate_subjects() -> int:
-    """Clean legacy source tags and keep stored subjects normalized."""
-
-    return len(_normalize_stored_candidate_subject_ids())
-
-
 def _normalize_stored_candidate_catalog_date_ids() -> set[int]:
     candidates = rows(
         "SELECT id,release_date,date_kind FROM candidates "
@@ -9562,12 +9609,6 @@ def _normalize_stored_candidate_catalog_date_ids() -> set[int]:
                 updates,
             )
     return updated_ids
-
-
-def normalize_stored_candidate_catalog_dates() -> int:
-    """Canonicalize legacy catalog dates without inventing field provenance."""
-
-    return len(_normalize_stored_candidate_catalog_date_ids())
 
 
 def _persist_metadata_field_provenance(
@@ -9648,13 +9689,6 @@ def _candidate_metadata_retry_status(item: dict) -> str:
     if has_google_credential_error:
         return "google_books_error"
     return ""
-
-
-def _candidate_metadata_failure_is_transient(item: dict) -> bool:
-    return _candidate_metadata_retry_status(item) in {
-        "transient",
-        "google_books_transient",
-    }
 
 
 def _is_apple_candidate_url(value) -> bool:
@@ -10162,12 +10196,23 @@ def _scan_item_due_for_enrichment(
     return checked_at <= reference_now - timedelta(days=max(1, int(retry_days)))
 
 
+def _source_kind_priority(kind: object) -> int:
+    normalized = str(kind or "web").strip().lower()
+    if normalized in {"web", "builtin"}:
+        return 2
+    if normalized == "pasted":
+        return 1
+    if normalized == "association":
+        return 0
+    return 1
+
+
 def _source_priority_tuple(source_row: Mapping[str, object] | sqlite3.Row) -> tuple[int, int, float, int]:
     enabled = 1 if int(source_row["enabled"] if source_row["enabled"] is not None else 1) else 0
-    non_assoc = 1 if str(source_row["kind"] or "web") != "association" else 0
+    kind_rank = _source_kind_priority(source_row["kind"])
     raw_weight = source_row["weight"]
     weight = 1.0 if raw_weight is None else float(raw_weight)
-    return (enabled, non_assoc, weight, -int(source_row["id"]))
+    return (enabled, kind_rank, weight, -int(source_row["id"]))
 
 
 def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: str | None = None):
@@ -10184,7 +10229,7 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
         else:
             source_priority_cache[source_id_int] = (
                 1 if bool(source.get("enabled", 1)) else 0,
-                1 if str(source.get("kind", "web") or "web") != "association" else 0,
+                _source_kind_priority(source.get("kind", "web")),
                 1.0 if source.get("weight") is None else float(source.get("weight")),
                 -source_id_int,
             )
@@ -10202,9 +10247,14 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
         source_priority_cache[sid] = prio
         return prio
 
+    default_source_url = (
+        ""
+        if str(source["url"] or "").startswith("pasted://")
+        else source["url"]
+    )
     for item in batch_items:
         key = normalize_key(item["title"], item.get("author", "Unknown author"))
-        incoming_source_url = str(item.get("source_url", source["url"]) or "")
+        incoming_source_url = str(item.get("source_url", default_source_url) or "")
         existing = con.execute(
             "SELECT id,source_id,source_url,isbn13,isbn10,description,cover_url,release_date,date_kind,genres "
             "FROM candidates WHERE normalized_key=?",
@@ -10374,7 +10424,13 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(normalized_key) DO UPDATE SET
             description=CASE WHEN ?=1 THEN excluded.description ELSE description END,
             cover_url=CASE WHEN ?=1 THEN excluded.cover_url ELSE cover_url END,
-            source_url=CASE WHEN length(source_url)>0 THEN source_url ELSE excluded.source_url END,
+            source_url=CASE
+                WHEN (excluded.source_url LIKE 'https://%' OR excluded.source_url LIKE 'http://%')
+                     AND (length(source_url)=0 OR source_url LIKE 'pasted://%')
+                THEN excluded.source_url
+                WHEN length(source_url)>0 THEN source_url
+                ELSE excluded.source_url
+            END,
             release_date=CASE WHEN ?=1 THEN excluded.release_date ELSE release_date END,
             date_kind=CASE WHEN ?=1 THEN excluded.date_kind ELSE date_kind END,
             genres=CASE WHEN excluded.genres!='[]' THEN excluded.genres ELSE genres END,
@@ -11307,10 +11363,54 @@ def _strip_pasted_line_prefix(line: str) -> str:
     return s
 
 
+_PASTED_AUTHOR_ABBREVIATIONS = frozenset(
+    {
+        "jr",
+        "sr",
+        "dr",
+        "mr",
+        "mrs",
+        "ms",
+        "st",
+        "ste",
+        "prof",
+        "rev",
+        "gen",
+        "col",
+        "lt",
+        "sgt",
+        "capt",
+        "hon",
+        "phd",
+        "md",
+        "esq",
+        "mt",
+    }
+)
+
+
+def _find_author_sentence_period(part: str, limit: int) -> int:
+    idx = part.find(".", 1, limit)
+    while idx != -1:
+        start = idx
+        while start > 0 and part[start - 1].isalpha():
+            start -= 1
+        token = part[start:idx]
+        after = part[idx + 1] if idx + 1 < len(part) else ""
+        is_single_initial = len(token) == 1
+        is_abbreviation = token.lower() in _PASTED_AUTHOR_ABBREVIATIONS
+        is_mid_token = bool(after and not after.isspace())
+        if not is_single_initial and not is_abbreviation and not is_mid_token:
+            return idx
+        idx = part.find(".", idx + 1, limit)
+    return -1
+
+
 def _split_author_and_rest(raw_author_part: str) -> tuple[str, str]:
     part = raw_author_part.strip()
-    dot_idx = part.find(".")
     paren_idx = part.find("(")
+    dot_limit = paren_idx if paren_idx > 0 else len(part)
+    dot_idx = _find_author_sentence_period(part, dot_limit)
     cut_positions = [pos for pos in (dot_idx, paren_idx) if pos > 0]
     if cut_positions:
         cut = min(cut_positions)

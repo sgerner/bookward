@@ -208,6 +208,36 @@ describe('account page server', () => {
 		assertNoPasswordEcho(result, shortCandidate);
 	});
 
+	it('rejects mismatched confirm_password on changePassword without calling engine or echoing passwords', async () => {
+		const currentCandidate = makeLongInput();
+		const nextCandidate = makeLongInput();
+		const mismatchCandidate = makeLongInput();
+		const body = new FormData();
+		body.set('current_password', currentCandidate);
+		body.set('new_password', nextCandidate);
+		body.set('confirm_password', mismatchCandidate);
+
+		const result = await actions.changePassword!({
+			request: new Request('https://bookward.test/account', { method: 'POST', body }),
+			cookies: { set: vi.fn() },
+			url: new URL('https://bookward.test/account')
+		} as never);
+
+		expect(result).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'changePassword',
+				error: true,
+				fieldErrors: {
+					confirm_password: 'Passwords do not match.'
+				}
+			}
+		});
+		assertNoPasswordEcho(result, currentCandidate, nextCandidate);
+		assertNoPasswordEcho(result, mismatchCandidate);
+		expect(engine).not.toHaveBeenCalled();
+	});
+
 	it('maps engine current-password rejection to current_password fieldErrors and never echoes passwords', async () => {
 		engine.mockRejectedValueOnce(new EngineError('Current password is incorrect.', 401));
 		const currentCandidate = makeLongInput();
@@ -215,6 +245,7 @@ describe('account page server', () => {
 		const body = new FormData();
 		body.set('current_password', currentCandidate);
 		body.set('new_password', nextCandidate);
+		body.set('confirm_password', nextCandidate);
 		const result = await actions.changePassword!({
 			request: new Request('https://bookward.test/account', { method: 'POST', body }),
 			cookies: { set: vi.fn() },
@@ -298,6 +329,7 @@ describe('account page server', () => {
 		const form = new FormData();
 		form.set('current_password', currentCandidate);
 		form.set('new_password', nextCandidate);
+		form.set('confirm_password', nextCandidate);
 
 		await withSessionToken('old-session', async () => {
 			await expect(
@@ -338,6 +370,7 @@ describe('account page server', () => {
 		const form = new FormData();
 		form.set('current_password', currentCandidate);
 		form.set('new_password', nextCandidate);
+		form.set('confirm_password', nextCandidate);
 
 		const result = await actions.changePassword({
 			request: new Request('https://bookward.test/account?/changePassword', {
@@ -372,7 +405,8 @@ describe('account page server', () => {
 		const newCandidate = makeLongInput();
 		const form = new URLSearchParams({
 			current_password: oldCandidate,
-			new_password: newCandidate
+			new_password: newCandidate,
+			confirm_password: newCandidate
 		});
 
 		await actions.changePassword!({
@@ -538,7 +572,8 @@ describe('account page server', () => {
 				headers: { 'content-type': 'application/x-www-form-urlencoded' },
 				body: new URLSearchParams({
 					current_password: currentCandidate,
-					new_password: updatedCandidate
+					new_password: updatedCandidate,
+					confirm_password: updatedCandidate
 				})
 			}),
 			cookies,
@@ -588,7 +623,10 @@ describe('account page server', () => {
 			request: new Request('https://bookward.test/account?/changePassword', {
 				method: 'POST',
 				headers: { 'content-type': 'application/x-www-form-urlencoded' },
-				body: new URLSearchParams({ new_password: enrolledCandidate })
+				body: new URLSearchParams({
+					new_password: enrolledCandidate,
+					confirm_password: enrolledCandidate
+				})
 			}),
 			cookies,
 			url: new URL('https://bookward.test/account?/changePassword'),
@@ -608,7 +646,11 @@ describe('account page server', () => {
 			request: new Request('https://bookward.test/account?/changePassword', {
 				method: 'POST',
 				headers: { 'content-type': 'application/x-www-form-urlencoded' },
-				body: new URLSearchParams({ username: 'oidc:custom', new_password: enrolledCandidate })
+				body: new URLSearchParams({
+					username: 'oidc:custom',
+					new_password: enrolledCandidate,
+					confirm_password: enrolledCandidate
+				})
 			}),
 			cookies,
 			url: new URL('https://bookward.test/account?/changePassword'),
@@ -636,7 +678,11 @@ describe('account page server', () => {
 				request: new Request('https://bookward.test/account?/changePassword', {
 					method: 'POST',
 					headers: { 'content-type': 'application/x-www-form-urlencoded' },
-					body: new URLSearchParams({ username: 'chosen-reader', new_password: enrolledCandidate })
+					body: new URLSearchParams({
+						username: 'chosen-reader',
+						new_password: enrolledCandidate,
+						confirm_password: enrolledCandidate
+					})
 				}),
 				cookies,
 				url: new URL('https://bookward.test/account?/changePassword'),
@@ -665,7 +711,11 @@ describe('account page server', () => {
 			request: new Request('https://bookward.test/account?/changePassword', {
 				method: 'POST',
 				headers: { 'content-type': 'application/x-www-form-urlencoded' },
-				body: new URLSearchParams({ username: 'chosen-reader', new_password: enrolledCandidate })
+				body: new URLSearchParams({
+					username: 'chosen-reader',
+					new_password: enrolledCandidate,
+					confirm_password: enrolledCandidate
+				})
 			}),
 			cookies,
 			url: new URL('https://bookward.test/account?/changePassword'),
@@ -689,7 +739,11 @@ describe('account page server', () => {
 			request: new Request('https://bookward.test/account?/changePassword', {
 				method: 'POST',
 				headers: { 'content-type': 'application/x-www-form-urlencoded' },
-				body: new URLSearchParams({ username: 'chosen-reader', new_password: enrolledCandidate })
+				body: new URLSearchParams({
+					username: 'chosen-reader',
+					new_password: enrolledCandidate,
+					confirm_password: enrolledCandidate
+				})
 			}),
 			cookies,
 			url: new URL('https://bookward.test/account?/changePassword'),
@@ -719,7 +773,11 @@ describe('account page server', () => {
 			request: new Request('https://bookward.test/account?/changePassword', {
 				method: 'POST',
 				headers: { 'content-type': 'application/x-www-form-urlencoded' },
-				body: new URLSearchParams({ username: 'chosen-reader', new_password: enrolledCandidate })
+				body: new URLSearchParams({
+					username: 'chosen-reader',
+					new_password: enrolledCandidate,
+					confirm_password: enrolledCandidate
+				})
 			}),
 			cookies,
 			url: new URL('https://bookward.test/account?/changePassword'),
@@ -1009,6 +1067,7 @@ describe('account page server', () => {
 		const pwForm = new FormData();
 		pwForm.set('current_password', currentCandidate);
 		pwForm.set('new_password', nextCandidate);
+		pwForm.set('confirm_password', nextCandidate);
 		engine.mockRejectedValueOnce(new EngineError(busyMessage, 503, 1));
 		const pwBusy = await actions.changePassword!({
 			request: new Request('https://bookward.test/account?/changePassword', {
@@ -1296,6 +1355,7 @@ describe('account page server', () => {
 		const forcedForm = new FormData();
 		forcedForm.set('current_password', currentCandidate);
 		forcedForm.set('new_password', nextCandidate);
+		forcedForm.set('confirm_password', nextCandidate);
 		forcedForm.set('next', '/admin');
 		const forcedLocals = {
 			user: {
@@ -1328,6 +1388,7 @@ describe('account page server', () => {
 		const standardForm = new FormData();
 		standardForm.set('current_password', currentCandidate);
 		standardForm.set('new_password', nextCandidate);
+		standardForm.set('confirm_password', nextCandidate);
 		const standardResult = await actions.changePassword({
 			request: new Request('https://bookward.test/account?/changePassword', {
 				method: 'POST',
@@ -1663,8 +1724,10 @@ describe('account page server', () => {
 			display_name: 'alice'
 		});
 		const enrollForm = new FormData();
+		const enrollCred = makeLongInput();
 		enrollForm.set('username', 'alice');
-		enrollForm.set('new_password', makeLongInput());
+		enrollForm.set('new_password', enrollCred);
+		enrollForm.set('confirm_password', enrollCred);
 		await actions.changePassword!({
 			request: new Request('https://bookward.test/account?/changePassword', {
 				method: 'POST',

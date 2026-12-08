@@ -11,7 +11,7 @@ from afterword_engine.main import app
 from auth_helpers import authenticated_headers
 
 
-def test_check_book_scores_ephemerally_without_saving_candidate(tmp_path, monkeypatch):
+def test_check_book_persists_dormant_candidate_and_returns_candidate_id(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
     initialize(seed_demo=False)
 
@@ -42,6 +42,8 @@ def test_check_book_scores_ephemerally_without_saving_candidate(tmp_path, monkey
         )
         assert resp.status_code == 200, resp.text
         data = resp.json()
+        assert isinstance(data["candidate_id"], int) and data["candidate_id"] > 0
+        assert data["candidate_status"] == "checked"
         assert data["title"] == "Dune Messiah"
         assert data["author"] == "Frank Herbert"
         assert data["has_reads"] is True
@@ -50,7 +52,16 @@ def test_check_book_scores_ephemerally_without_saving_candidate(tmp_path, monkey
         assert 0.0 <= data["score"] <= 100.0
         assert data["verdict"] in {"Strong fit", "Good fit", "Mixed fit", "Weak fit"}
         assert isinstance(data["explanation"], list) and len(data["explanation"]) >= 1
-        assert row("SELECT COUNT(*) AS count FROM candidates")["count"] == before_count
+        assert row("SELECT COUNT(*) AS count FROM candidates")["count"] == before_count + 1
+        persisted = row("SELECT status, source_id FROM candidates WHERE id=?", (data["candidate_id"],))
+        assert persisted["status"] == "checked"
+        src = row("SELECT kind, enabled FROM sources WHERE id=?", (persisted["source_id"],))
+        assert src["kind"] == "manual_check"
+        assert src["enabled"] == 0
+        # Hidden manual-check source must not appear in GET /api/sources
+        sources_resp = client.get("/api/sources")
+        assert sources_resp.status_code == 200
+        assert all(s.get("kind") != "manual_check" for s in sources_resp.json())
 
         empty = client.post("/api/check-book", json={"title": "", "author": ""})
         assert empty.status_code == 400
@@ -103,9 +114,10 @@ def test_check_book_isbn_only_resolves_canonical_metadata(tmp_path, monkeypatch)
         assert any("science fiction" in g.lower() for g in data["genres"])
         assert data["isbn13"] == isbn13
         assert data["has_reads"] is True
+        assert isinstance(data["candidate_id"], int) and data["candidate_id"] > 0
         assert ol_route.called
         assert gb_route.called
-        assert row("SELECT COUNT(*) AS count FROM candidates")["count"] == before_count
+        assert row("SELECT COUNT(*) AS count FROM candidates")["count"] == before_count + 1
 
 
 @respx.mock
@@ -339,3 +351,290 @@ def test_check_book_reports_library_status_for_shelves_shortlist_and_decisions(
             assert resp.status_code == 200, resp.text
             assert resp.json()["library_status"] == expected_status, (title, resp.json())
 
+
+@respx.mock
+def test_check_book_search_disambiguates_and_annotates_library_status(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    respx.get(covers.OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL893415W",
+                        "title": "Dune",
+                        "author_name": ["Frank Herbert"],
+                        "cover_i": 123456,
+                        "first_publish_year": 1965,
+                        "description": "Set on Arrakis.",
+                        "subject": ["Science Fiction", "Space Opera"],
+                        "isbn": ["9780441172719"],
+                    },
+                    {
+                        "key": "/works/OL893416W",
+                        "title": "Dune Messiah",
+                        "author_name": ["Frank Herbert"],
+                        "cover_i": 234567,
+                        "first_publish_year": 1969,
+                        "description": "The second Dune novel.",
+                        "subject": ["Science Fiction"],
+                        "isbn": ["9780593098233"],
+                    },
+                    {
+                        "key": "/works/OL893417W",
+                        "title": "Children of Dune",
+                        "author_name": ["Frank Herbert"],
+                        "first_publish_year": 1976,
+                        "subject": ["Science Fiction"],
+                    },
+                    {
+                        "key": "/works/OL893418W",
+                        "title": "God Emperor of Dune",
+                        "author_name": ["Frank Herbert"],
+                        "first_publish_year": 1981,
+                    },
+                ]
+            },
+        )
+    )
+    respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        # Duplicate of Dune by ISBN — should merge instead of duplicating
+                        "id": "gb-dune",
+                        "volumeInfo": {
+                            "title": "Dune",
+                            "authors": ["Frank Herbert"],
+                            "description": "Set on the desert planet Arrakis, Dune tells the story of Paul Atreides.",
+                            "categories": ["Science Fiction"],
+                            "publishedDate": "1965-08-01",
+                            "industryIdentifiers": [
+                                {"type": "ISBN_13", "identifier": "9780441172719"}
+                            ],
+                        },
+                    },
+                    {
+                        "id": "gb-heretics",
+                        "volumeInfo": {
+                            "title": "Heretics of Dune",
+                            "authors": ["Frank Herbert"],
+                            "publishedDate": "1984",
+                            "categories": ["Science Fiction"],
+                        },
+                    },
+                    {
+                        "id": "gb-chapterhouse",
+                        "volumeInfo": {
+                            "title": "Chapterhouse: Dune",
+                            "authors": ["Frank Herbert"],
+                            "publishedDate": "1985",
+                        },
+                    },
+                ]
+            },
+        )
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title, author, rating, isbn, source) VALUES(?, ?, ?, ?, 'manual')",
+                ("Dune", "Frank Herbert", 5, "9780441172719"),
+            )
+            saved_cur = con.execute(
+                "INSERT INTO candidates(title, author, status, normalized_key) VALUES(?, ?, 'saved', 'k-dm')",
+                ("Dune Messiah", "Frank Herbert"),
+            )
+            saved_id = int(saved_cur.lastrowid)
+            con.execute(
+                "INSERT INTO goodreads_shelf_items(shelf, source, title, author) VALUES('to-read', 'goodreads_csv', ?, ?)",
+                ("Children of Dune", "Frank Herbert"),
+            )
+
+        empty_resp = client.get("/api/check-book/search", params={"q": "   "})
+        assert empty_resp.status_code == 400
+
+        resp = client.get("/api/check-book/search", params={"q": "Dune"})
+        assert resp.status_code == 200, resp.text
+        payload = resp.json()
+        assert payload["query"] == "Dune"
+        results = payload["results"]
+        # Bounded to 5 matches and deduplicated across Open Library + Google Books
+        assert len(results) == 5
+        titles = [r["title"] for r in results]
+        assert titles.count("Dune") == 1
+
+        by_title = {r["title"]: r for r in results}
+        assert by_title["Dune"]["library_status"] == "read"
+        assert by_title["Dune"]["library_rating"] == 5.0
+        assert "Paul Atreides" in by_title["Dune"]["description"]  # merged richer description
+        assert by_title["Dune"]["publish_year"] == 1965
+
+        assert by_title["Dune Messiah"]["library_status"] == "saved"
+        assert by_title["Dune Messiah"]["candidate_id"] == saved_id
+
+        assert by_title["Children of Dune"]["library_status"] == "to-read"
+        assert by_title["God Emperor of Dune"]["library_status"] is None
+
+
+def test_check_book_upsert_idempotency_and_discover_exclusion(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return items
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("The Left Hand of Darkness", "Ursula K. Le Guin", 5),
+            )
+            saved_cur = con.execute(
+                "INSERT INTO candidates(title, author, status, normalized_key) VALUES(?, ?, 'saved', 'k-piranesi')",
+                ("Piranesi", "Susanna Clarke"),
+            )
+            existing_saved_id = int(saved_cur.lastrowid)
+
+        first = client.post(
+            "/api/check-book",
+            json={
+                "title": "The Dispossessed",
+                "author": "Ursula K. Le Guin",
+                "description": "An ambiguous utopia across twin worlds.",
+                "genres": ["science fiction"],
+                "release_date": "1974",
+                "date_kind": "year",
+                "isbn13": "9780061054884",
+            },
+        )
+        assert first.status_code == 200, first.text
+        first_data = first.json()
+        cid = first_data["candidate_id"]
+        assert cid > 0
+        assert first_data["candidate_status"] == "checked"
+        assert first_data["release_date"] == "1974"
+        assert first_data["isbn13"] == "9780061054884"
+
+        # Checking the exact same book again is idempotent and reuses candidate_id
+        second = client.post(
+            "/api/check-book",
+            json={
+                "title": "The Dispossessed",
+                "author": "Ursula K. Le Guin",
+                "description": "An ambiguous utopia across twin worlds.",
+                "genres": ["science fiction"],
+            },
+        )
+        assert second.status_code == 200, second.text
+        assert second.json()["candidate_id"] == cid
+
+        # Checking an already-shortlisted candidate reuses its ID and preserves 'saved' status
+        saved_check = client.post(
+            "/api/check-book",
+            json={
+                "title": "Piranesi",
+                "author": "Susanna Clarke",
+                "description": "A house of infinite halls and statues.",
+                "genres": ["fantasy"],
+            },
+        )
+        assert saved_check.status_code == 200, saved_check.text
+        assert saved_check.json()["candidate_id"] == existing_saved_id
+        assert saved_check.json()["candidate_status"] == "saved"
+        assert row("SELECT status FROM candidates WHERE id=?", (existing_saved_id,))["status"] == "saved"
+
+        # Dormant checked candidate must NOT appear in Discover feed
+        discover_resp = client.get("/api/recommendations")
+        assert discover_resp.status_code == 200
+        discover_payload = discover_resp.json()
+        discover_items = discover_payload if isinstance(discover_payload, list) else discover_payload.get("items", [])
+        discover_ids = {item["id"] for item in discover_items}
+        assert cid not in discover_ids
+
+        # Shortlisting the dormant candidate via existing feedback endpoint moves it into Shortlist
+        save_resp = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save"},
+        )
+        assert save_resp.status_code == 200, save_resp.text
+        assert save_resp.json()["status"] == "saved"
+        assert row("SELECT status FROM candidates WHERE id=?", (cid,))["status"] == "saved"
+
+        # Marking it read via existing read endpoint transitions it cleanly to read
+        read_resp = client.post(
+            f"/api/recommendations/{cid}/read",
+            json={"rating": 4.5},
+        )
+        assert read_resp.status_code == 200, read_resp.text
+        assert row("SELECT status FROM candidates WHERE id=?", (cid,))["status"] == "read"
+
+
+
+
+def test_check_book_rejects_non_http_cover_urls(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return items
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        for bad in ("javascript:alert(1)", "data:image/png;base64,AAAA", "//evil.example/c.png", "ftp://x.example/c.png"):
+            resp = client.post(
+                "/api/check-book",
+                json={"title": "Dune", "author": "Frank Herbert", "cover_url": bad},
+            )
+            assert resp.status_code == 422, (bad, resp.text)
+        ok = client.post(
+            "/api/check-book",
+            json={"title": "Dune", "author": "Frank Herbert", "cover_url": "https://covers.example/dune.jpg"},
+        )
+        assert ok.status_code == 200, ok.text
+        assert (
+            row("SELECT cover_url FROM candidates WHERE id=?", (ok.json()["candidate_id"],))["cover_url"]
+            == "https://covers.example/dune.jpg"
+        )
+
+
+def test_checked_candidates_are_excluded_from_audits_and_pruned_after_30_days(tmp_path, monkeypatch):
+    from afterword_engine.quality import _due_candidate_quality_breakdown
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return items
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        first = client.post("/api/check-book", json={"title": "Old Check", "author": "A. Author"})
+        second = client.post("/api/check-book", json={"title": "Kept Check", "author": "B. Author"})
+        assert first.status_code == second.status_code == 200
+        old_id = first.json()["candidate_id"]
+        kept_id = second.json()["candidate_id"]
+        assert _due_candidate_quality_breakdown()[0] == 0
+
+        with transaction() as con:
+            for cid in (old_id, kept_id):
+                con.execute(
+                    "UPDATE candidates SET updated_at=datetime('now','-40 days') WHERE id=?",
+                    (cid,),
+                )
+            con.execute("INSERT INTO feedback(candidate_id, action) VALUES(?, 'save')", (kept_id,))
+
+        third = client.post("/api/check-book", json={"title": "New Check", "author": "C. Author"})
+        assert third.status_code == 200
+        assert row("SELECT id FROM candidates WHERE id=?", (old_id,)) is None
+        assert row("SELECT id FROM candidates WHERE id=?", (kept_id,)) is not None
+        assert row("SELECT id FROM candidates WHERE id=?", (third.json()["candidate_id"],)) is not None

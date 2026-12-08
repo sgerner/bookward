@@ -1,7 +1,6 @@
 import { tick } from "svelte";
 import { payloadErrorMessage } from "#lib/client-errors.js";
 import {
-  applyReadingHistoryDatePatch,
   createReadingHistoryDateController,
   formatDateConfirmation,
   formatDateRollbackError,
@@ -79,10 +78,19 @@ export function markCachedReadingHistoryRating(
   rating: number | null,
 ) {
   const entry = readingHistoryCache.get(cacheKey);
-  if (!entry) return;
-  entry.items = entry.items.map((item) =>
-    item.id === id ? { ...item, rating } : item,
-  );
+  if (!entry || entry.items.length === 0) return;
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    if (item.id === id && item.rating !== rating) {
+      if (!nextItems) {
+        nextItems = entry.items.slice();
+      }
+      nextItems[i] = { ...item, rating };
+    }
+  }
+  if (!nextItems) return;
+  entry.items = nextItems;
   notifyCachedReadingHistoryItems(cacheKey);
 }
 
@@ -92,10 +100,19 @@ export function markCachedReadingHistorySource(
   source: string,
 ) {
   const entry = readingHistoryCache.get(cacheKey);
-  if (!entry || !source) return;
-  entry.items = entry.items.map((item) =>
-    item.id === id ? { ...item, source } : item,
-  );
+  if (!entry || !source || entry.items.length === 0) return;
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    if (item.id === id && item.source !== source) {
+      if (!nextItems) {
+        nextItems = entry.items.slice();
+      }
+      nextItems[i] = { ...item, source };
+    }
+  }
+  if (!nextItems) return;
+  entry.items = nextItems;
   notifyCachedReadingHistoryItems(cacheKey);
 }
 
@@ -105,8 +122,24 @@ export function markCachedReadingHistoryDate(
   patch: DateOverridePatch,
 ) {
   const entry = readingHistoryCache.get(cacheKey);
-  if (!entry) return;
-  entry.items = applyReadingHistoryDatePatch(entry.items, id, patch);
+  if (!entry || entry.items.length === 0) return;
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    if (item.id !== id) continue;
+    const nextSource = patch.source !== undefined ? patch.source : item.source;
+    if (item.read_at === patch.read_at && item.source === nextSource) continue;
+    if (!nextItems) {
+      nextItems = entry.items.slice();
+    }
+    nextItems[i] = {
+      ...item,
+      read_at: patch.read_at,
+      ...(patch.source !== undefined ? { source: patch.source } : {}),
+    };
+  }
+  if (!nextItems) return;
+  entry.items = nextItems;
   notifyCachedReadingHistoryItems(cacheKey);
 }
 

@@ -369,9 +369,10 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       ? rawDigestPeriod
       : null;
   let review: DigestReviewResponse | null = null;
+  const shouldTrackDigestReview = !isDataRequest && trackImpressions;
   if (digestPeriod) {
     review = await engine<DigestReviewResponse>(
-      `/api/digest/review?period=${encodeURIComponent(digestPeriod)}`,
+      `/api/digest/review?period=${encodeURIComponent(digestPeriod)}${shouldTrackDigestReview ? "" : "&track_impressions=false"}`,
     ).catch(() => null);
     if (!review || review.found === false) {
       digestPeriod = null;
@@ -706,6 +707,9 @@ const idSchema = z.coerce.number().int().positive();
 const urlSchema = z.url();
 const fail = <T extends { message: string }>(statusCode: number, data: T) =>
   kitFail(statusCode, { ...data, error: true as const });
+// Keep in sync with BULK_SOURCE_TOGGLE_MAX_IDS in engine/afterword_engine/main.py.
+const BULK_SOURCE_TOGGLE_MAX_IDS = 10000;
+
 const normalizeQueuedJobId = (value: unknown): string | null => {
   if (typeof value === "string") {
     const trimmed = value.trim();
@@ -992,6 +996,7 @@ async function handleCsvImport(request: Request) {
 }
 type OpmlEngineResponse = {
   imported: number;
+  imported_paused?: number;
   reactivated?: number;
   duplicates: number;
   skipped: number;
@@ -1021,16 +1026,22 @@ async function handleOpmlImport(request: Request) {
     .catch("permanent")
     .parse(incoming.get("lifecycle"));
   const filters = sourceFiltersFromForm(incoming);
+  const rawOverride = String(incoming.get("overrideMetadata") ?? "").trim().toLowerCase();
+  const overrideMetadata = ["1", "true", "yes", "on"].includes(rawOverride);
   const body = new FormData();
   body.set("file", file, file.name);
   body.set("lifecycle", lifecycle);
   body.set("filters", JSON.stringify(filters));
+  if (overrideMetadata) {
+    body.set("override_metadata", "true");
+  }
   try {
     const result = await engine<OpmlEngineResponse>("/api/sources/opml", {
       method: "POST",
       body,
     });
     const imported = Math.max(0, Number(result.imported ?? 0));
+    const importedPaused = Math.max(0, Number(result.imported_paused ?? 0));
     const reactivated = Math.max(0, Number(result.reactivated ?? 0));
     const duplicates = Math.max(0, Number(result.duplicates ?? 0));
     const skipped = Math.max(0, Number(result.skipped ?? 0));
@@ -1044,6 +1055,9 @@ async function handleOpmlImport(request: Request) {
         }))
       : [];
     const notes: string[] = [];
+    if (importedPaused > 0) {
+      notes.push(`${importedPaused} paused`);
+    }
     if (duplicates > 0) {
       notes.push(`${duplicates} duplicate${duplicates === 1 ? "" : "s"}`);
     }
@@ -1051,6 +1065,7 @@ async function handleOpmlImport(request: Request) {
       notes.push(`${skipped} skipped`);
     }
     const suffix = notes.length ? ` (${notes.join(", ")})` : "";
+    const scanSuffix = result.job_id ? "; background scan queued." : ".";
     const sourceNoun = (count: number) =>
       lifecycle === "one_time"
         ? count === 1
@@ -1061,11 +1076,11 @@ async function handleOpmlImport(request: Request) {
           : "permanent sources";
     const summary =
       imported > 0 && reactivated > 0
-        ? `Added ${imported} ${sourceNoun(imported)} and reactivated ${reactivated} paused ${sourceNoun(reactivated)}${suffix}; background scan queued.`
+        ? `Added ${imported} ${sourceNoun(imported)} and reactivated ${reactivated} paused ${sourceNoun(reactivated)}${suffix}${scanSuffix}`
         : imported > 0
-          ? `Added ${imported} ${sourceNoun(imported)}${suffix}; background scan queued.`
+          ? `Added ${imported} ${sourceNoun(imported)}${suffix}${scanSuffix}`
           : reactivated > 0
-            ? `Reactivated ${reactivated} paused ${sourceNoun(reactivated)}${suffix}; background scan queued.`
+            ? `Reactivated ${reactivated} paused ${sourceNoun(reactivated)}${suffix}${scanSuffix}`
             : `No new sources added${suffix}.`;
     return withQueuedJobId(
       {
@@ -1074,6 +1089,7 @@ async function handleOpmlImport(request: Request) {
         ...(candidateEligibility ? { delta: { candidateEligibility } } : {}),
         opmlImport: {
           imported,
+          ...(importedPaused > 0 ? { importedPaused } : {}),
           ...(reactivated > 0 ? { reactivated } : {}),
           duplicates,
           skipped,
@@ -1525,6 +1541,13 @@ export const actions: Actions = {
   markRead: async ({ request }) => {
     const data = await request.formData();
     const id = idSchema.safeParse(data.get("id"));
+    const runId = z
+      .string()
+      .trim()
+      .max(128)
+      .or(z.literal(""))
+      .catch("")
+      .parse(data.get("run_id"));
     const rawRatingEntry = data.get("rating");
     const rawRating =
       typeof rawRatingEntry === "string" ? rawRatingEntry.trim() : "";
@@ -1586,6 +1609,7 @@ export const actions: Actions = {
           ...(historical ? { historical: true } : {}),
           ...(parsedReadAt.value === undefined ? {} : { read_at: parsedReadAt.value }),
           ...(callerTimezone ? { timezone: callerTimezone } : {}),
+          ...(runId ? { run_id: runId } : {}),
         }),
       });
       const siblingIds = Array.isArray(result?.transitioned_shortlist_ids)
@@ -1820,27 +1844,121 @@ export const actions: Actions = {
   importOpml: async ({ request }) => {
     return handleOpmlImport(request);
   },
+  searchBook: async ({ request }) => {
+    const data = await request.formData();
+    const q = String(data.get("q") ?? "").trim().slice(0, 300);
+    if (!q) {
+      return fail(400, {
+        message: "Enter a book title, author, or ISBN to search.",
+      });
+    }
+    try {
+      const result = await engine<{
+        query: string;
+        results: Array<{
+          title: string;
+          author: string;
+          description: string;
+          cover_url: string;
+          genres: string[];
+          release_date: string | null;
+          date_kind?: string;
+          publish_year: number | null;
+          isbn13: string;
+          isbn10: string;
+          provider: string;
+          provider_id: string;
+          openlibrary_work_id?: string;
+          library_status?:
+            | "read"
+            | "currently-reading"
+            | "did-not-finish"
+            | "to-read"
+            | "saved"
+            | "imported"
+            | "maybe_later"
+            | "rejected"
+            | null;
+          library_rating?: number | null;
+          candidate_id?: number | null;
+        }>;
+      }>(`/api/check-book/search?q=${encodeURIComponent(q)}&limit=5`);
+      const matches = Array.isArray(result.results) ? result.results : [];
+      return {
+        message:
+          matches.length > 0
+            ? `Found ${matches.length} catalog match${matches.length === 1 ? "" : "es"}.`
+            : "No catalog matches found. Try another title, author, or ISBN.",
+        bookSearch: {
+          query: result.query || q,
+          results: matches,
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
   checkBook: async ({ request }) => {
     const data = await request.formData();
     const title = String(data.get("title") ?? "").trim().slice(0, 300);
     const author = String(data.get("author") ?? "").trim().slice(0, 200);
     const isbn = String(data.get("isbn") ?? "").trim().slice(0, 32);
-    if (!title && !isbn) {
+    const isbn13 = String(data.get("isbn13") ?? "").trim().slice(0, 32);
+    const isbn10 = String(data.get("isbn10") ?? "").trim().slice(0, 32);
+    const description = String(data.get("description") ?? "").trim().slice(0, 5000);
+    const cover_url = String(data.get("cover_url") ?? "").trim().slice(0, 1000);
+    const release_date = String(data.get("release_date") ?? "").trim().slice(0, 32);
+    const date_kind = String(data.get("date_kind") ?? "").trim().slice(0, 20);
+    const provider = String(data.get("provider") ?? "").trim().slice(0, 40);
+    const provider_id = String(data.get("provider_id") ?? "").trim().slice(0, 200);
+    const openlibrary_work_id = String(data.get("openlibrary_work_id") ?? "")
+      .trim()
+      .slice(0, 100);
+    const rawGenres = String(data.get("genres") ?? "").trim();
+    let genres: string[] = [];
+    if (rawGenres) {
+      try {
+        const parsed = JSON.parse(rawGenres);
+        if (Array.isArray(parsed)) {
+          genres = parsed
+            .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+            .slice(0, 20);
+        }
+      } catch {
+        genres = [];
+      }
+    }
+    const hasIsbn = Boolean(isbn || isbn13 || isbn10);
+    if (!title && !hasIsbn) {
       return fail(400, { message: "Enter a book title and author, or an ISBN." });
     }
-    if (title && !author && !isbn) {
+    if (title && !author && !hasIsbn) {
       return fail(400, {
         message: "Enter an author alongside the title, or provide an ISBN instead.",
       });
     }
+    const payload: Record<string, unknown> = { title, author, isbn };
+    if (isbn13) payload.isbn13 = isbn13;
+    if (isbn10) payload.isbn10 = isbn10;
+    if (description) payload.description = description;
+    if (cover_url) payload.cover_url = cover_url;
+    if (release_date) payload.release_date = release_date;
+    if (date_kind) payload.date_kind = date_kind;
+    if (genres.length > 0) payload.genres = genres;
+    if (provider) payload.provider = provider;
+    if (provider_id) payload.provider_id = provider_id;
+    if (openlibrary_work_id) payload.openlibrary_work_id = openlibrary_work_id;
     try {
       const result = await engine<{
+        candidate_id: number;
+        candidate_status?: string;
         title: string;
         author: string;
         description: string;
         cover_url: string;
         genres: string[];
         release_date?: string | null;
+        date_kind?: string;
         isbn13?: string;
         isbn10?: string;
         score: number;
@@ -1860,7 +1978,7 @@ export const actions: Actions = {
         library_rating?: number | null;
       }>("/api/check-book", {
         method: "POST",
-        body: JSON.stringify({ title, author, isbn }),
+        body: JSON.stringify(payload),
       });
       return {
         message: `${result.title}: ${result.verdict} (${Math.round(result.score)}%).`,
@@ -1956,7 +2074,7 @@ export const actions: Actions = {
         imported: number;
         skipped?: number;
         skip_reasons?: Array<{ line?: unknown; text?: unknown; reason?: unknown }>;
-        job_id?: number | string | null;
+        job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
       }>("/api/sources/paste", {
         method: "POST",
@@ -1976,12 +2094,7 @@ export const actions: Actions = {
       return withQueuedJobId(
         {
           message: `Imported ${result.imported} book${result.imported === 1 ? "" : "s"} from ${label}${skipSuffix}.`,
-          ...(pageSource
-            ? {
-                source: pageSource,
-                delta: { sourceUpsert: pageSource },
-              }
-            : {}),
+          ...(pageSource ? { delta: { sourceUpsert: pageSource } } : {}),
           pastedSourceImport: {
             id: result.id,
             name: label,
@@ -2703,6 +2816,130 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  bulkToggleSources: async ({ request }) => {
+    const formData = await request.formData();
+    const rawEnabled = String(formData.get("enabled") ?? "").trim().toLowerCase();
+    let enabled: boolean;
+    if (rawEnabled === "1" || rawEnabled === "true") {
+      enabled = true;
+    } else if (rawEnabled === "0" || rawEnabled === "false") {
+      enabled = false;
+    } else {
+      return fail(400, { message: "Invalid bulk source action." });
+    }
+
+    const rawIdValues: string[] = [];
+    const csvIds = formData.get("sourceIds");
+    if (typeof csvIds === "string" && csvIds.trim()) {
+      rawIdValues.push(...csvIds.split(","));
+    }
+    for (const entry of formData.getAll("sourceId")) {
+      if (typeof entry === "string" && entry.trim()) {
+        rawIdValues.push(entry);
+      }
+    }
+    const sourceIds: number[] = [];
+    const seen = new Set<number>();
+    for (const raw of rawIdValues) {
+      const parsed = idSchema.safeParse(raw.trim());
+      if (!parsed.success) {
+        return fail(400, { message: "Invalid source selection." });
+      }
+      if (!seen.has(parsed.data)) {
+        seen.add(parsed.data);
+        sourceIds.push(parsed.data);
+      }
+    }
+    if (sourceIds.length === 0) {
+      return fail(400, { message: "Select at least one custom source." });
+    }
+    if (sourceIds.length > BULK_SOURCE_TOGGLE_MAX_IDS) {
+      return fail(400, {
+        message: `Select at most ${BULK_SOURCE_TOGGLE_MAX_IDS} sources at a time.`,
+      });
+    }
+
+    try {
+      const toggled = await engine<{
+        enabled?: number;
+        updated_ids?: number[];
+        updated_count?: number;
+        unchanged_count?: number;
+        demoted_candidates?: number;
+        affected_recommended?: number;
+        purged_demo?: number;
+        job_id?: string | number | null;
+        sources?: Array<Overview["sources"][number]>;
+        candidate_eligibility?: unknown;
+      }>("/api/sources/bulk-toggle", {
+        method: "PUT",
+        body: JSON.stringify({ source_ids: sourceIds, enabled }),
+      });
+
+      const updatedIds = Array.isArray(toggled?.updated_ids)
+        ? toggled.updated_ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
+        : [];
+      const updatedCount = Math.max(0, Number(toggled?.updated_count ?? updatedIds.length));
+      const enabledNum = Number(Boolean(toggled?.enabled ?? enabled));
+      const candidateEligibility = toCandidateEligibilityDelta(
+        toggled?.candidate_eligibility,
+      );
+      const sourceUpserts = Array.isArray(toggled?.sources)
+        ? toggled.sources
+            .filter((source) => !source.is_default)
+            .map((source) => toPageSource(source))
+        : [];
+      const demotedCandidates = Math.max(0, Number(toggled?.demoted_candidates ?? 0));
+      const affectedRecommended = Math.max(0, Number(toggled?.affected_recommended ?? 0));
+      const purgedDemo = Math.max(0, Number(toggled?.purged_demo ?? 0));
+      const sourceToggles = updatedIds.map((id, index) => ({
+        id,
+        enabled: enabledNum,
+        isDefault: false,
+        demotedCandidates: index === 0 ? demotedCandidates : 0,
+        affectedRecommended: index === 0 ? affectedRecommended : 0,
+        purgedDemo: index === 0 ? purgedDemo : 0,
+      }));
+      const reloadWorkspace =
+        !enabledNum &&
+        (demotedCandidates > 0 || affectedRecommended > 0 || purgedDemo > 0);
+      const summary =
+        updatedCount === 0
+          ? enabled
+            ? "Selected sources are already active."
+            : "Selected sources are already paused."
+          : enabled
+            ? `Resumed ${updatedCount} source${updatedCount === 1 ? "" : "s"}${toggled?.job_id ? "; background refresh queued." : "."}`
+            : `Paused ${updatedCount} source${updatedCount === 1 ? "" : "s"}.`;
+      const hasDelta =
+        sourceUpserts.length > 0 ||
+        sourceToggles.length > 0 ||
+        Boolean(candidateEligibility);
+
+      return withQueuedJobId(
+        {
+          message: summary,
+          ...(reloadWorkspace ? { reloadWorkspace } : {}),
+          bulkSourceToggle: {
+            enabled: Boolean(enabledNum),
+            updatedCount,
+          },
+          ...(hasDelta
+            ? {
+                delta: {
+                  ...(sourceUpserts.length > 0 ? { sourceUpserts } : {}),
+                  ...(sourceToggles.length > 0 ? { sourceToggles } : {}),
+                  ...(candidateEligibility ? { candidateEligibility } : {}),
+                },
+              }
+            : {}),
+        },
+        toggled?.job_id,
+      );
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
   configureSourceSchedule: async ({ request }) => {
     const interval = z
       .coerce
@@ -2958,6 +3195,57 @@ export const actions: Actions = {
               : {}),
           },
         },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  testLibrar: async ({ request }) => {
+    const data = await request.formData();
+    const url = urlSchema.safeParse(data.get("url"));
+    const key = z
+      .string()
+      .trim()
+      .min(4)
+      .or(z.literal(""))
+      .safeParse(data.get("apiKey"));
+    const mediaType = z
+      .enum(["ebook", "audiobook"])
+      .safeParse(data.get("mediaType"));
+    if (!url.success || !key.success || !mediaType.success) {
+      return fail(400, {
+        message: "Enter a valid Librarr URL, API key, and media type.",
+      });
+    }
+    try {
+      const result = await engine<{
+        ok: boolean;
+        checked?: boolean;
+        media_type?: "ebook" | "audiobook";
+        latency_ms?: number;
+      }>(
+        "/api/settings/librarr/test",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            url: url.data,
+            api_key: key.data || null,
+            media_type: mediaType.data,
+          }),
+          ...(request.signal ? { signal: request.signal } : {}),
+        },
+        30_000,
+      );
+      const formatLabel =
+        (result.media_type ?? mediaType.data) === "ebook"
+          ? "ebook"
+          : "audiobook";
+      const metaParts = [formatLabel];
+      if (typeof result.latency_ms === "number" && result.latency_ms >= 0) {
+        metaParts.push(`${result.latency_ms} ms`);
+      }
+      return {
+        message: `Librarr connection verified (${metaParts.join(" · ")}).`,
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });

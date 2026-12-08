@@ -75,6 +75,7 @@ const FULL_RELOAD_PENDING_KEYS = new Set([
 	'sync',
 	'csv-import',
 	'goodreads-csv',
+	'paste-source',
 	'rebuild-embeddings',
 	'restore-backup'
 ]);
@@ -85,6 +86,7 @@ const RESET_ON_SUCCESS_PENDING_KEYS = new Set([
 	'csv-import',
 	'goodreads-csv',
 	'opml-import',
+	'paste-source',
 	'restore-backup'
 ]);
 
@@ -680,8 +682,10 @@ export function createPendingActionSubmit<
 		options.key === 'llm-rerank' && pendingKey === 'llm-rerank-test';
 	const isEmbeddingsTest = (pendingKey: string): boolean =>
 		options.key === 'embeddings' && pendingKey === 'embeddings-test';
+	const isLibrarrTest = (pendingKey: string): boolean =>
+		options.key === 'librarr' && pendingKey === 'librarr-test';
 	const isStandaloneConnectionTest = (pendingKey: string): boolean =>
-		isLlmRerankTest(pendingKey) || isEmbeddingsTest(pendingKey);
+		isLlmRerankTest(pendingKey) || isEmbeddingsTest(pendingKey) || isLibrarrTest(pendingKey);
 	const isPasteSourcePreviewKey = (key: string): boolean =>
 		key === 'paste-source' || key.startsWith('append-pasted-');
 
@@ -694,6 +698,8 @@ export function createPendingActionSubmit<
 					: isPasteSourcePreviewKey(options.key) &&
 						  Boolean(action?.search.includes('previewPasteSource'))
 						? `${options.key}-preview`
+						: options.key === 'librarr' && Boolean(action?.search.includes('testLibrar'))
+							? 'librarr-test'
 						: options.key,
 		isPending: options.isPending,
 		shouldCancel: ({ submitter, formElement, formData }, pendingKey) =>
@@ -707,6 +713,9 @@ export function createPendingActionSubmit<
 			(isPasteSourcePreviewKey(options.key) &&
 				pendingKey !== `${options.key}-preview` &&
 				Boolean(options.isPending?.(`${options.key}-preview`))) ||
+			(options.key === 'librarr' &&
+				pendingKey !== 'librarr-test' &&
+				Boolean(options.isPending?.('librarr-test'))) ||
 			Boolean(
 				options.shouldCancel?.({
 					key: options.key,

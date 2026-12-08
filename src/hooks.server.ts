@@ -63,6 +63,17 @@ export function isPublicApiPath(pathname: string) {
 	return decoded === '/api/v1' || decoded.startsWith('/api/v1/');
 }
 
+export function isSetupPasswordPath(pathname: string) {
+	let decoded: string;
+	try {
+		decoded = decodeURIComponent(pathname).replaceAll('\\', '/');
+	} catch {
+		return false;
+	}
+	if (decoded.split('/').some((segment) => segment === '.' || segment === '..')) return false;
+	return decoded.startsWith('/setup-password/') && decoded.length > '/setup-password/'.length;
+}
+
 export function withSecurityHeaders(response: Response) {
 	response.headers.set('x-content-type-options', 'nosniff');
 	response.headers.set('x-frame-options', 'DENY');
@@ -357,6 +368,13 @@ export const handle: Handle = async ({ event, resolve }) => {
 				}
 				return withSecurityHeaders(new Response(ORIGIN_ERROR_DETAIL, { status: 403 }));
 			}
+		}
+
+		if (isSetupPasswordPath(path)) {
+			const response = withSecurityHeaders(await resolve(event));
+			response.headers.set('cache-control', 'no-store');
+			response.headers.set('referrer-policy', 'no-referrer');
+			return response;
 		}
 
 		if (path === '/auth/oidc/start' && oidcIntent === 'login') {

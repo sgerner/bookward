@@ -235,7 +235,8 @@ export function resolveLinkAlert(
 }
 
 export function resolveEnrollAlert(
-	reason: EnrollErrorCode | boolean | undefined
+	reason: EnrollErrorCode | boolean | undefined,
+	surface: 'account' | 'admin' = 'account'
 ): { message: string; tone: 'error' | 'warning' } | null {
 	if (!reason) return null;
 	switch (reason) {
@@ -243,19 +244,25 @@ export function resolveEnrollAlert(
 			return {
 				tone: 'error',
 				message:
-					'That single sign-on identity is not linked to this account. Confirm using an SSO identity already connected below.'
+					surface === 'admin'
+						? 'That single sign-on identity is not linked to this account. Confirm using your connected SSO account.'
+						: 'That single sign-on identity is not linked to this account. Confirm using an SSO identity already connected below.'
 			};
 		case 'no_identity':
 			return {
 				tone: 'error',
 				message:
-					'Link a single sign-on identity to this account before confirming enrollment with SSO.'
+					surface === 'admin'
+						? 'Link a single sign-on identity in Account settings before confirming with SSO.'
+						: 'Link a single sign-on identity to this account before confirming enrollment with SSO.'
 			};
 		case 'stale_auth':
 			return {
 				tone: 'error',
 				message:
-					'The SSO provider did not confirm a fresh sign-in (missing or older authentication time). Sign in again at your provider when prompted.'
+					surface === 'admin'
+						? 'The SSO provider did not confirm a fresh sign-in. Sign in again at your provider when prompted.'
+						: 'The SSO provider did not confirm a fresh sign-in (missing or older authentication time). Sign in again at your provider when prompted.'
 			};
 		case 'expired':
 			return {
@@ -297,7 +304,9 @@ export function resolveEnrollAlert(
 			return {
 				tone: 'error',
 				message:
-					'Single sign-on confirmation is temporarily unavailable because the provider could not be reached or returned an invalid response. Try again shortly.'
+					surface === 'admin'
+						? 'Single sign-on confirmation is temporarily unavailable. Try again shortly.'
+						: 'Single sign-on confirmation is temporarily unavailable because the provider could not be reached or returned an invalid response. Try again shortly.'
 			};
 		default:
 			return {

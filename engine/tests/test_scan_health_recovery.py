@@ -23,6 +23,7 @@ from afterword_engine.covers import (
 from afterword_engine.database import (
     DEFAULT_SOURCES,
     MIGRATIONS,
+    _execute_migration_script,
     initialize,
     row,
     rows,
@@ -146,7 +147,7 @@ def test_default_sources_seed_even_when_custom_source_shares_default_name(tmp_pa
             "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
         )
         for version, script in MIGRATIONS:
-            con.executescript(script)
+            _execute_migration_script(con, script)
             con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
         con.execute(
             "INSERT INTO sources(name, url, kind, enabled, is_default) VALUES(?, ?, 'web', 1, 0)",

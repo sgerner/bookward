@@ -3,10 +3,15 @@
   import { enhance, type SubmitFunction } from "$app/forms";
   import { fade, fly, slide } from "svelte/transition";
   import {
+    BookCheck,
+    Bookmark,
+    BookOpen,
     Check,
     ClipboardList,
     Download,
     Link2,
+    Pause,
+    Play,
     Plus,
     RefreshCw,
     Search,
@@ -35,9 +40,13 @@
   } from "#lib/source-health.js";
   import type {
     ActionResponseData,
+    BookCheckResult,
+    CatalogSearchResult,
     FormState,
+    LibraryStatus,
     OptimisticChange,
     OptimisticFactory,
+    PageBook,
     PageProfile,
     PageSource,
     ReaderPageData,
@@ -59,12 +68,17 @@
     sourceEnabled,
     optimisticDefaultToggle,
     optimisticSourceToggle,
+    optimisticBulkSourceToggle = () => {},
     setPending,
     withPending,
     isPending,
     isSourceScanning = () => false,
     announceActionError,
     onSourceEditSuccess,
+    librarrConnected = false,
+    candidateStatusOverrides = {},
+    onOpenMarkRead,
+    onOpenLibrarrSearch,
     motionDuration,
     motionDelay,
   }: {
@@ -79,12 +93,23 @@
     sourceEnabled: (source: { id: number; enabled: number }) => boolean;
     optimisticDefaultToggle: () => OptimisticChange;
     optimisticSourceToggle: OptimisticFactory;
+    optimisticBulkSourceToggle?: OptimisticFactory;
     setPending: SetPendingFn;
     withPending: (key: string, add: boolean) => void;
     isPending: (key: string) => boolean;
     isSourceScanning?: (source: PageSource) => boolean;
     announceActionError: (message: string) => void;
     onSourceEditSuccess: (data?: ActionResponseData, sourceId?: number) => void;
+    librarrConnected?: boolean;
+    candidateStatusOverrides?: Record<number, string>;
+    onOpenMarkRead?: (
+      book: PageBook,
+      options?: { historical?: boolean; preserveOpener?: boolean },
+    ) => void;
+    onOpenLibrarrSearch?: (
+      book: { id: number; title: string; author: string },
+      options?: { preserveOpener?: boolean },
+    ) => void;
     motionDuration: (duration: number) => number;
     motionDelay: (index: number, step?: number) => number;
   } = $props();
@@ -95,6 +120,7 @@
     untrack(() =>
       formStateProp?.opmlImport ||
       formStateProp?.sourceZeroMatchConfirm ||
+      formStateProp?.bookSearch ||
       formStateProp?.bookCheck ||
       formStateProp?.pastedSourceImport ||
       (formStateProp?.pastedSourcePreview &&
@@ -112,17 +138,24 @@
         ? "opml"
         : formStateProp?.sourceZeroMatchConfirm
           ? "url"
-          : formStateProp?.bookCheck
+          : formStateProp?.bookSearch || formStateProp?.bookCheck
             ? "check"
             : "paste",
     ),
   );
   let pasteName = $state("");
   let pasteText = $state("");
-  let checkBookTitle = $state("");
-  let checkBookAuthor = $state("");
-  let checkBookIsbn = $state("");
-  let checkBookValidationError = $state("");
+  let bookSearchQuery = $state(untrack(() => formStateProp?.bookSearch?.query ?? ""));
+  let bookSearchValidationError = $state("");
+  let bookSearchResults = $state<CatalogSearchResult[]>(
+    untrack(() => formStateProp?.bookSearch?.results ?? []),
+  );
+  let bookSearchAttempted = $state(untrack(() => Boolean(formStateProp?.bookSearch)));
+  let activeBookCheck = $state<BookCheckResult | null>(
+    untrack(() => formStateProp?.bookCheck ?? null),
+  );
+  let selectedMatchKey = $state("");
+  let localCandidateStatusOverrides = $state<Record<number, LibraryStatus | null>>({});
   let sourceSearch = $state("");
   let statusFilter = $state<SourceStatusFilter>("all");
   let filterStatusImmediate = $state(false);
@@ -140,31 +173,121 @@
   let opmlExporting = $state(false);
   let sourceScheduleOverride = $state<number | null>(null);
 
-  const checkBookHasIsbn = $derived(checkBookIsbn.trim().length > 0);
-  const checkBookNeedsAuthor = $derived(
-    checkBookTitle.trim().length > 0 &&
-      checkBookAuthor.trim().length === 0 &&
-      !checkBookHasIsbn,
-  );
+  function catalogMatchKey(match: {
+    provider?: string;
+    provider_id?: string;
+    isbn13?: string;
+    isbn10?: string;
+    title: string;
+    author: string;
+  }): string {
+    if (match.provider && match.provider_id) {
+      return `${match.provider}:${match.provider_id}`;
+    }
+    if (match.isbn13) return `isbn13:${match.isbn13}`;
+    if (match.isbn10) return `isbn10:${match.isbn10}`;
+    return `${match.title.toLowerCase()}::${match.author.toLowerCase()}`;
+  }
 
-  const handleCheckBookSubmit: SubmitFunction = (input) => {
-    const title = String(input.formData.get("title") ?? "").trim();
-    const author = String(input.formData.get("author") ?? "").trim();
-    const isbn = String(input.formData.get("isbn") ?? "").trim();
-    if (!title && !isbn) {
-      checkBookValidationError = "Enter a book title and author, or an ISBN.";
+  function effectiveLibraryStatus(
+    candidateId: number | null | undefined,
+    fallback: LibraryStatus | null | undefined,
+  ): LibraryStatus | null {
+    if (typeof candidateId === "number" && candidateId > 0) {
+      if (candidateId in localCandidateStatusOverrides) {
+        return localCandidateStatusOverrides[candidateId] ?? null;
+      }
+      const external = candidateStatusOverrides[candidateId];
+      if (
+        external === "read" ||
+        external === "saved" ||
+        external === "imported" ||
+        external === "maybe_later" ||
+        external === "rejected"
+      ) {
+        return external;
+      }
+      if (external === "new" || external === "checked" || external === "recommended") {
+        return null;
+      }
+    }
+    return fallback ?? null;
+  }
+
+  function formatReleaseDisplay(
+    releaseDate: string | null | undefined,
+    dateKind?: string,
+  ): string {
+    const raw = (releaseDate ?? "").trim();
+    if (!raw) return "";
+    if (dateKind === "year" || /^\d{4}$/.test(raw) || raw.endsWith("-01-01")) {
+      return raw.slice(0, 4);
+    }
+    return raw;
+  }
+
+  function bookCheckToPageBook(check: BookCheckResult): PageBook {
+    const status = effectiveLibraryStatus(check.candidate_id, check.library_status);
+    return {
+      id: check.candidate_id,
+      title: check.title,
+      author: check.author,
+      description: check.description,
+      cover_url: check.cover_url,
+      source_url: "",
+      release_date: check.release_date ?? null,
+      date_kind: check.date_kind ?? "unknown",
+      genres: check.genres,
+      score: check.score,
+      explanation: check.explanation,
+      status: status ?? check.candidate_status ?? "checked",
+      isbn13: check.isbn13 ?? "",
+      isbn10: check.isbn10 ?? "",
+    } as unknown as PageBook;
+  }
+
+  const handleBookSearchSubmit: SubmitFunction = (input) => {
+    const q = String(input.formData.get("q") ?? "").trim();
+    if (!q) {
+      bookSearchValidationError = "Enter a book title, author, or ISBN to search.";
       input.cancel();
       return;
     }
-    if (title && !author && !isbn) {
-      checkBookValidationError =
-        "Enter an author alongside the title, or provide an ISBN instead.";
-      input.cancel();
-      return;
-    }
-    checkBookValidationError = "";
-    return setPending("check-book")(input);
+    bookSearchValidationError = "";
+    return setPending("search-book")(input);
   };
+
+  function handleSelectCatalogMatch(matchKey: string): SubmitFunction {
+    return (input) => {
+      selectedMatchKey = matchKey;
+      return setPending(`check-book-${matchKey}`)(input);
+    };
+  }
+
+  function handleCheckedBookShortlist(candidateId: number, targetStatus: "saved" | "recommended"): SubmitFunction {
+    return setPending(`check-decide-${candidateId}`, () => {
+      const prev =
+        candidateId in localCandidateStatusOverrides
+          ? localCandidateStatusOverrides[candidateId]
+          : undefined;
+      localCandidateStatusOverrides = {
+        ...localCandidateStatusOverrides,
+        [candidateId]: targetStatus === "saved" ? "saved" : null,
+      };
+      return {
+        commit: () => {},
+        rollback: () => {
+          const next = { ...localCandidateStatusOverrides };
+          if (prev === undefined) {
+            delete next[candidateId];
+          } else {
+            next[candidateId] = prev;
+          }
+          localCandidateStatusOverrides = next;
+        },
+      };
+    });
+  }
 
   function libraryStatusLabel(
     status: string | null | undefined,
@@ -301,6 +424,69 @@
     ),
   );
 
+  function isEligibleCustomSource(source: PageSource): boolean {
+    return (
+      !source.is_default &&
+      source.kind !== "builtin" &&
+      source.kind !== "association"
+    );
+  }
+
+  const exportableWebSources = $derived(
+    sources.filter(
+      (source) =>
+        source.kind === "web" && !source.is_default && Boolean(source.is_custom),
+    ),
+  );
+  const exportableActiveWebFeedCount = $derived(
+    exportableWebSources.filter((source) => sourceEnabled(source)).length,
+  );
+  const exportablePausedWebFeedCount = $derived(
+    exportableWebSources.filter((source) => !sourceEnabled(source)).length,
+  );
+
+  const visibleCustomSources = $derived(
+    activePanel === "permanent"
+      ? filteredPermanentSources.filter(isEligibleCustomSource)
+      : activePanel === "one_time"
+        ? filteredOneTimeSources.filter(isEligibleCustomSource)
+        : activePanel === "pasted"
+          ? filteredPastedSources.filter(isEligibleCustomSource)
+          : [],
+  );
+  const visibleActiveCustomSources = $derived(
+    visibleCustomSources.filter((source) => sourceEnabled(source)),
+  );
+  const visiblePausedCustomSources = $derived(
+    visibleCustomSources.filter((source) => !sourceEnabled(source)),
+  );
+  const showBulkActionBar = $derived(
+    activePanel !== "import" &&
+      visibleCustomSources.length >= 2 &&
+      (visibleActiveCustomSources.length > 0 ||
+        visiblePausedCustomSources.length > 0),
+  );
+
+  let bulkActionBarEl = $state<HTMLDivElement | null>(null);
+  let restoreFocusAfterBulkAction = $state(false);
+
+  const handleBulkToggleEnhance: SubmitFunction = (input) => {
+    restoreFocusAfterBulkAction = true;
+    const inner = setPending("bulk-toggle-sources", optimisticBulkSourceToggle)(input);
+    return async (result) => {
+      if (typeof inner === "function") {
+        await inner(result);
+      }
+      if (restoreFocusAfterBulkAction && typeof document !== "undefined") {
+        restoreFocusAfterBulkAction = false;
+        const active = document.activeElement;
+        if (!active || active === document.body || (bulkActionBarEl && !document.contains(active))) {
+          document.getElementById("sources-active-panel")?.focus({ preventScroll: true });
+        }
+      }
+    };
+  };
+
   const activeTriagePool = $derived(
     activePanel === "one_time"
       ? sortedOneTimeSources
@@ -432,7 +618,12 @@
     separator: ", " | " · ",
   ): string {
     const reactivated = opml.reactivated ?? 0;
-    const parts = [`${opml.imported} added`];
+    const importedPaused = opml.importedPaused ?? 0;
+    const parts = [
+      importedPaused > 0
+        ? `${opml.imported} added (${importedPaused} paused)`
+        : `${opml.imported} added`,
+    ];
     if (reactivated > 0) {
       parts.push(`${reactivated} reactivated`);
     }
@@ -554,9 +745,25 @@
     } else if (formState?.opmlImport) {
       activePanel = "import";
       importMode = "opml";
+    } else if (formState?.bookSearch) {
+      activePanel = "import";
+      importMode = "check";
+      bookSearchQuery = formState.bookSearch.query;
+      bookSearchResults = formState.bookSearch.results;
+      bookSearchAttempted = true;
     } else if (formState?.bookCheck) {
       activePanel = "import";
       importMode = "check";
+      activeBookCheck = formState.bookCheck;
+      const checkedCandidateId = formState.bookCheck.candidate_id;
+      if (checkedCandidateId > 0) {
+        const currentLocal = untrack(() => localCandidateStatusOverrides);
+        if (checkedCandidateId in currentLocal) {
+          const nextLocal = { ...currentLocal };
+          delete nextLocal[checkedCandidateId];
+          localCandidateStatusOverrides = nextLocal;
+        }
+      }
     } else if (formState?.pastedSourcePreview) {
       activePanel = "import";
       importMode = "paste";
@@ -1449,7 +1656,9 @@
           ? `${formatPastedAppendSummary(formState.pastedSourceAppend)}.`
           : formState?.opmlImport
             ? `${formatOpmlSummary(formState.opmlImport, ", ")}.`
-            : ""}
+            : formState?.bulkSourceToggle
+              ? (formState.message ?? "")
+              : ""}
   immediate
   paused={activeView !== "sources"}
 />
@@ -1486,7 +1695,9 @@
       class="card min-w-0 preset-tonal-surface p-4 sm:p-6"
     >
       {#if activePanel === "import"}
-        <div class="mx-auto max-w-2xl">
+        <div
+          class={`mx-auto transition-[max-width] duration-200 ${importMode === "check" && (bookSearchResults.length > 0 || activeBookCheck) ? "max-w-5xl" : "max-w-2xl"}`}
+        >
 <SegmentedTabs
             tabs={importModes}
             bind:value={importMode}
@@ -1662,140 +1873,343 @@
                   </form>
                   </section>
                 {:else if importMode === "check"}
-                  <section aria-labelledby="sources-check-book-heading">
+                  <section aria-labelledby="sources-check-book-heading" class="space-y-5">
                     <h2 id="sources-check-book-heading" class="sr-only">Check a book</h2>
                     <form
-                      class="space-y-4"
+                      class="space-y-3"
                       method="POST"
-                      action="?/checkBook"
+                      action="?/searchBook"
                       aria-labelledby="sources-check-book-heading"
                       novalidate
-                      use:enhance={handleCheckBookSubmit}
+                      use:enhance={handleBookSearchSubmit}
                     >
-                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                    <p id="check-book-guidance" class="text-xs text-surface-600-400">
-                      Enter both a title and author, or enter an ISBN alone.
-                    </p>
-                    <div class="grid gap-3 sm:grid-cols-2">
-                      <label class="block text-sm font-medium text-surface-800-200">
-                        Title
-                        <input
-                          class="input mt-1.5 w-full min-w-0 max-w-full"
-                          name="title"
-                          maxlength={300}
-                          placeholder="e.g. Dune Messiah"
-                          bind:value={checkBookTitle}
-                          oninput={() => {
-                            if (checkBookValidationError) checkBookValidationError = "";
-                          }}
-                          aria-describedby="check-book-guidance"
-                        />
-                      </label>
-                      <label class="block text-sm font-medium text-surface-800-200">
-                        Author (required without ISBN)
-                        <input
-                          class="input mt-1.5 w-full min-w-0 max-w-full"
-                          name="author"
-                          maxlength={200}
-                          placeholder="e.g. Frank Herbert"
-                          bind:value={checkBookAuthor}
-                          oninput={() => {
-                            if (checkBookValidationError) checkBookValidationError = "";
-                          }}
-                          aria-invalid={checkBookNeedsAuthor || Boolean(checkBookValidationError) ? "true" : undefined}
-                          aria-describedby={checkBookNeedsAuthor || checkBookValidationError ? "check-book-validation-guidance" : "check-book-guidance"}
-                        />
-                      </label>
-                    </div>
-                    <label class="block text-sm font-medium text-surface-800-200">
-                      ISBN (optional)
-                      <input
-                        class="input mt-1.5 w-full min-w-0 max-w-full"
-                        name="isbn"
-                        maxlength={32}
-                        placeholder="978…"
-                        bind:value={checkBookIsbn}
-                        oninput={() => {
-                          if (checkBookValidationError) checkBookValidationError = "";
-                        }}
-                        aria-describedby="check-book-guidance"
-                      />
-                    </label>
-                    {#if checkBookValidationError || checkBookNeedsAuthor}
-                      <p
-                        id="check-book-validation-guidance"
-                        role={checkBookValidationError ? "alert" : undefined}
-                        class="text-xs font-medium text-warning-700-300"
-                      >
-                        {checkBookValidationError || "Enter an author alongside the title, or provide an ISBN instead."}
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <p id="check-book-guidance" class="text-xs text-surface-600-400">
+                        Search Open Library and Google Books, then select the right edition to score and act on.
                       </p>
-                    {/if}
-                    <button
-                      class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
-                      type="submit"
-                      aria-disabled={isPending("check-book") || checkBookNeedsAuthor}
-                      aria-busy={isPending("check-book")}
-                    >
-                      {#if isPending("check-book")}
-                        <RefreshCw size={16} class="animate-spin" />
-                      {:else}
-                        <Sparkles size={16} />
+                      <div class="flex flex-col gap-2 sm:flex-row sm:items-end">
+                        <label class="block min-w-0 flex-1 text-sm font-medium text-surface-800-200">
+                          Title, author, or ISBN
+                          <input
+                            class="input mt-1.5 w-full min-w-0 max-w-full"
+                            name="q"
+                            type="search"
+                            maxlength={300}
+                            placeholder="e.g. Dune Messiah, Frank Herbert, or 9780441172719"
+                            bind:value={bookSearchQuery}
+                            oninput={() => {
+                              if (bookSearchValidationError) bookSearchValidationError = "";
+                            }}
+                            aria-invalid={Boolean(bookSearchValidationError) ? "true" : undefined}
+                            aria-describedby={bookSearchValidationError ? "check-book-validation-guidance" : "check-book-guidance"}
+                          />
+                        </label>
+                        <button
+                          class="btn btn-reflow min-h-11 shrink-0 preset-filled-primary-500"
+                          type="submit"
+                          aria-disabled={isPending("search-book")}
+                          aria-busy={isPending("search-book")}
+                        >
+                          {#if isPending("search-book")}
+                            <RefreshCw size={16} class="animate-spin" />
+                          {:else}
+                            <Search size={16} />
+                          {/if}
+                          Search catalog
+                        </button>
+                      </div>
+                      {#if bookSearchValidationError}
+                        <p
+                          id="check-book-validation-guidance"
+                          role="alert"
+                          class="text-xs font-medium text-warning-700-300"
+                        >
+                          {bookSearchValidationError}
+                        </p>
                       {/if}
-                      Check fit
-                    </button>
-                  </form>
+                    </form>
 
-                  {#if formState?.bookCheck}
-                    {@const check = formState.bookCheck}
-                    <div
-                      transition:slide={{ duration: motionDuration(220) }}
-                      class="mt-5 flex min-w-0 flex-wrap items-start gap-4 border-l-2 border-primary-500 preset-tonal-surface p-4"
-                    >
-                      {#if check.cover_url}
-                        <img
-                          src={check.cover_url}
-                          alt={`Cover of ${check.title}`}
-                          class="h-24 w-16 shrink-0 rounded object-cover shadow-sm"
-                        />
-                      {/if}
-                      <div class="min-w-0 flex-1 space-y-2">
-                        <div class="flex flex-wrap items-center justify-between gap-2">
-                          <div class="min-w-0">
-                            <h3 class="text-reflow font-semibold text-surface-950-50">
-                              {check.title}
-                            </h3>
-                            <p class="text-xs text-surface-600-400">{check.author}</p>
+                    {#if bookSearchResults.length > 0 || activeBookCheck}
+                      {@const check = activeBookCheck}
+                      <div
+                        class={`grid min-w-0 gap-4 ${bookSearchResults.length > 0 && check ? "lg:grid-cols-[minmax(0,20rem)_minmax(0,1fr)] lg:items-start" : ""}`}
+                      >
+                        {#if bookSearchResults.length > 0}
+                          <div class="min-w-0 space-y-2" aria-label="Catalog search matches">
+                            <p class="text-xs font-medium uppercase tracking-wide text-surface-600-400">
+                              Catalog matches ({bookSearchResults.length})
+                            </p>
+                            <ul class="space-y-2">
+                              {#each bookSearchResults as match, idx (catalogMatchKey(match) + "-" + idx)}
+                                {@const matchKey = catalogMatchKey(match)}
+                                {@const matchPendingKey = `check-book-${matchKey}`}
+                                {@const isSelected =
+                                  Boolean(
+                                    check &&
+                                      ((match.candidate_id != null && check.candidate_id === match.candidate_id) ||
+                                        (match.isbn13 && check.isbn13 === match.isbn13) ||
+                                        (match.title.toLowerCase() === check.title.toLowerCase() &&
+                                          match.author.toLowerCase() === check.author.toLowerCase())),
+                                  ) || selectedMatchKey === matchKey}
+                                {@const matchStatus = effectiveLibraryStatus(match.candidate_id, match.library_status)}
+                                <li>
+                                  <form
+                                    method="POST"
+                                    action="?/checkBook"
+                                    use:enhance={handleSelectCatalogMatch(matchKey)}
+                                  >
+                                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                    <input type="hidden" name="title" value={match.title} />
+                                    <input type="hidden" name="author" value={match.author} />
+                                    <input type="hidden" name="isbn13" value={match.isbn13} />
+                                    <input type="hidden" name="isbn10" value={match.isbn10} />
+                                    <input type="hidden" name="description" value={match.description} />
+                                    <input type="hidden" name="cover_url" value={match.cover_url} />
+                                    <input type="hidden" name="release_date" value={match.release_date ?? ""} />
+                                    <input type="hidden" name="date_kind" value={match.date_kind ?? "unknown"} />
+                                    <input type="hidden" name="genres" value={JSON.stringify(match.genres ?? [])} />
+                                    <input type="hidden" name="provider" value={match.provider} />
+                                    <input type="hidden" name="provider_id" value={match.provider_id} />
+                                    <input type="hidden" name="openlibrary_work_id" value={match.openlibrary_work_id ?? ""} />
+                                    <button
+                                      type="submit"
+                                      data-catalog-match={matchKey}
+                                      aria-pressed={isSelected}
+                                      aria-busy={isPending(matchPendingKey)}
+                                      class={`flex w-full min-w-0 items-start gap-3 rounded-container border p-3 text-left transition-colors ${isSelected ? "border-primary-500 preset-tonal-primary" : "border-surface-300-700 preset-tonal-surface hover:border-primary-400"}`}
+                                    >
+                                      {#if match.cover_url}
+                                        <img
+                                          src={match.cover_url}
+                                          alt={`Cover of ${match.title}`}
+                                          class="h-16 w-11 shrink-0 rounded object-cover shadow-sm"
+                                        />
+                                      {:else}
+                                        <div
+                                          class="flex h-16 w-11 shrink-0 items-center justify-center rounded border border-surface-300-700 bg-surface-200-800 text-surface-600-400"
+                                          aria-hidden="true"
+                                        >
+                                          <BookOpen size={16} />
+                                        </div>
+                                      {/if}
+                                      <div class="min-w-0 flex-1 space-y-1">
+                                        <div class="flex items-start justify-between gap-2">
+                                          <p class="text-reflow text-sm font-semibold text-surface-950-50">
+                                            {match.title}
+                                          </p>
+                                          {#if isPending(matchPendingKey)}
+                                            <RefreshCw size={14} class="mt-0.5 shrink-0 animate-spin text-primary-600-400" />
+                                          {/if}
+                                        </div>
+                                        <p class="text-xs text-surface-600-400">
+                                          {match.author}{#if match.publish_year}{" · "}{match.publish_year}{/if}
+                                        </p>
+                                        {#if matchStatus}
+                                          <span
+                                            data-library-status={matchStatus}
+                                            class={`badge text-xs font-medium ${libraryStatusBadgeClass(matchStatus)}`}
+                                          >
+                                            {libraryStatusLabel(matchStatus, match.library_rating)}
+                                          </span>
+                                        {/if}
+                                      </div>
+                                    </button>
+                                  </form>
+                                </li>
+                              {/each}
+                            </ul>
                           </div>
-                          <div class="flex flex-wrap items-center gap-1.5">
-                            {#if check.library_status}
-                              <span
-                                data-library-status={check.library_status}
-                                class={`badge text-xs font-medium ${libraryStatusBadgeClass(check.library_status)}`}
-                              >
-                                {libraryStatusLabel(check.library_status, check.library_rating)}
-                              </span>
-                            {/if}
-                            <span
-                              class={`badge text-xs font-semibold ${check.score >= 75 ? "preset-filled-success-500" : check.score >= 60 ? "preset-filled-primary-500" : check.score >= 45 ? "preset-filled-warning-500" : "preset-tonal-surface"}`}
-                            >
-                              {#if check.has_reads}
-                                {Math.round(check.score)}% · {check.verdict}
+                        {/if}
+
+                        {#if check}
+                          {@const detailStatus = effectiveLibraryStatus(check.candidate_id, check.library_status)}
+                          {@const isShortlisted = detailStatus === "saved" || detailStatus === "imported"}
+                          {@const isRead = detailStatus === "read"}
+                          {@const releaseDisplay = formatReleaseDisplay(check.release_date, check.date_kind)}
+                          <article
+                            transition:slide={{ duration: motionDuration(220) }}
+                            aria-label={`Book details for ${check.title}`}
+                            data-book-check-detail={check.candidate_id}
+                            class="min-w-0 space-y-4 rounded-container border-l-2 border-primary-500 preset-tonal-surface p-4 sm:p-5"
+                          >
+                            <div class="flex min-w-0 flex-wrap items-start gap-4">
+                              {#if check.cover_url}
+                                <img
+                                  src={check.cover_url}
+                                  alt={`Cover of ${check.title}`}
+                                  class="h-28 w-20 shrink-0 rounded object-cover shadow-sm"
+                                />
                               {:else}
-                                {check.verdict}
+                                <div
+                                  class="flex h-28 w-20 shrink-0 items-center justify-center rounded border border-surface-300-700 bg-surface-200-800 text-surface-600-400"
+                                  aria-hidden="true"
+                                >
+                                  <BookOpen size={22} />
+                                </div>
                               {/if}
-                            </span>
-                          </div>
-                        </div>
-                        {#if check.explanation.length > 0}
-                          <ul class="space-y-1 text-xs leading-5 text-surface-700-300">
-                            {#each check.explanation as reason, idx (idx)}
-                              <li class="text-reflow">· {reason}</li>
-                            {/each}
-                          </ul>
+                              <div class="min-w-0 flex-1 space-y-2">
+                                <div class="flex flex-wrap items-start justify-between gap-2">
+                                  <div class="min-w-0">
+                                    <h3 class="text-reflow text-lg font-semibold text-surface-950-50">
+                                      {check.title}
+                                    </h3>
+                                    <p class="text-sm text-surface-600-400">
+                                      {check.author}{#if releaseDisplay}{" · "}{releaseDisplay}{/if}
+                                    </p>
+                                    {#if check.isbn13 || check.isbn10}
+                                      <p class="mt-0.5 text-xs text-surface-600-400">
+                                        ISBN {check.isbn13 || check.isbn10}
+                                      </p>
+                                    {/if}
+                                  </div>
+                                  <div class="flex flex-wrap items-center gap-1.5">
+                                    {#if detailStatus}
+                                      <span
+                                        data-library-status={detailStatus}
+                                        class={`badge text-xs font-medium ${libraryStatusBadgeClass(detailStatus)}`}
+                                      >
+                                        {libraryStatusLabel(detailStatus, check.library_rating)}
+                                      </span>
+                                    {/if}
+                                    <span
+                                      class={`badge text-xs font-semibold ${check.score >= 75 ? "preset-filled-success-500" : check.score >= 60 ? "preset-filled-primary-500" : check.score >= 45 ? "preset-filled-warning-500" : "preset-tonal-surface"}`}
+                                    >
+                                      {#if check.has_reads}
+                                        {Math.round(check.score)}% · {check.verdict}
+                                      {:else}
+                                        {check.verdict}
+                                      {/if}
+                                    </span>
+                                  </div>
+                                </div>
+
+                                {#if check.genres && check.genres.length > 0}
+                                  <div class="flex flex-wrap gap-1.5" aria-label="Genres">
+                                    {#each check.genres.slice(0, 6) as genre (genre)}
+                                      <span class="badge preset-tonal-surface text-xs">
+                                        {genre}
+                                      </span>
+                                    {/each}
+                                  </div>
+                                {/if}
+                              </div>
+                            </div>
+
+                            {#if check.explanation.length > 0}
+                              <div class="space-y-1">
+                                <p class="text-xs font-semibold uppercase tracking-wide text-surface-600-400">
+                                  Why it fits
+                                </p>
+                                <ul class="space-y-1 text-xs leading-5 text-surface-700-300">
+                                  {#each check.explanation as reason, idx (idx)}
+                                    <li class="text-reflow">· {reason}</li>
+                                  {/each}
+                                </ul>
+                              </div>
+                            {/if}
+
+                            {#if check.description}
+                              <div class="space-y-1">
+                                <p class="text-xs font-semibold uppercase tracking-wide text-surface-600-400">
+                                  Synopsis
+                                </p>
+                                <p class="text-reflow text-sm leading-relaxed text-surface-800-200">
+                                  {check.description}
+                                </p>
+                              </div>
+                            {/if}
+
+                            {#if check.candidate_id > 0}
+                              <div class="flex flex-wrap items-center gap-2 border-t border-surface-300-700 pt-3">
+                                <form
+                                  method="POST"
+                                  action="?/decide"
+                                  use:enhance={handleCheckedBookShortlist(
+                                    check.candidate_id,
+                                    isShortlisted ? "recommended" : "saved",
+                                  )}
+                                >
+                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                  <input type="hidden" name="id" value={check.candidate_id} />
+                                  <input
+                                    type="hidden"
+                                    name="status"
+                                    value={isShortlisted ? "recommended" : "saved"}
+                                  />
+                                  <button
+                                    type="submit"
+                                    data-check-action="shortlist"
+                                    class={`btn btn-sm btn-reflow min-h-10 ${isShortlisted ? "preset-tonal-success" : "preset-filled-primary-500"}`}
+                                    aria-disabled={isPending(`check-decide-${check.candidate_id}`)}
+                                    aria-busy={isPending(`check-decide-${check.candidate_id}`)}
+                                  >
+                                    {#if isPending(`check-decide-${check.candidate_id}`)}
+                                      <RefreshCw size={15} class="animate-spin" />
+                                    {:else if isShortlisted}
+                                      <Check size={15} />
+                                    {:else}
+                                      <Bookmark size={15} />
+                                    {/if}
+                                    {isShortlisted ? "In Shortlist" : "Shortlist"}
+                                  </button>
+                                </form>
+
+                                {#if onOpenMarkRead}
+                                  <button
+                                    type="button"
+                                    data-check-action="mark-read"
+                                    class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                                    onclick={() => onOpenMarkRead(bookCheckToPageBook(check))}
+                                  >
+                                    <BookCheck size={15} />
+                                    {isRead ? "Update read" : "Mark Read"}
+                                  </button>
+                                {:else}
+                                  <form
+                                    method="POST"
+                                    action="?/markRead"
+                                    use:enhance={setPending(`check-read-${check.candidate_id}`)}
+                                  >
+                                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                    <input type="hidden" name="id" value={check.candidate_id} />
+                                    <button
+                                      type="submit"
+                                      data-check-action="mark-read"
+                                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                                      aria-busy={isPending(`check-read-${check.candidate_id}`)}
+                                    >
+                                      <BookCheck size={15} />
+                                      {isRead ? "Update read" : "Mark Read"}
+                                    </button>
+                                  </form>
+                                {/if}
+
+                                {#if librarrConnected && onOpenLibrarrSearch}
+                                  <button
+                                    type="button"
+                                    data-check-action="librarr"
+                                    class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
+                                    onclick={() =>
+                                      onOpenLibrarrSearch({
+                                        id: check.candidate_id,
+                                        title: check.title,
+                                        author: check.author,
+                                      })}
+                                  >
+                                    <Search size={15} />
+                                    Request in Librarr
+                                  </button>
+                                {/if}
+                              </div>
+                            {/if}
+                          </article>
                         {/if}
                       </div>
-                    </div>
-                  {/if}
+                    {:else if bookSearchAttempted}
+                      <p class="rounded-container border border-surface-300-700 preset-tonal-surface p-4 text-sm text-surface-700-300">
+                        No catalog matches found. Try a different title, author name, or 10/13-digit ISBN.
+                      </p>
+                    {/if}
                   </section>
                 {:else if importMode === "url"}
                   <section aria-labelledby="sources-add-url-heading">
@@ -1949,6 +2363,17 @@
                           </label>
                         </div>
                       </details>
+                      <label class="flex min-h-11 cursor-pointer items-center gap-2.5 py-1 text-xs leading-5 text-surface-700-300">
+                        <input
+                          type="checkbox"
+                          class="checkbox size-6 shrink-0"
+                          name="overrideMetadata"
+                          value="1"
+                        />
+                        <span>
+                          Override embedded Bookward feed settings (paused state, source type, and genre filters) with the form defaults above.
+                        </span>
+                      </label>
                       <button
                         class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500"
                         type="submit"
@@ -1985,6 +2410,17 @@
                     {/if}
 
                     <div class="space-y-3 border-t border-surface-200-800 pt-4">
+                      <div
+                        class="space-y-1 border-l-2 border-surface-400-600 pl-3 text-xs leading-5 text-surface-700-300"
+                        data-opml-export-scope
+                      >
+                        <p class="font-medium text-surface-900-100">
+                          Export includes {exportableActiveWebFeedCount} active and {exportablePausedWebFeedCount} paused custom web feed{exportableWebSources.length === 1 ? "" : "s"} with lifecycles and genre filters.
+                        </p>
+                        <p>
+                          Pasted lists{pastedSources.length > 0 ? ` (${pastedSources.length})` : ""} and the bundled demo source are omitted from OPML exports.
+                        </p>
+                      </div>
                       <InlineAlert message={opmlExportError} size="sm" />
                       <a
                         class="btn btn-reflow min-h-11 w-full preset-tonal-surface"
@@ -2042,6 +2478,83 @@
 
         <section aria-labelledby="sources-available-heading">
           <h2 id="sources-available-heading" class="sr-only">Available sources</h2>
+          {#if showBulkActionBar}
+            <div
+              bind:this={bulkActionBarEl}
+              class="mb-3 flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-surface-200-800 pb-3"
+              role="region"
+              aria-label="Bulk source actions"
+              data-bulk-source-actions
+            >
+              <p class="text-xs text-surface-600-400">
+                {visibleCustomSources.length} custom sources shown
+              </p>
+              <div class="flex min-w-0 flex-wrap items-center gap-2">
+                {#if visibleActiveCustomSources.length > 0}
+                  <form
+                    method="POST"
+                    action="?/bulkToggleSources"
+                    aria-labelledby="bulk-pause-shown-btn"
+                    use:enhance={handleBulkToggleEnhance}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                    <input type="hidden" name="enabled" value="0" />
+                    <input
+                      type="hidden"
+                      name="sourceIds"
+                      value={visibleActiveCustomSources.map((source) => source.id).join(",")}
+                    />
+                    <button
+                      id="bulk-pause-shown-btn"
+                      type="submit"
+                      class="btn btn-sm btn-reflow min-h-9 preset-tonal-warning"
+                      disabled={restoreFenced}
+                      aria-disabled={restoreFenced || isPending("bulk-toggle-sources")}
+                      aria-busy={isPending("bulk-toggle-sources")}
+                    >
+                      {#if isPending("bulk-toggle-sources")}
+                        <RefreshCw size={14} class="animate-spin" />
+                      {:else}
+                        <Pause size={14} />
+                      {/if}
+                      Pause all shown ({visibleActiveCustomSources.length})
+                    </button>
+                  </form>
+                {/if}
+                {#if visiblePausedCustomSources.length > 0}
+                  <form
+                    method="POST"
+                    action="?/bulkToggleSources"
+                    aria-labelledby="bulk-resume-shown-btn"
+                    use:enhance={handleBulkToggleEnhance}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                    <input type="hidden" name="enabled" value="1" />
+                    <input
+                      type="hidden"
+                      name="sourceIds"
+                      value={visiblePausedCustomSources.map((source) => source.id).join(",")}
+                    />
+                    <button
+                      id="bulk-resume-shown-btn"
+                      type="submit"
+                      class="btn btn-sm btn-reflow min-h-9 preset-tonal-primary"
+                      disabled={restoreFenced}
+                      aria-disabled={restoreFenced || isPending("bulk-toggle-sources")}
+                      aria-busy={isPending("bulk-toggle-sources")}
+                    >
+                      {#if isPending("bulk-toggle-sources")}
+                        <RefreshCw size={14} class="animate-spin" />
+                      {:else}
+                        <Play size={14} />
+                      {/if}
+                      Resume all shown ({visiblePausedCustomSources.length})
+                    </button>
+                  </form>
+                {/if}
+              </div>
+            </div>
+          {/if}
           {#if activePanel === "permanent"}
             {#if permanentAttentionSources.length || permanentHealthySources.length || permanentPausedSources.length || showDefaultSource}
               <div>

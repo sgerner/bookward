@@ -1117,9 +1117,8 @@ def test_digest_review_mints_personalized_run_and_replays_evidence(database):
         with connect() as con:
             evidence = load_decision_evidence(con, run_id)
             assert evidence is not None
-            assert evidence["decision"]["request_context"]["surface"] == "digest_review"
-            replay = verify_decision_evidence_replay(evidence)
-            assert replay["matches_archived"] is True
+            assert evidence["capture_status"] == "incomplete"
+            assert evidence["reason"] == "digest_subset"
 
         token = client.post(
             "/api/settings/api-tokens", json={"name": "Automation Reader"}
@@ -1130,8 +1129,7 @@ def test_digest_review_mints_personalized_run_and_replays_evidence(database):
         )
         assert v1_overview.status_code == 200
         v1_payload = v1_overview.json()
-        v1_run_id = v1_payload["recommendation_run_id"]
-        assert isinstance(v1_run_id, str) and len(v1_run_id) >= 8
+        assert v1_payload["recommendation_run_id"] == ""
         assert any(
             item["status"] == "recommended" for item in v1_payload["recommendations"]
         )
@@ -1139,10 +1137,11 @@ def test_digest_review_mints_personalized_run_and_replays_evidence(database):
             item["status"] == "saved" for item in v1_payload["recommendations"]
         )
         assert all(
-            item["recommendation_run_id"]
-            == (v1_run_id if item["status"] == "recommended" else "")
+            item["recommendation_run_id"] == ""
             for item in v1_payload["recommendations"]
+            if item["status"] == "recommended"
         )
+        assert len(rows("SELECT id FROM recommendation_runs")) == 1
 
 
 def test_overview_decision_archive_summarizes_visible_rows_beyond_the_page(database):
@@ -1304,11 +1303,8 @@ def test_digest_review_preserves_delivery_order_without_variety_notes_and_isolat
         with connect() as con:
             evidence = load_decision_evidence(con, digest_run_id)
             assert evidence is not None
-            assert (
-                evidence["decision"]["policy"]["discovery_slate"]["reason"]
-                == "digest_review"
-            )
-            assert verify_decision_evidence_replay(evidence)["matches_archived"] is True
+            assert evidence["capture_status"] == "incomplete"
+            assert evidence["reason"] == "digest_subset"
 
         # 3. Return to Discover page 2: window fallback keeps discover_seed, and explicit
         # seed_run_id=digest_run_id never supplies a Discover seed.

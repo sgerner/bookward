@@ -92,6 +92,17 @@ def oidc_allowed_hosts(raw: str | None = None) -> set[str]:
     return parse_allowed_hosts(source)
 
 
+def effective_oidc_allowed_hosts(
+    *,
+    allow_local_http: bool = False,
+    raw: str | None = None,
+) -> set[str]:
+    allowed = oidc_allowed_hosts(raw)
+    if allow_local_http:
+        allowed |= _LOOPBACK_OIDC_HOSTS
+    return allowed
+
+
 def valid_oidc_url(
     value: str,
     *,
@@ -212,7 +223,7 @@ def _validate_discovery_payload(
     allow_local_http: bool,
 ) -> dict[str, Any]:
     discovered_issuer = metadata.get("issuer") if isinstance(metadata, dict) else None
-    allowed = oidc_allowed_hosts()
+    allowed = effective_oidc_allowed_hosts(allow_local_http=allow_local_http)
     if (
         not isinstance(metadata, dict)
         or not isinstance(discovered_issuer, str)
@@ -267,6 +278,7 @@ def _validate_discovery_payload(
         if not valid_oidc_url(
             userinfo_endpoint,
             allow_local_http=allow_local_http,
+            allowed_hosts=allowed,
         ):
             raise CodedHTTPException(
                 502,
@@ -408,6 +420,7 @@ class OidcClient:
         *,
         timeout_seconds: float,
         endpoint_kind: str,
+        allow_local_http: bool = False,
         auth: tuple[str, str] | None = None,
         data: dict[str, str] | None = None,
         headers: dict[str, str] | None = None,
@@ -418,7 +431,9 @@ class OidcClient:
                 url,
                 allow_http=False,
                 allow_allowlisted_http=True,
-                allowed_hosts=oidc_allowed_hosts(),
+                allowed_hosts=effective_oidc_allowed_hosts(
+                    allow_local_http=allow_local_http,
+                ),
             )
         except ValueError as exc:
             detail = str(exc)
@@ -534,6 +549,7 @@ class OidcClient:
                 config.discovery_url,
                 timeout_seconds=DISCOVERY_TIMEOUT_SECONDS,
                 endpoint_kind="discovery",
+                allow_local_http=config.allow_local_http,
             )
             validated = _validate_discovery_payload(
                 raw_metadata,
@@ -558,6 +574,7 @@ class OidcClient:
         issuer: str,
         jwks_uri: str,
         kid: str | None,
+        allow_local_http: bool = False,
     ) -> dict[str, Any]:
         cache_key = self._active_cache_key(issuer)
         now = self._clock()
@@ -597,6 +614,7 @@ class OidcClient:
                     jwks_uri,
                     timeout_seconds=JWKS_TIMEOUT_SECONDS,
                     endpoint_kind="JWKS",
+                    allow_local_http=allow_local_http,
                 )
                 keys = _validate_jwks_payload(raw_jwks)
                 refreshed_at = self._clock()
@@ -614,6 +632,7 @@ class OidcClient:
                     jwks_uri,
                     timeout_seconds=JWKS_TIMEOUT_SECONDS,
                     endpoint_kind="JWKS",
+                    allow_local_http=allow_local_http,
                 )
                 keys = _validate_jwks_payload(raw_jwks)
                 ttl = float(settings.oidc_cache_ttl_seconds)
@@ -650,6 +669,7 @@ class OidcClient:
             metadata["token_endpoint"],
             timeout_seconds=TOKEN_TIMEOUT_SECONDS,
             endpoint_kind="token",
+            allow_local_http=config.allow_local_http,
             auth=token_auth,
             data={
                 "grant_type": "authorization_code",
@@ -701,6 +721,7 @@ class OidcClient:
             issuer=config.issuer,
             jwks_uri=metadata["jwks_uri"],
             kid=raw_kid,
+            allow_local_http=config.allow_local_http,
         )
 
         client_id = (settings.oidc_client_id or "").strip()
@@ -823,6 +844,7 @@ class OidcClient:
             userinfo_endpoint,
             timeout_seconds=USERINFO_TIMEOUT_SECONDS,
             endpoint_kind="userinfo",
+            allow_local_http=config.allow_local_http,
             headers={"Authorization": f"Bearer {access_token}"},
         )
         if not isinstance(userinfo, dict):

@@ -3,6 +3,7 @@
 	import { ArrowRight, BookOpen, Check, KeyRound, RefreshCw, Sparkles } from '@lucide/svelte';
 	import FormField from '#lib/components/FormField.svelte';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
+	import PasswordInput from '#lib/components/PasswordInput.svelte';
 	import {
 		enhanceValidatedForm,
 		fieldError,
@@ -169,14 +170,34 @@
 							error={fieldError(form, 'setup', 'password')}
 						>
 							{#snippet children(field)}
-								<input
+								<PasswordInput
 									{...field}
-									class="input min-h-12 w-full"
+									inputClass="input min-h-12 w-full"
 									name="password"
-									type="password"
 									autocomplete="new-password"
-									minlength="12"
+									minlength={12}
+									maxlength={1024}
 									required
+									toggleLabel="password"
+								/>
+							{/snippet}
+						</FormField>
+						<FormField
+							id="setup-confirm-password"
+							label="Confirm password"
+							labelClass="block text-sm font-semibold text-surface-800-200"
+							error={fieldError(form, 'setup', 'confirm_password')}
+						>
+							{#snippet children(field)}
+								<PasswordInput
+									{...field}
+									inputClass="input min-h-12 w-full"
+									name="confirm_password"
+									autocomplete="new-password"
+									minlength={12}
+									maxlength={1024}
+									required
+									toggleLabel="confirm password"
 								/>
 							{/snippet}
 						</FormField>
@@ -254,13 +275,13 @@
 							describedBy={loginCredentialError ? 'login-error-summary' : undefined}
 						>
 							{#snippet children(field)}
-								<input
+								<PasswordInput
 									{...field}
-									class="input min-h-12 w-full"
+									inputClass="input min-h-12 w-full"
 									name="password"
-									type="password"
 									autocomplete="current-password"
 									required
+									toggleLabel="password"
 								/>
 							{/snippet}
 						</FormField>
