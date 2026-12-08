@@ -358,10 +358,17 @@ export function mergeDiscoverPaginationSlice<T extends ReconcilableBook>(params:
   }
 
   const nextAdditional = [...additionalDiscoverBooks, ...newItems];
-  const liveOffset =
+  const baseLiveOffset =
     countDistinctRecommended(existingBooks, nextAdditional) +
     priorNonRecommendedCursor +
     incomingNonRecommendedCount;
+  const stalledDuplicateOnlySlice =
+    incomingItems.length > 0 &&
+    newItems.length === 0 &&
+    baseLiveOffset <= params.unfilteredDiscoverOffset;
+  const liveOffset = stalledDuplicateOnlySlice
+    ? params.unfilteredDiscoverOffset + incomingItems.length
+    : baseLiveOffset;
 
   const nextRunPatch =
     responseRunId && !activeRunId
@@ -1469,13 +1476,24 @@ export function createDiscoverSessionController<
           const newRecommendedAdded =
             appended.items.length - latestSlices.filteredDiscoverBooks.length;
           const triagedDuringLoad = appended.items.length - finalFiltered.length;
-          const nextFilteredOffset = Math.max(
+          const baseNextFilteredOffset = Math.max(
             countDistinctRecommended(finalFiltered),
             offset +
               newRecommendedAdded +
               nonRecommendedIncomingCount -
               triagedDuringLoad,
           );
+          const stalledFilteredDuplicateOnlySlice =
+            result.items.length > 0 &&
+            newRecommendedAdded === 0 &&
+            nonRecommendedIncomingCount === 0 &&
+            baseNextFilteredOffset <= offset;
+          const nextFilteredOffset = stalledFilteredDuplicateOnlySlice
+            ? Math.max(
+                countDistinctRecommended(finalFiltered),
+                offset + result.items.length - triagedDuringLoad,
+              )
+            : baseNextFilteredOffset;
           options.applyState({
             ...(appliedNewer
               ? {
@@ -1575,8 +1593,17 @@ export function createDiscoverSessionController<
         const incomingNonRecommendedCount = result.items.filter(
           (book) => book.status !== "recommended",
         ).length;
+        const stallOffsetAdvance =
+          result.items.length > 0 &&
+          merged.additionalDiscoverBooks.length ===
+            latestSlices.additionalDiscoverBooks.length &&
+          incomingNonRecommendedCount === 0
+            ? result.items.length
+            : 0;
         const extraNonRecommendedCursor =
-          priorNonRecommendedCursor + incomingNonRecommendedCount;
+          priorNonRecommendedCursor +
+          incomingNonRecommendedCount +
+          stallOffsetAdvance;
         const reconciledUnfilteredOffset = appliedNewer
           ? appliedNewer.unfilteredDiscoverOffset + extraNonRecommendedCursor
           : merged.unfilteredDiscoverOffset;

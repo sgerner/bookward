@@ -4721,6 +4721,101 @@ def _extract_owned_seed_rerank_state(
     return state
 
 
+def _extract_owned_seed_fatigue_anchor(
+    run_row: Any,
+    *,
+    caller_profile_id: str,
+    caller_session_id: str,
+) -> tuple[datetime, str] | None:
+    if run_row is None or not caller_profile_id or not caller_session_id:
+        return None
+    if not _EXPLORATION_PROFILE_ID_RE.fullmatch(caller_profile_id):
+        return None
+    raw_session = run_row["session_id"]
+    if not isinstance(raw_session, str):
+        return None
+    stored_session_id = raw_session.strip()
+    if not stored_session_id or stored_session_id != caller_session_id:
+        return None
+    raw_metadata = run_row["metadata"]
+    if (
+        not raw_metadata
+        or not isinstance(raw_metadata, str)
+        or not is_discovery_run_metadata(raw_metadata)
+    ):
+        return None
+    try:
+        parsed = json.loads(raw_metadata)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    if str(parsed.get("surface") or "").strip() == "digest_review":
+        return None
+    stored_profile = parsed.get("profile_id")
+    if (
+        not isinstance(stored_profile, str)
+        or not stored_profile.strip()
+        or stored_profile.strip() != caller_profile_id
+    ):
+        return None
+    raw_id = run_row["id"]
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        return None
+    try:
+        validated_run_id = _validate_identifier(raw_id.strip(), "recommendation run")
+    except ValueError:
+        return None
+    created_time, _ = _read_time(run_row["created_at"])
+    if created_time is None:
+        return None
+    return created_time, validated_run_id
+
+
+def _resolve_seed_fatigue_anchor(
+    connection,
+    *,
+    offset: int,
+    profile_id: str = "",
+    session_id: str = "",
+    seed_run_id: str | None = None,
+) -> tuple[datetime, str] | None:
+    if not seed_run_id or int(offset) <= 0:
+        return None
+    caller_profile_id = (profile_id or "").strip()
+    caller_session_id = (session_id or "").strip()
+    try:
+        if caller_session_id:
+            _validate_identifier(caller_session_id, "session identifier")
+        validated_seed = _validate_identifier(seed_run_id, "seed recommendation run")
+    except ValueError:
+        return None
+    if (
+        not caller_profile_id
+        or not caller_session_id
+        or not _connection_matches_profile(connection, caller_profile_id)
+    ):
+        return None
+    if connection is not None:
+        run_row = connection.execute(
+            "SELECT id, session_id, metadata, created_at FROM recommendation_runs "
+            "WHERE id=? AND session_id=?",
+            (validated_seed, caller_session_id),
+        ).fetchone()
+    else:
+        with profile_scope(caller_profile_id):
+            run_row = row(
+                "SELECT id, session_id, metadata, created_at FROM recommendation_runs "
+                "WHERE id=? AND session_id=?",
+                (validated_seed, caller_session_id),
+            )
+    return _extract_owned_seed_fatigue_anchor(
+        run_row,
+        caller_profile_id=caller_profile_id,
+        caller_session_id=caller_session_id,
+    )
+
+
 def _resolve_seed_rerank_state(
     connection,
     *,
@@ -5260,6 +5355,15 @@ def _prepare_tracked_recommendations(
                 track_impressions=effective_track,
             )
         )
+        seed_fatigue_anchor: tuple[datetime, str] | None = None
+        if surface != "digest_review" and seed_run_id and int(offset) > 0:
+            seed_fatigue_anchor = _resolve_seed_fatigue_anchor(
+                connection,
+                offset=offset,
+                profile_id=authenticated_profile_id,
+                session_id=effective_session_id,
+                seed_run_id=seed_run_id,
+            )
         if effective_track and seed_run_id and int(offset) > 0:
             seed_rerank_state = _resolve_seed_rerank_state(
                 connection,
@@ -5335,11 +5439,21 @@ def _prepare_tracked_recommendations(
                 candidate_vectors=cached_vectors,
             )
             if settings.impression_fatigue_enabled:
-                visible_day_counts = load_unacted_visible_impression_counts(
-                    connection,
-                    window_days=settings.impression_fatigue_window_days,
-                    now=ranking_at,
-                )
+                if seed_fatigue_anchor is not None:
+                    fatigue_anchor_at, fatigue_exclude_run_id = seed_fatigue_anchor
+                    visible_day_counts = load_unacted_visible_impression_counts(
+                        connection,
+                        window_days=settings.impression_fatigue_window_days,
+                        now=fatigue_anchor_at,
+                        visible_before=fatigue_anchor_at,
+                        exclude_run_id=fatigue_exclude_run_id,
+                    )
+                else:
+                    visible_day_counts = load_unacted_visible_impression_counts(
+                        connection,
+                        window_days=settings.impression_fatigue_window_days,
+                        now=ranking_at,
+                    )
                 ranked, fatigue_diagnostics = apply_impression_fatigue(
                     ranked,
                     visible_day_counts,

@@ -525,3 +525,487 @@ def test_unacted_visible_impression_counts_consecutive_reversals_and_empty_undon
         assert counts_end == {40: 2, 41: 1}
     finally:
         con.close()
+
+
+def test_load_unacted_visible_impression_counts_respects_visible_before_and_exclude_run_id(
+    tmp_path: Path, monkeypatch
+) -> None:
+    db_path = tmp_path / "fatigue-cutoff.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    seed_ts = datetime(2026, 11, 20, 10, 0, 0, tzinfo=UTC)
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute(
+            "INSERT OR IGNORE INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'List', 'https://example.com', 'rss', 1)"
+        )
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
+            "VALUES(101, 999, 'Pinned Book', 'Author', 'recommended', 'pinned book|author')"
+        )
+        rows_to_insert = [
+            ("run-d1", "2026-11-17T10:00:00+00:00"),
+            ("run-d2", "2026-11-18T10:00:00+00:00"),
+            ("run-d3", "2026-11-19T10:00:00+00:00"),
+            # Exact seed timestamp (must be excluded by strict '<')
+            ("run-seed-same", "2026-11-20T10:00:00+00:00"),
+            # After seed timestamp (must be excluded by visible_before)
+            ("run-after", "2026-11-20T10:00:05+00:00"),
+            # Earlier timestamp tied to active seed run (must be excluded by exclude_run_id)
+            ("run-seed-active", "2026-11-16T10:00:00+00:00"),
+        ]
+        for run_id, ts in rows_to_insert:
+            con.execute(
+                "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+                "VALUES(?, 'default', '1', 1, ?)",
+                (run_id, ts),
+            )
+            con.execute(
+                "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, presented_at, visible_at) "
+                "VALUES(?, 101, 1, 85.0, 1.0, ?, ?)",
+                (run_id, ts, ts),
+            )
+        con.commit()
+
+        # Live query without upper bound or run exclusion sees all 5 distinct days
+        assert load_unacted_visible_impression_counts(con, window_days=21, now=seed_ts) == {
+            101: 5
+        }
+        # Pinned query excludes >= seed_ts (Nov 20) and run-seed-active (Nov 16), leaving Nov 17-19 (3 days)
+        assert load_unacted_visible_impression_counts(
+            con,
+            window_days=21,
+            now=seed_ts,
+            visible_before=seed_ts,
+            exclude_run_id="run-seed-active",
+        ) == {101: 3}
+    finally:
+        con.close()
+
+
+def _seed_day4_pagination_candidates(
+    con,
+    *,
+    count: int = 16,
+    prior_days: list[str],
+    genre: str = "Science Fiction",
+) -> list[int]:
+    con.execute(
+        "INSERT OR IGNORE INTO sources(id, name, url, kind, enabled) "
+        "VALUES(999, 'List', 'https://example.com', 'rss', 1)"
+    )
+    cids: list[int] = []
+    for idx in range(1, count + 1):
+        score = round(90.0 - (idx - 1) * 0.04, 2)
+        con.execute(
+            "INSERT INTO candidates(id, source_id, title, author, genres, status, score, normalized_key) "
+            "VALUES(?, 999, ?, ?, ?, 'recommended', ?, ?)",
+            (
+                idx,
+                f"Book {idx:02d}",
+                f"Author {idx:02d}",
+                f'["{genre}"]',
+                score,
+                f"book {idx:02d}|author {idx:02d}",
+            ),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status) "
+            "VALUES(?, 'accepted')",
+            (idx,),
+        )
+        cids.append(idx)
+
+    # Top 8 candidates have prior visible days right at grace_days=3.
+    for day_idx, day_iso in enumerate(prior_days, start=1):
+        run_id = f"prior-day-{day_idx}"
+        con.execute(
+            "INSERT OR IGNORE INTO recommendation_runs(id, policy, policy_version, candidate_count, created_at) "
+            "VALUES(?, 'default', '1', 8, ?)",
+            (run_id, day_iso),
+        )
+        for rank, cid in enumerate(cids[:8], start=1):
+            con.execute(
+                "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, presented_at, visible_at) "
+                "VALUES(?, ?, ?, ?, 1.0, ?, ?)",
+                (run_id, cid, rank, round(90.0 - (cid - 1) * 0.04, 2), day_iso, day_iso),
+            )
+    return cids
+
+
+def test_continuation_pins_impression_fatigue_on_day_4_and_preserves_next_session_logging(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from datetime import timedelta
+    from fastapi.testclient import TestClient
+    from afterword_engine.database import transaction
+    from afterword_engine.main import app
+    from auth_helpers import authenticated_headers
+
+    db_path = tmp_path / "fatigue_day4.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+    headers = authenticated_headers()
+    now_utc = datetime.now(UTC)
+    prior_days = [
+        (now_utc - timedelta(days=d)).strftime("%Y-%m-%dT12:00:00Z")
+        for d in (3, 2, 1)
+    ]
+
+    with transaction() as con:
+        _seed_day4_pagination_candidates(con, count=16, prior_days=prior_days)
+
+    with TestClient(app, headers=headers) as client:
+        page1 = client.get("/api/recommendations?status=recommended&limit=8&offset=0")
+        assert page1.status_code == 200
+        page1_ids = [item["id"] for item in page1.json()]
+        seed_run_id = page1.headers["x-bookward-recommendation-run"]
+        assert page1_ids == list(range(1, 9))
+
+        # Log visible events for Page 1 (bringing candidates 1..8 to 4 distinct visible days)
+        vis = client.post(
+            "/api/telemetry/events",
+            json={
+                "events": [
+                    {
+                        "event_key": f"vis:{seed_run_id}:{cid}",
+                        "candidate_id": cid,
+                        "event_type": "visible",
+                        "run_id": seed_run_id,
+                    }
+                    for cid in page1_ids
+                ]
+            },
+        )
+        assert vis.status_code == 200
+
+        # Page 2 continuation with seed_run_id returns unseen candidates 9..16 with zero Page 1 repeats
+        page2 = client.get(
+            f"/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id={seed_run_id}"
+        )
+        assert page2.status_code == 200
+        page2_ids = [item["id"] for item in page2.json()]
+        assert page2_ids == list(range(9, 17))
+        assert set(page1_ids).isdisjoint(page2_ids)
+
+        # Next fresh session (offset=0, no seed_run_id) sees Page 1's recorded visibility and applies Day 4 decay
+        fresh_page1 = client.get("/api/recommendations?status=recommended&limit=8&offset=0")
+        assert fresh_page1.status_code == 200
+        fresh_ids = [item["id"] for item in fresh_page1.json()]
+        assert fresh_ids == list(range(9, 17))
+
+
+def test_filtered_continuation_and_utc_midnight_pin_impression_fatigue(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fastapi.testclient import TestClient
+    from afterword_engine.database import transaction
+    import afterword_engine.main as main_mod
+    from afterword_engine.main import app
+    from auth_helpers import authenticated_headers
+
+    db_path = tmp_path / "fatigue_filtered_midnight.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+    headers = authenticated_headers()
+
+    # Day 1 is 2026-10-31T12:00:00Z (inside 21-day window of 2026-11-20T23:59:30Z,
+    # outside 21-day window of 2026-11-21T00:00:30Z if evaluated live).
+    page1_time = datetime(2026, 11, 20, 23, 59, 30, tzinfo=UTC)
+    page2_time = datetime(2026, 11, 21, 0, 0, 30, tzinfo=UTC)
+    prior_days = [
+        "2026-10-31T12:00:00Z",
+        "2026-11-18T12:00:00Z",
+        "2026-11-19T12:00:00Z",
+    ]
+    with transaction() as con:
+        _seed_day4_pagination_candidates(
+            con, count=16, prior_days=prior_days, genre="Science Fiction"
+        )
+
+    current_time = [page1_time]
+
+    class _FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current_time[0] if tz is None else current_time[0].astimezone(tz)
+
+    monkeypatch.setattr(main_mod, "datetime", _FrozenDateTime)
+
+    with TestClient(app, headers=headers) as client:
+        f_page1 = client.get(
+            "/api/recommendations?status=recommended&limit=8&offset=0&genre=Science+Fiction"
+        )
+        assert f_page1.status_code == 200
+        f_page1_ids = [item["id"] for item in f_page1.json()]
+        filtered_seed = f_page1.headers["x-bookward-recommendation-run"]
+        assert f_page1_ids == list(range(1, 9))
+
+        # Anchor persisted created_at to page1_time and record visible events on Nov 20 23:59:45Z
+        with transaction() as con:
+            con.execute(
+                "UPDATE recommendation_runs SET created_at=? WHERE id=?",
+                (page1_time.isoformat(), filtered_seed),
+            )
+        vis = client.post(
+            "/api/telemetry/events",
+            json={
+                "events": [
+                    {
+                        "event_key": f"vis:{filtered_seed}:{cid}",
+                        "candidate_id": cid,
+                        "event_type": "visible",
+                        "run_id": filtered_seed,
+                        "occurred_at": "2026-11-20T23:59:45Z",
+                    }
+                    for cid in f_page1_ids
+                ]
+            },
+        )
+        assert vis.status_code == 200
+
+        # Cross UTC midnight to Nov 21 00:00:30Z and load Filtered Page 2
+        current_time[0] = page2_time
+        f_page2 = client.get(
+            f"/api/recommendations?status=recommended&limit=8&offset=8&genre=Science+Fiction&seed_run_id={filtered_seed}"
+        )
+        assert f_page2.status_code == 200
+        f_page2_ids = [item["id"] for item in f_page2.json()]
+        assert f_page2_ids == list(range(9, 17))
+        assert set(f_page1_ids).isdisjoint(f_page2_ids)
+
+
+def test_seed_fatigue_anchor_fences_unowned_and_malformed_seed_run_ids(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from datetime import timedelta
+    from fastapi.testclient import TestClient
+    from afterword_engine import profiles
+    from afterword_engine.database import transaction
+    from afterword_engine.main import _resolve_seed_fatigue_anchor, app
+    from auth_helpers import authenticated_headers
+
+    db_path = tmp_path / "fatigue_fence.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+    headers_a = authenticated_headers()
+
+    session_a = headers_a["x-bookward-session"]
+    admin = profiles.resolve_session(session_a)
+    assert admin is not None
+    profile_a = admin["profile_id"]
+    other_session, _ = profiles.create_session(admin["id"])
+    headers_a_session2 = {
+        "x-bookward-session": other_session,
+        "x-bookward-profile": profile_a,
+    }
+    import uuid
+    user_b = profiles.create_account("reader-b", f"cred-{uuid.uuid4().hex}")
+    session_b, _ = profiles.create_session(user_b["id"])
+    profile_b = user_b["profile_id"]
+
+    now_utc = datetime.now(UTC)
+    prior_days = [
+        (now_utc - timedelta(days=d)).strftime("%Y-%m-%dT12:00:00Z")
+        for d in (3, 2, 1)
+    ]
+    with transaction() as con:
+        _seed_day4_pagination_candidates(con, count=16, prior_days=prior_days)
+
+    with TestClient(app, headers=headers_a) as client:
+        page1 = client.get("/api/recommendations?status=recommended&limit=8&offset=0")
+        assert page1.status_code == 200
+        seed_run_id = page1.headers["x-bookward-recommendation-run"]
+        vis = client.post(
+            "/api/telemetry/events",
+            json={
+                "events": [
+                    {
+                        "event_key": f"vis:{seed_run_id}:{cid}",
+                        "candidate_id": cid,
+                        "event_type": "visible",
+                        "run_id": seed_run_id,
+                    }
+                    for cid in range(1, 9)
+                ]
+            },
+        )
+        assert vis.status_code == 200
+
+        with transaction() as con:
+            stored_session_id = con.execute(
+                "SELECT session_id FROM recommendation_runs WHERE id=?",
+                (seed_run_id,),
+            ).fetchone()[0]
+
+        # 1. Valid owned seed_run_id resolves cleanly
+        anchor = _resolve_seed_fatigue_anchor(
+            None,
+            offset=8,
+            profile_id=profile_a,
+            session_id=stored_session_id,
+            seed_run_id=seed_run_id,
+        )
+        assert anchor is not None
+        assert anchor[1] == seed_run_id
+
+        # 2. Wrong session on same profile fails closed
+        assert (
+            _resolve_seed_fatigue_anchor(
+                None,
+                offset=8,
+                profile_id=profile_a,
+                session_id="sess:different-session-id",
+                seed_run_id=seed_run_id,
+            )
+            is None
+        )
+        # HTTP call from another session falls back to live fatigue (does NOT use session A's timestamp)
+        unowned_page2 = client.get(
+            f"/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id={seed_run_id}",
+            headers=headers_a_session2,
+        )
+        assert unowned_page2.status_code == 200
+        assert [item["id"] for item in unowned_page2.json()] == list(range(1, 9))
+
+        # 3. Different profile fails closed
+        assert (
+            _resolve_seed_fatigue_anchor(
+                None,
+                offset=8,
+                profile_id=profile_b,
+                session_id=stored_session_id,
+                seed_run_id=seed_run_id,
+            )
+            is None
+        )
+
+        # 4. Malformed seed_run_id fails closed in helper and is rejected at HTTP boundary
+        assert (
+            _resolve_seed_fatigue_anchor(
+                None,
+                offset=8,
+                profile_id=profile_a,
+                session_id=stored_session_id,
+                seed_run_id="bad",
+            )
+            is None
+        )
+        malformed_resp = client.get(
+            "/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id=bad"
+        )
+        assert malformed_resp.status_code == 422
+
+        # 5. digest_review run fails closed
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO recommendation_runs(id, policy, policy_version, session_id, candidate_count, metadata, created_at) "
+                "VALUES('digest-run-0001', 'default', '1', ?, 1, ?, ?)",
+                (
+                    stored_session_id,
+                    f'{{"status":"recommended","profile_id":"{profile_a}","surface":"digest_review"}}',
+                    now_utc.isoformat(),
+                ),
+            )
+        assert (
+            _resolve_seed_fatigue_anchor(
+                None,
+                offset=8,
+                profile_id=profile_a,
+                session_id=stored_session_id,
+                seed_run_id="digest-run-0001",
+            )
+            is None
+        )
+
+
+def test_continuation_llm_rerank_replay_receives_unshifted_pre_rerank_pool(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from datetime import timedelta
+    from fastapi.testclient import TestClient
+    from afterword_engine.database import transaction
+    from afterword_engine.llm_reranker import apply_llm_rerank_adjustments
+    import afterword_engine.main as main_mod
+    from afterword_engine.main import app
+    from auth_helpers import authenticated_headers
+
+    db_path = tmp_path / "fatigue_llm_replay.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "llm_rerank_enabled", True)
+    monkeypatch.setattr(settings, "llm_rerank_mode", "")
+    monkeypatch.setattr(settings, "llm_rerank_api_url", "https://api.openai.com/v1/chat/completions")
+    monkeypatch.setattr(settings, "llm_rerank_api_key", "sk-test-rerank")
+    monkeypatch.setattr(settings, "llm_rerank_model", "gpt-4o-mini")
+    monkeypatch.setattr(settings, "llm_rerank_top_k", 16)
+    monkeypatch.setattr(settings, "llm_rerank_max_delta", 1.2)
+    initialize(seed_demo=False)
+    headers = authenticated_headers()
+
+    now_utc = datetime.now(UTC)
+    prior_days = [
+        (now_utc - timedelta(days=d)).strftime("%Y-%m-%dT12:00:00Z")
+        for d in (3, 2, 1)
+    ]
+    with transaction() as con:
+        _seed_day4_pagination_candidates(con, count=16, prior_days=prior_days)
+
+    rerank_calls: list[list[int]] = []
+
+    def _fake_rerank(_read_rows, candidates, **kwargs):
+        rerank_calls.append([int(c["id"]) for c in candidates])
+        adjustments = [{"id": 10, "delta": 1.2, "reason": "Strong thematic fit"}]
+        reranked, diag = apply_llm_rerank_adjustments(
+            candidates,
+            adjustments,
+            top_k=int(kwargs.get("top_k", 16)),
+            max_delta=float(kwargs.get("max_delta", 1.2)),
+        )
+        return reranked, {
+            **diag,
+            "mode": "adjustments",
+            "adjustments": adjustments,
+            "top_k": int(kwargs.get("top_k", 16)),
+            "max_delta": float(kwargs.get("max_delta", 1.2)),
+        }
+
+    monkeypatch.setattr(main_mod, "rerank_with_llm_sync", _fake_rerank)
+
+    with TestClient(app, headers=headers) as client:
+        page1 = client.get("/api/recommendations?status=recommended&limit=8&offset=0")
+        assert page1.status_code == 200
+        page1_ids = [item["id"] for item in page1.json()]
+        seed_run_id = page1.headers["x-bookward-recommendation-run"]
+        assert page1_ids == [10, 1, 2, 3, 4, 5, 6, 7]
+        assert len(rerank_calls) == 1
+
+        # Record visible events for Page 1
+        vis = client.post(
+            "/api/telemetry/events",
+            json={
+                "events": [
+                    {
+                        "event_key": f"vis:{seed_run_id}:{cid}",
+                        "candidate_id": cid,
+                        "event_type": "visible",
+                        "run_id": seed_run_id,
+                    }
+                    for cid in page1_ids
+                ]
+            },
+        )
+        assert vis.status_code == 200
+
+        # Page 2 replays LLM rerank against the unshifted candidate list (no live rerank call, no duplicates)
+        page2 = client.get(
+            f"/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id={seed_run_id}"
+        )
+        assert page2.status_code == 200
+        page2_ids = [item["id"] for item in page2.json()]
+        assert len(rerank_calls) == 1
+        assert page2_ids == [8, 9, 11, 12, 13, 14, 15, 16]
+        assert set(page1_ids).isdisjoint(page2_ids)
+

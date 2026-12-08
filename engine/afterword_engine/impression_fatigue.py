@@ -25,6 +25,8 @@ def load_unacted_visible_impression_counts(
     *,
     window_days: int = 21,
     now: datetime | None = None,
+    visible_before: datetime | None = None,
+    exclude_run_id: str | None = None,
 ) -> dict[int, int]:
     """Return distinct visible impression days in the window per unacted candidate."""
     if window_days <= 0:
@@ -41,6 +43,41 @@ def load_unacted_visible_impression_counts(
         floor_dt = min_utc
     cutoff = cutoff_dt.isoformat()
     visible_floor = floor_dt.date().isoformat()
+    upper_bound: str | None = None
+    if visible_before is not None:
+        upper_dt = (
+            visible_before.replace(tzinfo=UTC)
+            if visible_before.tzinfo is None
+            else visible_before.astimezone(UTC)
+        )
+        upper_bound = upper_dt.isoformat()
+    excluded_run = exclude_run_id.strip() if isinstance(exclude_run_id, str) else ""
+
+    exists_extra_clauses: list[str] = []
+    exists_extra_params: list[Any] = []
+    outer_extra_clauses: list[str] = []
+    outer_extra_params: list[Any] = []
+    if upper_bound is not None:
+        exists_extra_clauses.append("AND julianday(wi.visible_at) < julianday(?)")
+        exists_extra_params.append(upper_bound)
+        outer_extra_clauses.append("AND julianday(i.visible_at) < julianday(?)")
+        outer_extra_params.append(upper_bound)
+    if excluded_run:
+        exists_extra_clauses.append("AND wi.run_id != ?")
+        exists_extra_params.append(excluded_run)
+        outer_extra_clauses.append("AND i.run_id != ?")
+        outer_extra_params.append(excluded_run)
+    exists_extra_sql = (
+        "\n                    " + "\n                    ".join(exists_extra_clauses)
+        if exists_extra_clauses
+        else ""
+    )
+    outer_extra_sql = (
+        "\n          " + "\n          ".join(outer_extra_clauses)
+        if outer_extra_clauses
+        else ""
+    )
+
     query = f"""
         WITH active_candidates AS MATERIALIZED (
             SELECT
@@ -77,7 +114,7 @@ def load_unacted_visible_impression_counts(
                   WHERE wi.candidate_id = c.id
                     AND wi.visible_at IS NOT NULL
                     AND wi.visible_at >= ?
-                    AND julianday(wi.visible_at) >= julianday(?)
+                    AND julianday(wi.visible_at) >= julianday(?){exists_extra_sql}
               )
               AND NOT EXISTS (
                   SELECT 1
@@ -117,10 +154,17 @@ def load_unacted_visible_impression_counts(
         WHERE i.visible_at IS NOT NULL
           AND i.visible_at >= ?
           AND julianday(i.visible_at) >= julianday(?)
-          AND julianday(i.visible_at) > ac.reset_day
+          AND julianday(i.visible_at) > ac.reset_day{outer_extra_sql}
         GROUP BY ac.candidate_id
         """
-    params = (visible_floor, cutoff, visible_floor, cutoff)
+    params = (
+        visible_floor,
+        cutoff,
+        *exists_extra_params,
+        visible_floor,
+        cutoff,
+        *outer_extra_params,
+    )
     if connection is None:
         with connect() as con:
             rows = con.execute(query, params).fetchall()
