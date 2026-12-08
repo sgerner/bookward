@@ -2133,6 +2133,7 @@ SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
             "status",
             "#shelf",
             "shelf",
+            "exclusive shelf",
             "#read",
             "read",
         }
@@ -3031,9 +3032,7 @@ def import_csv(
     except csv.Error as exc:
         raise ValueError("CSV is malformed") from exc
     header_set = {header for header in normalized_headers if header}
-    has_shelf_column = bool(header_set & SHELF_CAPABLE_HEADERS_BY_SOURCE[source]) or (
-        source == "calibre_csv" and any(header.startswith("#") for header in header_set)
-    )
+    has_shelf_column = bool(header_set & SHELF_CAPABLE_HEADERS_BY_SOURCE[source])
     shelf_rows: list[tuple] = []
     parsed_reads: dict[tuple[str, ...], dict] = {}
     work_key_by_ol_id: dict[str, tuple[str, ...]] = {}
@@ -3521,7 +3520,7 @@ def import_csv(
         [("shelf", shelf_rows)] if shelf_rows else (),
         read_count=count,
         csv_source=source,
-        replace_shelves=has_shelf_rows or (has_shelf_column and count == 0),
+        replace_shelves=has_shelf_rows or has_shelf_column,
         parsed_reads=parsed_reads,
         raw_read_keys=raw_read_keys,
         connection=connection,
