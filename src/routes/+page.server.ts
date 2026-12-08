@@ -1870,6 +1870,79 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  previewPasteSource: async ({ request }) => {
+    const data = await request.formData();
+    const name = String(data.get("name") ?? "").trim().slice(0, 100);
+    const text = String(data.get("text") ?? "").trim();
+    const rawSourceId = data.get("sourceId") ?? data.get("id");
+    const parsedSourceId =
+      rawSourceId !== null && String(rawSourceId).trim() !== ""
+        ? idSchema.safeParse(rawSourceId)
+        : null;
+    if (parsedSourceId && !parsedSourceId.success) {
+      return fail(400, { message: "Invalid source." });
+    }
+    const sourceId = parsedSourceId?.success ? parsedSourceId.data : undefined;
+    if (!text) {
+      return fail(400, {
+        message: "Paste at least one book to preview.",
+        ...(sourceId !== undefined ? { pastedSourcePreviewSourceId: sourceId } : {}),
+      });
+    }
+    try {
+      const result = await engine<{
+        matched: number;
+        total_lines: number;
+        skipped: number;
+        items?: Array<{ title?: unknown; author?: unknown; isbn?: unknown }>;
+        skip_reasons?: Array<{ line?: unknown; text?: unknown; reason?: unknown }>;
+        truncated?: boolean;
+      }>("/api/sources/paste/preview", {
+        method: "POST",
+        body: JSON.stringify({ name, text }),
+      });
+      const rawItems = Array.isArray(result.items) ? result.items : [];
+      const items = rawItems.slice(0, 50).flatMap((entry) => {
+        const title = String(entry?.title ?? "").trim();
+        const author = String(entry?.author ?? "").trim();
+        if (!title) return [];
+        const isbn = typeof entry?.isbn === "string" && entry.isbn.trim() ? entry.isbn.trim() : undefined;
+        return [{ title, author, ...(isbn ? { isbn } : {}) }];
+      });
+      const rawSkipReasons = Array.isArray(result.skip_reasons) ? result.skip_reasons : [];
+      const skipReasons = rawSkipReasons.slice(0, 25).map((entry) => ({
+        line: Math.max(1, Number(entry?.line ?? 1)),
+        text: String(entry?.text ?? "").slice(0, 160),
+        reason: String(entry?.reason ?? "").slice(0, 240),
+      }));
+      const matched = Math.max(0, Number(result.matched ?? rawItems.length));
+      const totalLines = Math.max(0, Number(result.total_lines ?? matched));
+      const skipped = Math.max(0, Number(result.skipped ?? rawSkipReasons.length));
+      const truncatedItems = Math.max(0, matched - items.length);
+      const truncatedSkips = skipped > skipReasons.length;
+      const summary =
+        matched === 0
+          ? `Preview found 0 books across ${totalLines} line${totalLines === 1 ? "" : "s"} (${skipped} skipped).`
+          : skipped > 0
+            ? `Preview matched ${matched} book${matched === 1 ? "" : "s"} (${skipped} line${skipped === 1 ? "" : "s"} skipped).`
+            : `Preview matched ${matched} book${matched === 1 ? "" : "s"}.`;
+      return {
+        message: summary,
+        pastedSourcePreview: {
+          ...(sourceId !== undefined ? { sourceId } : {}),
+          matched,
+          totalLines,
+          skipped,
+          items,
+          ...(truncatedItems > 0 ? { truncatedItems } : {}),
+          skipReasons,
+          ...(truncatedSkips ? { truncatedSkips: true } : {}),
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
   pasteSource: async ({ request }) => {
     const data = await request.formData();
     const name = String(data.get("name") ?? "").trim().slice(0, 100);
@@ -1881,25 +1954,119 @@ export const actions: Actions = {
       const result = await engine<{
         id: number;
         imported: number;
-        job_id?: number | null;
+        skipped?: number;
+        skip_reasons?: Array<{ line?: unknown; text?: unknown; reason?: unknown }>;
+        job_id?: number | string | null;
         source?: Overview["sources"][number] | null;
       }>("/api/sources/paste", {
         method: "POST",
         body: JSON.stringify({ name, text }),
       });
       const label = result.source?.name || name || "Pasted list";
-      return {
-        message: `Imported ${result.imported} book${result.imported === 1 ? "" : "s"} from ${label}.`,
-        ...(result.job_id ? { jobId: result.job_id } : {}),
-        ...(result.source ? { source: toPageSource(result.source) } : {}),
-        pastedSourceImport: {
-          id: result.id,
-          name: label,
-          imported: result.imported,
+      const skipped = Math.max(0, Number(result.skipped ?? 0));
+      const skipReasons = Array.isArray(result.skip_reasons)
+        ? result.skip_reasons.slice(0, 25).map((entry) => ({
+            line: Math.max(1, Number(entry?.line ?? 1)),
+            text: String(entry?.text ?? "").slice(0, 160),
+            reason: String(entry?.reason ?? "").slice(0, 240),
+          }))
+        : [];
+      const pageSource = result.source ? toPageSource(result.source) : null;
+      const skipSuffix = skipped > 0 ? ` (${skipped} skipped)` : "";
+      return withQueuedJobId(
+        {
+          message: `Imported ${result.imported} book${result.imported === 1 ? "" : "s"} from ${label}${skipSuffix}.`,
+          ...(pageSource
+            ? {
+                source: pageSource,
+                delta: { sourceUpsert: pageSource },
+              }
+            : {}),
+          pastedSourceImport: {
+            id: result.id,
+            name: label,
+            imported: result.imported,
+            skipped,
+            skipReasons,
+          },
         },
-      };
+        result.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  appendPastedSource: async ({ request }) => {
+    const data = await request.formData();
+    const id = idSchema.safeParse(data.get("id"));
+    const text = String(data.get("text") ?? "").trim();
+    if (!id.success) return fail(400, { message: "Invalid source." });
+    if (!text) {
+      return fail(400, {
+        message: "Paste at least one book to add.",
+        pastedSourceAppendErrorId: id.data,
+      });
+    }
+    try {
+      const result = await engine<{
+        id: number;
+        added: number;
+        duplicates?: number;
+        total?: number;
+        skipped?: number;
+        skip_reasons?: Array<{ line?: unknown; text?: unknown; reason?: unknown }>;
+        job_id?: number | string | null;
+        source?: Overview["sources"][number] | null;
+      }>(`/api/sources/${id.data}/append`, {
+        method: "POST",
+        body: JSON.stringify({ text }),
+      });
+      const added = Math.max(0, Number(result.added ?? 0));
+      const duplicates = Math.max(0, Number(result.duplicates ?? 0));
+      const total = Math.max(added, Number(result.total ?? added));
+      const skipped = Math.max(0, Number(result.skipped ?? 0));
+      const skipReasons = Array.isArray(result.skip_reasons)
+        ? result.skip_reasons.slice(0, 25).map((entry) => ({
+            line: Math.max(1, Number(entry?.line ?? 1)),
+            text: String(entry?.text ?? "").slice(0, 160),
+            reason: String(entry?.reason ?? "").slice(0, 240),
+          }))
+        : [];
+      const label = result.source?.name || "Pasted list";
+      const pageSource = result.source ? toPageSource(result.source) : null;
+      const notes: string[] = [];
+      if (duplicates > 0) {
+        notes.push(`${duplicates} duplicate${duplicates === 1 ? "" : "s"}`);
+      }
+      if (skipped > 0) {
+        notes.push(`${skipped} skipped`);
+      }
+      const suffix = notes.length ? ` (${notes.join(", ")})` : "";
+      const summary =
+        added > 0
+          ? `Added ${added} book${added === 1 ? "" : "s"} to ${label}${suffix}.`
+          : `No new books added to ${label}${suffix}.`;
+      return withQueuedJobId(
+        {
+          message: summary,
+          ...(pageSource ? { delta: { sourceUpsert: pageSource } } : {}),
+          pastedSourceAppend: {
+            id: id.data,
+            name: label,
+            added,
+            duplicates,
+            total,
+            skipped,
+            skipReasons,
+          },
+        },
+        result.job_id,
+      );
+    } catch (error) {
+      return fail(engineStatus(error), {
+        message: message(error),
+        pastedSourceAppendErrorId: id.data,
+      });
     }
   },
   editSource: async ({ request }) => {
@@ -1918,18 +2085,69 @@ export const actions: Actions = {
     if (!id.success) return fail(400, { message: "Invalid source." });
     const editState = { id: id.data, label: rawLabel, url: rawUrl };
     const label = z.string().trim().min(2).max(100).safeParse(rawLabel);
-    const url = urlSchema.safeParse(rawUrl.trim());
-    if (!label.success || !url.success)
+    const hasSubmittedUrl = data.has("url");
+    const submittedUrlTrimmed = rawUrl.trim();
+    const isPastedUrlField =
+      !hasSubmittedUrl || submittedUrlTrimmed.startsWith("pasted://");
+    const parsedUrl = isPastedUrlField
+      ? null
+      : urlSchema.safeParse(submittedUrlTrimmed);
+    if (isPastedUrlField) {
+      if (!label.success)
+        return fail(400, {
+          message: "List name must be between 2 and 100 characters.",
+          editSource: editState,
+        });
+    } else if (!label.success || !parsedUrl?.success) {
       return fail(400, {
         message: "Add a valid name and public URL.",
         editSource: editState,
       });
+    }
     try {
       const sources = await engine<Overview["sources"]>("/api/sources");
       const current = sources.find((item) => item.id === id.data);
       if (!current)
         return fail(404, {
           message: "Source not found.",
+          editSource: editState,
+        });
+      if (current.kind === "pasted") {
+        const updated = await engine<{
+          job_id?: string | number | null;
+          source?: Overview["sources"][number] | null;
+          candidate_eligibility?: unknown;
+        }>(`/api/sources/${id.data}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            name: label.data,
+            ...(submittedFilters ? { filters: submittedFilters } : {}),
+          }),
+        });
+        const candidateEligibility = toCandidateEligibilityDelta(
+          updated?.candidate_eligibility,
+        );
+        return withQueuedJobId(
+          {
+            message: "Pasted list renamed.",
+            delta: {
+              sourceUpsert: updated?.source
+                ? toPageSource(updated.source)
+                : toPageSource({
+                    ...current,
+                    name: label.data,
+                    ...(submittedFilters ? { filters: submittedFilters } : {}),
+                  }),
+              ...(candidateEligibility ? { candidateEligibility } : {}),
+            },
+          },
+          updated?.job_id,
+        );
+      }
+      const url = parsedUrl ?? urlSchema.safeParse(submittedUrlTrimmed);
+      if (!url.success)
+        return fail(400, {
+          message: "Add a valid name and public URL.",
           editSource: editState,
         });
       if (
@@ -2123,7 +2341,8 @@ export const actions: Actions = {
 
     let targetUrl = "";
     let skipLivePreview = false;
-    if (submittedUrlRaw) {
+    let isPastedSource = submittedUrlRaw.startsWith("pasted://");
+    if (submittedUrlRaw && !isPastedSource) {
       const parsedUrl = urlSchema.safeParse(submittedUrlRaw);
       if (!parsedUrl.success) {
         return fail(400, { message: "Enter a valid source URL." });
@@ -2136,11 +2355,20 @@ export const actions: Actions = {
         const sources = await engine<Overview["sources"]>("/api/sources");
         const existing = sources.find((item) => item.id === id.data);
         if (!existing) return fail(404, { message: "Source not found." });
-        if (existing.kind === "association" || existing.kind === "builtin") {
+        if (existing.kind === "pasted") {
+          isPastedSource = true;
+          skipLivePreview = true;
+        } else if (existing.kind === "association" || existing.kind === "builtin") {
           skipLivePreview = true;
         } else {
           targetUrl = existing.url;
         }
+      }
+
+      if (isPastedSource && intent === "preview") {
+        return fail(400, {
+          message: "Filter preview is only available for web sources.",
+        });
       }
 
       let previewCount: number | null = null;
@@ -2264,7 +2492,7 @@ export const actions: Actions = {
         url?: string;
         filters: SourceFilters;
       } = { filters };
-      if (submittedUrlRaw && (!currentUrlRaw || submittedUrlRaw !== currentUrlRaw)) {
+      if (!isPastedSource && submittedUrlRaw && (!currentUrlRaw || submittedUrlRaw !== currentUrlRaw)) {
         updatePayload.url = resolvedTargetUrl;
       }
       const updated = await engine<{
@@ -2289,14 +2517,16 @@ export const actions: Actions = {
                 id: id.data,
                 filters,
                 ...(updatePayload.url ? { url: updatePayload.url } : {}),
-                last_scanned_at: null,
-                last_attempted_at: null,
+                ...(isPastedSource
+                  ? {}
+                  : { last_scanned_at: null, last_attempted_at: null }),
               },
             }),
         ...(candidateEligibility ? { candidateEligibility } : {}),
       };
-      const scanSuffix =
-        !("job_id" in updated) || Boolean(updated.job_id)
+      const scanSuffix = isPastedSource
+        ? "."
+        : !("job_id" in updated) || Boolean(updated.job_id)
           ? "; a fresh scan is queued."
           : ".";
       const matchSummary =

@@ -117,10 +117,12 @@ from .ingestion import (
     import_csv,
     import_goodreads_rss,
     validate_goodreads_rss_url,
+    append_pasted_source,
     ingest_pasted_source,
     load_verified_read_metadata_rows_in_connection,
     normalize_source_filters,
     parse_pasted_book_list,
+    parse_pasted_book_list_detailed,
     preview_source,
     read_metadata_refresh_remaining,
     read_work_identities_refresh_remaining,
@@ -11663,11 +11665,42 @@ class PastedSourceIn(BaseModel):
     text: str = Field(min_length=1, max_length=500_000)
 
 
+class PastedSourcePreviewIn(BaseModel):
+    name: str = Field(default="", max_length=100)
+    text: str = Field(min_length=1, max_length=500_000)
+
+
+class PastedSourceAppendIn(BaseModel):
+    text: str = Field(min_length=1, max_length=500_000)
+
+
+@app.post("/api/sources/paste/preview")
+def preview_pasted_source(payload: PastedSourcePreviewIn):
+    parsed = parse_pasted_book_list_detailed(payload.text, source_url="pasted://preview")
+    preview_items = [
+        {
+            "title": item["title"],
+            "author": item["author"],
+            **({"isbn": item["isbn"]} if item.get("isbn") else {}),
+        }
+        for item in parsed["items"]
+    ]
+    return {
+        "matched": len(preview_items),
+        "total_lines": parsed["total_lines"],
+        "skipped": parsed["skipped"],
+        "items": preview_items,
+        "skip_reasons": parsed["skip_reasons"],
+        "truncated": parsed["truncated"],
+    }
+
+
 @app.post("/api/sources/paste")
 def add_pasted_source(payload: PastedSourceIn):
     label = " ".join(payload.name.split()).strip() or "Pasted list"
     source_url = f"pasted://{uuid.uuid4().hex}"
-    items = parse_pasted_book_list(payload.text, source_url=source_url)
+    parsed = parse_pasted_book_list_detailed(payload.text, source_url=source_url)
+    items = parsed["items"]
     if not items:
         raise HTTPException(
             400,
@@ -11689,8 +11722,41 @@ def add_pasted_source(payload: PastedSourceIn):
     return {
         "id": source_id,
         "imported": imported,
+        "skipped": parsed["skipped"],
+        "skip_reasons": parsed["skip_reasons"],
+        "total_lines": parsed["total_lines"],
         "job_id": job_id,
         "source": _serialize_source(updated) if updated else _serialize_source(created),
+    }
+
+
+@app.post("/api/sources/{source_id}/append")
+def append_pasted_source_endpoint(source_id: int, payload: PastedSourceAppendIn):
+    source = row("SELECT * FROM sources WHERE id=?", (source_id,))
+    if not source:
+        raise HTTPException(404, "Source not found")
+    if source["kind"] != "pasted":
+        raise HTTPException(400, "Only pasted lists support appending books")
+    parsed = parse_pasted_book_list_detailed(payload.text, source_url=str(source["url"] or ""))
+    items = parsed["items"]
+    if not items:
+        raise HTTPException(
+            400,
+            "No books found in the pasted text. Try one book per line (for example: Title by Author).",
+        )
+    result = append_pasted_source(dict(source), items)
+    job_id = enqueue_followup_job("score") if result["added"] > 0 else None
+    updated = row("SELECT * FROM sources WHERE id=?", (source_id,))
+    return {
+        "id": source_id,
+        "added": result["added"],
+        "duplicates": result["duplicates"],
+        "total": result["total"],
+        "skipped": parsed["skipped"],
+        "skip_reasons": parsed["skip_reasons"],
+        "total_lines": parsed["total_lines"],
+        "job_id": job_id,
+        "source": _serialize_source(updated) if updated else _serialize_source(source),
     }
 
 
@@ -13461,6 +13527,11 @@ def _validate_source_update_guardrails(source: dict[str, Any] | sqlite3.Row, pay
             )
         if payload.lifecycle is not None:
             raise HTTPException(400, "This source lifecycle cannot be changed")
+    if source["kind"] == "pasted":
+        if payload.url is not None:
+            raise HTTPException(400, "Pasted list URLs cannot be changed")
+        if payload.lifecycle is not None:
+            raise HTTPException(400, "Pasted list lifecycle cannot be changed")
     if payload.url is not None and source["url"] in DEFAULT_SOURCE_URLS:
         raise HTTPException(400, "Default source URLs cannot be changed")
 
@@ -13550,12 +13621,16 @@ def update_source(source_id: int, payload: SourceUpdateIn):
             updates.append("last_scanned_at=NULL")
             updates.append("last_attempted_at=NULL")
             updates.append("last_status=NULL")
-        elif effective_lifecycle == "one_time" and (
-            payload.filters is not None
-            or (
-                lifecycle_changed
-                and payload.lifecycle == "one_time"
-                and not switched_to_completed_one_time
+        elif (
+            source["kind"] != "pasted"
+            and effective_lifecycle == "one_time"
+            and (
+                payload.filters is not None
+                or (
+                    lifecycle_changed
+                    and payload.lifecycle == "one_time"
+                    and not switched_to_completed_one_time
+                )
             )
         ):
             updates.append("last_scanned_at=NULL")
@@ -13588,7 +13663,7 @@ def update_source(source_id: int, payload: SourceUpdateIn):
     if (
         needs_source_scan
         and source["enabled"]
-        and source["kind"] not in {"builtin", "association"}
+        and source["kind"] not in {"builtin", "association", "pasted"}
     ):
         _bump_source_scan_generation(source_id)
         job_id = enqueue_followup_job(f"source:{source_id}")
@@ -13618,7 +13693,7 @@ def refresh_source(source_id: int):
         ).fetchone()
         if not source:
             raise HTTPException(404, "Source not found")
-        if source["kind"] in {"builtin", "association"} or source["is_default"]:
+        if source["kind"] in {"builtin", "association", "pasted"} or source["is_default"]:
             raise HTTPException(400, "Only web sources can be refreshed")
         if not source["enabled"]:
             raise HTTPException(400, "Enable this source before refreshing it")

@@ -11210,6 +11210,56 @@ async def scan_source(source):
 
 
 _PASTED_ISBN_RE = re.compile(r"\b(?:97[89][-\s]?)?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,7}[-\s]?[\dXx]\b")
+_PASTED_MD_LINK_RE = re.compile(r"\[([^\[\]]+)\]\(([^()\s]+)\)")
+_PASTED_TRAILING_YEAR_RE = re.compile(r",\s*(?:19|20)\d{2}\s*$")
+_PASTED_NON_AUTHOR_PAREN_TOKENS = frozenset(
+    {
+        "hardcover",
+        "paperback",
+        "ebook",
+        "e-book",
+        "audiobook",
+        "audio",
+        "pbk",
+        "hc",
+        "tpb",
+        "novel",
+        "memoir",
+        "nonfiction",
+        "fiction",
+        "poetry",
+        "essays",
+        "anthology",
+        "reprint",
+        "illustrated",
+        "abridged",
+        "unabridged",
+    }
+)
+_PASTED_COLON_IGNORED_PREFIXES = frozenset(
+    {
+        "isbn",
+        "isbn-10",
+        "isbn-13",
+        "isbn10",
+        "isbn13",
+        "url",
+        "link",
+        "note",
+        "notes",
+        "source",
+        "category",
+        "genre",
+        "genres",
+        "section",
+        "part",
+        "chapter",
+        "http",
+        "https",
+        "ftp",
+    }
+)
+PASTED_SKIP_REASONS_LIMIT = 50
 
 
 def _clean_pasted_title(value: str) -> str:
@@ -11226,6 +11276,12 @@ def _clean_pasted_author(value: str) -> str:
     if paren_idx > 0 and cleaned.endswith(")"):
         cleaned = cleaned[:paren_idx].strip(" .,;:")
     return cleaned
+
+
+def _strip_pasted_markdown_links(line: str) -> str:
+    if "[" not in line or "](" not in line:
+        return line
+    return _PASTED_MD_LINK_RE.sub(r"\1", line).strip()
 
 
 def _strip_pasted_line_prefix(line: str) -> str:
@@ -11279,32 +11335,124 @@ def _parse_pasted_line_sep(line: str) -> tuple[str, str] | None:
     return None
 
 
-def parse_pasted_book_list(raw_text: str, source_url: str = "") -> list[dict]:
-    """Extract book items from pasted plain text, article excerpts, or HTML."""
+def _parse_pasted_line_paren(line: str) -> tuple[str, str] | None:
+    if not line.endswith(")"):
+        return None
+    open_idx = line.rfind("(")
+    if open_idx <= 0:
+        return None
+    title = line[:open_idx].strip()
+    inside = line[open_idx + 1 : -1].strip()
+    if not title or not inside:
+        return None
+    if any(sym in inside for sym in ("$", "£", "€", "://")):
+        return None
+    author = _PASTED_TRAILING_YEAR_RE.sub("", inside).strip(" .,;:")
+    if len(author) < 2 or not any(ch.isalpha() for ch in author):
+        return None
+    if author.lower() in _PASTED_NON_AUTHOR_PAREN_TOKENS:
+        return None
+    return title, author
+
+
+def _parse_pasted_line_colon(line: str) -> tuple[str, str] | None:
+    if "://" in line:
+        return None
+    pos = line.find(": ")
+    if pos <= 0:
+        return None
+    author = line[:pos].strip()
+    title = line[pos + 2 :].strip()
+    if not author or not title:
+        return None
+    if len(author) < 2 or len(author) > 120 or not any(ch.isalpha() for ch in author):
+        return None
+    if author.lower() in _PASTED_COLON_IGNORED_PREFIXES:
+        return None
+    if len(title) < 2:
+        return None
+    return title, author
+
+
+def parse_pasted_book_list_detailed(
+    raw_text: str,
+    source_url: str = "",
+    *,
+    max_skip_reasons: int = PASTED_SKIP_REASONS_LIMIT,
+) -> dict:
+    """Extract book items and per-line diagnostics from pasted plain text, Markdown, or HTML."""
     text = str(raw_text or "").strip()
     if not text:
-        return []
+        return {
+            "items": [],
+            "total_lines": 0,
+            "skipped": 0,
+            "skip_reasons": [],
+            "truncated": False,
+        }
 
     if "<" in text and ">" in text:
         soup = BeautifulSoup(text, "html.parser")
         text = soup.get_text("\n")
 
-    lines = [" ".join(line.split()) for line in text.splitlines()]
-    lines = [line for line in lines if line]
+    numbered_lines: list[tuple[int, str]] = []
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        normalized = " ".join(raw_line.split())
+        if normalized:
+            numbered_lines.append((line_no, normalized))
+
+    max_items = max(1, int(settings.source_max_items))
+    max_reasons = max(1, int(max_skip_reasons))
     items: list[dict] = []
     seen_keys: set[str] = set()
+    skip_reasons: list[dict] = []
+    skipped = 0
+    truncated = False
     index = 0
 
-    def add_item(title: str, author: str, description: str = "", isbn: str = "") -> None:
+    def record_skip(line_no: int, raw_line: str, reason: str) -> None:
+        nonlocal skipped, truncated
+        skipped += 1
+        if len(skip_reasons) < max_reasons:
+            skip_reasons.append(
+                {
+                    "line": line_no,
+                    "text": _clean_text(raw_line, 160),
+                    "reason": reason,
+                }
+            )
+        else:
+            truncated = True
+
+    def add_item(
+        line_no: int,
+        raw_line: str,
+        title: str,
+        author: str,
+        description: str = "",
+        isbn: str = "",
+    ) -> None:
+        nonlocal truncated
+        if len(items) >= max_items:
+            truncated = True
+            record_skip(
+                line_no,
+                raw_line,
+                f"Exceeded maximum of {max_items} books per pasted list",
+            )
+            return
         cleaned_title = _clean_pasted_title(title)
         cleaned_author = _clean_pasted_author(author)
         if len(cleaned_title) < 2:
+            record_skip(line_no, raw_line, "Title is too short")
             return
         if len(cleaned_author) < 2 and not isbn:
+            record_skip(line_no, raw_line, "Author is missing or too short")
             return
         resolved_author = cleaned_author or "Unknown author"
         key = normalize_key(cleaned_title, resolved_author)
         if key in seen_keys:
+            record_skip(line_no, raw_line, "Duplicate entry in pasted text")
             return
         seen_keys.add(key)
         entry: dict = {
@@ -11318,9 +11466,21 @@ def parse_pasted_book_list(raw_text: str, source_url: str = "") -> list[dict]:
             entry["isbn"] = isbn
         items.append(entry)
 
-    while index < len(lines) and len(items) < settings.source_max_items:
-        line = _strip_pasted_line_prefix(lines[index])
+    while index < len(numbered_lines):
+        line_no, raw_line = numbered_lines[index]
+        line = _strip_pasted_markdown_links(_strip_pasted_line_prefix(raw_line))
         if not line:
+            record_skip(line_no, raw_line, "No book title or author found on this line")
+            index += 1
+            continue
+
+        if len(items) >= max_items:
+            truncated = True
+            record_skip(
+                line_no,
+                raw_line,
+                f"Exceeded maximum of {max_items} books per pasted list",
+            )
             index += 1
             continue
 
@@ -11328,14 +11488,15 @@ def parse_pasted_book_list(raw_text: str, source_url: str = "") -> list[dict]:
         isbn_val = isbn_match.group(0) if isbn_match else ""
 
         # Two-line format: "Title" followed by "By Author"
-        if index + 1 < len(lines):
-            next_line = _strip_pasted_line_prefix(lines[index + 1])
+        if index + 1 < len(numbered_lines):
+            _next_line_no, next_raw = numbered_lines[index + 1]
+            next_line = _strip_pasted_markdown_links(_strip_pasted_line_prefix(next_raw))
             if (
                 next_line.lower().startswith("by ")
                 and len(line) <= 180
                 and _parse_pasted_line_by(line) is None
             ):
-                add_item(line, next_line[3:].strip(), isbn=isbn_val)
+                add_item(line_no, f"{raw_line} / {next_raw}", line, next_line[3:].strip(), isbn=isbn_val)
                 index += 2
                 continue
 
@@ -11343,7 +11504,7 @@ def parse_pasted_book_list(raw_text: str, source_url: str = "") -> list[dict]:
         by_parsed = _parse_pasted_line_by(line)
         if by_parsed is not None:
             title, author, rest = by_parsed
-            add_item(title, author, description=rest, isbn=isbn_val)
+            add_item(line_no, raw_line, title, author, description=rest, isbn=isbn_val)
             index += 1
             continue
 
@@ -11351,13 +11512,45 @@ def parse_pasted_book_list(raw_text: str, source_url: str = "") -> list[dict]:
         sep_parsed = _parse_pasted_line_sep(line)
         if sep_parsed is not None:
             title, author = sep_parsed
-            add_item(title, author, isbn=isbn_val)
+            add_item(line_no, raw_line, title, author, isbn=isbn_val)
             index += 1
             continue
 
+        # "Title (Author)"
+        paren_parsed = _parse_pasted_line_paren(line)
+        if paren_parsed is not None:
+            title, author = paren_parsed
+            add_item(line_no, raw_line, title, author, isbn=isbn_val)
+            index += 1
+            continue
+
+        # "Author: Title"
+        colon_parsed = _parse_pasted_line_colon(line)
+        if colon_parsed is not None:
+            title, author = colon_parsed
+            add_item(line_no, raw_line, title, author, isbn=isbn_val)
+            index += 1
+            continue
+
+        record_skip(
+            line_no,
+            raw_line,
+            "Unrecognized format (try 'Title by Author', 'Title — Author', 'Title (Author)', or 'Author: Title')",
+        )
         index += 1
 
-    return items[: settings.source_max_items]
+    return {
+        "items": items[:max_items],
+        "total_lines": len(numbered_lines),
+        "skipped": skipped,
+        "skip_reasons": skip_reasons,
+        "truncated": truncated,
+    }
+
+
+def parse_pasted_book_list(raw_text: str, source_url: str = "") -> list[dict]:
+    """Extract book items from pasted plain text, article excerpts, or HTML."""
+    return parse_pasted_book_list_detailed(raw_text, source_url=source_url)["items"]
 
 
 def ingest_pasted_source(source: dict, items: list[dict]) -> int:
@@ -11365,4 +11558,67 @@ def ingest_pasted_source(source: dict, items: list[dict]) -> int:
     cleaned = _clean_parsed_subjects(items)
     _finalize_scanned_source_items(source, cleaned, cleaned, len(cleaned))
     return len(cleaned)
+
+
+def append_pasted_source(source: dict, items: list[dict]) -> dict:
+    """Append parsed items to an existing pasted source without removing prior candidates."""
+    cleaned = _clean_parsed_subjects(items)
+    with transaction() as con:
+        has_cs = has_candidate_sources_table(con)
+        if has_cs:
+            existing_rows = con.execute(
+                """SELECT c.normalized_key FROM candidates c
+                WHERE c.source_id=?
+                   OR EXISTS (
+                       SELECT 1 FROM candidate_sources cs
+                       WHERE cs.candidate_id=c.id AND cs.source_id=?
+                   )""",
+                (source["id"], source["id"]),
+            ).fetchall()
+        else:
+            existing_rows = con.execute(
+                "SELECT normalized_key FROM candidates WHERE source_id=?",
+                (source["id"],),
+            ).fetchall()
+        existing_keys = {str(r["normalized_key"]) for r in existing_rows}
+
+        new_items: list[dict] = []
+        duplicates = 0
+        for item in cleaned:
+            key = normalize_key(item["title"], item.get("author", "Unknown author"))
+            if key in existing_keys:
+                duplicates += 1
+                continue
+            existing_keys.add(key)
+            new_items.append(item)
+
+        if new_items:
+            _persist_scanned_candidate_items(con, source, new_items)
+
+        if has_cs:
+            total_row = con.execute(
+                """SELECT COUNT(DISTINCT c.id) AS total FROM candidates c
+                WHERE c.source_id=?
+                   OR EXISTS (
+                       SELECT 1 FROM candidate_sources cs
+                       WHERE cs.candidate_id=c.id AND cs.source_id=?
+                   )""",
+                (source["id"], source["id"]),
+            ).fetchone()
+        else:
+            total_row = con.execute(
+                "SELECT COUNT(*) AS total FROM candidates WHERE source_id=?",
+                (source["id"],),
+            ).fetchone()
+        total_count = int(total_row["total"]) if total_row else len(existing_keys)
+        con.execute(
+            "UPDATE sources SET last_status=?, last_scanned_at=CURRENT_TIMESTAMP, last_attempted_at=CURRENT_TIMESTAMP WHERE id=?",
+            (f"ok:{total_count}", source["id"]),
+        )
+
+    return {
+        "added": len(new_items),
+        "duplicates": duplicates,
+        "total": total_count,
+    }
 
