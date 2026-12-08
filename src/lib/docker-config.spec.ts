@@ -1,20 +1,20 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
-const rootDir = process.cwd();
-const dockerfilePath = join(rootDir, 'Dockerfile');
-const dockerignorePath = join(rootDir, '.dockerignore');
-const hasDockerConfig = existsSync(dockerfilePath) && existsSync(dockerignorePath);
-const engineDockerfilePath = join(rootDir, 'engine', 'Dockerfile');
-const engineDockerignorePath = join(rootDir, 'engine', '.dockerignore');
-const hasEngineDockerConfig =
-	existsSync(engineDockerfilePath) && existsSync(engineDockerignorePath);
-const ciWorkflowPath = join(rootDir, '.github', 'workflows', 'ci.yml');
-const hasCiWorkflow = existsSync(ciWorkflowPath);
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
+const VITEST_CLI_PATH = join(REPO_ROOT, 'node_modules/vitest/vitest.mjs');
+const SUBPROCESS_GUARD_ENV = 'BOOKWARD_DOCKER_CONFIG_SUBPROCESS_GUARD';
+const dockerfilePath = join(REPO_ROOT, 'Dockerfile');
+const dockerignorePath = join(REPO_ROOT, '.dockerignore');
+const engineDockerfilePath = join(REPO_ROOT, 'engine', 'Dockerfile');
+const engineDockerignorePath = join(REPO_ROOT, 'engine', '.dockerignore');
+const ciWorkflowPath = join(REPO_ROOT, '.github', 'workflows', 'ci.yml');
 
 function readConfigLines(filePath: string): string[] {
-	if (!existsSync(filePath)) return [];
 	return readFileSync(filePath, 'utf8')
 		.split(/\r?\n/)
 		.map((line) => line.trim())
@@ -574,7 +574,7 @@ function validateWebDockerConfig(dockerignoreRules: string[], dockerfileLines: s
 	return errors;
 }
 
-describe.skipIf(!hasDockerConfig)('root Docker web build configuration', () => {
+describe('root Docker web build configuration', () => {
 	const dockerignoreRules = readConfigLines(dockerignorePath);
 	const dockerfileLines = readConfigLines(dockerfilePath);
 
@@ -809,7 +809,7 @@ describe.skipIf(!hasDockerConfig)('root Docker web build configuration', () => {
 	});
 });
 
-describe.skipIf(!hasEngineDockerConfig)('engine Docker build configuration (./engine)', () => {
+describe('engine Docker build configuration (./engine)', () => {
 	const engineDockerignoreRules = readConfigLines(engineDockerignorePath);
 	const engineDockerfileLines = readConfigLines(engineDockerfilePath);
 
@@ -1111,7 +1111,7 @@ describe.skipIf(!hasEngineDockerConfig)('engine Docker build configuration (./en
 		);
 	});
 
-	it.skipIf(!hasCiWorkflow)(
+	it(
 		'verifies /backups directory resolution and snapshot writes on bookward-smoke-engine in ci.yml',
 		() => {
 			const ciWorkflowSource = readFileSync(ciWorkflowPath, 'utf8');
@@ -1169,4 +1169,133 @@ describe.skipIf(!hasEngineDockerConfig)('engine Docker build configuration (./en
 			);
 		},
 	);
+});
+
+const ISOLATED_WORKSPACE_FILES = [
+	'package.json',
+	'tsconfig.json',
+	'vite.config.ts',
+	'src/app.html',
+	'src/lib/server/theme-contrast.ts',
+	'src/lib/docker-config.spec.ts',
+	'Dockerfile',
+	'.dockerignore',
+	'engine/Dockerfile',
+	'engine/.dockerignore',
+	'.github/workflows/ci.yml',
+] as const;
+
+function createIsolatedDockerGuardrailWorkspace(): string {
+	const sandbox = mkdtempSync(join(tmpdir(), 'bookward-docker-config-'));
+	symlinkSync(join(REPO_ROOT, 'node_modules'), join(sandbox, 'node_modules'), 'dir');
+	for (const relPath of ISOLATED_WORKSPACE_FILES) {
+		const dest = join(sandbox, relPath);
+		mkdirSync(dirname(dest), { recursive: true });
+		cpSync(join(REPO_ROOT, relPath), dest);
+	}
+	return sandbox;
+}
+
+function runDockerConfigSpecInWorkspace(workspaceDir: string, reportPath: string) {
+	return spawnSync(
+		process.execPath,
+		[
+			VITEST_CLI_PATH,
+			'run',
+			'--root',
+			workspaceDir,
+			'--project',
+			'server',
+			'src/lib/docker-config.spec.ts',
+			'--reporter=json',
+			`--outputFile=${reportPath}`,
+		],
+		{
+			cwd: tmpdir(),
+			encoding: 'utf8',
+			env: {
+				...process.env,
+				CI: 'true',
+				NO_COLOR: '1',
+				DBUS_SESSION_BUS_ADDRESS: '/dev/null',
+				DBUS_SYSTEM_BUS_ADDRESS: '/dev/null',
+				[SUBPROCESS_GUARD_ENV]: '1',
+			},
+		},
+	);
+}
+
+describe('Docker guardrail path anchoring and missing-file enforcement', () => {
+	it('throws ENOENT when readConfigLines reads a missing config file', () => {
+		const missingPath = join(REPO_ROOT, '__missing_docker_guardrail_config__');
+		expect(() => readConfigLines(missingPath)).toThrow(/ENOENT/);
+	});
+
+	if (process.env[SUBPROCESS_GUARD_ENV] !== '1') {
+		it(
+			'runs all Docker guardrail tests without skips from a non-root cwd and fails when an audited file is missing',
+			{ timeout: 45_000 },
+			() => {
+				const workspace = createIsolatedDockerGuardrailWorkspace();
+				try {
+					const okReportPath = join(workspace, 'vitest-ok.json');
+					const okResult = runDockerConfigSpecInWorkspace(workspace, okReportPath);
+					expect(
+						okResult.status,
+						`stdout:\n${okResult.stdout}\nstderr:\n${okResult.stderr}`,
+					).toBe(0);
+					const okReport = JSON.parse(readFileSync(okReportPath, 'utf8')) as {
+						success: boolean;
+						numTotalTests: number;
+						numPassedTests: number;
+						numFailedTests: number;
+						numPendingTests: number;
+						numTodoTests: number;
+					};
+					expect(okReport.success).toBe(true);
+					expect(okReport.numPendingTests).toBe(0);
+					expect(okReport.numTodoTests).toBe(0);
+					expect(okReport.numFailedTests).toBe(0);
+					expect(okReport.numPassedTests).toBe(12);
+					expect(okReport.numTotalTests).toBe(12);
+
+					rmSync(join(workspace, 'Dockerfile'));
+					const missingDockerfileReportPath = join(workspace, 'vitest-missing-dockerfile.json');
+					const missingDockerfileResult = runDockerConfigSpecInWorkspace(
+						workspace,
+						missingDockerfileReportPath,
+					);
+					expect(missingDockerfileResult.status).not.toBe(0);
+					const missingDockerfileReportRaw = readFileSync(missingDockerfileReportPath, 'utf8');
+					const missingDockerfileReport = JSON.parse(missingDockerfileReportRaw) as {
+						success: boolean;
+						numPendingTests: number;
+					};
+					expect(missingDockerfileReport.success).toBe(false);
+					expect(missingDockerfileReport.numPendingTests).toBe(0);
+					expect(missingDockerfileReportRaw).toContain('ENOENT');
+					expect(missingDockerfileReportRaw).toContain('Dockerfile');
+
+					cpSync(join(REPO_ROOT, 'Dockerfile'), join(workspace, 'Dockerfile'));
+					rmSync(join(workspace, '.github', 'workflows', 'ci.yml'));
+					const missingCiReportPath = join(workspace, 'vitest-missing-ci.json');
+					const missingCiResult = runDockerConfigSpecInWorkspace(workspace, missingCiReportPath);
+					expect(missingCiResult.status).not.toBe(0);
+					const missingCiReportRaw = readFileSync(missingCiReportPath, 'utf8');
+					const missingCiReport = JSON.parse(missingCiReportRaw) as {
+						success: boolean;
+						numFailedTests: number;
+						numPendingTests: number;
+					};
+					expect(missingCiReport.success).toBe(false);
+					expect(missingCiReport.numFailedTests).toBe(1);
+					expect(missingCiReport.numPendingTests).toBe(0);
+					expect(missingCiReportRaw).toContain('ENOENT');
+					expect(missingCiReportRaw).toContain('ci.yml');
+				} finally {
+					rmSync(workspace, { recursive: true, force: true });
+				}
+			},
+		);
+	}
 });
