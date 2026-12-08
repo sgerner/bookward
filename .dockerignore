@@ -29,4 +29,5 @@ Dockerfile*
 **/*.spec.js
 **/*.test.js
 src/lib/test-chrome.ts
+src/lib/test-workflow-yaml.ts
 src/lib/components/svelte-dom-test-harness.ts
