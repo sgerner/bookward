@@ -75,6 +75,7 @@ const FULL_RELOAD_PENDING_KEYS = new Set([
 	'sync',
 	'csv-import',
 	'goodreads-csv',
+	'paste-source',
 	'rebuild-embeddings',
 	'restore-backup'
 ]);
@@ -85,6 +86,7 @@ const RESET_ON_SUCCESS_PENDING_KEYS = new Set([
 	'csv-import',
 	'goodreads-csv',
 	'opml-import',
+	'paste-source',
 	'restore-backup'
 ]);
 

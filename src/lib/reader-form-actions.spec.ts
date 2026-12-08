@@ -34,6 +34,7 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			'sync',
 			'csv-import',
 			'goodreads-csv',
+			'paste-source',
 			'rebuild-embeddings',
 			'restore-backup'
 		]) {
@@ -161,6 +162,7 @@ describe('reader-form-actions enhancers and reload policy', () => {
 		expect(shouldResetPendingForm('create-api-token')).toBe(true);
 		expect(shouldResetPendingForm('csv-import')).toBe(true);
 		expect(shouldResetPendingForm('goodreads-csv')).toBe(true);
+		expect(shouldResetPendingForm('paste-source')).toBe(true);
 		expect(shouldResetPendingForm('restore-backup')).toBe(true);
 
 		expect(shouldResetPendingForm('librarr')).toBe(false);
@@ -700,6 +702,7 @@ describe('reader-form-actions enhancers and reload policy', () => {
 	it('delegates workspace reloads to options.reloadWorkspace and passes invalidateAll: false to update()', async () => {
 		for (const [key, actionPath, hasResultReloadFlag, expectsReset] of [
 			['csv-import', '/?/importCsv', false, true],
+			['paste-source', '/?/pasteSource', false, true],
 			['source-opml', '/?/importOpml', true, false],
 			['restore-backup', '/?/restoreBackup', false, true],
 			['goodreads-rss', '/?/connectGoodreads', true, false],
