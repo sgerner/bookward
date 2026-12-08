@@ -2672,6 +2672,7 @@ def test_git_tracked_files_match_no_gitignore_rules_and_only_env_example_for_sen
     ).stdout.splitlines()
     assert tracked_sensitive == [".env.example"]
 
+
 TARGET_LINUX_ARCHITECTURES = ("x86_64", "aarch64")
 ENGINE_CONTAINER_PYTHON_VERSION = (3, 12)
 ENGINE_CONTAINER_GLIBC_VERSION = (2, 41)  # Debian Trixie in python:3.12-slim
