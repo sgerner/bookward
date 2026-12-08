@@ -829,6 +829,24 @@ def test_upgrade_from_pre_migration_45_and_backward_compatibility(tmp_path, monk
         )
     initialize(seed_demo=False)
 
+    # Raw sqlite3.executescript() across all MIGRATIONS must also succeed on a fresh DB.
+    raw_db = tmp_path / "raw_migrations_v45.db"
+    with sqlite3.connect(raw_db) as raw_con:
+        raw_con.execute(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        for version, script in MIGRATIONS:
+            raw_con.executescript(script)
+            raw_con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
+        assert "explanation_evidence_indexed" in {
+            str(col[1])
+            for col in raw_con.execute("PRAGMA table_info(recommendation_run_evidence)").fetchall()
+        }
+        assert "explanation_evidence_indexed" in {
+            str(col[1])
+            for col in raw_con.execute("PRAGMA table_info(recommendation_evidence_exposures)").fetchall()
+        }
+
     # Capture a new post-migration run referencing the same read.
     with connect() as con:
         ev_post = _build_evidence(con, [cand])

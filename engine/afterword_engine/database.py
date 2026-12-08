@@ -2284,6 +2284,13 @@ MIGRATIONS = [
         EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION,
         f"""
         {EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER}
+        ALTER TABLE recommendation_run_evidence
+            ADD COLUMN explanation_evidence_indexed INTEGER NOT NULL DEFAULT 0
+                CHECK(explanation_evidence_indexed IN (0, 1));
+        ALTER TABLE recommendation_evidence_exposures
+            ADD COLUMN explanation_evidence_indexed INTEGER NOT NULL DEFAULT 0
+                CHECK(explanation_evidence_indexed IN (0, 1));
+
         CREATE TABLE IF NOT EXISTS recommendation_run_explanation_reads (
             id INTEGER PRIMARY KEY,
             run_id TEXT NOT NULL REFERENCES recommendation_run_evidence(run_id) ON DELETE CASCADE,
@@ -4854,11 +4861,11 @@ def _apply_explanation_read_lineage_index_migration(
     for index, character in enumerate(ddl_script):
         if character == ";" and sqlite3.complete_statement(ddl_script[start : index + 1]):
             statement = ddl_script[start : index + 1].strip()
-            if statement:
+            if statement and not statement.upper().startswith("ALTER TABLE "):
                 con.execute(statement)
             start = index + 1
-    pending = ddl_script[start:]
-    if pending.strip():
+    pending = ddl_script[start:].strip()
+    if pending and not pending.upper().startswith("ALTER TABLE "):
         con.execute(pending)
 
 
