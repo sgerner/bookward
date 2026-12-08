@@ -92,7 +92,9 @@ from .read_dates import read_day, read_recency_key
 from . import security as _security_module
 from .security import (
     BLOCKED_HOSTS,
+    pinned_stream_async,
     redact_url,
+    resolve_pinned_target_async,
     resolve_public_target,
     sanitize_pinned_error_message,
     validate_public_url,
@@ -3540,39 +3542,14 @@ async def _wait_for_source_commit_gate() -> None:
 
 @asynccontextmanager
 async def _request_pinned(client, method, url, *, params=None, allow_http=False):
-    _, address, hostname = resolve_public_target(url, allow_http=allow_http)
-    original = httpx.URL(url)
-    pinned = original.copy_with(host=address)
-    default_port = 443 if original.scheme == "https" else 80
-    host_header = hostname if original.port in (None, default_port) else f"{hostname}:{original.port}"
-    unpinned_url = client.build_request(method, original, params=params).url
-    public_request = client.build_request(method, redact_url(unpinned_url))
-    request = client.build_request(
+    target = await resolve_pinned_target_async(url, allow_http=allow_http)
+    async with pinned_stream_async(
+        client,
         method,
-        pinned,
+        target,
         params=params,
-        headers={"Host": host_header},
-        extensions={"sni_hostname": hostname},
-    )
-    response = None
-    try:
-        response = await client.send(request, stream=True)
-        response.request = public_request
+    ) as (response, _active_address):
         yield response
-    except httpx.RequestError as exc:
-        sanitized = sanitize_pinned_error_message(
-            exc,
-            address=address,
-            hostname=hostname,
-        )
-        try:
-            rewritten = type(exc)(sanitized, request=public_request)
-        except TypeError:
-            rewritten = httpx.RequestError(sanitized, request=public_request)
-        raise rewritten from None
-    finally:
-        if response is not None:
-            await response.aclose()
 
 
 async def _request_openlibrary_json(
@@ -5746,6 +5723,10 @@ def _validate_public_source_url(url: str) -> str:
     return validator(url)
 
 
+async def _validate_public_source_url_async(url: str) -> str:
+    return await asyncio.to_thread(_validate_public_source_url, url)
+
+
 def _has_inline_nyt_api_key(url: str) -> bool:
     try:
         parsed = urlparse(url)
@@ -5858,7 +5839,7 @@ async def _discover_best_html_feed(
             if _has_inline_nyt_api_key(candidate_url):
                 continue
             try:
-                _validate_public_source_url(candidate_url)
+                await _validate_public_source_url_async(candidate_url)
             except ValueError:
                 continue
             fetched_feeds += 1

@@ -46,12 +46,18 @@ from .identity import (
 )
 from .ranking import insert_ranked_explanation
 from .security import (
+    PINNED_MAX_CONNECT_ATTEMPTS,
+    is_retryable_connect_error,
+    parse_public_target,
     redact_url,
     resolve_public_target,
+    resolve_public_target_addresses,
     safe_error_message,
     sanitize_pinned_error_message,
     validate_public_url,
 )
+
+_DEFAULT_RESOLVE_PUBLIC_TARGET = resolve_public_target
 from .tenancy import (
     bound_restore_epoch,
     current_profile_id,
@@ -598,7 +604,7 @@ def validate_llm_api_url(
     return normalized
 
 
-def _prepare_llm_request_target(
+def _prepare_llm_request_targets(
     url: str,
     allowed_hosts: set[str] | None = None,
     *,
@@ -606,7 +612,7 @@ def _prepare_llm_request_target(
     endpoint: str = "chat",
     has_api_key: bool = True,
     normalize_chat_path: bool = True,
-) -> tuple[str, dict[str, str], dict[str, str] | None]:
+) -> tuple[tuple[str, ...], dict[str, str], dict[str, str] | None]:
     """Validate and pin an outbound LLM endpoint URL against SSRF, cleartext credential use, and DNS rebinding."""
     adapter = get_llm_reranker_adapter(mode, allow_blank=True)
     effective_has_key = adapter.requires_api_key or bool(has_api_key)
@@ -655,7 +661,7 @@ def _prepare_llm_request_target(
     if matched_allowed is not None:
         connect_host = _format_host_for_authority(matched_allowed)
         return (
-            f"{scheme}://{connect_host}{port_suffix}{raw_path}{query_suffix}",
+            (f"{scheme}://{connect_host}{port_suffix}{raw_path}{query_suffix}",),
             {},
             None,
         )
@@ -665,15 +671,21 @@ def _prepare_llm_request_target(
             "LLM API URL must use HTTPS when an API key is configured unless the host is allowlisted"
         )
 
-    _, address, resolved_host = resolve_public_target(
-        normalized, allow_http=(scheme == "http" and not effective_has_key)
-    )
+    allow_http = scheme == "http" and not effective_has_key
+    if resolve_public_target is not _DEFAULT_RESOLVE_PUBLIC_TARGET:
+        _, address, resolved_host = resolve_public_target(
+            normalized, allow_http=allow_http
+        )
+        addresses: tuple[str, ...] = (address,)
+    else:
+        public_target = parse_public_target(normalized, allow_http=allow_http)
+        addresses = resolve_public_target_addresses(public_target)
+        resolved_host = public_target.host
     try:
         ipaddress.ip_address(resolved_host)
         is_ip_literal = True
     except ValueError:
         is_ip_literal = False
-    connect_host = _format_host_for_authority(address)
     formatted_host = _format_host_for_authority(resolved_host)
     host_header = (
         formatted_host if not port_suffix else f"{formatted_host}{port_suffix}"
@@ -683,10 +695,66 @@ def _prepare_llm_request_target(
         if scheme == "https" and not is_ip_literal
         else None
     )
+    target_urls = tuple(
+        f"{scheme}://{_format_host_for_authority(address)}{port_suffix}{raw_path}{query_suffix}"
+        for address in addresses
+    )
     return (
-        f"{scheme}://{connect_host}{port_suffix}{raw_path}{query_suffix}",
+        target_urls,
         {"Host": host_header},
         extensions,
+    )
+
+
+def _prepare_llm_request_target(
+    url: str,
+    allowed_hosts: set[str] | None = None,
+    *,
+    mode: str = "",
+    endpoint: str = "chat",
+    has_api_key: bool = True,
+    normalize_chat_path: bool = True,
+) -> tuple[str, dict[str, str], dict[str, str] | None]:
+    target_urls, host_headers, extensions = _prepare_llm_request_targets(
+        url,
+        allowed_hosts=allowed_hosts,
+        mode=mode,
+        endpoint=endpoint,
+        has_api_key=has_api_key,
+        normalize_chat_path=normalize_chat_path,
+    )
+    return target_urls[0], host_headers, extensions
+
+
+_DEFAULT_PREPARE_LLM_REQUEST_TARGET = _prepare_llm_request_target
+
+
+def _resolve_llm_hop_targets(
+    url: str,
+    *,
+    allowed_hosts: set[str] | None = None,
+    mode: str = "",
+    endpoint: str = "chat",
+    has_api_key: bool = True,
+    normalize_chat_path: bool = True,
+) -> tuple[tuple[str, ...], dict[str, str], dict[str, str] | None]:
+    if _prepare_llm_request_target is not _DEFAULT_PREPARE_LLM_REQUEST_TARGET:
+        target_url, host_headers, extensions = _prepare_llm_request_target(
+            url,
+            allowed_hosts=allowed_hosts,
+            mode=mode,
+            endpoint=endpoint,
+            has_api_key=has_api_key,
+            normalize_chat_path=normalize_chat_path,
+        )
+        return (target_url,), host_headers, extensions
+    return _prepare_llm_request_targets(
+        url,
+        allowed_hosts=allowed_hosts,
+        mode=mode,
+        endpoint=endpoint,
+        has_api_key=has_api_key,
+        normalize_chat_path=normalize_chat_path,
     )
 
 
@@ -2550,8 +2618,8 @@ def send_pinned_llm_json_request(
     key = str(api_key or "").strip()
     adapter = get_llm_reranker_adapter(mode, allow_blank=True)
     has_key = adapter.requires_api_key or bool(key)
-    initial_target_url, initial_host_headers, initial_extensions = (
-        _prepare_llm_request_target(
+    initial_target_urls, initial_host_headers, initial_extensions = (
+        _resolve_llm_hop_targets(
             api_url,
             allowed_hosts=allowed_hosts,
             mode=mode,
@@ -2590,39 +2658,56 @@ def send_pinned_llm_json_request(
             trust_env=False,
         ) as client:
             for active_body, can_fallback in bodies:
-                target_url = initial_target_url
+                target_urls = initial_target_urls
                 host_headers = initial_host_headers
                 extensions = initial_extensions
                 current_url = initial_current_url
                 schema_rejected = False
                 for _hop in range(max(0, max_redirects) + 1):
-                    pinned_ip = (
-                        (urlparse(target_url).hostname or "") if host_headers else ""
-                    )
                     logical_host = (
                         (urlparse(current_url).hostname or "").lower().rstrip(".")
                         if host_headers
                         else ""
                     )
                     merged_headers = {**base_headers, **host_headers}
-                    if verb == "POST" and active_body is not None:
-                        request = _build_llm_post_request(
-                            client,
-                            target_url,
-                            headers=merged_headers,
-                            json_body=active_body,
-                            extensions=extensions,
+                    attempts = target_urls[:PINNED_MAX_CONNECT_ATTEMPTS]
+                    connect_deadline = time.monotonic() + float(timeout)
+                    response = None
+                    for attempt_idx, target_url in enumerate(attempts):
+                        pinned_ip = (
+                            (urlparse(target_url).hostname or "") if host_headers else ""
                         )
-                    else:
-                        request = _build_llm_http_request(
-                            client,
-                            verb,
-                            target_url,
-                            headers=merged_headers,
-                            json_body=active_body,
-                            extensions=extensions,
-                        )
-                    response = client.send(request, stream=True)
+                        if verb == "POST" and active_body is not None:
+                            request = _build_llm_post_request(
+                                client,
+                                target_url,
+                                headers=merged_headers,
+                                json_body=active_body,
+                                extensions=extensions,
+                            )
+                        else:
+                            request = _build_llm_http_request(
+                                client,
+                                verb,
+                                target_url,
+                                headers=merged_headers,
+                                json_body=active_body,
+                                extensions=extensions,
+                            )
+                        try:
+                            response = client.send(request, stream=True)
+                            break
+                        except httpx.RequestError as exc:
+                            can_retry = (
+                                bool(host_headers)
+                                and attempt_idx + 1 < len(attempts)
+                                and is_retryable_connect_error(exc)
+                                and time.monotonic() < connect_deadline
+                            )
+                            if can_retry:
+                                continue
+                            raise
+                    assert response is not None
                     try:
                         status_code = int(getattr(response, "status_code", 200))
                         if 300 <= status_code < 400 or getattr(
@@ -2646,8 +2731,8 @@ def send_pinned_llm_json_request(
                                 raise ValueError("Too many redirects from LLM endpoint")
                             pinned_ip = ""
                             logical_host = ""
-                            target_url, host_headers, extensions = (
-                                _prepare_llm_request_target(
+                            target_urls, host_headers, extensions = (
+                                _resolve_llm_hop_targets(
                                     current_url,
                                     allowed_hosts=allowed_hosts,
                                     mode=mode,
