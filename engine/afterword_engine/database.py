@@ -65,6 +65,9 @@ GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER = (
     "-- DYNAMIC_REPAIR_GOODREADS_RSS_STATE_V44"
 )
 EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION = 45
+EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER = (
+    "-- DYNAMIC_EXPLANATION_READ_LINEAGE_INDEX_V45"
+)
 LOGGER = logging.getLogger(__name__)
 METADATA_PROVENANCE_MAX_BYTES = 8192
 SEEDED_DEFAULT_SOURCES_KEY = "seeded_default_source_urls"
@@ -2279,14 +2282,8 @@ MIGRATIONS = [
     ),
     (
         EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION,
-        """
-        ALTER TABLE recommendation_run_evidence
-            ADD COLUMN explanation_evidence_indexed INTEGER NOT NULL DEFAULT 0
-                CHECK(explanation_evidence_indexed IN (0, 1));
-        ALTER TABLE recommendation_evidence_exposures
-            ADD COLUMN explanation_evidence_indexed INTEGER NOT NULL DEFAULT 0
-                CHECK(explanation_evidence_indexed IN (0, 1));
-
+        f"""
+        {EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER}
         CREATE TABLE IF NOT EXISTS recommendation_run_explanation_reads (
             id INTEGER PRIMARY KEY,
             run_id TEXT NOT NULL REFERENCES recommendation_run_evidence(run_id) ON DELETE CASCADE,
@@ -4833,6 +4830,38 @@ def _apply_scoring_batch_lineage_columns_migration(con: sqlite3.Connection) -> N
     apply_scoring_batch_lineage_columns_migration(con)
 
 
+def _apply_explanation_read_lineage_index_migration(
+    con: sqlite3.Connection, script: str
+) -> None:
+    """Idempotently add explanation-read lineage index columns, tables, indexes, and triggers."""
+
+    for table_name in (
+        "recommendation_run_evidence",
+        "recommendation_evidence_exposures",
+    ):
+        existing_cols = {
+            str(col[1])
+            for col in con.execute(f"PRAGMA table_info({table_name})").fetchall()
+        }
+        if existing_cols and "explanation_evidence_indexed" not in existing_cols:
+            con.execute(
+                f"ALTER TABLE {table_name} "
+                "ADD COLUMN explanation_evidence_indexed INTEGER NOT NULL DEFAULT 0 "
+                "CHECK(explanation_evidence_indexed IN (0, 1))"
+            )
+    ddl_script = script.replace(EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER, "")
+    start = 0
+    for index, character in enumerate(ddl_script):
+        if character == ";" and sqlite3.complete_statement(ddl_script[start : index + 1]):
+            statement = ddl_script[start : index + 1].strip()
+            if statement:
+                con.execute(statement)
+            start = index + 1
+    pending = ddl_script[start:]
+    if pending.strip():
+        con.execute(pending)
+
+
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     """Execute complete SQL statements on the caller's active transaction."""
 
@@ -4861,6 +4890,9 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         return
     if GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER in script:
         _repair_goodreads_rss_state_migration(con)
+        return
+    if EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER in script:
+        _apply_explanation_read_lineage_index_migration(con, script)
         return
     start = 0
     for index, character in enumerate(script):

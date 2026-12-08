@@ -821,6 +821,14 @@ def test_upgrade_from_pre_migration_45_and_backward_compatibility(tmp_path, monk
             == 0
         )
 
+    # Re-applying migration 45 on an already-migrated DB is idempotent.
+    with transaction() as con:
+        con.execute(
+            "DELETE FROM schema_migrations WHERE version=?",
+            (EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION,),
+        )
+    initialize(seed_demo=False)
+
     # Capture a new post-migration run referencing the same read.
     with connect() as con:
         ev_post = _build_evidence(con, [cand])
