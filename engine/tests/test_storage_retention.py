@@ -314,32 +314,30 @@ def test_migration_35_upgrades_pre_35_database_idempotently(tmp_path: Path, monk
     monkeypatch.setattr(settings, "backup_dir", "")
 
     pre_35 = [item for item in MIGRATIONS if item[0] < 35]
-    monkeypatch.setattr("afterword_engine.database.MIGRATIONS", pre_35)
-    initialize(seed_demo=False)
+    with monkeypatch.context() as mp:
+        mp.setattr("afterword_engine.database.MIGRATIONS", pre_35)
+        initialize(seed_demo=False)
 
-    with connect() as con:
-        pre_index_names = {
-            str(row["name"])
-            for row in con.execute("PRAGMA index_list('recommendation_events')").fetchall()
-        }
-        assert "idx_recommendation_events_candidate_type_time" not in pre_index_names
-        con.execute(
-            "INSERT INTO sources(id, name, url, kind, enabled) "
-            "VALUES(901, 'Feed', 'https://example.com/feed.xml', 'rss', 1)"
-        )
-        con.execute(
-            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
-            "VALUES(501, 901, 'Upgrade Book', 'Upgrade Author', 'recommended', 'upgrade book|upgrade author')"
-        )
-        con.execute(
-            "INSERT INTO recommendation_events(event_key, candidate_id, event_type, source, occurred_at) "
-            "VALUES('vis:501', 501, 'visible', 'ui', '2026-11-18T10:00:00Z')"
-        )
-        con.commit()
+        with connect() as con:
+            pre_index_names = {
+                str(row["name"])
+                for row in con.execute("PRAGMA index_list('recommendation_events')").fetchall()
+            }
+            assert "idx_recommendation_events_candidate_type_time" not in pre_index_names
+            con.execute(
+                "INSERT INTO sources(id, name, url, kind, enabled) "
+                "VALUES(901, 'Feed', 'https://example.com/feed.xml', 'rss', 1)"
+            )
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
+                "VALUES(501, 901, 'Upgrade Book', 'Upgrade Author', 'recommended', 'upgrade book|upgrade author')"
+            )
+            con.execute(
+                "INSERT INTO recommendation_events(event_key, candidate_id, event_type, source, occurred_at) "
+                "VALUES('vis:501', 501, 'visible', 'ui', '2026-11-18T10:00:00Z')"
+            )
+            con.commit()
 
-    monkeypatch.undo()
-    monkeypatch.setattr(settings, "db", str(db_path))
-    monkeypatch.setattr(settings, "backup_dir", "")
     initialize(seed_demo=False)
     initialize(seed_demo=False)
 
@@ -382,96 +380,94 @@ def test_migration_37_backfills_shelf_evidence_matches_idempotently(tmp_path: Pa
     pre_37 = [
         item for item in MIGRATIONS if item[0] < SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION
     ]
-    monkeypatch.setattr("afterword_engine.database.MIGRATIONS", pre_37)
-    initialize(seed_demo=False)
+    with monkeypatch.context() as mp:
+        mp.setattr("afterword_engine.database.MIGRATIONS", pre_37)
+        initialize(seed_demo=False)
 
-    embedder = _DeterministicEmbedder()
-    with transaction() as con:
-        con.execute(
-            "INSERT INTO reads(title, author, rating, read_at, source) "
-            "VALUES('Anchor Read', 'Anchor Author', 5, '2026-01-10', 'test')"
-        )
-        cur = con.execute(
-            "INSERT INTO sources(name, url, kind, enabled, weight) "
-            "VALUES('Pre37 Feed', 'https://example.test/pre37.xml', 'rss', 1, 1.0)"
-        )
-        source_id = int(cur.lastrowid)
-        clean_cid = int(
+        embedder = _DeterministicEmbedder()
+        with transaction() as con:
             con.execute(
-                "INSERT INTO candidates(source_id, normalized_key, title, author, description, genres, status) "
-                "VALUES(?, 'clean-pre37::author', 'Clean Pre37 Book', 'Clean Author', 'Speculative', '[\"Fiction\"]', 'new')",
-                (source_id,),
-            ).lastrowid
-        )
-        con.execute(
-            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, metadata_confidence=1.0 "
-            "WHERE candidate_id=?",
-            (clean_cid,),
-        )
-
-    assert asyncio.run(score_all(embedder=embedder)) == 1
-    with connect() as con:
-        _, clean_run_id = tracked_recommendations(
-            status="recommended", limit=10, offset=0, connection=con
-        )
-        clean_batch_id = str(
-            con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (clean_cid,)).fetchone()[0]
-        )
-
-    with transaction() as con:
-        con.execute("UPDATE candidates SET status='saved' WHERE id=?", (clean_cid,))
-        shelf_cid = int(
+                "INSERT INTO reads(title, author, rating, read_at, source) "
+                "VALUES('Anchor Read', 'Anchor Author', 5, '2026-01-10', 'test')"
+            )
+            cur = con.execute(
+                "INSERT INTO sources(name, url, kind, enabled, weight) "
+                "VALUES('Pre37 Feed', 'https://example.test/pre37.xml', 'rss', 1, 1.0)"
+            )
+            source_id = int(cur.lastrowid)
+            clean_cid = int(
+                con.execute(
+                    "INSERT INTO candidates(source_id, normalized_key, title, author, description, genres, status) "
+                    "VALUES(?, 'clean-pre37::author', 'Clean Pre37 Book', 'Clean Author', 'Speculative', '[\"Fiction\"]', 'new')",
+                    (source_id,),
+                ).lastrowid
+            )
             con.execute(
-                "INSERT INTO candidates(source_id, normalized_key, title, author, description, genres, status) "
-                "VALUES(?, 'shelf-pre37::author', 'Pre37 Shelf Target: Extended Edition', 'Shelf Writer', 'Speculative', '[\"Fiction\"]', 'new')",
-                (source_id,),
-            ).lastrowid
-        )
-        con.execute(
-            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
-            "metadata_confidence=1.0, isbn13='9780316769488' WHERE candidate_id=?",
-            (shelf_cid,),
-        )
-        con.execute(
-            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
-            "VALUES('to-read', 'goodreads_rss', 'Pre37 Shelf Target: Extended Edition', 'Shelf Writer', '9780316769488')"
-        )
-        con.execute(
-            "INSERT INTO scoring_batches(id, schema_version, capture_status, reason, captured_at) "
-            "VALUES('pre37-incomplete-batch', 1, 'incomplete', 'budget', '2026-10-01T00:00:00Z')"
-        )
-        con.execute(
-            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count) "
-            "VALUES('pre37-incomplete-run', 'p', 'v1', 0)"
-        )
-        con.execute(
-            "INSERT INTO recommendation_run_evidence(run_id, schema_version, capture_status, reason, captured_at) "
-            "VALUES('pre37-incomplete-run', 2, 'incomplete', 'budget', '2026-10-01T00:00:00Z')"
-        )
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, metadata_confidence=1.0 "
+                "WHERE candidate_id=?",
+                (clean_cid,),
+            )
 
-    assert asyncio.run(score_all(embedder=embedder)) == 2
-    with connect() as con:
-        _, shelf_run_id = tracked_recommendations(
-            status="recommended", limit=10, offset=0, connection=con
-        )
-        shelf_batch_id = str(
-            con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (shelf_cid,)).fetchone()[0]
-        )
-        existing_pre_tables = {
-            str(r[0])
-            for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        assert "scoring_batch_shelf_matches" not in existing_pre_tables
-        assert "recommendation_run_shelf_matches" not in existing_pre_tables
-        assert "recommendation_exposure_shelf_matches" not in existing_pre_tables
-        budget_before = int(
-            con.execute("SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1").fetchone()[0]
-        )
-        assert budget_before > 0
+        assert asyncio.run(score_all(embedder=embedder)) == 1
+        with connect() as con:
+            _, clean_run_id = tracked_recommendations(
+                status="recommended", limit=10, offset=0, connection=con
+            )
+            clean_batch_id = str(
+                con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (clean_cid,)).fetchone()[0]
+            )
 
-    monkeypatch.undo()
-    monkeypatch.setattr(settings, "db", str(db_path))
-    monkeypatch.setattr(settings, "backup_dir", "")
+        with transaction() as con:
+            con.execute("UPDATE candidates SET status='saved' WHERE id=?", (clean_cid,))
+            shelf_cid = int(
+                con.execute(
+                    "INSERT INTO candidates(source_id, normalized_key, title, author, description, genres, status) "
+                    "VALUES(?, 'shelf-pre37::author', 'Pre37 Shelf Target: Extended Edition', 'Shelf Writer', 'Speculative', '[\"Fiction\"]', 'new')",
+                    (source_id,),
+                ).lastrowid
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95, "
+                "metadata_confidence=1.0, isbn13='9780316769488' WHERE candidate_id=?",
+                (shelf_cid,),
+            )
+            con.execute(
+                "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
+                "VALUES('to-read', 'goodreads_rss', 'Pre37 Shelf Target: Extended Edition', 'Shelf Writer', '9780316769488')"
+            )
+            con.execute(
+                "INSERT INTO scoring_batches(id, schema_version, capture_status, reason, captured_at) "
+                "VALUES('pre37-incomplete-batch', 1, 'incomplete', 'budget', '2026-10-01T00:00:00Z')"
+            )
+            con.execute(
+                "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count) "
+                "VALUES('pre37-incomplete-run', 'p', 'v1', 0)"
+            )
+            con.execute(
+                "INSERT INTO recommendation_run_evidence(run_id, schema_version, capture_status, reason, captured_at) "
+                "VALUES('pre37-incomplete-run', 2, 'incomplete', 'budget', '2026-10-01T00:00:00Z')"
+            )
+
+        assert asyncio.run(score_all(embedder=embedder)) == 2
+        with connect() as con:
+            _, shelf_run_id = tracked_recommendations(
+                status="recommended", limit=10, offset=0, connection=con
+            )
+            shelf_batch_id = str(
+                con.execute("SELECT score_batch_id FROM candidates WHERE id=?", (shelf_cid,)).fetchone()[0]
+            )
+            existing_pre_tables = {
+                str(r[0])
+                for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            assert "scoring_batch_shelf_matches" not in existing_pre_tables
+            assert "recommendation_run_shelf_matches" not in existing_pre_tables
+            assert "recommendation_exposure_shelf_matches" not in existing_pre_tables
+            budget_before = int(
+                con.execute("SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1").fetchone()[0]
+            )
+            assert budget_before > 0
+
     initialize(seed_demo=False)
     initialize(seed_demo=False)
 
@@ -1792,9 +1788,6 @@ def test_migration_43_upgrades_pre_43_database_idempotently(tmp_path: Path, monk
     monkeypatch.setattr(settings, "backup_dir", "")
 
     pre_43 = [item for item in MIGRATIONS if item[0] < OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION]
-    monkeypatch.setattr("afterword_engine.database.MIGRATIONS", pre_43)
-    initialize(seed_demo=False)
-
     expected_indexes = {
         "recommendation_outcomes": {"idx_recommendation_outcomes_event"},
         "recommendation_evidence_outcomes": {
@@ -1806,91 +1799,92 @@ def test_migration_43_upgrades_pre_43_database_idempotently(tmp_path: Path, monk
         },
     }
 
-    with connect() as con:
-        for table_name, names in expected_indexes.items():
-            existing = {
-                str(item["name"])
-                for item in con.execute(f"PRAGMA index_list('{table_name}')").fetchall()
-            }
-            assert existing.isdisjoint(names)
+    with monkeypatch.context() as mp:
+        mp.setattr("afterword_engine.database.MIGRATIONS", pre_43)
+        initialize(seed_demo=False)
 
-        con.execute(
-            "INSERT INTO sources(id, name, url, kind, enabled) "
-            "VALUES(941, 'Outcome Feed', 'https://example.com/outcomes.xml', 'rss', 1)"
-        )
-        con.execute(
-            "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
-            "VALUES(601, 941, 'Outcome Book One', 'Author One', 'recommended', 'outcome book one|author one'),"
-            "(602, 941, 'Outcome Book Two', 'Author Two', 'recommended', 'outcome book two|author two')"
-        )
-        con.execute(
-            "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count) "
-            "VALUES('m43-run-1', 'test', 'v1', 2)"
-        )
-        imp_one = int(
-            con.execute(
-                "INSERT INTO recommendation_impressions("
-                "run_id, candidate_id, rank, score, propensity, presented_at"
-                ") VALUES('m43-run-1', 601, 1, 91.0, 1.0, '2026-11-20T10:00:00Z') RETURNING id"
-            ).fetchone()[0]
-        )
-        imp_two = int(
-            con.execute(
-                "INSERT INTO recommendation_impressions("
-                "run_id, candidate_id, rank, score, propensity, presented_at"
-                ") VALUES('m43-run-1', 602, 2, 87.0, 0.8, '2026-11-20T10:00:00Z') RETURNING id"
-            ).fetchone()[0]
-        )
-        ev_one = int(
-            con.execute(
-                "INSERT INTO recommendation_events("
-                "event_key, run_id, candidate_id, event_type, source, occurred_at"
-                ") VALUES('feedback:701', 'm43-run-1', 601, 'save', 'ui', '2026-11-20T10:05:00Z') RETURNING id"
-            ).fetchone()[0]
-        )
-        ev_two = int(
-            con.execute(
-                "INSERT INTO recommendation_events("
-                "event_key, run_id, candidate_id, event_type, source, occurred_at"
-                ") VALUES('feedback:702', 'm43-run-1', 602, 'reject', 'ui', '2026-11-20T10:06:00Z') RETURNING id"
-            ).fetchone()[0]
-        )
-        con.execute(
-            "INSERT INTO recommendation_outcomes("
-            "impression_id, event_id, label, label_kind, confidence, attributed_at"
-            ") VALUES(?, ?, 1.0, 'explicit_feedback', 0.8, '2026-11-20T10:05:00Z'),"
-            "(?, ?, 0.0, 'explicit_feedback', 0.8, '2026-11-20T10:06:00Z')",
-            (imp_one, ev_one, imp_two, ev_two),
-        )
-        con.execute(
-            "INSERT INTO recommendation_evidence_exposures("
-            "run_id, candidate_id, identity_hash, rank, score, propensity, presented_at, candidate_snapshot_json"
-            ") VALUES('m43-run-1', 601, 'hash-601', 1, 91.0, 1.0, '2026-11-20T10:00:00Z', '{\"id\":601}'),"
-            "('m43-run-1', 602, 'hash-602', 2, 87.0, 0.8, '2026-11-20T10:00:00Z', '{\"id\":602}')"
-        )
-        con.execute(
-            "INSERT INTO recommendation_evidence_events("
-            "event_key, revision, run_id, candidate_id, event_type, source, occurred_at"
-            ") VALUES('feedback:701', 1, 'm43-run-1', 601, 'save', 'ui', '2026-11-20T10:05:00Z')"
-        )
-        con.execute(
-            "INSERT INTO recommendation_evidence_outcomes("
-            "run_id, event_key, event_revision, candidate_id, rank, score, propensity, "
-            "presented_at, label, label_kind, confidence, attributed_at"
-            ") VALUES('m43-run-1', 'feedback:701', 1, 601, 1, 91.0, 1.0, "
-            "'2026-11-20T10:00:00Z', 1.0, 'explicit_feedback', 0.8, '2026-11-20T10:05:00Z')"
-        )
-        con.commit()
-        before_used_bytes = int(
-            con.execute(
-                "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
-            ).fetchone()["used_bytes"]
-        )
-        assert before_used_bytes > 0
+        with connect() as con:
+            for table_name, names in expected_indexes.items():
+                existing = {
+                    str(item["name"])
+                    for item in con.execute(f"PRAGMA index_list('{table_name}')").fetchall()
+                }
+                assert existing.isdisjoint(names)
 
-    monkeypatch.undo()
-    monkeypatch.setattr(settings, "db", str(db_path))
-    monkeypatch.setattr(settings, "backup_dir", "")
+            con.execute(
+                "INSERT INTO sources(id, name, url, kind, enabled) "
+                "VALUES(941, 'Outcome Feed', 'https://example.com/outcomes.xml', 'rss', 1)"
+            )
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, status, normalized_key) "
+                "VALUES(601, 941, 'Outcome Book One', 'Author One', 'recommended', 'outcome book one|author one'),"
+                "(602, 941, 'Outcome Book Two', 'Author Two', 'recommended', 'outcome book two|author two')"
+            )
+            con.execute(
+                "INSERT INTO recommendation_runs(id, policy, policy_version, candidate_count) "
+                "VALUES('m43-run-1', 'test', 'v1', 2)"
+            )
+            imp_one = int(
+                con.execute(
+                    "INSERT INTO recommendation_impressions("
+                    "run_id, candidate_id, rank, score, propensity, presented_at"
+                    ") VALUES('m43-run-1', 601, 1, 91.0, 1.0, '2026-11-20T10:00:00Z') RETURNING id"
+                ).fetchone()[0]
+            )
+            imp_two = int(
+                con.execute(
+                    "INSERT INTO recommendation_impressions("
+                    "run_id, candidate_id, rank, score, propensity, presented_at"
+                    ") VALUES('m43-run-1', 602, 2, 87.0, 0.8, '2026-11-20T10:00:00Z') RETURNING id"
+                ).fetchone()[0]
+            )
+            ev_one = int(
+                con.execute(
+                    "INSERT INTO recommendation_events("
+                    "event_key, run_id, candidate_id, event_type, source, occurred_at"
+                    ") VALUES('feedback:701', 'm43-run-1', 601, 'save', 'ui', '2026-11-20T10:05:00Z') RETURNING id"
+                ).fetchone()[0]
+            )
+            ev_two = int(
+                con.execute(
+                    "INSERT INTO recommendation_events("
+                    "event_key, run_id, candidate_id, event_type, source, occurred_at"
+                    ") VALUES('feedback:702', 'm43-run-1', 602, 'reject', 'ui', '2026-11-20T10:06:00Z') RETURNING id"
+                ).fetchone()[0]
+            )
+            con.execute(
+                "INSERT INTO recommendation_outcomes("
+                "impression_id, event_id, label, label_kind, confidence, attributed_at"
+                ") VALUES(?, ?, 1.0, 'explicit_feedback', 0.8, '2026-11-20T10:05:00Z'),"
+                "(?, ?, 0.0, 'explicit_feedback', 0.8, '2026-11-20T10:06:00Z')",
+                (imp_one, ev_one, imp_two, ev_two),
+            )
+            con.execute(
+                "INSERT INTO recommendation_evidence_exposures("
+                "run_id, candidate_id, identity_hash, rank, score, propensity, presented_at, candidate_snapshot_json"
+                ") VALUES('m43-run-1', 601, 'hash-601', 1, 91.0, 1.0, '2026-11-20T10:00:00Z', '{\"id\":601}'),"
+                "('m43-run-1', 602, 'hash-602', 2, 87.0, 0.8, '2026-11-20T10:00:00Z', '{\"id\":602}')"
+            )
+            con.execute(
+                "INSERT INTO recommendation_evidence_events("
+                "event_key, revision, run_id, candidate_id, event_type, source, occurred_at"
+                ") VALUES('feedback:701', 1, 'm43-run-1', 601, 'save', 'ui', '2026-11-20T10:05:00Z')"
+            )
+            con.execute(
+                "INSERT INTO recommendation_evidence_outcomes("
+                "run_id, event_key, event_revision, candidate_id, rank, score, propensity, "
+                "presented_at, label, label_kind, confidence, attributed_at"
+                ") VALUES('m43-run-1', 'feedback:701', 1, 601, 1, 91.0, 1.0, "
+                "'2026-11-20T10:00:00Z', 1.0, 'explicit_feedback', 0.8, '2026-11-20T10:05:00Z')"
+            )
+            con.commit()
+            before_used_bytes = int(
+                con.execute(
+                    "SELECT used_bytes FROM recommendation_evidence_budget WHERE id=1"
+                ).fetchone()["used_bytes"]
+            )
+            assert before_used_bytes > 0
+
     initialize(seed_demo=False)
     initialize(seed_demo=False)
 
