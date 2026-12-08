@@ -37,30 +37,22 @@ from .api_tokens import (
     token_prefix,
 )
 from .auth_retention import (
-    AUTH_SESSION_RETENTION,
+    AUTH_SESSION_RETENTION as AUTH_SESSION_RETENTION,
     LOGIN_ATTEMPT_RETENTION,
     LOGIN_ATTEMPTS_MAX_ROWS,
-    REVOKED_API_TOKEN_RETENTION,
+    REVOKED_API_TOKEN_RETENTION as REVOKED_API_TOKEN_RETENTION,
     cap_login_attempts,
-    prune_auth_registry,
     prune_expired_auth_transactions,
     prune_expired_lockout_notices,
     prune_expired_login_attempts,
 )
 from .auth_unlock import (
     LOCKOUT_NOTICE_PREFIX,
-    attempt_ip_matches_filter as _attempt_ip_matches_filter,
     clear_account_lockout_notices as _clear_account_lockout_notices,
-    clear_all_lockout_notices as _clear_all_lockout_notices,
-    extract_attempt_ip as _extract_attempt_ip,
     lockout_notice_key as _lockout_notice_key,
-    log_account_unlock as _log_account_unlock,
     normalize_ip as _normalize_ip,
-    parse_unlock_ip_filter as _parse_unlock_ip_filter,
     sanitize_log_field as _sanitize_log_field,
-    unlock_account,
-    unlock_all_accounts,
-    unlock_username,
+    unlock_account as unlock_account,
 )
 from .config import settings
 from .password_hasher import (
@@ -69,8 +61,8 @@ from .password_hasher import (
     PASSWORD_HASHER_CONCURRENCY,
     PASSWORD_HASHER_WAIT_SECONDS,
     DisconnectChecker,
-    PasswordHasherBusyError,
-    PasswordRequestAbortedError,
+    PasswordHasherBusyError as PasswordHasherBusyError,
+    PasswordRequestAbortedError as PasswordRequestAbortedError,
     run_password_hasher,
 )
 from .secrets import auth_registry_key

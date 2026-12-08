@@ -1167,9 +1167,9 @@ def test_post_audit_marks_all_unverified_sources_and_prevents_one_time_rescan_lo
         )
     recovery_job = row("SELECT id FROM jobs LIMIT 1")
     asyncio.run(audit_candidates(only_pending=True))
-    from afterword_engine.main import sync_post_audit_source_health
+    from afterword_engine.main import _reconcile_post_audit_sources
 
-    sync_post_audit_source_health()
+    _reconcile_post_audit_sources()
     assert row("SELECT last_status FROM sources WHERE id=?", (perm_id,))["last_status"] == "ok:1"
     _ = recovery_job
 
@@ -1877,7 +1877,7 @@ def test_post_audit_source_health_reconciles_deferred_genre_filters_and_job_delt
     from afterword_engine.ingestion import METADATA_NORMALIZATION_VERSION
     from afterword_engine.main import (
         QUALITY_AUDIT_BATCH_SIZE,
-        sync_post_audit_source_health,
+        _reconcile_post_audit_sources,
     )
     from afterword_engine.quality import APPLE_BOOKS_SEARCH, QUALITY_VERSION
 
@@ -2058,7 +2058,7 @@ def test_post_audit_source_health_reconciles_deferred_genre_filters_and_job_delt
             (QUALITY_VERSION, awaiting_cand_id),
         )
 
-    assert sync_post_audit_source_health() == 0
+    assert _reconcile_post_audit_sources() == []
     assert (
         row("SELECT last_status FROM sources WHERE id=?", (awaiting_meta_source_id,))["last_status"]
         == "ok:1"

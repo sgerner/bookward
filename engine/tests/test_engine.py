@@ -1947,7 +1947,7 @@ def test_roundup_feeds_autodiscover_and_pass_opml_sync_verification(database, mo
     sync_result = asyncio.run(handle_job("sync"))
     assert not sync_result["errors"]
     asyncio.run(audit_candidates(only_pending=False))
-    main.sync_post_audit_source_health()
+    main._reconcile_post_audit_sources()
 
     source_statuses = {
         item["name"]: item["last_status"]
