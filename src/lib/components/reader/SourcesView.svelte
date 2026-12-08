@@ -7,6 +7,8 @@
     ClipboardList,
     Download,
     Link2,
+    Pause,
+    Play,
     RefreshCw,
     Search,
     Sparkles,
@@ -58,6 +60,7 @@
     sourceEnabled,
     optimisticDefaultToggle,
     optimisticSourceToggle,
+    optimisticBulkSourceToggle = () => {},
     setPending,
     withPending,
     isPending,
@@ -78,6 +81,7 @@
     sourceEnabled: (source: { id: number; enabled: number }) => boolean;
     optimisticDefaultToggle: () => OptimisticChange;
     optimisticSourceToggle: OptimisticFactory;
+    optimisticBulkSourceToggle?: OptimisticFactory;
     setPending: SetPendingFn;
     withPending: (key: string, add: boolean) => void;
     isPending: (key: string) => boolean;
@@ -292,6 +296,69 @@
     ),
   );
 
+  function isEligibleCustomSource(source: PageSource): boolean {
+    return (
+      !source.is_default &&
+      source.kind !== "builtin" &&
+      source.kind !== "association"
+    );
+  }
+
+  const exportableWebSources = $derived(
+    sources.filter(
+      (source) =>
+        source.kind === "web" && !source.is_default && Boolean(source.is_custom),
+    ),
+  );
+  const exportableActiveWebFeedCount = $derived(
+    exportableWebSources.filter((source) => sourceEnabled(source)).length,
+  );
+  const exportablePausedWebFeedCount = $derived(
+    exportableWebSources.filter((source) => !sourceEnabled(source)).length,
+  );
+
+  const visibleCustomSources = $derived(
+    activePanel === "permanent"
+      ? filteredPermanentSources.filter(isEligibleCustomSource)
+      : activePanel === "one_time"
+        ? filteredOneTimeSources.filter(isEligibleCustomSource)
+        : activePanel === "pasted"
+          ? filteredPastedSources.filter(isEligibleCustomSource)
+          : [],
+  );
+  const visibleActiveCustomSources = $derived(
+    visibleCustomSources.filter((source) => sourceEnabled(source)),
+  );
+  const visiblePausedCustomSources = $derived(
+    visibleCustomSources.filter((source) => !sourceEnabled(source)),
+  );
+  const showBulkActionBar = $derived(
+    activePanel !== "import" &&
+      visibleCustomSources.length >= 2 &&
+      (visibleActiveCustomSources.length > 0 ||
+        visiblePausedCustomSources.length > 0),
+  );
+
+  let bulkActionBarEl = $state<HTMLDivElement | null>(null);
+  let restoreFocusAfterBulkAction = $state(false);
+
+  const handleBulkToggleEnhance: SubmitFunction = (input) => {
+    restoreFocusAfterBulkAction = true;
+    const inner = setPending("bulk-toggle-sources", optimisticBulkSourceToggle)(input);
+    return async (result) => {
+      if (typeof inner === "function") {
+        await inner(result);
+      }
+      if (restoreFocusAfterBulkAction && typeof document !== "undefined") {
+        restoreFocusAfterBulkAction = false;
+        const active = document.activeElement;
+        if (!active || active === document.body || (bulkActionBarEl && !document.contains(active))) {
+          document.getElementById("sources-active-panel")?.focus({ preventScroll: true });
+        }
+      }
+    };
+  };
+
   const activeTriagePool = $derived(
     activePanel === "one_time"
       ? sortedOneTimeSources
@@ -423,7 +490,12 @@
     separator: ", " | " · ",
   ): string {
     const reactivated = opml.reactivated ?? 0;
-    const parts = [`${opml.imported} added`];
+    const importedPaused = opml.importedPaused ?? 0;
+    const parts = [
+      importedPaused > 0
+        ? `${opml.imported} added (${importedPaused} paused)`
+        : `${opml.imported} added`,
+    ];
     if (reactivated > 0) {
       parts.push(`${reactivated} reactivated`);
     }
@@ -1199,7 +1271,9 @@
       ? `Imported ${formState.pastedSourceImport.imported} book${formState.pastedSourceImport.imported === 1 ? "" : "s"} from ${formState.pastedSourceImport.name}.`
       : formState?.opmlImport
         ? `${formatOpmlSummary(formState.opmlImport, ", ")}.`
-        : ""}
+        : formState?.bulkSourceToggle
+          ? (formState.message ?? "")
+          : ""}
   immediate
   paused={activeView !== "sources"}
 />
@@ -1615,6 +1689,17 @@
                           </label>
                         </div>
                       </details>
+                      <label class="flex min-h-11 cursor-pointer items-center gap-2.5 py-1 text-xs leading-5 text-surface-700-300">
+                        <input
+                          type="checkbox"
+                          class="checkbox size-6 shrink-0"
+                          name="overrideMetadata"
+                          value="1"
+                        />
+                        <span>
+                          Override embedded Bookward feed settings (paused state, source type, and genre filters) with the form defaults above.
+                        </span>
+                      </label>
                       <button
                         class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500"
                         type="submit"
@@ -1651,6 +1736,17 @@
                     {/if}
 
                     <div class="space-y-3 border-t border-surface-200-800 pt-4">
+                      <div
+                        class="space-y-1 border-l-2 border-surface-400-600 pl-3 text-xs leading-5 text-surface-700-300"
+                        data-opml-export-scope
+                      >
+                        <p class="font-medium text-surface-900-100">
+                          Export includes {exportableActiveWebFeedCount} active and {exportablePausedWebFeedCount} paused custom web feed{exportableWebSources.length === 1 ? "" : "s"} with lifecycles and genre filters.
+                        </p>
+                        <p>
+                          Pasted lists{pastedSources.length > 0 ? ` (${pastedSources.length})` : ""} and the bundled demo source are omitted from OPML exports.
+                        </p>
+                      </div>
                       <InlineAlert message={opmlExportError} size="sm" />
                       <a
                         class="btn btn-reflow min-h-11 w-full preset-tonal-surface"
@@ -1708,6 +1804,83 @@
 
         <section aria-labelledby="sources-available-heading">
           <h2 id="sources-available-heading" class="sr-only">Available sources</h2>
+          {#if showBulkActionBar}
+            <div
+              bind:this={bulkActionBarEl}
+              class="mb-3 flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-surface-200-800 pb-3"
+              role="region"
+              aria-label="Bulk source actions"
+              data-bulk-source-actions
+            >
+              <p class="text-xs text-surface-600-400">
+                {visibleCustomSources.length} custom sources shown
+              </p>
+              <div class="flex min-w-0 flex-wrap items-center gap-2">
+                {#if visibleActiveCustomSources.length > 0}
+                  <form
+                    method="POST"
+                    action="?/bulkToggleSources"
+                    aria-labelledby="bulk-pause-shown-btn"
+                    use:enhance={handleBulkToggleEnhance}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                    <input type="hidden" name="enabled" value="0" />
+                    <input
+                      type="hidden"
+                      name="sourceIds"
+                      value={visibleActiveCustomSources.map((source) => source.id).join(",")}
+                    />
+                    <button
+                      id="bulk-pause-shown-btn"
+                      type="submit"
+                      class="btn btn-sm btn-reflow min-h-9 preset-tonal-warning"
+                      disabled={restoreFenced}
+                      aria-disabled={restoreFenced || isPending("bulk-toggle-sources")}
+                      aria-busy={isPending("bulk-toggle-sources")}
+                    >
+                      {#if isPending("bulk-toggle-sources")}
+                        <RefreshCw size={14} class="animate-spin" />
+                      {:else}
+                        <Pause size={14} />
+                      {/if}
+                      Pause all shown ({visibleActiveCustomSources.length})
+                    </button>
+                  </form>
+                {/if}
+                {#if visiblePausedCustomSources.length > 0}
+                  <form
+                    method="POST"
+                    action="?/bulkToggleSources"
+                    aria-labelledby="bulk-resume-shown-btn"
+                    use:enhance={handleBulkToggleEnhance}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                    <input type="hidden" name="enabled" value="1" />
+                    <input
+                      type="hidden"
+                      name="sourceIds"
+                      value={visiblePausedCustomSources.map((source) => source.id).join(",")}
+                    />
+                    <button
+                      id="bulk-resume-shown-btn"
+                      type="submit"
+                      class="btn btn-sm btn-reflow min-h-9 preset-tonal-primary"
+                      disabled={restoreFenced}
+                      aria-disabled={restoreFenced || isPending("bulk-toggle-sources")}
+                      aria-busy={isPending("bulk-toggle-sources")}
+                    >
+                      {#if isPending("bulk-toggle-sources")}
+                        <RefreshCw size={14} class="animate-spin" />
+                      {:else}
+                        <Play size={14} />
+                      {/if}
+                      Resume all shown ({visiblePausedCustomSources.length})
+                    </button>
+                  </form>
+                {/if}
+              </div>
+            </div>
+          {/if}
           {#if activePanel === "permanent"}
             {#if permanentAttentionSources.length || permanentHealthySources.length || permanentPausedSources.length || showDefaultSource}
               <div>

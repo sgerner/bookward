@@ -32,8 +32,10 @@ export type ActionDeltaPayload = {
   books?: BookStatusDelta[];
   read?: ReadHistoryDelta;
   sourceUpsert?: PageSource;
+  sourceUpserts?: PageSource[];
   sourcePatch?: Partial<PageSource> & { id: number };
   sourceToggle?: SourceToggleDelta;
+  sourceToggles?: SourceToggleDelta[];
   candidateEligibility?: CandidateEligibilityPatch[];
   apiTokenAdded?: ApiTokenEntry;
   apiTokenRevokedId?: number;
@@ -108,10 +110,15 @@ export type FormState =
       };
       opmlImport?: {
         imported: number;
+        importedPaused?: number;
         reactivated?: number;
         duplicates: number;
         skipped: number;
         skipReasons: Array<{ url: string; reason: string }>;
+      };
+      bulkSourceToggle?: {
+        enabled: boolean;
+        updatedCount: number;
       };
       pastedSourceImport?: {
         id: number;

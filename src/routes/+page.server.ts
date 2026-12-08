@@ -993,6 +993,7 @@ async function handleCsvImport(request: Request) {
 }
 type OpmlEngineResponse = {
   imported: number;
+  imported_paused?: number;
   reactivated?: number;
   duplicates: number;
   skipped: number;
@@ -1022,16 +1023,22 @@ async function handleOpmlImport(request: Request) {
     .catch("permanent")
     .parse(incoming.get("lifecycle"));
   const filters = sourceFiltersFromForm(incoming);
+  const rawOverride = String(incoming.get("overrideMetadata") ?? "").trim().toLowerCase();
+  const overrideMetadata = ["1", "true", "yes", "on"].includes(rawOverride);
   const body = new FormData();
   body.set("file", file, file.name);
   body.set("lifecycle", lifecycle);
   body.set("filters", JSON.stringify(filters));
+  if (overrideMetadata) {
+    body.set("override_metadata", "true");
+  }
   try {
     const result = await engine<OpmlEngineResponse>("/api/sources/opml", {
       method: "POST",
       body,
     });
     const imported = Math.max(0, Number(result.imported ?? 0));
+    const importedPaused = Math.max(0, Number(result.imported_paused ?? 0));
     const reactivated = Math.max(0, Number(result.reactivated ?? 0));
     const duplicates = Math.max(0, Number(result.duplicates ?? 0));
     const skipped = Math.max(0, Number(result.skipped ?? 0));
@@ -1045,6 +1052,9 @@ async function handleOpmlImport(request: Request) {
         }))
       : [];
     const notes: string[] = [];
+    if (importedPaused > 0) {
+      notes.push(`${importedPaused} paused`);
+    }
     if (duplicates > 0) {
       notes.push(`${duplicates} duplicate${duplicates === 1 ? "" : "s"}`);
     }
@@ -1052,6 +1062,7 @@ async function handleOpmlImport(request: Request) {
       notes.push(`${skipped} skipped`);
     }
     const suffix = notes.length ? ` (${notes.join(", ")})` : "";
+    const scanSuffix = result.job_id ? "; background scan queued." : ".";
     const sourceNoun = (count: number) =>
       lifecycle === "one_time"
         ? count === 1
@@ -1062,11 +1073,11 @@ async function handleOpmlImport(request: Request) {
           : "permanent sources";
     const summary =
       imported > 0 && reactivated > 0
-        ? `Added ${imported} ${sourceNoun(imported)} and reactivated ${reactivated} paused ${sourceNoun(reactivated)}${suffix}; background scan queued.`
+        ? `Added ${imported} ${sourceNoun(imported)} and reactivated ${reactivated} paused ${sourceNoun(reactivated)}${suffix}${scanSuffix}`
         : imported > 0
-          ? `Added ${imported} ${sourceNoun(imported)}${suffix}; background scan queued.`
+          ? `Added ${imported} ${sourceNoun(imported)}${suffix}${scanSuffix}`
           : reactivated > 0
-            ? `Reactivated ${reactivated} paused ${sourceNoun(reactivated)}${suffix}; background scan queued.`
+            ? `Reactivated ${reactivated} paused ${sourceNoun(reactivated)}${suffix}${scanSuffix}`
             : `No new sources added${suffix}.`;
     return withQueuedJobId(
       {
@@ -1075,6 +1086,7 @@ async function handleOpmlImport(request: Request) {
         ...(candidateEligibility ? { delta: { candidateEligibility } } : {}),
         opmlImport: {
           imported,
+          ...(importedPaused > 0 ? { importedPaused } : {}),
           ...(reactivated > 0 ? { reactivated } : {}),
           duplicates,
           skipped,
@@ -2473,6 +2485,125 @@ export const actions: Actions = {
                         },
                       }
                     : {}),
+                  ...(candidateEligibility ? { candidateEligibility } : {}),
+                },
+              }
+            : {}),
+        },
+        toggled?.job_id,
+      );
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  bulkToggleSources: async ({ request }) => {
+    const formData = await request.formData();
+    const rawEnabled = String(formData.get("enabled") ?? "").trim().toLowerCase();
+    let enabled: boolean;
+    if (rawEnabled === "1" || rawEnabled === "true") {
+      enabled = true;
+    } else if (rawEnabled === "0" || rawEnabled === "false") {
+      enabled = false;
+    } else {
+      return fail(400, { message: "Invalid bulk source action." });
+    }
+
+    const rawIdValues: string[] = [];
+    const csvIds = formData.get("sourceIds");
+    if (typeof csvIds === "string" && csvIds.trim()) {
+      rawIdValues.push(...csvIds.split(","));
+    }
+    for (const entry of formData.getAll("sourceId")) {
+      if (typeof entry === "string" && entry.trim()) {
+        rawIdValues.push(entry);
+      }
+    }
+    const sourceIds: number[] = [];
+    const seen = new Set<number>();
+    for (const raw of rawIdValues) {
+      const parsed = idSchema.safeParse(raw.trim());
+      if (!parsed.success) {
+        return fail(400, { message: "Invalid source selection." });
+      }
+      if (!seen.has(parsed.data)) {
+        seen.add(parsed.data);
+        sourceIds.push(parsed.data);
+      }
+    }
+    if (sourceIds.length === 0) {
+      return fail(400, { message: "Select at least one custom source." });
+    }
+
+    try {
+      const toggled = await engine<{
+        enabled?: number;
+        updated_ids?: number[];
+        updated_count?: number;
+        unchanged_count?: number;
+        demoted_candidates?: number;
+        affected_recommended?: number;
+        purged_demo?: number;
+        job_id?: string | number | null;
+        sources?: Array<Overview["sources"][number]>;
+        candidate_eligibility?: unknown;
+      }>("/api/sources/bulk-toggle", {
+        method: "PUT",
+        body: JSON.stringify({ source_ids: sourceIds, enabled }),
+      });
+
+      const updatedIds = Array.isArray(toggled?.updated_ids)
+        ? toggled.updated_ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
+        : [];
+      const updatedCount = Math.max(0, Number(toggled?.updated_count ?? updatedIds.length));
+      const enabledNum = Number(Boolean(toggled?.enabled ?? enabled));
+      const candidateEligibility = toCandidateEligibilityDelta(
+        toggled?.candidate_eligibility,
+      );
+      const sourceUpserts = Array.isArray(toggled?.sources)
+        ? toggled.sources
+            .filter((source) => !source.is_default)
+            .map((source) => toPageSource(source))
+        : [];
+      const demotedCandidates = Math.max(0, Number(toggled?.demoted_candidates ?? 0));
+      const affectedRecommended = Math.max(0, Number(toggled?.affected_recommended ?? 0));
+      const purgedDemo = Math.max(0, Number(toggled?.purged_demo ?? 0));
+      const sourceToggles = updatedIds.map((id, index) => ({
+        id,
+        enabled: enabledNum,
+        isDefault: false,
+        demotedCandidates: index === 0 ? demotedCandidates : 0,
+        affectedRecommended: index === 0 ? affectedRecommended : 0,
+        purgedDemo: index === 0 ? purgedDemo : 0,
+      }));
+      const reloadWorkspace =
+        !enabledNum &&
+        (demotedCandidates > 0 || affectedRecommended > 0 || purgedDemo > 0);
+      const summary =
+        updatedCount === 0
+          ? enabled
+            ? "Selected sources are already active."
+            : "Selected sources are already paused."
+          : enabled
+            ? `Resumed ${updatedCount} source${updatedCount === 1 ? "" : "s"}${toggled?.job_id ? "; background refresh queued." : "."}`
+            : `Paused ${updatedCount} source${updatedCount === 1 ? "" : "s"}.`;
+      const hasDelta =
+        sourceUpserts.length > 0 ||
+        sourceToggles.length > 0 ||
+        Boolean(candidateEligibility);
+
+      return withQueuedJobId(
+        {
+          message: summary,
+          ...(reloadWorkspace ? { reloadWorkspace } : {}),
+          bulkSourceToggle: {
+            enabled: Boolean(enabledNum),
+            updatedCount,
+          },
+          ...(hasDelta
+            ? {
+                delta: {
+                  ...(sourceUpserts.length > 0 ? { sourceUpserts } : {}),
+                  ...(sourceToggles.length > 0 ? { sourceToggles } : {}),
                   ...(candidateEligibility ? { candidateEligibility } : {}),
                 },
               }
