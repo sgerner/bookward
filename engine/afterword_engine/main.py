@@ -5919,6 +5919,19 @@ def _complete_tracked_recommendations(
                     "digest_review" if recommended else "no_recommended_candidates"
                 )
             elif recommended:
+                _hydrate_recommendation_series_labels(
+                    recommended, connection=connection
+                )
+                if base_pool is not None:
+                    series_by_id = {
+                        int(item["id"]): item.get("series_label")
+                        for item in recommended
+                        if item.get("id") is not None
+                    }
+                    for base_item in base_pool:
+                        cid = base_item.get("id")
+                        if cid is not None and int(cid) in series_by_id:
+                            base_item["series_label"] = series_by_id[int(cid)]
                 diversified, discovery_metadata = diversify_discovery_slate(
                     recommended, cached_vectors, search=search
                 )

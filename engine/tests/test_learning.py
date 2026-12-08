@@ -7136,7 +7136,7 @@ def test_decision_v4_and_v3_archive_replay_and_scoring_v4_invariance(database):
         DECISION_POLICY_VERSION
         == "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
     )
-    assert SLATE_POLICY_VERSION == "discovery-slate-v3"
+    assert SLATE_POLICY_VERSION == "discovery-slate-v4"
     assert SCORING_POLICY_VERSION == "rank-candidates-source-confidence-era-gated-v4"
 
     class FakeEmbedder:
