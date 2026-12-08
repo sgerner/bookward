@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   formatSourceFilterStatus,
   formatSourceScanStatus,
+  isOneTimeSourceCompleted,
   matchesSourceSearch,
   matchesSourceStatusFilter,
   normalizeSourceSearchQuery,
@@ -127,6 +128,81 @@ describe("source scan health formatting", () => {
         scanning: true,
       }),
     ).toBe("Scanning…");
+  });
+
+  it("classifies one-time source completion with deferred:* always incomplete", () => {
+    expect(
+      isOneTimeSourceCompleted({
+        last_scanned_at: "2026-04-12T10:30:00Z",
+        last_attempted_at: "2026-04-12T10:30:00Z",
+        last_status: "deferred:2",
+      }),
+    ).toBe(false);
+    expect(
+      isOneTimeSourceCompleted({
+        last_scanned_at: "2026-04-12T10:30:00Z",
+        last_attempted_at: "2026-04-12T10:30:00Z",
+        last_status: "deferred:0",
+      }),
+    ).toBe(false);
+    expect(
+      isOneTimeSourceCompleted({
+        last_scanned_at: null,
+        last_attempted_at: "2026-04-12T10:30:00Z",
+        last_status: "deferred:1",
+      }),
+    ).toBe(false);
+
+    expect(
+      isOneTimeSourceCompleted({
+        last_scanned_at: "2026-04-12T10:30:00Z",
+        last_attempted_at: "2026-04-12T10:30:00Z",
+        last_status: "ok:5",
+      }),
+    ).toBe(true);
+    expect(
+      isOneTimeSourceCompleted({
+        last_scanned_at: null,
+        last_attempted_at: "2026-04-12T10:30:00Z",
+        last_status: "empty:0",
+      }),
+    ).toBe(true);
+    expect(
+      isOneTimeSourceCompleted({
+        last_scanned_at: null,
+        last_attempted_at: "2026-04-12T10:30:00Z",
+        last_status: "filtered:0",
+      }),
+    ).toBe(true);
+    expect(
+      isOneTimeSourceCompleted({
+        last_scanned_at: null,
+        last_attempted_at: "2026-04-12T10:30:00Z",
+        last_status: "unverified:0",
+      }),
+    ).toBe(true);
+
+    expect(
+      isOneTimeSourceCompleted({
+        last_scanned_at: null,
+        last_attempted_at: "2026-04-12T10:30:00Z",
+        last_status: "error:Timeout",
+      }),
+    ).toBe(false);
+    expect(
+      isOneTimeSourceCompleted({
+        last_scanned_at: null,
+        last_attempted_at: null,
+        last_status: null,
+      }),
+    ).toBe(false);
+    expect(
+      isOneTimeSourceCompleted({
+        last_scanned_at: null,
+        last_attempted_at: null,
+        last_status: "filtered:0",
+      }),
+    ).toBe(false);
   });
 });
 

@@ -1359,7 +1359,10 @@ def _reconcile_post_audit_sources() -> list[dict[str, Any]]:
                     and untagged_awaiting_metadata == 0
                     and eligible_count == 0
                 ):
-                    next_status = "filtered:0"
+                    if outage_quarantine_count > 0:
+                        next_status = f"deferred:{outage_quarantine_count}"
+                    else:
+                        next_status = "filtered:0"
                 elif current_status == "filtered:0":
                     if eligible_count > 0 and not zero_match_attempt_after_scan:
                         next_status = f"ok:{eligible_count}"
