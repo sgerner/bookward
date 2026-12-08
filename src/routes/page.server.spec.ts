@@ -10166,6 +10166,8 @@ describe("page actions", () => {
         id: 42,
         name: "NYT Notable Books 2026",
         imported: 2,
+        skipped: 0,
+        skipReasons: [],
       },
     });
   });
