@@ -1693,7 +1693,9 @@ async def score_single_book(
 ) -> dict:
     """Ephemerally enrich, embed, and score a single book against the user's read history."""
     from .ingestion import enrich_book_metadata
+    from .isbn import isbn_parts
 
+    fallback_isbn13, fallback_isbn10 = isbn_parts(isbn)
     item: dict = {
         "id": -1,
         "title": title.strip(),
@@ -1708,11 +1710,15 @@ async def score_single_book(
         "status": "new",
     }
 
+    enrichment_attempted = False
+    catalog_matched = False
     if enrich and (not item["description"] or not item["genres"] or item["author"] == "Unknown author" or isbn.strip()):
+        enrichment_attempted = True
         try:
-            enriched_list = await enrich_book_metadata([dict(item)])
+            enriched_list = await enrich_book_metadata([dict(item)], allow_partial_identity=True)
             if enriched_list:
                 enriched = enriched_list[0]
+                catalog_matched = bool(enriched.get("_metadata_provider"))
                 for field in ("title", "author", "description", "cover_url", "release_date", "date_kind", "isbn13", "isbn10"):
                     if enriched.get(field) and (
                         not item.get(field)
@@ -1738,6 +1744,15 @@ async def score_single_book(
             matched_author = str(matched_library_row["author"]).strip()
             if matched_author:
                 item["author"] = matched_author
+
+    if not item["title"]:
+        item["title"] = (
+            item.get("isbn13")
+            or item.get("isbn10")
+            or fallback_isbn13
+            or fallback_isbn10
+            or isbn.strip()
+        )
 
     if embedder is None:
         embedder = await asyncio.to_thread(get_embedder)
@@ -1776,8 +1791,13 @@ async def score_single_book(
         score_value = 0.0
         explanation = ["Import or mark a few books as read to personalize match scores."]
 
+    if enrichment_attempted and not catalog_matched and not item.get("description") and not item.get("genres"):
+        explanation.append(
+            "Catalog metadata was unavailable; score is based on the submitted details only."
+        )
+
     return {
-        "title": item["title"] or item.get("isbn13") or item.get("isbn10") or isbn.strip(),
+        "title": item["title"] or item.get("isbn13") or item.get("isbn10") or fallback_isbn13 or fallback_isbn10 or isbn.strip(),
         "author": item["author"],
         "description": item.get("description", ""),
         "cover_url": item.get("cover_url", ""),

@@ -9657,8 +9657,9 @@ describe("page actions", () => {
     });
   });
 
-  it("validates checkBook title-without-author with HTTP 400 and forwards ISBN-only and library_status", async () => {
+  it("forwards title-only and ISBN-only checkBook requests and omits (0%) on cold-start toasts", async () => {
     const requests: Array<{ url: string; method: string; body: unknown }> = [];
+    let nextHasReads = true;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -9675,12 +9676,12 @@ describe("page actions", () => {
             description: "Set on Arrakis.",
             cover_url: "",
             genres: ["science fiction"],
-            score: 48.0,
-            verdict: "Mixed fit",
+            score: nextHasReads ? 48.0 : 0.0,
+            verdict: nextHasReads ? "Mixed fit" : "Add read books to personalize",
             explanation: ["Shares science fiction themes with your read history."],
-            has_reads: true,
-            library_status: "read",
-            library_rating: 5,
+            has_reads: nextHasReads,
+            library_status: nextHasReads ? "read" : null,
+            library_rating: nextHasReads ? 5 : null,
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -9696,6 +9697,7 @@ describe("page actions", () => {
     } as never)) as { status: number; data: { message: string } };
     expect(emptyRes.status).toBe(400);
     expect(emptyRes.data.message.toLowerCase()).toContain("isbn");
+    expect(requests).toHaveLength(0);
 
     const titleOnly = new FormData();
     titleOnly.set("title", "Dune");
@@ -9704,11 +9706,18 @@ describe("page actions", () => {
         method: "POST",
         body: titleOnly,
       }),
-    } as never)) as { status: number; data: { message: string } };
-    expect(titleOnlyRes.status).toBe(400);
-    expect(titleOnlyRes.data.message.toLowerCase()).toContain("author");
-    expect(titleOnlyRes.data.message.toLowerCase()).toContain("isbn");
-    expect(requests).toHaveLength(0);
+    } as never)) as {
+      message: string;
+      bookCheck: { title: string; author: string };
+    };
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toEqual({
+      url: expect.stringMatching(/\/api\/check-book$/),
+      method: "POST",
+      body: { title: "Dune", author: "", isbn: "" },
+    });
+    expect(titleOnlyRes.message).toBe("Dune: Mixed fit (48%).");
+    expect(titleOnlyRes.bookCheck.author).toBe("Frank Herbert");
 
     const isbnOnly = new FormData();
     isbnOnly.set("isbn", "9780441172719");
@@ -9725,8 +9734,8 @@ describe("page actions", () => {
         library_rating?: number | null;
       };
     };
-    expect(requests).toHaveLength(1);
-    expect(requests[0]).toEqual({
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual({
       url: expect.stringMatching(/\/api\/check-book$/),
       method: "POST",
       body: { title: "", author: "", isbn: "9780441172719" },
@@ -9734,5 +9743,21 @@ describe("page actions", () => {
     expect(isbnRes.bookCheck.title).toBe("Dune");
     expect(isbnRes.bookCheck.library_status).toBe("read");
     expect(isbnRes.bookCheck.library_rating).toBe(5);
+
+    nextHasReads = false;
+    const coldStart = new FormData();
+    coldStart.set("title", "Dune");
+    const coldStartRes = (await actions.checkBook!({
+      request: new Request("http://localhost/?/checkBook", {
+        method: "POST",
+        body: coldStart,
+      }),
+    } as never)) as {
+      message: string;
+      bookCheck: { has_reads: boolean; verdict: string };
+    };
+    expect(coldStartRes.bookCheck.has_reads).toBe(false);
+    expect(coldStartRes.message).toBe("Dune: Add read books to personalize.");
+    expect(coldStartRes.message).not.toContain("(0%)");
   });
 });

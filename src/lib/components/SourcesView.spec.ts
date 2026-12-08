@@ -175,7 +175,7 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
     expect(body).not.toContain("Select feed");
   });
 
-  it("renders Check a book form guidance requiring author without ISBN and library status badge with rating", () => {
+  it("renders Check a book form guidance with optional author and library status badge with rating", () => {
     const { body } = renderSourcesView({
       message: "Dune: Mixed fit (48%).",
       bookCheck: {
@@ -193,8 +193,8 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
       },
     });
 
-    expect(body).toContain("Enter both a title and author, or enter an ISBN alone.");
-    expect(body).toContain("Author (required without ISBN)");
+    expect(body).toContain("Enter a book title (author optional) or an ISBN.");
+    expect(body).toContain("Author (optional)");
     expect(body).toContain('data-library-status="read"');
     expect(body).toContain("Already read · 5/5");
   });

@@ -8861,7 +8861,12 @@ def parse_book_items(content: bytes, content_type: str, source_url: str):
 _DEFAULT_PARSE_BOOK_ITEMS = parse_book_items
 
 
-async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
+async def enrich_book_metadata(
+    items,
+    *,
+    feed_url: str | Iterable[str] = "",
+    allow_partial_identity: bool = False,
+):
     """Fill summaries and publication dates while preserving source metadata."""
 
     if not items:
@@ -8874,8 +8879,12 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
         else ""
     ).strip()
     resolve_params = inspect.signature(resolve_book_metadata).parameters
-    accepts_feed_url = "feed_url" in resolve_params or any(
+    accepts_var_kw = any(
         param.kind == inspect.Parameter.VAR_KEYWORD for param in resolve_params.values()
+    )
+    accepts_feed_url = "feed_url" in resolve_params or accepts_var_kw
+    accepts_allow_partial_identity = (
+        "allow_partial_identity" in resolve_params or accepts_var_kw
     )
 
     async with metadata_client() as client:
@@ -8890,6 +8899,8 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
                 resolve_kwargs = {}
                 if accepts_feed_url and item_feed_url:
                     resolve_kwargs["feed_url"] = item_feed_url
+                if accepts_allow_partial_identity and allow_partial_identity:
+                    resolve_kwargs["allow_partial_identity"] = True
                 metadata = await resolve_book_metadata(
                     item["title"],
                     item.get("author", "Unknown author"),

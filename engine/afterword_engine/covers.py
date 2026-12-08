@@ -638,20 +638,31 @@ async def _lookup_open_library_record(
     client: httpx.AsyncClient | None = None,
     *,
     isbn: str = "",
+    allow_partial_identity: bool = False,
 ) -> dict[str, object]:
     query_title = _title_without_format_suffix(title) or title
+    title_only = bool(
+        allow_partial_identity
+        and not isbn
+        and _normalized_title(title)
+        and _is_unknown_cover_author(author)
+    )
     trace: dict[str, object] = {
         "provider": "openlibrary",
         "fetched_at": _utc_now(),
-        "query_kind": "isbn" if isbn else "title_author",
+        "query_kind": "isbn" if isbn else ("title_only" if title_only else "title_author"),
         "status": "request_error",
     }
-    if not isbn and (not _normalized_title(title) or _is_unknown_cover_author(author)):
+    if isbn:
+        if not _normalized_title(title) and not allow_partial_identity:
+            trace["status"] = "skipped"
+            return {"_fetch_trace": trace}
+    elif not _normalized_title(title) or (_is_unknown_cover_author(author) and not title_only):
         trace["status"] = "skipped"
         return {"_fetch_trace": trace}
     params = {
         ("isbn" if isbn else "title"): isbn or query_title[:500],
-        **({} if isbn else {"author": author[:300]}),
+        **({} if (isbn or title_only) else {"author": author[:300]}),
         "limit": 5,
         "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13",
     }
@@ -694,14 +705,14 @@ async def _lookup_open_library_record(
             continue
         catalog_title = _clean_metadata_text(doc.get("title"), 500)
         title_ok = (
-            bool(isbn and identifier_verified and catalog_title)
+            bool(allow_partial_identity and isbn and identifier_verified and catalog_title)
             if not wanted
             else _title_matches(wanted, doc.get("title"))
         )
         authors = doc.get("author_name")
         catalog_author = _author_display(authors)
         author_ok = (
-            bool(isbn and not _is_unknown_cover_author(catalog_author))
+            bool((isbn or title_only) and not _is_unknown_cover_author(catalog_author))
             if _is_unknown_cover_author(author)
             else _author_matches(author, authors)
         )
@@ -791,18 +802,38 @@ async def _lookup_google_books_record(
     *,
     isbn: str = "",
     google_books_api_key: str = "",
+    allow_partial_identity: bool = False,
 ) -> dict[str, object]:
     query_title = _title_without_format_suffix(title) or title
+    title_only = bool(
+        allow_partial_identity
+        and not isbn
+        and _normalized_title(title)
+        and _is_unknown_cover_author(author)
+    )
     trace: dict[str, object] = {
         "provider": "google_books",
         "fetched_at": _utc_now(),
-        "query_kind": "isbn" if isbn else "title_author",
+        "query_kind": "isbn" if isbn else ("title_only" if title_only else "title_author"),
         "status": "request_error",
     }
-    if not isbn and (not _normalized_title(title) or _is_unknown_cover_author(author)):
+    if isbn:
+        if not _normalized_title(title) and not allow_partial_identity:
+            trace["status"] = "skipped"
+            return {"_fetch_trace": trace}
+    elif not _normalized_title(title) or (_is_unknown_cover_author(author) and not title_only):
         trace["status"] = "skipped"
         return {"_fetch_trace": trace}
-    params = {"q": f"isbn:{isbn}" if isbn else f"intitle:{query_title[:300]} inauthor:{author[:200]}", "maxResults": 5}
+    query_expr = (
+        f"isbn:{isbn}"
+        if isbn
+        else (
+            f"intitle:{query_title[:300]}"
+            if title_only
+            else f"intitle:{query_title[:300]} inauthor:{author[:200]}"
+        )
+    )
+    params = {"q": query_expr, "maxResults": 5}
     if google_books_api_key:
         # Google Books accepts credentials as a query parameter. The URL is
         # intentionally excluded from traces and logs so this stays private.
@@ -873,13 +904,13 @@ async def _lookup_google_books_record(
             continue
         catalog_title = _clean_metadata_text(info.get("title"), 500)
         title_ok = (
-            bool(isbn and identifier_verified and catalog_title)
+            bool(allow_partial_identity and isbn and identifier_verified and catalog_title)
             if not wanted
             else _title_matches(wanted, info.get("title"))
         )
         catalog_author = _author_display(info.get("authors"))
         author_ok = (
-            bool(isbn and not _is_unknown_cover_author(catalog_author))
+            bool((isbn or title_only) and not _is_unknown_cover_author(catalog_author))
             if _is_unknown_cover_author(author)
             else _author_matches(author, info.get("authors"))
         )
@@ -1047,6 +1078,7 @@ async def resolve_book_metadata(
     google_books_api_key: str = "",
     prefer_isbn_cover: bool = False,
     feed_url: str | Iterable[str] = "",
+    allow_partial_identity: bool = False,
 ) -> dict[str, object]:
     """Resolve summary, publication date, and cover from public book catalogs.
 
@@ -1096,6 +1128,17 @@ async def resolve_book_metadata(
     has_source_isbn = bool(source_isbn13 or source_isbn10)
     title_is_blank = not _clean_metadata_text(title, 500)
     author_is_unknown = _is_unknown_cover_author(author)
+    title_only_lookup = bool(
+        allow_partial_identity
+        and not title_is_blank
+        and author_is_unknown
+        and not has_source_isbn
+    )
+    isbn_only_lookup = bool(
+        allow_partial_identity
+        and title_is_blank
+        and has_source_isbn
+    )
     if (
         (
             needs_description
@@ -1103,21 +1146,23 @@ async def resolve_book_metadata(
             or needs_genres
             or not supplied_url
             or (prefer_isbn_cover and has_source_isbn)
-            or (author_is_unknown and has_source_isbn)
-            or (title_is_blank and has_source_isbn)
+            or (author_is_unknown and (has_source_isbn or title_only_lookup))
+            or isbn_only_lookup
         )
-        and (not title_is_blank or has_source_isbn)
-        and (not author_is_unknown or has_source_isbn)
+        and (
+            (not title_is_blank and (not author_is_unknown or has_source_isbn or title_only_lookup))
+            or isbn_only_lookup
+        )
     ):
         async def _lookup_provider_with_fallback(lookup):
             provider_traces: list[dict[str, object]] = []
 
             async def cached_lookup(query_isbn: str) -> dict[str, object]:
-                kwargs = (
-                    {"google_books_api_key": google_books_api_key}
-                    if lookup is _lookup_google_books_record
-                    else {}
-                )
+                kwargs: dict[str, object] = {
+                    "allow_partial_identity": allow_partial_identity,
+                }
+                if lookup is _lookup_google_books_record:
+                    kwargs["google_books_api_key"] = google_books_api_key
                 if lookup_cache is None:
                     return await lookup(title, author, client=client, isbn=query_isbn, **kwargs)
                 cache_key = (
@@ -1126,6 +1171,7 @@ async def resolve_book_metadata(
                     _normalized_title(author),
                     query_isbn,
                     "google-key" if google_books_api_key else "no-google-key",
+                    "partial" if allow_partial_identity else "strict",
                 )
                 task = lookup_cache.get(cache_key)
                 if task is None:
@@ -1324,7 +1370,7 @@ async def resolve_book_metadata(
         result["genres_provider_id"] = genre_sources[0]["provider_id"]
 
     verified_title_record = None
-    if title_is_blank and has_source_isbn:
+    if isbn_only_lookup:
         verified_title_record = next(
             (
                 record
@@ -1355,6 +1401,28 @@ async def resolve_book_metadata(
             None,
         )
         if verified_author_record:
+            result["resolved_author"] = _clean_metadata_text(
+                verified_author_record.get("catalog_author"), 300
+            )
+    elif title_only_lookup:
+        title_only_author_candidates = [
+            record
+            for record in records
+            if not _is_unknown_cover_author(record.get("catalog_author"))
+            and isinstance(record.get("_fetch_trace"), dict)
+            and record["_fetch_trace"].get("query_kind") == "title_only"
+        ]
+        if title_only_author_candidates:
+            verified_author_record = max(
+                title_only_author_candidates,
+                key=lambda value: (
+                    value.get("description_kind") == "synopsis",
+                    len(str(value.get("description") or "")),
+                    date_rank.get(str(value.get("date_kind") or ""), 0),
+                    len(value.get("genres") or []),
+                    bool(value.get("cover_url")),
+                ),
+            )
             result["resolved_author"] = _clean_metadata_text(
                 verified_author_record.get("catalog_author"), 300
             )
@@ -1414,7 +1482,10 @@ async def resolve_book_metadata(
             for record in records
         ],
     }
-    result["cover_url"] = result["cover_url"] or placeholder_cover_url(title, author)
+    result["cover_url"] = result["cover_url"] or placeholder_cover_url(
+        str(result["resolved_title"] or title),
+        str(result["resolved_author"] or author),
+    )
     return result
 
 

@@ -2422,3 +2422,204 @@ def test_resolve_openlibrary_work_metadata_fetches_real_work_authors_without_ech
     assert metadata["metadata_provenance"]["source_payloads"][0]["payload"]["authors"] == [
         "Different Author"
     ]
+
+
+def test_resolve_book_metadata_partial_identity_opt_in_strict_default_and_cache_isolation():
+    requests_seen = []
+
+    def handler(request):
+        requests_seen.append((request.url.host, dict(request.url.params)))
+        if request.url.host == "openlibrary.org":
+            if request.url.params.get("isbn") == "9780441172719":
+                return httpx.Response(
+                    200,
+                    json={
+                        "docs": [
+                            {
+                                "key": "/works/OL893415W",
+                                "title": "Dune",
+                                "author_name": ["Frank Herbert"],
+                                "cover_i": 111222,
+                                "description": "Desert planet epic.",
+                                "subject": ["Science Fiction"],
+                                "isbn": ["9780441172719"],
+                            }
+                        ]
+                    },
+                )
+            if request.url.params.get("title") == "Dune":
+                return httpx.Response(
+                    200,
+                    json={
+                        "docs": [
+                            {
+                                "key": "/works/OL_MINOR",
+                                "title": "Dune",
+                                "author_name": ["Minor Author"],
+                            },
+                            {
+                                "key": "/works/OL893415W",
+                                "title": "Dune",
+                                "author_name": ["Frank Herbert"],
+                                "cover_i": 111222,
+                                "description": "Set on Arrakis, Dune tells the story of Paul Atreides.",
+                                "subject": ["Science Fiction", "Space Opera"],
+                                "first_publish_year": 1965,
+                            },
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"docs": []})
+        if request.url.host == "www.googleapis.com":
+            return httpx.Response(200, json={"items": []})
+        raise AssertionError(f"Unexpected host: {request.url.host}")
+
+    async def run():
+        shared_cache = {}
+        async with _provider_client(handler) as client:
+            # Strict default: title-only and ISBN-only with empty title make zero provider calls
+            strict_title = await resolve_book_metadata(
+                "Dune",
+                "Unknown author",
+                client=client,
+                lookup_cache=shared_cache,
+            )
+            strict_isbn = await resolve_book_metadata(
+                "",
+                "Unknown author",
+                isbn13="9780441172719",
+                client=client,
+                lookup_cache=shared_cache,
+            )
+            assert requests_seen == []
+            assert strict_title["provider"] == ""
+            assert strict_isbn["provider"] == ""
+
+            # Opt-in partial identity: title-only queries without author filter
+            partial_title = await resolve_book_metadata(
+                "Dune",
+                "Unknown author",
+                client=client,
+                lookup_cache=shared_cache,
+                allow_partial_identity=True,
+            )
+            # Opt-in partial identity: ISBN-only with blank title resolves title & author
+            partial_isbn = await resolve_book_metadata(
+                "",
+                "Unknown author",
+                isbn13="9780441172719",
+                client=client,
+                lookup_cache=shared_cache,
+                allow_partial_identity=True,
+            )
+            # Cache key isolation: direct strict lookup vs partial lookup on same cache
+            strict_cached = await resolve_book_metadata(
+                "Dune",
+                "Frank Herbert",
+                client=client,
+                lookup_cache=shared_cache,
+                allow_partial_identity=False,
+            )
+            partial_cached = await resolve_book_metadata(
+                "Dune",
+                "Frank Herbert",
+                client=client,
+                lookup_cache=shared_cache,
+                allow_partial_identity=True,
+            )
+            return partial_title, partial_isbn, strict_cached, partial_cached, shared_cache
+
+    partial_title, partial_isbn, strict_cached, partial_cached, shared_cache = asyncio.run(run())
+
+    assert partial_title["resolved_author"] == "Frank Herbert"
+    assert partial_title["description"] == "Set on Arrakis, Dune tells the story of Paul Atreides."
+    assert "111222" in partial_title["cover_url"]
+    traces = partial_title["metadata_provenance"]["fetch_trace"]
+    assert any(
+        t.get("provider") == "openlibrary" and t.get("query_kind") == "title_only"
+        for t in traces
+    )
+    assert any(
+        t.get("provider") == "google_books" and t.get("query_kind") == "title_only"
+        for t in traces
+    )
+    ol_title_req = next(
+        params for host, params in requests_seen if host == "openlibrary.org" and params.get("title") == "Dune"
+    )
+    assert "author" not in ol_title_req
+    gb_title_req = next(
+        params for host, params in requests_seen if host == "www.googleapis.com" and params.get("q") == "intitle:Dune"
+    )
+    assert "inauthor:" not in gb_title_req["q"]
+
+    assert partial_isbn["resolved_title"] == "Dune"
+    assert partial_isbn["resolved_author"] == "Frank Herbert"
+    assert partial_isbn["description"] == "Desert planet epic."
+
+    assert strict_cached["provider"] == "openlibrary"
+    assert partial_cached["provider"] == "openlibrary"
+    assert any(key[-1] == "strict" for key in shared_cache)
+    assert any(key[-1] == "partial" for key in shared_cache)
+
+
+def test_enrich_book_metadata_forwards_allow_partial_identity(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "enrich-partial.db"))
+    initialize(seed_demo=False)
+
+    def handler(request):
+        if request.url.host == "openlibrary.org":
+            if request.url.params.get("isbn") == "9780441172719":
+                return httpx.Response(
+                    200,
+                    json={
+                        "docs": [
+                            {
+                                "key": "/works/OL893415W",
+                                "title": "Dune",
+                                "author_name": ["Frank Herbert"],
+                                "description": "Arrakis saga.",
+                                "subject": ["Science Fiction"],
+                                "isbn": ["9780441172719"],
+                            }
+                        ]
+                    },
+                )
+            if request.url.params.get("title") == "Piranesi" and "author" not in request.url.params:
+                return httpx.Response(
+                    200,
+                    json={
+                        "docs": [
+                            {
+                                "key": "/works/OL20856862W",
+                                "title": "Piranesi",
+                                "author_name": ["Susanna Clarke"],
+                                "description": "A labyrinthine house of statues and tides.",
+                                "subject": ["Fantasy"],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"docs": []})
+        return httpx.Response(200, json={"items": []})
+
+    monkeypatch.setattr(ingestion, "metadata_client", lambda: _provider_client(handler))
+
+    items = [
+        {"title": "", "author": "Unknown author", "isbn": "9780441172719"},
+        {"title": "Piranesi", "author": "Unknown author", "isbn": ""},
+    ]
+    strict_enriched = asyncio.run(ingestion.enrich_book_metadata(items))
+    assert strict_enriched[0]["title"] == ""
+    assert strict_enriched[0]["author"] == "Unknown author"
+    assert strict_enriched[1]["author"] == "Unknown author"
+    assert strict_enriched[1].get("description", "") == ""
+
+    partial_enriched = asyncio.run(
+        ingestion.enrich_book_metadata(items, allow_partial_identity=True)
+    )
+    assert partial_enriched[0]["title"] == "Dune"
+    assert partial_enriched[0]["author"] == "Frank Herbert"
+    assert partial_enriched[0]["description"] == "Arrakis saga."
+    assert partial_enriched[1]["title"] == "Piranesi"
+    assert partial_enriched[1]["author"] == "Susanna Clarke"
+    assert partial_enriched[1]["description"] == "A labyrinthine house of statues and tides."

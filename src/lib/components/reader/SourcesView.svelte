@@ -131,25 +131,11 @@
   let opmlExporting = $state(false);
   let sourceScheduleOverride = $state<number | null>(null);
 
-  const checkBookHasIsbn = $derived(checkBookIsbn.trim().length > 0);
-  const checkBookNeedsAuthor = $derived(
-    checkBookTitle.trim().length > 0 &&
-      checkBookAuthor.trim().length === 0 &&
-      !checkBookHasIsbn,
-  );
-
   const handleCheckBookSubmit: SubmitFunction = (input) => {
     const title = String(input.formData.get("title") ?? "").trim();
-    const author = String(input.formData.get("author") ?? "").trim();
     const isbn = String(input.formData.get("isbn") ?? "").trim();
     if (!title && !isbn) {
-      checkBookValidationError = "Enter a book title and author, or an ISBN.";
-      input.cancel();
-      return;
-    }
-    if (title && !author && !isbn) {
-      checkBookValidationError =
-        "Enter an author alongside the title, or provide an ISBN instead.";
+      checkBookValidationError = "Enter a book title or an ISBN.";
       input.cancel();
       return;
     }
@@ -1340,7 +1326,7 @@
                     >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                     <p id="check-book-guidance" class="text-xs text-surface-600-400">
-                      Enter both a title and author, or enter an ISBN alone.
+                      Enter a book title (author optional) or an ISBN.
                     </p>
                     <div class="grid gap-3 sm:grid-cols-2">
                       <label class="block text-sm font-medium text-surface-800-200">
@@ -1358,7 +1344,7 @@
                         />
                       </label>
                       <label class="block text-sm font-medium text-surface-800-200">
-                        Author (required without ISBN)
+                        Author (optional)
                         <input
                           class="input mt-1.5 w-full min-w-0 max-w-full"
                           name="author"
@@ -1368,8 +1354,7 @@
                           oninput={() => {
                             if (checkBookValidationError) checkBookValidationError = "";
                           }}
-                          aria-invalid={checkBookNeedsAuthor || Boolean(checkBookValidationError) ? "true" : undefined}
-                          aria-describedby={checkBookNeedsAuthor || checkBookValidationError ? "check-book-validation-guidance" : "check-book-guidance"}
+                          aria-describedby="check-book-guidance"
                         />
                       </label>
                     </div>
@@ -1387,19 +1372,19 @@
                         aria-describedby="check-book-guidance"
                       />
                     </label>
-                    {#if checkBookValidationError || checkBookNeedsAuthor}
+                    {#if checkBookValidationError}
                       <p
                         id="check-book-validation-guidance"
-                        role={checkBookValidationError ? "alert" : undefined}
+                        role="alert"
                         class="text-xs font-medium text-warning-700-300"
                       >
-                        {checkBookValidationError || "Enter an author alongside the title, or provide an ISBN instead."}
+                        {checkBookValidationError}
                       </p>
                     {/if}
                     <button
                       class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
                       type="submit"
-                      aria-disabled={isPending("check-book") || checkBookNeedsAuthor}
+                      aria-disabled={isPending("check-book")}
                       aria-busy={isPending("check-book")}
                     >
                       {#if isPending("check-book")}

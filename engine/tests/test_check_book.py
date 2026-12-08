@@ -169,9 +169,99 @@ def test_check_book_isbn_only_resolves_from_google_books_and_rejects_unverified_
 
 
 @respx.mock
-def test_check_book_title_without_author_returns_400_and_skips_remote_lookups(
+def test_check_book_title_only_resolves_author_and_metadata_without_author_filter(
     tmp_path, monkeypatch
 ):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    ol_route = respx.get(covers.OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL_NO_AUTHOR",
+                        "title": "Dune",
+                        "author_name": [],
+                        "description": "Should be ignored because author is missing.",
+                    },
+                    {
+                        "key": "/works/OL_SUBTITLE",
+                        "title": "Dune: Messiah",
+                        "author_name": ["Frank Herbert"],
+                        "description": "Should be ignored because title is not an exact match.",
+                    },
+                    {
+                        "key": "/works/OL_LOW_SIGNAL",
+                        "title": "Dune",
+                        "author_name": ["Other Author"],
+                    },
+                    {
+                        "key": "/works/OL893415W",
+                        "title": "Dune",
+                        "author_name": ["Frank Herbert"],
+                        "cover_i": 654321,
+                        "first_publish_year": 1965,
+                        "description": "Set on the desert planet Arrakis, Dune follows Paul Atreides.",
+                        "subject": ["Science Fiction", "Space Opera"],
+                    },
+                ]
+            },
+        )
+    )
+    gb_route = respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("Hyperion", "Dan Simmons", 5),
+            )
+
+        resp = client.post(
+            "/api/check-book", json={"title": "Dune", "author": "", "isbn": ""}
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["title"] == "Dune"
+        assert data["author"] == "Frank Herbert"
+        assert "Arrakis" in data["description"]
+        assert "654321" in data["cover_url"]
+        assert any("science fiction" in g.lower() for g in data["genres"])
+        assert data["has_reads"] is True
+        assert 0.0 <= data["score"] <= 100.0
+        assert ol_route.called
+        assert gb_route.called
+        ol_params = ol_route.calls[0].request.url.params
+        assert ol_params.get("title") == "Dune"
+        assert "author" not in ol_params
+        gb_q = gb_route.calls[0].request.url.params.get("q", "")
+        assert gb_q == "intitle:Dune"
+        assert "inauthor:" not in gb_q
+
+        author_only = client.post(
+            "/api/check-book", json={"title": "", "author": "Frank Herbert", "isbn": ""}
+        )
+        assert author_only.status_code == 400
+
+    # Strict default calls must still skip unanchored title-only lookups with zero HTTP calls
+    ol_calls_before = ol_route.call_count
+    gb_calls_before = gb_route.call_count
+    ol_direct = asyncio.run(covers._lookup_open_library_record("Dune", ""))
+    gb_direct = asyncio.run(covers._lookup_google_books_record("Dune", ""))
+    strict_meta = asyncio.run(covers.resolve_book_metadata("Dune", "Unknown author"))
+    assert ol_direct["_fetch_trace"]["status"] == "skipped"
+    assert gb_direct["_fetch_trace"]["status"] == "skipped"
+    assert strict_meta["provider"] == ""
+    assert ol_route.call_count == ol_calls_before
+    assert gb_route.call_count == gb_calls_before
+
+
+@respx.mock
+def test_check_book_invalid_isbn_only_returns_400(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
     initialize(seed_demo=False)
 
@@ -183,23 +273,56 @@ def test_check_book_title_without_author_returns_400_and_skips_remote_lookups(
     )
 
     with TestClient(app, headers=authenticated_headers()) as client:
-        resp = client.post("/api/check-book", json={"title": "Dune", "author": "", "isbn": ""})
-        assert resp.status_code == 400
-        detail = resp.json()["detail"].lower()
-        assert "author" in detail and "isbn" in detail
+        for bad_isbn in ("not-an-isbn", "12345", "9780441172710"):
+            resp = client.post(
+                "/api/check-book", json={"title": "", "author": "", "isbn": bad_isbn}
+            )
+            assert resp.status_code == 400
+            detail = resp.json()["detail"].lower()
+            assert "isbn" in detail
 
-        author_only = client.post(
-            "/api/check-book", json={"title": "", "author": "Frank Herbert", "isbn": ""}
-        )
-        assert author_only.status_code == 400
-
-    # Providers must also guard against direct unanchored title-only calls
-    ol_direct = asyncio.run(covers._lookup_open_library_record("Dune", ""))
-    gb_direct = asyncio.run(covers._lookup_google_books_record("Dune", ""))
-    assert ol_direct["_fetch_trace"]["status"] == "skipped"
-    assert gb_direct["_fetch_trace"]["status"] == "skipped"
     assert not ol_route.called
     assert not gb_route.called
+
+
+@respx.mock
+def test_check_book_unmatched_inputs_score_and_note_unavailable_metadata(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    respx.get(covers.OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(200, json={"docs": []})
+    )
+    respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("Dune", "Frank Herbert", 5),
+            )
+
+        isbn_resp = client.post(
+            "/api/check-book", json={"title": "", "author": "", "isbn": "978-0-441-17271-9"}
+        )
+        assert isbn_resp.status_code == 200, isbn_resp.text
+        isbn_data = isbn_resp.json()
+        assert isbn_data["title"] == "9780441172719"
+        assert isbn_data["author"] == "Unknown author"
+        assert any("catalog metadata was unavailable" in r.lower() for r in isbn_data["explanation"])
+
+        title_resp = client.post(
+            "/api/check-book", json={"title": "Completely Uncataloged Novel", "author": "", "isbn": ""}
+        )
+        assert title_resp.status_code == 200, title_resp.text
+        title_data = title_resp.json()
+        assert title_data["title"] == "Completely Uncataloged Novel"
+        assert title_data["author"] == "Unknown author"
+        assert any("catalog metadata was unavailable" in r.lower() for r in title_data["explanation"])
 
 
 def test_check_book_excludes_self_from_scoring_and_reports_read_status(

@@ -1826,12 +1826,7 @@ export const actions: Actions = {
     const author = String(data.get("author") ?? "").trim().slice(0, 200);
     const isbn = String(data.get("isbn") ?? "").trim().slice(0, 32);
     if (!title && !isbn) {
-      return fail(400, { message: "Enter a book title and author, or an ISBN." });
-    }
-    if (title && !author && !isbn) {
-      return fail(400, {
-        message: "Enter an author alongside the title, or provide an ISBN instead.",
-      });
+      return fail(400, { message: "Enter a book title or an ISBN." });
     }
     try {
       const result = await engine<{
@@ -1863,7 +1858,9 @@ export const actions: Actions = {
         body: JSON.stringify({ title, author, isbn }),
       });
       return {
-        message: `${result.title}: ${result.verdict} (${Math.round(result.score)}%).`,
+        message: result.has_reads
+          ? `${result.title}: ${result.verdict} (${Math.round(result.score)}%).`
+          : `${result.title}: ${result.verdict}.`,
         bookCheck: result,
       };
     } catch (error) {
