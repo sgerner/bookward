@@ -1095,7 +1095,9 @@
                 type="button"
                 data-librarr-result-action
                 class="btn btn-sm ml-auto min-h-11 min-w-11 shrink-0 preset-tonal-secondary"
-                aria-label={`${isResultRequested(result) ? "Requested" : "Add"} ${resultTitle(result)} in Librarr`}
+                aria-label={isResultRequested(result)
+                  ? `Requested ${resultTitle(result)} in Librarr`
+                  : `Add ${resultTitle(result)} to Librarr`}
                 aria-disabled={waitlistDisabled || isResultRequested(result)}
                 aria-busy={librarrAddingKey === resultIdentity(result)}
                 onclick={() => void addLibrarrResult(result, index)}
