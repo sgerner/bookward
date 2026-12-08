@@ -295,3 +295,31 @@ def test_setup_link_rate_limits_per_client_ip(tmp_path, monkeypatch):
             headers={**service_headers, "x-bookward-client-ip": "198.51.100.22"},
         )
         assert other_ip.status_code == 404
+
+
+def test_uvicorn_access_log_redacts_setup_link_tokens(caplog):
+    import logging
+
+    from afterword_engine.main import install_access_log_redaction
+
+    install_access_log_redaction()
+    install_access_log_redaction()  # idempotent
+    access_logger = logging.getLogger("uvicorn.access")
+    assert len([f for f in access_logger.filters if type(f).__name__ == "RedactSetupLinkTokensFilter"]) == 1
+
+    access_logger.propagate = True
+    if True:
+        with caplog.at_level(logging.INFO, logger="uvicorn.access"):
+            access_logger.info(
+                '%s - "%s %s HTTP/%s" %d',
+                "127.0.0.1:1234",
+                "GET",
+                "/auth/setup-link/secret-token_123?next=%2F",
+                "1.1",
+                200,
+            )
+            access_logger.info('%s - "%s %s HTTP/%s" %d', "127.0.0.1:1234", "GET", "/api/health", "1.1", 200)
+    messages = [record.getMessage() for record in caplog.records]
+    assert "secret-token_123" not in "\n".join(messages)
+    assert "/auth/setup-link/[redacted]?next=%2F" in messages[0]
+    assert "/api/health" in messages[1]

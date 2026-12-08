@@ -369,6 +369,29 @@ QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY = "candidate_quality_recovery_chain_starte
 QUALITY_RECOVERY_CHAIN_DEFERRED_UNTIL_KEY = "candidate_quality_recovery_deferred_until"
 from .read_dates import GOODREADS_RSS_SYNC_HOUR_UTC
 LOGGER = logging.getLogger(__name__)
+
+_SETUP_LINK_TOKEN_RE = re.compile(r"(/auth/setup-link/)[^/?#\s\"]+")
+
+
+class RedactSetupLinkTokensFilter(logging.Filter):
+    """Keep single-use setup/reset tokens out of uvicorn access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        def redact(value):
+            if isinstance(value, str) and "/auth/setup-link/" in value:
+                return _SETUP_LINK_TOKEN_RE.sub(r"\1[redacted]", value)
+            return value
+
+        record.msg = redact(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(redact(arg) for arg in record.args)
+        return True
+
+
+def install_access_log_redaction() -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, RedactSetupLinkTokensFilter) for f in access_logger.filters):
+        access_logger.addFilter(RedactSetupLinkTokensFilter())
 _recovery_clock = time.time
 
 
@@ -2188,6 +2211,7 @@ async def handle_job(kind: str):
 
 @asynccontextmanager
 async def lifespan(app):
+    install_access_log_redaction()
     with engine_process_lock(purpose="service"):
         async with _engine_lifespan(app):
             yield
