@@ -23,6 +23,9 @@ AGENTS_DOC_PATH = REPO_ROOT / "AGENTS.md"
 GITIGNORE_PATH = REPO_ROOT / ".gitignore"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 CODEQL_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "codeql.yml"
+DEPENDENCY_REVIEW_WORKFLOW_PATH = (
+    REPO_ROOT / ".github" / "workflows" / "dependency-review.yml"
+)
 PUBLISH_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "publish.yml"
 ENGINE_DOCKERFILE_PATH = REPO_ROOT / "engine" / "Dockerfile"
 DEPENDABOT_CONFIG_PATH = REPO_ROOT / ".github" / "dependabot.yml"
@@ -38,6 +41,8 @@ CI_EXPECTED_PERMISSIONS = {"contents": "read"}
 CI_REQUIRED_JOBS = ("web", "engine", "smoke", "containers")
 CODEQL_EXPECTED_PERMISSIONS = {"contents": "read", "security-events": "write"}
 CODEQL_REQUIRED_JOBS = ("analyze",)
+DEPENDENCY_REVIEW_EXPECTED_PERMISSIONS = {"contents": "read"}
+DEPENDENCY_REVIEW_REQUIRED_JOBS = ("dependency-review",)
 
 
 def _load_workflow(path: Path) -> dict:
@@ -743,6 +748,17 @@ def _validate_codeql_workflow_policy(codeql: dict) -> list[str]:
     )
 
 
+def _validate_dependency_review_workflow_policy(
+    dependency_review: dict,
+) -> list[str]:
+    return _validate_workflow_security_policy(
+        dependency_review,
+        workflow_name="dependency-review.yml",
+        expected_permissions=DEPENDENCY_REVIEW_EXPECTED_PERMISSIONS,
+        required_jobs=DEPENDENCY_REVIEW_REQUIRED_JOBS,
+    )
+
+
 def test_ci_workflow_runs_engine_pytest_and_protects_main_and_tag_refs():
     ci = _load_workflow(CI_WORKFLOW_PATH)
 
@@ -832,11 +848,14 @@ def _rotate_action_shas(workflow_text: str) -> str:
 def test_ci_and_codeql_workflows_enforce_security_policy_and_allow_dependabot_sha_rotations():
     ci_raw = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
     codeql_raw = CODEQL_WORKFLOW_PATH.read_text(encoding="utf-8")
+    dependency_review_raw = DEPENDENCY_REVIEW_WORKFLOW_PATH.read_text(encoding="utf-8")
     ci = _load_workflow(CI_WORKFLOW_PATH)
     codeql = _load_workflow(CODEQL_WORKFLOW_PATH)
+    dependency_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
 
     assert _validate_ci_workflow_policy(ci) == []
     assert _validate_codeql_workflow_policy(codeql) == []
+    assert _validate_dependency_review_workflow_policy(dependency_review) == []
 
     # Verify Docker Go templates in ci.yml containers job remain intact and allowed.
     containers_runs = "\n".join(
@@ -848,10 +867,18 @@ def test_ci_and_codeql_workflows_enforce_security_policy_and_allow_dependabot_sh
     # Weekly Dependabot github-actions updates rotate 40-char lowercase hex SHAs.
     rotated_ci_raw = _rotate_action_shas(ci_raw)
     rotated_codeql_raw = _rotate_action_shas(codeql_raw)
+    rotated_dependency_review_raw = _rotate_action_shas(dependency_review_raw)
     assert rotated_ci_raw != ci_raw
     assert rotated_codeql_raw != codeql_raw
+    assert rotated_dependency_review_raw != dependency_review_raw
     assert _validate_ci_workflow_policy(yaml.safe_load(rotated_ci_raw)) == []
     assert _validate_codeql_workflow_policy(yaml.safe_load(rotated_codeql_raw)) == []
+    assert (
+        _validate_dependency_review_workflow_policy(
+            yaml.safe_load(rotated_dependency_review_raw)
+        )
+        == []
+    )
 
     # Local ./ actions and boundary timeout-minutes (1 and 60) with matching explicit
     # job-level permissions are accepted.
@@ -870,6 +897,16 @@ def test_ci_and_codeql_workflows_enforce_security_policy_and_allow_dependabot_sh
         "security-events": "write",
     }
     assert _validate_codeql_workflow_policy(explicit_perm_codeql) == []
+
+    local_action_dep_review = copy.deepcopy(dependency_review)
+    local_action_dep_review["jobs"]["dependency-review"]["timeout-minutes"] = 60
+    local_action_dep_review["jobs"]["dependency-review"]["permissions"] = {
+        "contents": "read"
+    }
+    local_action_dep_review["jobs"]["dependency-review"]["steps"].append(
+        {"name": "Local helper", "uses": "./.github/actions/local-helper"}
+    )
+    assert _validate_dependency_review_workflow_policy(local_action_dep_review) == []
 
 
 @pytest.mark.parametrize(
@@ -899,10 +936,31 @@ def test_ci_and_codeql_policy_rejects_mutable_tags_and_invalid_action_shas(
     codeql_errors = _validate_codeql_workflow_policy(codeql)
     assert any("must be pinned to a 40-char commit SHA" in err for err in codeql_errors)
 
+    dep_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
+    dep_review["jobs"]["dependency-review"]["steps"][0]["uses"] = bad_uses
+    dep_review_errors = _validate_dependency_review_workflow_policy(dep_review)
+    assert any(
+        "must be pinned to a 40-char commit SHA" in err for err in dep_review_errors
+    )
+
+    extra_job_dep_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
+    extra_job_dep_review["jobs"]["extra"] = {
+        "runs-on": "ubuntu-latest",
+        "timeout-minutes": 5,
+        "steps": [{"name": "Unpinned extra step", "uses": bad_uses}],
+    }
+    extra_job_errors = _validate_dependency_review_workflow_policy(extra_job_dep_review)
+    assert any(
+        "dependency-review.yml jobs.extra" in err
+        and "must be pinned to a 40-char commit SHA" in err
+        for err in extra_job_errors
+    )
+
 
 def test_ci_and_codeql_policy_rejects_altered_permissions_and_privileged_triggers():
     base_ci = _load_workflow(CI_WORKFLOW_PATH)
     base_codeql = _load_workflow(CODEQL_WORKFLOW_PATH)
+    base_dep_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
 
     # CI root and job permissions mutations.
     for bad_ci_perms in (
@@ -931,6 +989,30 @@ def test_ci_and_codeql_policy_rejects_altered_permissions_and_privileged_trigger
                 for err in job_errors
             )
 
+        mutated_dep_root = copy.deepcopy(base_dep_review)
+        if bad_ci_perms is None:
+            mutated_dep_root.pop("permissions", None)
+        else:
+            mutated_dep_root["permissions"] = copy.deepcopy(bad_ci_perms)
+        dep_root_errors = _validate_dependency_review_workflow_policy(mutated_dep_root)
+        assert any(
+            "dependency-review.yml root permissions" in err for err in dep_root_errors
+        )
+        assert any(
+            "dependency-review.yml jobs.dependency-review effective permissions" in err
+            for err in dep_root_errors
+        )
+
+        mutated_dep_job = copy.deepcopy(base_dep_review)
+        mutated_dep_job["jobs"]["dependency-review"]["permissions"] = copy.deepcopy(
+            bad_ci_perms
+        )
+        dep_job_errors = _validate_dependency_review_workflow_policy(mutated_dep_job)
+        assert any(
+            "dependency-review.yml jobs.dependency-review effective permissions" in err
+            for err in dep_job_errors
+        )
+
     missing_ci_job = copy.deepcopy(base_ci)
     missing_ci_job["jobs"].pop("smoke", None)
     assert "ci.yml must define job 'smoke'" in _validate_ci_workflow_policy(
@@ -942,6 +1024,36 @@ def test_ci_and_codeql_policy_rejects_altered_permissions_and_privileged_trigger
     assert [
         "codeql.yml must define a non-empty jobs mapping"
     ] == _validate_codeql_workflow_policy(missing_codeql_job)
+
+    missing_dep_review_job = copy.deepcopy(base_dep_review)
+    missing_dep_review_job["jobs"].pop("dependency-review", None)
+    assert [
+        "dependency-review.yml must define a non-empty jobs mapping"
+    ] == _validate_dependency_review_workflow_policy(missing_dep_review_job)
+
+    extra_job_escalated = copy.deepcopy(base_dep_review)
+    extra_job_escalated["jobs"]["extra"] = {
+        "runs-on": "ubuntu-latest",
+        "timeout-minutes": 5,
+        "permissions": {"contents": "write"},
+        "steps": [{"name": "Safe step", "run": "echo ok"}],
+    }
+    assert any(
+        "dependency-review.yml jobs.extra effective permissions" in err
+        for err in _validate_dependency_review_workflow_policy(extra_job_escalated)
+    )
+
+    reusable_job_dep_review = copy.deepcopy(base_dep_review)
+    reusable_job_dep_review["jobs"]["extra"] = {
+        "uses": "org/repo/.github/workflows/reusable.yml@main",
+        "timeout-minutes": 5,
+        "steps": [{"name": "Placeholder", "run": "echo ok"}],
+    }
+    assert any(
+        "dependency-review.yml jobs.extra must run steps directly rather than calling a reusable workflow"
+        in err
+        for err in _validate_dependency_review_workflow_policy(reusable_job_dep_review)
+    )
 
     # CodeQL root and analyze job permissions mutations.
     for bad_codeql_perms in (
@@ -996,6 +1108,13 @@ def test_ci_and_codeql_policy_rejects_altered_permissions_and_privileged_trigger
         in _validate_codeql_workflow_policy(prt_scalar_codeql)
     )
 
+    prt_dep_review = copy.deepcopy(base_dep_review)
+    prt_dep_review[True]["pull_request_target"] = None
+    assert (
+        "dependency-review.yml must not use pull_request_target trigger"
+        in _validate_dependency_review_workflow_policy(prt_dep_review)
+    )
+
 
 @pytest.mark.parametrize(
     "bad_timeout",
@@ -1036,6 +1155,33 @@ def test_ci_and_codeql_policy_rejects_missing_boolean_and_unbounded_timeouts(
         for err in codeql_errors
     )
 
+    dep_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
+    if bad_timeout is None:
+        dep_review["jobs"]["dependency-review"].pop("timeout-minutes", None)
+    else:
+        dep_review["jobs"]["dependency-review"]["timeout-minutes"] = bad_timeout
+    dep_review_errors = _validate_dependency_review_workflow_policy(dep_review)
+    assert any(
+        "dependency-review.yml jobs.dependency-review timeout-minutes must be an integer from 1 to 60"
+        in err
+        for err in dep_review_errors
+    )
+
+    extra_job_dep_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
+    extra_job: dict[str, object] = {
+        "runs-on": "ubuntu-latest",
+        "steps": [{"name": "Safe step", "run": "echo ok"}],
+    }
+    if bad_timeout is not None:
+        extra_job["timeout-minutes"] = bad_timeout
+    extra_job_dep_review["jobs"]["extra"] = extra_job
+    extra_errors = _validate_dependency_review_workflow_policy(extra_job_dep_review)
+    assert any(
+        "dependency-review.yml jobs.extra timeout-minutes must be an integer from 1 to 60"
+        in err
+        for err in extra_errors
+    )
+
 
 @pytest.mark.parametrize(
     "injected_script",
@@ -1063,6 +1209,29 @@ def test_ci_and_codeql_policy_rejects_gha_expressions_in_run_scripts(
     codeql_errors = _validate_codeql_workflow_policy(codeql)
     assert any(
         "must not interpolate ${{ ... }} expressions" in err for err in codeql_errors
+    )
+
+    dep_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
+    dep_review["jobs"]["dependency-review"]["steps"].append(
+        {"name": "Unsafe script", "run": injected_script}
+    )
+    dep_review_errors = _validate_dependency_review_workflow_policy(dep_review)
+    assert any(
+        "must not interpolate ${{ ... }} expressions" in err
+        for err in dep_review_errors
+    )
+
+    extra_job_dep_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
+    extra_job_dep_review["jobs"]["extra"] = {
+        "runs-on": "ubuntu-latest",
+        "timeout-minutes": 5,
+        "steps": [{"name": "Unsafe extra script", "run": injected_script}],
+    }
+    extra_errors = _validate_dependency_review_workflow_policy(extra_job_dep_review)
+    assert any(
+        "dependency-review.yml jobs.extra" in err
+        and "must not interpolate ${{ ... }} expressions" in err
+        for err in extra_errors
     )
 
 

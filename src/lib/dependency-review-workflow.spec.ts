@@ -4,6 +4,12 @@ import { describe, expect, it } from "vitest";
 
 const EXPECTED_SCOPES = ["runtime", "development", "unknown"] as const;
 const PINNED_ACTION_RE = /^actions\/dependency-review-action@[0-9a-f]{40}$/;
+const PINNED_EXTERNAL_ACTION_RE =
+  /^[a-z0-9-]+\/[a-z0-9._-]+(?:\/[a-z0-9._-]+)*@[0-9a-f]{40}$/;
+const GHA_EXPRESSION_RE = /\$\{\{[\s\S]*?\}\}/;
+const POSITIVE_INTEGER_RE = /^[1-9][0-9]*$/;
+const YAML_BLOCK_SCALAR_RE = /^[|>](?:[1-9][+-]?|[+-][1-9]?)?$/;
+const MAX_JOB_TIMEOUT_MINUTES = 60;
 const GHSA_ID_RE =
   /^GHSA-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4}$/;
 const MIN_HEADROOM_SECONDS = 60;
@@ -15,6 +21,7 @@ type WithValue =
   | { kind: "empty" };
 
 interface ParsedStep {
+  id?: string;
   name?: string;
   uses?: string;
   run?: string;
@@ -24,8 +31,10 @@ interface ParsedStep {
 interface ParsedJob {
   id: string;
   name?: string;
+  uses?: string;
   runsOn?: string;
   timeoutMinutes?: string;
+  hasPermissions: boolean;
   permissions: Map<string, string>;
   steps: ParsedStep[];
 }
@@ -141,7 +150,7 @@ function parseWithBlock(lines: string[], withIndent: number): Map<string, WithVa
       inputs.set(key, { kind: "mapping" });
       continue;
     }
-    if (rawVal.length > 0 && rawVal !== "|" && rawVal !== ">") {
+    if (rawVal.length > 0 && !YAML_BLOCK_SCALAR_RE.test(rawVal)) {
       inputs.set(key, { kind: "scalar", value: parseYamlScalar(rawVal) });
       continue;
     }
@@ -156,10 +165,10 @@ function parseWithBlock(lines: string[], withIndent: number): Map<string, WithVa
 
     if (childLines.length === 0) {
       inputs.set(key, { kind: "empty" });
-    } else if (rawVal === "|" || rawVal === ">") {
+    } else if (YAML_BLOCK_SCALAR_RE.test(rawVal)) {
       const joined = childLines
         .map((child) => child.trim())
-        .join(rawVal === "|" ? "\n" : " ")
+        .join(rawVal.startsWith("|") ? "\n" : " ")
         .trim();
       inputs.set(key, { kind: "scalar", value: joined });
     } else if (childLines[0].trim().startsWith("-")) {
@@ -211,10 +220,36 @@ function parseSteps(lines: string[], stepsIndent: number): ParsedStep[] {
       const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line.trim());
       if (!kv) continue;
       const [, key, rawVal] = kv;
-      if (key === "name" && rawVal) step.name = parseYamlScalar(rawVal);
-      else if (key === "uses" && rawVal) step.uses = parseYamlScalar(rawVal);
-      else if (key === "run") step.run = rawVal ? parseYamlScalar(rawVal) : "|";
-      else if (key === "with") {
+      if (key === "id" && rawVal) step.id = parseYamlScalar(rawVal);
+      else if (key === "name" && rawVal) step.name = parseYamlScalar(rawVal);
+      else if (key === "uses") step.uses = parseYamlScalar(rawVal);
+      else if (key === "run") {
+        const trimmedVal = rawVal.trim();
+        if (YAML_BLOCK_SCALAR_RE.test(trimmedVal)) {
+          const bodyLines: string[] = [];
+          let blockIndent: number | null = null;
+          let j = i + 1;
+          for (; j < block.length; j += 1) {
+            const child = block[j];
+            if (!child.trim()) {
+              bodyLines.push("");
+              continue;
+            }
+            const childIndent = lineIndent(child);
+            if (blockIndent === null) {
+              if (childIndent <= propIndent) break;
+              blockIndent = childIndent;
+            } else if (childIndent < blockIndent) {
+              break;
+            }
+            bodyLines.push(child.slice(blockIndent));
+          }
+          step.run = bodyLines.join("\n").trim();
+          i = j - 1;
+        } else {
+          step.run = parseYamlScalar(rawVal);
+        }
+      } else if (key === "with") {
         step.withInputs = parseWithBlock(block.slice(i + 1), propIndent);
       }
     }
@@ -227,6 +262,7 @@ function parseSteps(lines: string[], stepsIndent: number): ParsedStep[] {
 function parseJob(jobId: string, lines: string[], jobIndent: number): ParsedJob {
   const job: ParsedJob = {
     id: jobId,
+    hasPermissions: false,
     permissions: new Map(),
     steps: [],
   };
@@ -244,9 +280,11 @@ function parseJob(jobId: string, lines: string[], jobIndent: number): ParsedJob 
     if (!kv) continue;
     const [, key, rawVal] = kv;
     if (key === "name" && rawVal) job.name = parseYamlScalar(rawVal);
+    else if (key === "uses") job.uses = parseYamlScalar(rawVal);
     else if (key === "runs-on" && rawVal) job.runsOn = parseYamlScalar(rawVal);
     else if (key === "timeout-minutes" && rawVal) job.timeoutMinutes = parseYamlScalar(rawVal);
     else if (key === "permissions") {
+      job.hasPermissions = true;
       if (rawVal) {
         job.permissions.set("__scalar__", parseYamlScalar(rawVal));
       } else {
@@ -276,8 +314,38 @@ function parseJob(jobId: string, lines: string[], jobIndent: number): ParsedJob 
   return job;
 }
 
+function cleanYamlLines(source: string): string[] {
+  const rawLines = source.split(/\r?\n/);
+  const cleaned: string[] = [];
+  let blockScalarParentIndent: number | null = null;
+
+  for (const rawLine of rawLines) {
+    if (blockScalarParentIndent !== null) {
+      if (!rawLine.trim()) {
+        cleaned.push(rawLine);
+        continue;
+      }
+      if (lineIndent(rawLine) > blockScalarParentIndent) {
+        cleaned.push(rawLine);
+        continue;
+      }
+      blockScalarParentIndent = null;
+    }
+
+    const line = stripYamlComment(rawLine);
+    cleaned.push(line);
+
+    const kv = /^(?:-\s*)?[A-Za-z0-9_-]+:\s*(.*)$/.exec(line.trim());
+    if (kv && YAML_BLOCK_SCALAR_RE.test(kv[1].trim())) {
+      blockScalarParentIndent = lineIndent(line);
+    }
+  }
+
+  return cleaned;
+}
+
 function parseWorkflow(source: string): ParsedWorkflow {
-  const cleanedLines = source.split(/\r?\n/).map(stripYamlComment);
+  const cleanedLines = cleanYamlLines(source);
   const sections = new Map<string, { scalar: string; lines: string[] }>();
   let currentKey: string | null = null;
 
@@ -430,6 +498,69 @@ function validateDependencyReviewWorkflow(source: string): string[] {
     errors.push("concurrency.cancel-in-progress must cancel superseded pull request runs");
   }
 
+  for (const [jobId, jobEntry] of workflow.jobs.entries()) {
+    if (jobEntry.hasPermissions) {
+      const onlyContentsRead =
+        jobEntry.permissions.size === 1 && jobEntry.permissions.get("contents") === "read";
+      if (!onlyContentsRead) {
+        errors.push(`${jobId} job must not escalate permissions beyond contents: read`);
+      }
+    }
+
+    if (jobEntry.uses !== undefined) {
+      errors.push(
+        `${jobId} job must run steps directly rather than calling a reusable workflow`,
+      );
+    }
+
+    const rawTimeout = jobEntry.timeoutMinutes ?? "";
+    const parsedTimeout = Number(rawTimeout);
+    if (
+      !POSITIVE_INTEGER_RE.test(rawTimeout) ||
+      !Number.isInteger(parsedTimeout) ||
+      parsedTimeout < 1 ||
+      parsedTimeout > MAX_JOB_TIMEOUT_MINUTES
+    ) {
+      errors.push(
+        `${jobId} job must set a positive integer timeout-minutes up to ${MAX_JOB_TIMEOUT_MINUTES}`,
+      );
+    }
+
+    if (jobEntry.uses === undefined && jobEntry.steps.length === 0) {
+      errors.push(`${jobId} job must define at least one step`);
+    }
+
+    jobEntry.steps.forEach((step, idx) => {
+      const stepLabel = step.id ?? step.name ?? `#${idx + 1}`;
+      if (step.uses !== undefined && !step.uses.startsWith("./")) {
+        if (
+          jobId === "dependency-review" &&
+          step.uses.startsWith("actions/dependency-review-action")
+        ) {
+          if (!PINNED_ACTION_RE.test(step.uses)) {
+            errors.push(
+              "actions/dependency-review-action must be pinned to a full 40-char commit SHA",
+            );
+          }
+        } else if (!PINNED_EXTERNAL_ACTION_RE.test(step.uses)) {
+          errors.push(
+            `external action "${step.uses}" in ${jobId} step "${stepLabel}" must be pinned to a full 40-char commit SHA`,
+          );
+        }
+      }
+
+      if (step.run !== undefined) {
+        if (!step.run.trim()) {
+          errors.push(`${jobId} step "${stepLabel}" run script must not be empty`);
+        } else if (GHA_EXPRESSION_RE.test(step.run)) {
+          errors.push(
+            `${jobId} step "${stepLabel}" run script must not interpolate \${{ ... }} expressions directly`,
+          );
+        }
+      }
+    });
+  }
+
   const job = workflow.jobs.get("dependency-review");
   if (!job) {
     errors.push('jobs must define "dependency-review" to preserve the check name');
@@ -440,18 +571,7 @@ function validateDependencyReviewWorkflow(source: string): string[] {
     errors.push('dependency-review job must not override its check name with a different "name"');
   }
 
-  if (job.permissions.size > 0) {
-    const onlyContentsRead =
-      job.permissions.size === 1 && job.permissions.get("contents") === "read";
-    if (!onlyContentsRead) {
-      errors.push("dependency-review job must not escalate permissions beyond contents: read");
-    }
-  }
-
   const timeoutMinutes = Number(job.timeoutMinutes);
-  if (!Number.isInteger(timeoutMinutes) || timeoutMinutes <= 0) {
-    errors.push("dependency-review job must set a positive integer timeout-minutes");
-  }
 
   if (job.steps.some((step) => step.uses?.startsWith("actions/checkout@"))) {
     errors.push("dependency-review job should remain checkout-free");
@@ -466,9 +586,6 @@ function validateDependencyReviewWorkflow(source: string): string[] {
   }
 
   const reviewStep = reviewSteps[0];
-  if (!reviewStep.uses || !PINNED_ACTION_RE.test(reviewStep.uses)) {
-    errors.push("actions/dependency-review-action must be pinned to a full 40-char commit SHA");
-  }
 
   for (const [inputKey, inputVal] of reviewStep.withInputs.entries()) {
     if (inputVal.kind !== "scalar") {
@@ -681,6 +798,60 @@ describe("dependency-review workflow guardrails", () => {
     expect(uppercaseSha).not.toBe(validSource);
     expect(validateDependencyReviewWorkflow(uppercaseSha)).toEqual([
       "actions/dependency-review-action must be pinned to a full 40-char commit SHA",
+    ]);
+  });
+
+  it("audits all jobs and steps for permissions, reusable uses, bounded timeouts, SHA pinning, and multiline run injection", () => {
+    const validSource = readRepoFile(".github/workflows/dependency-review.yml");
+
+    // Local ./ actions and boundary 60-minute timeout remain allowed.
+    const withLocalAction = `${validSource.replace("timeout-minutes: 5", "timeout-minutes: 60")}      - name: Local helper\n        uses: ./.github/actions/local-helper\n`;
+    expect(validateDependencyReviewWorkflow(withLocalAction)).toEqual([]);
+
+    // Reject over-60-minute timeout on dependency-review job.
+    const overLimitTimeout = validSource.replace("timeout-minutes: 5", "timeout-minutes: 61");
+    expect(validateDependencyReviewWorkflow(overLimitTimeout)).toContain(
+      "dependency-review job must set a positive integer timeout-minutes up to 60",
+    );
+
+    // Reject unpinned additional action step in dependency-review job.
+    const unpinnedExtraStep = `${validSource}      - id: extra-action\n        uses: actions/setup-node@v7\n`;
+    expect(validateDependencyReviewWorkflow(unpinnedExtraStep)).toEqual([
+      'external action "actions/setup-node@v7" in dependency-review step "extra-action" must be pinned to a full 40-char commit SHA',
+    ]);
+
+    // Reject extra jobs that violate permissions, timeout, reusable uses, SHA pinning, or run script injection.
+    const extraJobEscalated = `${validSource}\n  extra:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    permissions:\n      contents: write\n    steps:\n      - name: Safe step\n        run: echo ok\n`;
+    expect(validateDependencyReviewWorkflow(extraJobEscalated)).toEqual([
+      "extra job must not escalate permissions beyond contents: read",
+    ]);
+
+    const extraJobReusable = `${validSource}\n  extra:\n    uses: org/repo/.github/workflows/reusable.yml@main\n    timeout-minutes: 5\n`;
+    expect(validateDependencyReviewWorkflow(extraJobReusable)).toEqual([
+      "extra job must run steps directly rather than calling a reusable workflow",
+    ]);
+
+    const extraJobBadTimeout = `${validSource}\n  extra:\n    runs-on: ubuntu-latest\n    timeout-minutes: 61\n    steps:\n      - name: Safe step\n        run: echo ok\n`;
+    expect(validateDependencyReviewWorkflow(extraJobBadTimeout)).toEqual([
+      "extra job must set a positive integer timeout-minutes up to 60",
+    ]);
+
+    const extraJobUnpinned = `${validSource}\n  extra:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - name: Unpinned extra\n        uses: github/codeql-action/init@v4\n`;
+    expect(validateDependencyReviewWorkflow(extraJobUnpinned)).toEqual([
+      'external action "github/codeql-action/init@v4" in extra step "Unpinned extra" must be pinned to a full 40-char commit SHA',
+    ]);
+
+    // Reject single-line and multiline run scripts with ${{ ... }} across block chomping indicators.
+    for (const indicator of ["|", "|-", "|+", ">", ">-"]) {
+      const multilineInjection = `${validSource}      - id: unsafe-script\n        run: ${indicator}\n          echo "starting"\n          echo "\${{ github.event.pull_request.title }}"\n`;
+      expect(validateDependencyReviewWorkflow(multilineInjection)).toEqual([
+        'dependency-review step "unsafe-script" run script must not interpolate ${{ ... }} expressions directly',
+      ]);
+    }
+
+    const commentLineInjection = `${validSource}\n  extra:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - name: Comment injection\n        run: |\n          # \${{ github.head_ref }}\n          echo ok\n`;
+    expect(validateDependencyReviewWorkflow(commentLineInjection)).toEqual([
+      'extra step "Comment injection" run script must not interpolate ${{ ... }} expressions directly',
     ]);
   });
 });
