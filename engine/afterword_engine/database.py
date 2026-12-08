@@ -1316,7 +1316,12 @@ MIGRATIONS = [
                                 PARTITION BY cs.candidate_id
                                 ORDER BY
                                     s.enabled DESC,
-                                    CASE WHEN s.kind != 'association' THEN 1 ELSE 0 END DESC,
+                                    CASE
+                                        WHEN s.kind IN ('web', 'builtin') THEN 2
+                                        WHEN s.kind = 'pasted' THEN 1
+                                        WHEN s.kind = 'association' THEN 0
+                                        ELSE 1
+                                    END DESC,
                                     s.weight DESC,
                                     s.id ASC
                             ) AS rn
@@ -1350,7 +1355,12 @@ MIGRATIONS = [
                             PARTITION BY cs.candidate_id
                             ORDER BY
                                 s.enabled DESC,
-                                CASE WHEN s.kind != 'association' THEN 1 ELSE 0 END DESC,
+                                CASE
+                                    WHEN s.kind IN ('web', 'builtin') THEN 2
+                                    WHEN s.kind = 'pasted' THEN 1
+                                    WHEN s.kind = 'association' THEN 0
+                                    ELSE 1
+                                END DESC,
                                 s.weight DESC,
                                 s.id ASC
                         ) AS rn
@@ -4983,15 +4993,172 @@ def initialize(*, seed_demo: bool = True):
             if current and (is_weak_cover_url(current["cover_url"]) or current["cover_url"].startswith("https://placehold.co/")) and not is_weak_cover_url(item.get("cover_url", "")):
                 con.execute("UPDATE candidates SET cover_url=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (fallback_cover_url(item["title"], item["author"], item.get("cover_url", ""), item.get("source_url", "")), current["id"]))
         _backfill_source_isbns(con)
+        _repair_legacy_pasted_source_urls(con)
     _restrict_database_files()
 
 
 _CANDIDATE_SOURCE_PRIORITY_ORDER = """
     s.enabled DESC,
-    CASE WHEN s.kind != 'association' THEN 1 ELSE 0 END DESC,
+    CASE
+        WHEN s.kind IN ('web', 'builtin') THEN 2
+        WHEN s.kind = 'pasted' THEN 1
+        WHEN s.kind = 'association' THEN 0
+        ELSE 1
+    END DESC,
     s.weight DESC,
     s.id ASC
 """
+
+
+def _ensure_candidate_source_priority_triggers(con: sqlite3.Connection) -> None:
+    """Ensure candidate_sources triggers rank web/builtin above pasted above association."""
+
+    trigger_rows = con.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name IN ("
+        "'candidate_sources_after_candidate_source_reassign',"
+        "'candidates_sync_source_after_source_update'"
+        ")"
+    ).fetchall()
+    trigger_sql = {str(r["name"]): str(r["sql"] or "") for r in trigger_rows}
+    if (
+        "candidate_sources_after_candidate_source_reassign" in trigger_sql
+        and "'pasted'" not in trigger_sql["candidate_sources_after_candidate_source_reassign"]
+    ):
+        con.execute("DROP TRIGGER IF EXISTS candidate_sources_after_candidate_source_reassign")
+        con.execute(
+            f"""CREATE TRIGGER candidate_sources_after_candidate_source_reassign
+            AFTER UPDATE OF source_id ON candidates
+            WHEN NEW.source_id IS NOT OLD.source_id
+            BEGIN
+                DELETE FROM candidate_sources
+                WHERE candidate_id = NEW.id
+                  AND (
+                      NEW.source_id IS NULL
+                      OR (
+                          OLD.source_id IS NOT NULL
+                          AND source_id = OLD.source_id
+                          AND NOT EXISTS (
+                              SELECT 1 FROM candidate_sources cs
+                              WHERE cs.candidate_id = NEW.id AND cs.source_id = NEW.source_id
+                          )
+                      )
+                  );
+                INSERT INTO candidate_sources(
+                    candidate_id, source_id, source_url, first_seen_at, last_seen_at
+                )
+                SELECT
+                    NEW.id,
+                    NEW.source_id,
+                    NEW.source_url,
+                    COALESCE(NEW.created_at, CURRENT_TIMESTAMP),
+                    COALESCE(NEW.updated_at, NEW.created_at, CURRENT_TIMESTAMP)
+                WHERE NEW.source_id IS NOT NULL
+                  AND EXISTS (SELECT 1 FROM sources s WHERE s.id = NEW.source_id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM candidate_sources cs
+                      WHERE cs.candidate_id = NEW.id AND cs.source_id = NEW.source_id
+                  );
+                UPDATE candidates
+                SET source_id = resolved.next_source_id
+                FROM (
+                    SELECT c.id AS candidate_id, best.source_id AS next_source_id
+                    FROM candidates c
+                    LEFT JOIN (
+                        SELECT candidate_id, source_id
+                        FROM (
+                            SELECT
+                                cs.candidate_id,
+                                cs.source_id,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY cs.candidate_id
+                                    ORDER BY {_CANDIDATE_SOURCE_PRIORITY_ORDER}
+                                ) AS rn
+                            FROM candidate_sources cs
+                            JOIN sources s ON s.id = cs.source_id
+                            WHERE cs.candidate_id = NEW.id
+                        )
+                        WHERE rn = 1
+                    ) AS best ON best.candidate_id = c.id
+                    WHERE c.id = NEW.id
+                      AND c.source_id IS NOT best.source_id
+                ) AS resolved
+                WHERE candidates.id = resolved.candidate_id;
+            END"""
+        )
+    if (
+        "candidates_sync_source_after_source_update" in trigger_sql
+        and "'pasted'" not in trigger_sql["candidates_sync_source_after_source_update"]
+    ):
+        con.execute("DROP TRIGGER IF EXISTS candidates_sync_source_after_source_update")
+        con.execute(
+            f"""CREATE TRIGGER candidates_sync_source_after_source_update
+            AFTER UPDATE OF enabled, weight, kind ON sources
+            WHEN OLD.enabled IS NOT NEW.enabled
+              OR OLD.weight IS NOT NEW.weight
+              OR OLD.kind IS NOT NEW.kind
+            BEGIN
+                UPDATE candidates
+                SET source_id = resolved.next_source_id,
+                    updated_at = CURRENT_TIMESTAMP
+                FROM (
+                    SELECT candidate_id, source_id AS next_source_id
+                    FROM (
+                        SELECT
+                            cs.candidate_id,
+                            cs.source_id,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY cs.candidate_id
+                                ORDER BY {_CANDIDATE_SOURCE_PRIORITY_ORDER}
+                            ) AS rn
+                        FROM candidate_sources cs
+                        JOIN sources s ON s.id = cs.source_id
+                        WHERE cs.candidate_id IN (
+                            SELECT candidate_id FROM candidate_sources WHERE source_id = NEW.id
+                        )
+                    )
+                    WHERE rn = 1
+                ) AS resolved
+                WHERE candidates.id = resolved.candidate_id
+                  AND candidates.source_id IS NOT resolved.next_source_id;
+            END"""
+        )
+
+
+def _repair_legacy_pasted_source_urls(con: sqlite3.Connection) -> int:
+    """Clear legacy synthetic pasted:// URLs from candidates and recompute source attribution."""
+
+    _ensure_candidate_source_priority_triggers(con)
+    affected_rows = con.execute(
+        """
+        SELECT id AS candidate_id FROM candidates WHERE source_url LIKE 'pasted://%'
+        UNION
+        SELECT candidate_id FROM candidate_sources WHERE source_url LIKE 'pasted://%'
+        UNION
+        SELECT c.id AS candidate_id
+        FROM candidates c
+        JOIN sources s_cur ON s_cur.id = c.source_id
+        WHERE s_cur.kind = 'pasted'
+          AND EXISTS (
+              SELECT 1
+              FROM candidate_sources cs
+              JOIN sources s_alt ON s_alt.id = cs.source_id
+              WHERE cs.candidate_id = c.id
+                AND s_alt.enabled = 1
+                AND s_alt.kind IN ('web', 'builtin')
+          )
+        """
+    ).fetchall()
+    affected_ids = [int(item["candidate_id"]) for item in affected_rows]
+    if not affected_ids:
+        return 0
+    con.execute(
+        "UPDATE candidate_sources SET source_url='' WHERE source_url LIKE 'pasted://%'"
+    )
+    con.execute(
+        "UPDATE candidates SET source_url='', updated_at=CURRENT_TIMESTAMP WHERE source_url LIKE 'pasted://%'"
+    )
+    recompute_candidate_sources(con, affected_ids)
+    return len(affected_ids)
 
 
 def recompute_candidate_sources(

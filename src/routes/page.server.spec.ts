@@ -9735,4 +9735,70 @@ describe("page actions", () => {
     expect(isbnRes.bookCheck.library_status).toBe("read");
     expect(isbnRes.bookCheck.library_rating).toBe(5);
   });
+
+  it("returns job_id, delta.sourceUpsert, and pastedSourceImport from pasteSource", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          id: 42,
+          imported: 2,
+          job_id: "11111111-2222-3333-4444-555555555555",
+          source: {
+            id: 42,
+            name: "NYT Notable Books 2026",
+            url: "pasted://abc123",
+            enabled: 1,
+            kind: "pasted",
+            is_default: 0,
+            is_custom: false,
+            lifecycle: "one_time",
+            filters: { include_genres: [], exclude_genres: [] },
+            last_status: "ok:2",
+            last_scanned_at: "2026-12-07T18:00:00Z",
+            last_attempted_at: "2026-12-07T18:00:00Z",
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const form = new FormData();
+    form.set("name", "NYT Notable Books 2026");
+    form.set("text", "1. The Fifth Season by N. K. Jemisin\n2. James — Percival Everett");
+
+    const res = await actions.pasteSource!({
+      request: new Request("http://afterword.test/?/pasteSource", {
+        method: "POST",
+        body: form,
+      }),
+    } as never);
+
+    expect(res).toEqual({
+      message: "Imported 2 books from NYT Notable Books 2026.",
+      job_id: "11111111-2222-3333-4444-555555555555",
+      delta: {
+        sourceUpsert: {
+          id: 42,
+          name: "NYT Notable Books 2026",
+          label: "NYT Notable Books 2026",
+          url: "pasted://abc123",
+          enabled: 1,
+          kind: "pasted",
+          is_default: 0,
+          is_custom: false,
+          lifecycle: "one_time",
+          filters: { include_genres: [], exclude_genres: [] },
+          last_status: "ok:2",
+          last_scanned_at: "2026-12-07T18:00:00Z",
+          last_attempted_at: "2026-12-07T18:00:00Z",
+        },
+      },
+      pastedSourceImport: {
+        id: 42,
+        name: "NYT Notable Books 2026",
+        imported: 2,
+      },
+    });
+  });
 });

@@ -1250,7 +1250,7 @@ def _reconcile_post_audit_sources() -> list[dict[str, Any]]:
     changed_sources: list[dict[str, Any]] = []
     with transaction() as con:
         target_sources = con.execute(
-            "SELECT * FROM sources WHERE kind='web' "
+            "SELECT * FROM sources WHERE kind IN ('web', 'pasted') "
             "AND (last_status LIKE 'ok:%' OR last_status IN ('unverified:0','filtered:0') "
             "OR last_status LIKE 'deferred:%') ORDER BY id ASC"
         ).fetchall()
@@ -11667,7 +11667,7 @@ class PastedSourceIn(BaseModel):
 def add_pasted_source(payload: PastedSourceIn):
     label = " ".join(payload.name.split()).strip() or "Pasted list"
     source_url = f"pasted://{uuid.uuid4().hex}"
-    items = parse_pasted_book_list(payload.text, source_url=source_url)
+    items = parse_pasted_book_list(payload.text, source_url="")
     if not items:
         raise HTTPException(
             400,
@@ -11684,7 +11684,7 @@ def add_pasted_source(payload: PastedSourceIn):
         raise HTTPException(500, "Could not create pasted list source.")
     source_dict = dict(created)
     imported = ingest_pasted_source(source_dict, items)
-    job_id = enqueue_followup_job("score")
+    job_id = enqueue_followup_job("candidate_quality")
     updated = row("SELECT * FROM sources WHERE id=?", (source_id,))
     return {
         "id": source_id,
@@ -13618,7 +13618,7 @@ def refresh_source(source_id: int):
         ).fetchone()
         if not source:
             raise HTTPException(404, "Source not found")
-        if source["kind"] in {"builtin", "association"} or source["is_default"]:
+        if source["kind"] in {"builtin", "association", "pasted"} or source["is_default"]:
             raise HTTPException(400, "Only web sources can be refreshed")
         if not source["enabled"]:
             raise HTTPException(400, "Enable this source before refreshing it")

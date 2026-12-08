@@ -10162,12 +10162,23 @@ def _scan_item_due_for_enrichment(
     return checked_at <= reference_now - timedelta(days=max(1, int(retry_days)))
 
 
+def _source_kind_priority(kind: object) -> int:
+    normalized = str(kind or "web").strip().lower()
+    if normalized in {"web", "builtin"}:
+        return 2
+    if normalized == "pasted":
+        return 1
+    if normalized == "association":
+        return 0
+    return 1
+
+
 def _source_priority_tuple(source_row: Mapping[str, object] | sqlite3.Row) -> tuple[int, int, float, int]:
     enabled = 1 if int(source_row["enabled"] if source_row["enabled"] is not None else 1) else 0
-    non_assoc = 1 if str(source_row["kind"] or "web") != "association" else 0
+    kind_rank = _source_kind_priority(source_row["kind"])
     raw_weight = source_row["weight"]
     weight = 1.0 if raw_weight is None else float(raw_weight)
-    return (enabled, non_assoc, weight, -int(source_row["id"]))
+    return (enabled, kind_rank, weight, -int(source_row["id"]))
 
 
 def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: str | None = None):
@@ -10184,7 +10195,7 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
         else:
             source_priority_cache[source_id_int] = (
                 1 if bool(source.get("enabled", 1)) else 0,
-                1 if str(source.get("kind", "web") or "web") != "association" else 0,
+                _source_kind_priority(source.get("kind", "web")),
                 1.0 if source.get("weight") is None else float(source.get("weight")),
                 -source_id_int,
             )
@@ -10202,9 +10213,14 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
         source_priority_cache[sid] = prio
         return prio
 
+    default_source_url = (
+        ""
+        if str(source["url"] or "").startswith("pasted://")
+        else source["url"]
+    )
     for item in batch_items:
         key = normalize_key(item["title"], item.get("author", "Unknown author"))
-        incoming_source_url = str(item.get("source_url", source["url"]) or "")
+        incoming_source_url = str(item.get("source_url", default_source_url) or "")
         existing = con.execute(
             "SELECT id,source_id,source_url,isbn13,isbn10,description,cover_url,release_date,date_kind,genres "
             "FROM candidates WHERE normalized_key=?",
@@ -10374,7 +10390,13 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(normalized_key) DO UPDATE SET
             description=CASE WHEN ?=1 THEN excluded.description ELSE description END,
             cover_url=CASE WHEN ?=1 THEN excluded.cover_url ELSE cover_url END,
-            source_url=CASE WHEN length(source_url)>0 THEN source_url ELSE excluded.source_url END,
+            source_url=CASE
+                WHEN (excluded.source_url LIKE 'https://%' OR excluded.source_url LIKE 'http://%')
+                     AND (length(source_url)=0 OR source_url LIKE 'pasted://%')
+                THEN excluded.source_url
+                WHEN length(source_url)>0 THEN source_url
+                ELSE excluded.source_url
+            END,
             release_date=CASE WHEN ?=1 THEN excluded.release_date ELSE release_date END,
             date_kind=CASE WHEN ?=1 THEN excluded.date_kind ELSE date_kind END,
             genres=CASE WHEN excluded.genres!='[]' THEN excluded.genres ELSE genres END,
@@ -11242,10 +11264,54 @@ def _strip_pasted_line_prefix(line: str) -> str:
     return s
 
 
+_PASTED_AUTHOR_ABBREVIATIONS = frozenset(
+    {
+        "jr",
+        "sr",
+        "dr",
+        "mr",
+        "mrs",
+        "ms",
+        "st",
+        "ste",
+        "prof",
+        "rev",
+        "gen",
+        "col",
+        "lt",
+        "sgt",
+        "capt",
+        "hon",
+        "phd",
+        "md",
+        "esq",
+        "mt",
+    }
+)
+
+
+def _find_author_sentence_period(part: str, limit: int) -> int:
+    idx = part.find(".", 1, limit)
+    while idx != -1:
+        start = idx
+        while start > 0 and part[start - 1].isalpha():
+            start -= 1
+        token = part[start:idx]
+        after = part[idx + 1] if idx + 1 < len(part) else ""
+        is_single_initial = len(token) == 1
+        is_abbreviation = token.lower() in _PASTED_AUTHOR_ABBREVIATIONS
+        is_mid_token = bool(after and not after.isspace())
+        if not is_single_initial and not is_abbreviation and not is_mid_token:
+            return idx
+        idx = part.find(".", idx + 1, limit)
+    return -1
+
+
 def _split_author_and_rest(raw_author_part: str) -> tuple[str, str]:
     part = raw_author_part.strip()
-    dot_idx = part.find(".")
     paren_idx = part.find("(")
+    dot_limit = paren_idx if paren_idx > 0 else len(part)
+    dot_idx = _find_author_sentence_period(part, dot_limit)
     cut_positions = [pos for pos in (dot_idx, paren_idx) if pos > 0]
     if cut_positions:
         cut = min(cut_positions)
