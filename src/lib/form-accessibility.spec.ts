@@ -115,7 +115,9 @@ describe('auth form accessibility SSR markup', () => {
 		}).body;
 
 		expect(duplicateIds(html)).toEqual([]);
-		expect(html).not.toMatch(/<label[^>]*>[\s\S]*12 characters[\s\S]*<\/label>/);
+		for (const labelMatch of html.matchAll(/<label\b[^>]*>([\s\S]*?)<\/label>/g)) {
+			expect(labelMatch[1]).not.toContain('12 characters');
+		}
 		expect(html).toContain('id="setup-password-hint"');
 		expect(html).toContain('id="setup-password-error"');
 		expect(html).toContain('aria-describedby="setup-password-error setup-password-hint"');
@@ -239,7 +241,7 @@ describe('auth form accessibility SSR markup', () => {
 		expect((deleteErrorHtml.match(/role="alert"/g) ?? []).length).toBe(1);
 	});
 
-	it('scopes /admin resetPassword errors to the submitted account without duplicate IDs or unrelated alerts', () => {
+	it('scopes /admin account row errors to the submitted account without duplicate IDs or unrelated alerts', () => {
 		const html = render(AdminPage, {
 			props: {
 				data: {
@@ -273,21 +275,69 @@ describe('auth form accessibility SSR markup', () => {
 					]
 				},
 				form: {
-					formId: 'resetPassword-user-2',
+					formId: 'deleteAccount-user-2',
 					error: true,
-					message: 'Use a password between 12 and 1024 characters.',
-					fieldErrors: { password: 'Use a password between 12 and 1024 characters.' }
+					message: 'Type the username to confirm deleting this account.',
+					fieldErrors: {
+						confirm_username: 'Type the username to confirm deleting this account.'
+					}
 				}
 			} as never
 		}).body;
 
 		expect(duplicateIds(html)).toEqual([]);
 		expect(html).toContain(
-			'id="reset-password-user-2" aria-describedby="reset-password-user-2-error reset-password-user-2-hint" aria-invalid="true"'
+			'id="delete-confirm-user-2" aria-describedby="delete-confirm-user-2-error delete-confirm-user-2-hint" aria-invalid="true"'
 		);
-		expect(html).toContain('id="reset-password-user-3" aria-describedby="reset-password-user-3-hint"');
-		expect(html).not.toContain('reset-password-user-3-error');
+		expect(html).toContain(
+			'id="delete-confirm-user-3" aria-describedby="delete-confirm-user-3-hint"'
+		);
+		expect(html).not.toContain('delete-confirm-user-3-error');
 		expect((html.match(/role="alert"/g) ?? []).length).toBe(0);
+
+		const setupLinkAlertHtml = render(AdminPage, {
+			props: {
+				data: {
+					current_user_id: 'admin-1',
+					identityBackup: null,
+					accounts: [
+						{
+							id: 'admin-1',
+							profile_id: 'prof-admin',
+							username: 'admin',
+							display_name: 'Admin',
+							role: 'admin',
+							status: 'active'
+						},
+						{
+							id: 'user-2',
+							profile_id: 'prof-2',
+							username: 'alice',
+							display_name: 'Alice',
+							role: 'user',
+							status: 'active'
+						},
+						{
+							id: 'user-3',
+							profile_id: 'prof-3',
+							username: 'bob',
+							display_name: 'Bob',
+							role: 'user',
+							status: 'active'
+						}
+					]
+				},
+				form: {
+					formId: 'generateSetupLink-user-2',
+					error: true,
+					message: 'Could not create setup link.',
+					fieldErrors: {}
+				}
+			} as never
+		}).body;
+		expect(duplicateIds(setupLinkAlertHtml)).toEqual([]);
+		expect(setupLinkAlertHtml).toContain('Could not create setup link.');
+		expect((setupLinkAlertHtml.match(/role="alert"/g) ?? []).length).toBe(1);
 
 		const statusAlertHtml = render(AdminPage, {
 			props: {
@@ -785,6 +835,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 				'Current password to change your username',
 				'Current password to change your password',
 				'New password',
+				'Confirm new password',
 				'Current password to reset your reading history',
 				'Confirmation to reset your reading history',
 				'Current password to delete your account',
@@ -1319,25 +1370,6 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			ariaInvalid: 'true',
 			errorElementText: 'Type the username to confirm deleting this account.',
 			activeElementId: 'delete-confirm-user-2'
-		});
-
-		const adminResetRes = await submitFormAndInspect({
-			formSelector: 'form[action="?/resetPassword"]',
-			fillValues: { 'input[name="password"]': 'short' },
-			failureFormState: {
-				formId: 'resetPassword-user-2',
-				error: true,
-				message: 'Use a password between 12 and 1024 characters.',
-				fieldErrors: { password: 'Use a password between 12 and 1024 characters.' }
-			},
-			expectedErrorControlId: 'reset-password-user-2'
-		});
-		expect(adminResetRes).toMatchObject({
-			noValidate: true,
-			invalidEvents: 0,
-			ariaInvalid: 'true',
-			errorElementText: 'Use a password between 12 and 1024 characters.',
-			activeElementId: 'reset-password-user-2'
 		});
 
 		const adminRoleRes = await submitFormAndInspect({
@@ -2078,7 +2110,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 			'article[aria-labelledby="account-heading-user-2"] form[action="?/unlock"]',
 			'form[action="?/setStatus"]',
 			'form[action="?/deleteAccount"]',
-			'form[action="?/resetPassword"]',
+			'form[action="?/generateSetupLink"]',
 			'form[action="?/createAuthBackup"]'
 		];
 		expect(adminForms).toHaveLength(6);

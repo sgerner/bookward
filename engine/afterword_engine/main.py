@@ -2688,6 +2688,25 @@ async def initial_admin_setup(payload: InitialAdminIn, request: Request):
         raise HTTPException(400, str(exc)) from exc
 
 
+_SETUP_TOKEN_ERROR_DETAILS: dict[str, str] = {
+    "invalid": "This setup link is invalid or no longer exists.",
+    "used": "This setup link has already been used.",
+    "revoked": "This setup link was revoked by an administrator.",
+    "expired": "This setup link has expired. Ask an administrator for a new link.",
+}
+
+
+def _setup_token_error_response(exc: identity_store.SetupTokenError) -> JSONResponse:
+    detail = _SETUP_TOKEN_ERROR_DETAILS.get(
+        exc.code, "This setup link is invalid or no longer exists."
+    )
+    return JSONResponse(
+        {"detail": detail, "code": exc.code},
+        status_code=exc.status_code,
+        headers={"cache-control": "no-store", "referrer-policy": "no-referrer"},
+    )
+
+
 @app.get("/auth/setup-link/{token}")
 async def inspect_setup_link(token: str, request: Request):
     try:
@@ -2703,11 +2722,7 @@ async def inspect_setup_link(token: str, request: Request):
             headers={"Retry-After": str(exc.retry_after_seconds)},
         ) from exc
     except identity_store.SetupTokenError as exc:
-        return JSONResponse(
-            {"detail": str(exc), "code": exc.code},
-            status_code=exc.status_code,
-            headers={"cache-control": "no-store", "referrer-policy": "no-referrer"},
-        )
+        return _setup_token_error_response(exc)
 
 
 @app.post("/auth/setup-link/{token}")
@@ -2726,11 +2741,7 @@ async def redeem_setup_link(token: str, payload: SetupLinkRedeemIn, request: Req
             headers={"Retry-After": str(exc.retry_after_seconds)},
         ) from exc
     except identity_store.SetupTokenError as exc:
-        return JSONResponse(
-            {"detail": str(exc), "code": exc.code},
-            status_code=exc.status_code,
-            headers={"cache-control": "no-store", "referrer-policy": "no-referrer"},
-        )
+        return _setup_token_error_response(exc)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     try:
