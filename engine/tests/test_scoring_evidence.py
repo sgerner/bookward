@@ -3351,6 +3351,7 @@ def test_scoring_batch_byte_for_byte_archive_parity(database):
                     "q.provider_id AS quality_provider_id, q.isbn13 quality_isbn13, "
                     "q.isbn10 quality_isbn10, COALESCE(q.isbn_verified, 0) quality_isbn_verified, "
                     "q.quality_status quality_status, q.audit_version quality_audit_version, "
+                    "COALESCE(q.flags_json, '[]') AS flags_json, "
                     "CASE WHEN q.quality_score>0 THEN q.quality_score "
                     "WHEN q.quality_status='accepted' THEN 0.85 ELSE 0 END AS catalog_confidence "
                     "FROM candidates c LEFT JOIN sources s ON s.id=c.source_id "

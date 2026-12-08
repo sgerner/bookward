@@ -31,6 +31,7 @@ from .identity import (
     book_openlibrary_work_id,
     book_row_author_identity_keys,
     book_row_exact_and_prefix_match_keys,
+    enrich_candidates_with_quality_identity,
     read_metadata_identity_hash,
 )
 from .run_metadata import (
@@ -1023,47 +1024,11 @@ def _enrich_candidates_with_quality(
     candidates: Sequence[Mapping[str, Any]],
     quality_rows: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    quality_by_cid: dict[int, Mapping[str, Any]] = {}
-    for q in quality_rows:
-        cid = q.get("candidate_id")
-        if cid is not None and not isinstance(cid, bool):
-            try:
-                quality_by_cid[int(cid)] = q
-            except (TypeError, ValueError, OverflowError):
-                continue
-
-    enriched: list[dict[str, Any]] = []
-    for cand in candidates:
-        row = dict(cand)
-        cid_raw = row.get("id")
-        q: Mapping[str, Any] = {}
-        if cid_raw is not None and not isinstance(cid_raw, bool):
-            try:
-                q = quality_by_cid.get(int(cid_raw), {})
-            except (TypeError, ValueError, OverflowError):
-                q = {}
-        q_status = str(q.get("quality_status") or row.get("quality_status") or "")
-        non_quarantine = q_status != "quarantine"
-        if non_quarantine:
-            row.setdefault("quality_openlibrary_work_id", q.get("openlibrary_work_id") or "")
-            row.setdefault("quality_work_id", q.get("work_id") or "")
-            row.setdefault("quality_provider", q.get("provider") or "")
-            row.setdefault("quality_provider_id", q.get("provider_id") or "")
-            row.setdefault("quality_isbn13", q.get("isbn13") or "")
-            row.setdefault("quality_isbn10", q.get("isbn10") or "")
-            row.setdefault("quality_isbn_verified", q.get("isbn_verified") or 0)
-        else:
-            row["quality_openlibrary_work_id"] = ""
-            row["quality_work_id"] = ""
-            row["quality_provider"] = ""
-            row["quality_provider_id"] = ""
-            row["quality_isbn13"] = ""
-            row["quality_isbn10"] = ""
-            row["quality_isbn_verified"] = 0
-        row["quality_status"] = q_status
-        row.setdefault("quality_audit_version", q.get("audit_version") or "")
-        enriched.append(row)
-    return enriched
+    return enrich_candidates_with_quality_identity(
+        candidates,
+        quality_rows,
+        exclude_quarantined=True,
+    )
 
 
 def _match_candidates_by_read_id(

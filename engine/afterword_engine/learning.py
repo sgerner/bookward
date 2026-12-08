@@ -43,10 +43,12 @@ from .decision_evidence import (
     build_decision_evidence,
 )
 from .identity import (
+    CANDIDATE_QUALITY_IDENTITY_FIELDS,
     AsymmetricIdentityLookup,
     _isbn_match_keys,
     book_identity,
     book_row_exact_and_prefix_match_keys,
+    candidate_quality_identity_json_array_projection,
     candidate_quality_identity_projection,
 )
 from .read_dates import normalized_date_sql
@@ -1316,55 +1318,27 @@ def _connection_database_cache_key(con) -> str:
     return str(profile_database_path().resolve())
 
 
+_CANDIDATE_ATTRIBUTION_LEADING_FIELDS: tuple[tuple[str, str], ...] = (
+    ("id", "c.id"),
+    ("title", "c.title"),
+    ("author", "c.author"),
+    ("source_url", "c.source_url"),
+    ("isbn13", "c.isbn13"),
+    ("isbn10", "c.isbn10"),
+)
+_CANDIDATE_ATTRIBUTION_JSON_FIELDS: tuple[str, ...] = (
+    *(field_name for field_name, _expr in _CANDIDATE_ATTRIBUTION_LEADING_FIELDS),
+    *CANDIDATE_QUALITY_IDENTITY_FIELDS,
+)
+
+
 def _candidate_quality_attribution_sql_parts(con) -> tuple[str, str]:
-    available = {
-        str(col[1])
-        for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
-    }
-    ol_expr = "q.openlibrary_work_id" if "openlibrary_work_id" in available else "''"
-    provider_id_expr = "q.provider_id" if "provider_id" in available else "''"
-    verified_expr = (
-        "COALESCE(q.isbn_verified,0)" if "isbn_verified" in available else "0"
-    )
-    version_expr = "q.audit_version" if "audit_version" in available else "''"
-    non_quarantine_ol = (
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {ol_expr} ELSE '' END"
-    )
-    non_quarantine_work = (
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END"
-    )
-    non_quarantine_provider = (
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END"
-    )
-    non_quarantine_provider_id = (
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {provider_id_expr} ELSE '' END"
-    )
-    non_quarantine_isbn13 = (
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END"
-    )
-    non_quarantine_isbn10 = (
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END"
-    )
-    non_quarantine_verified = (
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {verified_expr} ELSE 0 END"
-    )
-    json_expr = (
-        "json_array("
-        "c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
-        f"{non_quarantine_ol},{non_quarantine_work},{non_quarantine_provider},"
-        f"{non_quarantine_provider_id},{non_quarantine_isbn13},{non_quarantine_isbn10},"
-        f"{non_quarantine_verified},q.quality_status,{version_expr}"
-        ")"
-    )
-    select_projection = (
-        f"{non_quarantine_ol} AS quality_openlibrary_work_id,"
-        f"{non_quarantine_work} AS quality_work_id,"
-        f"{non_quarantine_provider} AS quality_provider,"
-        f"{non_quarantine_provider_id} AS quality_provider_id,"
-        f"{non_quarantine_isbn13} AS quality_isbn13,"
-        f"{non_quarantine_isbn10} AS quality_isbn10,"
-        f"{non_quarantine_verified} AS quality_isbn_verified,"
-        f"q.quality_status quality_status,{version_expr} quality_audit_version"
+    json_expr, select_projection, _field_names = (
+        candidate_quality_identity_json_array_projection(
+            con,
+            leading_fields=_CANDIDATE_ATTRIBUTION_LEADING_FIELDS,
+            exclude_quarantined=True,
+        )
     )
     return json_expr, select_projection
 
@@ -1400,41 +1374,14 @@ def _cached_candidate_identity_lookup_in_connection(
     by_any: dict[tuple[str, ...], list[object]] = {}
     by_identity_raw: dict[str, list[int]] = {}
     for raw_json in json_rows:
-        (
-            raw_id,
-            title,
-            author,
-            source_url,
-            isbn13,
-            isbn10,
-            q_ol_work_id,
-            q_work_id,
-            q_provider,
-            q_provider_id,
-            q_isbn13,
-            q_isbn10,
-            q_isbn_verified,
-            q_status,
-            q_audit_version,
-        ) = json.loads(raw_json)
-        cand_id = int(raw_id)
-        identity_row = {
-            "id": cand_id,
-            "title": title,
-            "author": author,
-            "source_url": source_url,
-            "isbn13": isbn13,
-            "isbn10": isbn10,
-            "quality_openlibrary_work_id": q_ol_work_id,
-            "quality_work_id": q_work_id,
-            "quality_provider": q_provider,
-            "quality_provider_id": q_provider_id,
-            "quality_isbn13": q_isbn13,
-            "quality_isbn10": q_isbn10,
-            "quality_isbn_verified": q_isbn_verified,
-            "quality_status": q_status,
-            "quality_audit_version": q_audit_version,
-        }
+        values = json.loads(raw_json)
+        identity_row = dict(
+            zip(_CANDIDATE_ATTRIBUTION_JSON_FIELDS, values, strict=True)
+        )
+        cand_id = int(identity_row["id"])
+        identity_row["id"] = cand_id
+        title = identity_row["title"]
+        author = identity_row["author"]
         cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(identity_row)
         for key in cand_exact:
             exact_keys_set.add(key)
