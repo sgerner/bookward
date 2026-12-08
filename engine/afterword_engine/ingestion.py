@@ -1,4 +1,5 @@
 import asyncio
+import atexit
 import contextvars
 import csv
 import hashlib
@@ -8,6 +9,8 @@ import io
 import ipaddress
 import json
 import math
+import multiprocessing
+import pickle
 import re
 import sqlite3
 import threading
@@ -113,6 +116,63 @@ class ImportQueueFullError(RuntimeError):
     """Raised when the bounded import worker queue is full."""
 
 
+class SourceParseQueueFullError(RuntimeError):
+    """Raised when the bounded source parse worker queue is full."""
+
+
+class SourceParseTimeoutError(TimeoutError):
+    """Raised when a source parse worker exceeds its wall-clock deadline."""
+
+
+class SourceParseConfig(NamedTuple):
+    """Explicit parse limits propagated across the worker process boundary."""
+
+    source_max_items: int
+    source_max_bytes: int
+    html_max_fragments: int
+    html_max_bytes: int
+    html_max_seconds: float
+
+
+class _FeedHtmlBudget:
+    """Mutable per-feed HTML fragment, byte, and wall-clock budget tracker."""
+
+    def __init__(
+        self,
+        *,
+        max_fragments: int,
+        max_bytes: int,
+        max_seconds: float,
+    ) -> None:
+        self.max_fragments = max(0, int(max_fragments))
+        self.max_bytes = max(0, int(max_bytes))
+        self.max_seconds = max(0.0, float(max_seconds))
+        self.fragments_used = 0
+        self.bytes_used = 0
+        self.started_at = time.monotonic()
+
+    @property
+    def exhausted(self) -> bool:
+        if self.fragments_used >= self.max_fragments:
+            return True
+        if self.bytes_used >= self.max_bytes:
+            return True
+        if self.max_seconds > 0 and (time.monotonic() - self.started_at) >= self.max_seconds:
+            return True
+        return False
+
+    def try_consume(self, fragment_text: str) -> bool:
+        if self.exhausted:
+            return False
+        frag_bytes = len(fragment_text.encode("utf-8", errors="ignore"))
+        if frag_bytes > self.max_bytes - self.bytes_used:
+            self.bytes_used = self.max_bytes
+            return False
+        self.fragments_used += 1
+        self.bytes_used += frag_bytes
+        return True
+
+
 class _ImportWorkerCancelledError(RuntimeError):
     pass
 
@@ -133,14 +193,359 @@ _HELD_PROFILE_IMPORTS: ContextVar[tuple[str, ...]] = ContextVar(
     "bookward_held_profile_imports", default=()
 )
 _IMPORT_THREAD_STATE = threading.local()
-_IMPORT_EXECUTOR = ThreadPoolExecutor(
+_IMPORT_EXECUTOR_LOCK = threading.Lock()
+_IMPORT_EXECUTOR: ThreadPoolExecutor | None = ThreadPoolExecutor(
     max_workers=IMPORT_WORKER_CONCURRENCY, thread_name_prefix="bookward-import"
 )
+
 SOURCE_PARSE_WORKER_CONCURRENCY = 2
-_SOURCE_PARSE_EXECUTOR = ThreadPoolExecutor(
-    max_workers=SOURCE_PARSE_WORKER_CONCURRENCY,
-    thread_name_prefix="bookward-source-parse",
-)
+SOURCE_PARSE_WORKER_MAX_QUEUE = 16
+SOURCE_PARSE_TIMEOUT_SECONDS = 5.0
+SOURCE_PARSE_WORKER_MAX_REQUESTS = 100
+SOURCE_FEED_HTML_MAX_FRAGMENTS = 120
+SOURCE_FEED_HTML_MAX_BYTES = 512_000
+SOURCE_FEED_HTML_MAX_SECONDS = 2.5
+_SOURCE_PARSE_IPC_OVERHEAD_BYTES = 65_536
+_SOURCE_PARSE_POLL_SLICE_SECONDS = 0.02
+
+_SOURCE_PARSE_WORKER_QUEUES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, _ImportWorkerQueueState
+] = weakref.WeakKeyDictionary()
+
+
+def _get_import_executor() -> ThreadPoolExecutor:
+    global _IMPORT_EXECUTOR
+    with _IMPORT_EXECUTOR_LOCK:
+        if _IMPORT_EXECUTOR is None:
+            _IMPORT_EXECUTOR = ThreadPoolExecutor(
+                max_workers=IMPORT_WORKER_CONCURRENCY,
+                thread_name_prefix="bookward-import",
+            )
+        return _IMPORT_EXECUTOR
+
+
+def shutdown_import_executor(*, wait: bool = True) -> None:
+    """Shut down the shared import ThreadPoolExecutor cleanly."""
+    global _IMPORT_EXECUTOR
+    with _IMPORT_EXECUTOR_LOCK:
+        executor = _IMPORT_EXECUTOR
+        _IMPORT_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=wait)
+
+
+def _current_source_parse_config() -> SourceParseConfig:
+    return SourceParseConfig(
+        source_max_items=int(settings.source_max_items),
+        source_max_bytes=max(1, int(settings.source_max_bytes)),
+        html_max_fragments=max(0, int(SOURCE_FEED_HTML_MAX_FRAGMENTS)),
+        html_max_bytes=max(0, int(SOURCE_FEED_HTML_MAX_BYTES)),
+        html_max_seconds=max(0.0, float(SOURCE_FEED_HTML_MAX_SECONDS)),
+    )
+
+
+def _source_parse_worker_loop(conn) -> None:
+    """Stateless, read-only subprocess entry point for CPU-bound source parsing."""
+    try:
+        while True:
+            try:
+                raw_request = conn.recv_bytes()
+            except (EOFError, OSError):
+                break
+            if not raw_request:
+                break
+            try:
+                op_name, args, kwargs, parse_config = pickle.loads(raw_request)
+            except Exception as exc:
+                try:
+                    conn.send_bytes(
+                        pickle.dumps(
+                            ("err", type(exc).__name__, str(exc)),
+                            protocol=pickle.HIGHEST_PROTOCOL,
+                        )
+                    )
+                except OSError:
+                    break
+                continue
+            if op_name is None:
+                break
+            try:
+                result = _dispatch_source_parse_operation(
+                    op_name, args, kwargs, parse_config
+                )
+                response = ("ok", result, None)
+            except Exception as exc:
+                response = ("err", type(exc).__name__, str(exc))
+            try:
+                conn.send_bytes(
+                    pickle.dumps(response, protocol=pickle.HIGHEST_PROTOCOL)
+                )
+            except OSError:
+                break
+    except BaseException:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def _dispatch_source_parse_operation(
+    op_name: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    parse_config: SourceParseConfig,
+):
+    prev_max_items = settings.source_max_items
+    prev_max_bytes = settings.source_max_bytes
+    settings.source_max_items = int(parse_config.source_max_items)
+    settings.source_max_bytes = int(parse_config.source_max_bytes)
+    try:
+        if op_name == "_parse_initial_source_response":
+            return _parse_initial_source_response(
+                *args, **kwargs, parse_config=parse_config
+            )
+        if op_name == "_parse_discovered_feed_response":
+            return _parse_discovered_feed_response(
+                *args, **kwargs, parse_config=parse_config
+            )
+        if op_name == "parse_book_items":
+            items, _soup, _title = _parse_book_items_with_metadata(
+                *args, **kwargs, parse_config=parse_config
+            )
+            return items
+        if op_name == "parse_source_title":
+            return parse_source_title(*args, **kwargs)
+        if op_name == "_finalize_parsed_source_items":
+            return _finalize_parsed_source_items(*args, **kwargs)
+        if op_name == "_parse_goodreads_blog_tooltips":
+            return _parse_goodreads_blog_tooltips(*args, **kwargs)
+        if op_name == "_parse_penguin_random_house_product_items":
+            return _parse_penguin_random_house_product_items(*args, **kwargs)
+        raise ValueError(f"Unsupported source parse operation: {op_name}")
+    finally:
+        settings.source_max_items = prev_max_items
+        settings.source_max_bytes = prev_max_bytes
+
+
+class _SourceParseSubprocessWorker:
+    """Single spawned worker subprocess communicating over a duplex pipe."""
+
+    def __init__(self) -> None:
+        ctx = multiprocessing.get_context("spawn")
+        parent_conn, child_conn = ctx.Pipe(duplex=True)
+        proc = ctx.Process(
+            target=_source_parse_worker_loop,
+            args=(child_conn,),
+            name="bookward-source-parse",
+            daemon=True,
+        )
+        proc.start()
+        child_conn.close()
+        self.process = proc
+        self.conn = parent_conn
+        self.requests_handled = 0
+        self.pid = proc.pid
+
+    def is_alive(self) -> bool:
+        return self.process.is_alive()
+
+    def terminate_and_reap(self, *, graceful: bool = True) -> None:
+        if graceful and self.process.is_alive():
+            try:
+                self.conn.send_bytes(b"")
+            except OSError:
+                pass
+            self.process.join(timeout=0.5)
+        if self.process.is_alive():
+            try:
+                self.process.kill()
+            except OSError:
+                pass
+            self.process.join(timeout=2.0)
+        elif self.process.exitcode is None:
+            self.process.join(timeout=0.5)
+        try:
+            self.conn.close()
+        except OSError:
+            pass
+
+
+class _SourceParseWorkerPool:
+    """Bounded pool of spawned parser worker subprocesses with hard kill-on-timeout."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._idle: deque[_SourceParseSubprocessWorker] = deque()
+        self._active: set[_SourceParseSubprocessWorker] = set()
+        self._cancel_events: set[threading.Event] = set()
+        self._fallback_executor: ThreadPoolExecutor | None = None
+        self._closed = False
+
+    def get_fallback_executor(self) -> ThreadPoolExecutor:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Source parse worker pool is shut down")
+            if self._fallback_executor is None:
+                self._fallback_executor = ThreadPoolExecutor(
+                    max_workers=max(1, int(SOURCE_PARSE_WORKER_CONCURRENCY)),
+                    thread_name_prefix="bookward-source-parse-fallback",
+                )
+            return self._fallback_executor
+
+    def active_pids(self) -> list[int]:
+        with self._lock:
+            workers = list(self._idle) + list(self._active)
+            return [w.pid for w in workers if w.pid is not None and w.is_alive()]
+
+    def _checkout_worker(self) -> _SourceParseSubprocessWorker:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Source parse worker pool is shut down")
+            while self._idle:
+                worker = self._idle.popleft()
+                if worker.is_alive():
+                    self._active.add(worker)
+                    return worker
+                worker.terminate_and_reap(graceful=False)
+        worker = _SourceParseSubprocessWorker()
+        with self._lock:
+            if self._closed:
+                worker.terminate_and_reap(graceful=False)
+                raise RuntimeError("Source parse worker pool is shut down")
+            self._active.add(worker)
+        return worker
+
+    def _release_worker(
+        self,
+        worker: _SourceParseSubprocessWorker,
+        *,
+        healthy: bool,
+        max_requests: int,
+    ) -> None:
+        should_reap = False
+        with self._lock:
+            self._active.discard(worker)
+            max_idle = max(1, int(SOURCE_PARSE_WORKER_CONCURRENCY))
+            if (
+                healthy
+                and not self._closed
+                and worker.is_alive()
+                and worker.requests_handled < max_requests
+                and len(self._idle) < max_idle
+            ):
+                self._idle.append(worker)
+            else:
+                should_reap = True
+        if should_reap:
+            worker.terminate_and_reap(graceful=healthy)
+
+    def execute_sync(
+        self,
+        serialized_request: bytes,
+        *,
+        timeout: float,
+        max_requests: int,
+        cancel_event: threading.Event,
+    ):
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Source parse worker pool is shut down")
+            self._cancel_events.add(cancel_event)
+        try:
+            for attempt in range(2):
+                worker = self._checkout_worker()
+                healthy = False
+                try:
+                    if cancel_event.is_set():
+                        raise asyncio.CancelledError()
+                    try:
+                        worker.conn.send_bytes(serialized_request)
+                    except (BrokenPipeError, EOFError, OSError):
+                        if attempt == 0 and not cancel_event.is_set():
+                            continue
+                        raise
+                    deadline = time.monotonic() + max(0.001, float(timeout))
+                    while True:
+                        if cancel_event.is_set():
+                            raise asyncio.CancelledError()
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise SourceParseTimeoutError(
+                                f"Source parsing timed out after {timeout:.1f}s"
+                            )
+                        wait_slice = min(remaining, _SOURCE_PARSE_POLL_SLICE_SECONDS)
+                        if worker.conn.poll(wait_slice):
+                            break
+                    try:
+                        raw_response = worker.conn.recv_bytes()
+                    except (EOFError, OSError) as exc:
+                        if attempt == 0 and not cancel_event.is_set():
+                            continue
+                        raise RuntimeError("Source parse worker exited unexpectedly") from exc
+                    status, payload, error_message = pickle.loads(raw_response)
+                    worker.requests_handled += 1
+                    healthy = True
+                    if status == "ok":
+                        return payload
+                    if payload == "ValueError":
+                        raise ValueError(error_message)
+                    if payload == "SourceParseTimeoutError":
+                        raise SourceParseTimeoutError(error_message)
+                    raise RuntimeError(error_message or f"Source parse failed ({payload})")
+                finally:
+                    self._release_worker(
+                        worker,
+                        healthy=healthy,
+                        max_requests=max(1, int(max_requests)),
+                    )
+        finally:
+            with self._lock:
+                self._cancel_events.discard(cancel_event)
+
+    def shutdown(self, *, wait: bool = True) -> None:
+        with self._lock:
+            self._closed = True
+            for event in list(self._cancel_events):
+                event.set()
+            idle_workers = list(self._idle)
+            self._idle.clear()
+            active_workers = list(self._active)
+            self._active.clear()
+            fallback_executor = self._fallback_executor
+            self._fallback_executor = None
+        for worker in idle_workers:
+            worker.terminate_and_reap(graceful=wait)
+        for worker in active_workers:
+            worker.terminate_and_reap(graceful=False)
+        if fallback_executor is not None:
+            fallback_executor.shutdown(wait=wait)
+
+
+_SOURCE_PARSE_POOL_LOCK = threading.Lock()
+_SOURCE_PARSE_POOL: _SourceParseWorkerPool | None = None
+
+
+def _get_source_parse_pool() -> _SourceParseWorkerPool:
+    global _SOURCE_PARSE_POOL
+    with _SOURCE_PARSE_POOL_LOCK:
+        if _SOURCE_PARSE_POOL is None:
+            _SOURCE_PARSE_POOL = _SourceParseWorkerPool()
+        return _SOURCE_PARSE_POOL
+
+
+def shutdown_source_parse_pool(*, wait: bool = True) -> None:
+    """Terminate and reap all source parse worker subprocesses."""
+    global _SOURCE_PARSE_POOL
+    with _SOURCE_PARSE_POOL_LOCK:
+        pool = _SOURCE_PARSE_POOL
+        _SOURCE_PARSE_POOL = None
+    if pool is not None:
+        pool.shutdown(wait=wait)
+
+
+atexit.register(shutdown_source_parse_pool, wait=False)
 
 
 def _check_fenced_restore_state(db_path: Path) -> None:
@@ -271,7 +676,7 @@ async def run_in_import_worker(func, /, *args, **kwargs):
             context = contextvars.copy_context()
             loop = asyncio.get_running_loop()
             future = loop.run_in_executor(
-                _IMPORT_EXECUTOR,
+                _get_import_executor(),
                 context.run,
                 _run_import_worker_thread,
                 func,
@@ -296,21 +701,153 @@ async def run_in_import_worker(func, /, *args, **kwargs):
                 raise
 
 
-async def _run_in_source_parse_worker(func, /, *args, **kwargs):
-    """Run synchronous source XML, JSON, and HTML parsing off the event loop."""
-    context = contextvars.copy_context()
+def _release_source_parse_slot(state: _ImportWorkerQueueState) -> None:
+    while state.waiters:
+        waiter = state.waiters.popleft()
+        if not waiter.done():
+            waiter.set_result(None)
+            return
+    state.active = max(0, state.active - 1)
+
+
+@asynccontextmanager
+async def _source_parse_worker_slot():
     loop = asyncio.get_running_loop()
+    state = _SOURCE_PARSE_WORKER_QUEUES.get(loop)
+    if state is None:
+        state = _ImportWorkerQueueState()
+        _SOURCE_PARSE_WORKER_QUEUES[loop] = state
+    while state.waiters and state.waiters[0].done():
+        state.waiters.popleft()
+    concurrency = max(1, int(SOURCE_PARSE_WORKER_CONCURRENCY))
+    max_queue = max(0, int(SOURCE_PARSE_WORKER_MAX_QUEUE))
+    if state.active < concurrency and not state.waiters:
+        state.active += 1
+    else:
+        queued = sum(not waiter.done() for waiter in state.waiters)
+        if queued >= max_queue:
+            raise SourceParseQueueFullError(
+                "Source parse worker queue is full; try again shortly."
+            )
+        waiter: asyncio.Future[None] = loop.create_future()
+        state.waiters.append(waiter)
+        try:
+            await waiter
+        except BaseException:
+            if waiter.done() and not waiter.cancelled():
+                _release_source_parse_slot(state)
+            else:
+                try:
+                    state.waiters.remove(waiter)
+                except ValueError:
+                    pass
+            raise
+    try:
+        yield
+    finally:
+        _release_source_parse_slot(state)
 
-    def _call():
-        return func(*args, **kwargs)
 
-    future = loop.run_in_executor(_SOURCE_PARSE_EXECUTOR, context.run, _call)
-    future.add_done_callback(
-        lambda done_future: (
-            None if done_future.cancelled() else done_future.exception()
+def _validate_source_parse_ipc_payload(
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    serialized: bytes,
+    max_bytes: int,
+) -> None:
+    for value in (*args, *kwargs.values()):
+        if isinstance(value, (bytes, bytearray)) and len(value) > max_bytes:
+            raise ValueError(f"Source response exceeded {max_bytes} bytes")
+    if len(serialized) > max_bytes + _SOURCE_PARSE_IPC_OVERHEAD_BYTES:
+        raise ValueError(f"Source parse IPC payload exceeded {max_bytes} bytes")
+
+
+def _resolve_subprocess_parse_op(func) -> str | None:
+    if (
+        BeautifulSoup is not _DEFAULT_BEAUTIFUL_SOUP
+        or parse_book_items is not _DEFAULT_PARSE_BOOK_ITEMS
+        or discover_feed_urls is not _DEFAULT_DISCOVER_FEED_URLS
+        or parse_source_title is not _DEFAULT_PARSE_SOURCE_TITLE
+        or _parse_book_items_with_html_soup is not _DEFAULT_PARSE_BOOK_ITEMS_WITH_HTML_SOUP
+        or _penguin_random_house_page_metadata is not _DEFAULT_PENGUIN_RANDOM_HOUSE_PAGE_METADATA
+    ):
+        return None
+    if func is _DEFAULT_PARSE_INITIAL_SOURCE_RESPONSE:
+        return "_parse_initial_source_response"
+    if func is _DEFAULT_PARSE_DISCOVERED_FEED_RESPONSE:
+        return "_parse_discovered_feed_response"
+    if func is _DEFAULT_PARSE_BOOK_ITEMS:
+        return "parse_book_items"
+    if func is _DEFAULT_PARSE_SOURCE_TITLE:
+        return "parse_source_title"
+    if func is _DEFAULT_FINALIZE_PARSED_SOURCE_ITEMS:
+        return "_finalize_parsed_source_items"
+    if func is _DEFAULT_PARSE_GOODREADS_BLOG_TOOLTIPS:
+        return "_parse_goodreads_blog_tooltips"
+    if func is _DEFAULT_PARSE_PRH_PRODUCT_ITEMS:
+        return "_parse_penguin_random_house_product_items"
+    return None
+
+
+async def _run_in_source_parse_worker(func, /, *args, **kwargs):
+    """Run synchronous source XML, JSON, and HTML parsing in a bounded subprocess pool."""
+    parse_config = kwargs.pop("parse_config", None) or _current_source_parse_config()
+    timeout = max(0.001, float(SOURCE_PARSE_TIMEOUT_SECONDS))
+    max_requests = max(1, int(SOURCE_PARSE_WORKER_MAX_REQUESTS))
+    op_name = _resolve_subprocess_parse_op(func)
+
+    if op_name is not None:
+        serialized = pickle.dumps(
+            (op_name, args, kwargs, parse_config),
+            protocol=pickle.HIGHEST_PROTOCOL,
         )
-    )
-    return await future
+        _validate_source_parse_ipc_payload(
+            args, kwargs, serialized, parse_config.source_max_bytes
+        )
+        async with _source_parse_worker_slot():
+            pool = _get_source_parse_pool()
+            cancel_event = threading.Event()
+            future = asyncio.ensure_future(
+                asyncio.to_thread(
+                    pool.execute_sync,
+                    serialized,
+                    timeout=timeout,
+                    max_requests=max_requests,
+                    cancel_event=cancel_event,
+                )
+            )
+            try:
+                return await asyncio.shield(future)
+            except asyncio.CancelledError:
+                cancel_event.set()
+                while not future.done():
+                    try:
+                        await asyncio.shield(future)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if future.done() and not future.cancelled():
+                    future.exception()
+                raise
+
+    # Fallback off-loop execution when unit tests monkeypatch in-process parser hooks.
+    async with _source_parse_worker_slot():
+        context = contextvars.copy_context()
+        loop = asyncio.get_running_loop()
+        executor = _get_source_parse_pool().get_fallback_executor()
+
+        def _call():
+            return func(*args, **kwargs)
+
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(executor, context.run, _call),
+                timeout=timeout,
+            )
+        except TimeoutError as exc:
+            raise SourceParseTimeoutError(
+                f"Source parsing timed out after {timeout:.1f}s"
+            ) from exc
 
 
 async def gather_draining_on_cancel(*coros, return_exceptions: bool = False):
@@ -337,7 +874,13 @@ async def gather_draining_on_cancel(*coros, return_exceptions: bool = False):
     for result in results:
         if isinstance(
             result,
-            (RestoreEpochError, ProfileDeletedError, ImportQueueFullError, asyncio.CancelledError),
+            (
+                RestoreEpochError,
+                ProfileDeletedError,
+                ImportQueueFullError,
+                SourceParseQueueFullError,
+                asyncio.CancelledError,
+            ),
         ):
             raise result
     first_error = next(
@@ -5769,12 +6312,22 @@ def _parse_initial_source_response(
     *,
     original_url: str = "",
     check_resolvable: bool = True,
+    parse_config: SourceParseConfig | None = None,
 ) -> tuple[list[dict], bool, str, list[dict]]:
     html_soup = None
-    if parse_book_items is _DEFAULT_PARSE_BOOK_ITEMS:
+    parsed_title = ""
+    if (
+        parse_book_items is _DEFAULT_PARSE_BOOK_ITEMS
+        and _parse_book_items_with_html_soup is _DEFAULT_PARSE_BOOK_ITEMS_WITH_HTML_SOUP
+    ):
+        raw_items, html_soup, parsed_title = _parse_book_items_with_metadata(
+            content, content_type, parse_url, parse_config=parse_config
+        )
+    elif parse_book_items is _DEFAULT_PARSE_BOOK_ITEMS:
         raw_items, html_soup = _parse_book_items_with_html_soup(
             content, content_type, parse_url
         )
+        parsed_title = _LAST_SOURCE_PARSE_TITLE.get()
     else:
         raw_items = parse_book_items(content, content_type, parse_url)
     items = _clean_parsed_subjects(raw_items)
@@ -5806,11 +6359,12 @@ def _parse_initial_source_response(
             candidates = _discover_feed_candidates(
                 content, parse_url, original_url=original_url
             )
-    parsed_title = (
-        _extract_html_document_title(html_soup)
-        if html_soup is not None
-        else parse_source_title(content, content_type, parse_url)
-    )
+    if not parsed_title:
+        parsed_title = (
+            _extract_html_document_title(html_soup)
+            if html_soup is not None
+            else parse_source_title(content, content_type, parse_url)
+        )
     return items, has_resolvable, parsed_title, candidates
 
 
@@ -5818,17 +6372,32 @@ def _parse_discovered_feed_response(
     feed_content: bytes,
     feed_content_type: str,
     feed_parse_url: str,
+    *,
+    parse_config: SourceParseConfig | None = None,
 ) -> tuple[bool, list[dict], bool, str]:
     if not _is_feed_response(feed_content, feed_content_type):
         return False, [], False, ""
-    feed_items = _clean_parsed_subjects(
-        parse_book_items(feed_content, feed_content_type, feed_parse_url)
-    )
+    if (
+        parse_book_items is _DEFAULT_PARSE_BOOK_ITEMS
+        and _parse_book_items_with_html_soup is _DEFAULT_PARSE_BOOK_ITEMS_WITH_HTML_SOUP
+    ):
+        raw_items, _soup, feed_title = _parse_book_items_with_metadata(
+            feed_content,
+            feed_content_type,
+            feed_parse_url,
+            parse_config=parse_config,
+        )
+    else:
+        raw_items = parse_book_items(feed_content, feed_content_type, feed_parse_url)
+        feed_title = parse_source_title(feed_content, feed_content_type, feed_parse_url)
+    feed_items = _clean_parsed_subjects(raw_items)
+    if not feed_title:
+        feed_title = parse_source_title(feed_content, feed_content_type, feed_parse_url)
     return (
         True,
         feed_items,
         bool(_filter_resolvable_preview_items(feed_items, feed_parse_url)),
-        parse_source_title(feed_content, feed_content_type, feed_parse_url),
+        feed_title,
     )
 
 
@@ -5848,9 +6417,22 @@ async def _discover_best_html_feed(
     fetched_feeds = 0
     viable_feeds: list[tuple[tuple[bool, bool, int, bool, int], str, list[dict], str, str, str]] = []
     has_primary_match = False
+    base_config = _current_source_parse_config()
+    discovery_started = time.monotonic()
+    discovery_max_seconds = (
+        max(0.0, float(base_config.html_max_seconds))
+        if base_config.html_max_seconds > 0
+        else 0.0
+    )
+    discovery_bytes_remaining = max(0, int(base_config.html_max_bytes))
+    discovery_fragments_remaining = max(0, int(base_config.html_max_fragments))
     async with _shared_or_owned_source_client() as client:
         for candidate in candidates[:SOURCE_MAX_DISCOVERED_CANDIDATES]:
             if fetched_feeds >= SOURCE_MAX_DISCOVERED_FEEDS:
+                break
+            if discovery_max_seconds > 0 and (
+                time.monotonic() - discovery_started
+            ) >= discovery_max_seconds:
                 break
             if candidate["is_comment"] and has_primary_match:
                 continue
@@ -5874,6 +6456,35 @@ async def _discover_best_html_feed(
             if not _is_feed_response(feed_content, feed_content_type):
                 continue
             feed_parse_url = _strip_url_fragment(feed_final_url) or candidate_url
+            remaining_seconds = (
+                max(0.001, discovery_max_seconds - (time.monotonic() - discovery_started))
+                if discovery_max_seconds > 0
+                else 0.0
+            )
+            remaining_feeds = max(1, SOURCE_MAX_DISCOVERED_FEEDS - fetched_feeds + 1)
+            candidate_config = SourceParseConfig(
+                source_max_items=base_config.source_max_items,
+                source_max_bytes=base_config.source_max_bytes,
+                html_max_fragments=max(
+                    0,
+                    min(
+                        discovery_fragments_remaining,
+                        max(1, discovery_fragments_remaining // remaining_feeds)
+                        if discovery_fragments_remaining > 0
+                        else 0,
+                    ),
+                ),
+                html_max_bytes=max(
+                    0,
+                    min(
+                        discovery_bytes_remaining,
+                        max(1, discovery_bytes_remaining // remaining_feeds)
+                        if discovery_bytes_remaining > 0
+                        else 0,
+                    ),
+                ),
+                html_max_seconds=remaining_seconds,
+            )
             (
                 is_feed,
                 feed_items,
@@ -5884,6 +6495,13 @@ async def _discover_best_html_feed(
                 feed_content,
                 feed_content_type,
                 feed_parse_url,
+                parse_config=candidate_config,
+            )
+            discovery_bytes_remaining = max(
+                0, discovery_bytes_remaining - len(feed_content)
+            )
+            discovery_fragments_remaining = max(
+                0, discovery_fragments_remaining - len(feed_items)
             )
             if not is_feed or not resolvable:
                 continue
@@ -7636,6 +8254,7 @@ def _parse_generic_html(soup, source_url, feed_url="", max_items=None):
 
 
 _HTML_TAG_START_RE = re.compile(r"<[a-zA-Z!/]")
+_ESCAPED_HTML_LT_RE = re.compile(r"&(?:amp;)*(?:lt|#0*60|#x0*3c);?", re.IGNORECASE)
 
 
 def _unescape_feed_html_fragment(raw_value: str) -> str:
@@ -7682,6 +8301,7 @@ def _parse_entry_html_books(
     *,
     feed_url: str = "",
     max_items: int | None = None,
+    html_budget: _FeedHtmlBudget | None = None,
 ) -> list[dict]:
     item_limit = settings.source_max_items if max_items is None else max_items
     if item_limit <= 0:
@@ -7690,6 +8310,8 @@ def _parse_entry_html_books(
     extracted: list[dict] = []
     seen_fragments: set[str] = set()
     for raw_fragment in fragments:
+        if html_budget is not None and html_budget.exhausted:
+            break
         if not isinstance(raw_fragment, str):
             continue
         trimmed = raw_fragment.strip()
@@ -7698,26 +8320,36 @@ def _parse_entry_html_books(
         seen_fragments.add(trimmed)
         if "<" not in trimmed and "&" not in trimmed:
             continue
-        if _HTML_TAG_START_RE.search(trimmed):
+        initial_tags = _HTML_TAG_START_RE.findall(trimmed)
+        if initial_tags:
+            if html_budget is not None and not html_budget.try_consume(trimmed):
+                break
             fragment_books = _extract_html_fragment_books(
                 trimmed,
                 target_url,
                 feed_url=feed_url,
                 max_items=item_limit,
             )
-            if not fragment_books and "&" in trimmed:
+            if not fragment_books and _ESCAPED_HTML_LT_RE.search(trimmed):
                 unescaped = _unescape_feed_html_fragment(trimmed)
-                if unescaped != trimmed and _HTML_TAG_START_RE.search(unescaped):
-                    fragment_books = _extract_html_fragment_books(
-                        unescaped,
-                        target_url,
-                        feed_url=feed_url,
-                        max_items=item_limit,
-                    )
+                if unescaped != trimmed and len(
+                    _HTML_TAG_START_RE.findall(unescaped)
+                ) > len(initial_tags):
+                    if html_budget is None or html_budget.try_consume(unescaped):
+                        fragment_books = _extract_html_fragment_books(
+                            unescaped,
+                            target_url,
+                            feed_url=feed_url,
+                            max_items=item_limit,
+                        )
         else:
+            if not _ESCAPED_HTML_LT_RE.search(trimmed):
+                continue
             unescaped = _unescape_feed_html_fragment(trimmed)
             if not _HTML_TAG_START_RE.search(unescaped):
                 continue
+            if html_budget is not None and not html_budget.try_consume(unescaped):
+                break
             fragment_books = _extract_html_fragment_books(
                 unescaped,
                 target_url,
@@ -8267,17 +8899,44 @@ def _xml_entry_title_and_author(entry, source_url: str) -> tuple[str, str]:
     return title, author
 
 
-def _parse_xml_feed_items(entries, source_url: str, *, feed_link: str = ""):
-    max_items = int(settings.source_max_items)
+def _make_feed_html_budget(parse_config: SourceParseConfig | None = None) -> _FeedHtmlBudget:
+    if parse_config is not None:
+        return _FeedHtmlBudget(
+            max_fragments=parse_config.html_max_fragments,
+            max_bytes=parse_config.html_max_bytes,
+            max_seconds=parse_config.html_max_seconds,
+        )
+    return _FeedHtmlBudget(
+        max_fragments=SOURCE_FEED_HTML_MAX_FRAGMENTS,
+        max_bytes=SOURCE_FEED_HTML_MAX_BYTES,
+        max_seconds=SOURCE_FEED_HTML_MAX_SECONDS,
+    )
+
+
+def _parse_xml_feed_items(
+    entries,
+    source_url: str,
+    *,
+    feed_link: str = "",
+    parse_config: SourceParseConfig | None = None,
+):
+    max_items = (
+        int(parse_config.source_max_items)
+        if parse_config is not None
+        else int(settings.source_max_items)
+    )
     if max_items <= 0:
         return []
     entry_scan_limit = max(max_items, 50)
-    html_item_probe_limit = max(max_items, 2)
+    html_budget = _make_feed_html_budget(parse_config)
     prepared_entries = []
     has_roundup_entries = False
     is_editorial_feed = _is_editorial_source(source_url) or _is_editorial_source(feed_link)
+    seen_guaranteed_keys: set[str] = set()
 
     for entry in entries[:entry_scan_limit]:
+        if len(seen_guaranteed_keys) >= max_items:
+            break
         entry_source_url = metadata_url(
             urljoin(source_url, str(entry.get("link"))) if entry.get("link") else "",
             source_url,
@@ -8286,7 +8945,8 @@ def _parse_xml_feed_items(entries, source_url: str, *, feed_link: str = ""):
             is_editorial_feed = True
         has_explicit_fields = _xml_entry_has_explicit_book_fields(entry)
         extracted_books: list[dict] = []
-        if not has_explicit_fields:
+        if not has_explicit_fields and not html_budget.exhausted:
+            remaining_probe_limit = max(2, max_items - len(seen_guaranteed_keys))
             html_fragments = [
                 *(
                     block.get("value")
@@ -8300,10 +8960,25 @@ def _parse_xml_feed_items(entries, source_url: str, *, feed_link: str = ""):
                 html_fragments,
                 entry_source_url or source_url,
                 feed_url=source_url,
-                max_items=html_item_probe_limit,
+                max_items=remaining_probe_limit,
+                html_budget=html_budget,
             )
             if len(extracted_books) > 1:
                 has_roundup_entries = True
+            for book in extracted_books:
+                key = normalize_key(
+                    book.get("title", ""), book.get("author", "Unknown author")
+                )
+                if key:
+                    seen_guaranteed_keys.add(key)
+        elif has_explicit_fields:
+            explicit_title, explicit_author, _, _ = _resolve_xml_entry_title_and_author(
+                entry, entry_source_url or source_url, allow_byline=False
+            )
+            if explicit_title:
+                key = normalize_key(explicit_title, explicit_author)
+                if key:
+                    seen_guaranteed_keys.add(key)
         prepared_entries.append((entry, entry_source_url, has_explicit_fields, extracted_books))
 
     skip_unattributed_headlines = has_roundup_entries or is_editorial_feed
@@ -8516,8 +9191,17 @@ def _json_feed_entry_cover_url(entry: dict, base_url: str) -> str:
     return ""
 
 
-def _parse_json_feed_items(payload: dict, source_url: str) -> list[dict]:
-    max_items = int(settings.source_max_items)
+def _parse_json_feed_items(
+    payload: dict,
+    source_url: str,
+    *,
+    parse_config: SourceParseConfig | None = None,
+) -> list[dict]:
+    max_items = (
+        int(parse_config.source_max_items)
+        if parse_config is not None
+        else int(settings.source_max_items)
+    )
     if max_items <= 0:
         return []
     raw_items = payload.get("items") if isinstance(payload, dict) else None
@@ -8530,7 +9214,7 @@ def _parse_json_feed_items(payload: dict, source_url: str) -> list[dict]:
         or metadata_url(payload.get("home_page_url"))
     )
     entry_scan_limit = max(max_items, 50)
-    html_item_probe_limit = max(max_items, 2)
+    html_budget = _make_feed_html_budget(parse_config)
     prepared_entries = []
     has_roundup_entries = False
     is_editorial_feed = any(
@@ -8543,11 +9227,12 @@ def _parse_json_feed_items(payload: dict, source_url: str) -> list[dict]:
         )
         if candidate
     )
+    seen_guaranteed_keys: set[str] = set()
 
     for entry in raw_items:
         if not isinstance(entry, dict):
             continue
-        if len(prepared_entries) >= entry_scan_limit:
+        if len(prepared_entries) >= entry_scan_limit or len(seen_guaranteed_keys) >= max_items:
             break
         raw_title = entry.get("title")
         title = _clean_text(raw_title, 500) if isinstance(raw_title, str) else ""
@@ -8561,15 +9246,31 @@ def _parse_json_feed_items(payload: dict, source_url: str) -> list[dict]:
             is_editorial_feed = True
         has_explicit_fields = _json_entry_has_explicit_book_fields(entry)
         extracted_books: list[dict] = []
-        if not has_explicit_fields:
+        if not has_explicit_fields and not html_budget.exhausted:
+            remaining_probe_limit = max(2, max_items - len(seen_guaranteed_keys))
             extracted_books = _parse_entry_html_books(
                 (entry.get("content_html"), entry.get("summary")),
                 entry_parse_url,
                 feed_url=base_url,
-                max_items=html_item_probe_limit,
+                max_items=remaining_probe_limit,
+                html_budget=html_budget,
             )
             if len(extracted_books) > 1:
                 has_roundup_entries = True
+            for book in extracted_books:
+                key = normalize_key(
+                    book.get("title", ""), book.get("author", "Unknown author")
+                )
+                if key:
+                    seen_guaranteed_keys.add(key)
+        elif has_explicit_fields:
+            explicit_title, explicit_author, _, _ = _resolve_json_entry_title_and_author(
+                entry, feed_author, entry_parse_url, allow_byline=False
+            )
+            if explicit_title:
+                key = normalize_key(explicit_title, explicit_author)
+                if key:
+                    seen_guaranteed_keys.add(key)
         prepared_entries.append(
             (
                 entry,
@@ -8746,13 +9447,20 @@ def parse_source_title(content: bytes, content_type: str, source_url: str = "") 
     return _extract_html_document_title(soup)
 
 
-def _parse_book_items_with_html_soup(
+def _parse_book_items_with_metadata(
     content: bytes,
     content_type: str,
     source_url: str,
     *,
     html_soup: BeautifulSoup | None = None,
-) -> tuple[list[dict], BeautifulSoup | None]:
+    parse_config: SourceParseConfig | None = None,
+) -> tuple[list[dict], BeautifulSoup | None, str]:
+    max_items = (
+        int(parse_config.source_max_items)
+        if parse_config is not None
+        else int(settings.source_max_items)
+    )
+    parsed_title = ""
     _LAST_SOURCE_PARSE_TITLE.set("")
     lowered_type = str(content_type or "").lower()
     if (
@@ -8765,13 +9473,12 @@ def _parse_book_items_with_html_soup(
         apple_xml_images = _extract_apple_xml_images(content) if is_apple else []
         feed = feedparser.parse(content, sanitize_html=is_apple)
         feed_meta = getattr(feed, "feed", None)
-        _LAST_SOURCE_PARSE_TITLE.set(
-            _clean_source_title(
-                feed_meta.get("title")
-                if isinstance(feed_meta, dict)
-                else getattr(feed_meta, "title", "")
-            )
+        parsed_title = _clean_source_title(
+            feed_meta.get("title")
+            if isinstance(feed_meta, dict)
+            else getattr(feed_meta, "title", "")
         )
+        _LAST_SOURCE_PARSE_TITLE.set(parsed_title)
         if is_apple:
             entries = [
                 {**entry, "im:image": apple_xml_images[index]}
@@ -8781,76 +9488,114 @@ def _parse_book_items_with_html_soup(
                 else entry
                 for index, entry in enumerate(feed.entries)
             ]
-            return _parse_apple_entries(entries, source_url), None
+            return _parse_apple_entries(entries, source_url), None, parsed_title
         feed_header = getattr(feed, "feed", None)
         feed_link = (
             str(feed_header.get("link") or "")
             if isinstance(feed_header, dict)
             else ""
         )
-        return _parse_xml_feed_items(feed.entries, source_url, feed_link=feed_link), None
+        return (
+            _parse_xml_feed_items(
+                feed.entries,
+                source_url,
+                feed_link=feed_link,
+                parse_config=parse_config,
+            ),
+            None,
+            parsed_title,
+        )
     payloads = []
     soup = None
     if "json" in lowered_type or "javascript" in lowered_type:
         try:
             payloads = [json.loads(content.removeprefix(b"\xef\xbb\xbf"))]
         except (json.JSONDecodeError, UnicodeDecodeError):
-            return [], None
+            return [], None, ""
         payload = payloads[0]
         if _is_json_feed_payload(payload):
-            _LAST_SOURCE_PARSE_TITLE.set(_clean_source_title(payload.get("title")))
-            return _parse_json_feed_items(payload, source_url), None
+            parsed_title = _clean_source_title(payload.get("title"))
+            _LAST_SOURCE_PARSE_TITLE.set(parsed_title)
+            return (
+                _parse_json_feed_items(
+                    payload, source_url, parse_config=parse_config
+                ),
+                None,
+                parsed_title,
+            )
         if _is_apple_source(source_url) and isinstance(payload, dict):
             feed = payload.get("feed", {})
             if isinstance(feed, dict):
-                _LAST_SOURCE_PARSE_TITLE.set(
-                    _clean_source_title(_apple_value(feed, "title"))
-                )
+                parsed_title = _clean_source_title(_apple_value(feed, "title"))
+                _LAST_SOURCE_PARSE_TITLE.set(parsed_title)
             entries = feed.get("entry") if isinstance(feed, dict) else None
             if not isinstance(entries, list) or not entries:
                 entries = feed.get("results", []) if isinstance(feed, dict) else []
             if not entries and isinstance(payload.get("results"), list):
                 entries = payload["results"]
-            return _parse_apple_entries(entries, source_url), None
+            return _parse_apple_entries(entries, source_url), None, parsed_title
         if (
             _source_matches(source_url, "openlibrary.org")
             and isinstance(payload, dict)
             and isinstance(payload.get("works"), list)
         ):
-            _LAST_SOURCE_PARSE_TITLE.set(_clean_source_title(payload.get("name")))
-            return _parse_open_library(payload, source_url), None
+            parsed_title = _clean_source_title(payload.get("name"))
+            _LAST_SOURCE_PARSE_TITLE.set(parsed_title)
+            return _parse_open_library(payload, source_url), None, parsed_title
         if _source_matches(source_url, "api.nytimes.com") and isinstance(payload, dict):
             results = payload.get("results", {})
             if isinstance(results, dict):
-                _LAST_SOURCE_PARSE_TITLE.set(
-                    _clean_source_title(
-                        results.get("display_name") or results.get("list_name")
-                    )
+                parsed_title = _clean_source_title(
+                    results.get("display_name") or results.get("list_name")
                 )
-            return _parse_nytimes(payload, source_url), None
+                _LAST_SOURCE_PARSE_TITLE.set(parsed_title)
+            return _parse_nytimes(payload, source_url), None, parsed_title
     else:
         json_feed = _decode_json_feed_bytes(content)
         if json_feed is not None:
-            _LAST_SOURCE_PARSE_TITLE.set(_clean_source_title(json_feed.get("title")))
-            return _parse_json_feed_items(json_feed, source_url), None
+            parsed_title = _clean_source_title(json_feed.get("title"))
+            _LAST_SOURCE_PARSE_TITLE.set(parsed_title)
+            return (
+                _parse_json_feed_items(
+                    json_feed, source_url, parse_config=parse_config
+                ),
+                None,
+                parsed_title,
+            )
         if _is_goodreads_blog_source(source_url):
-            _LAST_SOURCE_PARSE_TITLE.set(parse_source_title(content, content_type, source_url))
-            return _parse_goodreads_blog(content, source_url), None
+            parsed_title = parse_source_title(content, content_type, source_url)
+            _LAST_SOURCE_PARSE_TITLE.set(parsed_title)
+            return _parse_goodreads_blog(content, source_url), None, parsed_title
         if _source_matches(source_url, "goodreads.com", "/genres/") or _source_matches(source_url, "www.goodreads.com", "/genres/"):
-            _LAST_SOURCE_PARSE_TITLE.set(parse_source_title(content, content_type, source_url))
-            return _parse_goodreads_genre(content, source_url), None
+            parsed_title = parse_source_title(content, content_type, source_url)
+            _LAST_SOURCE_PARSE_TITLE.set(parsed_title)
+            return _parse_goodreads_genre(content, source_url), None, parsed_title
         soup = html_soup if html_soup is not None else BeautifulSoup(content, "html.parser")
-        _LAST_SOURCE_PARSE_TITLE.set(_extract_html_document_title(soup))
+        parsed_title = _extract_html_document_title(soup)
+        _LAST_SOURCE_PARSE_TITLE.set(parsed_title)
         for node in soup.select('script[type="application/ld+json"]'):
             try: payloads.append(json.loads(node.string or node.get_text() or "null"))
             except json.JSONDecodeError: continue
-    items = _parse_jsonld_books(payloads, source_url)
+    items = _parse_jsonld_books(payloads, source_url, max_items=max_items)
     if soup is not None:
-        for item in _parse_generic_html(soup, source_url):
+        for item in _parse_generic_html(soup, source_url, max_items=max_items):
             _merge_book_item(items, item, source_url)
-            if len(items) >= settings.source_max_items:
+            if len(items) >= max_items:
                 break
-    return items[: settings.source_max_items], soup
+    return items[:max_items], soup, parsed_title
+
+
+def _parse_book_items_with_html_soup(
+    content: bytes,
+    content_type: str,
+    source_url: str,
+    *,
+    html_soup: BeautifulSoup | None = None,
+) -> tuple[list[dict], BeautifulSoup | None]:
+    items, soup, _parsed_title = _parse_book_items_with_metadata(
+        content, content_type, source_url, html_soup=html_soup
+    )
+    return items, soup
 
 
 def parse_book_items(content: bytes, content_type: str, source_url: str):
@@ -9182,6 +9927,16 @@ def _parse_penguin_random_house_product_items(content, content_type, source_url)
             if not detail.get(field) and page_metadata.get(field):
                 detail[field] = page_metadata[field]
     return detail_items
+
+
+_DEFAULT_BEAUTIFUL_SOUP = BeautifulSoup
+_DEFAULT_PARSE_SOURCE_TITLE = parse_source_title
+_DEFAULT_PARSE_BOOK_ITEMS_WITH_HTML_SOUP = _parse_book_items_with_html_soup
+_DEFAULT_PARSE_INITIAL_SOURCE_RESPONSE = _parse_initial_source_response
+_DEFAULT_PARSE_DISCOVERED_FEED_RESPONSE = _parse_discovered_feed_response
+_DEFAULT_FINALIZE_PARSED_SOURCE_ITEMS = _finalize_parsed_source_items
+_DEFAULT_PARSE_GOODREADS_BLOG_TOOLTIPS = _parse_goodreads_blog_tooltips
+_DEFAULT_PARSE_PRH_PRODUCT_ITEMS = _parse_penguin_random_house_product_items
 
 
 async def _load_penguin_random_house_product_items(source_url, client=None):

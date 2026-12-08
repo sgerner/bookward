@@ -2217,6 +2217,8 @@ async def _engine_lifespan(app):
             yield
         finally:
             shutdown_opml_resolver()
+            ingestion.shutdown_source_parse_pool(wait=True)
+            ingestion.shutdown_import_executor(wait=True)
         return
     stop = asyncio.Event()
     worker = asyncio.create_task(worker_loop(handle_job, stop))
@@ -2268,38 +2270,42 @@ async def _engine_lifespan(app):
         shutdown_opml_resolver()
         stop.set()
         try:
-            done, pending = await asyncio.wait(
-                background_tasks,
-                timeout=max(0.0, float(LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS)),
-            )
-        except asyncio.CancelledError:
-            for task in background_tasks:
-                if not task.done():
+            try:
+                done, pending = await asyncio.wait(
+                    background_tasks,
+                    timeout=max(0.0, float(LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS)),
+                )
+            except asyncio.CancelledError:
+                for task in background_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*background_tasks, return_exceptions=True)
+                raise
+            if pending:
+                LOGGER.warning(
+                    "Cancelling %d background loop(s) after %.1fs shutdown drain window",
+                    len(pending),
+                    LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS,
+                )
+                for task in pending:
                     task.cancel()
-            await asyncio.gather(*background_tasks, return_exceptions=True)
-            raise
-        if pending:
-            LOGGER.warning(
-                "Cancelling %d background loop(s) after %.1fs shutdown drain window",
-                len(pending),
-                LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS,
-            )
-            for task in pending:
-                task.cancel()
-            pending_results = await asyncio.gather(*pending, return_exceptions=True)
-            for result in pending_results:
-                if isinstance(result, Exception) and not isinstance(
-                    result, asyncio.CancelledError
-                ):
-                    LOGGER.error(
-                        "Background loop raised during forced shutdown",
-                        exc_info=result,
-                    )
-        for task in done:
-            if not task.cancelled():
-                exc = task.exception()
-                if exc is not None:
-                    raise exc
+                pending_results = await asyncio.gather(*pending, return_exceptions=True)
+                for result in pending_results:
+                    if isinstance(result, Exception) and not isinstance(
+                        result, asyncio.CancelledError
+                    ):
+                        LOGGER.error(
+                            "Background loop raised during forced shutdown",
+                            exc_info=result,
+                        )
+            for task in done:
+                if not task.cancelled():
+                    exc = task.exception()
+                    if exc is not None:
+                        raise exc
+        finally:
+            ingestion.shutdown_source_parse_pool(wait=True)
+            ingestion.shutdown_import_executor(wait=True)
 
 app = FastAPI(title="Bookward Engine", version="0.1.0", lifespan=lifespan)
 
@@ -2319,6 +2325,17 @@ async def handle_import_queue_full_error(
 ):
     return JSONResponse(
         {"detail": str(exc) or "Import worker queue is full; try again shortly."},
+        status_code=503,
+        headers={"cache-control": "private, no-store", "Retry-After": "1"},
+    )
+
+
+@app.exception_handler(ingestion.SourceParseQueueFullError)
+async def handle_source_parse_queue_full_error(
+    _request: Request, exc: ingestion.SourceParseQueueFullError
+):
+    return JSONResponse(
+        {"detail": str(exc) or "Source parse worker queue is full; try again shortly."},
         status_code=503,
         headers={"cache-control": "private, no-store", "Retry-After": "1"},
     )
@@ -11612,6 +11629,8 @@ async def source_preview(payload: SourcePreviewIn):
             payload.filters.model_dump(),
             **preview_kwargs,
         )
+    except ingestion.SourceParseTimeoutError as exc:
+        raise HTTPException(504, safe_error_message(exc))
     except (ValueError, httpx.HTTPError) as exc:
         raise HTTPException(400, safe_error_message(exc))
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import os
 import re
 import threading
 import time
@@ -107,7 +108,8 @@ def test_source_parse_worker_pool_is_bounded_and_propagates_contextvars(
     isolated_env, monkeypatch
 ):
     assert ingestion.SOURCE_PARSE_WORKER_CONCURRENCY == 2
-    assert ingestion._SOURCE_PARSE_EXECUTOR._max_workers == 2
+    assert not hasattr(ingestion, "_SOURCE_PARSE_EXECUTOR")
+    assert ingestion.SOURCE_PARSE_WORKER_MAX_QUEUE > 0
 
     acct = profiles.create_account("sync-fanout", _fresh_cred())
     feed_payloads = {
@@ -838,3 +840,509 @@ def test_monkeypatched_parsers_intercept_worker_calls_and_preserve_existing_cand
         }
     ]
     assert prh_meta_threads and prh_meta_threads[0] != threading.get_ident()
+
+
+def _pid_is_gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+def test_entry_html_entity_reparse_guard_skips_plain_entities_and_preserves_escaped_html(
+    monkeypatch,
+):
+    fragment_parse_calls = 0
+    real_extract = ingestion._extract_html_fragment_books
+
+    def counting_extract(*args, **kwargs):
+        nonlocal fragment_parse_calls
+        fragment_parse_calls += 1
+        return real_extract(*args, **kwargs)
+
+    monkeypatch.setattr(ingestion, "_extract_html_fragment_books", counting_extract)
+    monkeypatch.setattr(ingestion, "SOURCE_FEED_HTML_MAX_FRAGMENTS", 300)
+    monkeypatch.setattr(ingestion, "SOURCE_FEED_HTML_MAX_BYTES", 2_000_000)
+
+    # 250-entry XML feed with standard &amp; and &mdash; entities inside HTML descriptions
+    # must trigger at most 1 BeautifulSoup fragment parse per entry (zero redundant second parses).
+    entries = []
+    for idx in range(250):
+        entries.append(
+            f"""<item>
+              <title>Essay {idx} by Author {idx}</title>
+              <link>https://journal.example.test/posts/{idx}</link>
+              <description>&lt;p&gt;Reflections on volume {idx} &amp;amp; craft &amp;mdash; part {idx}.&lt;/p&gt;</description>
+            </item>"""
+        )
+    xml_doc = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<rss version="2.0"><channel><title>Entities</title>{"".join(entries)}</channel></rss>'
+    ).encode("utf-8")
+
+    fragment_parse_calls = 0
+    items = ingestion.parse_book_items(
+        xml_doc, "application/rss+xml", "https://journal.example.test/feed.xml"
+    )
+    assert len(items) == 250
+    assert fragment_parse_calls == 250
+
+    # Escaped '<' that does NOT introduce a new HTML tag (e.g. "5 &lt; 10") must also
+    # skip the second BeautifulSoup pass.
+    fragment_parse_calls = 0
+    no_new_tag = ingestion._parse_entry_html_books(
+        ["<p>Score 5 &lt; 10 &amp; 20 &mdash; notes.</p>"],
+        "https://journal.example.test/post",
+    )
+    assert no_new_tag == []
+    assert fragment_parse_calls == 1
+
+    # Single-escaped (&lt;, &#60;, &#x3c;) and double-escaped (&amp;lt;) HTML fragments
+    # that introduce real book markup MUST still extract books identically.
+    escaped_variants = [
+        "<p>&lt;article class=&quot;book-card&quot;&gt;&lt;h3 class=&quot;book-title&quot;&gt;The Lathe of Heaven&lt;/h3&gt;&lt;span class=&quot;author-name&quot;&gt;by Ursula K. Le Guin&lt;/span&gt;&lt;/article&gt;</p>",
+        "<p>&#60;article class=\"book-card\"&#62;&#60;h3 class=\"book-title\"&#62;The Left Hand of Darkness&#60;/h3&#62;&#60;span class=\"author-name\"&#62;by Ursula K. Le Guin&#60;/span&#62;&#60;/article&#62;</p>",
+        "<p>&#x3c;article class=\"book-card\"&#x3e;&#x3c;h3 class=\"book-title\"&#x3e;The Dispossessed&#x3c;/h3&#x3e;&#x3c;span class=\"author-name\"&#x3e;by Ursula K. Le Guin&#x3c;/span&#x3e;&#x3c;/article&#x3e;</p>",
+        "&amp;lt;article class=&amp;quot;book-card&amp;quot;&amp;gt;&amp;lt;h3 class=&amp;quot;book-title&amp;quot;&amp;gt;Earthsea&amp;lt;/h3&amp;gt;&amp;lt;span class=&amp;quot;author-name&amp;quot;&amp;gt;by Ursula K. Le Guin&amp;lt;/span&amp;gt;&amp;lt;/article&amp;gt;",
+    ]
+    for fragment in escaped_variants:
+        extracted = ingestion._parse_entry_html_books(
+            [fragment],
+            "https://journal.example.test/roundup",
+        )
+        assert len(extracted) == 1, f"Expected book extraction for {fragment!r}"
+        assert extracted[0]["author"] == "Ursula K. Le Guin"
+
+
+def test_feed_parsers_respect_html_budgets_and_early_exit_at_max_items(monkeypatch):
+    fragment_parse_calls = 0
+    real_extract = ingestion._extract_html_fragment_books
+
+    def counting_extract(*args, **kwargs):
+        nonlocal fragment_parse_calls
+        fragment_parse_calls += 1
+        return real_extract(*args, **kwargs)
+
+    monkeypatch.setattr(ingestion, "_extract_html_fragment_books", counting_extract)
+
+    authors = [
+        "Elena Vance",
+        "Marcus Lind",
+        "Claire Novak",
+        "Julian Mercer",
+        "Nadia Okafor",
+        "Soren Halvorsen",
+        "Priya Nair",
+        "Tomasz Kowalski",
+        "Miriam Alcott",
+        "Devon Holloway",
+    ]
+
+    # 1. XML feed early exit at max_items
+    xml_entries = [
+        {
+            "title": f"Post {idx}",
+            "link": f"https://books.example.test/post-{idx}",
+            "description": (
+                f'<article class="book-card">'
+                f'<h3 class="book-title">The Archive Volume {idx}</h3>'
+                f'<span class="author-name">by {authors[idx % len(authors)]}</span>'
+                f"</article>"
+            ),
+        }
+        for idx in range(20)
+    ]
+    fragment_parse_calls = 0
+    xml_items = ingestion._parse_xml_feed_items(
+        xml_entries,
+        "https://books.example.test/feed.xml",
+        parse_config=ingestion.SourceParseConfig(
+            source_max_items=3,
+            source_max_bytes=2_000_000,
+            html_max_fragments=100,
+            html_max_bytes=500_000,
+            html_max_seconds=5.0,
+        ),
+    )
+    assert len(xml_items) == 3
+    assert fragment_parse_calls == 3
+
+    # 2. XML feed fragment and byte budgets
+    plain_html_entries = [
+        {
+            "title": f"Note {idx} by {authors[idx % len(authors)]}",
+            "link": f"https://books.example.test/note-{idx}",
+            "description": f"<p>{'x' * 120} note {idx}</p>",
+        }
+        for idx in range(20)
+    ]
+    fragment_parse_calls = 0
+    ingestion._parse_xml_feed_items(
+        plain_html_entries,
+        "https://books.example.test/feed.xml",
+        parse_config=ingestion.SourceParseConfig(
+            source_max_items=50,
+            source_max_bytes=2_000_000,
+            html_max_fragments=4,
+            html_max_bytes=500_000,
+            html_max_seconds=5.0,
+        ),
+    )
+    assert fragment_parse_calls == 4
+
+    fragment_parse_calls = 0
+    ingestion._parse_xml_feed_items(
+        plain_html_entries,
+        "https://books.example.test/feed.xml",
+        parse_config=ingestion.SourceParseConfig(
+            source_max_items=50,
+            source_max_bytes=2_000_000,
+            html_max_fragments=100,
+            html_max_bytes=350,
+            html_max_seconds=5.0,
+        ),
+    )
+    assert fragment_parse_calls <= 2
+
+    # 3. JSON feed early exit at max_items and fragment budget
+    json_payload = {
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "JSON Roundup",
+        "items": [
+            {
+                "id": f"item-{idx}",
+                "url": f"https://books.example.test/json-{idx}",
+                "title": f"JSON Post {idx}",
+                "content_html": (
+                    f'<article class="book-card">'
+                    f'<h3 class="book-title">The Lantern Volume {idx}</h3>'
+                    f'<span class="author-name">by {authors[idx % len(authors)]}</span>'
+                    f"</article>"
+                ),
+            }
+            for idx in range(20)
+        ],
+    }
+    fragment_parse_calls = 0
+    json_items = ingestion._parse_json_feed_items(
+        json_payload,
+        "https://books.example.test/feed.json",
+        parse_config=ingestion.SourceParseConfig(
+            source_max_items=4,
+            source_max_bytes=2_000_000,
+            html_max_fragments=100,
+            html_max_bytes=500_000,
+            html_max_seconds=5.0,
+        ),
+    )
+    assert len(json_items) == 4
+    assert fragment_parse_calls == 4
+
+    json_plain_payload = {
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "JSON Plain",
+        "items": [
+            {
+                "id": f"plain-{idx}",
+                "url": f"https://books.example.test/plain-{idx}",
+                "title": f"Essay {idx} by {authors[idx % len(authors)]}",
+                "content_html": f"<p>{'y' * 120} paragraph {idx}</p>",
+            }
+            for idx in range(20)
+        ],
+    }
+    fragment_parse_calls = 0
+    ingestion._parse_json_feed_items(
+        json_plain_payload,
+        "https://books.example.test/feed.json",
+        parse_config=ingestion.SourceParseConfig(
+            source_max_items=50,
+            source_max_bytes=2_000_000,
+            html_max_fragments=3,
+            html_max_bytes=500_000,
+            html_max_seconds=5.0,
+        ),
+    )
+    assert fragment_parse_calls == 3
+
+
+def test_subprocess_pool_kills_and_respawns_stuck_worker_on_timeout_while_event_loop_stays_responsive(
+    isolated_env, monkeypatch
+):
+    ingestion.shutdown_source_parse_pool(wait=True)
+    try:
+        small_rss = _build_rss_feed(2, prefix="Warmup")
+        # Build a ~1.8 MB HTML document dense with nested tags so BeautifulSoup
+        # blocks inside a single parse call longer than the 0.15s timeout.
+        pathological_html = (
+            b"<!doctype html><html><body>"
+            + (b"<div class='book'><h3><span>Title</span></h3><p><em>By Author</em></p></div>" * 24000)
+            + b"</body></html>"
+        )
+        assert len(pathological_html) <= settings.source_max_bytes
+
+        async def run():
+            # 1. Warm up the real spawned subprocess pool and capture worker PID.
+            items, _resolvable, title, _candidates = (
+                await ingestion._run_in_source_parse_worker(
+                    ingestion._parse_initial_source_response,
+                    small_rss,
+                    "application/rss+xml",
+                    "https://feeds.example.test/warmup.xml",
+                )
+            )
+            assert len(items) == 2
+            assert title == "Warmup"
+            pool = ingestion._get_source_parse_pool()
+            pids_before = pool.active_pids()
+            assert len(pids_before) == 1
+            pid_before = pids_before[0]
+            assert pid_before != os.getpid()
+
+            # 2. Enforce a tight wall-clock timeout and parse pathological HTML while
+            #    probing /api/health concurrently on the FastAPI event loop.
+            monkeypatch.setattr(ingestion, "SOURCE_PARSE_TIMEOUT_SECONDS", 0.15)
+            transport = httpx.ASGITransport(app=main.app)
+            health_latencies_ms: list[float] = []
+            loop = asyncio.get_running_loop()
+
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                await client.get("/api/health")
+                running = True
+
+                async def probe_health():
+                    while running:
+                        started = loop.time()
+                        resp = await client.get("/api/health")
+                        assert resp.status_code == 200
+                        health_latencies_ms.append((loop.time() - started) * 1000.0)
+                        await asyncio.sleep(0.01)
+
+                health_task = asyncio.create_task(probe_health())
+                started_parse = time.monotonic()
+                try:
+                    with pytest.raises(ingestion.SourceParseTimeoutError):
+                        await ingestion._run_in_source_parse_worker(
+                            ingestion._parse_initial_source_response,
+                            pathological_html,
+                            "text/html",
+                            "https://feeds.example.test/pathological.html",
+                        )
+                finally:
+                    elapsed_parse = time.monotonic() - started_parse
+                    running = False
+                    await health_task
+
+            assert elapsed_parse < 1.5
+            assert health_latencies_ms and max(health_latencies_ms) < 250.0
+            assert _pid_is_gone(pid_before)
+
+            # 3. Restore normal timeout and verify a fresh worker subprocess spawns.
+            monkeypatch.setattr(ingestion, "SOURCE_PARSE_TIMEOUT_SECONDS", 5.0)
+            recovered_items, _res, recovered_title, _cands = (
+                await ingestion._run_in_source_parse_worker(
+                    ingestion._parse_initial_source_response,
+                    small_rss,
+                    "application/rss+xml",
+                    "https://feeds.example.test/recovered.xml",
+                )
+            )
+            assert len(recovered_items) == 2
+            assert recovered_title == "Warmup"
+            pids_after = pool.active_pids()
+            assert len(pids_after) == 1
+            assert pids_after[0] != pid_before
+            assert pids_after[0] != os.getpid()
+
+        asyncio.run(run())
+    finally:
+        ingestion.shutdown_source_parse_pool(wait=True)
+
+
+def test_preview_endpoint_returns_503_with_retry_after_when_parse_queue_is_full(
+    isolated_env, monkeypatch
+):
+    acct = profiles.create_account("queue-full-user", _fresh_cred())
+    with profile_scope(acct["profile_id"]):
+        initialize(seed_demo=False)
+    headers = _session_headers(acct["id"], acct["profile_id"])
+
+    rss_bytes = _build_rss_feed(2, prefix="QueueTest")
+    started_event = threading.Event()
+    release_event = threading.Event()
+    original_parse = ingestion._parse_initial_source_response
+
+    def blocking_parse(*args, **kwargs):
+        started_event.set()
+        release_event.wait(timeout=5.0)
+        return original_parse(*args, **kwargs)
+
+    async def fake_fetch_bytes(url: str, **_kwargs):
+        return rss_bytes, "application/rss+xml", url, url
+
+    monkeypatch.setattr(ingestion, "SOURCE_PARSE_WORKER_CONCURRENCY", 1)
+    monkeypatch.setattr(ingestion, "SOURCE_PARSE_WORKER_MAX_QUEUE", 0)
+    monkeypatch.setattr(ingestion, "_parse_initial_source_response", blocking_parse)
+    monkeypatch.setattr(ingestion, "fetch_bytes", fake_fetch_bytes)
+
+    async def run():
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver"
+        ) as client:
+            first_task = asyncio.create_task(
+                client.post(
+                    "/api/sources/preview",
+                    headers=headers,
+                    json={"url": "https://feeds.example.test/first.xml"},
+                )
+            )
+            for _ in range(200):
+                if started_event.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert started_event.is_set()
+
+            saturated_resp = await client.post(
+                "/api/sources/preview",
+                headers=headers,
+                json={"url": "https://feeds.example.test/second.xml"},
+            )
+            release_event.set()
+            first_resp = await first_task
+            return first_resp, saturated_resp
+
+    first_resp, saturated_resp = asyncio.run(run())
+    assert first_resp.status_code == 200
+    assert saturated_resp.status_code == 503
+    assert saturated_resp.headers.get("retry-after") == "1"
+    assert saturated_resp.headers.get("cache-control") == "private, no-store"
+
+
+def test_subprocess_propagates_metadata_config_recycles_workers_and_enforces_ipc_limit(
+    isolated_env, monkeypatch
+):
+    ingestion.shutdown_source_parse_pool(wait=True)
+    try:
+        rss_bytes = _build_rss_feed(10, prefix="SubprocessMeta")
+
+        async def fake_fetch_bytes(url: str, **_kwargs):
+            return (
+                rss_bytes,
+                "application/rss+xml",
+                "https://feeds.example.test/meta-canonical.xml#top",
+                "https://feeds.example.test/meta-canonical.xml#top",
+            )
+
+        monkeypatch.setattr(ingestion, "fetch_bytes", fake_fetch_bytes)
+        monkeypatch.setattr(settings, "source_max_items", 3)
+        monkeypatch.setattr(ingestion, "SOURCE_PARSE_WORKER_CONCURRENCY", 1)
+        monkeypatch.setattr(ingestion, "SOURCE_PARSE_WORKER_MAX_REQUESTS", 2)
+
+        async def run():
+            ingestion._LAST_SOURCE_PARSE_URL.set("")
+            ingestion._LAST_SOURCE_PARSE_TITLE.set("")
+            content_type, items, resolved_url = await ingestion._fetch_and_parse_source(
+                "https://feeds.example.test/start.xml",
+                include_resolved_url=True,
+            )
+            assert content_type == "application/rss+xml"
+            assert len(items) == 3
+            assert resolved_url == "https://feeds.example.test/meta-canonical.xml"
+            assert (
+                ingestion._LAST_SOURCE_PARSE_URL.get()
+                == "https://feeds.example.test/meta-canonical.xml"
+            )
+            assert ingestion._LAST_SOURCE_PARSE_TITLE.get() == "SubprocessMeta"
+
+            pool = ingestion._get_source_parse_pool()
+            first_pid = pool.active_pids()[0]
+            assert first_pid != os.getpid()
+
+            # Second request reaches SOURCE_PARSE_WORKER_MAX_REQUESTS == 2 and recycles worker.
+            await ingestion._fetch_and_parse_source("https://feeds.example.test/start.xml")
+            assert _pid_is_gone(first_pid)
+
+            # Third request spawns a fresh worker PID.
+            await ingestion._fetch_and_parse_source("https://feeds.example.test/start.xml")
+            second_pid = pool.active_pids()[0]
+            assert second_pid != first_pid
+            assert second_pid != os.getpid()
+
+            # IPC payload exceeding source_max_bytes is rejected before dispatch.
+            monkeypatch.setattr(settings, "source_max_bytes", 256)
+            with pytest.raises(ValueError, match="exceeded 256 bytes"):
+                await ingestion._run_in_source_parse_worker(
+                    ingestion._parse_initial_source_response,
+                    b"x" * 512,
+                    "application/rss+xml",
+                    "https://feeds.example.test/oversized.xml",
+                )
+
+        asyncio.run(run())
+    finally:
+        ingestion.shutdown_source_parse_pool(wait=True)
+
+
+@pytest.mark.parametrize("enable_loops", [False, True])
+def test_lifespan_shutdown_reaps_parser_subprocesses_and_shuts_down_import_executor(
+    isolated_env, monkeypatch, enable_loops
+):
+    ingestion.shutdown_source_parse_pool(wait=True)
+    monkeypatch.setattr(settings, "enable_background_loops", enable_loops)
+
+    async def noop_loop(*_args, **_kwargs):
+        stop = _args[-1]
+        await stop.wait()
+
+    if enable_loops:
+        monkeypatch.setattr(main, "worker_loop", noop_loop)
+        monkeypatch.setattr(main, "source_scheduler_loop", noop_loop)
+        monkeypatch.setattr(main, "digest_scheduler_loop", noop_loop)
+        monkeypatch.setattr(main, "goodreads_rss_scheduler_loop", noop_loop)
+        monkeypatch.setattr(main, "backup_scheduler_loop", noop_loop)
+
+    rss_bytes = _build_rss_feed(2, prefix="Lifespan")
+
+    async def run():
+        worker_pids: list[int] = []
+        import_executor_before = None
+        async with main.lifespan(main.app):
+            await ingestion._run_in_source_parse_worker(
+                ingestion._parse_initial_source_response,
+                rss_bytes,
+                "application/rss+xml",
+                "https://feeds.example.test/lifespan.xml",
+            )
+            worker_pids = ingestion._get_source_parse_pool().active_pids()
+            assert worker_pids and all(pid != os.getpid() for pid in worker_pids)
+
+            with profile_scope("legacy"):
+                result = await ingestion.run_in_import_worker(lambda: "ok")
+                assert result == "ok"
+            import_executor_before = ingestion._IMPORT_EXECUTOR
+            assert import_executor_before is not None
+
+        assert ingestion._SOURCE_PARSE_POOL is None
+        assert all(_pid_is_gone(pid) for pid in worker_pids)
+        assert ingestion._IMPORT_EXECUTOR is None
+        assert import_executor_before._shutdown is True
+
+        # Subsequent calls cleanly recreate both executors without error.
+        with profile_scope("legacy"):
+            assert await ingestion.run_in_import_worker(lambda: "recreated") == "recreated"
+        items, _res, _title, _cands = await ingestion._run_in_source_parse_worker(
+            ingestion._parse_initial_source_response,
+            rss_bytes,
+            "application/rss+xml",
+            "https://feeds.example.test/after-shutdown.xml",
+        )
+        assert len(items) == 2
+        ingestion.shutdown_source_parse_pool(wait=True)
+
+    asyncio.run(run())
