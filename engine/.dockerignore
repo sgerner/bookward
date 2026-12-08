@@ -15,6 +15,7 @@ build
 dist
 wheels
 data
+backups
 scripts
 .git
 .gitignore
@@ -22,7 +23,8 @@ scripts
 **/.env*
 **/*.db*
 **/*.sqlite*
-**/secret.key
+**/*secret.key
+**/*.bookward-restore-in-progress.json*
 *.md
 **/*.md
 Dockerfile*

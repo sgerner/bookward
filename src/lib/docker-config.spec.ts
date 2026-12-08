@@ -358,6 +358,12 @@ function validateEngineRuntimeAndCiBackupConfig(
 }
 
 const REQUIRED_DOCKERIGNORE_RULES = [
+	'backups',
+	'**/.env*',
+	'**/*.db*',
+	'**/*.sqlite*',
+	'**/*secret.key',
+	'**/*.bookward-restore-in-progress.json*',
 	'engine',
 	'docs',
 	'scripts',
@@ -378,6 +384,9 @@ const REQUIRED_DOCKERIGNORE_RULES = [
 ];
 
 const EXCLUDED_DOCKER_CONTEXT_PATHS = [
+	'backups',
+	'backups/bookward-20260101T000000Z-12345678.sqlite3',
+	'backups/bookward-20260101T000000Z-12345678.secret.key',
 	'engine',
 	'engine/afterword_engine/main.py',
 	'docs',
@@ -400,7 +409,20 @@ const EXCLUDED_DOCKER_CONTEXT_PATHS = [
 	'build',
 	'.env',
 	'.env.example',
+	'.env.test',
+	'src/.env.test',
 	'.git',
+	'afterword.db',
+	'afterword.db-wal',
+	'src/local.sqlite3-wal',
+	'src/local.sqlite3-shm',
+	'secret.key',
+	'auth_registry.secret.key',
+	'src/auth_registry.secret.key',
+	'src/profile.sqlite3.secret.key',
+	'.bookward-restore-in-progress.json',
+	'.bookward-restore-in-progress.json.key',
+	'src/.afterword.bookward-restore-in-progress.json.key',
 	'src/hooks.server.spec.ts',
 	'src/lib/docker-config.spec.ts',
 	'src/lib/unit.test.ts',
@@ -433,6 +455,7 @@ const KEPT_WEB_INPUTS = [
 	'src/hooks.server.ts',
 	'src/lib/server/theme-contrast.ts',
 	'src/routes/+page.svelte',
+	'src/routes/api/backups/+server.ts',
 ];
 
 const REQUIRED_BUILD_INPUTS = ['tsconfig.json', 'vite.config.ts', 'server.js', 'static', 'src'];
@@ -726,6 +749,15 @@ describe.skipIf(!hasDockerConfig)('root Docker web build configuration', () => {
 		);
 
 		const requiredTestExclusions: ReadonlyArray<[string, string]> = [
+			['backups', 'backups'],
+			['**/.env*', 'src/.env.test'],
+			['**/*.db*', 'afterword.db-wal'],
+			['**/*.sqlite*', 'src/local.sqlite3-wal'],
+			['**/*secret.key', 'src/auth_registry.secret.key'],
+			[
+				'**/*.bookward-restore-in-progress.json*',
+				'src/.afterword.bookward-restore-in-progress.json.key',
+			],
 			['**/*.spec.ts', 'src/hooks.server.spec.ts'],
 			['**/*.test.ts', 'src/lib/unit.test.ts'],
 			['**/*.spec.js', 'src/lib/unit.spec.js'],
@@ -832,6 +864,7 @@ describe.skipIf(!hasEngineDockerConfig)('engine Docker build configuration (./en
 			'dist',
 			'wheels',
 			'data',
+			'backups',
 			'scripts',
 			'.git',
 			'.gitignore',
@@ -839,7 +872,8 @@ describe.skipIf(!hasEngineDockerConfig)('engine Docker build configuration (./en
 			'**/.env*',
 			'**/*.db*',
 			'**/*.sqlite*',
-			'**/secret.key',
+			'**/*secret.key',
+			'**/*.bookward-restore-in-progress.json*',
 			'*.md',
 			'**/*.md',
 			'Dockerfile*',
@@ -862,13 +896,23 @@ describe.skipIf(!hasEngineDockerConfig)('engine Docker build configuration (./en
 			'afterword_engine/NOTES.md',
 			'.env',
 			'.env.local',
+			'.env.test',
 			'afterword_engine/.env',
+			'afterword_engine/.env.test',
 			'afterword.db',
 			'afterword.db-wal',
 			'afterword_engine/local.db',
 			'afterword_engine/auth.sqlite3',
+			'afterword_engine/auth.sqlite3-wal',
+			'afterword_engine/auth.sqlite3-shm',
 			'secret.key',
+			'auth_registry.secret.key',
 			'afterword_engine/secret.key',
+			'afterword_engine/auth_registry.secret.key',
+			'afterword_engine/profile.sqlite3.secret.key',
+			'.bookward-restore-in-progress.json',
+			'.bookward-restore-in-progress.json.key',
+			'afterword_engine/.afterword.bookward-restore-in-progress.json.key',
 			'.venv',
 			'afterword_engine/.venv',
 			'.pytest_cache',
@@ -885,6 +929,9 @@ describe.skipIf(!hasEngineDockerConfig)('engine Docker build configuration (./en
 			'dist',
 			'wheels',
 			'data',
+			'backups',
+			'backups/bookward-20260101T000000Z-12345678.sqlite3',
+			'backups/bookward-20260101T000000Z-12345678.secret.key',
 		];
 		for (const candidate of excludedPaths) {
 			expect(
@@ -897,6 +944,7 @@ describe.skipIf(!hasEngineDockerConfig)('engine Docker build configuration (./en
 			'pyproject.toml',
 			'uv.lock',
 			'afterword_engine',
+			'afterword_engine/backups.py',
 			'afterword_engine/main.py',
 			'afterword_engine/seed.json',
 			'afterword_engine/association_sources/openlibrary.py',
