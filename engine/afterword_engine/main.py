@@ -104,7 +104,7 @@ from .embeddings import (
     sanitize_embedding_error,
     verify_embedding_target_fence,
 )
-from .covers import canonical_book_source_url, fallback_cover_url, validate_google_books_api_key
+from .covers import canonical_book_source_url, fallback_cover_url, search_catalog_books, validate_google_books_api_key
 from . import ingestion
 from .ingestion import (
     ExistingReadReconciler,
@@ -167,7 +167,14 @@ from .jobs import (
     worker_loop,
 )
 from .password_hasher import is_disconnect_signaled
-from .scoring import cached_vectors, rebuild_all_embeddings, score_all, score_single_book
+from .scoring import (
+    MANUAL_CHECK_SOURCE_KIND,
+    annotate_catalog_matches_with_library_status,
+    cached_vectors,
+    rebuild_all_embeddings,
+    score_all,
+    score_single_book,
+)
 from .read_profile import ReadProfile, prepare_read_profile
 from .ranking import (
     normalize_explanation_items,
@@ -2112,7 +2119,9 @@ async def handle_job(kind: str):
                     succeeded_source_ids.append(int(source_id))
         if kind == "sync_due" and len(errors) == len(sources):
             updated_sources = await asyncio.to_thread(
-                rows, "SELECT * FROM sources WHERE is_default=0 ORDER BY id ASC"
+                rows,
+                "SELECT * FROM sources WHERE is_default=0 AND kind!=? ORDER BY id ASC",
+                (MANUAL_CHECK_SOURCE_KIND,),
             )
             return {
                 "collected": total,
@@ -2140,7 +2149,9 @@ async def handle_job(kind: str):
             else await run_fenced_write_stage(queue_digest_if_due)
         )
         updated_sources = await asyncio.to_thread(
-            rows, "SELECT * FROM sources WHERE is_default=0 ORDER BY id ASC"
+            rows,
+            "SELECT * FROM sources WHERE is_default=0 AND kind!=? ORDER BY id ASC",
+            (MANUAL_CHECK_SOURCE_KIND,),
         )
         metadata_job_id = post_audit["metadata_job_id"] or metadata_job_id_before
         quality_job_id = post_audit["quality_job_id"]
@@ -6623,7 +6634,8 @@ def overview_payload(
             sources_list = [
                 _serialize_source(item)
                 for item in connection.execute(
-                    "SELECT * FROM sources ORDER BY is_default DESC,name"
+                    "SELECT * FROM sources WHERE kind!=? ORDER BY is_default DESC,name",
+                    (MANUAL_CHECK_SOURCE_KIND,),
                 ).fetchall()
             ]
             settings_payload = safe_settings(
@@ -11629,7 +11641,10 @@ def _reject_inline_nyt_key(url: str):
 def list_sources():
     return [
         _serialize_source(source)
-        for source in rows("SELECT * FROM sources ORDER BY is_default DESC,name")
+        for source in rows(
+            "SELECT * FROM sources WHERE kind!=? ORDER BY is_default DESC,name",
+            (MANUAL_CHECK_SOURCE_KIND,),
+        )
     ]
 
 
@@ -11637,6 +11652,38 @@ class CheckBookIn(BaseModel):
     title: str = Field(default="", max_length=300)
     author: str = Field(default="", max_length=200)
     isbn: str = Field(default="", max_length=32)
+    isbn13: str = Field(default="", max_length=32)
+    isbn10: str = Field(default="", max_length=32)
+    description: str = Field(default="", max_length=5000)
+    cover_url: str = Field(default="", max_length=1000)
+    release_date: str | None = Field(default=None, max_length=32)
+    date_kind: str = Field(default="unknown", max_length=20)
+    genres: list[str] = Field(default_factory=list, max_length=20)
+    provider: str = Field(default="", max_length=40)
+    provider_id: str = Field(default="", max_length=200)
+    openlibrary_work_id: str = Field(default="", max_length=100)
+
+
+@app.get("/api/check-book/search")
+async def search_check_book(
+    q: str = Query(default="", max_length=300),
+    limit: int = Query(default=5, ge=1, le=5),
+):
+    cleaned_query = " ".join(q.split()).strip()
+    if not cleaned_query:
+        raise HTTPException(400, "Enter a book title, author, or ISBN to search.")
+    private = await asyncio.to_thread(private_settings)
+    google_books_api_key = str(private.get("association_google_books_api_key") or "").strip()
+    matches = await search_catalog_books(
+        cleaned_query,
+        limit=limit,
+        google_books_api_key=google_books_api_key,
+    )
+    annotated = await asyncio.to_thread(annotate_catalog_matches_with_library_status, matches)
+    return {
+        "query": cleaned_query,
+        "results": annotated,
+    }
 
 
 @app.post("/api/check-book")
@@ -11644,9 +11691,12 @@ async def check_book(payload: CheckBookIn):
     title = " ".join(payload.title.split()).strip()
     author = " ".join(payload.author.split()).strip()
     isbn = payload.isbn.strip()
-    if not title and not isbn:
+    isbn13 = payload.isbn13.strip()
+    isbn10 = payload.isbn10.strip()
+    has_isbn = bool(isbn or isbn13 or isbn10)
+    if not title and not has_isbn:
         raise HTTPException(400, "Enter a book title and author, or an ISBN.")
-    if title and not author and not isbn:
+    if title and not author and not has_isbn:
         raise HTTPException(
             400,
             "Enter an author alongside the title, or provide an ISBN instead.",
@@ -11655,6 +11705,14 @@ async def check_book(payload: CheckBookIn):
         title=title,
         author=author,
         isbn=isbn,
+        isbn13=isbn13,
+        isbn10=isbn10,
+        description=payload.description,
+        cover_url=payload.cover_url,
+        release_date=payload.release_date,
+        date_kind=payload.date_kind,
+        genres=payload.genres,
+        openlibrary_work_id=payload.openlibrary_work_id,
     )
 
 

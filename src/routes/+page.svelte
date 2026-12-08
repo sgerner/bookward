@@ -683,6 +683,7 @@
   let sourceEnabledOverrides = $state<Record<number, boolean>>({});
   let librarrUrlOverride = $state<string | null>(null);
   let librarrConnectedOverride = $state<boolean | null>(null);
+  let checkedBookStatusOverrides = $state<Record<number, string>>({});
   let librarrMediaTypeOverride = $state<MediaType | null>(null);
   let bookStatusOverrides = $state<Record<number, string>>({});
   const hasUncommittedBookStatusOverrides = $derived(
@@ -2794,6 +2795,13 @@
     commitOptions?: CommitDeltaOptions,
   ) {
     if (!updates.length) return;
+    const nextCheckedOverrides = { ...checkedBookStatusOverrides };
+    for (const update of updates) {
+      if (typeof update.id === "number" && typeof update.status === "string") {
+        nextCheckedOverrides[update.id] = update.status;
+      }
+    }
+    checkedBookStatusOverrides = nextCheckedOverrides;
     const snapshots = new Map<number, PageBook>();
     const sliceRunIds = commitOptions?.sliceRunIds ?? new Map();
     for (const [id, snap] of undoBookSnapshots.entries()) {
@@ -7639,6 +7647,10 @@
                 {isSourceScanning}
                 {announceActionError}
                 onSourceEditSuccess={handleSourceEditSuccess}
+                {librarrConnected}
+                candidateStatusOverrides={checkedBookStatusOverrides}
+                onOpenMarkRead={openMarkRead}
+                onOpenLibrarrSearch={openLibrarrSearch}
                 {motionDuration}
                 {motionDelay}
               />
