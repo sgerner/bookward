@@ -2193,6 +2193,22 @@ export function shouldResetReadingHistoryAfterAction(action: string, reloadedWor
   );
 }
 
+export function isOneTimeSourceCompleted(source: {
+  last_scanned_at?: string | null;
+  last_attempted_at?: string | null;
+  last_status?: string | null;
+}): boolean {
+  const lastStatus = String(source.last_status ?? "");
+  if (lastStatus.startsWith("deferred:")) return false;
+  return Boolean(
+    source.last_scanned_at ||
+      (source.last_attempted_at &&
+        (lastStatus === "empty:0" ||
+          lastStatus === "filtered:0" ||
+          lastStatus === "unverified:0")),
+  );
+}
+
 export function shouldReloadForSourceToggle<
   T extends { status: string; source_id?: number | null },
 >(params: {

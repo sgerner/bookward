@@ -138,6 +138,7 @@
     computeShortlistTotalCount,
     countDistinctStatusBooks,
     createUrlNavigationController,
+    isOneTimeSourceCompleted,
     normalizeHydratedSlices,
     readUrlViewState,
     reconcilePagedBooks,
@@ -3350,16 +3351,7 @@
     if (!source) return false;
     if (source.kind !== "web") return true;
     if (source.lifecycle !== "one_time") return false;
-    return (
-      Boolean(source.last_scanned_at) ||
-      Boolean(
-        source.last_attempted_at &&
-          (source.last_status === "empty:0" ||
-            source.last_status === "filtered:0" ||
-            source.last_status === "unverified:0" ||
-            source.last_status?.startsWith("deferred:")),
-      )
-    );
+    return isOneTimeSourceCompleted(source);
   }
 
   function trackActionJobs(
@@ -5134,16 +5126,7 @@
     if (!syncScanning) return false;
     if (source.kind !== "web" || !sourceEnabled(source)) return false;
     if (source.lifecycle !== "one_time") return true;
-    return (
-      !source.last_scanned_at &&
-      !(
-        source.last_attempted_at &&
-        (source.last_status === "empty:0" ||
-          source.last_status === "filtered:0" ||
-          source.last_status === "unverified:0" ||
-          source.last_status?.startsWith("deferred:"))
-      )
-    );
+    return !isOneTimeSourceCompleted(source);
   }
 
   function getBookRunId(bookId: number) {

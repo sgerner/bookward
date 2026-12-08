@@ -2700,3 +2700,169 @@ def test_reconcile_post_audit_sources_preserves_deferred_for_mixed_quarantines(d
     assert row("SELECT last_status FROM sources WHERE id=?", (mixed_source_id,))["last_status"] == "deferred:2"
     assert row("SELECT last_status FROM sources WHERE id=?", (unverified_source_id,))["last_status"] == "unverified:0"
 
+
+def test_reconcile_post_audit_sources_prefers_deferred_over_filtered_and_keeps_one_time_retries(
+    database, monkeypatch
+):
+    from afterword_engine import main
+    from afterword_engine.main import (
+        SOURCE_SYNC_ERROR_RETRY_SECONDS,
+        _one_time_source_completed,
+        _reconcile_post_audit_sources,
+        source_sync_due_sources,
+    )
+    from afterword_engine.quality import METADATA_NORMALIZATION_VERSION, QUALITY_VERSION
+
+    now = datetime.now(UTC)
+    now_iso = now.isoformat(timespec="microseconds")
+    stale_iso = (now - timedelta(seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS + 120)).isoformat(
+        timespec="microseconds"
+    )
+    sci_fi_filters = '{"include_genres": ["Science Fiction"], "exclude_genres": []}'
+
+    with transaction() as con:
+        con.execute("UPDATE sources SET enabled=0")
+        con.execute("DELETE FROM candidates")
+
+        # 1. Genre-filtered one_time source with 1 non-matching accepted book + 1 outage quarantine -> deferred:1
+        partial_outage_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,filters,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES('Filtered Partial Outage','https://feed.example.test/partial-outage.xml',1,'web','one_time',?,'ok:2',?,?)",
+            (sci_fi_filters, stale_iso, stale_iso),
+        ).lastrowid
+        non_matching_cid = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,genres,normalized_key) "
+            "VALUES('History Essay','Historian A',?,'new','[\"History\"]','history essay historian a')",
+            (partial_outage_id,),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version=?,audited_at=?,"
+            "metadata_version=?,metadata_checked_at=? WHERE candidate_id=?",
+            (QUALITY_VERSION, now_iso, METADATA_NORMALIZATION_VERSION, now_iso, non_matching_cid),
+        )
+        outage_cid = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,normalized_key) "
+            "VALUES('Orbit Unknown','Author B',?,'new','orbit unknown author b')",
+            (partial_outage_id,),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='quarantine',audit_version=?,audited_at=?,"
+            "flags_json='[\"catalog_provider_unavailable\"]' WHERE candidate_id=?",
+            (QUALITY_VERSION, now_iso, outage_cid),
+        )
+
+        # 2. Genre-filtered one_time source with 1 non-matching accepted book and 0 outage quarantines -> filtered:0
+        pure_filtered_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,filters,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES('Pure Filtered','https://feed.example.test/pure-filtered.xml',1,'web','one_time',?,'ok:1',?,?)",
+            (sci_fi_filters, stale_iso, stale_iso),
+        ).lastrowid
+        pure_filtered_cid = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,genres,normalized_key) "
+            "VALUES('Cookbook Notes','Chef C',?,'new','[\"Cooking\"]','cookbook notes chef c')",
+            (pure_filtered_id,),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version=?,audited_at=?,"
+            "metadata_version=?,metadata_checked_at=? WHERE candidate_id=?",
+            (QUALITY_VERSION, now_iso, METADATA_NORMALIZATION_VERSION, now_iso, pure_filtered_cid),
+        )
+
+        # 3. Previously stranded filtered:0 source holding 2 outage quarantines -> self-heals to deferred:2
+        stranded_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,filters,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES('Stranded Filtered','https://feed.example.test/stranded.xml',1,'web','one_time',?,'filtered:0',?,?)",
+            (sci_fi_filters, stale_iso, stale_iso),
+        ).lastrowid
+        stranded_accepted_cid = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,genres,normalized_key) "
+            "VALUES('Garden Almanac','Botanist D',?,'new','[\"Gardening\"]','garden almanac botanist d')",
+            (stranded_id,),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version=?,audited_at=?,"
+            "metadata_version=?,metadata_checked_at=? WHERE candidate_id=?",
+            (QUALITY_VERSION, now_iso, METADATA_NORMALIZATION_VERSION, now_iso, stranded_accepted_cid),
+        )
+        for idx in range(2):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,source_id,status,normalized_key) VALUES(?,?,?,?,?)",
+                (f"Stranded Outage {idx}", f"Writer {idx}", stranded_id, "new", f"stranded outage {idx} writer {idx}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='quarantine',audit_version=?,audited_at=?,"
+                "flags_json='[\"catalog_provider_unavailable\"]' WHERE candidate_id=?",
+                (QUALITY_VERSION, now_iso, cid),
+            )
+
+        # 4. Genre-filtered source with eligible_count > 0 and outage quarantine -> keeps ok:* precedence
+        eligible_with_outage_id = con.execute(
+            "INSERT INTO sources(name,url,enabled,kind,lifecycle,filters,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES('Eligible With Outage','https://feed.example.test/eligible.xml',1,'web','one_time',?,'ok:1',?,?)",
+            (sci_fi_filters, stale_iso, stale_iso),
+        ).lastrowid
+        matching_cid = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,genres,normalized_key) "
+            "VALUES('Deep Star','SciFi Author E',?,'new','[\"Science Fiction\"]','deep star scifi author e')",
+            (eligible_with_outage_id,),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',audit_version=?,audited_at=?,"
+            "metadata_version=?,metadata_checked_at=? WHERE candidate_id=?",
+            (QUALITY_VERSION, now_iso, METADATA_NORMALIZATION_VERSION, now_iso, matching_cid),
+        )
+        eligible_outage_cid = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,normalized_key) "
+            "VALUES('Pending Nebula','SciFi Author F',?,'new','pending nebula scifi author f')",
+            (eligible_with_outage_id,),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='quarantine',audit_version=?,audited_at=?,"
+            "flags_json='[\"catalog_provider_unavailable\"]' WHERE candidate_id=?",
+            (QUALITY_VERSION, now_iso, eligible_outage_cid),
+        )
+
+    changed = _reconcile_post_audit_sources()
+    changed_by_id = {item["id"]: item["last_status"] for item in changed}
+    assert changed_by_id == {
+        partial_outage_id: "deferred:1",
+        pure_filtered_id: "filtered:0",
+        stranded_id: "deferred:2",
+    }
+
+    partial_row = row("SELECT * FROM sources WHERE id=?", (partial_outage_id,))
+    pure_filtered_row = row("SELECT * FROM sources WHERE id=?", (pure_filtered_id,))
+    stranded_row = row("SELECT * FROM sources WHERE id=?", (stranded_id,))
+    eligible_row = row("SELECT * FROM sources WHERE id=?", (eligible_with_outage_id,))
+
+    assert partial_row["last_status"] == "deferred:1"
+    assert pure_filtered_row["last_status"] == "filtered:0"
+    assert stranded_row["last_status"] == "deferred:2"
+    assert eligible_row["last_status"] == "ok:1"
+
+    assert _one_time_source_completed(partial_row) is False
+    assert _one_time_source_completed(pure_filtered_row) is True
+    assert _one_time_source_completed(stranded_row) is False
+    assert _one_time_source_completed(eligible_row) is True
+
+    due_ids = [item["id"] for item in source_sync_due_sources(now=now)]
+    assert partial_outage_id in due_ids
+    assert stranded_id in due_ids
+    assert pure_filtered_id not in due_ids
+    assert eligible_with_outage_id not in due_ids
+
+    scanned_ids: list[int] = []
+
+    async def fake_scan_source(source):
+        scanned_ids.append(int(source["id"]))
+        return 0
+
+    async def fake_audit_candidates(*args, **kwargs):
+        return {"audited": 0, "accepted": 0, "quarantined": 0, "remaining": 0}
+
+    monkeypatch.setattr(main, "scan_source", fake_scan_source)
+    monkeypatch.setattr(main, "audit_candidates", fake_audit_candidates)
+    asyncio.run(handle_job("sync"))
+    assert scanned_ids == [partial_outage_id, stranded_id]
+
+
