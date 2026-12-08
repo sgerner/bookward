@@ -12,6 +12,7 @@ import {
   formatHistoryDate,
   formatLocalIsoDate,
   isReadDateSaveDisabled,
+  parseCalendarDateParts,
   parseOptionalReadAtInput,
   parsePartialCalendarDate,
   parseReadAtUpdatePayload,
@@ -615,5 +616,297 @@ describe("reading-history-dates", () => {
         read_at: "2026-09-15",
       }),
     ]);
+  });
+
+  it("validates calendar date bounds, leap years, and sub-100 years in parseCalendarDateParts", () => {
+    expect(parseCalendarDateParts("2024-02-29")).toEqual({
+      year: 2024,
+      month: 2,
+      day: 29,
+      iso: "2024-02-29",
+    });
+    expect(parseCalendarDateParts("2000-02-29")).toEqual({
+      year: 2000,
+      month: 2,
+      day: 29,
+      iso: "2000-02-29",
+    });
+    expect(parseCalendarDateParts("0100-01-01")).toEqual({
+      year: 100,
+      month: 1,
+      day: 1,
+      iso: "0100-01-01",
+    });
+    for (const invalid of [
+      "0099-12-31",
+      "0000-01-01",
+      "1900-02-29",
+      "2025-02-29",
+      "2024-04-31",
+      "2024-00-10",
+      "2024-13-01",
+      "2024-05-00",
+      "2024/05/01",
+      "2024-5-01",
+      "abcd-01-01",
+      "2024-01-01T00:00:00Z",
+    ]) {
+      expect(parseCalendarDateParts(invalid)).toBeNull();
+    }
+  });
+
+  it("matches compareRecentReadsOrder in deriveRecentReads across partial dates, timestamps, undated rows, overrides, and limit bounds", () => {
+    type ServerItem = {
+      id: number;
+      title: string;
+      author: string;
+      rating: number | null;
+      read_at: string | null;
+      source?: string;
+      created_at?: string;
+      extra_tag?: string;
+    };
+    const serverHistory: ServerItem[] = [
+      {
+        id: 101,
+        title: "Server Only Dated",
+        author: "A",
+        rating: 4,
+        read_at: "2025-06-01",
+        source: "manual",
+        created_at: "2025-06-01 00:00:00",
+        extra_tag: "keep-server-only",
+      },
+      {
+        id: 102,
+        title: "Merged With Loaded",
+        author: "B",
+        rating: 3,
+        read_at: "2024-01-01",
+        source: "goodreads_csv",
+        created_at: "2024-01-01 00:00:00",
+        extra_tag: "keep-merged",
+      },
+    ];
+    const loadedHistory = [
+      {
+        id: 102,
+        title: "Merged With Loaded",
+        author: "B",
+        rating: 4.5 as number | null,
+        read_at: "2025/06/01" as string | null,
+        source: "manual",
+        created_at: "2025-06-02 00:00:00",
+      },
+      {
+        id: 103,
+        title: "Partial Month Slash",
+        author: "C",
+        rating: null as number | null,
+        read_at: "2025/06" as string | null,
+        source: "manual",
+        created_at: "2025-05-01 00:00:00",
+      },
+      {
+        id: 104,
+        title: "Partial Year",
+        author: "D",
+        rating: 5 as number | null,
+        read_at: "2025" as string | null,
+        source: "manual",
+        created_at: "2025-01-01 00:00:00",
+      },
+      {
+        id: 105,
+        title: "Exact Timestamp Tie",
+        author: "E",
+        rating: 2 as number | null,
+        read_at: "2025-06-01T00:00:00Z" as string | null,
+        source: "manual",
+        created_at: "2025-06-01 00:00:00",
+      },
+      {
+        id: 106,
+        title: "Naive Timestamp",
+        author: "F",
+        rating: 4 as number | null,
+        read_at: "2025-06-01 00:00:00" as string | null,
+        source: "manual",
+        created_at: "2025-06-01 00:00:00",
+      },
+      {
+        id: 107,
+        title: "Undated Newer",
+        author: "G",
+        rating: 3 as number | null,
+        read_at: null as string | null,
+        source: "manual_history",
+        created_at: "2026-02-01 10:00:00",
+      },
+      {
+        id: 108,
+        title: "Undated Same Created Higher Id",
+        author: "H",
+        rating: 3 as number | null,
+        read_at: "   " as string | null,
+        source: "manual_history",
+        created_at: "2026-02-01 10:00:00",
+      },
+      {
+        id: 109,
+        title: "Promoted By Override",
+        author: "I",
+        rating: 1 as number | null,
+        read_at: "2020-01-01" as string | null,
+        source: "goodreads_csv",
+        created_at: "2020-01-01 00:00:00",
+      },
+      {
+        id: 110,
+        title: "Cleared By Override",
+        author: "J",
+        rating: 5 as number | null,
+        read_at: "2026-10-01" as string | null,
+        source: "manual",
+        created_at: "2026-01-01 00:00:00",
+      },
+    ];
+
+    const dateOverrides = {
+      109: { read_at: "2026-09-15", source: "manual" },
+      110: { read_at: null, source: "manual_history" },
+    };
+    const ratingOverrides = {
+      102: 5,
+      109: 4.25,
+    };
+
+    // Build expected full reference order using compareRecentReadsOrder.
+    const expectedAll = deriveRecentReads(
+      serverHistory,
+      loadedHistory,
+      dateOverrides,
+      ratingOverrides,
+      100,
+    );
+    const sortedExpected = [...expectedAll].sort(compareRecentReadsOrder);
+    expect(expectedAll.map((item) => item.id)).toEqual(
+      sortedExpected.map((item) => item.id),
+    );
+    expect(expectedAll.find((item) => item.id === 101)?.extra_tag).toBe(
+      "keep-server-only",
+    );
+    expect(expectedAll.find((item) => item.id === 102)).toMatchObject({
+      extra_tag: "keep-merged",
+      rating: 5,
+      read_at: "2025/06/01",
+    });
+    expect(expectedAll[0]).toMatchObject({
+      id: 109,
+      read_at: "2026-09-15",
+      rating: 4.25,
+      source: "manual",
+    });
+
+    for (const limit of [1, 3, 5, 8, 12]) {
+      const top = deriveRecentReads(
+        serverHistory,
+        loadedHistory,
+        dateOverrides,
+        ratingOverrides,
+        limit,
+      );
+      expect(top).toEqual(sortedExpected.slice(0, limit));
+    }
+
+    expect(
+      deriveRecentReads(serverHistory, loadedHistory, dateOverrides, ratingOverrides, 0),
+    ).toEqual([]);
+    expect(
+      deriveRecentReads(serverHistory, loadedHistory, dateOverrides, ratingOverrides, -4),
+    ).toEqual([]);
+    expect(
+      deriveRecentReads(serverHistory, loadedHistory, dateOverrides, ratingOverrides, Number.NaN),
+    ).toEqual([]);
+    expect(
+      deriveRecentReads(serverHistory, [], {}, {}, 0),
+    ).toEqual([]);
+    expect(
+      deriveRecentReads(serverHistory, [], {}, {}, -1),
+    ).toEqual([]);
+    expect(
+      deriveRecentReads(serverHistory, loadedHistory, dateOverrides, ratingOverrides, Number.POSITIVE_INFINITY),
+    ).toEqual(sortedExpected);
+  });
+
+  it("skips state emissions in date controller reconcileServerHistory when no entries are removed", async () => {
+    let resolveFirst!: (saved: { read_at: string | null; source?: string }) => void;
+    let resolveSecond!: (saved: { read_at: string | null; source?: string }) => void;
+    let call = 0;
+    const onStateChange = vi.fn();
+
+    const controller = createReadingHistoryDateController({
+      saveDate: vi.fn(
+        () =>
+          new Promise<{ read_at: string | null; source?: string }>((resolve) => {
+            call += 1;
+            if (call === 1) resolveFirst = resolve;
+            else resolveSecond = resolve;
+          }),
+      ),
+      onStateChange,
+      doc: null,
+    });
+
+    // Empty reconcile is a no-op and preserves state object identity.
+    const initialState = controller.getState();
+    controller.reconcileServerHistory();
+    expect(onStateChange).not.toHaveBeenCalled();
+    expect(controller.getState().overrides).toBe(initialState.overrides);
+    expect(controller.getState().committed).toBe(initialState.committed);
+
+    const p1 = controller.update(
+      { id: 10, title: "Book 10", read_at: "2026-01-01", source: "manual" },
+      "2026-02-01",
+    );
+    const p2 = controller.update(
+      { id: 20, title: "Book 20", read_at: "2026-01-02", source: "manual" },
+      "2026-02-02",
+    );
+
+    // Both entries are pending, so reconcileServerHistory removes nothing and does not emit.
+    onStateChange.mockClear();
+    const pendingState = controller.getState();
+    controller.reconcileServerHistory();
+    expect(onStateChange).not.toHaveBeenCalled();
+    expect(controller.getState().overrides).toBe(pendingState.overrides);
+
+    // Settle item 10 while item 20 remains pending -> reconcile prunes only item 10 and emits once.
+    resolveFirst({ read_at: "2026-02-01", source: "manual" });
+    await p1;
+    onStateChange.mockClear();
+    controller.reconcileServerHistory();
+    expect(onStateChange).toHaveBeenCalledTimes(1);
+    expect(controller.getState().overrides).toEqual({
+      20: { read_at: "2026-02-02", source: "manual" },
+    });
+
+    // Reconciling again while only item 20 is pending emits nothing.
+    onStateChange.mockClear();
+    controller.reconcileServerHistory();
+    expect(onStateChange).not.toHaveBeenCalled();
+
+    // Settle item 20 -> reconcile clears remaining entries and emits once, then stays silent.
+    resolveSecond({ read_at: "2026-02-02", source: "manual" });
+    await p2;
+    onStateChange.mockClear();
+    controller.reconcileServerHistory();
+    expect(onStateChange).toHaveBeenCalledTimes(1);
+    expect(controller.getState().overrides).toEqual({});
+    expect(controller.getState().committed).toEqual({});
+
+    onStateChange.mockClear();
+    controller.reconcileServerHistory();
+    expect(onStateChange).not.toHaveBeenCalled();
   });
 });
