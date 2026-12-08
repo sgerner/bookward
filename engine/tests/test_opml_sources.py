@@ -2096,3 +2096,17 @@ def test_bulk_toggle_sources_recomputes_provenance_excludes_demo_and_queues_sing
         )
         assert demo_only.status_code == 400
 
+        # The id cap is generous enough for "all visible sources" selections.
+        many = client.put(
+            "/api/sources/bulk-toggle",
+            headers=headers,
+            json={"source_ids": list(range(10_000, 10_600)) + [s1], "enabled": True},
+        )
+        assert many.status_code != 422, many.text
+        too_many = client.put(
+            "/api/sources/bulk-toggle",
+            headers=headers,
+            json={"source_ids": list(range(1, 10_002)), "enabled": True},
+        )
+        assert too_many.status_code == 422
+

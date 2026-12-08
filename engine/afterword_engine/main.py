@@ -3706,8 +3706,11 @@ class SourceScheduleIn(BaseModel):
     interval_hours: int = Field(ge=SOURCE_SYNC_MIN_HOURS, le=SOURCE_SYNC_MAX_HOURS)
 
 
+BULK_SOURCE_TOGGLE_MAX_IDS = 10000  # keep in sync with src/routes/+page.server.ts
+
+
 class SourceBulkToggleIn(BaseModel):
-    source_ids: list[int] = Field(min_length=1, max_length=500)
+    source_ids: list[int] = Field(min_length=1, max_length=BULK_SOURCE_TOGGLE_MAX_IDS)
     enabled: bool
 
 

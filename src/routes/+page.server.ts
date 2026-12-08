@@ -707,6 +707,9 @@ const idSchema = z.coerce.number().int().positive();
 const urlSchema = z.url();
 const fail = <T extends { message: string }>(statusCode: number, data: T) =>
   kitFail(statusCode, { ...data, error: true as const });
+// Keep in sync with BULK_SOURCE_TOGGLE_MAX_IDS in engine/afterword_engine/main.py.
+const BULK_SOURCE_TOGGLE_MAX_IDS = 10000;
+
 const normalizeQueuedJobId = (value: unknown): string | null => {
   if (typeof value === "string") {
     const trimmed = value.trim();
@@ -2626,6 +2629,11 @@ export const actions: Actions = {
     }
     if (sourceIds.length === 0) {
       return fail(400, { message: "Select at least one custom source." });
+    }
+    if (sourceIds.length > BULK_SOURCE_TOGGLE_MAX_IDS) {
+      return fail(400, {
+        message: `Select at most ${BULK_SOURCE_TOGGLE_MAX_IDS} sources at a time.`,
+      });
     }
 
     try {
