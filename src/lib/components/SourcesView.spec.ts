@@ -175,28 +175,109 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
     expect(body).not.toContain("Select feed");
   });
 
-  it("renders Check a book form guidance requiring author without ISBN and library status badge with rating", () => {
-    const { body } = renderSourcesView({
-      message: "Dune: Mixed fit (48%).",
-      bookCheck: {
-        title: "Dune",
-        author: "Frank Herbert",
-        description: "Set on Arrakis.",
-        cover_url: "",
-        genres: ["science fiction"],
-        score: 48.0,
-        verdict: "Mixed fit",
-        explanation: ["Shares science fiction themes with your read history."],
-        has_reads: true,
-        library_status: "read",
-        library_rating: 5,
+  it("renders Check a book catalog search picker and enriched candidate detail panel with actions", () => {
+    const { body } = render(SourcesView, {
+      props: {
+        data: createReaderData([sampleSource]),
+        sources: [sampleSource],
+        profile: { ...baseProfile, librar_connected: 1 },
+        formState: {
+          message: "Dune: Mixed fit (48%).",
+          bookSearch: {
+            query: "Dune",
+            results: [
+              {
+                title: "Dune",
+                author: "Frank Herbert",
+                description: "Set on the desert planet Arrakis.",
+                cover_url: "https://covers.openlibrary.org/b/id/123456-M.jpg",
+                genres: ["science fiction", "space opera"],
+                release_date: "1965-01-01",
+                date_kind: "year",
+                publish_year: 1965,
+                isbn13: "9780441172719",
+                isbn10: "0441172717",
+                provider: "openlibrary",
+                provider_id: "/works/OL893415W",
+                library_status: "read",
+                library_rating: 5,
+                candidate_id: 42,
+              },
+              {
+                title: "Dune Messiah",
+                author: "Frank Herbert",
+                description: "Twelve years after Paul Atreides became Emperor.",
+                cover_url: "",
+                genres: ["science fiction"],
+                release_date: "1969-01-01",
+                date_kind: "year",
+                publish_year: 1969,
+                isbn13: "9780593098233",
+                isbn10: "",
+                provider: "openlibrary",
+                provider_id: "/works/OL893416W",
+                library_status: "saved",
+                library_rating: null,
+                candidate_id: 43,
+              },
+            ],
+          },
+          bookCheck: {
+            candidate_id: 42,
+            candidate_status: "checked",
+            title: "Dune",
+            author: "Frank Herbert",
+            description: "Set on the desert planet Arrakis.",
+            cover_url: "https://covers.openlibrary.org/b/id/123456-M.jpg",
+            genres: ["science fiction", "space opera"],
+            release_date: "1965-01-01",
+            date_kind: "year",
+            isbn13: "9780441172719",
+            isbn10: "0441172717",
+            score: 48.0,
+            verdict: "Mixed fit",
+            explanation: ["Shares science fiction themes with your read history."],
+            has_reads: true,
+            library_status: "read",
+            library_rating: 5,
+          },
+        },
+        activeView: "sources",
+        defaultSourceEnabled: true,
+        activeSourceCount: 1,
+        sourceEnabled: (source) => source.enabled === 1,
+        optimisticDefaultToggle: () => ({ commit: () => {}, rollback: () => {} }),
+        optimisticSourceToggle: () => ({ commit: () => {}, rollback: () => {} }),
+        setPending: () => () => {},
+        withPending: () => {},
+        isPending: () => false,
+        announceActionError: () => {},
+        onSourceEditSuccess: () => {},
+        librarrConnected: true,
+        onOpenMarkRead: () => {},
+        onOpenLibrarrSearch: () => {},
+        motionDuration: () => 0,
+        motionDelay: () => 0,
       },
     });
 
-    expect(body).toContain("Enter both a title and author, or enter an ISBN alone.");
-    expect(body).toContain("Author (required without ISBN)");
+    expect(body).toContain('action="?/searchBook"');
+    expect(body).toContain("Title, author, or ISBN");
+    expect(body).toContain("Search catalog");
+    expect(body).toContain("Catalog matches (2)");
+    expect(body).toContain("1965");
     expect(body).toContain('data-library-status="read"');
     expect(body).toContain("Already read · 5/5");
+    expect(body).toContain('data-library-status="saved"');
+    expect(body).toContain("Saved to shortlist");
+    expect(body).toContain('data-book-check-detail="42"');
+    expect(body).toContain("Set on the desert planet Arrakis.");
+    expect(body).toContain("space opera");
+    expect(body).toContain('action="?/decide"');
+    expect(body).toContain('data-check-action="shortlist"');
+    expect(body).toContain('data-check-action="mark-read"');
+    expect(body).toContain('data-check-action="librarr"');
+    expect(body).toContain("Request in Librarr");
   });
 
   it("renders library status badges for shelved, shortlisted, and dismissed books", () => {
@@ -212,6 +293,8 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
     for (const [status, expectedLabel] of cases) {
       const { body } = renderSourcesView({
         bookCheck: {
+          candidate_id: 99,
+          candidate_status: status === "saved" || status === "imported" || status === "rejected" ? status : "checked",
           title: "Piranesi",
           author: "Susanna Clarke",
           description: "",

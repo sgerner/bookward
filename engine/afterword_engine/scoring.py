@@ -15,6 +15,7 @@ from .database import (
     connect,
     fenced_async,
     rows,
+    transaction,
     verify_connection_restore_fence,
     verify_restore_fence,
 )
@@ -35,7 +36,9 @@ from .identity import (
     ReadIdentityIndex,
     book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
+    normalize_key,
 )
+from .isbn import isbn_parts
 from .jobs import (
     fenced_write_transaction,
     run_fenced_write_stage,
@@ -1571,32 +1574,18 @@ def _fit_verdict(score: float, has_reads: bool) -> str:
     return "Weak fit"
 
 
-def _resolve_single_book_library_status(
-    item: dict,
-    reads: list[dict],
-) -> tuple[str | None, float | None, dict | None]:
-    """Check local library tables and return (library_status, library_rating, matched_row)."""
+MANUAL_CHECK_SOURCE_URL = "manual-check://"
+MANUAL_CHECK_SOURCE_KIND = "manual_check"
+MANUAL_CHECK_SOURCE_NAME = "Manual check"
+DORMANT_CHECK_STATUS = "checked"
+
+
+def _load_library_status_context(reads: list[dict]) -> dict[str, object]:
     from .event_reversals import (
         active_rejected_candidate_sql,
         event_not_undone_feedback_sql,
         feedback_active_sql,
     )
-
-    if reads:
-        read_index = ReadIdentityIndex.from_reads(reads)
-        if read_index.matches(item):
-            matched_reads = [
-                read_row
-                for read_row in reads
-                if ReadIdentityIndex.from_reads([read_row]).matches(item)
-            ]
-            chosen_read = next(
-                (r for r in reversed(matched_reads) if r.get("rating") is not None),
-                matched_reads[-1] if matched_reads else None,
-            )
-            rating_val = chosen_read.get("rating") if chosen_read else None
-            rating = float(rating_val) if rating_val is not None else None
-            return "read", rating, chosen_read
 
     with connect() as con:
         shelf_rows = [
@@ -1633,56 +1622,260 @@ def _resolve_single_book_library_status(
             ).fetchall()
         ]
 
-    matched_shelves = (
-        AsymmetricIdentityLookup.from_rows(shelf_rows).matching_rows(item)
-        if shelf_rows
-        else []
-    )
-    if not matched_shelves and shelf_rows:
-        shelf_read_index = ReadIdentityIndex.from_reads(shelf_rows)
-        if shelf_read_index.matches(item):
-            matched_shelves = [
-                srow
-                for srow in shelf_rows
-                if ReadIdentityIndex.from_reads([srow]).matches(item)
-            ]
+    return {
+        "reads": reads,
+        "read_index": ReadIdentityIndex.from_reads(reads) if reads else None,
+        "shelf_rows": shelf_rows,
+        "shelf_lookup": AsymmetricIdentityLookup.from_rows(shelf_rows) if shelf_rows else None,
+        "shelf_read_index": ReadIdentityIndex.from_reads(shelf_rows) if shelf_rows else None,
+        "candidate_rows": candidate_rows,
+        "candidate_lookup": AsymmetricIdentityLookup.from_rows(candidate_rows) if candidate_rows else None,
+        "candidate_read_index": ReadIdentityIndex.from_reads(candidate_rows) if candidate_rows else None,
+    }
+
+
+def _resolve_library_status_from_context(
+    item: dict,
+    ctx: dict[str, object],
+) -> tuple[str | None, float | None, dict | None, int | None]:
+    """Resolve (library_status, library_rating, matched_row, matched_candidate_id) using preloaded context."""
+    reads = ctx["reads"]
+    read_index = ctx["read_index"]
+    candidate_rows = ctx["candidate_rows"]
+    candidate_lookup = ctx["candidate_lookup"]
+    candidate_read_index = ctx["candidate_read_index"]
 
     matched_candidates = (
-        AsymmetricIdentityLookup.from_rows(candidate_rows).matching_rows(item)
-        if candidate_rows
+        candidate_lookup.matching_rows(item)
+        if candidate_lookup is not None
         else []
     )
-    if not matched_candidates and candidate_rows:
-        cand_read_index = ReadIdentityIndex.from_reads(candidate_rows)
-        if cand_read_index.matches(item):
-            matched_candidates = [
-                crow
-                for crow in candidate_rows
-                if ReadIdentityIndex.from_reads([crow]).matches(item)
-            ]
-
-    shelf_by_name: dict[str, dict] = {}
-    for srow in matched_shelves:
-        if isinstance(srow, dict):
-            shelf_by_name.setdefault(str(srow.get("shelf") or ""), srow)
+    if not matched_candidates and candidate_read_index is not None and candidate_read_index.matches(item):
+        matched_candidates = [
+            crow
+            for crow in candidate_rows  # type: ignore[union-attr]
+            if ReadIdentityIndex.from_reads([crow]).matches(item)
+        ]
 
     cand_by_status: dict[str, dict] = {}
     for crow in matched_candidates:
         if isinstance(crow, dict):
             cand_by_status.setdefault(str(crow.get("status") or ""), crow)
 
+    matched_candidate_id: int | None = None
+    for status_name in ("imported", "saved", "maybe_later", "rejected"):
+        if status_name in cand_by_status:
+            matched_candidate_id = int(cand_by_status[status_name]["id"])
+            break
+
+    if read_index is not None and read_index.matches(item):
+        matched_reads = [
+            read_row
+            for read_row in reads  # type: ignore[union-attr]
+            if ReadIdentityIndex.from_reads([read_row]).matches(item)
+        ]
+        chosen_read = next(
+            (r for r in reversed(matched_reads) if r.get("rating") is not None),
+            matched_reads[-1] if matched_reads else None,
+        )
+        rating_val = chosen_read.get("rating") if chosen_read else None
+        rating = float(rating_val) if rating_val is not None else None
+        return "read", rating, chosen_read, matched_candidate_id
+
+    shelf_rows = ctx["shelf_rows"]
+    shelf_lookup = ctx["shelf_lookup"]
+    shelf_read_index = ctx["shelf_read_index"]
+
+    matched_shelves = (
+        shelf_lookup.matching_rows(item)
+        if shelf_lookup is not None
+        else []
+    )
+    if not matched_shelves and shelf_read_index is not None and shelf_read_index.matches(item):
+        matched_shelves = [
+            srow
+            for srow in shelf_rows  # type: ignore[union-attr]
+            if ReadIdentityIndex.from_reads([srow]).matches(item)
+        ]
+
+    shelf_by_name: dict[str, dict] = {}
+    for srow in matched_shelves:
+        if isinstance(srow, dict):
+            shelf_by_name.setdefault(str(srow.get("shelf") or ""), srow)
+
     for status_name in ("currently-reading", "did-not-finish"):
         if status_name in shelf_by_name:
-            return status_name, None, shelf_by_name[status_name]
+            return status_name, None, shelf_by_name[status_name], matched_candidate_id
     for status_name in ("imported", "saved"):
         if status_name in cand_by_status:
-            return status_name, None, cand_by_status[status_name]
+            return status_name, None, cand_by_status[status_name], int(cand_by_status[status_name]["id"])
     if "to-read" in shelf_by_name:
-        return "to-read", None, shelf_by_name["to-read"]
+        return "to-read", None, shelf_by_name["to-read"], matched_candidate_id
     for status_name in ("maybe_later", "rejected"):
         if status_name in cand_by_status:
-            return status_name, None, cand_by_status[status_name]
-    return None, None, None
+            return status_name, None, cand_by_status[status_name], int(cand_by_status[status_name]["id"])
+    return None, None, None, matched_candidate_id
+
+
+def _resolve_single_book_library_status(
+    item: dict,
+    reads: list[dict],
+) -> tuple[str | None, float | None, dict | None, int | None]:
+    """Check local library tables and return (library_status, library_rating, matched_row, matched_candidate_id)."""
+    ctx = _load_library_status_context(reads)
+    return _resolve_library_status_from_context(item, ctx)
+
+
+def annotate_catalog_matches_with_library_status(matches: list[dict]) -> list[dict]:
+    """Annotate catalog search matches with live library_status, library_rating, and candidate_id."""
+    if not matches:
+        return []
+    reads = rows("SELECT * FROM reads")
+    ctx = _load_library_status_context(reads)
+    annotated: list[dict] = []
+    for match in matches:
+        entry = dict(match)
+        probe = {
+            "id": -1,
+            "title": str(entry.get("title") or ""),
+            "author": str(entry.get("author") or "Unknown author"),
+            "isbn": str(entry.get("isbn13") or entry.get("isbn10") or ""),
+            "isbn13": str(entry.get("isbn13") or ""),
+            "isbn10": str(entry.get("isbn10") or ""),
+            "openlibrary_work_id": str(entry.get("openlibrary_work_id") or ""),
+            "source_url": "",
+            "genres": list(entry.get("genres") or []),
+        }
+        status, rating, _matched_row, matched_candidate_id = _resolve_library_status_from_context(
+            probe, ctx
+        )
+        entry["library_status"] = status
+        entry["library_rating"] = rating
+        entry["candidate_id"] = matched_candidate_id
+        annotated.append(entry)
+    return annotated
+
+
+def _ensure_manual_check_source(con) -> int:
+    existing = con.execute(
+        "SELECT id FROM sources WHERE url=? OR kind=? ORDER BY id LIMIT 1",
+        (MANUAL_CHECK_SOURCE_URL, MANUAL_CHECK_SOURCE_KIND),
+    ).fetchone()
+    if existing:
+        return int(existing["id"])
+    cursor = con.execute(
+        "INSERT INTO sources(name, url, kind, enabled, is_default, weight, lifecycle, filters) "
+        "VALUES(?, ?, ?, 0, 0, 1.0, 'one_time', '{}')",
+        (MANUAL_CHECK_SOURCE_NAME, MANUAL_CHECK_SOURCE_URL, MANUAL_CHECK_SOURCE_KIND),
+    )
+    return int(cursor.lastrowid)
+
+
+def _upsert_checked_candidate(
+    item: dict,
+    *,
+    score_value: float,
+    explanation: list[str],
+    matched_candidate_id: int | None = None,
+) -> tuple[int, str]:
+    final_title = str(item.get("title") or item.get("isbn13") or item.get("isbn10") or item.get("isbn") or "").strip()
+    final_author = str(item.get("author") or "Unknown author").strip() or "Unknown author"
+    key = normalize_key(final_title, final_author)
+    genres_list = item.get("genres") if isinstance(item.get("genres"), list) else []
+    genres_json = json.dumps(genres_list)
+    explanation_json = json.dumps(explanation)
+    description = str(item.get("description") or "").strip()
+    cover_url = str(item.get("cover_url") or "").strip()
+    release_date = str(item.get("release_date") or "").strip() or None
+    date_kind = str(item.get("date_kind") or "unknown").strip() or "unknown"
+    isbn13 = str(item.get("isbn13") or "").strip()
+    isbn10 = str(item.get("isbn10") or "").strip()
+
+    with transaction() as con:
+        existing = None
+        if matched_candidate_id is not None:
+            existing = con.execute(
+                "SELECT id, status, description, cover_url, release_date, date_kind, genres, isbn13, isbn10, score "
+                "FROM candidates WHERE id=?",
+                (matched_candidate_id,),
+            ).fetchone()
+        if existing is None:
+            existing = con.execute(
+                "SELECT id, status, description, cover_url, release_date, date_kind, genres, isbn13, isbn10, score "
+                "FROM candidates WHERE normalized_key=?",
+                (key,),
+            ).fetchone()
+
+        if existing is not None:
+            cid = int(existing["id"])
+            current_status = str(existing["status"])
+            should_update_score = (
+                current_status == DORMANT_CHECK_STATUS
+                or float(existing["score"] or 0.0) == 0.0
+            )
+            con.execute(
+                """UPDATE candidates SET
+                description=CASE WHEN length(trim(description))=0 AND length(?)>0 THEN ? ELSE description END,
+                cover_url=CASE WHEN length(trim(cover_url))=0 AND length(?)>0 THEN ? ELSE cover_url END,
+                release_date=CASE WHEN (release_date IS NULL OR length(trim(release_date))=0) AND ? IS NOT NULL THEN ? ELSE release_date END,
+                date_kind=CASE WHEN (date_kind IS NULL OR date_kind='' OR date_kind='unknown') AND ?!='unknown' THEN ? ELSE date_kind END,
+                genres=CASE WHEN (genres IS NULL OR genres='' OR genres='[]') AND ?!='' AND ?!='[]' THEN ? ELSE genres END,
+                isbn13=CASE WHEN length(trim(isbn13))=0 AND length(?)>0 THEN ? ELSE isbn13 END,
+                isbn10=CASE WHEN length(trim(isbn10))=0 AND length(?)>0 THEN ? ELSE isbn10 END,
+                score=CASE WHEN ?=1 THEN ? ELSE score END,
+                explanation=CASE WHEN ?=1 THEN ? ELSE explanation END,
+                updated_at=CURRENT_TIMESTAMP
+                WHERE id=?""",
+                (
+                    description,
+                    description,
+                    cover_url,
+                    cover_url,
+                    release_date,
+                    release_date,
+                    date_kind,
+                    date_kind,
+                    genres_json,
+                    genres_json,
+                    genres_json,
+                    isbn13,
+                    isbn13,
+                    isbn10,
+                    isbn10,
+                    int(should_update_score),
+                    score_value,
+                    int(should_update_score),
+                    explanation_json,
+                    cid,
+                ),
+            )
+            return cid, current_status
+
+        source_id = _ensure_manual_check_source(con)
+        cursor = con.execute(
+            """INSERT INTO candidates(
+                title, author, description, cover_url, source_url, source_id,
+                release_date, date_kind, genres, isbn13, isbn10,
+                score, explanation, status, normalized_key
+            ) VALUES(?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                final_title,
+                final_author,
+                description,
+                cover_url,
+                source_id,
+                release_date,
+                date_kind,
+                genres_json,
+                isbn13,
+                isbn10,
+                score_value,
+                explanation_json,
+                DORMANT_CHECK_STATUS,
+                key,
+            ),
+        )
+        return int(cursor.lastrowid), DORMANT_CHECK_STATUS
 
 
 async def score_single_book(
@@ -1690,29 +1883,51 @@ async def score_single_book(
     title: str,
     author: str = "",
     isbn: str = "",
+    isbn13: str = "",
+    isbn10: str = "",
     description: str = "",
+    cover_url: str = "",
+    release_date: str | None = None,
+    date_kind: str = "unknown",
     genres: list[str] | None = None,
+    openlibrary_work_id: str = "",
     enrich: bool = True,
     embedder=None,
 ) -> dict:
-    """Ephemerally enrich, embed, and score a single book against the user's read history."""
+    """Enrich, embed, score, and persist a dormant candidate for a single book check."""
     from .ingestion import enrich_book_metadata
+
+    norm_isbn13, norm_isbn10 = isbn_parts(isbn13, isbn10, isbn)
+    effective_isbn = norm_isbn13 or norm_isbn10 or isbn.strip()
 
     item: dict = {
         "id": -1,
         "title": title.strip(),
         "author": author.strip() or "Unknown author",
         "description": description.strip(),
-        "cover_url": "",
+        "cover_url": cover_url.strip(),
         "genres": list(genres or []),
-        "release_date": None,
-        "date_kind": "unknown",
-        "isbn": isbn.strip(),
+        "release_date": str(release_date).strip() if release_date else None,
+        "date_kind": (date_kind or "unknown").strip() or "unknown",
+        "isbn": effective_isbn,
+        "isbn13": norm_isbn13,
+        "isbn10": norm_isbn10,
+        "openlibrary_work_id": openlibrary_work_id.strip(),
         "source_url": "",
-        "status": "new",
+        "status": DORMANT_CHECK_STATUS,
     }
 
-    if enrich and (not item["description"] or not item["genres"] or item["author"] == "Unknown author" or isbn.strip()):
+    needs_enrichment = bool(
+        enrich
+        and (
+            not item["title"]
+            or item["author"] == "Unknown author"
+            or not item["description"]
+            or not item["genres"]
+            or (effective_isbn and (not item["title"] or item["author"] == "Unknown author"))
+        )
+    )
+    if needs_enrichment:
         try:
             enriched_list = await enrich_book_metadata([dict(item)])
             if enriched_list:
@@ -1724,7 +1939,7 @@ async def score_single_book(
                         or (field == "date_kind" and item["date_kind"] == "unknown")
                     ):
                         item[field] = enriched[field]
-                if enriched.get("genres"):
+                if enriched.get("genres") and not item["genres"]:
                     item["genres"] = list(enriched["genres"])
                 if enriched.get("_metadata_work_id") and not item.get("openlibrary_work_id"):
                     item["openlibrary_work_id"] = enriched["_metadata_work_id"]
@@ -1732,7 +1947,7 @@ async def score_single_book(
             pass
 
     reads = await asyncio.to_thread(rows, "SELECT * FROM reads")
-    library_status, library_rating, matched_library_row = await asyncio.to_thread(
+    library_status, library_rating, matched_library_row, matched_candidate_id = await asyncio.to_thread(
         _resolve_single_book_library_status, item, reads
     )
     if matched_library_row:
@@ -1780,13 +1995,24 @@ async def score_single_book(
         score_value = 0.0
         explanation = ["Import or mark a few books as read to personalize match scores."]
 
+    candidate_id, candidate_status = await asyncio.to_thread(
+        _upsert_checked_candidate,
+        item,
+        score_value=score_value,
+        explanation=explanation,
+        matched_candidate_id=matched_candidate_id,
+    )
+
     return {
-        "title": item["title"] or item.get("isbn13") or item.get("isbn10") or isbn.strip(),
+        "candidate_id": candidate_id,
+        "candidate_status": candidate_status,
+        "title": item["title"] or item.get("isbn13") or item.get("isbn10") or effective_isbn,
         "author": item["author"],
         "description": item.get("description", ""),
         "cover_url": item.get("cover_url", ""),
         "genres": item.get("genres") if isinstance(item.get("genres"), list) else [],
         "release_date": item.get("release_date"),
+        "date_kind": item.get("date_kind", "unknown"),
         "isbn13": item.get("isbn13", ""),
         "isbn10": item.get("isbn10", ""),
         "score": score_value,

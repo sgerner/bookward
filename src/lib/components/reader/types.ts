@@ -125,34 +125,63 @@ export type FormState =
         name: string;
         imported: number;
       };
-      bookCheck?: {
-        title: string;
-        author: string;
-        description: string;
-        cover_url: string;
-        genres: string[];
-        release_date?: string | null;
-        isbn13?: string;
-        isbn10?: string;
-        score: number;
-        verdict: string;
-        explanation: string[];
-        has_reads: boolean;
-        library_status?:
-          | "read"
-          | "currently-reading"
-          | "did-not-finish"
-          | "to-read"
-          | "saved"
-          | "imported"
-          | "maybe_later"
-          | "rejected"
-          | null;
-        library_rating?: number | null;
+      bookSearch?: {
+        query: string;
+        results: CatalogSearchResult[];
       };
+      bookCheck?: BookCheckResult;
     }
   | null
   | undefined;
+
+export type LibraryStatus =
+  | "read"
+  | "currently-reading"
+  | "did-not-finish"
+  | "to-read"
+  | "saved"
+  | "imported"
+  | "maybe_later"
+  | "rejected";
+
+export type CatalogSearchResult = {
+  title: string;
+  author: string;
+  description: string;
+  cover_url: string;
+  genres: string[];
+  release_date: string | null;
+  date_kind?: string;
+  publish_year: number | null;
+  isbn13: string;
+  isbn10: string;
+  provider: string;
+  provider_id: string;
+  openlibrary_work_id?: string;
+  library_status?: LibraryStatus | null;
+  library_rating?: number | null;
+  candidate_id?: number | null;
+};
+
+export type BookCheckResult = {
+  candidate_id: number;
+  candidate_status?: string;
+  title: string;
+  author: string;
+  description: string;
+  cover_url: string;
+  genres: string[];
+  release_date?: string | null;
+  date_kind?: string;
+  isbn13?: string;
+  isbn10?: string;
+  score: number;
+  verdict: string;
+  explanation: string[];
+  has_reads: boolean;
+  library_status?: LibraryStatus | null;
+  library_rating?: number | null;
+};
 
 export type ReadingHistoryItem = {
   id: number;

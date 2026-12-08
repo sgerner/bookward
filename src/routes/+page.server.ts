@@ -1841,27 +1841,121 @@ export const actions: Actions = {
   importOpml: async ({ request }) => {
     return handleOpmlImport(request);
   },
+  searchBook: async ({ request }) => {
+    const data = await request.formData();
+    const q = String(data.get("q") ?? "").trim().slice(0, 300);
+    if (!q) {
+      return fail(400, {
+        message: "Enter a book title, author, or ISBN to search.",
+      });
+    }
+    try {
+      const result = await engine<{
+        query: string;
+        results: Array<{
+          title: string;
+          author: string;
+          description: string;
+          cover_url: string;
+          genres: string[];
+          release_date: string | null;
+          date_kind?: string;
+          publish_year: number | null;
+          isbn13: string;
+          isbn10: string;
+          provider: string;
+          provider_id: string;
+          openlibrary_work_id?: string;
+          library_status?:
+            | "read"
+            | "currently-reading"
+            | "did-not-finish"
+            | "to-read"
+            | "saved"
+            | "imported"
+            | "maybe_later"
+            | "rejected"
+            | null;
+          library_rating?: number | null;
+          candidate_id?: number | null;
+        }>;
+      }>(`/api/check-book/search?q=${encodeURIComponent(q)}&limit=5`);
+      const matches = Array.isArray(result.results) ? result.results : [];
+      return {
+        message:
+          matches.length > 0
+            ? `Found ${matches.length} catalog match${matches.length === 1 ? "" : "es"}.`
+            : "No catalog matches found. Try another title, author, or ISBN.",
+        bookSearch: {
+          query: result.query || q,
+          results: matches,
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
   checkBook: async ({ request }) => {
     const data = await request.formData();
     const title = String(data.get("title") ?? "").trim().slice(0, 300);
     const author = String(data.get("author") ?? "").trim().slice(0, 200);
     const isbn = String(data.get("isbn") ?? "").trim().slice(0, 32);
-    if (!title && !isbn) {
+    const isbn13 = String(data.get("isbn13") ?? "").trim().slice(0, 32);
+    const isbn10 = String(data.get("isbn10") ?? "").trim().slice(0, 32);
+    const description = String(data.get("description") ?? "").trim().slice(0, 5000);
+    const cover_url = String(data.get("cover_url") ?? "").trim().slice(0, 1000);
+    const release_date = String(data.get("release_date") ?? "").trim().slice(0, 32);
+    const date_kind = String(data.get("date_kind") ?? "").trim().slice(0, 20);
+    const provider = String(data.get("provider") ?? "").trim().slice(0, 40);
+    const provider_id = String(data.get("provider_id") ?? "").trim().slice(0, 200);
+    const openlibrary_work_id = String(data.get("openlibrary_work_id") ?? "")
+      .trim()
+      .slice(0, 100);
+    const rawGenres = String(data.get("genres") ?? "").trim();
+    let genres: string[] = [];
+    if (rawGenres) {
+      try {
+        const parsed = JSON.parse(rawGenres);
+        if (Array.isArray(parsed)) {
+          genres = parsed
+            .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+            .slice(0, 20);
+        }
+      } catch {
+        genres = [];
+      }
+    }
+    const hasIsbn = Boolean(isbn || isbn13 || isbn10);
+    if (!title && !hasIsbn) {
       return fail(400, { message: "Enter a book title and author, or an ISBN." });
     }
-    if (title && !author && !isbn) {
+    if (title && !author && !hasIsbn) {
       return fail(400, {
         message: "Enter an author alongside the title, or provide an ISBN instead.",
       });
     }
+    const payload: Record<string, unknown> = { title, author, isbn };
+    if (isbn13) payload.isbn13 = isbn13;
+    if (isbn10) payload.isbn10 = isbn10;
+    if (description) payload.description = description;
+    if (cover_url) payload.cover_url = cover_url;
+    if (release_date) payload.release_date = release_date;
+    if (date_kind) payload.date_kind = date_kind;
+    if (genres.length > 0) payload.genres = genres;
+    if (provider) payload.provider = provider;
+    if (provider_id) payload.provider_id = provider_id;
+    if (openlibrary_work_id) payload.openlibrary_work_id = openlibrary_work_id;
     try {
       const result = await engine<{
+        candidate_id: number;
+        candidate_status?: string;
         title: string;
         author: string;
         description: string;
         cover_url: string;
         genres: string[];
         release_date?: string | null;
+        date_kind?: string;
         isbn13?: string;
         isbn10?: string;
         score: number;
@@ -1881,7 +1975,7 @@ export const actions: Actions = {
         library_rating?: number | null;
       }>("/api/check-book", {
         method: "POST",
-        body: JSON.stringify({ title, author, isbn }),
+        body: JSON.stringify(payload),
       });
       return {
         message: `${result.title}: ${result.verdict} (${Math.round(result.score)}%).`,

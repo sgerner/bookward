@@ -9733,7 +9733,74 @@ describe("page actions", () => {
     });
   });
 
-  it("validates checkBook title-without-author with HTTP 400 and forwards ISBN-only and library_status", async () => {
+  it("validates searchBook empty query and returns catalog search results", async () => {
+    const requests: Array<{ url: string; method: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        requests.push({ url, method: init?.method ?? "GET" });
+        return new Response(
+          JSON.stringify({
+            query: "Dune",
+            results: [
+              {
+                title: "Dune",
+                author: "Frank Herbert",
+                description: "Set on Arrakis.",
+                cover_url: "https://covers.openlibrary.org/b/id/123456-M.jpg",
+                genres: ["science fiction"],
+                release_date: "1965-01-01",
+                date_kind: "year",
+                publish_year: 1965,
+                isbn13: "9780441172719",
+                isbn10: "",
+                provider: "openlibrary",
+                provider_id: "/works/OL893415W",
+                library_status: "read",
+                library_rating: 5,
+                candidate_id: 42,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+
+    const emptyForm = new FormData();
+    const emptyRes = (await actions.searchBook!({
+      request: new Request("http://localhost/?/searchBook", {
+        method: "POST",
+        body: emptyForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(emptyRes.status).toBe(400);
+    expect(requests).toHaveLength(0);
+
+    const queryForm = new FormData();
+    queryForm.set("q", "Dune");
+    const okRes = (await actions.searchBook!({
+      request: new Request("http://localhost/?/searchBook", {
+        method: "POST",
+        body: queryForm,
+      }),
+    } as never)) as {
+      message: string;
+      bookSearch: {
+        query: string;
+        results: Array<{ title: string; library_status?: string | null; candidate_id?: number | null }>;
+      };
+    };
+    expect(requests).toHaveLength(1);
+    expect(requests[0].url).toMatch(/\/api\/check-book\/search\?q=Dune&limit=5$/);
+    expect(okRes.bookSearch.query).toBe("Dune");
+    expect(okRes.bookSearch.results).toHaveLength(1);
+    expect(okRes.bookSearch.results[0].library_status).toBe("read");
+    expect(okRes.bookSearch.results[0].candidate_id).toBe(42);
+  });
+
+  it("validates checkBook title-without-author with HTTP 400 and forwards ISBN-only, candidate_id, and metadata", async () => {
     const requests: Array<{ url: string; method: string; body: unknown }> = [];
     vi.stubGlobal(
       "fetch",
@@ -9746,11 +9813,17 @@ describe("page actions", () => {
         });
         return new Response(
           JSON.stringify({
+            candidate_id: 77,
+            candidate_status: "checked",
             title: "Dune",
             author: "Frank Herbert",
             description: "Set on Arrakis.",
             cover_url: "",
             genres: ["science fiction"],
+            release_date: "1965-01-01",
+            date_kind: "year",
+            isbn13: "9780441172719",
+            isbn10: "",
             score: 48.0,
             verdict: "Mixed fit",
             explanation: ["Shares science fiction themes with your read history."],
@@ -9796,7 +9869,10 @@ describe("page actions", () => {
     } as never)) as {
       message: string;
       bookCheck: {
+        candidate_id: number;
         title: string;
+        release_date?: string | null;
+        isbn13?: string;
         library_status?: string | null;
         library_rating?: number | null;
       };
@@ -9807,7 +9883,10 @@ describe("page actions", () => {
       method: "POST",
       body: { title: "", author: "", isbn: "9780441172719" },
     });
+    expect(isbnRes.bookCheck.candidate_id).toBe(77);
     expect(isbnRes.bookCheck.title).toBe("Dune");
+    expect(isbnRes.bookCheck.release_date).toBe("1965-01-01");
+    expect(isbnRes.bookCheck.isbn13).toBe("9780441172719");
     expect(isbnRes.bookCheck.library_status).toBe("read");
     expect(isbnRes.bookCheck.library_rating).toBe(5);
   });
