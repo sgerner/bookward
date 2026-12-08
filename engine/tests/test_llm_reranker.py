@@ -8931,3 +8931,455 @@ def test_pending_reranks_keyed_by_scope_and_cache_key_and_cancelled_on_mutations
         release_all.set()
         reranker_module.clear_llm_rerank_state(clear_all=True)
 
+
+def test_indexed_active_discovery_decisions_match_linear_reference_across_merges_sequels_and_undo() -> None:
+    from afterword_engine.event_reversals import (
+        filter_active_interaction_events,
+        is_undo_compensation_event,
+    )
+    from afterword_engine import llm_reranker
+
+    def _reference_linear_resolve(interaction_events):
+        indexed_events = []
+        for seq_idx, raw in enumerate(filter_active_interaction_events(interaction_events)):
+            event_type = str(raw.get("event_type") or raw.get("action") or "").strip().casefold()
+            if event_type not in llm_reranker._DECISION_EVENT_TYPES:
+                continue
+            indexed_events.append((llm_reranker._event_chronological_key(seq_idx, raw), dict(raw)))
+        indexed_events.sort(key=lambda pair: pair[0])
+
+        work_records = []
+        for order_key, event in indexed_events:
+            event_type = str(event.get("event_type") or event.get("action") or "").strip().casefold()
+            is_fallback = is_undo_compensation_event(event)
+            cid_raw = event.get("candidate_id")
+            cid = llm_reranker._safe_int(cid_raw, -1) if cid_raw is not None else -1
+            title = " ".join(str(event.get("title") or "").split())[:120].strip()
+            author = " ".join(str(event.get("author") or "").split())[:80].strip()
+            keys = llm_reranker._work_match_keys(event, cid=cid if cid > 0 else None)
+            if not keys:
+                continue
+
+            matching_indices = [
+                idx
+                for idx, existing in enumerate(work_records)
+                if existing["keys"].matches_index(keys)
+            ]
+            merged_keys = keys.copy()
+            merged_title = title
+            merged_author = author
+            merged_genres = llm_reranker._parse_genres(event.get("genres"))
+            merged_raw = dict(event)
+            popped_priors = []
+            if matching_indices:
+                for idx in reversed(matching_indices):
+                    prior = work_records.pop(idx)
+                    popped_priors.append(prior)
+                    merged_keys.update(prior["keys"])
+                    if not merged_title:
+                        merged_title = prior["title"]
+                    if not merged_author:
+                        merged_author = prior["author"]
+                    if not merged_genres:
+                        merged_genres = prior["genres"]
+                    for field in (
+                        "isbn",
+                        "isbn10",
+                        "isbn13",
+                        "quality_isbn10",
+                        "quality_isbn13",
+                        "work_id",
+                        "quality_work_id",
+                        "openlibrary_work_id",
+                        "verified_work_id",
+                        "quality_provider",
+                        "work_id_provider",
+                        "identity_provider",
+                        "provider",
+                        "source_url",
+                    ):
+                        if not merged_raw.get(field) and prior["raw_event"].get(field):
+                            merged_raw[field] = prior["raw_event"][field]
+
+            prior_primary = [item for item in popped_priors if not item["is_fallback"]]
+            if is_fallback and prior_primary:
+                winner = max(prior_primary, key=lambda item: item["order_key"])
+                work_records.append(
+                    {
+                        "keys": merged_keys,
+                        "cid": winner["cid"],
+                        "event_type": winner["event_type"],
+                        "value": winner["value"],
+                        "order_key": winner["order_key"],
+                        "title": winner["title"] or merged_title,
+                        "author": winner["author"] or merged_author,
+                        "genres": winner["genres"] or merged_genres,
+                        "raw_event": {**merged_raw, **winner["raw_event"]},
+                        "is_fallback": False,
+                    }
+                )
+                continue
+
+            work_records.append(
+                {
+                    "keys": merged_keys,
+                    "cid": cid,
+                    "event_type": event_type,
+                    "value": llm_reranker._safe_float(event.get("value")),
+                    "order_key": order_key,
+                    "title": merged_title,
+                    "author": merged_author,
+                    "genres": merged_genres,
+                    "raw_event": merged_raw,
+                    "is_fallback": is_fallback,
+                }
+            )
+        work_records.sort(key=lambda entry: entry["order_key"], reverse=True)
+        return work_records
+
+    events = [
+        # Distinct sequels sharing a prefix must stay separate (prefix_keys never match prefix_keys).
+        {
+            "id": 1,
+            "candidate_id": 101,
+            "event_type": "save",
+            "title": "The Dark Tower: The Gunslinger",
+            "author": "Stephen King",
+            "occurred_at": "2026-05-01T10:00:00Z",
+        },
+        {
+            "id": 2,
+            "candidate_id": 102,
+            "event_type": "reject",
+            "title": "The Dark Tower: The Drawing of the Three",
+            "author": "Stephen King",
+            "occurred_at": "2026-05-02T10:00:00Z",
+        },
+        # Bare title merges with subtitled edition (exact_keys match prefix_keys).
+        {
+            "id": 3,
+            "candidate_id": 201,
+            "event_type": "save",
+            "title": "Dune: Deluxe Edition",
+            "author": "Frank Herbert",
+            "isbn13": "9780441172719",
+            "genres": ["Sci-Fi"],
+            "occurred_at": "2026-05-03T10:00:00Z",
+        },
+        {
+            "id": 4,
+            "candidate_id": 202,
+            "event_type": "reject",
+            "title": "Dune",
+            "author": "Frank Herbert",
+            "occurred_at": "2026-05-04T10:00:00Z",
+        },
+        # Transitive 3-way merge across two separate prior slots; newer blank-title event
+        # must inherit title/author/genres from the most-recently-inserted matching slot.
+        {
+            "id": 5,
+            "candidate_id": 301,
+            "event_type": "save",
+            "title": "Earlier Edition Title",
+            "author": "Alpha Writer",
+            "isbn13": "9780140449136",
+            "genres": ["Classic"],
+            "occurred_at": "2026-05-05T10:00:00Z",
+        },
+        {
+            "id": 6,
+            "candidate_id": 302,
+            "event_type": "save",
+            "title": "Later Edition Title",
+            "author": "Beta Writer",
+            "openlibrary_work_id": "OL12345W",
+            "genres": ["History"],
+            "occurred_at": "2026-05-06T10:00:00Z",
+        },
+        {
+            "id": 7,
+            "candidate_id": 303,
+            "event_type": "librarr_import",
+            "title": "",
+            "author": "",
+            "isbn13": "9780140449136",
+            "openlibrary_work_id": "OL12345W",
+            "occurred_at": "2026-05-07T10:00:00Z",
+        },
+        # Undo compensation fallback must not overwrite an active primary read decision.
+        {
+            "id": 8,
+            "candidate_id": 401,
+            "event_type": "read",
+            "value": 1.0,
+            "title": "Undo Protected Book",
+            "author": "Gamma Writer",
+            "occurred_at": "2026-05-08",
+            "metadata": json.dumps({"time_precision": "day"}),
+        },
+        {
+            "id": 9,
+            "event_key": "undo-feedback:77",
+            "candidate_id": 401,
+            "event_type": "save",
+            "title": "Undo Protected Book",
+            "author": "Gamma Writer",
+            "occurred_at": "2026-05-09T10:00:00Z",
+        },
+    ]
+
+    actual = llm_reranker._resolve_active_discovery_decisions(events)
+    expected = _reference_linear_resolve(events)
+
+    assert len(actual) == len(expected) == 5
+    for got, want in zip(actual, expected):
+        assert got["cid"] == want["cid"]
+        assert got["event_type"] == want["event_type"]
+        assert got["value"] == want["value"]
+        assert got["order_key"] == want["order_key"]
+        assert got["title"] == want["title"]
+        assert got["author"] == want["author"]
+        assert got["genres"] == want["genres"]
+        assert got["is_fallback"] == want["is_fallback"]
+        assert got["raw_event"] == want["raw_event"]
+        assert got["keys"].exact_keys == want["keys"].exact_keys
+        assert got["keys"].prefix_keys == want["keys"].prefix_keys
+
+    # Confirm the transitive 3-way merge inherited from the more recently inserted slot (id=6).
+    merged_entry = next(entry for entry in actual if entry["cid"] == 303)
+    assert merged_entry["title"] == "Later Edition Title"
+    assert merged_entry["author"] == "Beta Writer"
+    assert merged_entry["genres"] == ["History"]
+
+
+def test_work_match_keys_bypasses_cache_for_unhashable_isbn_sequences() -> None:
+    from afterword_engine import llm_reranker
+
+    list_isbn_row = {
+        "title": "Dune",
+        "author": "Frank Herbert",
+        "isbn": ["9780441172719", "0441172719"],
+        "flags_json": ["benign_flag"],
+    }
+    scalar_isbn_row = {
+        "title": "Different Translation",
+        "author": "F. Herbert",
+        "isbn13": "9780441172719",
+    }
+
+    keys_list = llm_reranker._work_match_keys(list_isbn_row)
+    keys_scalar = llm_reranker._work_match_keys(scalar_isbn_row)
+    assert ("isbn", "9780441172719") in keys_list.exact_keys
+    assert keys_list.matches_index(keys_scalar)
+
+    decisions = llm_reranker._resolve_active_discovery_decisions(
+        [
+            {
+                **list_isbn_row,
+                "id": 1,
+                "candidate_id": 10,
+                "event_type": "save",
+                "occurred_at": "2026-05-01T10:00:00Z",
+            },
+            {
+                **scalar_isbn_row,
+                "id": 2,
+                "candidate_id": 11,
+                "event_type": "reject",
+                "occurred_at": "2026-05-02T10:00:00Z",
+            },
+        ]
+    )
+    assert len(decisions) == 1
+    assert decisions[0]["event_type"] == "reject"
+    assert decisions[0]["cid"] == 11
+
+
+def test_try_cached_rerank_and_sync_share_resolved_decisions_with_exact_cache_key_parity(
+    monkeypatch,
+) -> None:
+    from afterword_engine import llm_reranker
+
+    llm_reranker.clear_llm_rerank_cache()
+    reads = [
+        {"id": 1, "title": "Dune", "author": "Frank Herbert", "rating": 5.0, "read_at": "2026-04-01"},
+        {"id": 2, "title": "Slow Read", "author": "Writer B", "rating": 2.0, "read_at": "2026-03-01"},
+    ]
+    candidates = [
+        {"id": 10, "title": "Hyperion", "author": "Dan Simmons", "score": 82.0},
+        {"id": 11, "title": "Foundation", "author": "Isaac Asimov", "score": 81.5},
+    ]
+    events = [
+        {
+            "id": 1,
+            "candidate_id": 99,
+            "title": "Neuromancer",
+            "author": "William Gibson",
+            "event_type": "save",
+            "occurred_at": "2026-05-01T12:00:00Z",
+        },
+        {
+            "id": 2,
+            "candidate_id": 100,
+            "title": "Passed Book",
+            "author": "Anon",
+            "event_type": "reject",
+            "occurred_at": "2026-05-02T12:00:00Z",
+        },
+    ]
+
+    # Exact parity between pre-resolved and inline active_decisions in prompt and cache-key builders.
+    resolved = llm_reranker._resolve_active_discovery_decisions(events)
+    m_inline, p_inline, c_inline = llm_reranker._build_rerank_prompt_data(
+        reads, candidates, interaction_events=events, top_k=24, max_delta=1.2
+    )
+    m_shared, p_shared, c_shared = llm_reranker._build_rerank_prompt_data(
+        reads,
+        candidates,
+        interaction_events=events,
+        active_decisions=resolved,
+        top_k=24,
+        max_delta=1.2,
+    )
+    assert m_shared == m_inline
+    assert p_shared == p_inline
+    assert c_shared == c_inline
+
+    key_kwargs = dict(
+        profile_scope="profile:shared-parity",
+        url="https://api.openai.com/v1/chat/completions",
+        model="gpt-4o-mini",
+        top_k=24,
+        max_delta=1.2,
+        messages=m_inline,
+        candidates=candidates,
+        reads=reads,
+        interaction_events=events,
+    )
+    assert llm_reranker._build_cache_key(**key_kwargs) == llm_reranker._build_cache_key(
+        **key_kwargs, active_decisions=resolved
+    )
+
+    # try_cached_rerank and rerank_with_llm_sync each resolve active_decisions once, not twice.
+    resolve_calls = 0
+    orig_resolve = llm_reranker._resolve_active_discovery_decisions
+
+    def counting_resolve(interaction_events):
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return orig_resolve(interaction_events)
+
+    monkeypatch.setattr(llm_reranker, "_resolve_active_discovery_decisions", counting_resolve)
+
+    res = llm_reranker.try_cached_rerank(
+        reads,
+        candidates,
+        interaction_events=events,
+        profile_id="shared-parity",
+        api_url="https://api.openai.com/v1/chat/completions",
+        api_key="sk-test",
+        model="gpt-4o-mini",
+    )
+    assert res is None
+    assert resolve_calls == 1
+
+    monkeypatch.setattr(
+        llm_reranker,
+        "_request_rerank_payload",
+        lambda *a, **kw: ("adjustments", [{"id": 11, "delta": 0.9, "reason": "Stub"}]),
+    )
+    resolve_calls = 0
+    out_default, diag_default = llm_reranker.rerank_with_llm_sync(
+        reads,
+        candidates,
+        interaction_events=events,
+        profile_id="shared-parity-default",
+        api_url="https://api.openai.com/v1/chat/completions",
+        api_key="sk-test",
+        model="gpt-4o-mini",
+    )
+    assert diag_default["applied"] is True
+    assert [c["id"] for c in out_default] == [11, 10]
+    assert resolve_calls == 1
+
+    # Monkeypatched _build_rerank_prompt_data without an active_decisions parameter still works.
+    seen_kwargs: list[dict] = []
+
+    def legacy_stub_prompt_builder(
+        reads_arg, candidates_arg, *, interaction_events=None, top_k=24, max_delta=None
+    ):
+        seen_kwargs.append({"top_k": top_k, "max_delta": max_delta})
+        return m_inline, p_inline, c_inline
+
+    monkeypatch.setattr(llm_reranker, "_build_rerank_prompt_data", legacy_stub_prompt_builder)
+    resolve_calls = 0
+    out, diag = llm_reranker.rerank_with_llm_sync(
+        reads,
+        candidates,
+        interaction_events=events,
+        profile_id="shared-parity-stub",
+        api_url="https://api.openai.com/v1/chat/completions",
+        api_key="sk-test",
+        model="gpt-4o-mini",
+    )
+    assert diag["applied"] is True
+    assert [c["id"] for c in out] == [11, 10]
+    assert len(seen_kwargs) == 1
+    assert resolve_calls == 1
+
+
+def test_indexed_active_discovery_decisions_avoid_quadratic_matches_index_scans(monkeypatch) -> None:
+    from afterword_engine.identity import WorkIdentityIndex
+    from afterword_engine import llm_reranker
+
+    matches_calls = 0
+    orig_matches_index = WorkIdentityIndex.matches_index
+
+    def counting_matches_index(self, other):
+        nonlocal matches_calls
+        matches_calls += 1
+        return orig_matches_index(self, other)
+
+    monkeypatch.setattr(WorkIdentityIndex, "matches_index", counting_matches_index)
+
+    events = [
+        {
+            "id": i,
+            "candidate_id": 50_000 + i,
+            "title": f"Series Volume {i}: Unique Subtitle {i}",
+            "author": f"Author {i % 250}",
+            "event_type": "save" if i % 2 else "reject",
+            "occurred_at": f"2026-{(i % 12) + 1:02d}-{(i % 28) + 1:02d}T12:00:00Z",
+        }
+        for i in range(1, 2_001)
+    ]
+
+    decisions = llm_reranker._resolve_active_discovery_decisions(events)
+    assert len(decisions) == 2_000
+    assert matches_calls == 0
+
+    reads = [
+        {
+            "id": i,
+            "title": f"Read Book {i}",
+            "author": f"Read Author {i % 100}",
+            "rating": 5.0 if i % 3 else 1.0,
+            "read_at": f"2025-{(i % 12) + 1:02d}-{(i % 28) + 1:02d}",
+        }
+        for i in range(2_000, 0, -1)
+    ]
+    candidates = [
+        {"id": 90_000 + i, "title": f"Candidate {i}", "author": f"Cand {i}", "score": 80.0 - i}
+        for i in range(10)
+    ]
+    messages, payload, evidence_count = llm_reranker._build_rerank_prompt_data(
+        reads, candidates, interaction_events=events, active_decisions=decisions, top_k=10
+    )
+    assert len(messages) == 2
+    assert len(payload["rated_reads_liked"]) == 15
+    assert len(payload["rated_reads_disliked"]) == llm_reranker.MAX_DISLIKED_READS
+    assert len(payload["recent_discovery_saved_books"]) == 15
+    assert len(payload["recent_discovery_rejected_books"]) == 15
+    assert evidence_count == 15 + llm_reranker.MAX_DISLIKED_READS + 15 + 15
+
+
