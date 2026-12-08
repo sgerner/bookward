@@ -1857,6 +1857,140 @@ def _validate_publish_multiplatform_policy(publish: dict) -> list[str]:
     return errors
 
 
+def _validate_publish_attestation_policy(publish: dict) -> list[str]:
+    errors: list[str] = []
+    jobs = publish.get("jobs", {})
+    if not isinstance(jobs, dict):
+        return ["publish.yml missing jobs mapping"]
+
+    publish_job = jobs.get("publish")
+    if not isinstance(publish_job, dict):
+        errors.append("publish.yml missing jobs.publish mapping")
+    else:
+        outputs = publish_job.get("outputs")
+        expected_outputs = {
+            "owner": "${{ steps.release.outputs.owner }}",
+            "web_digest": "${{ steps.web-build.outputs.digest }}",
+            "engine_digest": "${{ steps.engine-build.outputs.digest }}",
+        }
+        if not isinstance(outputs, dict):
+            errors.append("jobs.publish must define outputs for owner, web_digest, and engine_digest")
+        else:
+            for key, expected_expr in expected_outputs.items():
+                if outputs.get(key) != expected_expr:
+                    errors.append(f"jobs.publish.outputs.{key} must be {expected_expr}")
+
+    attest_job = jobs.get("attest")
+    if not isinstance(attest_job, dict):
+        return [*errors, "publish.yml missing jobs.attest mapping"]
+
+    if "uses" in attest_job:
+        errors.append("jobs.attest must run attestation steps directly")
+
+    needs = attest_job.get("needs")
+    if needs != "publish" and needs != ["publish"]:
+        errors.append(f"jobs.attest must set needs: publish, got {needs!r}")
+
+    if attest_job.get("runs-on") != "ubuntu-latest":
+        errors.append(
+            f"jobs.attest must set runs-on: ubuntu-latest, got {attest_job.get('runs-on')!r}"
+        )
+
+    timeout_minutes = attest_job.get("timeout-minutes")
+    if (
+        isinstance(timeout_minutes, bool)
+        or not isinstance(timeout_minutes, int)
+        or not (1 <= timeout_minutes <= MAX_JOB_TIMEOUT_MINUTES)
+    ):
+        errors.append(
+            "jobs.attest timeout-minutes must be an integer "
+            f"from 1 to {MAX_JOB_TIMEOUT_MINUTES}, got {timeout_minutes!r}"
+        )
+
+    expected_permissions = {
+        "id-token": "write",
+        "attestations": "write",
+        "packages": "read",
+    }
+    permissions = attest_job.get("permissions")
+    if isinstance(permissions, dict) and permissions.get("packages") == "write":
+        errors.append("jobs.attest must not grant packages: write")
+    if isinstance(permissions, dict) and permissions.get("contents") == "write":
+        errors.append("jobs.attest must not grant contents: write")
+    if permissions != expected_permissions:
+        errors.append(
+            f"jobs.attest permissions must be {expected_permissions!r}, got {permissions!r}"
+        )
+
+    steps = attest_job.get("steps")
+    if not isinstance(steps, list):
+        return [*errors, "jobs.attest.steps must be a list"]
+
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        uses = step.get("uses")
+        if isinstance(uses, str) and uses.startswith("actions/checkout@"):
+            errors.append("jobs.attest must not run actions/checkout")
+        if "run" in step:
+            errors.append("jobs.attest must not define shell run steps")
+        if isinstance(uses, str) and not uses.startswith("./"):
+            if PINNED_EXTERNAL_ACTION_RE.fullmatch(uses) is None:
+                errors.append(
+                    f"External action {uses!r} in jobs.attest must be pinned to a 40-char commit SHA"
+                )
+
+    attest_steps = [
+        step
+        for step in steps
+        if isinstance(step, dict)
+        and isinstance(step.get("uses"), str)
+        and step["uses"].startswith("actions/attest-build-provenance@")
+    ]
+    if len(steps) != 2 or len(attest_steps) != 2:
+        errors.append(
+            f"jobs.attest must define exactly 2 actions/attest-build-provenance steps, found {len(attest_steps)} of {len(steps)}"
+        )
+
+    for step in attest_steps:
+        step_with = step.get("with")
+        if not isinstance(step_with, dict):
+            errors.append(f"attest step {step.get('name')!r} missing with inputs")
+            continue
+        if "push-to-registry" in step_with:
+            errors.append(
+                f"attest step {step.get('name')!r} must leave push-to-registry unset"
+            )
+
+    expected_targets = (
+        (
+            "bookward",
+            "ghcr.io/${{ needs.publish.outputs.owner }}/bookward",
+            "${{ needs.publish.outputs.web_digest }}",
+        ),
+        (
+            "bookward-engine",
+            "ghcr.io/${{ needs.publish.outputs.owner }}/bookward-engine",
+            "${{ needs.publish.outputs.engine_digest }}",
+        ),
+    )
+    for label, subject_name, subject_digest in expected_targets:
+        matching = [
+            step
+            for step in attest_steps
+            if isinstance(step.get("with"), dict)
+            and step["with"].get("subject-name") == subject_name
+        ]
+        if len(matching) != 1:
+            errors.append(f"jobs.attest must attest subject-name {subject_name}")
+        elif matching[0]["with"].get("subject-digest") != subject_digest:
+            errors.append(
+                f"attest step for {label} must set subject-digest to {subject_digest}"
+            )
+
+    return errors
+
+
 def test_publish_job_determines_latest_release_after_lock_with_full_tag_history():
     publish = _load_workflow(PUBLISH_WORKFLOW_PATH)
     assert _validate_publish_oci_annotations(publish) == []
@@ -2057,6 +2191,124 @@ def test_publish_workflow_enforces_qemu_multiplatform_builds_and_ci_cache_alignm
     assert any(
         "timeout-minutes must be an integer from 45 to 60" in err
         for err in _validate_publish_multiplatform_policy(short_timeout)
+    )
+
+
+def test_publish_workflow_attests_promoted_digests_with_least_privilege_oidc():
+    publish_raw = PUBLISH_WORKFLOW_PATH.read_text(encoding="utf-8")
+    publish = _load_workflow(PUBLISH_WORKFLOW_PATH)
+
+    assert publish["jobs"]["publish"]["permissions"] == {
+        "contents": "read",
+        "packages": "write",
+    }
+    assert publish["jobs"]["publish"]["outputs"] == {
+        "owner": "${{ steps.release.outputs.owner }}",
+        "web_digest": "${{ steps.web-build.outputs.digest }}",
+        "engine_digest": "${{ steps.engine-build.outputs.digest }}",
+    }
+
+    attest_job = publish["jobs"]["attest"]
+    assert attest_job["needs"] == "publish"
+    assert attest_job["runs-on"] == "ubuntu-latest"
+    assert attest_job["timeout-minutes"] == 10
+    assert attest_job["permissions"] == {
+        "id-token": "write",
+        "attestations": "write",
+        "packages": "read",
+    }
+    assert len(attest_job["steps"]) == 2
+    assert _validate_publish_attestation_policy(publish) == []
+
+    # Weekly Dependabot 40-char SHA rotations remain valid for jobs.attest too.
+    rotated_publish_raw = _rotate_action_shas(publish_raw)
+    assert rotated_publish_raw != publish_raw
+    assert _validate_publish_attestation_policy(yaml.safe_load(rotated_publish_raw)) == []
+
+    # Reject missing attest job.
+    missing_attest = copy.deepcopy(publish)
+    missing_attest["jobs"].pop("attest")
+    assert "publish.yml missing jobs.attest mapping" in _validate_publish_attestation_policy(
+        missing_attest
+    )
+
+    # Reject missing publish output.
+    missing_output = copy.deepcopy(publish)
+    missing_output["jobs"]["publish"]["outputs"].pop("engine_digest")
+    assert (
+        "jobs.publish.outputs.engine_digest must be ${{ steps.engine-build.outputs.digest }}"
+        in _validate_publish_attestation_policy(missing_output)
+    )
+
+    # Reject wrong needs.
+    wrong_needs = copy.deepcopy(publish)
+    wrong_needs["jobs"]["attest"]["needs"] = "checks"
+    assert any(
+        "jobs.attest must set needs: publish" in err
+        for err in _validate_publish_attestation_policy(wrong_needs)
+    )
+
+    # Reject invalid timeout.
+    bad_timeout = copy.deepcopy(publish)
+    bad_timeout["jobs"]["attest"]["timeout-minutes"] = 0
+    assert any(
+        "jobs.attest timeout-minutes must be an integer from 1 to 60" in err
+        for err in _validate_publish_attestation_policy(bad_timeout)
+    )
+
+    # Reject broadened permissions (packages: write or contents: write).
+    packages_write = copy.deepcopy(publish)
+    packages_write["jobs"]["attest"]["permissions"]["packages"] = "write"
+    packages_write_errors = _validate_publish_attestation_policy(packages_write)
+    assert "jobs.attest must not grant packages: write" in packages_write_errors
+
+    contents_write = copy.deepcopy(publish)
+    contents_write["jobs"]["attest"]["permissions"]["contents"] = "write"
+    contents_write_errors = _validate_publish_attestation_policy(contents_write)
+    assert "jobs.attest must not grant contents: write" in contents_write_errors
+
+    # Reject unpinned action ref.
+    unpinned = copy.deepcopy(publish)
+    unpinned["jobs"]["attest"]["steps"][0]["uses"] = "actions/attest-build-provenance@v4"
+    assert (
+        "External action 'actions/attest-build-provenance@v4' in jobs.attest must be pinned to a 40-char commit SHA"
+        in _validate_publish_attestation_policy(unpinned)
+    )
+
+    # Reject swapped subject-digest wiring.
+    swapped_digest = copy.deepcopy(publish)
+    swapped_digest["jobs"]["attest"]["steps"][1]["with"]["subject-digest"] = (
+        "${{ needs.publish.outputs.web_digest }}"
+    )
+    assert (
+        "attest step for bookward-engine must set subject-digest to ${{ needs.publish.outputs.engine_digest }}"
+        in _validate_publish_attestation_policy(swapped_digest)
+    )
+
+    # Reject explicit push-to-registry.
+    push_to_registry = copy.deepcopy(publish)
+    push_to_registry["jobs"]["attest"]["steps"][0]["with"]["push-to-registry"] = True
+    assert (
+        "attest step 'Attest Bookward image' must leave push-to-registry unset"
+        in _validate_publish_attestation_policy(push_to_registry)
+    )
+
+    # Reject actions/checkout or shell run step in jobs.attest.
+    with_checkout = copy.deepcopy(publish)
+    with_checkout["jobs"]["attest"]["steps"].insert(
+        0,
+        {
+            "name": "Check out source",
+            "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        },
+    )
+    checkout_errors = _validate_publish_attestation_policy(with_checkout)
+    assert "jobs.attest must not run actions/checkout" in checkout_errors
+
+    with_run = copy.deepcopy(publish)
+    with_run["jobs"]["attest"]["steps"].append({"name": "Debug", "run": "echo hi"})
+    assert "jobs.attest must not define shell run steps" in _validate_publish_attestation_policy(
+        with_run
     )
 
 
