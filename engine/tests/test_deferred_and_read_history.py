@@ -2764,16 +2764,13 @@ def test_year_only_and_month_only_dates_against_historical_outcome_attribution(d
     from afterword_engine.database import connect
     from afterword_engine.decision_evidence import build_decision_evidence
     from afterword_engine.embeddings import content_hash, vector_blob
+    from afterword_engine.event_reversals import parse_event_datetime
     from afterword_engine.impression_fatigue import load_unacted_visible_impression_counts
     from afterword_engine.ingestion import import_csv, import_goodreads_csv
-    from afterword_engine.interaction_personalization import (
-        _parse_datetime,
-        load_interaction_events,
-    )
+    from afterword_engine.interaction_personalization import load_interaction_events
     from afterword_engine.learning import record_event_in_connection
     from afterword_engine.llm_reranker import (
         _event_chronological_key,
-        _parse_datetime as _reranker_parse_datetime,
         _read_recency_key,
     )
     from afterword_engine.maintenance import prune_stale_and_dismissed_embeddings
@@ -3197,11 +3194,7 @@ def test_year_only_and_month_only_dates_against_historical_outcome_attribution(d
             if ev.get("occurred_at") in {"2024", "2024/05", "2024-05", "2024-07"}
         ]
         assert len(partial_events) >= 4
-        assert all(_parse_datetime(ev.get("occurred_at")) is not None for ev in partial_events)
-        assert all(
-            _reranker_parse_datetime(ev.get("occurred_at")) is not None
-            for ev in partial_events
-        )
+        assert all(parse_event_datetime(ev.get("occurred_at")) is not None for ev in partial_events)
         occurred_order = [ev.get("occurred_at") for ev in events]
         assert occurred_order.index("2024-07") < occurred_order.index("2024/05")
         assert occurred_order.index("2024/05") < occurred_order.index("2024")
