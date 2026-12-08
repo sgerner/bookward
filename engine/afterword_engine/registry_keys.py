@@ -29,6 +29,7 @@ LEGACY_RESTORE_JOURNAL_SUFFIX = ".bookward-restore-in-progress.json"
 _BACKUP_ID_RE = re.compile(r"^bookward-(\d{8}T\d{6}Z)-([0-9a-f]{8})$")
 
 _AUTH_REGISTRY_KEY_LOCK = threading.RLock()
+_PRIVATE_KEY_FILE_LOCK = threading.RLock()
 _AUTH_REGISTRY_KEY_CACHE: tuple[tuple[str, int, int, int, int, int], bytes] | None = (
     None
 )
@@ -270,10 +271,36 @@ def _seed_bytes_for_registry_key(database: Path) -> tuple[bytes, bool]:
     return Fernet.generate_key(), True
 
 
-def _write_private_key_atomic(
-    path: Path, key_bytes: bytes, *, replace_existing: bool
+def _reject_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise RuntimeError("Secret key file cannot be a symlink")
+
+
+def _restrict_existing_key_permissions(
+    path: Path, *, logger: logging.Logger = LOGGER
+) -> None:
+    try:
+        path.chmod(0o600)
+    except OSError:
+        logger.warning(
+            "Could not restrict permissions on existing key file %s",
+            path.name,
+        )
+
+
+def write_private_key_atomic(
+    path: Path,
+    key_bytes: bytes,
+    *,
+    replace_existing: bool,
+    restrict_parent_mode: bool = False,
 ) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if restrict_parent_mode:
+        try:
+            path.parent.chmod(0o700)
+        except OSError:
+            pass
     descriptor, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
     )
@@ -307,6 +334,30 @@ def _write_private_key_atomic(
         tmp_path.unlink(missing_ok=True)
 
 
+def read_or_create_private_key_file(
+    path: Path,
+    *,
+    restrict_parent_mode: bool = False,
+    logger: logging.Logger = LOGGER,
+) -> bytes:
+    """Read an existing key file or atomically create a new 0600 Fernet key file."""
+
+    with _PRIVATE_KEY_FILE_LOCK:
+        _reject_symlink(path)
+        _cleanup_stale_temp_files(path)
+        if not path.exists():
+            write_private_key_atomic(
+                path,
+                Fernet.generate_key(),
+                replace_existing=False,
+                restrict_parent_mode=restrict_parent_mode,
+            )
+        else:
+            _restrict_existing_key_permissions(path, logger=logger)
+        _reject_symlink(path)
+        return path.read_bytes().strip()
+
+
 def ensure_auth_registry_key_file(path: Path | None = None) -> bytes:
     """Create, validate, or repair `auth_registry.secret.key` with 0600 permissions."""
 
@@ -319,18 +370,11 @@ def ensure_auth_registry_key_file(path: Path | None = None) -> bytes:
     )
     should_finalize = False
     with _AUTH_REGISTRY_KEY_LOCK:
-        if target.is_symlink():
-            raise RuntimeError("Secret key file cannot be a symlink")
+        _reject_symlink(target)
         _cleanup_stale_temp_files(target)
         existing = read_valid_fernet_key(target)
         if existing is not None:
-            try:
-                target.chmod(0o600)
-            except OSError:
-                LOGGER.warning(
-                    "Could not restrict permissions on existing key file %s",
-                    target.name,
-                )
+            _restrict_existing_key_permissions(target, logger=LOGGER)
             repaired = existing
             should_finalize = not _has_legacy_restore_journal(database) or (
                 _read_legacy_restore_preserved_key(database) is not None
@@ -338,11 +382,10 @@ def ensure_auth_registry_key_file(path: Path | None = None) -> bytes:
         else:
             seed_bytes, should_finalize = _seed_bytes_for_registry_key(database)
             had_damaged_file = target.exists()
-            _write_private_key_atomic(
+            write_private_key_atomic(
                 target, seed_bytes, replace_existing=had_damaged_file
             )
-            if target.is_symlink():
-                raise RuntimeError("Secret key file cannot be a symlink")
+            _reject_symlink(target)
             repaired = read_valid_fernet_key(target)
             if repaired is None:
                 raise RuntimeError(

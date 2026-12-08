@@ -4591,6 +4591,10 @@ def _read_metadata_attempt_is_due(read, retry_before):
         isinstance(traces, list)
         and any(isinstance(trace, dict) and trace.get("status") in transient_statuses for trace in traces)
     )
+    title_variant_attempt = bool(
+        isinstance(attempt, dict)
+        and attempt.get("attempt_status") == "work_title_variant"
+    )
     if current_work_id and not transient:
         if cached_work_id == current_work_id:
             source_payloads = provenance.get("source_payloads", []) if isinstance(provenance, dict) else []
@@ -4618,24 +4622,76 @@ def _read_metadata_attempt_is_due(read, retry_before):
                 for author in payload_authors
                 if author
             )
-            if not read_title or payload_title != read_title or not author_matches:
+            if not author_matches or (
+                not title_variant_attempt
+                and (not read_title or payload_title != read_title)
+            ):
                 return True
-        elif isinstance(traces, list) and any(
-            isinstance(trace, dict)
-            and trace.get("provider") == "openlibrary"
-            and trace.get("query_kind") == "verified_work_id"
-            and (
-                trace.get("http_status") == 404
-                or trace.get("status")
-                in {"matched", "work_id_mismatch", "invalid_work_id"}
+        elif (
+            not title_variant_attempt
+            and isinstance(traces, list)
+            and any(
+                isinstance(trace, dict)
+                and trace.get("provider") == "openlibrary"
+                and trace.get("query_kind") == "verified_work_id"
+                and (
+                    trace.get("http_status") == 404
+                    or trace.get("status")
+                    in {"matched", "work_id_mismatch", "invalid_work_id"}
+                )
+                for trace in traces
             )
-            for trace in traces
         ):
             return True
     if transient:
         transient_retry_before = datetime.now(UTC) - timedelta(hours=READ_METADATA_TRANSIENT_RETRY_HOURS)
         return attempted <= transient_retry_before
     return attempted <= retry_before
+
+
+def _openlibrary_work_identity_match(metadata, read) -> tuple[bool, bool, bool]:
+    """Compare an Open Library work payload against a read's work ID, title, and author."""
+
+    known_work_id = book_openlibrary_work_id(read)
+    if not known_work_id or not isinstance(metadata, dict):
+        return False, False, False
+    provenance = metadata.get("metadata_provenance", {})
+    payloads = provenance.get("source_payloads", []) if isinstance(provenance, dict) else []
+    if not isinstance(payloads, list):
+        payloads = []
+    returned_id = book_openlibrary_work_id(
+        {"openlibrary_work_id": metadata.get("work_id") or metadata.get("provider_id", "")}
+    )
+    returned_id_matches = returned_id == known_work_id
+    candidate_title = book_catalog_title_identity_key(metadata.get("catalog_title", ""))
+    read_title = book_catalog_title_identity_key(read.get("title", ""))
+    title_matches = bool(read_title) and candidate_title == read_title
+    read_authors = book_row_author_identity_keys(read)
+    source = next(
+        (
+            item for item in payloads
+            if isinstance(item, dict)
+            and item.get("provider") == "openlibrary"
+            and str(item.get("provider_id") or "") == known_work_id
+            and isinstance(item.get("payload"), dict)
+        ),
+        None,
+    )
+    catalog_authors: list[object] = []
+    if source:
+        raw_authors = source["payload"].get("authors", [])
+        if isinstance(raw_authors, (list, tuple)):
+            catalog_authors.extend(raw_authors)
+        elif raw_authors:
+            catalog_authors.append(raw_authors)
+    if not catalog_authors and metadata.get("catalog_author"):
+        catalog_authors.append(metadata.get("catalog_author"))
+    author_matches = bool(read_authors) and any(
+        bool(read_authors & book_author_identity_keys(author))
+        for author in catalog_authors
+        if author
+    )
+    return returned_id_matches, title_matches, author_matches
 
 
 def _verified_read_metadata(metadata, read):
@@ -4652,35 +4708,8 @@ def _verified_read_metadata(metadata, read):
     known_work_id = book_openlibrary_work_id(read)
     verified: dict[tuple[str, str], dict] = {}
     if known_work_id:
-        returned_id = book_openlibrary_work_id(
-            {"openlibrary_work_id": metadata.get("work_id") or metadata.get("provider_id", "")}
-        )
-        candidate_title = book_catalog_title_identity_key(metadata.get("catalog_title", ""))
-        read_title = book_catalog_title_identity_key(read.get("title", ""))
-        read_authors = book_row_author_identity_keys(read)
-        source = next(
-            (
-                item for item in payloads
-                if isinstance(item, dict)
-                and item.get("provider") == "openlibrary"
-                and str(item.get("provider_id") or "") == known_work_id
-                and isinstance(item.get("payload"), dict)
-            ),
-            None,
-        )
-        catalog_authors: list[object] = []
-        if source:
-            raw_authors = source["payload"].get("authors", [])
-            if isinstance(raw_authors, (list, tuple)):
-                catalog_authors.extend(raw_authors)
-            elif raw_authors:
-                catalog_authors.append(raw_authors)
-        if not catalog_authors and metadata.get("catalog_author"):
-            catalog_authors.append(metadata.get("catalog_author"))
-        author_matches = bool(read_authors) and any(
-            bool(read_authors & book_author_identity_keys(author))
-            for author in catalog_authors
-            if author
+        returned_id_matches, title_matches, author_matches = (
+            _openlibrary_work_identity_match(metadata, read)
         )
         matching_trace = any(
             isinstance(trace, dict)
@@ -4691,9 +4720,8 @@ def _verified_read_metadata(metadata, read):
         )
         has_transient_trace = any(_trace_is_transient_work_failure(trace) for trace in traces)
         if (
-            returned_id == known_work_id
-            and bool(read_title)
-            and candidate_title == read_title
+            returned_id_matches
+            and title_matches
             and author_matches
             and matching_trace
             and not has_transient_trace
@@ -5207,7 +5235,7 @@ def _clear_contradicted_read_work_id(
         ):
             return False
         con.execute(
-            "UPDATE reads SET openlibrary_work_id='' WHERE id=?",
+            "UPDATE reads SET openlibrary_work_id='',openlibrary_lookup_attempted_at=NULL WHERE id=?",
             (read_id,),
         )
         return True
@@ -5236,6 +5264,7 @@ async def refresh_read_metadata(
             attempt_error_type = ""
             identity_evidence = {}
             verified_work_id = ""
+            title_only_work_mismatch = False
             try:
                 if work_id:
                     combined_author = ", ".join(
@@ -5255,12 +5284,13 @@ async def refresh_read_metadata(
                         if isinstance(attempt_provenance, dict)
                         else []
                     )
-                    if not any(
+                    matched_work_trace = any(
                         isinstance(trace, dict)
                         and trace.get("status") == "matched"
                         and trace.get("provider_id") == work_id
                         for trace in traces
-                    ):
+                    )
+                    if not matched_work_trace:
                         metadata = {}
                     else:
                         metadata = work_metadata
@@ -5271,18 +5301,40 @@ async def refresh_read_metadata(
                         _trace_is_transient_work_failure(trace)
                         for trace in traces
                     )
+                    returned_id_matches, title_matches, author_matches = (
+                        _openlibrary_work_identity_match(work_metadata, read)
+                        if matched_work_trace
+                        else (False, False, False)
+                    )
+                    has_hard_work_trace_contradiction = any(
+                        isinstance(trace, dict)
+                        and trace.get("query_kind") != "verified_work_author"
+                        and (
+                            trace.get("http_status") == 404
+                            or trace.get("status")
+                            in {"work_id_mismatch", "invalid_work_id"}
+                        )
+                        for trace in traces
+                    )
                     work_contradicted = (
                         not identity_evidence
                         and not has_transient_work_error
-                        and any(
-                            isinstance(trace, dict)
-                            and (
-                                trace.get("http_status") == 404
-                                or trace.get("status")
-                                in {"matched", "work_id_mismatch", "invalid_work_id"}
+                        and (
+                            has_hard_work_trace_contradiction
+                            or (
+                                matched_work_trace
+                                and (not returned_id_matches or not author_matches)
                             )
-                            for trace in traces
                         )
+                    )
+                    title_only_work_mismatch = (
+                        not identity_evidence
+                        and not has_transient_work_error
+                        and not work_contradicted
+                        and matched_work_trace
+                        and returned_id_matches
+                        and author_matches
+                        and not title_matches
                     )
                     if work_contradicted:
                         cleared = await asyncio.to_thread(
@@ -5308,6 +5360,24 @@ async def refresh_read_metadata(
                             metadata, identity_evidence, verified_work_id = (
                                 _verified_read_metadata(fallback_metadata, read)
                             )
+                    elif title_only_work_mismatch and (read_isbn13 or read_isbn10):
+                        fallback_metadata = await resolve_book_metadata(
+                            str(read.get("title") or ""),
+                            str(read.get("author") or ""),
+                            isbn13=read_isbn13,
+                            isbn10=read_isbn10,
+                            google_books_api_key=google_books_api_key,
+                            client=client,
+                        )
+                        attempt_provenance = fallback_metadata.get(
+                            "metadata_provenance", {}
+                        )
+                        metadata, identity_evidence, verified_work_id = (
+                            _verified_read_metadata(
+                                fallback_metadata,
+                                {**read, "openlibrary_work_id": ""},
+                            )
+                        )
                 else:
                     metadata = await resolve_book_metadata(
                         str(read.get("title") or ""),
@@ -5349,19 +5419,22 @@ async def refresh_read_metadata(
             if identity_evidence or attempt_error_type:
                 metadata_provenance = attempt_provenance
             else:
+                has_transient_attempt = any(
+                    isinstance(trace, dict)
+                    and trace.get("status")
+                    in {
+                        "request_error",
+                        "rate_limited",
+                        "server_error",
+                        "timeout",
+                    }
+                    for trace in attempt_provenance.get("fetch_trace", [])
+                )
                 attempt_status = (
                     "provider_unavailable"
-                    if any(
-                        isinstance(trace, dict)
-                        and trace.get("status")
-                        in {
-                            "request_error",
-                            "rate_limited",
-                            "server_error",
-                            "timeout",
-                        }
-                        for trace in attempt_provenance.get("fetch_trace", [])
-                    )
+                    if has_transient_attempt
+                    else "work_title_variant"
+                    if title_only_work_mismatch
                     else "no_verified_record"
                 )
                 metadata_provenance = _read_metadata_attempt_provenance(
@@ -8837,6 +8910,12 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
                     **resolve_kwargs,
                 )
                 enriched = {**item, "cover_url": metadata["cover_url"]}
+                resolved_title = _clean_text(
+                    metadata.get("resolved_title") or metadata.get("catalog_title") or "",
+                    500,
+                )
+                if resolved_title and not _clean_text(enriched.get("title") or "", 500):
+                    enriched["title"] = resolved_title
                 resolved_author = _clean_text(metadata.get("resolved_author") or "", 300)
                 if resolved_author and (
                     not _clean_text(enriched.get("author") or "", 300)

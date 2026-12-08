@@ -451,6 +451,123 @@ class _SanitizedPinnedByteStream(httpx.AsyncByteStream):
         await self._inner.aclose()
 
 
+async def _ensure_pinned_target_async(
+    target: PinnedRequestTarget | httpx.URL | str,
+    *,
+    allow_http: bool = False,
+    allow_allowlisted_http: bool | None = None,
+    allowed_hosts: Iterable[str] | str | None = None,
+) -> PinnedRequestTarget:
+    if isinstance(target, PinnedRequestTarget):
+        return target
+    return await resolve_pinned_target_async(
+        target,
+        allow_http=allow_http,
+        allow_allowlisted_http=allow_allowlisted_http,
+        allowed_hosts=allowed_hosts,
+    )
+
+
+def _prepare_pinned_request(
+    client: httpx.AsyncClient,
+    method: str,
+    target: PinnedRequestTarget,
+    *,
+    params: Any = None,
+    headers: Mapping[str, str] | None = None,
+    request_kwargs: Mapping[str, Any] | None = None,
+) -> tuple[httpx.URL, dict[str, Any], httpx.Request]:
+    req_url, req_headers, extensions, public_request = _build_pinned_request_context(
+        client,
+        method,
+        target,
+        params=params,
+        headers=headers,
+    )
+    call_kwargs = dict(request_kwargs or {})
+    if params is not None:
+        call_kwargs["params"] = params
+    if headers is not None or req_headers:
+        call_kwargs["headers"] = req_headers
+    if extensions is not None:
+        call_kwargs["extensions"] = extensions
+    return req_url, call_kwargs, public_request
+
+
+async def _send_pinned_bounded_async(
+    method: str,
+    target: PinnedRequestTarget | httpx.URL | str,
+    *,
+    requester: Callable[..., Any],
+    max_bytes: int,
+    client: httpx.AsyncClient | None = None,
+    timeout: float | httpx.Timeout = 30.0,
+    allow_http: bool = False,
+    allow_allowlisted_http: bool | None = None,
+    allowed_hosts: Iterable[str] | str | None = None,
+    allowed_content_types: Sequence[str] | None = None,
+    allow_missing_content_type: bool = False,
+    content_type_error: str = "Response returned an unsupported content type",
+    size_error: str = "Response is too large",
+    raise_for_status: Any = _OMIT,
+    auth: Any = _OMIT,
+    params: Any = None,
+    headers: Mapping[str, str] | None = None,
+    request_kwargs: Mapping[str, Any] | None = None,
+) -> tuple[Any, Any]:
+    resolved = await _ensure_pinned_target_async(
+        target,
+        allow_http=allow_http,
+        allow_allowlisted_http=allow_allowlisted_http,
+        allowed_hosts=allowed_hosts,
+    )
+
+    async def _execute(active_client: httpx.AsyncClient) -> tuple[Any, Any]:
+        req_url, call_kwargs, public_request = _prepare_pinned_request(
+            active_client,
+            method,
+            resolved,
+            params=params,
+            headers=headers,
+            request_kwargs=request_kwargs,
+        )
+        requester_kwargs: dict[str, Any] = {
+            "max_bytes": max_bytes,
+            "allowed_content_types": allowed_content_types,
+            "allow_missing_content_type": allow_missing_content_type,
+            "content_type_error": content_type_error,
+            "size_error": size_error,
+            "public_request": public_request,
+            "auth": auth,
+            "follow_redirects": False,
+        }
+        if raise_for_status is not _OMIT:
+            requester_kwargs["raise_for_status"] = raise_for_status
+        try:
+            return await requester(
+                active_client,
+                method,
+                req_url,
+                **requester_kwargs,
+                **call_kwargs,
+            )
+        except httpx.RequestError as exc:
+            raise _rewrite_pinned_request_error(
+                exc,
+                target=resolved,
+                public_request=public_request,
+            ) from None
+
+    if client is not None:
+        return await _execute(client)
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        follow_redirects=False,
+        trust_env=False,
+    ) as managed_client:
+        return await _execute(managed_client)
+
+
 async def send_pinned_bytes_async(
     method: str,
     target: PinnedRequestTarget | httpx.URL | str,
@@ -472,63 +589,26 @@ async def send_pinned_bytes_async(
     bytes_requester: Callable[..., Any] = stream_bytes_async,
     **request_kwargs: Any,
 ) -> tuple[Any, bytes]:
-    resolved = (
-        target
-        if isinstance(target, PinnedRequestTarget)
-        else await resolve_pinned_target_async(
-            target,
-            allow_http=allow_http,
-            allow_allowlisted_http=allow_allowlisted_http,
-            allowed_hosts=allowed_hosts,
-        )
-    )
-
-    async def _execute(active_client: httpx.AsyncClient) -> tuple[Any, bytes]:
-        req_url, req_headers, extensions, public_request = _build_pinned_request_context(
-            active_client,
-            method,
-            resolved,
-            params=params,
-            headers=headers,
-        )
-        call_kwargs = dict(request_kwargs)
-        if params is not None:
-            call_kwargs["params"] = params
-        if headers is not None or req_headers:
-            call_kwargs["headers"] = req_headers
-        if extensions is not None:
-            call_kwargs["extensions"] = extensions
-        try:
-            return await bytes_requester(
-                active_client,
-                method,
-                req_url,
-                max_bytes=max_bytes,
-                allowed_content_types=allowed_content_types,
-                allow_missing_content_type=allow_missing_content_type,
-                content_type_error=content_type_error,
-                size_error=size_error,
-                raise_for_status=raise_for_status,
-                public_request=public_request,
-                auth=auth,
-                follow_redirects=False,
-                **call_kwargs,
-            )
-        except httpx.RequestError as exc:
-            raise _rewrite_pinned_request_error(
-                exc,
-                target=resolved,
-                public_request=public_request,
-            ) from None
-
-    if client is not None:
-        return await _execute(client)
-    async with httpx.AsyncClient(
+    return await _send_pinned_bounded_async(
+        method,
+        target,
+        requester=bytes_requester,
+        max_bytes=max_bytes,
+        client=client,
         timeout=timeout,
-        follow_redirects=False,
-        trust_env=False,
-    ) as managed_client:
-        return await _execute(managed_client)
+        allow_http=allow_http,
+        allow_allowlisted_http=allow_allowlisted_http,
+        allowed_hosts=allowed_hosts,
+        allowed_content_types=allowed_content_types,
+        allow_missing_content_type=allow_missing_content_type,
+        content_type_error=content_type_error,
+        size_error=size_error,
+        raise_for_status=raise_for_status,
+        auth=auth,
+        params=params,
+        headers=headers,
+        request_kwargs=request_kwargs,
+    )
 
 
 async def send_pinned_json_async(
@@ -551,62 +631,25 @@ async def send_pinned_json_async(
     json_requester: Callable[..., Any] = stream_json_async,
     **request_kwargs: Any,
 ) -> tuple[Any, Any]:
-    resolved = (
-        target
-        if isinstance(target, PinnedRequestTarget)
-        else await resolve_pinned_target_async(
-            target,
-            allow_http=allow_http,
-            allow_allowlisted_http=allow_allowlisted_http,
-            allowed_hosts=allowed_hosts,
-        )
-    )
-
-    async def _execute(active_client: httpx.AsyncClient) -> tuple[Any, Any]:
-        req_url, req_headers, extensions, public_request = _build_pinned_request_context(
-            active_client,
-            method,
-            resolved,
-            params=params,
-            headers=headers,
-        )
-        call_kwargs = dict(request_kwargs)
-        if params is not None:
-            call_kwargs["params"] = params
-        if headers is not None or req_headers:
-            call_kwargs["headers"] = req_headers
-        if extensions is not None:
-            call_kwargs["extensions"] = extensions
-        try:
-            return await json_requester(
-                active_client,
-                method,
-                req_url,
-                max_bytes=max_bytes,
-                allowed_content_types=allowed_content_types,
-                allow_missing_content_type=allow_missing_content_type,
-                content_type_error=content_type_error,
-                size_error=size_error,
-                public_request=public_request,
-                auth=auth,
-                follow_redirects=False,
-                **call_kwargs,
-            )
-        except httpx.RequestError as exc:
-            raise _rewrite_pinned_request_error(
-                exc,
-                target=resolved,
-                public_request=public_request,
-            ) from None
-
-    if client is not None:
-        return await _execute(client)
-    async with httpx.AsyncClient(
+    return await _send_pinned_bounded_async(
+        method,
+        target,
+        requester=json_requester,
+        max_bytes=max_bytes,
+        client=client,
         timeout=timeout,
-        follow_redirects=False,
-        trust_env=False,
-    ) as managed_client:
-        return await _execute(managed_client)
+        allow_http=allow_http,
+        allow_allowlisted_http=allow_allowlisted_http,
+        allowed_hosts=allowed_hosts,
+        allowed_content_types=allowed_content_types,
+        allow_missing_content_type=allow_missing_content_type,
+        content_type_error=content_type_error,
+        size_error=size_error,
+        auth=auth,
+        params=params,
+        headers=headers,
+        request_kwargs=request_kwargs,
+    )
 
 
 async def open_pinned_stream_async(
@@ -621,15 +664,11 @@ async def open_pinned_stream_async(
     headers: Mapping[str, str] | None = None,
     **request_kwargs: Any,
 ) -> tuple[httpx.AsyncClient, httpx.Response]:
-    resolved = (
-        target
-        if isinstance(target, PinnedRequestTarget)
-        else await resolve_pinned_target_async(
-            target,
-            allow_http=allow_http,
-            allow_allowlisted_http=allow_allowlisted_http,
-            allowed_hosts=allowed_hosts,
-        )
+    resolved = await _ensure_pinned_target_async(
+        target,
+        allow_http=allow_http,
+        allow_allowlisted_http=allow_allowlisted_http,
+        allowed_hosts=allowed_hosts,
     )
     client = httpx.AsyncClient(
         timeout=timeout,
@@ -638,20 +677,14 @@ async def open_pinned_stream_async(
     )
     response: httpx.Response | None = None
     try:
-        req_url, req_headers, extensions, public_request = _build_pinned_request_context(
+        req_url, call_kwargs, public_request = _prepare_pinned_request(
             client,
             method,
             resolved,
             params=params,
             headers=headers,
+            request_kwargs=request_kwargs,
         )
-        call_kwargs = dict(request_kwargs)
-        if params is not None:
-            call_kwargs["params"] = params
-        if req_headers:
-            call_kwargs["headers"] = req_headers
-        if extensions is not None:
-            call_kwargs["extensions"] = extensions
         request = client.build_request(method, req_url, **call_kwargs)
         try:
             response = await client.send(request, stream=True, follow_redirects=False)

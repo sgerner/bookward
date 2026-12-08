@@ -1,3 +1,9 @@
+import {
+  canonicalizeEndpointKey,
+  isLocalOrPrivateHostname,
+  parseNormalizedChoice,
+} from "./provider-endpoint.js";
+
 export const EMBEDDING_BACKENDS = [
   "local",
   "fastembed",
@@ -77,19 +83,11 @@ export function parseEmbeddingBackend(
   value: unknown,
   fallback?: EmbeddingBackend,
 ): EmbeddingBackend | null {
-  if (value === undefined || value === null) {
-    return fallback ?? null;
-  }
-  if (typeof value !== "string") {
-    return null;
-  }
-  const normalized = value.trim().toLowerCase();
-  if (!normalized) {
-    return fallback ?? null;
-  }
-  return EMBEDDING_BACKEND_SET.has(normalized)
-    ? (normalized as EmbeddingBackend)
-    : null;
+  return parseNormalizedChoice<EmbeddingBackend>(
+    value,
+    EMBEDDING_BACKEND_SET,
+    fallback,
+  );
 }
 
 export function isInProcessEmbeddingBackend(backend: string): boolean {
@@ -121,115 +119,39 @@ const OPENAI_EMBEDDING_KNOWN_SUFFIXES = [
 
 const SAFE_EMBEDDING_PATH_RE = /^\/[A-Za-z0-9._~/%+:@-]*$/;
 
+const EMBEDDING_LOCAL_DOMAIN_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".lan",
+  ".home.arpa",
+] as const;
+
 export function normalizedEmbeddingEndpointKey(
   raw: string,
   backend: string,
 ): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes("\\")) return null;
-  const schemeEnd = trimmed.indexOf("://");
-  if (schemeEnd <= 0) return null;
-  const afterScheme = trimmed.slice(schemeEnd + 3);
-  const pathStart = afterScheme.indexOf("/");
-  const queryOrHashStart = afterScheme.search(/[?#]/);
-  if (queryOrHashStart !== -1) return null;
-  if (pathStart !== -1) {
-    const rawUnnormalizedPath = afterScheme.slice(pathStart);
-    if (
-      rawUnnormalizedPath.includes("%") ||
-      rawUnnormalizedPath
-        .split("/")
-        .some((segment) => segment === "." || segment === "..")
-    ) {
-      return null;
-    }
-  }
-  try {
-    const parsed = new URL(trimmed);
-    const scheme = parsed.protocol.toLowerCase();
-    if (scheme !== "http:" && scheme !== "https:") return null;
-    if (
-      !parsed.hostname ||
-      parsed.username ||
-      parsed.password ||
-      parsed.search ||
-      parsed.hash ||
-      parsed.port === "0"
-    ) {
-      return null;
-    }
-    const rawPath = parsed.pathname || "";
-    if (
-      rawPath.includes("%") ||
-      rawPath.split("/").some((seg) => seg === "." || seg === "..") ||
-      (rawPath && !SAFE_EMBEDDING_PATH_RE.test(rawPath))
-    ) {
-      return null;
-    }
-    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-    if (!host) return null;
-    const port = parsed.port || (scheme === "https:" ? "443" : "80");
-    let path = rawPath.replace(/\/+$/, "");
-    const normBackend = backend.trim().toLowerCase();
-    const suffixes =
-      normBackend === "ollama"
-        ? OLLAMA_EMBEDDING_KNOWN_SUFFIXES
-        : normBackend === "openai-compatible"
-          ? OPENAI_EMBEDDING_KNOWN_SUFFIXES
-          : [];
-    for (const suffix of suffixes) {
-      if (path.endsWith(suffix)) {
-        path = path.slice(0, -suffix.length).replace(/\/+$/, "");
-        break;
-      }
-    }
-    return `${scheme}//${host}:${port}${path}`;
-  } catch {
-    return null;
-  }
+  const normBackend = backend.trim().toLowerCase();
+  const stripSuffixes =
+    normBackend === "ollama"
+      ? OLLAMA_EMBEDDING_KNOWN_SUFFIXES
+      : normBackend === "openai-compatible"
+        ? OPENAI_EMBEDDING_KNOWN_SUFFIXES
+        : [];
+  return canonicalizeEndpointKey(raw, {
+    allowQuery: false,
+    rejectRawQueryOrHash: true,
+    rejectPortZero: true,
+    rejectEmptyHost: true,
+    safePathPattern: SAFE_EMBEDDING_PATH_RE,
+    stripSuffixes,
+  });
 }
 
 export function isLocalOrPrivateEmbeddingHostname(rawHost: string): boolean {
-  const host = rawHost
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "")
-    .replace(/\.$/, "");
-  if (!host) return false;
-  if (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal") ||
-    host.endsWith(".lan") ||
-    host.endsWith(".home.arpa") ||
-    !host.includes(".")
-  ) {
-    return true;
-  }
-  if (host.includes(":")) {
-    return (
-      host === "::1" ||
-      host === "::" ||
-      host.startsWith("fc") ||
-      host.startsWith("fd") ||
-      host.startsWith("fe80:")
-    );
-  }
-  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (!ipv4Match) return false;
-  const octets = ipv4Match.slice(1).map((part) => Number(part));
-  if (octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return false;
-  const [a, b] = octets;
-  return (
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 100 && b >= 64 && b <= 127)
-  );
+  return isLocalOrPrivateHostname(rawHost, {
+    localDomainSuffixes: EMBEDDING_LOCAL_DOMAIN_SUFFIXES,
+  });
 }
 
 export interface EmbeddingHostGuidance {

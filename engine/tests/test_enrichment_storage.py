@@ -11,7 +11,7 @@ import respx
 from afterword_engine.config import settings
 from afterword_engine.covers import METADATA_NORMALIZATION_VERSION
 from afterword_engine.database import MIGRATIONS, initialize, row, rows, transaction
-from afterword_engine.identity import read_metadata_identity_hash
+from afterword_engine.identity import ReadIdentityIndex, read_metadata_identity_hash
 from afterword_engine import ingestion
 from afterword_engine.ingestion import refresh_missing_candidate_metadata
 from afterword_engine import main as engine_main
@@ -3900,7 +3900,7 @@ def test_manual_quarantined_retry_chains_75_books_without_cooldown_while_unatten
                 with profile_scope("legacy"):
                     pending = row(
                         "SELECT COUNT(*) AS count FROM jobs "
-                        "WHERE kind IN ('candidate_quality_recovery','score') AND status IN ('queued','running')"
+                        "WHERE status IN ('queued','running')"
                     )["count"]
                 if pending == 0:
                     break
@@ -4179,3 +4179,378 @@ def test_refresh_read_metadata_clears_homonym_poisoned_work_id_falls_back_and_pr
         )["count"]
         == 1
     )
+
+
+@respx.mock
+def test_refresh_read_metadata_preserves_work_id_on_title_variants_and_falls_back_to_isbn(
+    database, monkeypatch
+):
+    pinned_ip = "207.241.239.14"
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *_args, **_kwargs: [(2, 1, 6, "", (pinned_ip, 443))],
+    )
+    monkeypatch.setattr("afterword_engine.covers.OPEN_LIBRARY_MIN_REQUEST_INTERVAL_SECONDS", 0)
+
+    regional_isbn = "9780747532743"
+    translated_isbn = "9782070518425"
+    subtitled_isbn = "9780441013593"
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE url='builtin://upcoming'"
+        ).fetchone()[0]
+        con.execute("DELETE FROM reads")
+        con.execute("UPDATE candidates SET status='rejected'")
+        for idx, (cand_title, cand_author, cand_work_id) in enumerate(
+            [
+                ("Harry Potter and the Sorcerer's Stone", "J. K. Rowling", "/works/OL82563W"),
+                ("Dune Messiah", "Frank Herbert", "/works/OL893420W"),
+            ],
+            start=1,
+        ):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,source_url,source_id,score,status,normalized_key) "
+                "VALUES(?,?,?,?,?,'recommended',?)",
+                (cand_title, cand_author, f"https://example.test/variant-{idx}", source_id, 95, f"variant-cand-{idx}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',provider='openlibrary',"
+                "provider_id=?,work_id=? WHERE candidate_id=?",
+                (cand_work_id, cand_work_id, cid),
+            )
+        regional_id = con.execute(
+            "INSERT INTO reads(title,author,rating,isbn,read_at,source) VALUES(?,?,?,?,?,?)",
+            (
+                "Harry Potter and the Philosopher's Stone",
+                "J. K. Rowling",
+                5.0,
+                regional_isbn,
+                "2024-01-10",
+                "goodreads_csv",
+            ),
+        ).lastrowid
+        translated_id = con.execute(
+            "INSERT INTO reads(title,author,rating,isbn,read_at,source) VALUES(?,?,?,?,?,?)",
+            (
+                "La pierre philosophale",
+                "J. K. Rowling",
+                4.5,
+                translated_isbn,
+                "2024-02-10",
+                "goodreads_csv",
+            ),
+        ).lastrowid
+        subtitled_id = con.execute(
+            "INSERT INTO reads(title,author,rating,isbn,read_at,source) VALUES(?,?,?,?,?,?)",
+            (
+                "Dune: Special Illustrated Edition",
+                "Frank Herbert",
+                5.0,
+                subtitled_isbn,
+                "2024-03-10",
+                "goodreads_csv",
+            ),
+        ).lastrowid
+        no_isbn_id = con.execute(
+            "INSERT INTO reads(title,author,rating,isbn,read_at,source,openlibrary_work_id) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (
+                "The Shadow of the Wind: Collector's Edition",
+                "Carlos Ruiz Zafón",
+                4.5,
+                "",
+                "2024-04-10",
+                "goodreads_csv",
+                "/works/OL77777W",
+            ),
+        ).lastrowid
+
+    # Edition endpoints for refresh_read_work_identities
+    respx.get(f"https://{pinned_ip}/isbn/{regional_isbn}.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "title": "Harry Potter and the Philosopher's Stone",
+                "isbn_13": [regional_isbn],
+                "authors": [{"key": "/authors/OL23919A"}],
+                "works": [{"key": "/works/OL82563W"}],
+            },
+        )
+    )
+    respx.get(f"https://{pinned_ip}/isbn/{translated_isbn}.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "title": "La pierre philosophale",
+                "isbn_13": [translated_isbn],
+                "authors": [{"key": "/authors/OL23919A"}],
+                "works": [{"key": "/works/OL82563W"}],
+            },
+        )
+    )
+    respx.get(f"https://{pinned_ip}/isbn/{subtitled_isbn}.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "title": "Dune",
+                "subtitle": "Special Illustrated Edition",
+                "isbn_13": [subtitled_isbn],
+                "authors": [{"key": "/authors/OL79034A"}],
+                "works": [{"key": "/works/OL893415W"}],
+            },
+        )
+    )
+
+    # Canonical work & author endpoints for refresh_read_metadata
+    respx.get(f"https://{pinned_ip}/works/OL82563W.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "key": "/works/OL82563W",
+                "title": "Harry Potter and the Sorcerer's Stone",
+                "description": "Canonical US work description.",
+                "authors": [{"author": {"key": "/authors/OL23919A"}}],
+            },
+        )
+    )
+    respx.get(f"https://{pinned_ip}/works/OL893415W.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "key": "/works/OL893415W",
+                "title": "Dune",
+                "description": "Canonical Dune work description.",
+                "authors": [{"author": {"key": "/authors/OL79034A"}}],
+            },
+        )
+    )
+    respx.get(f"https://{pinned_ip}/works/OL77777W.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "key": "/works/OL77777W",
+                "title": "La sombra del viento",
+                "description": "Canonical Spanish work description.",
+                "authors": [{"author": {"key": "/authors/OL777A"}}],
+            },
+        )
+    )
+    respx.get(f"https://{pinned_ip}/authors/OL23919A.json").mock(
+        return_value=httpx.Response(200, json={"name": "J. K. Rowling"})
+    )
+    respx.get(f"https://{pinned_ip}/authors/OL79034A.json").mock(
+        return_value=httpx.Response(200, json={"name": "Frank Herbert"})
+    )
+    respx.get(f"https://{pinned_ip}/authors/OL777A.json").mock(
+        return_value=httpx.Response(200, json={"name": "Carlos Ruiz Zafón"})
+    )
+
+    fallback_calls = []
+
+    async def fallback_book_metadata(title, author, *, isbn13="", **_kwargs):
+        fallback_calls.append((title, author, isbn13))
+        if isbn13 == translated_isbn:
+            return {
+                "metadata_provenance": {
+                    "fetched_at": "2026-10-02T12:00:00Z",
+                    "fields": {},
+                    "fetch_trace": [
+                        {
+                            "provider": "google_books",
+                            "query_kind": "isbn",
+                            "status": "no_match",
+                        }
+                    ],
+                    "source_payloads": [],
+                }
+            }
+        return _catalog_result(title, author, isbn13)
+
+    monkeypatch.setattr(ingestion, "resolve_book_metadata", fallback_book_metadata)
+
+    work_stats = asyncio.run(ingestion.refresh_read_work_identities())
+    assert work_stats["matched"] == 3
+
+    meta_stats = asyncio.run(ingestion.refresh_read_metadata())
+    assert meta_stats["checked"] == 4
+    assert meta_stats["updated"] == 2
+    assert meta_stats["remaining"] == 0
+    assert ingestion.read_metadata_refresh_remaining() == 0
+
+    # Fallback was invoked for all 3 ISBN-bearing title variants, and skipped for the no-ISBN read.
+    assert [isbn for _, _, isbn in fallback_calls] == [
+        regional_isbn,
+        translated_isbn,
+        subtitled_isbn,
+    ]
+
+    # All four reads keep their openlibrary_work_id intact.
+    assert row("SELECT openlibrary_work_id FROM reads WHERE id=?", (regional_id,)) == {
+        "openlibrary_work_id": "/works/OL82563W"
+    }
+    assert row("SELECT openlibrary_work_id FROM reads WHERE id=?", (translated_id,)) == {
+        "openlibrary_work_id": "/works/OL82563W"
+    }
+    assert row("SELECT openlibrary_work_id FROM reads WHERE id=?", (subtitled_id,)) == {
+        "openlibrary_work_id": "/works/OL893415W"
+    }
+    assert row("SELECT openlibrary_work_id FROM reads WHERE id=?", (no_isbn_id,)) == {
+        "openlibrary_work_id": "/works/OL77777W"
+    }
+
+    # Edition-matched metadata populated via ISBN fallback for regional & subtitled reads.
+    regional_meta = row(
+        "SELECT description,identity_provider FROM read_metadata WHERE read_id=?",
+        (regional_id,),
+    )
+    assert regional_meta == {
+        "description": "A catalog synopsis for Harry Potter and the Philosopher's Stone.",
+        "identity_provider": "google_books",
+    }
+    subtitled_meta = row(
+        "SELECT description,identity_provider FROM read_metadata WHERE read_id=?",
+        (subtitled_id,),
+    )
+    assert subtitled_meta == {
+        "description": "A catalog synopsis for Dune: Special Illustrated Edition.",
+        "identity_provider": "google_books",
+    }
+
+    # Unmatched ISBN fallback and no-ISBN title-variant reads record work_title_variant.
+    for rid in (translated_id, no_isbn_id):
+        meta_row = row("SELECT metadata_provenance FROM read_metadata WHERE read_id=?", (rid,))
+        provenance = json.loads(meta_row["metadata_provenance"])
+        assert provenance["attempt_status"] == "work_title_variant"
+
+    # ReadIdentityIndex.from_reads continues to suppress alternate-edition candidates in Discover.
+    all_reads = rows("SELECT * FROM reads")
+    read_index = ReadIdentityIndex.from_reads(all_reads)
+    assert read_index.matches(
+        {
+            "title": "Harry Potter and the Sorcerer's Stone",
+            "author": "J. K. Rowling",
+            "work_id": "/works/OL82563W",
+        }
+    )
+    assert read_index.matches(
+        {
+            "title": "Dune",
+            "author": "Frank Herbert",
+            "work_id": "/works/OL893415W",
+        }
+    )
+    assert read_index.matches(
+        {
+            "title": "La sombra del viento",
+            "author": "Carlos Ruiz Zafón",
+            "work_id": "/works/OL77777W",
+        }
+    )
+
+
+@respx.mock
+def test_refresh_read_metadata_clears_hard_contradictions_and_resets_lookup_attempted_at(
+    database, monkeypatch
+):
+    pinned_ip = "207.241.239.14"
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *_args, **_kwargs: [(2, 1, 6, "", (pinned_ip, 443))],
+    )
+    monkeypatch.setattr("afterword_engine.covers.OPEN_LIBRARY_MIN_REQUEST_INTERVAL_SECONDS", 0)
+
+    stamped_at = "2026-10-01T12:00:00+00:00"
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        homonym_id = con.execute(
+            "INSERT INTO reads(title,author,rating,isbn,read_at,source,openlibrary_work_id,openlibrary_lookup_attempted_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            ("The Trial", "Franz Kafka", 5.0, "9780307474278", "2024-01-01", "goodreads_csv", "/works/OL111W", stamped_at),
+        ).lastrowid
+        not_found_id = con.execute(
+            "INSERT INTO reads(title,author,rating,isbn,read_at,source,openlibrary_work_id,openlibrary_lookup_attempted_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            ("Deleted Work", "Author Two", 4.0, "9780143127550", "2024-01-02", "goodreads_csv", "/works/OL222W", stamped_at),
+        ).lastrowid
+        mismatch_id = con.execute(
+            "INSERT INTO reads(title,author,rating,isbn,read_at,source,openlibrary_work_id,openlibrary_lookup_attempted_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            ("Redirected Work", "Author Three", 4.0, "9780062316097", "2024-01-03", "goodreads_csv", "/works/OL333W", stamped_at),
+        ).lastrowid
+        invalid_id = con.execute(
+            "INSERT INTO reads(title,author,rating,isbn,read_at,source,openlibrary_work_id,openlibrary_lookup_attempted_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            ("Invalid Work", "Author Four", 4.0, "9780804172448", "2024-01-04", "goodreads_csv", "/works/OL444W", stamped_at),
+        ).lastrowid
+        outage_id = con.execute(
+            "INSERT INTO reads(title,author,rating,isbn,read_at,source,openlibrary_work_id,openlibrary_lookup_attempted_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            ("Transient Outage", "Author Five", 4.0, "9780441013593", "2024-01-05", "goodreads_csv", "/works/OL555W", stamped_at),
+        ).lastrowid
+
+    respx.get(f"https://{pinned_ip}/works/OL111W.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "key": "/works/OL111W",
+                "title": "The Trial",
+                "authors": [{"author": {"key": "/authors/OL11A"}}],
+            },
+        )
+    )
+    respx.get(f"https://{pinned_ip}/authors/OL11A.json").mock(
+        return_value=httpx.Response(200, json={"name": "Robert Whitlow"})
+    )
+    respx.get(f"https://{pinned_ip}/works/OL222W.json").mock(
+        return_value=httpx.Response(404, text="Not Found")
+    )
+    respx.get(f"https://{pinned_ip}/works/OL333W.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "key": "/works/OL999999W",
+                "title": "Redirected Work",
+            },
+        )
+    )
+    respx.get(f"https://{pinned_ip}/works/OL555W.json").mock(
+        return_value=httpx.Response(503, text="Service Unavailable")
+    )
+
+    real_resolve_work = ingestion.resolve_openlibrary_work_metadata
+
+    async def resolve_work_with_invalid(work_id, **kwargs):
+        if work_id == "/works/OL444W":
+            return await real_resolve_work("not-a-valid-work-id", **kwargs)
+        return await real_resolve_work(work_id, **kwargs)
+
+    monkeypatch.setattr(ingestion, "resolve_openlibrary_work_metadata", resolve_work_with_invalid)
+
+    async def fallback_book_metadata(title, author, *, isbn13="", **_kwargs):
+        return _catalog_result(title, author, isbn13)
+
+    monkeypatch.setattr(ingestion, "resolve_book_metadata", fallback_book_metadata)
+
+    result = asyncio.run(ingestion.refresh_read_metadata())
+    assert result["checked"] == 5
+
+    # All four hard contradictions clear openlibrary_work_id AND reset openlibrary_lookup_attempted_at to NULL.
+    for rid in (homonym_id, not_found_id, mismatch_id, invalid_id):
+        assert row(
+            "SELECT openlibrary_work_id,openlibrary_lookup_attempted_at FROM reads WHERE id=?",
+            (rid,),
+        ) == {
+            "openlibrary_work_id": "",
+            "openlibrary_lookup_attempted_at": None,
+        }
+
+    # Transient 503 preserves both openlibrary_work_id and openlibrary_lookup_attempted_at.
+    assert row(
+        "SELECT openlibrary_work_id,openlibrary_lookup_attempted_at FROM reads WHERE id=?",
+        (outage_id,),
+    ) == {
+        "openlibrary_work_id": "/works/OL555W",
+        "openlibrary_lookup_attempted_at": stamped_at,
+    }
+

@@ -1826,7 +1826,12 @@ export const actions: Actions = {
     const author = String(data.get("author") ?? "").trim().slice(0, 200);
     const isbn = String(data.get("isbn") ?? "").trim().slice(0, 32);
     if (!title && !isbn) {
-      return fail(400, { message: "Enter a book title or ISBN." });
+      return fail(400, { message: "Enter a book title and author, or an ISBN." });
+    }
+    if (title && !author && !isbn) {
+      return fail(400, {
+        message: "Enter an author alongside the title, or provide an ISBN instead.",
+      });
     }
     try {
       const result = await engine<{
@@ -1835,10 +1840,24 @@ export const actions: Actions = {
         description: string;
         cover_url: string;
         genres: string[];
+        release_date?: string | null;
+        isbn13?: string;
+        isbn10?: string;
         score: number;
         verdict: string;
         explanation: string[];
         has_reads: boolean;
+        library_status?:
+          | "read"
+          | "currently-reading"
+          | "did-not-finish"
+          | "to-read"
+          | "saved"
+          | "imported"
+          | "maybe_later"
+          | "rejected"
+          | null;
+        library_rating?: number | null;
       }>("/api/check-book", {
         method: "POST",
         body: JSON.stringify({ title, author, isbn }),
@@ -1949,7 +1968,13 @@ export const actions: Actions = {
           "/api/sources/preview",
           {
             method: "POST",
-            body: JSON.stringify({ url: url.data, filters }),
+            body: JSON.stringify({
+              url: url.data,
+              filters,
+              ...(current.lifecycle === "one_time"
+                ? { lifecycle: current.lifecycle }
+                : {}),
+            }),
           },
         );
         const untaggedCount =

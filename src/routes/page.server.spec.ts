@@ -2804,6 +2804,112 @@ describe("page actions", () => {
     expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 
+  it("forwards one_time lifecycle to source preview when editing a one-time source URL", async () => {
+    const sourcesPayload = [
+      {
+        id: 14,
+        name: "Spring Reading List",
+        url: "https://books.example/spring-2026",
+        enabled: 1,
+        kind: "web",
+        is_default: 0,
+        is_custom: true,
+        lifecycle: "one_time",
+        filters: { include_genres: ["Fantasy"], exclude_genres: [] },
+        last_status: "ok:2",
+        last_scanned_at: "2026-03-01T00:00:00Z",
+      },
+      {
+        id: 15,
+        name: "Site Main Feed",
+        url: "https://books.example/feed.xml",
+        enabled: 1,
+        kind: "web",
+        is_default: 0,
+        is_custom: true,
+        lifecycle: "permanent",
+        filters: { include_genres: [], exclude_genres: [] },
+        last_status: "ok:5",
+        last_scanned_at: "2026-03-01T00:00:00Z",
+      },
+    ];
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(sourcesPayload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 2,
+            url: "https://books.example/summer-2026",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 14,
+            name: "Summer Reading List",
+            url: "https://books.example/summer-2026",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const body = new FormData();
+    body.set("id", "14");
+    body.set("label", "Summer Reading List");
+    body.set("url", "https://books.example/summer-2026");
+    const result = await actions.editSource!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message:
+        "Source updated; a fresh scan is queued (2 books detected). Earlier books stay attributed to this source.",
+      delta: {
+        sourceUpsert: {
+          id: 14,
+          name: "Summer Reading List",
+          label: "Summer Reading List",
+          url: "https://books.example/summer-2026",
+          enabled: 1,
+          kind: "web",
+          is_default: 0,
+          is_custom: true,
+          lifecycle: "one_time",
+          filters: { include_genres: ["Fantasy"], exclude_genres: [] },
+          last_status: "ok:2",
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "http://127.0.0.1:8000/api/sources/preview",
+    );
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body)),
+    ).toEqual({
+      url: "https://books.example/summer-2026",
+      filters: { include_genres: ["Fantasy"], exclude_genres: [] },
+      lifecycle: "one_time",
+    });
+    expect(fetchMock.mock.calls[2][0]).toBe("http://127.0.0.1:8000/api/sources/14");
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[2][1] as RequestInit).body)),
+    ).toEqual({
+      name: "Summer Reading List",
+      url: "https://books.example/summer-2026",
+    });
+  });
+
   it("preserves user input when custom source validation, conflict, or preview fails", async () => {
     const invalidBody = new FormData();
     invalidBody.set("id", "14");
@@ -9549,5 +9655,84 @@ describe("page actions", () => {
         google_books_api_key: null,
       },
     });
+  });
+
+  it("validates checkBook title-without-author with HTTP 400 and forwards ISBN-only and library_status", async () => {
+    const requests: Array<{ url: string; method: string; body: unknown }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        requests.push({
+          url,
+          method: init?.method ?? "GET",
+          body: init?.body ? JSON.parse(String(init.body)) : null,
+        });
+        return new Response(
+          JSON.stringify({
+            title: "Dune",
+            author: "Frank Herbert",
+            description: "Set on Arrakis.",
+            cover_url: "",
+            genres: ["science fiction"],
+            score: 48.0,
+            verdict: "Mixed fit",
+            explanation: ["Shares science fiction themes with your read history."],
+            has_reads: true,
+            library_status: "read",
+            library_rating: 5,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+
+    const missingAll = new FormData();
+    const emptyRes = (await actions.checkBook!({
+      request: new Request("http://localhost/?/checkBook", {
+        method: "POST",
+        body: missingAll,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(emptyRes.status).toBe(400);
+    expect(emptyRes.data.message.toLowerCase()).toContain("isbn");
+
+    const titleOnly = new FormData();
+    titleOnly.set("title", "Dune");
+    const titleOnlyRes = (await actions.checkBook!({
+      request: new Request("http://localhost/?/checkBook", {
+        method: "POST",
+        body: titleOnly,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(titleOnlyRes.status).toBe(400);
+    expect(titleOnlyRes.data.message.toLowerCase()).toContain("author");
+    expect(titleOnlyRes.data.message.toLowerCase()).toContain("isbn");
+    expect(requests).toHaveLength(0);
+
+    const isbnOnly = new FormData();
+    isbnOnly.set("isbn", "9780441172719");
+    const isbnRes = (await actions.checkBook!({
+      request: new Request("http://localhost/?/checkBook", {
+        method: "POST",
+        body: isbnOnly,
+      }),
+    } as never)) as {
+      message: string;
+      bookCheck: {
+        title: string;
+        library_status?: string | null;
+        library_rating?: number | null;
+      };
+    };
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toEqual({
+      url: expect.stringMatching(/\/api\/check-book$/),
+      method: "POST",
+      body: { title: "", author: "", isbn: "9780441172719" },
+    });
+    expect(isbnRes.bookCheck.title).toBe("Dune");
+    expect(isbnRes.bookCheck.library_status).toBe("read");
+    expect(isbnRes.bookCheck.library_rating).toBe(5);
   });
 });

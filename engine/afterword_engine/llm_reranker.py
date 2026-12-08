@@ -7,7 +7,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import hashlib
 import hmac
 import ipaddress
@@ -26,9 +26,11 @@ import httpx
 
 from .config import settings
 from .event_reversals import (
+    effective_event_datetime,
     filter_active_interaction_events,
     is_undo_compensation_event,
     normalize_event_order_id,
+    parse_event_datetime,
 )
 from .http_bounds import (
     ERROR_BODY_MAX_BYTES,
@@ -42,7 +44,7 @@ from .identity import (
     book_identity,
     book_row_exact_and_prefix_match_keys,
 )
-from .ranking import is_caveat_explanation
+from .ranking import insert_ranked_explanation
 from .security import (
     redact_url,
     resolve_public_target,
@@ -893,47 +895,6 @@ def clear_llm_rerank_state(
         clear_llm_rerank_cache(profile_part)
 
 
-def _parse_datetime(value: object) -> datetime | None:
-    if isinstance(value, datetime):
-        parsed = value
-    elif isinstance(value, date):
-        parsed = datetime.combine(value, datetime.min.time())
-    elif isinstance(value, str) and value.strip():
-        raw = value.strip()
-        try:
-            parsed = datetime.fromisoformat(raw)
-        except ValueError:
-            if len(raw) == 4 and raw.isdigit():
-                year = int(raw)
-                return datetime(year, 1, 1, tzinfo=UTC) if 1000 <= year <= 9999 else None
-            if len(raw) == 7 and raw[4] in ("-", "/"):
-                try:
-                    year = int(raw[:4])
-                    month = int(raw[5:])
-                except ValueError:
-                    return None
-                if 1000 <= year <= 9999 and 1 <= month <= 12:
-                    return datetime(year, month, 1, tzinfo=UTC)
-                return None
-            parsed = None
-            for fmt in ("%Y/%m/%d", "%Y-%m-%d %H:%M:%S"):
-                try:
-                    parsed = datetime.strptime(raw, fmt)
-                    break
-                except ValueError:
-                    continue
-            if parsed is None:
-                from .read_dates import read_day
-
-                parsed_day = read_day(raw)
-                if parsed_day is None:
-                    return None
-                parsed = datetime.combine(parsed_day, datetime.min.time())
-    else:
-        return None
-    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
-
-
 def _safe_int(value: object, default: int = 0) -> int:
     if value is None or isinstance(value, bool):
         return default
@@ -1007,69 +968,8 @@ def _parse_genres(raw_genres: object, *, limit: int = 4) -> list[str]:
     return result
 
 
-_DAY_ONLY_DATE_RE = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}$")
-_PARTIAL_DATE_RE = re.compile(r"^\d{4}(?:[-/](?:0[1-9]|1[0-2]))?$")
-
-
-def _extract_read_event_metadata(raw_metadata: object) -> tuple[str | None, str | None]:
-    if not raw_metadata:
-        return None, None
-    parsed: Any = raw_metadata
-    if isinstance(raw_metadata, str):
-        text = raw_metadata.strip()
-        if not text or ("rated_at" not in text and "time_precision" not in text):
-            return None, None
-        try:
-            parsed = json.loads(text)
-        except Exception:
-            return None, None
-    if not isinstance(parsed, Mapping):
-        return None, None
-    rated_raw = parsed.get("rated_at")
-    rated_at = str(rated_raw).strip() if isinstance(rated_raw, str) and rated_raw.strip() else None
-    precision_raw = parsed.get("time_precision")
-    precision = (
-        str(precision_raw).strip().casefold()
-        if isinstance(precision_raw, str) and precision_raw.strip()
-        else None
-    )
-    return rated_at, precision
-
-
-def _is_day_precision_timestamp(raw_occurred: object, time_precision: str | None) -> bool:
-    if isinstance(raw_occurred, str) and _PARTIAL_DATE_RE.match(raw_occurred.strip()):
-        return False
-    if time_precision in {"year", "month"}:
-        return False
-    if time_precision == "day":
-        return True
-    if time_precision == "timestamp":
-        return False
-    if isinstance(raw_occurred, date) and not isinstance(raw_occurred, datetime):
-        return True
-    if isinstance(raw_occurred, str):
-        return bool(_DAY_ONLY_DATE_RE.match(raw_occurred.strip()))
-    return False
-
-
-def _effective_event_datetime(event: Mapping[str, Any]) -> datetime | None:
-    event_type = str(event.get("event_type") or event.get("action") or "").strip().casefold()
-    raw_occurred = event.get("occurred_at") or event.get("created_at")
-    if event_type != "read":
-        return _parse_datetime(raw_occurred)
-    rated_at_str, time_precision = _extract_read_event_metadata(event.get("metadata"))
-    if rated_at_str:
-        rated_dt = _parse_datetime(rated_at_str)
-        if rated_dt is not None:
-            return rated_dt
-    occurred = _parse_datetime(raw_occurred)
-    if occurred is not None and _is_day_precision_timestamp(event.get("occurred_at"), time_precision):
-        return occurred.replace(hour=23, minute=59, second=59, microsecond=999999)
-    return occurred
-
-
 def _event_chronological_key(seq_index: int, event: Mapping[str, Any]) -> tuple[int, float, int, int]:
-    occurred = _effective_event_datetime(event)
+    occurred = effective_event_datetime(event, allow_legacy_fallbacks=True)
     has_ts = 1 if occurred is not None else 0
     ts = occurred.timestamp() if occurred is not None else float("-inf")
     event_id = normalize_event_order_id(event.get("id"))
@@ -1077,7 +977,7 @@ def _event_chronological_key(seq_index: int, event: Mapping[str, Any]) -> tuple[
 
 
 def _read_recency_key(seq_index: int, read_item: Mapping[str, Any]) -> tuple[int, float, int, int]:
-    read_dt = _parse_datetime(read_item.get("read_at")) or _parse_datetime(
+    read_dt = parse_event_datetime(read_item.get("read_at")) or parse_event_datetime(
         read_item.get("created_at")
     )
     has_ts = 1 if read_dt is not None else 0
@@ -1421,34 +1321,6 @@ def _sort_reranked_head(head: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def _insert_llm_explanation(
-    existing_list: list[str],
-    message: str,
-    *,
-    positive: bool,
-    legacy_append: bool = False,
-) -> list[str]:
-    if message in existing_list:
-        return existing_list
-    if legacy_append or not positive or not existing_list:
-        return [*existing_list, message]
-    insert_at = next(
-        (
-            idx
-            for idx, line in enumerate(existing_list)
-            if line.strip().casefold().startswith("from ")
-            or line.strip().casefold().startswith("moved up ")
-            or is_caveat_explanation(line)
-        ),
-        len(existing_list),
-    )
-    return [
-        *existing_list[:insert_at],
-        message,
-        *existing_list[insert_at:],
-    ]
-
-
 def apply_llm_rerank_adjustments(
     candidates: Sequence[dict[str, Any]],
     adjustments: Sequence[dict[str, Any]],
@@ -1496,7 +1368,7 @@ def apply_llm_rerank_adjustments(
                     if legacy_explanations or positive
                     else f"Reduced: LLM delta ({applied_delta:+.2f}): {reason}"
                 )
-                cand["explanation"] = _insert_llm_explanation(
+                cand["explanation"] = insert_ranked_explanation(
                     explanation,
                     formatted,
                     positive=positive,
@@ -1585,7 +1457,7 @@ def apply_llm_rerank_order(
                     if legacy_explanations or positive
                     else f"Reduced: LLM rerank ({applied_nudge:+.2f}): {reasons[cid]}"
                 )
-                cand["explanation"] = _insert_llm_explanation(
+                cand["explanation"] = insert_ranked_explanation(
                     explanation,
                     formatted,
                     positive=positive,

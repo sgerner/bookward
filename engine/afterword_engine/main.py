@@ -1,6 +1,5 @@
 import hashlib
 import inspect
-import ipaddress
 import json
 import asyncio
 import logging
@@ -20,18 +19,16 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from contextlib import asynccontextmanager, suppress
 import httpx
-import numpy as np
 from fastapi import APIRouter, Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from cryptography.fernet import InvalidToken
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
-from .config import FERNET_KEY_VALIDATION_MESSAGE, settings
+from .config import settings
 from .database import (
     DEFAULT_DIGEST_APP_URLS,
     DEFAULT_SOURCE_URLS,
@@ -46,7 +43,6 @@ from .database import (
     is_profile_tombstoned,
     llm_rerank_settings,
     load_private_settings as _load_private_settings,
-    normalize_key,
     private_setting,
     private_settings,
     profile_restore_generation,
@@ -119,10 +115,8 @@ from .ingestion import (
     genres_match_source_filters,
     has_candidate_sources_table,
     import_csv,
-    import_goodreads_csv,
     import_goodreads_rss,
     validate_goodreads_rss_url,
-    import_goodreads_shelves,
     ingest_pasted_source,
     load_verified_read_metadata_rows_in_connection,
     normalize_source_filters,
@@ -144,7 +138,6 @@ from .http_bounds import (
     ResponseBoundsError,
     ResponseTooLargeError,
     iter_bounded_bytes_async,
-    stream_bytes_async,
     stream_json_async,
 )
 from .security import (
@@ -178,7 +171,6 @@ from .scoring import cached_vectors, rebuild_all_embeddings, score_all, score_si
 from .read_profile import ReadProfile, prepare_read_profile
 from .ranking import (
     normalize_explanation_items,
-    rank_candidates,
     rank_candidates_with_profile,
 )
 _SCORING_CACHED_VECTORS = cached_vectors
@@ -188,11 +180,7 @@ from .secret_diagnostics import (
 )
 from .secret_migration import migrate_profile_secrets
 from .secrets import (
-    auth_registry_key,
-    installation_key_path,
     migrate_auth_registry_key,
-    seal,
-    unseal,
     validate_startup_secret_key,
 )
 from .librarr import (
@@ -238,7 +226,6 @@ from .event_reversals import (
 from .learning import (
     EVENT_TYPES,
     HISTORICAL_READ_SOURCES,
-    NON_DISCOVERY_CANDIDATE_STATUSES,
     create_recommendation_run,
     build_decision_evidence,
     is_discovery_run_metadata,
@@ -247,12 +234,10 @@ from .learning import (
     record_event_in_connection,
     record_events,
     select_best_candidate_for_read_in_connection,
-    sync_read_rating_in_connection,
     validate_candidate_run_id,
     _event_marked_historical,
     _find_latest_impression,
     _impression_cutoff_us,
-    _impression_precedes,
     _impression_sort_key,
     _latest_preceding_impression,
     _latest_preceding_impression_before_cutoff,
@@ -303,7 +288,6 @@ from .quality import (
     reconcile_hidden_candidates,
     reconcile_reenabled_sources,
     _projected_verified_identity_row,
-    _strip_dynamic_flags,
     active_decision_identity_index,
 )
 from . import llm_reranker
@@ -340,8 +324,6 @@ from .oidc import (
     CodedHTTPException,
     build_authorization_url,
     oidc_client,
-    resolve_oidc_config,
-    valid_oidc_url,
 )
 from .tenancy import (
     ProfileDeletedError,
@@ -352,7 +334,6 @@ from .tenancy import (
     session_scope,
     unbind_restore_epoch,
 )
-import jwt
 
 SOURCE_SYNC_MIN_HOURS = 0
 SOURCE_SYNC_MAX_HOURS = 720
@@ -861,18 +842,20 @@ def source_sync_interval_hours(private=None):
 
 
 def _one_time_source_completed(source) -> bool:
+    last_status = str(source["last_status"] or "")
+    if last_status.startswith("deferred:"):
+        return False
     return bool(
         source["last_scanned_at"]
         or (
             source["last_attempted_at"]
-            and str(source["last_status"] or "")
-            in {"empty:0", "filtered:0", "unverified:0"}
+            and last_status in {"empty:0", "filtered:0", "unverified:0"}
         )
     )
 
 
 def source_sync_due_sources(now=None):
-    """Return enabled permanent sources and retryable failed one_time web sources due for a scheduled scan."""
+    """Return enabled permanent sources and retryable failed or deferred one_time web sources due for a scheduled scan."""
 
     interval = source_sync_interval_hours()
     if interval <= 0:
@@ -884,10 +867,10 @@ def source_sync_due_sources(now=None):
         "SELECT * FROM sources WHERE enabled=1 AND ("
         "(kind NOT IN ('builtin','association','pasted') AND lifecycle='permanent') "
         "OR ("
-        "kind='web' AND lifecycle='one_time' "
-        "AND last_scanned_at IS NULL "
-        "AND COALESCE(last_status,'') LIKE 'error:%'"
-        ")) "
+        "kind='web' AND lifecycle='one_time' AND ("
+        "(last_scanned_at IS NULL AND COALESCE(last_status,'') LIKE 'error:%') "
+        "OR COALESCE(last_status,'') LIKE 'deferred:%'"
+        "))) "
         "ORDER BY id ASC"
     )
     due = []
@@ -905,7 +888,8 @@ def source_sync_due_sources(now=None):
             continue
         if last.tzinfo is None:
             last = last.replace(tzinfo=UTC)
-        if str(source["last_status"] or "").startswith("error:"):
+        last_status = str(source["last_status"] or "")
+        if last_status.startswith("error:") or last_status.startswith("deferred:"):
             if now - last >= timedelta(seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS):
                 due.append(source)
             continue
@@ -1333,7 +1317,7 @@ def _reconcile_post_audit_sources() -> list[dict[str, Any]]:
                     if eligible_count > 0:
                         next_status = f"ok:{eligible_count}"
             elif total_count > 0 and pending_count == 0:
-                if quarantine_rows and outage_quarantine_count == len(quarantine_rows):
+                if outage_quarantine_count > 0:
                     next_status = f"deferred:{outage_quarantine_count}"
                 else:
                     next_status = "unverified:0"
@@ -1370,12 +1354,6 @@ def _reset_source_outage_quarantines(source_id: int, *, connection=None) -> int:
         return _apply(connection)
     with transaction() as con:
         return _apply(con)
-
-
-def sync_post_audit_source_health() -> int:
-    """Reconcile web source health after candidate quality audits complete."""
-
-    return len(_reconcile_post_audit_sources())
 
 
 def _enqueue_post_audit_jobs(*, check_followup: bool = True) -> dict[str, Any]:
@@ -2080,9 +2058,12 @@ async def handle_job(kind: str):
                 "SELECT * FROM sources WHERE enabled=1 "
                 "AND kind NOT IN ('builtin','association','pasted') "
                 "AND (lifecycle='permanent' OR ("
-                "lifecycle='one_time' AND last_scanned_at IS NULL "
-                "AND NOT (last_attempted_at IS NOT NULL AND (COALESCE(last_status,'') IN ('empty:0','filtered:0','unverified:0') OR COALESCE(last_status,'') LIKE 'deferred:%'))"
-                ")) "
+                "lifecycle='one_time' AND ("
+                "COALESCE(last_status,'') LIKE 'deferred:%' "
+                "OR ("
+                "last_scanned_at IS NULL "
+                "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0','unverified:0'))"
+                ")))) "
                 "ORDER BY id ASC",
             )
             sources = [
@@ -2090,12 +2071,13 @@ async def handle_job(kind: str):
                 for item in enabled_sources
                 if item["lifecycle"] == "permanent" or not _one_time_source_completed(item)
             ]
+        succeeded_source_ids: list[int] = []
         if sources:
             async with source_sync_context(len(sources)) as sync_batch:
                 async def _scan_synced_source(index: int, source: dict[str, Any]):
                     async with sync_batch.source_slot(index) as commit_gate:
                         try:
-                            return await scan_source(source), None
+                            return source["id"], await scan_source(source), None
                         except RestoreEpochError:
                             raise
                         except Exception as exc:
@@ -2104,7 +2086,7 @@ async def handle_job(kind: str):
                             await asyncio.to_thread(
                                 _record_source_scan_error, source["id"], message
                             )
-                            return 0, {
+                            return source["id"], 0, {
                                 "id": source["id"],
                                 "name": source["name"],
                                 "error": message,
@@ -2122,10 +2104,12 @@ async def handle_job(kind: str):
                             task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
                     raise
-            for collected, error in results:
+            for source_id, collected, error in results:
                 total += collected
                 if error is not None:
                     errors.append(error)
+                else:
+                    succeeded_source_ids.append(int(source_id))
         if kind == "sync_due" and len(errors) == len(sources):
             updated_sources = await asyncio.to_thread(
                 rows, "SELECT * FROM sources WHERE is_default=0 ORDER BY id ASC"
@@ -2138,6 +2122,15 @@ async def handle_job(kind: str):
             }
         metadata = await refresh_missing_candidate_metadata()
         metadata_job_id_before = await asyncio.to_thread(_enqueue_metadata_if_remaining)
+        if succeeded_source_ids:
+            def _reset_synced_outage_quarantines(source_ids: list[int]) -> int:
+                reset_count = 0
+                with transaction() as con:
+                    for sid in source_ids:
+                        reset_count += _reset_source_outage_quarantines(sid, connection=con)
+                return reset_count
+
+            await asyncio.to_thread(_reset_synced_outage_quarantines, succeeded_source_ids)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         post_audit = await asyncio.to_thread(_enqueue_post_audit_jobs)
         scored, score_superseded = await _score_all_for_current_settings()
@@ -2848,7 +2841,7 @@ async def change_own_username(payload: UsernameChangeIn, request: Request):
         raise HTTPException(400, "Enter a different username.")
     methods = await _verify_account_confirmation(account, payload.current_password, request)
     try:
-        updated = await asyncio.to_thread(
+        await asyncio.to_thread(
             identity_store.update_account_username,
             account["id"],
             clean_username,
@@ -3238,20 +3231,6 @@ async def admin_delete_account(
             503,
             "Account access was revoked, but profile cleanup could not complete immediately. Retry deleting this account or wait for background cleanup.",
         ) from exc
-
-
-def _valid_oidc_url(value: str, *, allow_local_http: bool = False) -> bool:
-    return valid_oidc_url(value, allow_local_http=allow_local_http)
-
-
-def _oidc_config():
-    config = resolve_oidc_config()
-    return config.issuer, config.discovery_url, config.redirect_uri, config.allow_local_http
-
-
-async def _oidc_metadata():
-    config, metadata = await oidc_client.get_discovery_metadata()
-    return config.issuer, config.redirect_uri, metadata
 
 
 @app.get("/auth/oidc/start")
@@ -11666,9 +11645,14 @@ async def check_book(payload: CheckBookIn):
     author = " ".join(payload.author.split()).strip()
     isbn = payload.isbn.strip()
     if not title and not isbn:
-        raise HTTPException(400, "Enter a book title or ISBN.")
+        raise HTTPException(400, "Enter a book title and author, or an ISBN.")
+    if title and not author and not isbn:
+        raise HTTPException(
+            400,
+            "Enter an author alongside the title, or provide an ISBN instead.",
+        )
     return await score_single_book(
-        title=title or isbn,
+        title=title,
         author=author,
         isbn=isbn,
     )
@@ -12193,20 +12177,6 @@ def update_nyt_settings(payload: NYTApiKeyIn):
         api_key = payload.api_key.strip()
     upsert_setting("nyt_api_key", api_key)
     return {"saved": True, "api_key_set": bool(api_key)}
-
-
-def _one_time_source_completed(source) -> bool:
-    last_status = str(source["last_status"] or "")
-    return bool(
-        source["last_scanned_at"]
-        or (
-            source["last_attempted_at"]
-            and (
-                last_status in {"empty:0", "filtered:0", "unverified:0"}
-                or last_status.startswith("deferred:")
-            )
-        )
-    )
 
 
 def _clear_google_books_metadata_lockouts(con) -> bool:

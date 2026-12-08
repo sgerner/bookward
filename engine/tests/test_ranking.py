@@ -1301,3 +1301,52 @@ def test_negative_llm_deltas_and_listwise_nudges_classify_and_sort_as_caveats():
         "Reduced: LLM delta (-1.20): Older classic canon",
         "Reduced: LLM rerank (-0.80): Secondary option",
     ]
+
+
+def test_insert_ranked_explanation_deduplicates_and_orders_before_notes_and_caveats():
+    import afterword_engine.ranking as ranking
+    from afterword_engine.ranking import insert_ranked_explanation
+
+    assert "insert_ranked_explanation" in ranking.__all__
+
+    # Deduplicates repeated messages
+    base = ["Closest highly rated title: Hyperion", "From Speculative Feed"]
+    assert insert_ranked_explanation(base, "From Speculative Feed", positive=True) is base
+
+    # Positive message inserts before "From ", "Moved up ", or caveat explanations
+    assert insert_ranked_explanation(
+        ["Closest highly rated title: Hyperion", "From Speculative Feed"],
+        "LLM delta (+0.80): Strong match",
+        positive=True,
+    ) == [
+        "Closest highly rated title: Hyperion",
+        "LLM delta (+0.80): Strong match",
+        "From Speculative Feed",
+    ]
+    assert insert_ranked_explanation(
+        ["Moved up for variety", "Reduced: LLM delta (-0.50): Slower"],
+        "Raised using books you shortlisted",
+        positive=True,
+    ) == [
+        "Raised using books you shortlisted",
+        "Moved up for variety",
+        "Reduced: LLM delta (-0.50): Slower",
+    ]
+    assert insert_ranked_explanation(
+        ["Closest highly rated title: Hyperion", "Lowered after appearing on several recent days"],
+        "LLM rerank: Great fit",
+        positive=True,
+    ) == [
+        "Closest highly rated title: Hyperion",
+        "LLM rerank: Great fit",
+        "Lowered after appearing on several recent days",
+    ]
+
+    # Negative messages and legacy_append=True append to the end
+    assert insert_ranked_explanation(
+        base, "Reduced: LLM delta (-0.60): Lower fit", positive=False
+    ) == [*base, "Reduced: LLM delta (-0.60): Lower fit"]
+    assert insert_ranked_explanation(
+        base, "LLM delta (+0.80): Strong match", positive=True, legacy_append=True
+    ) == [*base, "LLM delta (+0.80): Strong match"]
+

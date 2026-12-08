@@ -640,17 +640,20 @@ async def _lookup_open_library_record(
     isbn: str = "",
 ) -> dict[str, object]:
     query_title = _title_without_format_suffix(title) or title
-    params = {
-        ("isbn" if isbn else "title"): isbn or query_title[:500],
-        **({} if isbn else {"author": author[:300]}),
-        "limit": 5,
-        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13",
-    }
     trace: dict[str, object] = {
         "provider": "openlibrary",
         "fetched_at": _utc_now(),
         "query_kind": "isbn" if isbn else "title_author",
         "status": "request_error",
+    }
+    if not isbn and (not _normalized_title(title) or _is_unknown_cover_author(author)):
+        trace["status"] = "skipped"
+        return {"_fetch_trace": trace}
+    params = {
+        ("isbn" if isbn else "title"): isbn or query_title[:500],
+        **({} if isbn else {"author": author[:300]}),
+        "limit": 5,
+        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13",
     }
     try:
         if client is None:
@@ -681,9 +684,20 @@ async def _lookup_open_library_record(
         if not isinstance(doc, dict):
             continue
         returned_isbns = [doc.get("isbn13"), doc.get("isbn")]
-        if isbn and not _query_isbn_matches(isbn, returned_isbns):
+        evidence, identifier_verified = (
+            _isbn_identifier_evidence(isbn, returned_isbns)
+            if isbn
+            else ("not_applicable", False)
+        )
+        if isbn and evidence == "mismatch":
             mismatched_identifiers += 1
             continue
+        catalog_title = _clean_metadata_text(doc.get("title"), 500)
+        title_ok = (
+            bool(isbn and identifier_verified and catalog_title)
+            if not wanted
+            else _title_matches(wanted, doc.get("title"))
+        )
         authors = doc.get("author_name")
         catalog_author = _author_display(authors)
         author_ok = (
@@ -691,7 +705,7 @@ async def _lookup_open_library_record(
             if _is_unknown_cover_author(author)
             else _author_matches(author, authors)
         )
-        if not _title_matches(wanted, doc.get("title")) or not author_ok:
+        if not title_ok or not author_ok:
             continue
         release_date, date_kind, release_date_source_field = _openlibrary_publication_date(doc)
         synopsis = _clean_metadata_text(doc.get("description"))
@@ -779,17 +793,20 @@ async def _lookup_google_books_record(
     google_books_api_key: str = "",
 ) -> dict[str, object]:
     query_title = _title_without_format_suffix(title) or title
-    params = {"q": f"isbn:{isbn}" if isbn else f"intitle:{query_title[:300]} inauthor:{author[:200]}", "maxResults": 5}
-    if google_books_api_key:
-        # Google Books accepts credentials as a query parameter. The URL is
-        # intentionally excluded from traces and logs so this stays private.
-        params["key"] = google_books_api_key
     trace: dict[str, object] = {
         "provider": "google_books",
         "fetched_at": _utc_now(),
         "query_kind": "isbn" if isbn else "title_author",
         "status": "request_error",
     }
+    if not isbn and (not _normalized_title(title) or _is_unknown_cover_author(author)):
+        trace["status"] = "skipped"
+        return {"_fetch_trace": trace}
+    params = {"q": f"isbn:{isbn}" if isbn else f"intitle:{query_title[:300]} inauthor:{author[:200]}", "maxResults": 5}
+    if google_books_api_key:
+        # Google Books accepts credentials as a query parameter. The URL is
+        # intentionally excluded from traces and logs so this stays private.
+        params["key"] = google_books_api_key
     try:
         if client is None:
             async with metadata_client() as owned_client:
@@ -846,16 +863,27 @@ async def _lookup_google_books_record(
             for value in info.get("industryIdentifiers", [])
             if isinstance(value, dict) and value.get("type") in {"ISBN_10", "ISBN_13"}
         ]
-        if isbn and not _query_isbn_matches(isbn, identifiers):
+        evidence, identifier_verified = (
+            _isbn_identifier_evidence(isbn, identifiers)
+            if isbn
+            else ("not_applicable", False)
+        )
+        if isbn and evidence == "mismatch":
             mismatched_identifiers += 1
             continue
+        catalog_title = _clean_metadata_text(info.get("title"), 500)
+        title_ok = (
+            bool(isbn and identifier_verified and catalog_title)
+            if not wanted
+            else _title_matches(wanted, info.get("title"))
+        )
         catalog_author = _author_display(info.get("authors"))
         author_ok = (
             bool(isbn and not _is_unknown_cover_author(catalog_author))
             if _is_unknown_cover_author(author)
             else _author_matches(author, info.get("authors"))
         )
-        if not _title_matches(wanted, info.get("title")) or not author_ok:
+        if not title_ok or not author_ok:
             continue
         release_date, date_kind = _publication_date(info.get("publishedDate"))
         description = _clean_metadata_text(info.get("description"))
@@ -1045,6 +1073,7 @@ async def resolve_book_metadata(
         "work_id": "",
         "catalog_title": "",
         "catalog_author": "",
+        "resolved_title": "",
         "resolved_author": "",
         "title_match": 0.0,
         "author_match": 0.0,
@@ -1065,6 +1094,7 @@ async def resolve_book_metadata(
     traces: list[dict[str, object]] = []
     records: list[dict[str, object]] = []
     has_source_isbn = bool(source_isbn13 or source_isbn10)
+    title_is_blank = not _clean_metadata_text(title, 500)
     author_is_unknown = _is_unknown_cover_author(author)
     if (
         (
@@ -1074,8 +1104,9 @@ async def resolve_book_metadata(
             or not supplied_url
             or (prefer_isbn_cover and has_source_isbn)
             or (author_is_unknown and has_source_isbn)
+            or (title_is_blank and has_source_isbn)
         )
-        and title
+        and (not title_is_blank or has_source_isbn)
         and (not author_is_unknown or has_source_isbn)
     ):
         async def _lookup_provider_with_fallback(lookup):
@@ -1108,7 +1139,7 @@ async def resolve_book_metadata(
             trace = record.get("_fetch_trace")
             if isinstance(trace, dict):
                 provider_traces.append(trace)
-            if not record.get("provider") and has_source_isbn and not author_is_unknown:
+            if not record.get("provider") and has_source_isbn and not author_is_unknown and not title_is_blank:
                 # An ISBN miss or contradiction can still be followed by an
                 # identity-verified title/author query. The ISBN result itself
                 # is never accepted when its returned identifier disagrees.
@@ -1124,6 +1155,7 @@ async def resolve_book_metadata(
                 prefer_isbn_cover
                 and has_source_isbn
                 and not author_is_unknown
+                and not title_is_blank
                 and not supplied_url
                 and isinstance(trace, dict)
                 and trace.get("query_kind") == "isbn"
@@ -1291,6 +1323,25 @@ async def resolve_book_metadata(
         result["genres_provider"] = genre_sources[0]["provider"]
         result["genres_provider_id"] = genre_sources[0]["provider_id"]
 
+    verified_title_record = None
+    if title_is_blank and has_source_isbn:
+        verified_title_record = next(
+            (
+                record
+                for record in records
+                if _clean_metadata_text(record.get("catalog_title"), 500)
+                and isinstance(record.get("_fetch_trace"), dict)
+                and record["_fetch_trace"].get("query_kind") == "isbn"
+                and record["_fetch_trace"].get("identifier_verified") is True
+            ),
+            None,
+        )
+        if verified_title_record:
+            result["resolved_title"] = _clean_metadata_text(
+                verified_title_record.get("catalog_title"), 500
+            )
+
+    verified_author_record = None
     if author_is_unknown and has_source_isbn:
         verified_author_record = next(
             (
@@ -1319,7 +1370,7 @@ async def resolve_book_metadata(
     ) or next(
         (record for record in records if record.get("provider") == result["release_date_provider"] and record.get("provider_id") == result["release_date_provider_id"]),
         None,
-    )
+    ) or verified_title_record or verified_author_record
     if primary_record:
         result["provider"] = primary_record.get("provider", "")
         result["provider_id"] = primary_record.get("provider_id", "")

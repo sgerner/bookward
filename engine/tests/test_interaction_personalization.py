@@ -4,6 +4,7 @@ import time
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
+import afterword_engine.event_reversals as event_reversals
 import afterword_engine.interaction_personalization as ip
 from afterword_engine.interaction_personalization import (
     MAX_INTERACTION_EVENTS,
@@ -827,7 +828,7 @@ def _eager_reference_observations(events, *, now, interaction_vectors=None):
     """Reference implementation matching the original sort-then-overwrite loop."""
 
     def legacy_order(event):
-        occurred = ip._parse_datetime(event.get("occurred_at"))
+        occurred = event_reversals.parse_event_datetime(event.get("occurred_at"))
         timestamp = occurred.timestamp() if occurred else float("-inf")
         try:
             event_id = int(event.get("id") or 0)
@@ -852,7 +853,7 @@ def _eager_reference_observations(events, *, now, interaction_vectors=None):
         if identity == "\x1f":
             continue
         label, reliability = ip._event_label(event)
-        occurred = ip._parse_datetime(event.get("occurred_at"))
+        occurred = event_reversals.parse_event_datetime(event.get("occurred_at"))
         try:
             candidate_id = int(event.get("candidate_id"))
         except (TypeError, ValueError):
@@ -993,7 +994,7 @@ def test_latest_observations_parses_datetime_once_and_skips_inactive_features(
 ):
     parse_calls = 0
     feature_titles = []
-    original_parse = ip._parse_datetime
+    original_parse = event_reversals.parse_event_datetime
     original_features = ip._book_features
 
     def counting_parse(value):
@@ -1005,7 +1006,7 @@ def test_latest_observations_parses_datetime_once_and_skips_inactive_features(
         feature_titles.append(item.get("title"))
         return original_features(item)
 
-    monkeypatch.setattr(ip, "_parse_datetime", counting_parse)
+    monkeypatch.setattr(event_reversals, "parse_event_datetime", counting_parse)
     monkeypatch.setattr(ip, "_book_features", counting_features)
 
     events = [
@@ -1336,7 +1337,7 @@ def test_same_day_read_end_of_day_override_and_next_day_restore():
     assert by_candidate[20]["label"] == 0.0
     assert 30 not in by_candidate
     assert 40 not in by_candidate
-    assert ip._effective_event_datetime(
+    assert event_reversals.effective_event_datetime(
         {
             "event_type": "read",
             "occurred_at": "2026",
@@ -2291,3 +2292,60 @@ def test_ceiling_and_floor_cards_with_zero_post_clamp_delta_omit_reasons_and_cou
     legacy_by_id = {item["id"]: item for item in legacy_ranked}
     assert any("Raised using" in line for line in legacy_by_id[901]["explanation"])
     assert any("Lowered using" in line for line in legacy_by_id[903]["explanation"])
+
+
+def test_shared_effective_event_datetime_and_metadata_modes():
+    # Strict mode (allow_legacy_fallbacks=False): does not fall back to created_at or action,
+    # and does not strip padded event_type.
+    missing_occurred = {
+        "action": "read",
+        "created_at": "2025-06-10",
+    }
+    assert event_reversals.effective_event_datetime(missing_occurred) is None
+    assert event_reversals.effective_event_datetime(
+        missing_occurred, allow_legacy_fallbacks=True
+    ) == datetime(2025, 6, 10, 0, 0, tzinfo=UTC)
+
+    # When occurred_at is present as a day-only date, allow_legacy_fallbacks=True still
+    # treats it as day-precision (end of day).
+    day_read_via_action = {
+        "action": "  READ  ",
+        "occurred_at": "2025-06-10",
+    }
+    assert event_reversals.effective_event_datetime(
+        day_read_via_action, allow_legacy_fallbacks=True
+    ) == datetime(2025, 6, 10, 23, 59, 59, 999999, tzinfo=UTC)
+
+    # Padded event_type is NOT stripped when allow_legacy_fallbacks=False, so it does not
+    # match "read" and keeps midnight instead of end-of-day.
+    padded_read = {
+        "event_type": " read ",
+        "occurred_at": "2025-06-10",
+    }
+    assert event_reversals.effective_event_datetime(
+        padded_read, allow_legacy_fallbacks=False
+    ) == datetime(2025, 6, 10, 0, 0, tzinfo=UTC)
+    assert event_reversals.effective_event_datetime(
+        padded_read, allow_legacy_fallbacks=True
+    ) == datetime(2025, 6, 10, 23, 59, 59, 999999, tzinfo=UTC)
+
+    # Partial years remain start-of-year even when time_precision='day'.
+    partial_year_read = {
+        "event_type": "read",
+        "occurred_at": "2024",
+        "metadata": json.dumps({"time_precision": "day"}),
+    }
+    for allow_legacy in (False, True):
+        assert event_reversals.effective_event_datetime(
+            partial_year_read, allow_legacy_fallbacks=allow_legacy
+        ) == datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
+
+    # Malformed metadata JSON returns (None, None) cleanly via ValueError catch.
+    assert event_reversals.extract_read_event_metadata('{"rated_at": bad}') == (None, None)
+    assert event_reversals.parse_event_datetime("  2024/05  ") == datetime(
+        2024, 5, 1, 0, 0, tzinfo=UTC
+    )
+    assert event_reversals._parse_event_timestamp("2024") == datetime(
+        2024, 1, 1, 0, 0, tzinfo=UTC
+    )
+

@@ -9,6 +9,7 @@ on sourceless fixtures.
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from collections.abc import Iterable, Mapping
@@ -299,7 +300,11 @@ def filter_active_interaction_events(
     return active
 
 
-def _parse_event_timestamp(value: object) -> datetime | None:
+_DAY_ONLY_DATE_RE = re.compile(r"^\d{4}[-/]\d{2}[-/]\d{2}$")
+_PARTIAL_DATE_RE = re.compile(r"^\d{4}(?:[-/](?:0[1-9]|1[0-2]))?$")
+
+
+def parse_event_datetime(value: object) -> datetime | None:
     if isinstance(value, datetime):
         parsed = value
     elif isinstance(value, date):
@@ -309,6 +314,18 @@ def _parse_event_timestamp(value: object) -> datetime | None:
         try:
             parsed = datetime.fromisoformat(raw)
         except ValueError:
+            if len(raw) == 4 and raw.isdigit():
+                year = int(raw)
+                return datetime(year, 1, 1, tzinfo=UTC) if 1000 <= year <= 9999 else None
+            if len(raw) == 7 and raw[4] in ("-", "/"):
+                try:
+                    year = int(raw[:4])
+                    month = int(raw[5:])
+                except ValueError:
+                    return None
+                if 1000 <= year <= 9999 and 1 <= month <= 12:
+                    return datetime(year, month, 1, tzinfo=UTC)
+                return None
             try:
                 parsed = datetime.strptime(raw, "%Y/%m/%d")
             except ValueError:
@@ -324,6 +341,86 @@ def _parse_event_timestamp(value: object) -> datetime | None:
     else:
         return None
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
+
+
+def _parse_event_timestamp(value: object) -> datetime | None:
+    return parse_event_datetime(value)
+
+
+def extract_read_event_metadata(raw_metadata: object) -> tuple[str | None, str | None]:
+    if not raw_metadata:
+        return None, None
+    parsed: Any = raw_metadata
+    if isinstance(raw_metadata, str):
+        text = raw_metadata.strip()
+        if not text or ("rated_at" not in text and "time_precision" not in text):
+            return None, None
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return None, None
+    if not isinstance(parsed, Mapping):
+        return None, None
+    rated_raw = parsed.get("rated_at")
+    rated_at = str(rated_raw).strip() if isinstance(rated_raw, str) and rated_raw.strip() else None
+    precision_raw = parsed.get("time_precision")
+    precision = (
+        str(precision_raw).strip().casefold()
+        if isinstance(precision_raw, str) and precision_raw.strip()
+        else None
+    )
+    return rated_at, precision
+
+
+def is_day_precision_timestamp(raw_occurred: object, time_precision: str | None) -> bool:
+    if isinstance(raw_occurred, str) and _PARTIAL_DATE_RE.match(raw_occurred.strip()):
+        return False
+    if time_precision in {"year", "month"}:
+        return False
+    if time_precision == "day":
+        return True
+    if time_precision == "timestamp":
+        return False
+    if isinstance(raw_occurred, date) and not isinstance(raw_occurred, datetime):
+        return True
+    if isinstance(raw_occurred, str):
+        return bool(_DAY_ONLY_DATE_RE.match(raw_occurred.strip()))
+    return False
+
+
+def effective_event_datetime(
+    event: Mapping[str, Any],
+    *,
+    event_type: str | None = None,
+    allow_legacy_fallbacks: bool = False,
+) -> datetime | None:
+    if event_type is not None:
+        resolved_type = event_type
+    elif allow_legacy_fallbacks:
+        resolved_type = (
+            str(event.get("event_type") or event.get("action") or "").strip().casefold()
+        )
+    else:
+        resolved_type = str(event.get("event_type") or "").casefold()
+
+    raw_occurred_at = event.get("occurred_at")
+    raw_occurred = (
+        raw_occurred_at or event.get("created_at")
+        if allow_legacy_fallbacks
+        else raw_occurred_at
+    )
+    if resolved_type != "read":
+        return parse_event_datetime(raw_occurred)
+    rated_at_str, time_precision = extract_read_event_metadata(event.get("metadata"))
+    if rated_at_str:
+        rated_dt = parse_event_datetime(rated_at_str)
+        if rated_dt is not None:
+            return rated_dt
+    occurred = parse_event_datetime(raw_occurred)
+    precision_source = raw_occurred_at if allow_legacy_fallbacks else raw_occurred
+    if occurred is not None and is_day_precision_timestamp(precision_source, time_precision):
+        return occurred.replace(hour=23, minute=59, second=59, microsecond=999999)
+    return occurred
 
 
 def filter_active_embedding_signal_events(

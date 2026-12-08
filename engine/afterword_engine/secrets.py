@@ -1,8 +1,6 @@
 import base64
 import logging
-import os
 import re
-import tempfile
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -23,6 +21,7 @@ from .registry_keys import (
     fallback_auth_registry_keys,
     get_auth_registry_key,
     migrate_auth_registry_key as _migrate_auth_registry_key,
+    read_or_create_private_key_file,
     read_valid_fernet_key,
     register_cache_mirror,
 )
@@ -107,64 +106,15 @@ def _profile_database_for_key(path: Path) -> Path | None:
     return None
 
 
-def _create_private_key_file(path: Path, key_bytes: bytes) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if path.parent.name == "profiles":
-        try:
-            path.parent.chmod(0o700)
-        except OSError:
-            pass
-    descriptor, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(key_bytes)
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            os.link(tmp_path, path)
-        except FileExistsError:
-            pass
-        except OSError:
-            try:
-                excl_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                os.fchmod(excl_fd, 0o600)
-                with os.fdopen(excl_fd, "wb") as excl_handle:
-                    excl_handle.write(key_bytes)
-                    excl_handle.flush()
-                    os.fsync(excl_handle.fileno())
-            except FileExistsError:
-                pass
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
-
-def _read_or_create_key_file(path: Path) -> bytes:
-    if path.is_symlink():
-        raise RuntimeError("Secret key file cannot be a symlink")
-    if not path.exists():
-        _create_private_key_file(path, Fernet.generate_key())
-    else:
-        try:
-            path.chmod(0o600)
-        except OSError:
-            LOGGER.warning(
-                "Could not restrict permissions on existing key file %s", path.name
-            )
-    if path.is_symlink():
-        raise RuntimeError("Secret key file cannot be a symlink")
-    return path.read_bytes().strip()
-
-
 def _generated_key(path: Path) -> bytes:
     if path == auth_registry_key_path():
         return ensure_auth_registry_key_file(path)
+    restrict_parent_mode = path.parent.name == "profiles"
     db_path = _profile_database_for_key(path)
     if db_path is None:
-        return _read_or_create_key_file(path)
+        return read_or_create_private_key_file(
+            path, restrict_parent_mode=restrict_parent_mode, logger=LOGGER
+        )
     from .database import database_lock
 
     lock = database_lock(db_path)
@@ -172,7 +122,9 @@ def _generated_key(path: Path) -> bytes:
         raise ProfileDeletedError("Profile has been deleted")
     owner = lock.acquire_connection()
     try:
-        return _read_or_create_key_file(path)
+        return read_or_create_private_key_file(
+            path, restrict_parent_mode=restrict_parent_mode, logger=LOGGER
+        )
     finally:
         lock.release_connection(owner)
 

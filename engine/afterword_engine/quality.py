@@ -208,7 +208,6 @@ _DERIVATIVE_CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"literature\s+guides?|book\s+notes|study\s+notes)\b"
             r"|\b(?:summary|review)\s+(?:and|&)\s+analysis\b"
             r"|\b(?:detailed|critical|comprehensive|character)\s+analysis\b"
-            r"|^\s*(?:a\s+)?(?:guide|analysis|review|notes|overview)\s+(?:of|to|for|on)\b"
             r"|\([^()]*\b(?:analysis|study|discussion\s+questions)\b[^()]*\)",
             re.IGNORECASE,
         ),
@@ -265,7 +264,6 @@ _LOCAL_DERIVATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|\b(?:companions?|guides?|handbooks?|manuals?)\b.*\b(?:unofficial|unauthorized)\b"
             r"|\b(?:unofficial|unauthorized)\s+companions?\b"
             r"|\b(?:reader'?s?|viewing|listening|official|series|episode|ultimate)\s+companions?\b"
-            r"|\bcompanions?\s+(?:to|for)\b"
             r"|\btrivia\s+(?:and|&|book|guide|questions)\b",
             re.IGNORECASE,
         ),
@@ -4545,6 +4543,46 @@ def recover_stale_hidden_candidates(
     return len(recoverable_ids)
 
 
+def requeue_falsely_rejected_local_derivatives(con) -> int:
+    """Requeue candidates previously rejected solely by broad local study_guide/unofficial_companion regexes."""
+
+    candidate_rows = con.execute(
+        f"""SELECT c.id, c.title, c.author, c.source_url, c.isbn13, c.isbn10, c.genres,
+        q.flags_json
+        FROM candidates c
+        JOIN candidate_quality q ON q.candidate_id = c.id
+        WHERE c.status = 'rejected'
+          AND q.quality_status = 'rejected'
+          AND COALESCE(q.provider, '') = ''
+          AND (q.flags_json LIKE '%study_guide%' OR q.flags_json LIKE '%unofficial_companion%')
+          AND {_HIDDEN_USER_DISMISSAL_GUARD_SQL}"""
+    ).fetchall()
+    if not candidate_rows:
+        return 0
+    requeue_ids: list[int] = []
+    for item in candidate_rows:
+        item_dict = dict(item)
+        existing_flags = _parse_quality_flags(item_dict.get("flags_json"))
+        if not (existing_flags & {"study_guide", "unofficial_companion"}):
+            continue
+        if intrinsic_local_rejection_flags(item_dict):
+            continue
+        requeue_ids.append(int(item_dict["id"]))
+    if not requeue_ids:
+        return 0
+    con.executemany(
+        "UPDATE candidates SET status='new', score=0, explanation='[]', score_batch_id=NULL, "
+        "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='rejected'",
+        ((cid,) for cid in requeue_ids),
+    )
+    con.executemany(
+        "UPDATE candidate_quality SET quality_status='pending', flags_json='[]', "
+        "updated_at=CURRENT_TIMESTAMP WHERE candidate_id=? AND quality_status='rejected'",
+        ((cid,) for cid in requeue_ids),
+    )
+    return len(requeue_ids)
+
+
 def _dedupe_checkpoint(step: int = 0, *, interval: int = _DEDUPE_YIELD_INTERVAL) -> None:
     if step == 0 or step % interval == 0:
         _verify_active_write_context()
@@ -4574,6 +4612,8 @@ def _dedupe_and_hide(
             return True
         return False
     changed = 0
+    if not has_target_scope and scoped_ids is None:
+        changed += requeue_falsely_rejected_local_derivatives(con)
     candidate_status_updates: list[tuple[int]] = []
     rejected_status_updates: list[tuple[int]] = []
     promoted_ids: list[int] = []
@@ -5358,6 +5398,13 @@ def _persist_audit_subbatch_stage(
     return batch_counts, batch_status_changed, batch_enriched
 
 
+def _requeue_falsely_rejected_local_derivatives_stage() -> int:
+    verify_restore_fence(for_write=True)
+    verify_active_job_claim()
+    with _audit_write_transaction() as con:
+        return requeue_falsely_rejected_local_derivatives(con)
+
+
 def _dedupe_audit_candidates_stage() -> int:
     verify_restore_fence(for_write=True)
     verify_active_job_claim()
@@ -5455,6 +5502,8 @@ async def audit_candidates(
         }
 
     for_write = not dry_run
+    if for_write:
+        await run_fenced_write_stage(_requeue_falsely_rejected_local_derivatives_stage)
     candidates, google_books_api_key = await asyncio.to_thread(
         lambda: _select_audit_candidates_stage(
             only_pending=only_pending,

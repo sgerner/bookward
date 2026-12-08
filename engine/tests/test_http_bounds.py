@@ -1192,3 +1192,350 @@ def test_google_books_key_validation_and_error_streams_enforce_byte_caps(monkeyp
     assert html_error_stream.closed is True
 
 
+def test_pinned_dispatch_requester_overrides_and_header_forwarding(monkeypatch) -> None:
+    from afterword_engine import security
+    from afterword_engine.http_bounds import _OMIT
+
+    pin_public_dns(monkeypatch)
+
+    bytes_calls: list[dict] = []
+    json_calls: list[dict] = []
+
+    async def fake_bytes_requester(client, method, url, **kwargs):
+        bytes_calls.append({"client": client, "method": method, "url": url, "kwargs": kwargs})
+        return httpx.Response(200, content=b"ok"), b"ok"
+
+    async def fake_json_requester(client, method, url, **kwargs):
+        json_calls.append({"client": client, "method": method, "url": url, "kwargs": kwargs})
+        return httpx.Response(200, json={"ok": True}), {"ok": True}
+
+    async def run():
+        # 1. Pinned bytes_requester override receives raise_for_status, auth=_OMIT, Host, and SNI.
+        _resp, body = await security.send_pinned_bytes_async(
+            "POST",
+            "https://api.example.test/bytes",
+            max_bytes=4096,
+            raise_for_status=False,
+            params={"token": "secret-bytes"},
+            headers={"X-Custom": "1"},
+            json={"a": 1},
+            bytes_requester=fake_bytes_requester,
+        )
+        assert body == b"ok"
+
+        # 2. Pinned json_requester override omits raise_for_status and preserves auth=_OMIT.
+        _resp, payload = await security.send_pinned_json_async(
+            "GET",
+            "https://api.example.test/json",
+            max_bytes=4096,
+            params={"token": "secret-json"},
+            headers=None,
+            json_requester=fake_json_requester,
+        )
+        assert payload == {"ok": True}
+
+        # 3. Allowlisted targets: empty headers={} is forwarded; headers=None is omitted.
+        await security.send_pinned_bytes_async(
+            "GET",
+            "http://internal.local:8080/empty-headers",
+            max_bytes=4096,
+            allow_allowlisted_http=True,
+            allowed_hosts="internal.local",
+            headers={},
+            bytes_requester=fake_bytes_requester,
+        )
+        await security.send_pinned_bytes_async(
+            "GET",
+            "http://internal.local:8080/none-headers",
+            max_bytes=4096,
+            allow_allowlisted_http=True,
+            allowed_hosts="internal.local",
+            headers=None,
+            bytes_requester=fake_bytes_requester,
+        )
+        await security.send_pinned_json_async(
+            "GET",
+            "http://internal.local:8080/empty-json-headers",
+            max_bytes=4096,
+            allow_allowlisted_http=True,
+            allowed_hosts="internal.local",
+            headers={},
+            json_requester=fake_json_requester,
+        )
+        await security.send_pinned_json_async(
+            "GET",
+            "http://internal.local:8080/none-json-headers",
+            max_bytes=4096,
+            allow_allowlisted_http=True,
+            allowed_hosts="internal.local",
+            headers=None,
+            json_requester=fake_json_requester,
+        )
+
+    asyncio.run(run())
+
+    # Verify pinned bytes_requester call.
+    b_pinned = bytes_calls[0]
+    assert b_pinned["url"].host == PINNED_IP
+    assert b_pinned["kwargs"]["raise_for_status"] is False
+    assert b_pinned["kwargs"]["auth"] is _OMIT
+    assert b_pinned["kwargs"]["follow_redirects"] is False
+    assert b_pinned["kwargs"]["headers"] == {"X-Custom": "1", "Host": "api.example.test"}
+    assert b_pinned["kwargs"]["extensions"] == {"sni_hostname": "api.example.test"}
+    assert b_pinned["kwargs"]["json"] == {"a": 1}
+    assert str(b_pinned["kwargs"]["public_request"].url) == "https://api.example.test/bytes?[redacted]"
+
+    # Verify pinned json_requester call omits raise_for_status.
+    j_pinned = json_calls[0]
+    assert j_pinned["url"].host == PINNED_IP
+    assert "raise_for_status" not in j_pinned["kwargs"]
+    assert j_pinned["kwargs"]["auth"] is _OMIT
+    assert j_pinned["kwargs"]["follow_redirects"] is False
+    assert j_pinned["kwargs"]["headers"] == {"Host": "api.example.test"}
+    assert j_pinned["kwargs"]["extensions"] == {"sni_hostname": "api.example.test"}
+    assert str(j_pinned["kwargs"]["public_request"].url) == "https://api.example.test/json?[redacted]"
+
+    # Verify allowlisted bytes_requester calls for headers={} vs headers=None.
+    b_empty = bytes_calls[1]
+    assert b_empty["url"].host == "internal.local"
+    assert b_empty["kwargs"]["headers"] == {}
+    assert "extensions" not in b_empty["kwargs"]
+
+    b_none = bytes_calls[2]
+    assert b_none["url"].host == "internal.local"
+    assert "headers" not in b_none["kwargs"]
+    assert "extensions" not in b_none["kwargs"]
+
+    # Verify allowlisted json_requester calls for headers={} vs headers=None.
+    j_empty = json_calls[1]
+    assert j_empty["url"].host == "internal.local"
+    assert "raise_for_status" not in j_empty["kwargs"]
+    assert j_empty["kwargs"]["headers"] == {}
+    assert "extensions" not in j_empty["kwargs"]
+
+    j_none = json_calls[2]
+    assert j_none["url"].host == "internal.local"
+    assert "raise_for_status" not in j_none["kwargs"]
+    assert "headers" not in j_none["kwargs"]
+    assert "extensions" not in j_none["kwargs"]
+
+
+def test_open_pinned_stream_async_headers_allowlist_sanitization_and_cleanup(monkeypatch) -> None:
+    from afterword_engine import security
+
+    pin_public_dns(monkeypatch)
+
+    real_async_client = httpx.AsyncClient
+    sent_build_calls: list[dict] = []
+    client_init_kwargs: list[dict] = []
+    closed_clients: list[bool] = []
+
+    class TrackingClient(real_async_client):
+        def __init__(self, *args, **kwargs):
+            client_init_kwargs.append(dict(kwargs))
+            self._built_kwargs: dict[int, dict] = {}
+            super().__init__(*args, **kwargs)
+
+        def build_request(self, method, url, **kwargs):
+            req = super().build_request(method, url, **kwargs)
+            self._built_kwargs[id(req)] = {"method": method, "url": url, "kwargs": dict(kwargs)}
+            return req
+
+        async def send(self, request, *args, **kwargs):
+            if id(request) in self._built_kwargs:
+                sent_build_calls.append(self._built_kwargs[id(request)])
+            return await super().send(request, *args, **kwargs)
+
+        async def aclose(self):
+            closed_clients.append(True)
+            await super().aclose()
+
+    class MidStreamError(httpx.AsyncByteStream):
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def __aiter__(self):
+            yield b"chunk1"
+            raise httpx.ReadTimeout(f"Read timeout from {PINNED_IP}:443")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/send-fail":
+            raise httpx.ConnectTimeout(
+                f"Connect timeout to {PINNED_IP}:443 for https://{PINNED_IP}/send-fail?secret=tok"
+            )
+        if request.url.path == "/mid-fail":
+            return httpx.Response(200, stream=MidStreamError(), request=request)
+        return httpx.Response(200, content=b"stream-ok", request=request)
+
+    monkeypatch.setattr(
+        security.httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: TrackingClient(
+            *args, transport=httpx.MockTransport(handler), **kwargs
+        ),
+    )
+
+    async def run():
+        # 1. Allowlisted target with explicit empty headers={} forwards headers={}.
+        c1, r1 = await security.open_pinned_stream_async(
+            "GET",
+            "http://internal.local:8080/empty",
+            allow_allowlisted_http=True,
+            allowed_hosts="internal.local",
+            headers={},
+        )
+        await r1.aclose()
+        await c1.aclose()
+
+        # 2. Allowlisted target with headers=None omits headers kwarg.
+        c2, r2 = await security.open_pinned_stream_async(
+            "GET",
+            "http://internal.local:8080/none",
+            allow_allowlisted_http=True,
+            allowed_hosts="internal.local",
+            headers=None,
+        )
+        await r2.aclose()
+        await c2.aclose()
+
+        # 3. Initial send RequestError is sanitized and closes the managed client.
+        with pytest.raises(httpx.ConnectTimeout) as send_exc:
+            await security.open_pinned_stream_async(
+                "GET",
+                "https://stream.example.test/send-fail",
+                params={"secret": "tok"},
+            )
+
+        # 4. Mid-stream RequestError is sanitized by _SanitizedPinnedByteStream.
+        c4, r4 = await security.open_pinned_stream_async(
+            "GET",
+            "https://stream.example.test/mid-fail",
+            params={"secret": "tok"},
+        )
+        try:
+            with pytest.raises(httpx.ReadTimeout) as mid_exc:
+                async for _chunk in r4.aiter_bytes():
+                    pass
+        finally:
+            await r4.aclose()
+            await c4.aclose()
+
+        return send_exc.value, mid_exc.value
+
+    send_err, mid_err = asyncio.run(run())
+
+    # Verify transport policy on every AsyncClient created.
+    assert len(client_init_kwargs) == 4
+    for kw in client_init_kwargs:
+        assert kw.get("follow_redirects") is False
+        assert kw.get("trust_env") is False
+
+    # Verify empty headers={} vs headers=None on allowlisted stream calls.
+    assert sent_build_calls[0]["url"].host == "internal.local"
+    assert sent_build_calls[0]["kwargs"]["headers"] == {}
+    assert "extensions" not in sent_build_calls[0]["kwargs"]
+
+    assert sent_build_calls[1]["url"].host == "internal.local"
+    assert "headers" not in sent_build_calls[1]["kwargs"]
+    assert "extensions" not in sent_build_calls[1]["kwargs"]
+
+    # Verify error sanitization on both send failure and mid-stream failure.
+    for err in (send_err, mid_err):
+        assert PINNED_IP not in str(err)
+        assert "tok" not in str(err)
+        assert "stream.example.test" in str(err)
+        assert err.request.url.host == "stream.example.test"
+        assert "tok" not in str(err.request.url)
+
+    # All 4 clients were closed (including the one whose send() failed).
+    assert len(closed_clients) == 4
+
+
+def test_pinned_bytes_and_json_error_sanitization_and_stream_baseexception_cleanup(monkeypatch) -> None:
+    from afterword_engine import security
+
+    pin_public_dns(monkeypatch)
+
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(
+            f"Connection failed to {PINNED_IP}:443 for https://{PINNED_IP}{request.url.path}?api_key=shh"
+        )
+
+    async def run_errors():
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(failing_handler),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            with pytest.raises(httpx.ConnectError) as bytes_exc:
+                await security.send_pinned_bytes_async(
+                    "GET",
+                    "https://err.example.test/bytes",
+                    client=client,
+                    max_bytes=1024,
+                    params={"api_key": "shh"},
+                )
+            with pytest.raises(httpx.ConnectError) as json_exc:
+                await security.send_pinned_json_async(
+                    "GET",
+                    "https://err.example.test/json",
+                    client=client,
+                    max_bytes=1024,
+                    params={"api_key": "shh"},
+                )
+        return bytes_exc.value, json_exc.value
+
+    bytes_err, json_err = asyncio.run(run_errors())
+    for err in (bytes_err, json_err):
+        assert PINNED_IP not in str(err)
+        assert "shh" not in str(err)
+        assert "err.example.test" in str(err)
+        assert err.request.url.host == "err.example.test"
+        assert "[redacted]" in str(err.request.url)
+
+    # Verify open_pinned_stream_async closes both response and client on BaseException after send().
+    response_closed = False
+    client_closed = False
+
+    class FakeResponse:
+        def __init__(self) -> None:
+            self.stream = CountingAsyncStream(b"data", 1)
+
+        @property
+        def request(self):
+            return None
+
+        @request.setter
+        def request(self, _value):
+            raise asyncio.CancelledError("cancelled during setup")
+
+        async def aclose(self) -> None:
+            nonlocal response_closed
+            response_closed = True
+
+    real_async_client = httpx.AsyncClient
+
+    class FakeStreamClient(real_async_client):
+        async def send(self, request, *, stream=False, follow_redirects=False):
+            return FakeResponse()
+
+        async def aclose(self) -> None:
+            nonlocal client_closed
+            client_closed = True
+            await super().aclose()
+
+    monkeypatch.setattr(security.httpx, "AsyncClient", FakeStreamClient)
+
+    async def run_cancel():
+        with pytest.raises(asyncio.CancelledError):
+            await security.open_pinned_stream_async("GET", "https://err.example.test/cancel")
+
+    asyncio.run(run_cancel())
+    assert response_closed is True
+    assert client_closed is True
+
+
+

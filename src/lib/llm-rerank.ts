@@ -1,3 +1,9 @@
+import {
+  canonicalizeEndpointKey,
+  isLocalOrPrivateHostname,
+  parseNormalizedChoice,
+} from "./provider-endpoint.js";
+
 export const LLM_RERANK_MODES = ["cloud", "ollama", "openai-compatible"] as const;
 
 export type LlmRerankMode = (typeof LLM_RERANK_MODES)[number];
@@ -10,19 +16,11 @@ export function parseLlmRerankMode(
   value: unknown,
   fallback?: LlmRerankMode,
 ): LlmRerankMode | null {
-  if (value === undefined || value === null) {
-    return fallback ?? null;
-  }
-  if (typeof value !== "string") {
-    return null;
-  }
-  const normalized = value.trim().toLowerCase();
-  if (!normalized) {
-    return fallback ?? null;
-  }
-  return LLM_RERANK_MODE_SET.has(normalized)
-    ? (normalized as LlmRerankMode)
-    : null;
+  return parseNormalizedChoice<LlmRerankMode>(
+    value,
+    LLM_RERANK_MODE_SET,
+    fallback,
+  );
 }
 
 const OLLAMA_KNOWN_SUFFIXES = [
@@ -35,133 +33,35 @@ const OLLAMA_KNOWN_SUFFIXES = [
   "/v1",
 ] as const;
 
-function hasUnsafeQueryValue(search: string): boolean {
-  const lowered = search.toLowerCase();
-  if (
-    lowered.includes("://") ||
-    lowered.includes("%2f") ||
-    lowered.includes("%5c") ||
-    lowered.includes("\\")
-  ) {
-    return true;
-  }
-  for (let i = 0; i < search.length; i += 1) {
-    const code = search.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
+const LLM_LOCAL_DOMAIN_SUFFIXES = [".localhost", ".local"] as const;
+
+const LLM_COMPLETION_APPEND_RULE = {
+  suffixes: ["/v1", "/openai"],
+  append: "/chat/completions",
+} as const;
 
 export function normalizedLlmEndpointKey(
   raw: string,
   mode: LlmRerankMode,
 ): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes("\\")) return null;
-  const schemeEnd = trimmed.indexOf("://");
-  if (schemeEnd <= 0) return null;
-  const afterScheme = trimmed.slice(schemeEnd + 3);
-  const pathStart = afterScheme.indexOf("/");
-  const queryOrHashStart = afterScheme.search(/[?#]/);
-  if (
-    pathStart !== -1 &&
-    (queryOrHashStart === -1 || pathStart < queryOrHashStart)
-  ) {
-    const rawUnnormalizedPath =
-      queryOrHashStart === -1
-        ? afterScheme.slice(pathStart)
-        : afterScheme.slice(pathStart, queryOrHashStart);
-    if (
-      rawUnnormalizedPath.includes("%") ||
-      rawUnnormalizedPath
-        .split("/")
-        .some((segment) => segment === "." || segment === "..")
-    ) {
-      return null;
-    }
+  if (mode === "ollama") {
+    return canonicalizeEndpointKey(raw, {
+      allowQuery: false,
+      stripSuffixes: OLLAMA_KNOWN_SUFFIXES,
+    });
   }
-  try {
-    const parsed = new URL(trimmed);
-    const scheme = parsed.protocol.toLowerCase();
-    if (scheme !== "http:" && scheme !== "https:") return null;
-    if (
-      !parsed.hostname ||
-      parsed.username ||
-      parsed.password ||
-      parsed.hash
-    ) {
-      return null;
-    }
-    if (mode === "ollama" && parsed.search) {
-      return null;
-    }
-    if (parsed.search && hasUnsafeQueryValue(parsed.search)) {
-      return null;
-    }
-    const rawPath = parsed.pathname || "";
-    if (rawPath.includes("%") || rawPath.split("/").includes("..")) return null;
-    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-    const port = parsed.port || (scheme === "https:" ? "443" : "80");
-    let path = rawPath.replace(/\/+$/, "");
-    if (mode === "ollama") {
-      for (const suffix of OLLAMA_KNOWN_SUFFIXES) {
-        if (path.endsWith(suffix)) {
-          path = path.slice(0, -suffix.length).replace(/\/+$/, "");
-          break;
-        }
-      }
-    } else if (!path) {
-      path = "/v1/chat/completions";
-    } else if (path.endsWith("/v1") || path.endsWith("/openai")) {
-      path = `${path}/chat/completions`;
-    }
-    const query = mode === "ollama" ? "" : parsed.search;
-    return `${scheme}//${host}:${port}${path}${query}`;
-  } catch {
-    return null;
-  }
+  return canonicalizeEndpointKey(raw, {
+    allowQuery: true,
+    rejectUnsafeQuery: true,
+    defaultPath: "/v1/chat/completions",
+    appendPathWhenEndsWith: LLM_COMPLETION_APPEND_RULE,
+  });
 }
 
 export function isLocalOrPrivateLlmHostname(rawHost: string): boolean {
-  const host = rawHost
-    .trim()
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "")
-    .replace(/\.$/, "");
-  if (!host) return false;
-  if (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    !host.includes(".")
-  ) {
-    return true;
-  }
-  if (host.includes(":")) {
-    return (
-      host === "::1" ||
-      host === "::" ||
-      host.startsWith("fc") ||
-      host.startsWith("fd") ||
-      host.startsWith("fe80:")
-    );
-  }
-  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (!ipv4Match) return false;
-  const octets = ipv4Match.slice(1).map((part) => Number(part));
-  if (octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return false;
-  const [a, b] = octets;
-  return (
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 100 && b >= 64 && b <= 127)
-  );
+  return isLocalOrPrivateHostname(rawHost, {
+    localDomainSuffixes: LLM_LOCAL_DOMAIN_SUFFIXES,
+  });
 }
 
 export interface LlmRerankOfflineCompatibility {
