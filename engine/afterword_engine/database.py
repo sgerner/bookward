@@ -64,6 +64,10 @@ GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION = 44
 GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER = (
     "-- DYNAMIC_REPAIR_GOODREADS_RSS_STATE_V44"
 )
+EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION = 45
+EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER = (
+    "-- DYNAMIC_EXPLANATION_READ_LINEAGE_INDEX_V45"
+)
 LOGGER = logging.getLogger(__name__)
 METADATA_PROVENANCE_MAX_BYTES = 8192
 SEEDED_DEFAULT_SOURCES_KEY = "seeded_default_source_urls"
@@ -2274,6 +2278,108 @@ MIGRATIONS = [
         GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION,
         f"""
         {GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER}
+        """,
+    ),
+    (
+        EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION,
+        f"""
+        {EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER}
+        CREATE TABLE IF NOT EXISTS recommendation_run_explanation_reads (
+            id INTEGER PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES recommendation_run_evidence(run_id) ON DELETE CASCADE,
+            read_id INTEGER CHECK(read_id IS NULL OR read_id > 0),
+            normalized_title TEXT NOT NULL CHECK(length(normalized_title) > 0),
+            polarity TEXT NOT NULL CHECK(polarity IN ('positive', 'negative')),
+            negative_rating_label TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_recommendation_run_explanation_reads_unique
+            ON recommendation_run_explanation_reads(
+                run_id, COALESCE(read_id, 0), normalized_title, polarity, negative_rating_label
+            );
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_explanation_reads_read_id
+            ON recommendation_run_explanation_reads(read_id)
+            WHERE read_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_explanation_reads_title
+            ON recommendation_run_explanation_reads(
+                normalized_title, polarity, negative_rating_label, run_id
+            );
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_explanation_reads_run
+            ON recommendation_run_explanation_reads(run_id);
+        CREATE TRIGGER IF NOT EXISTS recommendation_run_explanation_reads_immutable
+        BEFORE UPDATE ON recommendation_run_explanation_reads
+        BEGIN SELECT RAISE(ABORT,'recommendation run explanation reads are immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS recommendation_run_explanation_reads_budget_insert
+        AFTER INSERT ON recommendation_run_explanation_reads
+        BEGIN
+            UPDATE recommendation_evidence_budget
+            SET used_bytes=used_bytes+64+length(CAST(NEW.normalized_title AS BLOB))
+                +length(CAST(NEW.polarity AS BLOB))
+                +length(CAST(NEW.negative_rating_label AS BLOB))
+            WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS recommendation_run_explanation_reads_budget_delete
+        AFTER DELETE ON recommendation_run_explanation_reads
+        BEGIN
+            UPDATE recommendation_evidence_budget
+            SET used_bytes=MAX(0,used_bytes-64-length(CAST(OLD.normalized_title AS BLOB))
+                -length(CAST(OLD.polarity AS BLOB))
+                -length(CAST(OLD.negative_rating_label AS BLOB)))
+            WHERE id=1;
+        END;
+
+        CREATE TABLE IF NOT EXISTS recommendation_exposure_explanation_reads (
+            id INTEGER PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            candidate_id INTEGER NOT NULL,
+            read_id INTEGER CHECK(read_id IS NULL OR read_id > 0),
+            normalized_title TEXT NOT NULL CHECK(length(normalized_title) > 0),
+            polarity TEXT NOT NULL CHECK(polarity IN ('positive', 'negative')),
+            negative_rating_label TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (run_id, candidate_id)
+                REFERENCES recommendation_evidence_exposures(run_id, candidate_id)
+                ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_recommendation_exposure_explanation_reads_unique
+            ON recommendation_exposure_explanation_reads(
+                run_id, candidate_id, COALESCE(read_id, 0), normalized_title, polarity, negative_rating_label
+            );
+        CREATE INDEX IF NOT EXISTS idx_recommendation_exposure_explanation_reads_read_id
+            ON recommendation_exposure_explanation_reads(read_id)
+            WHERE read_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_exposure_explanation_reads_title
+            ON recommendation_exposure_explanation_reads(
+                normalized_title, polarity, negative_rating_label, run_id, candidate_id
+            );
+        CREATE INDEX IF NOT EXISTS idx_recommendation_exposure_explanation_reads_exposure
+            ON recommendation_exposure_explanation_reads(run_id, candidate_id);
+        CREATE TRIGGER IF NOT EXISTS recommendation_exposure_explanation_reads_immutable
+        BEFORE UPDATE ON recommendation_exposure_explanation_reads
+        BEGIN SELECT RAISE(ABORT,'recommendation exposure explanation reads are immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS recommendation_exposure_explanation_reads_budget_insert
+        AFTER INSERT ON recommendation_exposure_explanation_reads
+        BEGIN
+            UPDATE recommendation_evidence_budget
+            SET used_bytes=used_bytes+64+length(CAST(NEW.normalized_title AS BLOB))
+                +length(CAST(NEW.polarity AS BLOB))
+                +length(CAST(NEW.negative_rating_label AS BLOB))
+            WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS recommendation_exposure_explanation_reads_budget_delete
+        AFTER DELETE ON recommendation_exposure_explanation_reads
+        BEGIN
+            UPDATE recommendation_evidence_budget
+            SET used_bytes=MAX(0,used_bytes-64-length(CAST(OLD.normalized_title AS BLOB))
+                -length(CAST(OLD.polarity AS BLOB))
+                -length(CAST(OLD.negative_rating_label AS BLOB)))
+            WHERE id=1;
+        END;
+
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_evidence_explanation_unindexed
+            ON recommendation_run_evidence(capture_status, run_id)
+            WHERE explanation_evidence_indexed = 0;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_evidence_exposures_explanation_unindexed
+            ON recommendation_evidence_exposures(run_id, candidate_id)
+            WHERE explanation_evidence_indexed = 0;
         """,
     ),
 ]
@@ -4724,6 +4830,38 @@ def _apply_scoring_batch_lineage_columns_migration(con: sqlite3.Connection) -> N
     apply_scoring_batch_lineage_columns_migration(con)
 
 
+def _apply_explanation_read_lineage_index_migration(
+    con: sqlite3.Connection, script: str
+) -> None:
+    """Idempotently add explanation-read lineage index columns, tables, indexes, and triggers."""
+
+    for table_name in (
+        "recommendation_run_evidence",
+        "recommendation_evidence_exposures",
+    ):
+        existing_cols = {
+            str(col[1])
+            for col in con.execute(f"PRAGMA table_info({table_name})").fetchall()
+        }
+        if existing_cols and "explanation_evidence_indexed" not in existing_cols:
+            con.execute(
+                f"ALTER TABLE {table_name} "
+                "ADD COLUMN explanation_evidence_indexed INTEGER NOT NULL DEFAULT 0 "
+                "CHECK(explanation_evidence_indexed IN (0, 1))"
+            )
+    ddl_script = script.replace(EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER, "")
+    start = 0
+    for index, character in enumerate(ddl_script):
+        if character == ";" and sqlite3.complete_statement(ddl_script[start : index + 1]):
+            statement = ddl_script[start : index + 1].strip()
+            if statement:
+                con.execute(statement)
+            start = index + 1
+    pending = ddl_script[start:]
+    if pending.strip():
+        con.execute(pending)
+
+
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     """Execute complete SQL statements on the caller's active transaction."""
 
@@ -4752,6 +4890,9 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         return
     if GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER in script:
         _repair_goodreads_rss_state_migration(con)
+        return
+    if EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER in script:
+        _apply_explanation_read_lineage_index_migration(con, script)
         return
     start = 0
     for index, character in enumerate(script):
@@ -5366,6 +5507,8 @@ _LEGACY_PERSONAL_TABLES = (
     "recommendation_outcomes",
     "recommendation_events",
     "recommendation_impressions",
+    "recommendation_exposure_explanation_reads",
+    "recommendation_run_explanation_reads",
     "recommendation_exposure_shelf_matches",
     "recommendation_run_shelf_matches",
     "recommendation_runs",

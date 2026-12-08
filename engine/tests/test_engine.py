@@ -6874,10 +6874,25 @@ def test_runtime_purge_and_migration_31_preserve_real_outcomes_and_feedback_on_s
         "SELECT COUNT(*) count FROM recommendation_impressions WHERE run_id=?",
         (shared_run_id,),
     )["count"]
-    exposure_count_before = row(
-        "SELECT COUNT(*) count FROM recommendation_evidence_exposures WHERE run_id=?",
-        (shared_run_id,),
-    )["count"]
+    exposures_before = {
+        int(item["candidate_id"])
+        for item in rows(
+            "SELECT candidate_id FROM recommendation_evidence_exposures WHERE run_id=?",
+            (shared_run_id,),
+        )
+    }
+    demo_tainted_exposures = {
+        int(item["candidate_id"])
+        for item in rows(
+            "SELECT DISTINCT e.candidate_id "
+            "FROM recommendation_exposure_explanation_reads e "
+            "JOIN reads r ON r.id = e.read_id "
+            "WHERE e.run_id=? AND r.source='demo'",
+            (shared_run_id,),
+        )
+    }
+    expected_untainted_exposures = exposures_before - demo_tainted_exposures
+    assert expected_untainted_exposures
 
     client = TestClient(app, headers=authenticated_headers())
     marked = client.post(
@@ -6900,13 +6915,13 @@ def test_runtime_purge_and_migration_31_preserve_real_outcomes_and_feedback_on_s
         )["count"]
         == impression_count_before
     )
-    assert (
-        row(
-            "SELECT COUNT(*) count FROM recommendation_evidence_exposures WHERE run_id=?",
+    assert {
+        int(item["candidate_id"])
+        for item in rows(
+            "SELECT candidate_id FROM recommendation_evidence_exposures WHERE run_id=?",
             (shared_run_id,),
-        )["count"]
-        == exposure_count_before
-    )
+        )
+    } == expected_untainted_exposures
     # Demo outcome and event are gone, while real read outcome, explicit feedback outcome,
     # and the newly recorded manual read outcome on the shared run all remain intact.
     remaining_events = rows(

@@ -7170,40 +7170,56 @@ def _scrub_deleted_read_explanations_in_connection(
     deleted_read: dict[str, Any],
     remaining_reads: Sequence[dict[str, Any]],
 ) -> None:
-    deleted_title = str(deleted_read.get("title") or "").strip()
-    deleted_author_key = book_author_identity_key(str(deleted_read.get("author") or ""))
-    remaining_rated = [
-        item
-        for item in remaining_reads
-        if item.get("rating") is not None and 1 <= float(item["rating"]) <= 5
-    ]
+    from .ranking import (
+        NEGATIVE_EXPLANATION_PREFIX,
+        POSITIVE_EXPLANATION_PREFIX,
+        format_negative_rating_label,
+        is_read_explanation_backed,
+        normalize_explanation_title,
+        parse_read_explanation,
+    )
+    from .read_profile import (
+        is_negative_rating,
+        is_positive_rating,
+        parse_valid_read_rating,
+    )
 
-    stale_exact_reasons: set[str] = set()
-    if deleted_title:
-        has_same_positive_title = any(
-            str(item.get("title") or "").strip() == deleted_title
-            and float(item["rating"]) >= 4
-            for item in remaining_rated
-        )
-        has_same_negative_title = any(
-            str(item.get("title") or "").strip() == deleted_title
-            and float(item["rating"]) <= 2
-            for item in remaining_rated
-        )
-        if not has_same_positive_title:
-            stale_exact_reasons.add(f"Closest highly rated title: {deleted_title}")
-        if not has_same_negative_title:
-            stale_exact_reasons.add(f"Reduced: similar to a 1–2★ book — {deleted_title}")
+    deleted_norm_title = normalize_explanation_title(deleted_read.get("title"))
+    deleted_author_key = book_author_identity_key(str(deleted_read.get("author") or ""))
+    remaining_rated: list[tuple[dict[str, Any], float]] = []
+    for item in remaining_reads:
+        rating_val = parse_valid_read_rating(item.get("rating"))
+        if rating_val is not None:
+            remaining_rated.append((item, rating_val))
+
+    remaining_positive_titles: set[str] = set()
+    remaining_negative_title_labels: set[tuple[str, str]] = set()
+    if deleted_norm_title:
+        for item, rating_val in remaining_rated:
+            rem_norm = normalize_explanation_title(item.get("title"))
+            if not rem_norm:
+                continue
+            if is_positive_rating(rating_val):
+                remaining_positive_titles.add(rem_norm)
+            if is_negative_rating(rating_val):
+                remaining_negative_title_labels.add(
+                    (rem_norm, format_negative_rating_label(rating_val))
+                )
 
     scrub_author = bool(deleted_author_key) and not any(
         book_author_identity_key(str(item.get("author") or "")) == deleted_author_key
-        for item in remaining_rated
+        for item, _rating_val in remaining_rated
     )
 
-    if stale_exact_reasons and deleted_title:
+    if deleted_norm_title:
         for crow in con.execute(
-            "SELECT id, explanation FROM candidates WHERE explanation LIKE ?",
-            (f"%{deleted_title}%",),
+            "SELECT id, explanation FROM candidates "
+            "WHERE explanation != '[]' "
+            "AND (explanation LIKE ? OR explanation LIKE ?)",
+            (
+                f"%{POSITIVE_EXPLANATION_PREFIX}%",
+                f"%{NEGATIVE_EXPLANATION_PREFIX}%",
+            ),
         ).fetchall():
             try:
                 parsed = json.loads(crow["explanation"] or "[]")
@@ -7211,7 +7227,20 @@ def _scrub_deleted_read_explanations_in_connection(
                 continue
             if not isinstance(parsed, list):
                 continue
-            filtered = [item for item in parsed if item not in stale_exact_reasons]
+            filtered = []
+            for reason in parsed:
+                parsed_reason = parse_read_explanation(reason)
+                if (
+                    parsed_reason is not None
+                    and parsed_reason.normalized_title == deleted_norm_title
+                    and not is_read_explanation_backed(
+                        parsed_reason,
+                        remaining_positive_titles=remaining_positive_titles,
+                        remaining_negative_title_labels=remaining_negative_title_labels,
+                    )
+                ):
+                    continue
+                filtered.append(reason)
             if filtered != parsed:
                 con.execute(
                     "UPDATE candidates SET explanation=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",

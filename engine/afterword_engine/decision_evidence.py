@@ -57,6 +57,16 @@ from .evidence_archive import (
     wrap_tracked as _wrap_tracked,
 )
 from .identity import candidate_quality_identity_projection
+from .ranking import (
+    format_negative_rating_label,
+    normalize_explanation_title,
+    parse_read_explanation,
+)
+from .read_profile import (
+    is_negative_rating,
+    is_positive_rating,
+    parse_valid_read_rating,
+)
 from .run_metadata import is_discovery_exposure_item
 from .scoring import (
     TO_READ_SHELF_EXPLANATIONS,
@@ -1629,6 +1639,204 @@ def _sqlite_table_columns(connection, table_name: str) -> set[str]:
     }
 
 
+def _positive_read_id(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _explanation_lineage_row_bytes(
+    normalized_title: str,
+    polarity: str,
+    negative_rating_label: str,
+) -> int:
+    return (
+        64
+        + len(normalized_title.encode("utf-8"))
+        + len(polarity.encode("utf-8"))
+        + len(negative_rating_label.encode("utf-8"))
+    )
+
+
+def _extract_item_explanation_refs(
+    item: Mapping[str, Any],
+    *,
+    source_item: Mapping[str, Any] | None = None,
+) -> tuple[list[tuple[int | None, str, str, str, str]], set[str]]:
+    """Extract read-explanation references from scoring metadata and explanation text."""
+
+    refs: list[tuple[int | None, str, str, str, str]] = []
+    explicit_keys_with_id: set[tuple[str, str, str]] = set()
+    raw_titles_needing_id: set[str] = set()
+
+    for container in (source_item, item):
+        if not isinstance(container, Mapping):
+            continue
+        meta = container.get("explanation_reads")
+        if meta is None:
+            meta = container.get("_explanation_reads")
+        if not isinstance(meta, Sequence) or isinstance(meta, (str, bytes)):
+            continue
+        for entry in meta:
+            if not isinstance(entry, Mapping):
+                continue
+            polarity = str(entry.get("polarity") or "").strip().lower()
+            if polarity not in {"positive", "negative"}:
+                continue
+            raw_title = str(entry.get("title") or "")
+            norm_title = normalize_explanation_title(
+                entry.get("normalized_title") or raw_title
+            )
+            if not norm_title:
+                continue
+            neg_label = (
+                ""
+                if polarity == "positive"
+                else str(
+                    entry.get("negative_rating_label")
+                    or entry.get("negative_label")
+                    or ""
+                ).strip()
+            )
+            if polarity == "negative" and not neg_label:
+                raw_rating = parse_valid_read_rating(entry.get("rating"))
+                if raw_rating is not None and is_negative_rating(raw_rating):
+                    neg_label = format_negative_rating_label(raw_rating)
+            rid = _positive_read_id(entry.get("read_id"))
+            if rid is not None:
+                explicit_keys_with_id.add((norm_title, polarity, neg_label))
+            elif raw_title:
+                raw_titles_needing_id.add(raw_title)
+            refs.append((rid, raw_title, norm_title, polarity, neg_label))
+
+    exp_list = item.get("explanation")
+    if isinstance(exp_list, Sequence) and not isinstance(exp_list, (str, bytes)):
+        for reason in exp_list:
+            parsed = parse_read_explanation(reason)
+            if parsed is None:
+                continue
+            key = (
+                parsed.normalized_title,
+                parsed.polarity,
+                parsed.negative_rating_label,
+            )
+            if key in explicit_keys_with_id:
+                continue
+            raw_titles_needing_id.add(parsed.title)
+            refs.append(
+                (
+                    None,
+                    parsed.title,
+                    parsed.normalized_title,
+                    parsed.polarity,
+                    parsed.negative_rating_label,
+                )
+            )
+    return refs, raw_titles_needing_id
+
+
+def _resolve_explanation_read_ids(
+    connection,
+    raw_titles: Iterable[str],
+) -> dict[tuple[str, str, str], list[int]]:
+    """Resolve matching ``reads.id`` values for raw explanation titles via indexed lookup."""
+
+    unique_titles = sorted({str(t) for t in raw_titles if str(t).strip()})
+    if not unique_titles or not _sqlite_table_exists(connection, "reads"):
+        return {}
+    read_cols = _sqlite_table_columns(connection, "reads")
+    if not {"id", "title", "rating"} <= read_cols:
+        return {}
+    resolved: dict[tuple[str, str, str], list[int]] = {}
+    for start in range(0, len(unique_titles), 400):
+        batch = unique_titles[start : start + 400]
+        marks = ",".join("?" for _ in batch)
+        for rrow in connection.execute(
+            f"SELECT id, title, rating FROM reads WHERE title IN ({marks}) AND rating IS NOT NULL",
+            batch,
+        ):
+            rid = _positive_read_id(rrow[0])
+            if rid is None:
+                continue
+            norm_title = normalize_explanation_title(rrow[1])
+            if not norm_title:
+                continue
+            rating = parse_valid_read_rating(rrow[2])
+            if rating is None:
+                continue
+            if is_positive_rating(rating):
+                resolved.setdefault((norm_title, "positive", ""), []).append(rid)
+            if is_negative_rating(rating):
+                label = format_negative_rating_label(rating)
+                resolved.setdefault((norm_title, "negative", label), []).append(rid)
+    return resolved
+
+
+def _expand_explanation_refs(
+    refs: Sequence[tuple[int | None, str, str, str, str]],
+    resolved_ids: Mapping[tuple[str, str, str], Sequence[int]],
+) -> list[tuple[int | None, str, str, str]]:
+    """Expand extracted refs with resolved read IDs and deduplicate."""
+
+    seen: set[tuple[int | None, str, str, str]] = set()
+    expanded: list[tuple[int | None, str, str, str]] = []
+    for rid, _raw_title, norm_title, polarity, neg_label in refs:
+        if rid is not None:
+            entry = (rid, norm_title, polarity, neg_label)
+            if entry not in seen:
+                seen.add(entry)
+                expanded.append(entry)
+            continue
+        matched = resolved_ids.get((norm_title, polarity, neg_label))
+        if matched:
+            for matched_id in matched:
+                entry = (matched_id, norm_title, polarity, neg_label)
+                if entry not in seen:
+                    seen.add(entry)
+                    expanded.append(entry)
+        else:
+            entry = (None, norm_title, polarity, neg_label)
+            if entry not in seen:
+                seen.add(entry)
+                expanded.append(entry)
+    return expanded
+
+
+def _run_pools_explanation_read_rows(
+    connection,
+    run_id: str,
+    pool_payload: Mapping[str, Any],
+) -> list[tuple[str, int | None, str, str, str]]:
+    """Collect deduplicated ``recommendation_run_explanation_reads`` rows for a run."""
+
+    all_refs: list[tuple[int | None, str, str, str, str]] = []
+    raw_titles: set[str] = set()
+    for pool_items in pool_payload.values():
+        if not isinstance(pool_items, Sequence) or isinstance(pool_items, (str, bytes)):
+            continue
+        for item in pool_items:
+            if not isinstance(item, Mapping):
+                continue
+            item_refs, item_titles = _extract_item_explanation_refs(item)
+            if item_refs:
+                all_refs.extend(item_refs)
+            if item_titles:
+                raw_titles.update(item_titles)
+    if not all_refs:
+        return []
+    resolved_ids = _resolve_explanation_read_ids(connection, raw_titles) if raw_titles else {}
+    return [
+        (run_id, rid, norm_title, polarity, neg_label)
+        for rid, norm_title, polarity, neg_label in _expand_explanation_refs(
+            all_refs, resolved_ids
+        )
+    ]
+
+
 def _build_candidate_snapshot(item: Mapping[str, Any]) -> tuple[str, str, dict[str, Any]]:
     """Build a compact served-card snapshot and return (json_str, status, snapshot_dict)."""
 
@@ -1675,7 +1883,26 @@ def archive_served_exposures(
         has_exposure_index_col
         and _sqlite_table_exists(connection, "recommendation_exposure_shelf_matches")
     )
-    archived = 0
+    has_exposure_explanation_col = "explanation_evidence_indexed" in exposure_cols
+    has_exposure_explanation_table = (
+        has_exposure_explanation_col
+        and _sqlite_table_exists(connection, "recommendation_exposure_explanation_reads")
+    )
+    prepared_exposures: list[
+        tuple[
+            int,
+            int,
+            str,
+            float,
+            float,
+            str,
+            str,
+            list[tuple[Any, ...]],
+            bool,
+            list[tuple[int | None, str, str, str, str]],
+        ]
+    ] = []
+    all_exp_raw_titles: set[str] = set()
     for rank, item in enumerate(items, int(offset) + 1):
         try:
             candidate_id = _candidate_id(item)
@@ -1700,6 +1927,14 @@ def archive_served_exposures(
                 if has_exposure_match_table
                 else ([], False)
             )
+            if has_exposure_explanation_table and snapshot_status == "complete":
+                item_exp_refs, item_exp_titles = _extract_item_explanation_refs(
+                    snapshot_dict,
+                    source_item=item if isinstance(item, Mapping) else None,
+                )
+                all_exp_raw_titles.update(item_exp_titles)
+            else:
+                item_exp_refs = []
             precomputed_identity = (
                 identity_hashes.get(candidate_id)
                 if isinstance(identity_hashes, Mapping)
@@ -1711,53 +1946,110 @@ def archive_served_exposures(
                 and len(precomputed_identity) == 64
                 else _identity_hash(item.get("title"), item.get("author"))
             )
-            estimated_bytes = 160 + len(payload.encode("utf-8"))
+            prepared_exposures.append(
+                (
+                    rank,
+                    candidate_id,
+                    identity_hash,
+                    score,
+                    propensity,
+                    payload,
+                    snapshot_status,
+                    exposure_match_rows,
+                    exposure_shelf_indexed,
+                    item_exp_refs,
+                )
+            )
+        except Exception:
+            LOGGER.warning("Could not archive one recommendation exposure")
+
+    resolved_exp_read_ids = (
+        _resolve_explanation_read_ids(connection, all_exp_raw_titles)
+        if has_exposure_explanation_table and all_exp_raw_titles
+        else {}
+    )
+    archived = 0
+    for (
+        rank,
+        candidate_id,
+        identity_hash,
+        score,
+        propensity,
+        payload,
+        snapshot_status,
+        exposure_match_rows,
+        exposure_shelf_indexed,
+        item_exp_refs,
+    ) in prepared_exposures:
+        try:
+            exposure_explanation_rows = (
+                [
+                    (run_id, candidate_id, rid, norm_title, polarity, neg_label)
+                    for rid, norm_title, polarity, neg_label in _expand_explanation_refs(
+                        item_exp_refs, resolved_exp_read_ids
+                    )
+                ]
+                if has_exposure_explanation_table and item_exp_refs
+                else []
+            )
+            explanation_bytes = sum(
+                _explanation_lineage_row_bytes(norm_title, polarity, neg_label)
+                for _rid, _cid, _read_id, norm_title, polarity, neg_label in exposure_explanation_rows
+            )
+            estimated_bytes = 160 + len(payload.encode("utf-8")) + explanation_bytes
             if not _budget_allows(
                 connection, estimated_bytes, exclude_run_ids=(run_id,)
             ):
                 LOGGER.warning("Recommendation evidence storage quota reached for exposures")
                 break
+            insert_cols = [
+                "run_id",
+                "candidate_id",
+                "identity_hash",
+                "rank",
+                "score",
+                "propensity",
+                "presented_at",
+                "candidate_snapshot_json",
+                "snapshot_status",
+            ]
+            insert_vals: list[Any] = [
+                run_id,
+                candidate_id,
+                identity_hash,
+                rank,
+                score,
+                propensity,
+                presented_at,
+                payload,
+                snapshot_status,
+            ]
             if has_exposure_index_col:
-                connection.execute(
-                    "INSERT INTO recommendation_evidence_exposures("
-                    "run_id,candidate_id,identity_hash,rank,score,propensity,presented_at,"
-                    "candidate_snapshot_json,snapshot_status,shelf_evidence_indexed) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        run_id,
-                        candidate_id,
-                        identity_hash,
-                        rank,
-                        score,
-                        propensity,
-                        presented_at,
-                        payload,
-                        snapshot_status,
-                        1 if (has_exposure_match_table and exposure_shelf_indexed) else 0,
-                    ),
+                insert_cols.append("shelf_evidence_indexed")
+                insert_vals.append(
+                    1 if (has_exposure_match_table and exposure_shelf_indexed) else 0
                 )
-            else:
-                connection.execute(
-                    "INSERT INTO recommendation_evidence_exposures("
-                    "run_id,candidate_id,identity_hash,rank,score,propensity,presented_at,"
-                    "candidate_snapshot_json,snapshot_status) VALUES(?,?,?,?,?,?,?,?,?)",
-                    (
-                        run_id,
-                        candidate_id,
-                        identity_hash,
-                        rank,
-                        score,
-                        propensity,
-                        presented_at,
-                        payload,
-                        snapshot_status,
-                    ),
-                )
+            if has_exposure_explanation_col:
+                insert_cols.append("explanation_evidence_indexed")
+                insert_vals.append(1 if has_exposure_explanation_table else 0)
+            placeholders = ",".join("?" for _ in insert_cols)
+            connection.execute(
+                f"INSERT INTO recommendation_evidence_exposures({','.join(insert_cols)}) "
+                f"VALUES({placeholders})",
+                insert_vals,
+            )
             if exposure_match_rows:
                 connection.executemany(
                     "INSERT OR IGNORE INTO recommendation_exposure_shelf_matches("
                     "key_kind,match_key,shelf_provider,run_id,candidate_id) VALUES(?,?,?,?,?)",
                     exposure_match_rows,
+                )
+            if exposure_explanation_rows:
+                connection.executemany(
+                    "INSERT OR IGNORE INTO recommendation_exposure_explanation_reads("
+                    "run_id,candidate_id,read_id,normalized_title,polarity,negative_rating_label) "
+                    "VALUES(?,?,?,?,?,?)",
+                    exposure_explanation_rows,
                 )
             archived += 1
         except Exception:
@@ -1768,20 +2060,19 @@ def archive_served_exposures(
 
 
 def _incomplete_row(connection, run_id: str, reason: str, captured_at: str) -> None:
-    if "shelf_evidence_indexed" in _sqlite_table_columns(
-        connection, "recommendation_run_evidence"
-    ):
-        connection.execute(
-            "INSERT INTO recommendation_run_evidence("
-            "run_id,schema_version,capture_status,reason,captured_at,shelf_evidence_indexed) "
-            "VALUES(?,?,?,?,?,1)",
-            (run_id, EVIDENCE_SCHEMA_VERSION, "incomplete", reason, captured_at),
-        )
-        return
+    run_cols = _sqlite_table_columns(connection, "recommendation_run_evidence")
+    cols = ["run_id", "schema_version", "capture_status", "reason", "captured_at"]
+    vals: list[Any] = [run_id, EVIDENCE_SCHEMA_VERSION, "incomplete", reason, captured_at]
+    if "shelf_evidence_indexed" in run_cols:
+        cols.append("shelf_evidence_indexed")
+        vals.append(1)
+    if "explanation_evidence_indexed" in run_cols:
+        cols.append("explanation_evidence_indexed")
+        vals.append(1)
+    placeholders = ",".join("?" for _ in cols)
     connection.execute(
-        "INSERT INTO recommendation_run_evidence("
-        "run_id,schema_version,capture_status,reason,captured_at) VALUES(?,?,?,?,?)",
-        (run_id, EVIDENCE_SCHEMA_VERSION, "incomplete", reason, captured_at),
+        f"INSERT INTO recommendation_run_evidence({','.join(cols)}) VALUES({placeholders})",
+        vals,
     )
 
 
@@ -1903,11 +2194,31 @@ def persist_run_evidence(
         packed_json, payload_sha256 = pack_zlib_payload(raw_json)
         if len(packed_json) > MAX_EVIDENCE_JSON_BYTES:
             raise _EvidenceLimitError("compressed_evidence_bytes_exceeded")
+        run_cols = _sqlite_table_columns(connection, "recommendation_run_evidence")
+        has_run_index_col = "shelf_evidence_indexed" in run_cols
+        has_run_match_table = (
+            has_run_index_col
+            and _sqlite_table_exists(connection, "recommendation_run_shelf_matches")
+        )
+        has_run_explanation_col = "explanation_evidence_indexed" in run_cols
+        has_run_explanation_table = (
+            has_run_explanation_col
+            and _sqlite_table_exists(connection, "recommendation_run_explanation_reads")
+        )
+        run_explanation_rows = (
+            _run_pools_explanation_read_rows(connection, run_id, pool_payload)
+            if has_run_explanation_table
+            else []
+        )
+        explanation_reference_bytes = sum(
+            _explanation_lineage_row_bytes(norm_title, polarity, neg_label)
+            for _rid, _read_id, norm_title, polarity, neg_label in run_explanation_rows
+        )
         reference_bytes = 96 * len(vector_records) + sum(
             72 + len(str(item.get("identity_hash") or "").encode("utf-8"))
             for item in identities
             if isinstance(item, Mapping)
-        ) + 64 * len(score_batch_ids)
+        ) + 64 * len(score_batch_ids) + explanation_reference_bytes
         enforce_archive_quota(
             connection,
             unique_vector_bytes=unique_vector_bytes,
@@ -1917,12 +2228,6 @@ def persist_run_evidence(
             used_bytes_fn=_evidence_used_bytes,
             exclude_run_ids=(run_id,),
             error_cls=_EvidenceLimitError,
-        )
-        run_cols = _sqlite_table_columns(connection, "recommendation_run_evidence")
-        has_run_index_col = "shelf_evidence_indexed" in run_cols
-        has_run_match_table = (
-            has_run_index_col
-            and _sqlite_table_exists(connection, "recommendation_run_shelf_matches")
         )
         run_match_rows, run_shelf_indexed = (
             run_pools_shelf_match_rows_with_status(
@@ -1942,50 +2247,56 @@ def persist_run_evidence(
         _incomplete_row(connection, run_id, "validation_failed", captured_at)
         return "incomplete"
 
+    run_insert_cols = [
+        "run_id",
+        "schema_version",
+        "capture_status",
+        "reason",
+        "captured_at",
+        "payload_encoding",
+        "payload",
+        "payload_sha256",
+        "payload_bytes",
+        "vector_count",
+    ]
+    run_insert_vals: list[Any] = [
+        run_id,
+        schema_version,
+        "complete",
+        "",
+        captured_at,
+        "zlib-json",
+        packed_json,
+        payload_sha256,
+        len(raw_json),
+        len(vector_records),
+    ]
     if has_run_index_col:
-        connection.execute(
-            "INSERT INTO recommendation_run_evidence("
-            "run_id,schema_version,capture_status,reason,captured_at,payload_encoding,"
-            "payload,payload_sha256,payload_bytes,vector_count,shelf_evidence_indexed) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                run_id,
-                schema_version,
-                "complete",
-                "",
-                captured_at,
-                "zlib-json",
-                packed_json,
-                payload_sha256,
-                len(raw_json),
-                len(vector_records),
-                1 if (has_run_match_table and run_shelf_indexed) else 0,
-            ),
+        run_insert_cols.append("shelf_evidence_indexed")
+        run_insert_vals.append(
+            1 if (has_run_match_table and run_shelf_indexed) else 0
         )
-    else:
-        connection.execute(
-            "INSERT INTO recommendation_run_evidence("
-            "run_id,schema_version,capture_status,reason,captured_at,payload_encoding,"
-            "payload,payload_sha256,payload_bytes,vector_count) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (
-                run_id,
-                schema_version,
-                "complete",
-                "",
-                captured_at,
-                "zlib-json",
-                packed_json,
-                payload_sha256,
-                len(raw_json),
-                len(vector_records),
-            ),
-        )
+    if has_run_explanation_col:
+        run_insert_cols.append("explanation_evidence_indexed")
+        run_insert_vals.append(1 if has_run_explanation_table else 0)
+    run_placeholders = ",".join("?" for _ in run_insert_cols)
+    connection.execute(
+        f"INSERT INTO recommendation_run_evidence({','.join(run_insert_cols)}) "
+        f"VALUES({run_placeholders})",
+        run_insert_vals,
+    )
     if run_match_rows:
         connection.executemany(
             "INSERT OR IGNORE INTO recommendation_run_shelf_matches("
             "key_kind,match_key,shelf_provider,run_id) VALUES(?,?,?,?)",
             run_match_rows,
+        )
+    if run_explanation_rows:
+        connection.executemany(
+            "INSERT OR IGNORE INTO recommendation_run_explanation_reads("
+            "run_id,read_id,normalized_title,polarity,negative_rating_label) "
+            "VALUES(?,?,?,?,?)",
+            run_explanation_rows,
         )
     persist_vector_artifacts(
         connection,
@@ -3775,16 +4086,17 @@ def purge_recommendation_evidence(
                                     break
 
             if should_preserve_runs:
-                purged_titles = sorted(
+                purged_norm_titles = sorted(
                     {
-                        str(rrow.get("title") or "").strip()
+                        norm
                         for rrow in purged_read_rows
-                        if str(rrow.get("title") or "").strip()
+                        if (norm := normalize_explanation_title(rrow.get("title")))
                     }
                 )
-                if purged_titles:
-                    positive_remaining_titles: set[str] = set()
-                    negative_remaining_titles: set[str] = set()
+                purged_norm_title_set = set(purged_norm_titles)
+                if reads or purged_norm_titles:
+                    remaining_positive_titles: set[str] = set()
+                    remaining_negative_title_labels: set[tuple[str, str]] = set()
                     if "rating" in read_cols:
                         purged_id_set = set(reads)
                         for rem_row in connection.execute(
@@ -3792,90 +4104,240 @@ def purge_recommendation_evidence(
                         ):
                             if int(rem_row[0]) in purged_id_set:
                                 continue
-                            rem_title = str(rem_row[1] or "").strip()
-                            if not rem_title:
+                            rem_norm = normalize_explanation_title(rem_row[1])
+                            if not rem_norm:
+                                continue
+                            rem_rating = parse_valid_read_rating(rem_row[2])
+                            if rem_rating is None:
+                                continue
+                            if is_positive_rating(rem_rating):
+                                remaining_positive_titles.add(rem_norm)
+                            if is_negative_rating(rem_rating):
+                                remaining_negative_title_labels.add(
+                                    (rem_norm, format_negative_rating_label(rem_rating))
+                                )
+
+                    def _is_lineage_stale(
+                        norm_title: str,
+                        polarity: str,
+                        neg_label: str,
+                    ) -> bool:
+                        if polarity == "positive":
+                            return norm_title not in remaining_positive_titles
+                        if polarity == "negative":
+                            return (
+                                norm_title,
+                                neg_label,
+                            ) not in remaining_negative_title_labels
+                        return True
+
+                    has_exposure_explanation_table = (
+                        "recommendation_exposure_explanation_reads" in existing_tables
+                        and {
+                            "run_id",
+                            "candidate_id",
+                            "read_id",
+                            "normalized_title",
+                            "polarity",
+                            "negative_rating_label",
+                        }
+                        <= _cols("recommendation_exposure_explanation_reads")
+                    )
+                    if has_exposure_explanation_table:
+                        for start in range(0, len(reads), 400):
+                            batch = reads[start : start + 400]
+                            batch_marks = ",".join("?" for _ in batch)
+                            for erow in connection.execute(
+                                "SELECT run_id, candidate_id, normalized_title, polarity, negative_rating_label "
+                                "FROM recommendation_exposure_explanation_reads "
+                                f"WHERE read_id IN ({batch_marks})",
+                                batch,
+                            ):
+                                rid = str(erow[0] or "")
+                                cid = _positive_read_id(erow[1])
+                                if not rid or cid is None:
+                                    continue
+                                if _is_lineage_stale(
+                                    str(erow[2] or ""),
+                                    str(erow[3] or ""),
+                                    str(erow[4] or ""),
+                                ):
+                                    selected_runs.add(rid)
+                                    tainted_shelf_exposures.add((rid, cid))
+                        for start in range(0, len(purged_norm_titles), 400):
+                            batch = purged_norm_titles[start : start + 400]
+                            batch_marks = ",".join("?" for _ in batch)
+                            for erow in connection.execute(
+                                "SELECT run_id, candidate_id, normalized_title, polarity, negative_rating_label "
+                                "FROM recommendation_exposure_explanation_reads "
+                                f"WHERE normalized_title IN ({batch_marks})",
+                                batch,
+                            ):
+                                rid = str(erow[0] or "")
+                                cid = _positive_read_id(erow[1])
+                                if not rid or cid is None:
+                                    continue
+                                if _is_lineage_stale(
+                                    str(erow[2] or ""),
+                                    str(erow[3] or ""),
+                                    str(erow[4] or ""),
+                                ):
+                                    selected_runs.add(rid)
+                                    tainted_shelf_exposures.add((rid, cid))
+
+                    if (
+                        purged_norm_title_set
+                        and "recommendation_evidence_exposures" in existing_tables
+                    ):
+                        exposure_cols = _cols("recommendation_evidence_exposures")
+                        if (
+                            not has_exposure_explanation_table
+                            or "explanation_evidence_indexed" not in exposure_cols
+                        ):
+                            exp_fallback_sql = (
+                                "SELECT run_id, candidate_id, candidate_snapshot_json "
+                                "FROM recommendation_evidence_exposures"
+                            )
+                        else:
+                            exp_fallback_sql = (
+                                "SELECT run_id, candidate_id, candidate_snapshot_json "
+                                "FROM recommendation_evidence_exposures "
+                                "WHERE explanation_evidence_indexed=0"
+                            )
+                        for erow in connection.execute(exp_fallback_sql):
+                            rid = str(erow[0] or "")
+                            cid = _positive_read_id(erow[1])
+                            if not rid or cid is None:
                                 continue
                             try:
-                                rem_rating = float(rem_row[2])
-                            except (TypeError, ValueError):
+                                esnap = json.loads(erow[2] or "{}")
+                            except Exception:
                                 continue
-                            if not (1.0 <= rem_rating <= 5.0):
+                            if not isinstance(esnap, Mapping):
                                 continue
-                            if rem_rating >= 4.0:
-                                positive_remaining_titles.add(rem_title)
-                            if rem_rating <= 2.0:
-                                negative_remaining_titles.add(rem_title)
-                    stale_exact_reasons: set[str] = set()
-                    for deleted_title in purged_titles:
-                        if deleted_title not in positive_remaining_titles:
-                            stale_exact_reasons.add(
-                                f"Closest highly rated title: {deleted_title}"
-                            )
-                        if deleted_title not in negative_remaining_titles:
-                            stale_exact_reasons.add(
-                                f"Reduced: similar to a 1–2★ book — {deleted_title}"
-                            )
-                    if stale_exact_reasons:
-                        if "recommendation_evidence_exposures" in existing_tables:
-                            for deleted_title in purged_titles:
-                                for erow in connection.execute(
-                                    "SELECT run_id, candidate_snapshot_json "
-                                    "FROM recommendation_evidence_exposures "
-                                    "WHERE candidate_snapshot_json LIKE ?",
-                                    (f"%{deleted_title}%",),
+                            exp_list = esnap.get("explanation")
+                            if not isinstance(exp_list, Sequence) or isinstance(
+                                exp_list, (str, bytes)
+                            ):
+                                continue
+                            for reason in exp_list:
+                                parsed = parse_read_explanation(reason)
+                                if (
+                                    parsed is not None
+                                    and parsed.normalized_title in purged_norm_title_set
+                                    and _is_lineage_stale(
+                                        parsed.normalized_title,
+                                        parsed.polarity,
+                                        parsed.negative_rating_label,
+                                    )
                                 ):
-                                    rid = str(erow[0] or "")
-                                    if not rid or rid in selected_runs:
-                                        continue
-                                    try:
-                                        esnap = json.loads(erow[1] or "{}")
-                                    except Exception:
-                                        continue
-                                    if not isinstance(esnap, Mapping):
-                                        continue
-                                    exp_list = esnap.get("explanation")
-                                    if (
-                                        isinstance(exp_list, Sequence)
-                                        and not isinstance(exp_list, (str, bytes))
-                                        and any(
-                                            isinstance(reason, str)
-                                            and reason in stale_exact_reasons
-                                            for reason in exp_list
-                                        )
-                                    ):
-                                        selected_runs.add(rid)
-                        if "recommendation_run_evidence" in existing_tables:
+                                    selected_runs.add(rid)
+                                    tainted_shelf_exposures.add((rid, cid))
+                                    break
+
+                    has_run_explanation_table = (
+                        "recommendation_run_explanation_reads" in existing_tables
+                        and {
+                            "run_id",
+                            "read_id",
+                            "normalized_title",
+                            "polarity",
+                            "negative_rating_label",
+                        }
+                        <= _cols("recommendation_run_explanation_reads")
+                    )
+                    if has_run_explanation_table:
+                        for start in range(0, len(reads), 400):
+                            batch = reads[start : start + 400]
+                            batch_marks = ",".join("?" for _ in batch)
                             for rrow in connection.execute(
-                                "SELECT run_id, payload_encoding, payload "
-                                "FROM recommendation_run_evidence "
-                                "WHERE capture_status='complete'"
+                                "SELECT run_id, normalized_title, polarity, negative_rating_label "
+                                "FROM recommendation_run_explanation_reads "
+                                f"WHERE read_id IN ({batch_marks})",
+                                batch,
                             ):
                                 rid = str(rrow[0] or "")
                                 if not rid or rid in selected_runs:
                                     continue
-                                rpayload = read_zlib_json_mapping(rrow[1], rrow[2])
-                                if rpayload is None:
+                                if _is_lineage_stale(
+                                    str(rrow[1] or ""),
+                                    str(rrow[2] or ""),
+                                    str(rrow[3] or ""),
+                                ):
+                                    selected_runs.add(rid)
+                        for start in range(0, len(purged_norm_titles), 400):
+                            batch = purged_norm_titles[start : start + 400]
+                            batch_marks = ",".join("?" for _ in batch)
+                            for rrow in connection.execute(
+                                "SELECT run_id, normalized_title, polarity, negative_rating_label "
+                                "FROM recommendation_run_explanation_reads "
+                                f"WHERE normalized_title IN ({batch_marks})",
+                                batch,
+                            ):
+                                rid = str(rrow[0] or "")
+                                if not rid or rid in selected_runs:
                                     continue
-                                pools = rpayload.get("pools")
-                                if not isinstance(pools, Mapping):
+                                if _is_lineage_stale(
+                                    str(rrow[1] or ""),
+                                    str(rrow[2] or ""),
+                                    str(rrow[3] or ""),
+                                ):
+                                    selected_runs.add(rid)
+
+                    if (
+                        purged_norm_title_set
+                        and "recommendation_run_evidence" in existing_tables
+                    ):
+                        run_cols = _cols("recommendation_run_evidence")
+                        if (
+                            not has_run_explanation_table
+                            or "explanation_evidence_indexed" not in run_cols
+                        ):
+                            run_fallback_sql = (
+                                "SELECT run_id, payload_encoding, payload "
+                                "FROM recommendation_run_evidence "
+                                "WHERE capture_status='complete'"
+                            )
+                        else:
+                            run_fallback_sql = (
+                                "SELECT run_id, payload_encoding, payload "
+                                "FROM recommendation_run_evidence "
+                                "WHERE explanation_evidence_indexed=0 AND capture_status='complete'"
+                            )
+                        for rrow in connection.execute(run_fallback_sql):
+                            rid = str(rrow[0] or "")
+                            if not rid or rid in selected_runs:
+                                continue
+                            rpayload = read_zlib_json_mapping(rrow[1], rrow[2])
+                            if rpayload is None:
+                                continue
+                            pools = rpayload.get("pools")
+                            if not isinstance(pools, Mapping):
+                                continue
+                            matched_stale_reason = False
+                            for pool_items in pools.values():
+                                if not isinstance(pool_items, Sequence) or isinstance(
+                                    pool_items, (str, bytes)
+                                ):
                                     continue
-                                matched_stale_reason = False
-                                for pool_items in pools.values():
-                                    if not isinstance(pool_items, Sequence) or isinstance(
-                                        pool_items, (str, bytes)
+                                for pitem in pool_items:
+                                    if not isinstance(pitem, Mapping):
+                                        continue
+                                    exp_list = pitem.get("explanation")
+                                    if not isinstance(exp_list, Sequence) or isinstance(
+                                        exp_list, (str, bytes)
                                     ):
                                         continue
-                                    for pitem in pool_items:
-                                        if not isinstance(pitem, Mapping):
-                                            continue
-                                        exp_list = pitem.get("explanation")
+                                    for reason in exp_list:
+                                        parsed = parse_read_explanation(reason)
                                         if (
-                                            isinstance(exp_list, Sequence)
-                                            and not isinstance(exp_list, (str, bytes))
-                                            and any(
-                                                isinstance(reason, str)
-                                                and reason in stale_exact_reasons
-                                                for reason in exp_list
+                                            parsed is not None
+                                            and parsed.normalized_title
+                                            in purged_norm_title_set
+                                            and _is_lineage_stale(
+                                                parsed.normalized_title,
+                                                parsed.polarity,
+                                                parsed.negative_rating_label,
                                             )
                                         ):
                                             selected_runs.add(rid)
@@ -3883,6 +4345,8 @@ def purge_recommendation_evidence(
                                             break
                                     if matched_stale_reason:
                                         break
+                                if matched_stale_reason:
+                                    break
     if clear_scoring_batches and "scoring_batches" in existing_tables:
         scoring_batch_ids.update(
             str(row[0])

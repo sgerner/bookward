@@ -1815,6 +1815,13 @@ def test_goodreads_shelf_delete_and_reset_purge_evidence_while_preserving_feedba
             "SELECT COALESCE(SUM(160 + length(CAST(candidate_snapshot_json AS BLOB))), 0) "
             "FROM recommendation_evidence_exposures WHERE run_id=?",
             (second_shelf_run,),
+        ).fetchone()[0] + con.execute(
+            "SELECT COALESCE(SUM("
+            "64 + length(CAST(normalized_title AS BLOB)) + "
+            "length(CAST(polarity AS BLOB)) + "
+            "length(CAST(negative_rating_label AS BLOB))"
+            "), 0) FROM recommendation_exposure_explanation_reads WHERE run_id=?",
+            (second_shelf_run,),
         ).fetchone()[0]
         assert second_kept_exposure_bytes > 0
         assert (
