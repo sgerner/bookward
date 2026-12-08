@@ -2941,4 +2941,38 @@ describe('authentication boundary', () => {
 			}
 		});
 	});
+
+	it('allows unauthenticated access to /setup-password/[token] with no-store and no-referrer headers while enforcing CSRF on POST', async () => {
+		const getResponse = await handle({
+			event: eventFor(new Request('https://books.test/setup-password/test-token-123')),
+			resolve: async () => new Response('setup page', { status: 200 })
+		});
+		expect(getResponse.status).toBe(200);
+		expect(getResponse.headers.get('cache-control')).toBe('no-store');
+		expect(getResponse.headers.get('referrer-policy')).toBe('no-referrer');
+
+		const crossOriginPost = await handle({
+			event: eventFor(
+				new Request('https://books.test/setup-password/test-token-123', {
+					method: 'POST',
+					headers: { origin: 'https://evil.example' }
+				})
+			),
+			resolve: async () => new Response('should not reach', { status: 200 })
+		});
+		expect(crossOriginPost.status).toBe(403);
+
+		const sameOriginPost = await handle({
+			event: eventFor(
+				new Request('https://books.test/setup-password/test-token-123', {
+					method: 'POST',
+					headers: { origin: 'https://books.test' }
+				})
+			),
+			resolve: async () => new Response('ok', { status: 200 })
+		});
+		expect(sameOriginPost.status).toBe(200);
+		expect(sameOriginPost.headers.get('cache-control')).toBe('no-store');
+		expect(sameOriginPost.headers.get('referrer-policy')).toBe('no-referrer');
+	});
 });

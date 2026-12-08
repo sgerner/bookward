@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { Check, Copy, Link2 } from '@lucide/svelte';
 	import FormField from '#lib/components/FormField.svelte';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import LogoutMenuForm from '#lib/components/LogoutMenuForm.svelte';
@@ -40,6 +41,41 @@
 		timeStyle: 'short',
 		timeZone: 'UTC'
 	});
+	function formatUtcTime(raw: string | null | undefined): string {
+		if (!raw) return '';
+		const parsed = new Date(raw);
+		if (Number.isNaN(parsed.getTime())) return raw;
+		return `${backupTime.format(parsed)} UTC`;
+	}
+
+	let copiedUrl = $state('');
+	let copyError = $state('');
+	async function copySetupLink(linkUrl: string) {
+		copyError = '';
+		try {
+			await navigator.clipboard.writeText(linkUrl);
+			copiedUrl = linkUrl;
+		} catch {
+			copyError = 'Could not copy automatically. Select the link field and copy it manually.';
+		}
+	}
+
+	type SetupLinkCard = {
+		url: string;
+		expiresAt: string;
+		purpose: 'invite' | 'reset';
+		accountId: string;
+		username: string;
+		isLocalhost: boolean;
+	};
+
+	function formSetupLink(targetForm: StructuredFormState, expectedFormId: string): SetupLinkCard | null {
+		if (!targetForm || targetForm.error || targetForm.formId !== expectedFormId) return null;
+		const candidate = (targetForm as { setupLink?: SetupLinkCard }).setupLink;
+		return candidate && typeof candidate.url === 'string' && candidate.url ? candidate : null;
+	}
+
+	const createdSetupLink = $derived(formSetupLink(form, 'create'));
 	const recentAuthVerified = $derived(
 		Boolean(data.recent_auth_verified ?? data.enrollment_verified)
 	);
@@ -156,6 +192,8 @@
 				form.formId === `setRole-${account.id}` ||
 				(account.id !== data.current_user_id &&
 					(form.formId === `resetPassword-${account.id}` ||
+						form.formId === `generateSetupLink-${account.id}` ||
+						form.formId === `revokeSetupLink-${account.id}` ||
 						form.formId === `deleteAccount-${account.id}`))
 		);
 		if (renderedInRow) return undefined;
@@ -216,11 +254,58 @@
 	{/if}
 	<section class="mt-8 min-w-0 rounded-2xl border border-surface-300-700 p-6" aria-labelledby="admin-create-account-heading">
 		<h2 id="admin-create-account-heading" class="text-reflow text-xl font-semibold">Create an account</h2>
-		<p class="text-reflow mt-1 text-sm text-surface-700-300">Share the temporary password privately. The new reader must set a personal password on first sign-in.</p>
+		<p class="text-reflow mt-1 text-sm text-surface-700-300">Create a reader profile and share a single-use 24-hour setup link so they can choose their own password.</p>
 		{#if formSuccessBanner(form, 'create')}
 			<p class="text-reflow mt-4 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, 'create')}</p>
 		{/if}
-		<form method="POST" action="?/create" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-5 grid min-w-0 items-start gap-4 sm:grid-cols-2">
+		{#if createdSetupLink}
+			<div class="mt-4 grid min-w-0 gap-3 rounded-xl border border-primary-500/30 bg-surface-100-900/70 p-4" role="region" aria-label={`Setup link for ${createdSetupLink.username}`}>
+				<div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
+					<p class="text-reflow inline-flex items-center gap-2 text-sm font-semibold text-surface-950-50">
+						<Link2 size={16} aria-hidden="true" />
+						Single-use setup link for {createdSetupLink.username}
+					</p>
+					<span class="text-reflow text-xs text-surface-700-300">Expires {formatUtcTime(createdSetupLink.expiresAt)}</span>
+				</div>
+				<div class="flex min-w-0 flex-wrap items-center gap-2">
+					<input
+						type="text"
+						readonly
+						value={createdSetupLink.url}
+						aria-label={`Single-use setup link for ${createdSetupLink.username}`}
+						class="input url-reflow min-w-0 flex-1 font-mono text-xs select-all"
+					/>
+					<button
+						type="button"
+						class="btn btn-sm btn-reflow preset-filled-primary-500"
+						onclick={() => copySetupLink(createdSetupLink.url)}
+					>
+						{#if copiedUrl === createdSetupLink.url}
+							<Check size={15} aria-hidden="true" /> Copied
+						{:else}
+							<Copy size={15} aria-hidden="true" /> Copy link
+						{/if}
+					</button>
+					{#if createdSetupLink.accountId}
+						<form method="POST" action="?/revokeSetupLink" use:enhanceValidatedForm={adminEnhanceOptions}>
+							<ProfileField profileId={data.user?.profile_id} />
+							<input type="hidden" name="account_id" value={createdSetupLink.accountId} />
+							<button class="btn btn-sm btn-reflow preset-tonal-error" type="submit">Revoke link</button>
+						</form>
+					{/if}
+				</div>
+				{#if copyError}
+					<p class="text-reflow text-xs text-error-600-400" role="alert">{copyError}</p>
+				{/if}
+				{#if createdSetupLink.isLocalhost}
+					<InlineAlert
+						tone="warning"
+						message="This link uses a localhost or loopback address and will only work on this device. Set AFTERWORD_PUBLIC_URL to your Bookward address so household members can open it."
+					/>
+				{/if}
+			</div>
+		{/if}
+		<form method="POST" action="?/create" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-5 grid min-w-0 items-start gap-4 sm:grid-cols-3">
 			<ProfileField profileId={data.user?.profile_id} />
 			<FormField
 				id="create-username"
@@ -261,28 +346,6 @@
 				{/snippet}
 			</FormField>
 			<FormField
-				id="create-password"
-				label="Temporary password"
-				hint="Use at least 12 characters."
-				error={fieldError(form, 'create', 'password')}
-				class="grid min-w-0 gap-2"
-				labelClass="text-reflow block text-sm font-medium text-surface-800-200"
-				hintClass="text-reflow text-xs leading-5 text-surface-700-300"
-				errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
-			>
-				{#snippet children(field)}
-					<input
-						{...field}
-						class="input"
-						type="password"
-						name="password"
-						minlength="12"
-						required
-						autocomplete="new-password"
-					/>
-				{/snippet}
-			</FormField>
-			<FormField
 				id="create-role"
 				label="Role"
 				error={fieldError(form, 'create', 'role')}
@@ -298,9 +361,9 @@
 				{/snippet}
 			</FormField>
 			{#if formErrorBanner(form, 'create')}
-				<p class="text-reflow rounded-xl p-3 text-sm preset-tonal-error sm:col-span-2" role="alert">{formErrorBanner(form, 'create')}</p>
+				<p class="text-reflow rounded-xl p-3 text-sm preset-tonal-error sm:col-span-3" role="alert">{formErrorBanner(form, 'create')}</p>
 			{/if}
-			<button class="btn btn-reflow preset-filled-primary-500 justify-self-start sm:col-span-2" type="submit">Create profile</button>
+			<button class="btn btn-reflow preset-filled-primary-500 justify-self-start sm:col-span-3" type="submit">Create profile</button>
 		</form>
 	</section>
 	<section class="mt-8 grid min-w-0 gap-4" aria-labelledby="admin-accounts-heading">
@@ -332,6 +395,10 @@
 				form && form.formId === roleFormId && 'rateLimited' in form && form.rateLimited
 			)}
 			{@const resetFormId = `resetPassword-${account.id}`}
+			{@const generateLinkFormId = `generateSetupLink-${account.id}`}
+			{@const revokeLinkFormId = `revokeSetupLink-${account.id}`}
+			{@const rowSetupLink = formSetupLink(form, generateLinkFormId)}
+			{@const pendingLink = account.pending_setup_link ?? null}
 			{@const deleteFormId = `deleteAccount-${account.id}`}
 			{@const deleteHasError = Boolean(
 				fieldError(form, deleteFormId, 'current_password') ||
@@ -351,6 +418,11 @@
 							{/if}
 							{#if account.has_recovery_hold}
 								<span class="badge preset-tonal-warning">Recovery hold</span>
+							{/if}
+							{#if pendingLink}
+								<span class="badge text-reflow max-w-full whitespace-normal leading-tight preset-tonal-primary">
+									{pendingLink.purpose === 'invite' ? 'Pending invite link' : 'Pending reset link'}
+								</span>
 							{/if}
 							{#if lockedCount > 0}
 								<span class="badge max-w-full whitespace-normal text-left leading-tight preset-tonal-warning">
@@ -536,57 +608,99 @@
 					{#if formSuccessBanner(form, resetFormId)}
 						<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, resetFormId)}</p>
 					{/if}
+					{#if formSuccessBanner(form, generateLinkFormId)}
+						<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, generateLinkFormId)}</p>
+					{/if}
+					{#if formSuccessBanner(form, revokeLinkFormId)}
+						<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, revokeLinkFormId)}</p>
+					{/if}
 					{#if hasLocalUsername}
-						<form method="POST" action="?/resetPassword" use:enhanceValidatedForm={adminEnhanceOptions} class="mt-4 flex min-w-0 flex-wrap items-start gap-3">
-							<ProfileField profileId={data.user?.profile_id} />
-							<input type="hidden" name="account_id" value={account.id} />
-							<FormField
-								id={`reset-password-${account.id}`}
-								label="Set password"
-								srLabel={`for ${headingLabel}`}
-								hint="Use at least 12 characters."
-								error={fieldError(form, resetFormId, 'password')}
-								class="grid min-w-[min(16rem,100%)] flex-1 gap-2"
-								labelClass="text-reflow block text-sm font-medium text-surface-800-200"
-								hintClass="text-reflow text-xs leading-5 text-surface-700-300"
-								errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
-							>
-								{#snippet children(field)}
+						<div class="mt-4 flex min-w-0 flex-wrap items-center justify-between gap-3 border-t border-surface-300-700/40 pt-4">
+							<div class="min-w-0">
+								{#if pendingLink}
+									<p class="text-reflow text-xs text-surface-700-300">
+										Active {pendingLink.purpose === 'invite' ? 'invite' : 'reset'} link expires {formatUtcTime(pendingLink.expires_at)}.
+									</p>
+								{:else}
+									<p class="text-reflow text-xs text-surface-700-300">
+										Generate a single-use 24-hour link to let this reader set a new password. Active sessions will be signed out.
+									</p>
+								{/if}
+							</div>
+							<div class="flex min-w-0 flex-wrap items-center gap-2">
+								<form method="POST" action="?/generateSetupLink" use:enhanceValidatedForm={adminEnhanceOptions}>
+									<ProfileField profileId={data.user?.profile_id} />
+									<input type="hidden" name="account_id" value={account.id} />
+									<button class="btn btn-sm btn-reflow preset-tonal-surface" type="submit" aria-label={`Generate reset link for ${headingLabel}`}>
+										Generate reset link
+									</button>
+								</form>
+								{#if pendingLink}
+									<form method="POST" action="?/revokeSetupLink" use:enhanceValidatedForm={adminEnhanceOptions}>
+										<ProfileField profileId={data.user?.profile_id} />
+										<input type="hidden" name="account_id" value={account.id} />
+										<button class="btn btn-sm btn-reflow preset-tonal-error" type="submit" aria-label={`Revoke setup link for ${headingLabel}`}>
+											Revoke link
+										</button>
+									</form>
+								{/if}
+							</div>
+						</div>
+						{#if rowSetupLink}
+							<div class="mt-3 grid min-w-0 gap-3 rounded-xl border border-primary-500/30 bg-surface-100-900/70 p-4" role="region" aria-label={`Reset link for ${headingLabel}`}>
+								<div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
+									<p class="text-reflow inline-flex items-center gap-2 text-sm font-semibold text-surface-950-50">
+										<Link2 size={16} aria-hidden="true" />
+										Single-use reset link
+									</p>
+									<span class="text-reflow text-xs text-surface-700-300">Expires {formatUtcTime(rowSetupLink.expiresAt)}</span>
+								</div>
+								<div class="flex min-w-0 flex-wrap items-center gap-2">
 									<input
-										{...field}
-										class="input"
-										type="password"
-										name="password"
-										minlength="12"
-										required
-										autocomplete="new-password"
+										type="text"
+										readonly
+										value={rowSetupLink.url}
+										aria-label={`Single-use reset link for ${headingLabel}`}
+										class="input url-reflow min-w-0 flex-1 font-mono text-xs select-all"
 									/>
-								{/snippet}
-							</FormField>
-							<button class="btn btn-sm btn-reflow preset-tonal-surface sm:mt-7" type="submit" aria-label={`Reset password for ${headingLabel}`}>Reset password</button>
-							{#if formErrorBanner(form, resetFormId)}
-								<p class="text-reflow w-full rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, resetFormId)}</p>
-							{/if}
-						</form>
+									<button
+										type="button"
+										class="btn btn-sm btn-reflow preset-filled-primary-500"
+										onclick={() => copySetupLink(rowSetupLink.url)}
+									>
+										{#if copiedUrl === rowSetupLink.url}
+											<Check size={15} aria-hidden="true" /> Copied
+										{:else}
+											<Copy size={15} aria-hidden="true" /> Copy link
+										{/if}
+									</button>
+								</div>
+								{#if copyError}
+									<p class="text-reflow text-xs text-error-600-400" role="alert">{copyError}</p>
+								{/if}
+								{#if rowSetupLink.isLocalhost}
+									<InlineAlert
+										tone="warning"
+										message="This link uses a localhost or loopback address and will only work on this device. Set AFTERWORD_PUBLIC_URL to your Bookward address so household members can open it."
+									/>
+								{/if}
+							</div>
+						{/if}
+						{#if formErrorBanner(form, generateLinkFormId)}
+							<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, generateLinkFormId)}</p>
+						{/if}
+						{#if formErrorBanner(form, revokeLinkFormId)}
+							<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, revokeLinkFormId)}</p>
+						{/if}
+						{#if formErrorBanner(form, resetFormId)}
+							<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, resetFormId)}</p>
+						{/if}
 					{:else}
-						<div class="mt-4 flex min-w-0 flex-wrap items-start gap-3">
-							<FormField
-								id={`reset-password-${account.id}`}
-								label="Set password"
-								srLabel={`unavailable for SSO-only account ${headingLabel}`}
-								hint="SSO-only — local password reset is unavailable until this reader sets a username in Account settings."
-								class="grid min-w-[min(16rem,100%)] flex-1 gap-2"
-								labelClass="text-reflow block text-sm font-medium text-surface-700-300"
-								hintClass="text-reflow text-xs leading-5 text-surface-700-300"
-							>
-								{#snippet children(field)}
-									<input {...field} class="input" type="password" disabled />
-								{/snippet}
-							</FormField>
-							<button class="btn btn-sm btn-reflow preset-tonal-surface sm:mt-7" type="button" disabled aria-label={`Reset password unavailable for ${headingLabel}`}>Reset password</button>
-							{#if formErrorBanner(form, resetFormId)}
-								<p class="text-reflow w-full rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, resetFormId)}</p>
-							{/if}
+						<div class="mt-4 flex min-w-0 flex-wrap items-center justify-between gap-3 border-t border-surface-300-700/40 pt-4">
+							<p class="text-reflow text-xs text-surface-700-300">
+								SSO-only — local password reset is unavailable until this reader sets a username in Account settings.
+							</p>
+							<button class="btn btn-sm btn-reflow preset-tonal-surface" type="button" disabled aria-label={`Generate reset link unavailable for ${headingLabel}`}>Generate reset link</button>
 						</div>
 					{/if}
 				{/if}
