@@ -27,10 +27,12 @@ from .config import settings
 from .http_bounds import JSON_CONTENT_TYPES, ResponseBoundsError, stream_response_async
 from .identity import (
     _title_without_format_suffix,
-    book_author_identity_key,
-    book_catalog_title_identity_key,
     book_openlibrary_work_id,
-    canonical_part,
+    clean_author_query,
+    folded_author_cache_key,
+    folded_author_matches,
+    folded_catalog_title_identity_key,
+    folded_title_matches,
 )
 from .isbn import canonical_isbn, isbn_parts
 from .security import safe_error_message
@@ -477,55 +479,28 @@ def _google_cover_url(image_links: object) -> str:
 
 
 def _normalized_title(value: object) -> str:
-    return book_catalog_title_identity_key(value)
+    return folded_catalog_title_identity_key(value)
 
 
 def _title_matches(wanted: str, candidate: object) -> bool:
-    """Require a normalized full-title match before using catalog metadata."""
+    """Require a folded title match before using catalog metadata."""
 
-    normalized = _normalized_title(candidate)
-    return bool(wanted and normalized and wanted == normalized)
+    return folded_title_matches(wanted, candidate)
 
 
 def _author_matches(wanted: str, candidates: object) -> bool:
-    """Match a full author name or its first initial and surname.
+    """Match a folded author name or its first initial and surname.
 
-    Catalogs vary in whether they include middle names and initials. A shared
-    surname alone is too weak to attach descriptions or subjects to a work.
+    Catalogs vary in whether they include middle names, initials, Latin
+    diacritics, or contributor role tags. A shared surname alone is too weak to
+    attach descriptions or subjects to a work.
     """
 
     if isinstance(candidates, str):
         candidates = [candidates]
     if not isinstance(candidates, (list, tuple)):
         return False
-    wanted_parts = [part.strip() for part in re.split(r"\s*(?:,|;|&|\band\b)\s*", wanted, flags=re.I) if part.strip()]
-    for wanted_author in wanted_parts:
-        wanted_normalized = canonical_part(wanted_author)
-        wanted_tokens = wanted_normalized.split()
-        if not wanted_tokens:
-            continue
-        for candidate in candidates:
-            candidate_normalized = canonical_part(candidate)
-            candidate_tokens = candidate_normalized.split()
-            if not candidate_tokens:
-                continue
-            if book_author_identity_key(wanted_author) == book_author_identity_key(candidate):
-                return True
-            if wanted_normalized == candidate_normalized:
-                return True
-            if (
-                len(wanted_tokens) >= 2
-                and len(candidate_tokens) >= 2
-                and wanted_tokens[-1] == candidate_tokens[-1]
-                and wanted_tokens[0][0] == candidate_tokens[0][0]
-                and (
-                    wanted_tokens[0] == candidate_tokens[0]
-                    or len(wanted_tokens[0]) == 1
-                    or len(candidate_tokens[0]) == 1
-                )
-            ):
-                return True
-    return False
+    return folded_author_matches(wanted, candidates)
 
 
 def _catalog_genres(value: object, limit: int = 8) -> list[str]:
@@ -640,18 +615,19 @@ async def _lookup_open_library_record(
     isbn: str = "",
 ) -> dict[str, object]:
     query_title = _title_without_format_suffix(title) or title
+    query_author = clean_author_query(author)
     trace: dict[str, object] = {
         "provider": "openlibrary",
         "fetched_at": _utc_now(),
         "query_kind": "isbn" if isbn else "title_author",
         "status": "request_error",
     }
-    if not isbn and (not _normalized_title(title) or _is_unknown_cover_author(author)):
+    if not isbn and (not _normalized_title(title) or _is_unknown_cover_author(query_author)):
         trace["status"] = "skipped"
         return {"_fetch_trace": trace}
     params = {
         ("isbn" if isbn else "title"): isbn or query_title[:500],
-        **({} if isbn else {"author": author[:300]}),
+        **({} if isbn else {"author": query_author[:300]}),
         "limit": 5,
         "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13",
     }
@@ -696,7 +672,7 @@ async def _lookup_open_library_record(
         title_ok = (
             bool(isbn and identifier_verified and catalog_title)
             if not wanted
-            else _title_matches(wanted, doc.get("title"))
+            else _title_matches(title, doc.get("title"))
         )
         authors = doc.get("author_name")
         catalog_author = _author_display(authors)
@@ -793,16 +769,17 @@ async def _lookup_google_books_record(
     google_books_api_key: str = "",
 ) -> dict[str, object]:
     query_title = _title_without_format_suffix(title) or title
+    query_author = clean_author_query(author)
     trace: dict[str, object] = {
         "provider": "google_books",
         "fetched_at": _utc_now(),
         "query_kind": "isbn" if isbn else "title_author",
         "status": "request_error",
     }
-    if not isbn and (not _normalized_title(title) or _is_unknown_cover_author(author)):
+    if not isbn and (not _normalized_title(title) or _is_unknown_cover_author(query_author)):
         trace["status"] = "skipped"
         return {"_fetch_trace": trace}
-    params = {"q": f"isbn:{isbn}" if isbn else f"intitle:{query_title[:300]} inauthor:{author[:200]}", "maxResults": 5}
+    params = {"q": f"isbn:{isbn}" if isbn else f"intitle:{query_title[:300]} inauthor:{query_author[:200]}", "maxResults": 5}
     if google_books_api_key:
         # Google Books accepts credentials as a query parameter. The URL is
         # intentionally excluded from traces and logs so this stays private.
@@ -875,7 +852,7 @@ async def _lookup_google_books_record(
         title_ok = (
             bool(isbn and identifier_verified and catalog_title)
             if not wanted
-            else _title_matches(wanted, info.get("title"))
+            else _title_matches(title, info.get("title"))
         )
         catalog_author = _author_display(info.get("authors"))
         author_ok = (
@@ -1123,7 +1100,7 @@ async def resolve_book_metadata(
                 cache_key = (
                     lookup.__name__,
                     _normalized_title(title),
-                    _normalized_title(author),
+                    folded_author_cache_key(author),
                     query_isbn,
                     "google-key" if google_books_api_key else "no-google-key",
                 )
@@ -1626,7 +1603,7 @@ async def resolve_openlibrary_work_metadata(
             wanted_author = str(author or "").strip()
             title_match = (
                 1.0
-                if not wanted_title or _title_matches(wanted_title, catalog_title)
+                if not wanted_title or _title_matches(title, catalog_title)
                 else 0.0
             )
             author_match = (

@@ -75,6 +75,9 @@ from .identity import (
     book_row_author_identity_keys,
     book_row_identity_match_keys,
     candidate_quality_identity_projection,
+    folded_author_matches,
+    folded_catalog_title_identity_key,
+    folded_title_matches,
     read_metadata_identity_hash,
 )
 from .tenancy import ProfileDeletedError, profile_database_path
@@ -3698,22 +3701,25 @@ async def _request_openlibrary_edition(client, isbn13: str):
     )
 
 
-def _openlibrary_payload_title_keys(payload: object) -> set[str]:
+def _openlibrary_payload_titles(payload: object) -> list[str]:
     if not isinstance(payload, dict):
-        return set()
+        return []
     raw_title = str(payload.get("title") or "").strip()
     if not raw_title:
-        return set()
-    keys = set()
-    primary = book_catalog_title_identity_key(raw_title)
-    if primary:
-        keys.add(primary)
+        return []
+    titles = [raw_title]
     subtitle = str(payload.get("subtitle") or "").strip()
     if subtitle:
-        combined = book_catalog_title_identity_key(f"{raw_title}: {subtitle}")
-        if combined:
-            keys.add(combined)
-    return keys
+        titles.append(f"{raw_title}: {subtitle}")
+    return titles
+
+
+def _openlibrary_payload_title_keys(payload: object) -> set[str]:
+    return {
+        key
+        for candidate_title in _openlibrary_payload_titles(payload)
+        if (key := folded_catalog_title_identity_key(candidate_title))
+    }
 
 
 def _openlibrary_work_from_edition(
@@ -3761,25 +3767,28 @@ def _openlibrary_work_from_edition(
     if read is None:
         return candidate_work_id
 
-    read_title = book_catalog_title_identity_key(read.get("title", ""))
-    if not read_title:
+    read_title = str(read.get("title") or "").strip()
+    if not folded_catalog_title_identity_key(read_title):
         return ""
-    edition_title_keys = _openlibrary_payload_title_keys(payload)
-    if edition_title_keys:
-        if read_title not in edition_title_keys:
+    edition_titles = _openlibrary_payload_titles(payload)
+    if edition_titles:
+        if not any(
+            folded_title_matches(read_title, candidate_title)
+            for candidate_title in edition_titles
+        ):
             return ""
     else:
-        work_title_keys = _openlibrary_payload_title_keys(work_payload)
-        if read_title not in work_title_keys:
+        work_titles = _openlibrary_payload_titles(work_payload)
+        if not any(
+            folded_title_matches(read_title, candidate_title)
+            for candidate_title in work_titles
+        ):
             return ""
 
-    read_authors = book_row_author_identity_keys(read)
-    author_matches = bool(read_authors) and any(
-        bool(read_authors & book_author_identity_keys(author))
-        for author in resolved_authors
-        if author
-    )
-    if not author_matches:
+    if not folded_author_matches(
+        (read.get("author"), read.get("additional_authors")),
+        resolved_authors,
+    ):
         return ""
     return candidate_work_id
 
@@ -4670,21 +4679,17 @@ def _read_metadata_attempt_is_due(read, retry_before):
             )
             if not isinstance(matched_payload, dict):
                 return True
-            read_title = book_catalog_title_identity_key(read.get("title", ""))
-            payload_title = book_catalog_title_identity_key(matched_payload.get("title", ""))
             payload_authors = matched_payload.get("authors", [])
             if not isinstance(payload_authors, (list, tuple)):
                 payload_authors = [payload_authors]
-            read_authors = book_row_author_identity_keys(read)
-            author_matches = bool(read_authors) and any(
-                bool(read_authors & book_author_identity_keys(author))
-                for author in payload_authors
-                if author
+            title_matches = folded_title_matches(
+                read.get("title", ""), matched_payload.get("title", "")
             )
-            if not author_matches or (
-                not title_variant_attempt
-                and (not read_title or payload_title != read_title)
-            ):
+            author_matches = folded_author_matches(
+                (read.get("author"), read.get("additional_authors")),
+                payload_authors,
+            )
+            if not author_matches or (not title_variant_attempt and not title_matches):
                 return True
         elif (
             not title_variant_attempt
@@ -4722,10 +4727,9 @@ def _openlibrary_work_identity_match(metadata, read) -> tuple[bool, bool, bool]:
         {"openlibrary_work_id": metadata.get("work_id") or metadata.get("provider_id", "")}
     )
     returned_id_matches = returned_id == known_work_id
-    candidate_title = book_catalog_title_identity_key(metadata.get("catalog_title", ""))
-    read_title = book_catalog_title_identity_key(read.get("title", ""))
-    title_matches = bool(read_title) and candidate_title == read_title
-    read_authors = book_row_author_identity_keys(read)
+    title_matches = folded_title_matches(
+        read.get("title", ""), metadata.get("catalog_title", "")
+    )
     source = next(
         (
             item for item in payloads
@@ -4745,10 +4749,9 @@ def _openlibrary_work_identity_match(metadata, read) -> tuple[bool, bool, bool]:
             catalog_authors.append(raw_authors)
     if not catalog_authors and metadata.get("catalog_author"):
         catalog_authors.append(metadata.get("catalog_author"))
-    author_matches = bool(read_authors) and any(
-        bool(read_authors & book_author_identity_keys(author))
-        for author in catalog_authors
-        if author
+    author_matches = folded_author_matches(
+        (read.get("author"), read.get("additional_authors")),
+        catalog_authors,
     )
     return returned_id_matches, title_matches, author_matches
 
@@ -4788,8 +4791,6 @@ def _verified_read_metadata(metadata, read):
             verified[("openlibrary", known_work_id)] = {"kind": "verified_work_id"}
     else:
         wanted13, wanted10 = isbn_parts(read.get("isbn"))
-        read_title = book_catalog_title_identity_key(read.get("title", ""))
-        read_authors = book_row_author_identity_keys(read)
         matched_isbn_traces = [
             trace for trace in traces
             if isinstance(trace, dict)
@@ -4817,16 +4818,17 @@ def _verified_read_metadata(metadata, read):
             identifier_matches = _returned_identifiers_match_read(
                 source_payload.get("identifiers", []), wanted13, wanted10
             )
-            catalog_title = book_catalog_title_identity_key(source_payload.get("title", ""))
+            title_matches = folded_title_matches(
+                read.get("title", ""), source_payload.get("title", "")
+            )
             catalog_authors = source_payload.get("authors", [])
             if not isinstance(catalog_authors, (list, tuple)):
                 catalog_authors = [catalog_authors]
-            author_matches = bool(read_authors) and any(
-                bool(read_authors & book_author_identity_keys(author))
-                for author in catalog_authors
-                if author
+            author_matches = folded_author_matches(
+                (read.get("author"), read.get("additional_authors")),
+                catalog_authors,
             )
-            if identifier_matches and catalog_title == read_title and author_matches:
+            if identifier_matches and title_matches and author_matches:
                 verified[(provider, provider_id)] = {
                     "kind": "isbn_record",
                     "query_kind": "isbn",

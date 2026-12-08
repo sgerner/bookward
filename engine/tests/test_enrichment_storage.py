@@ -4378,11 +4378,11 @@ def test_refresh_read_metadata_preserves_work_id_on_title_variants_and_falls_bac
     assert meta_stats["remaining"] == 0
     assert ingestion.read_metadata_refresh_remaining() == 0
 
-    # Fallback was invoked for all 3 ISBN-bearing title variants, and skipped for the no-ISBN read.
+    # Fallback was invoked for regional & translated title variants, while the explicit
+    # edition subtitle matched the Open Library work directly and the no-ISBN read skipped fallback.
     assert [isbn for _, _, isbn in fallback_calls] == [
         regional_isbn,
         translated_isbn,
-        subtitled_isbn,
     ]
 
     # All four reads keep their openlibrary_work_id intact.
@@ -4399,7 +4399,8 @@ def test_refresh_read_metadata_preserves_work_id_on_title_variants_and_falls_bac
         "openlibrary_work_id": "/works/OL77777W"
     }
 
-    # Edition-matched metadata populated via ISBN fallback for regional & subtitled reads.
+    # Edition-matched metadata populated via ISBN fallback for regional read, and directly
+    # from the Open Library work for the explicit edition subtitle read.
     regional_meta = row(
         "SELECT description,identity_provider FROM read_metadata WHERE read_id=?",
         (regional_id,),
@@ -4413,8 +4414,8 @@ def test_refresh_read_metadata_preserves_work_id_on_title_variants_and_falls_bac
         (subtitled_id,),
     )
     assert subtitled_meta == {
-        "description": "A catalog synopsis for Dune: Special Illustrated Edition.",
-        "identity_provider": "google_books",
+        "description": "Canonical Dune work description.",
+        "identity_provider": "openlibrary",
     }
 
     # Unmatched ISBN fallback and no-ISBN title-variant reads record work_title_variant.

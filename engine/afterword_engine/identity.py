@@ -1547,6 +1547,115 @@ def _folded_split_title_keys_readonly(
     return folded_exact, folded_prefix
 
 
+def folded_catalog_title_identity_key(value: object) -> str:
+    """Return a Latin-folded full catalog title key after format-suffix cleanup."""
+
+    text = str(value or "")
+    if not text:
+        return ""
+    if text.isascii():
+        return book_catalog_title_identity_key(text)
+    return fold_latin_part(book_catalog_title_identity_key(_fold_latin_syntax(text)))
+
+
+def folded_title_matches(left: object, right: object) -> bool:
+    """Return whether two titles match using Latin-folded exact/prefix keys.
+
+    Matches exact keys to exact keys and exact keys to omitted-subtitle prefix
+    keys, but never prefix keys to prefix keys so distinct subtitled sequels
+    remain separate.
+    """
+
+    left_exact, left_prefix = _folded_split_title_keys_readonly(left)
+    if not left_exact and not left_prefix:
+        return False
+    right_exact, right_prefix = _folded_split_title_keys_readonly(right)
+    if not right_exact and not right_prefix:
+        return False
+    return bool(
+        (left_exact & right_exact)
+        or (left_exact & right_prefix)
+        or (left_prefix & right_exact)
+    )
+
+
+def _coerce_author_match_values(value: object) -> tuple[object, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes)):
+        return (value,)
+    if isinstance(value, Mapping):
+        return ()
+    if isinstance(value, Iterable):
+        return tuple(item for item in value if item)
+    return (value,)
+
+
+def folded_author_matches(left: object, right: object) -> bool:
+    """Return whether two author specifications match using folded identity keys.
+
+    Folds Latin diacritics, strips contributor role tags, prioritizes primary
+    authors over secondary roles, and supports folded first-initial plus
+    surname fallback while rejecting surname-only and conflicting given-name
+    matches.
+    """
+
+    left_values = _coerce_author_match_values(left)
+    if not left_values:
+        return False
+    right_values = _coerce_author_match_values(right)
+    if not right_values:
+        return False
+    left_keys = _folded_author_identity_keys_readonly(*left_values)
+    if not left_keys:
+        return False
+    right_keys = _folded_author_identity_keys_readonly(*right_values)
+    if not right_keys:
+        return False
+    if left_keys & right_keys:
+        return True
+    for left_key in left_keys:
+        left_tokens = left_key.split()
+        if len(left_tokens) < 2:
+            continue
+        for right_key in right_keys:
+            right_tokens = right_key.split()
+            if len(right_tokens) < 2:
+                continue
+            if (
+                left_tokens[-1] == right_tokens[-1]
+                and left_tokens[0][0] == right_tokens[0][0]
+                and (
+                    left_tokens[0] == right_tokens[0]
+                    or len(left_tokens[0]) == 1
+                    or len(right_tokens[0]) == 1
+                )
+            ):
+                return True
+    return False
+
+
+def folded_author_cache_key(*values: object) -> tuple[str, ...]:
+    """Return a hashable, role-stripped, Latin-folded author key for caching."""
+
+    return tuple(sorted(_folded_author_identity_keys_readonly(*values)))
+
+
+def clean_author_query(value: object) -> str:
+    """Return an outbound query author string stripped of contributor role tags."""
+
+    text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if not text:
+        return ""
+    stripped = _AUTHOR_TAG_NOTE.sub("", text).strip()
+    if not stripped:
+        return ""
+    display_map = book_author_display_map(stripped)
+    if display_map:
+        return ", ".join(display_map.values())
+    return ""
+
+
 def _split_title_match_keys(value: object) -> tuple[set[str], set[str]]:
     """Return fresh exact/prefix sets, reusing work for common short strings."""
 
