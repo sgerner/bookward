@@ -1820,6 +1820,7 @@
                   <form
                     method="POST"
                     action="?/bulkToggleSources"
+                    aria-labelledby="bulk-pause-shown-btn"
                     use:enhance={handleBulkToggleEnhance}
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
@@ -1830,6 +1831,7 @@
                       value={visibleActiveCustomSources.map((source) => source.id).join(",")}
                     />
                     <button
+                      id="bulk-pause-shown-btn"
                       type="submit"
                       class="btn btn-sm btn-reflow min-h-9 preset-tonal-warning"
                       disabled={restoreFenced}
@@ -1849,6 +1851,7 @@
                   <form
                     method="POST"
                     action="?/bulkToggleSources"
+                    aria-labelledby="bulk-resume-shown-btn"
                     use:enhance={handleBulkToggleEnhance}
                   >
                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
@@ -1859,6 +1862,7 @@
                       value={visiblePausedCustomSources.map((source) => source.id).join(",")}
                     />
                     <button
+                      id="bulk-resume-shown-btn"
                       type="submit"
                       class="btn btn-sm btn-reflow min-h-9 preset-tonal-primary"
                       disabled={restoreFenced}
