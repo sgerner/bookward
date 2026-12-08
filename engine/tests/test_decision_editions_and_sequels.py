@@ -1211,7 +1211,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
     assert REVERSIBLE_OVERLAP_MIGRATION_VERSION <= len(MIGRATIONS)
     assert (
         GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION
-        == MIGRATIONS[-1][0]
+        <= MIGRATIONS[-1][0]
         == len(MIGRATIONS)
     )
 

@@ -4439,19 +4439,23 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
         load_decision_evidence,
         verify_decision_evidence_replay,
     )
-    from afterword_engine.database import GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION
+    from afterword_engine.database import (
+        EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION,
+        GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION,
+    )
     from afterword_engine.learning import create_recommendation_run
     from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
 
     assert REVERSIBLE_OVERLAP_MIGRATION_VERSION in dict(MIGRATIONS)
     assert MIGRATIONS[-1][0] >= REVERSIBLE_OVERLAP_MIGRATION_VERSION
     assert [version for version, _ in MIGRATIONS] == list(range(1, len(MIGRATIONS) + 1))
-    assert GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION == MIGRATIONS[-1][0]
+    assert GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION <= MIGRATIONS[-1][0]
+    assert EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION == MIGRATIONS[-1][0]
     db_module._validate_migrations()
 
     for invalid_migrations in (
         [*MIGRATIONS[:-1], (408, "-- gap")],
-        [*MIGRATIONS, (GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION, "-- duplicate")],
+        [*MIGRATIONS, (EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION, "-- duplicate")],
         [MIGRATIONS[1], MIGRATIONS[0], *MIGRATIONS[2:]],
     ):
         monkeypatch.setattr(db_module, "MIGRATIONS", invalid_migrations)

@@ -3,10 +3,12 @@
 import re
 import threading
 import time
-from collections.abc import Mapping, Sequence
+import unicodedata
+from collections.abc import Mapping, Sequence, Set as AbstractSet
 from contextlib import nullcontext
+from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -21,6 +23,8 @@ from .identity import (
 )
 from .read_dates import read_day as _read_day  # noqa: F401 - re-exported for callers/tests
 from .read_profile import (
+    NEGATIVE_RATING_MAX,
+    POSITIVE_RATING_MIN,
     ReadProfile,
     empty_read_profile,
     is_usable_embedding_vector,
@@ -32,14 +36,24 @@ from .subjects import normalize_subjects, resolve_subject_label, subject_display
 
 
 __all__ = [
+    "NEGATIVE_EXPLANATION_PREFIX",
+    "NEGATIVE_EXPLANATION_SEPARATOR",
+    "POSITIVE_EXPLANATION_PREFIX",
+    "ParsedReadExplanation",
     "ReadProfile",
     "calibrate_publication_era_with_profile",
     "empty_read_profile",
     "format_era_explanation",
+    "format_negative_rating_label",
+    "format_negative_read_explanation",
+    "format_positive_read_explanation",
     "insert_ranked_explanation",
     "is_caveat_explanation",
+    "is_read_explanation_backed",
     "normalize_explanation_items",
+    "normalize_explanation_title",
     "normalized_vector_matrix",
+    "parse_read_explanation",
     "prepare_read_profile",
     "rank_candidates",
     "rank_candidates_with_profile",
@@ -68,6 +82,99 @@ _PAREN_DETAILS_RE = re.compile(r"^((?:Raised|Lowered) using [^(]+\()(.+)(\))$")
 _DETAIL_FEATURE_SPLIT_RE = re.compile(
     r",\s*(?=(?:author|subject|era)\s+|publication\s+era\b)"
 )
+
+POSITIVE_EXPLANATION_PREFIX = "Closest highly rated title: "
+NEGATIVE_EXPLANATION_PREFIX = "Reduced: similar to a "
+NEGATIVE_EXPLANATION_SEPARATOR = " book — "
+_NEGATIVE_EXPLANATION_RE = re.compile(
+    r"^Reduced: similar to a (1[–-]2★|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?★) book — (.+)$",
+    re.DOTALL,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedReadExplanation:
+    """Structured representation of a read-derived explanation line."""
+
+    polarity: Literal["positive", "negative"]
+    title: str
+    normalized_title: str
+    negative_rating_label: str = ""
+
+
+def normalize_explanation_title(title: Any) -> str:
+    """Normalize a read title for explanation-lineage indexing and matching."""
+    return unicodedata.normalize("NFKC", str(title or "")).strip().casefold()
+
+
+def format_positive_read_explanation(title: str) -> str:
+    """Format the positive nearest-read explanation string without altering copy."""
+    return f"{POSITIVE_EXPLANATION_PREFIX}{title}"
+
+
+def format_negative_rating_label(rating: float) -> str:
+    """Format the negative-tier rating label matching ``rank_candidates_with_profile``."""
+    value = float(rating)
+    if 1.0 <= value <= 2.0 and value.is_integer():
+        return "1–2★"
+    return f"{value:g}★"
+
+
+def format_negative_read_explanation(rating: float, title: str) -> str:
+    """Format the negative nearest-read explanation string without altering copy."""
+    return (
+        f"{NEGATIVE_EXPLANATION_PREFIX}"
+        f"{format_negative_rating_label(rating)}"
+        f"{NEGATIVE_EXPLANATION_SEPARATOR}{title}"
+    )
+
+
+def parse_read_explanation(reason: Any) -> ParsedReadExplanation | None:
+    """Parse a positive or negative read-derived explanation line, if recognized."""
+    if not isinstance(reason, str) or not reason:
+        return None
+    if reason.startswith(POSITIVE_EXPLANATION_PREFIX):
+        title = reason[len(POSITIVE_EXPLANATION_PREFIX) :]
+        normalized_title = normalize_explanation_title(title)
+        if not normalized_title:
+            return None
+        return ParsedReadExplanation(
+            polarity="positive",
+            title=title,
+            normalized_title=normalized_title,
+            negative_rating_label="",
+        )
+    if reason.startswith(NEGATIVE_EXPLANATION_PREFIX):
+        match = _NEGATIVE_EXPLANATION_RE.match(reason)
+        if match is None:
+            return None
+        raw_label, title = match.group(1), match.group(2)
+        normalized_title = normalize_explanation_title(title)
+        if not normalized_title:
+            return None
+        label = "1–2★" if raw_label == "1-2★" else raw_label
+        return ParsedReadExplanation(
+            polarity="negative",
+            title=title,
+            normalized_title=normalized_title,
+            negative_rating_label=label,
+        )
+    return None
+
+
+def is_read_explanation_backed(
+    parsed: ParsedReadExplanation,
+    *,
+    remaining_positive_titles: AbstractSet[str],
+    remaining_negative_title_labels: AbstractSet[tuple[str, str]],
+) -> bool:
+    """Return True when a remaining rated read still backs ``parsed``."""
+    if parsed.polarity == "positive":
+        return parsed.normalized_title in remaining_positive_titles
+    return (
+        parsed.normalized_title,
+        parsed.negative_rating_label,
+    ) in remaining_negative_title_labels
 
 
 def _normalize_feature_token(
@@ -925,8 +1032,8 @@ def rank_candidates_with_profile(
             source_reasons: list[str] = []
             caveat_reasons: list[str] = []
 
-            if any(rating >= 3.5 for rating in author_ratings):
-                if any(rating <= 2.5 for rating in author_ratings):
+            if any(rating >= POSITIVE_RATING_MIN for rating in author_ratings):
+                if any(rating <= NEGATIVE_RATING_MAX for rating in author_ratings):
                     caveat_reasons.append(
                         "This author has mixed ratings in your reading history"
                     )
@@ -934,7 +1041,7 @@ def rank_candidates_with_profile(
                     positive_reasons.append("You rated a book by this author highly")
             elif (
                 author_ratings
-                and all(rating <= 2.5 for rating in author_ratings)
+                and all(rating <= NEGATIVE_RATING_MAX for rating in author_ratings)
                 and author_delta < 0
             ):
                 caveat_reasons.append(
@@ -945,7 +1052,9 @@ def rank_candidates_with_profile(
 
             if has_positives and actual_positive_max > _POSITIVE_EXPLANATION_MIN_SIMILARITY:
                 positive_reasons.append(
-                    f"Closest highly rated title: {positive_titles[positive_nearest_col]}"
+                    format_positive_read_explanation(
+                        positive_titles[positive_nearest_col]
+                    )
                 )
 
             if (
@@ -961,7 +1070,7 @@ def rank_candidates_with_profile(
                         unmasked_all = np.concatenate(
                             (row_all[:excluded_index], row_all[excluded_index + 1 :])
                         )
-                        if rating_values[excluded_index] > 2.5:
+                        if rating_values[excluded_index] > NEGATIVE_RATING_MAX:
                             excl_pos = int(
                                 np.searchsorted(
                                     non_negative_history_indices, excluded_index
@@ -1017,13 +1126,10 @@ def rank_candidates_with_profile(
                         negative_history_indices[negative_nearest_col]
                     )
                     nearest_rating = float(rating_values[nearest_history_idx])
-                    negative_label = (
-                        "1–2★"
-                        if 1.0 <= nearest_rating <= 2.0 and nearest_rating.is_integer()
-                        else f"{nearest_rating:g}★"
-                    )
                     caveat_reasons.append(
-                        f"Reduced: similar to a {negative_label} book — {negative_titles[negative_nearest_col]}"
+                        format_negative_read_explanation(
+                            nearest_rating, negative_titles[negative_nearest_col]
+                        )
                     )
 
             if era_adjustment:

@@ -1681,8 +1681,8 @@ def test_coverless_higher_weight_scan_preserves_enabled_publisher_cover_and_batc
         _candidate_fields_complete,
     )
 
-    # This integration branch already includes PR #584/#585 migrations 43 and 44.
-    assert MIGRATIONS[-1][0] == 44
+    # Includes migrations 43 and 44 (and later migrations).
+    assert MIGRATIONS[-1][0] >= 44
     monkeypatch.setattr("afterword_engine.main.enqueue_job", lambda *_args, **_kwargs: "job-stub")
 
     publisher_cover = "https://publisher.example/assets/covers/winter-harbor.jpg"

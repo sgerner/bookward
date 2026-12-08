@@ -64,6 +64,7 @@ GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION = 44
 GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER = (
     "-- DYNAMIC_REPAIR_GOODREADS_RSS_STATE_V44"
 )
+EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION = 45
 LOGGER = logging.getLogger(__name__)
 METADATA_PROVENANCE_MAX_BYTES = 8192
 SEEDED_DEFAULT_SOURCES_KEY = "seeded_default_source_urls"
@@ -2274,6 +2275,114 @@ MIGRATIONS = [
         GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION,
         f"""
         {GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER}
+        """,
+    ),
+    (
+        EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION,
+        """
+        ALTER TABLE recommendation_run_evidence
+            ADD COLUMN explanation_evidence_indexed INTEGER NOT NULL DEFAULT 0
+                CHECK(explanation_evidence_indexed IN (0, 1));
+        ALTER TABLE recommendation_evidence_exposures
+            ADD COLUMN explanation_evidence_indexed INTEGER NOT NULL DEFAULT 0
+                CHECK(explanation_evidence_indexed IN (0, 1));
+
+        CREATE TABLE IF NOT EXISTS recommendation_run_explanation_reads (
+            id INTEGER PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES recommendation_run_evidence(run_id) ON DELETE CASCADE,
+            read_id INTEGER CHECK(read_id IS NULL OR read_id > 0),
+            normalized_title TEXT NOT NULL CHECK(length(normalized_title) > 0),
+            polarity TEXT NOT NULL CHECK(polarity IN ('positive', 'negative')),
+            negative_rating_label TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_recommendation_run_explanation_reads_unique
+            ON recommendation_run_explanation_reads(
+                run_id, COALESCE(read_id, 0), normalized_title, polarity, negative_rating_label
+            );
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_explanation_reads_read_id
+            ON recommendation_run_explanation_reads(read_id)
+            WHERE read_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_explanation_reads_title
+            ON recommendation_run_explanation_reads(
+                normalized_title, polarity, negative_rating_label, run_id
+            );
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_explanation_reads_run
+            ON recommendation_run_explanation_reads(run_id);
+        CREATE TRIGGER IF NOT EXISTS recommendation_run_explanation_reads_immutable
+        BEFORE UPDATE ON recommendation_run_explanation_reads
+        BEGIN SELECT RAISE(ABORT,'recommendation run explanation reads are immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS recommendation_run_explanation_reads_budget_insert
+        AFTER INSERT ON recommendation_run_explanation_reads
+        BEGIN
+            UPDATE recommendation_evidence_budget
+            SET used_bytes=used_bytes+64+length(CAST(NEW.normalized_title AS BLOB))
+                +length(CAST(NEW.polarity AS BLOB))
+                +length(CAST(NEW.negative_rating_label AS BLOB))
+            WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS recommendation_run_explanation_reads_budget_delete
+        AFTER DELETE ON recommendation_run_explanation_reads
+        BEGIN
+            UPDATE recommendation_evidence_budget
+            SET used_bytes=MAX(0,used_bytes-64-length(CAST(OLD.normalized_title AS BLOB))
+                -length(CAST(OLD.polarity AS BLOB))
+                -length(CAST(OLD.negative_rating_label AS BLOB)))
+            WHERE id=1;
+        END;
+
+        CREATE TABLE IF NOT EXISTS recommendation_exposure_explanation_reads (
+            id INTEGER PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            candidate_id INTEGER NOT NULL,
+            read_id INTEGER CHECK(read_id IS NULL OR read_id > 0),
+            normalized_title TEXT NOT NULL CHECK(length(normalized_title) > 0),
+            polarity TEXT NOT NULL CHECK(polarity IN ('positive', 'negative')),
+            negative_rating_label TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (run_id, candidate_id)
+                REFERENCES recommendation_evidence_exposures(run_id, candidate_id)
+                ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_recommendation_exposure_explanation_reads_unique
+            ON recommendation_exposure_explanation_reads(
+                run_id, candidate_id, COALESCE(read_id, 0), normalized_title, polarity, negative_rating_label
+            );
+        CREATE INDEX IF NOT EXISTS idx_recommendation_exposure_explanation_reads_read_id
+            ON recommendation_exposure_explanation_reads(read_id)
+            WHERE read_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_exposure_explanation_reads_title
+            ON recommendation_exposure_explanation_reads(
+                normalized_title, polarity, negative_rating_label, run_id, candidate_id
+            );
+        CREATE INDEX IF NOT EXISTS idx_recommendation_exposure_explanation_reads_exposure
+            ON recommendation_exposure_explanation_reads(run_id, candidate_id);
+        CREATE TRIGGER IF NOT EXISTS recommendation_exposure_explanation_reads_immutable
+        BEFORE UPDATE ON recommendation_exposure_explanation_reads
+        BEGIN SELECT RAISE(ABORT,'recommendation exposure explanation reads are immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS recommendation_exposure_explanation_reads_budget_insert
+        AFTER INSERT ON recommendation_exposure_explanation_reads
+        BEGIN
+            UPDATE recommendation_evidence_budget
+            SET used_bytes=used_bytes+64+length(CAST(NEW.normalized_title AS BLOB))
+                +length(CAST(NEW.polarity AS BLOB))
+                +length(CAST(NEW.negative_rating_label AS BLOB))
+            WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS recommendation_exposure_explanation_reads_budget_delete
+        AFTER DELETE ON recommendation_exposure_explanation_reads
+        BEGIN
+            UPDATE recommendation_evidence_budget
+            SET used_bytes=MAX(0,used_bytes-64-length(CAST(OLD.normalized_title AS BLOB))
+                -length(CAST(OLD.polarity AS BLOB))
+                -length(CAST(OLD.negative_rating_label AS BLOB)))
+            WHERE id=1;
+        END;
+
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_evidence_explanation_unindexed
+            ON recommendation_run_evidence(capture_status, run_id)
+            WHERE explanation_evidence_indexed = 0;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_evidence_exposures_explanation_unindexed
+            ON recommendation_evidence_exposures(run_id, candidate_id)
+            WHERE explanation_evidence_indexed = 0;
         """,
     ),
 ]
@@ -5366,6 +5475,8 @@ _LEGACY_PERSONAL_TABLES = (
     "recommendation_outcomes",
     "recommendation_events",
     "recommendation_impressions",
+    "recommendation_exposure_explanation_reads",
+    "recommendation_run_explanation_reads",
     "recommendation_exposure_shelf_matches",
     "recommendation_run_shelf_matches",
     "recommendation_runs",
