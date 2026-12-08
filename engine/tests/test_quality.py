@@ -6389,3 +6389,267 @@ def test_mark_read_variant_edition_and_reconcile_hidden_read_identity_index(data
         )["flags_json"]
     )
     assert int(quality_summary()["flags"].get("read_overlap", 0)) == after_mark_read_overlap + 1
+
+
+def test_local_derivative_regexes_allow_legitimate_titles_and_reject_genuine_derivatives():
+    from afterword_engine.quality import (
+        catalog_edition_markers,
+        intrinsic_local_rejection_flags,
+        local_flags,
+    )
+
+    legitimate_cases = [
+        ("Notes on an Execution", "Danya Kukafka"),
+        ("Notes on a Scandal", "Zoë Heller"),
+        ("Notes on Grief", "Chimamanda Ngozi Adichie"),
+        ("Notes of a Native Son", "James Baldwin"),
+        ("A Guide to the Good Life", "William B. Irvine"),
+        ("A Guide to Being Born", "Ramona Ausubel"),
+        ("A Companion to Wolves", "Sarah Monette & Elizabeth Bear"),
+        ("Companion to the Night", "Vivian Vande Velde"),
+    ]
+    for title, author in legitimate_cases:
+        cand = {"title": title, "author": author}
+        assert local_flags(cand) == [], f"Unexpected local flags for {title!r}"
+        assert intrinsic_local_rejection_flags(cand) == [], (
+            f"Unexpected intrinsic local rejection for {title!r}"
+        )
+        derivatives, _langs = catalog_edition_markers(title)
+        assert "study_guide" not in derivatives, (
+            f"Unexpected study_guide marker for {title!r}: {derivatives}"
+        )
+
+    derivative_cases = [
+        ("Study Guide: Dune", "SuperSummary", "study_guide"),
+        ("Fourth Wing: A Study Guide", "SuperSummary", "study_guide"),
+        (
+            "The Unofficial Companion to Project Hail Mary",
+            "Fan Guide",
+            "unofficial_companion",
+        ),
+        ("Reader's Companion to Dune", "Reference Press", "unofficial_companion"),
+    ]
+    for title, author, expected_flag in derivative_cases:
+        cand = {"title": title, "author": author}
+        flags = local_flags(cand)
+        assert expected_flag in flags, f"Expected {expected_flag} in {flags} for {title!r}"
+        intrinsic = intrinsic_local_rejection_flags(cand)
+        assert expected_flag in intrinsic, (
+            f"Expected {expected_flag} in {intrinsic} for {title!r}"
+        )
+
+
+@respx.mock
+def test_audit_verifies_legitimate_prefix_and_companion_titles_via_catalog_lookup(database):
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='rejected',flags_json='[]',audit_version=?",
+            (QUALITY_VERSION,),
+        )
+
+    legitimate_books = [
+        ("Notes on an Execution", "Danya Kukafka", "/works/OL24280830W", "9780063052734"),
+        ("A Guide to the Good Life", "William B. Irvine", "/works/OL15195843W", "9780195374612"),
+        ("A Companion to Wolves", "Sarah Monette", "/works/OL5745232W", "9780765318169"),
+    ]
+    derivative_books = [
+        ("Study Guide: Dune", "SuperSummary"),
+        ("Reader's Companion to Dune", "Reference Press"),
+    ]
+
+    legit_ids = [
+        add_candidate(title, author, status="new")
+        for title, author, _work, _isbn in legitimate_books
+    ]
+    deriv_ids = [
+        add_candidate(title, author, status="new")
+        for title, author in derivative_books
+    ]
+    with transaction() as con:
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='pending',flags_json='[]',audit_version='candidate-quality-v1' "
+            "WHERE candidate_id=?",
+            [(cid,) for cid in [*legit_ids, *deriv_ids]],
+        )
+
+    docs_by_title = {
+        title.casefold(): {
+            "key": work_id,
+            "title": title,
+            "author_name": [author],
+            "isbn": [isbn13],
+            "first_publish_year": 2022,
+            "language": ["eng"],
+        }
+        for title, author, work_id, isbn13 in legitimate_books
+    }
+    queried_titles: list[str] = []
+
+    def _ol_search(request: httpx.Request) -> httpx.Response:
+        title_param = str(request.url.params.get("title") or "").strip().casefold()
+        queried_titles.append(title_param)
+        doc = docs_by_title.get(title_param)
+        return httpx.Response(200, json={"docs": [doc] if doc else []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=_ol_search)
+    respx.get(url__regex=r"https://openlibrary\.org/works/OL\d+W\.json").mock(
+        return_value=httpx.Response(200, json={"description": "Catalog description."})
+    )
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    result = asyncio.run(audit_candidates(only_pending=True, limit=50))
+    assert result["audited"] == len(legit_ids) + len(deriv_ids)
+    assert result["accepted"] == len(legit_ids)
+    assert result["rejected"] == len(deriv_ids)
+
+    for cid in legit_ids:
+        qual = row(
+            "SELECT quality_status,provider FROM candidate_quality WHERE candidate_id=?",
+            (cid,),
+        )
+        assert qual["quality_status"] == "accepted"
+        assert qual["provider"] == "openlibrary"
+
+    for cid in deriv_ids:
+        cand = row("SELECT status FROM candidates WHERE id=?", (cid,))
+        qual = row(
+            "SELECT quality_status,provider FROM candidate_quality WHERE candidate_id=?",
+            (cid,),
+        )
+        assert cand["status"] == "rejected"
+        assert qual["quality_status"] == "rejected"
+        assert qual["provider"] == ""
+
+    assert not any("dune" in q for q in queried_titles)
+
+
+@respx.mock
+def test_requeue_falsely_rejected_local_derivatives_preserves_user_dismissals_and_genuine_defects(
+    database,
+):
+    from afterword_engine.quality import (
+        reconcile_hidden_candidates,
+        requeue_falsely_rejected_local_derivatives,
+    )
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected'")
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='rejected',flags_json='[]',audit_version=?",
+            (QUALITY_VERSION,),
+        )
+
+    false_study_id = add_candidate("Notes on an Execution", "Danya Kukafka", status="rejected")
+    false_comp_id = add_candidate("A Companion to Wolves", "Sarah Monette", status="rejected")
+    user_feedback_rej_id = add_candidate("Notes on a Scandal", "Zoë Heller", status="rejected")
+    user_event_rej_id = add_candidate("Notes on Grief", "Chimamanda Ngozi Adichie", status="rejected")
+    genuine_study_id = add_candidate("Study Guide: Dune", "SuperSummary", status="rejected")
+    missing_author_id = add_candidate("Notes of a Native Son", "", status="rejected")
+    provider_rej_id = add_candidate("A Guide to the Good Life", "William B. Irvine", status="rejected")
+
+    with transaction() as con:
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='rejected',quality_score=0.0,"
+            "provider=?,flags_json=?,audit_version=? WHERE candidate_id=?",
+            [
+                ("", '["study_guide"]', QUALITY_VERSION, false_study_id),
+                ("", '["unofficial_companion"]', QUALITY_VERSION, false_comp_id),
+                ("", '["study_guide"]', QUALITY_VERSION, user_feedback_rej_id),
+                ("", '["study_guide"]', QUALITY_VERSION, user_event_rej_id),
+                ("", '["study_guide"]', QUALITY_VERSION, genuine_study_id),
+                ("", '["missing_author","study_guide"]', QUALITY_VERSION, missing_author_id),
+                ("openlibrary", '["study_guide"]', QUALITY_VERSION, provider_rej_id),
+            ],
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action) VALUES(?,'reject')",
+            (user_feedback_rej_id,),
+        )
+        con.execute(
+            "INSERT INTO recommendation_events(candidate_id,event_type,event_key,source) "
+            "VALUES(?,'maybe_later','evt-notes-on-grief','ui')",
+            (user_event_rej_id,),
+        )
+
+        reconcile_hidden_candidates(con)
+
+    for cid in (false_study_id, false_comp_id):
+        assert row("SELECT status FROM candidates WHERE id=?", (cid,))["status"] == "new"
+        qual = row(
+            "SELECT quality_status,flags_json FROM candidate_quality WHERE candidate_id=?",
+            (cid,),
+        )
+        assert qual["quality_status"] == "pending"
+        assert qual["flags_json"] == "[]"
+
+    for cid in (
+        user_feedback_rej_id,
+        user_event_rej_id,
+        genuine_study_id,
+        missing_author_id,
+        provider_rej_id,
+    ):
+        assert row("SELECT status FROM candidates WHERE id=?", (cid,))["status"] == "rejected"
+        assert (
+            row(
+                "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
+                (cid,),
+            )["quality_status"]
+            == "rejected"
+        )
+
+    # Idempotency check: a second call finds nothing left to requeue.
+    with transaction() as con:
+        assert requeue_falsely_rejected_local_derivatives(con) == 0
+
+    # audit_candidates also self-heals falsely rejected rows at the start of a run and verifies them.
+    audit_requeue_id = add_candidate("A Guide to Being Born", "Ramona Ausubel", status="rejected")
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='rejected',quality_score=0.0,"
+            "provider='',flags_json='[\"study_guide\"]',audit_version=? WHERE candidate_id=?",
+            (QUALITY_VERSION, audit_requeue_id),
+        )
+        # Keep the two previously requeued rows out of this audit assertion so only audit_requeue_id runs.
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='accepted',provider='openlibrary',audit_version=? "
+            "WHERE candidate_id=?",
+            [(QUALITY_VERSION, false_study_id), (QUALITY_VERSION, false_comp_id)],
+        )
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL16815129W",
+                        "title": "A Guide to Being Born",
+                        "author_name": ["Ramona Ausubel"],
+                        "isbn": ["9781594631177"],
+                        "first_publish_year": 2013,
+                        "language": ["eng"],
+                    }
+                ]
+            },
+        )
+    )
+    respx.get("https://openlibrary.org/works/OL16815129W.json").mock(
+        return_value=httpx.Response(200, json={"description": "Stories."})
+    )
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    audit_result = asyncio.run(audit_candidates(only_pending=True, limit=50))
+    assert audit_result["audited"] == 1
+    assert audit_result["accepted"] == 1
+    assert row("SELECT status FROM candidates WHERE id=?", (audit_requeue_id,))["status"] == "new"
+    qual = row(
+        "SELECT quality_status,provider FROM candidate_quality WHERE candidate_id=?",
+        (audit_requeue_id,),
+    )
+    assert qual["quality_status"] == "accepted"
+    assert qual["provider"] == "openlibrary"
+
