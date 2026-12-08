@@ -4,7 +4,6 @@ import argparse
 import getpass
 import logging
 import os
-import secrets
 import sys
 
 from .auth_unlock import (
@@ -155,18 +154,12 @@ def main(argv: list[str] | None = None):
     reset_pw.add_argument(
         "--confirm",
         action="store_true",
-        help="Confirm resetting the password (revoking active browser sessions and clearing sign-in lockouts)",
+        help="Confirm resetting the password (revoking active browser sessions and personal API tokens and clearing sign-in lockouts)",
     )
-    reset_pw_source = reset_pw.add_mutually_exclusive_group()
-    reset_pw_source.add_argument(
+    reset_pw.add_argument(
         "--password-stdin",
         action="store_true",
         help="Read the new temporary password from standard input instead of prompting interactively",
-    )
-    reset_pw_source.add_argument(
-        "--generate",
-        action="store_true",
-        help="Generate a one-time random temporary password and print it once to stdout",
     )
     args = parser.parse_args(argv)
     if args.command == "list":
@@ -434,11 +427,7 @@ def main(argv: list[str] | None = None):
         if not auth_path().is_file():
             print("Identity registry database not found.", file=sys.stderr)
             raise SystemExit(1)
-        generated_password: str | None = None
-        if args.generate:
-            generated_password = secrets.token_urlsafe(18)
-            password = generated_password
-        elif args.password_stdin:
+        if args.password_stdin:
             raw_password = sys.stdin.read(2049)
             if raw_password.endswith("\r\n"):
                 password = raw_password[:-2]
@@ -460,6 +449,10 @@ def main(argv: list[str] | None = None):
                 print("Passwords do not match.", file=sys.stderr)
                 raise SystemExit(1)
         try:
+            operator = getpass.getuser()
+        except Exception:
+            operator = "unknown"
+        try:
             with guard_against_offline_auth_restore():
                 if not auth_path().is_file():
                     print("Identity registry database not found.", file=sys.stderr)
@@ -467,7 +460,7 @@ def main(argv: list[str] | None = None):
                 updated = reset_password_by_target(
                     target_account,
                     password,
-                    actor_label="cli",
+                    actor_label=f"cli:{operator}",
                 )
         except BackupError as exc:
             parser.error(str(exc))
@@ -482,11 +475,9 @@ def main(argv: list[str] | None = None):
         safe_label = _sanitize_log_field(label)
         print(
             f"Reset password for account {safe_label} ({updated['id']}). "
-            "Active browser sessions were revoked, failed sign-in lockouts were cleared, "
+            "Active browser sessions and personal API tokens were revoked, failed sign-in lockouts were cleared, "
             "and a password change is required on next sign-in."
         )
-        if generated_password is not None:
-            print(f"Temporary password: {generated_password}")
         return
     if not args.confirm:
         parser.error("Restoring replaces the account registry; pass --confirm after stopping the engine")

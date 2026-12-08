@@ -47,7 +47,7 @@ def _seed_lockout(username: str, ip: str = "198.51.100.42") -> None:
         )
 
 
-def test_cli_reset_password_interactive_updates_hash_revokes_sessions_clears_lockouts_and_preserves_tokens(
+def test_cli_reset_password_interactive_updates_hash_revokes_sessions_clears_lockouts_and_revokes_tokens(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -121,12 +121,10 @@ def test_cli_reset_password_interactive_updates_hash_revokes_sessions_clears_loc
         ).fetchone()
         assert notice is None
 
-    # Active browser sessions revoked; personal API token preserved
+    # Active browser sessions and personal API tokens revoked
     assert profiles.resolve_session(session_1) is None
     assert profiles.resolve_session(session_2) is None
-    token_principal = profiles.authenticate_api_token(api_token)
-    assert token_principal is not None
-    assert token_principal["profile_id"] == admin["profile_id"]
+    assert profiles.authenticate_api_token(api_token) is None
 
     # Old password fails; new temporary password authenticates with must_change_password=True
     assert profiles.authenticate_local("SoleAdmin", initial_pw, "198.51.100.42") is None
@@ -138,11 +136,12 @@ def test_cli_reset_password_interactive_updates_hash_revokes_sessions_clears_loc
     # Audit log recorded without leaking plaintext password or hash
     log_messages = "\n".join(rec.getMessage() for rec in caplog.records)
     assert "Reset account password" in log_messages
+    assert "actor=cli:" in log_messages
     assert new_temp_pw not in log_messages
     assert new_hash not in log_messages
 
 
-def test_cli_reset_password_stdin_and_generate_support_non_interactive_recovery(
+def test_cli_reset_password_stdin_supports_non_interactive_recovery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -152,7 +151,6 @@ def test_cli_reset_password_stdin_and_generate_support_non_interactive_recovery(
     profiles.initialize_auth()
     admin = profiles.create_first_admin("owner", _synthetic_secret("owner-init"))
     initialize(seed_demo=False)
-    api_token = profiles.create_profile_api_token(admin["profile_id"], "sync-client")["token"]
 
     # 1. --password-stdin by account ID with CRLF line ending
     stdin_pw = _synthetic_secret("stdin-reset")
@@ -173,37 +171,7 @@ def test_cli_reset_password_stdin_and_generate_support_non_interactive_recovery(
     assert empty_exc.value.code == 1
     assert "no password provided on stdin" in capsys.readouterr().err.lower()
 
-    # 3. --generate prints one-time temporary password once to stdout and never logs it
-    session_id, _ = profiles.create_session(admin["id"])
-    _seed_lockout("owner", "198.51.100.55")
-    with caplog.at_level(logging.WARNING):
-        auth_admin.main(["reset-password", "owner", "--confirm", "--generate"])
-    gen_out, gen_err = capsys.readouterr()
-    assert gen_err == ""
-    assert "Reset password for account owner" in gen_out
-    pw_lines = [
-        line.removeprefix("Temporary password: ").strip()
-        for line in gen_out.splitlines()
-        if line.startswith("Temporary password: ")
-    ]
-    assert len(pw_lines) == 1
-    generated_pw = pw_lines[0]
-    assert len(generated_pw) >= 12
-    assert profiles.resolve_session(session_id) is None
-    assert profiles.authenticate_api_token(api_token) is not None
-    authed_gen = profiles.authenticate_local("owner", generated_pw, "198.51.100.55")
-    assert authed_gen is not None
-    assert authed_gen["must_change_password"] is True
-
-    with profiles.auth_connect() as con:
-        gen_hash = con.execute(
-            "SELECT password_hash FROM accounts WHERE id=?", (admin["id"],)
-        ).fetchone()["password_hash"]
-    log_messages = "\n".join(rec.getMessage() for rec in caplog.records)
-    assert generated_pw not in log_messages
-    assert gen_hash not in log_messages
-
-    # 4. Non-TTY subprocess execution for both --password-stdin and --generate
+    # 3. Non-TTY subprocess execution for --password-stdin
     env = {k: v for k, v in os.environ.items() if k != "AFTERWORD_SECRET_KEY"}
     env["AFTERWORD_DB"] = str(db_path)
     env["AFTERWORD_BACKUP_DIR"] = str(tmp_path / "backups")
@@ -229,29 +197,11 @@ def test_cli_reset_password_stdin_and_generate_support_non_interactive_recovery(
     assert sub_pw not in sub_stdin.stdout
     assert profiles.authenticate_local("owner", sub_pw, "198.51.100.60") is not None
 
-    sub_gen = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "afterword_engine.auth_admin",
-            "reset-password",
-            "owner",
-            "--confirm",
-            "--generate",
-        ],
-        stdin=subprocess.DEVNULL,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    sub_pw_lines = [
-        line.removeprefix("Temporary password: ").strip()
-        for line in sub_gen.stdout.splitlines()
-        if line.startswith("Temporary password: ")
-    ]
-    assert len(sub_pw_lines) == 1
-    assert profiles.authenticate_local("owner", sub_pw_lines[0], "198.51.100.61") is not None
+    # --generate was removed so plaintext passwords are never printed
+    with pytest.raises(SystemExit) as generate_exc:
+        auth_admin.main(["reset-password", "owner", "--confirm", "--generate"])
+    assert generate_exc.value.code != 0
+    assert "--generate" in capsys.readouterr().err
 
 
 def test_cli_reset_password_rejects_invalid_args_missing_registry_short_pw_unknown_sso_disabled_and_locked(
@@ -260,10 +210,15 @@ def test_cli_reset_password_rejects_invalid_args_missing_registry_short_pw_unkno
     capsys: pytest.CaptureFixture[str],
 ):
     _setup_auth_env(tmp_path, monkeypatch)
+    valid_pw = _synthetic_secret("valid-temp")
+
+    def feed_stdin() -> None:
+        monkeypatch.setattr(sys, "stdin", io.StringIO(f"{valid_pw}\n"))
 
     # 1. Missing identity registry database fails with exit code 1
+    feed_stdin()
     with pytest.raises(SystemExit) as missing_db_exc:
-        auth_admin.main(["reset-password", "owner", "--confirm", "--generate"])
+        auth_admin.main(["reset-password", "owner", "--confirm", "--password-stdin"])
     assert missing_db_exc.value.code == 1
     assert "Identity registry database not found." in capsys.readouterr().err
 
@@ -277,8 +232,9 @@ def test_cli_reset_password_rejects_invalid_args_missing_registry_short_pw_unkno
     profiles.set_account_status(disabled_user["id"], "disabled")
 
     # 2. Missing --confirm fails with non-zero exit code
+    feed_stdin()
     with pytest.raises(SystemExit) as no_confirm_exc:
-        auth_admin.main(["reset-password", "owner", "--generate"])
+        auth_admin.main(["reset-password", "owner", "--password-stdin"])
     assert no_confirm_exc.value.code != 0
     assert "--confirm" in capsys.readouterr().err
 
@@ -286,9 +242,10 @@ def test_cli_reset_password_rejects_invalid_args_missing_registry_short_pw_unkno
     for forbidden_argv in (
         ["reset-password", "owner", "--confirm", "--password", "some-long-password-123"],
         ["reset-password", "owner", "some-long-password-123", "--confirm"],
-        ["reset-password", "owner", "--confirm", "--password-stdin", "--generate"],
-        ["reset-password", "   ", "--confirm", "--generate"],
+        ["reset-password", "owner", "--confirm", "--generate"],
+        ["reset-password", "   ", "--confirm", "--password-stdin"],
     ):
+        feed_stdin()
         with pytest.raises(SystemExit) as bad_arg_exc:
             auth_admin.main(forbidden_argv)
         assert bad_arg_exc.value.code != 0
@@ -302,14 +259,16 @@ def test_cli_reset_password_rejects_invalid_args_missing_registry_short_pw_unkno
     assert "12 and 1024 characters" in capsys.readouterr().err
 
     # 5. Unknown target fails with exit code 1
+    feed_stdin()
     with pytest.raises(SystemExit) as unknown_exc:
-        auth_admin.main(["reset-password", "does-not-exist", "--confirm", "--generate"])
+        auth_admin.main(["reset-password", "does-not-exist", "--confirm", "--password-stdin"])
     assert unknown_exc.value.code == 1
     assert "Account not found" in capsys.readouterr().err
 
     # 6. SSO-only account (has_local_username=0) is rejected without enrolling a local username
+    feed_stdin()
     with pytest.raises(SystemExit) as sso_exc:
-        auth_admin.main(["reset-password", sso_only["id"], "--confirm", "--generate"])
+        auth_admin.main(["reset-password", sso_only["id"], "--confirm", "--password-stdin"])
     assert sso_exc.value.code == 1
     assert "SSO-only accounts" in capsys.readouterr().err
     sso_after = profiles.account_by_id(sso_only["id"])
@@ -317,8 +276,9 @@ def test_cli_reset_password_rejects_invalid_args_missing_registry_short_pw_unkno
     assert sso_after["has_local_username"] is False
 
     # 7. Disabled account is rejected
+    feed_stdin()
     with pytest.raises(SystemExit) as disabled_exc:
-        auth_admin.main(["reset-password", "disabledreader", "--confirm", "--generate"])
+        auth_admin.main(["reset-password", "disabledreader", "--confirm", "--password-stdin"])
     assert disabled_exc.value.code == 1
     assert "Account not found" in capsys.readouterr().err
 
@@ -328,8 +288,9 @@ def test_cli_reset_password_rejects_invalid_args_missing_registry_short_pw_unkno
     with lock_path.open("a+", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
+            feed_stdin()
             with pytest.raises(SystemExit) as locked_exc:
-                auth_admin.main(["reset-password", owner["username"], "--confirm", "--generate"])
+                auth_admin.main(["reset-password", owner["username"], "--confirm", "--password-stdin"])
             assert locked_exc.value.code != 0
             assert capsys.readouterr().err != ""
         finally:

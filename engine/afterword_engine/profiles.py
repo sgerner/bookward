@@ -2766,6 +2766,18 @@ def reset_password_by_target(
     updated = account_by_id(account_id)
     if not updated:
         raise LookupError(f"Account not found: {raw}")
+    # Host-level recovery assumes possible credential compromise, like a registry restore.
+    with auth_connect() as con:
+        profile_row = con.execute(
+            "SELECT profile_id FROM accounts WHERE id=?", (account_id,)
+        ).fetchone()
+        if profile_row:
+            con.execute(
+                "UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE profile_id=?",
+                (iso(utc_now()), profile_row["profile_id"]),
+            )
+    if profile_row:
+        invalidate_auth_caches(profile_id=profile_row["profile_id"])
     resolved_actor = _sanitize_log_field(actor_label or "cli")
     target_label = (
         updated["username"]
