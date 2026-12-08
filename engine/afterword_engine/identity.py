@@ -97,17 +97,6 @@ _EXCLUDED_ROLE_HINT = re.compile(
     r"(?:translat|narrat|edit|illustrat|introduction|foreword|afterword)",
     re.IGNORECASE,
 )
-_GOODREADS_AUTHOR_ROLE = re.compile(r"\bgoodreads\s+authors?\b", re.IGNORECASE)
-_EXPLICIT_AUTHOR_ROLE = re.compile(
-    r"\b(?:co[-\s]?)?authors?\b|\bwriters?\b",
-    re.IGNORECASE,
-)
-_EXCLUDED_TAG_ROLE = re.compile(
-    r"\b(?:translat(?:or|ors|ed|ion)|narrat(?:or|ors|ed|ion)|"
-    r"edit(?:or|ors|ed)|illustrat(?:or|ors|ed|ions?)|"
-    r"introduction|foreword|afterword)\b",
-    re.IGNORECASE,
-)
 _LEADING_CREDIT_ROLE = re.compile(
     r"^(?:with\s+)?(?:(?:an?|the)\s+)?"
     r"(?:translat(?:ed|ion|or|ors)|narrat(?:ed|ion|or|ors)|"
@@ -1217,21 +1206,22 @@ def _split_contributor_segments(raw_text: str) -> tuple[list[str], bool]:
 
 
 def _is_excluded_contributor_segment(segment: str) -> bool:
+    if "(" in segment or "[" in segment:
+        has_secondary_tag = False
+        has_primary_tag = False
+        for match in _BRACKETED_TAG.finditer(segment):
+            tag_body = (match.group(1) or match.group(2) or "").strip()
+            if not tag_body:
+                continue
+            role_kind = _classify_role_paren(tag_body)
+            if role_kind == "primary":
+                has_primary_tag = True
+            elif role_kind == "secondary":
+                has_secondary_tag = True
+        if has_secondary_tag and not has_primary_tag:
+            return True
     if not _EXCLUDED_ROLE_HINT.search(segment):
         return False
-    has_excluded_tag = False
-    has_explicit_author_tag = False
-    for match in _BRACKETED_TAG.finditer(segment):
-        tag_body = (match.group(1) or match.group(2) or "").strip()
-        if not tag_body:
-            continue
-        cleaned_tag = _GOODREADS_AUTHOR_ROLE.sub(" ", tag_body)
-        if _EXPLICIT_AUTHOR_ROLE.search(cleaned_tag):
-            has_explicit_author_tag = True
-        if _EXCLUDED_TAG_ROLE.search(cleaned_tag):
-            has_excluded_tag = True
-    if has_excluded_tag and not has_explicit_author_tag:
-        return True
     stripped = _AUTHOR_TAG_NOTE.sub("", segment).strip()
     if not stripped:
         return False
@@ -1258,27 +1248,40 @@ def _folded_author_identity_keys_uncached(*values: object) -> set[str]:
         if not raw_segments:
             continue
         cleaned_segments: list[str] = []
+        cleaned_has_role: list[bool] = []
         secondary_fallback_segments: list[str] = []
         for segment in raw_segments:
-            if _is_excluded_contributor_segment(segment):
-                role_normalized = _BRACKETED_TAG.sub(
+            role_normalized = (
+                _BRACKETED_TAG.sub(
                     lambda match: f"({match.group(1) or match.group(2)})",
                     segment,
                 )
-                secondary, is_secondary, _ = _strip_and_classify_contributor_roles(
-                    role_normalized
-                )
-                if is_secondary and secondary:
-                    secondary_fallback_segments.append(secondary)
-                else:
-                    cleaned_credit = _LEADING_CREDIT_ROLE.sub("", segment).strip()
-                    cleaned_credit = _TRAILING_CREDIT_ROLE.sub("", cleaned_credit).strip()
-                    if cleaned_credit:
-                        secondary_fallback_segments.append(cleaned_credit)
+                if "[" in segment
+                else segment
+            )
+            cleaned_role, is_secondary, saw_role = _strip_and_classify_contributor_roles(
+                role_normalized
+            )
+            if is_secondary:
+                if cleaned_role:
+                    secondary_fallback_segments.append(cleaned_role)
                 continue
-            cleaned = _strip_contributor_author_tags(segment)
+            if _is_excluded_contributor_segment(segment):
+                cleaned_credit = _LEADING_CREDIT_ROLE.sub(
+                    "", cleaned_role or segment
+                ).strip()
+                cleaned_credit = _TRAILING_CREDIT_ROLE.sub("", cleaned_credit).strip()
+                if cleaned_credit:
+                    secondary_fallback_segments.append(cleaned_credit)
+                continue
+            cleaned = (
+                _strip_contributor_author_tags(cleaned_role)
+                if ("(" in cleaned_role or "[" in cleaned_role)
+                else cleaned_role
+            )
             if cleaned:
                 cleaned_segments.append(cleaned)
+                cleaned_has_role.append(saw_role)
         if not cleaned_segments:
             fallback_keys = {
                 key
@@ -1288,28 +1291,30 @@ def _folded_author_identity_keys_uncached(*values: object) -> set[str]:
             }
             secondary_fallback_keys.update(fallback_keys)
             continue
-        normalized_segments = [
-            key
-            for segment in cleaned_segments
+        normalized_entries = [
+            (key, has_role)
+            for segment, has_role in zip(cleaned_segments, cleaned_has_role)
             if (key := _folded_author_match_key(segment)) and key not in _NON_AUTHOR_KEYS
         ]
-        if not normalized_segments:
+        if not normalized_entries:
             continue
-        if len(normalized_segments) == 1:
-            keys.add(normalized_segments[0])
+        if len(normalized_entries) == 1:
+            keys.add(normalized_entries[0][0])
             continue
-        is_inverted_middle_initial = (
+        normalized_segments = [key for key, _ in normalized_entries]
+        is_inverted_author = (
             not has_explicit_coauthor_sep
             and len(normalized_segments) == 2
-            and len(normalized_segments[0].split()) == 1
-            and len(normalized_segments[1].split()) == 2
-            and len(normalized_segments[1].split()[-1]) == 1
-            and normalized_segments[1].split()[-1] != "x"
+            and _looks_like_inverted_author_pair(
+                normalized_segments[0],
+                normalized_entries[0][1],
+                normalized_segments[1],
+            )
         )
         full_contributors = [
             key for key in normalized_segments if len(key.split()) >= 2
         ]
-        if (full_contributors or has_explicit_coauthor_sep) and not is_inverted_middle_initial:
+        if (full_contributors or has_explicit_coauthor_sep) and not is_inverted_author:
             substantive = [key for key in normalized_segments if len(key) >= 2]
             if substantive:
                 keys.update(substantive)
@@ -1933,15 +1938,12 @@ def _resolved_title_and_author_identity_state(
     frozenset[str] | set[str],
     str | None,
 ]:
-    needs_folded, _ = _row_needs_folded_read_identity(title, author, additional_authors)
-    if not needs_folded:
+    t_str = "" if title is None else title if type(title) is str else str(title)
+    if t_str.isascii():
         exact_titles, prefix_titles = _split_title_keys_readonly(title)
-        author_keys, unknown_author_key = _author_identity_state(
-            author, additional_authors
-        )
-        return exact_titles, prefix_titles, author_keys, unknown_author_key
-    exact_titles, prefix_titles = _folded_split_title_keys_readonly(title)
-    author_keys, unknown_author_key = _folded_author_identity_state(
+    else:
+        exact_titles, prefix_titles = _folded_split_title_keys_readonly(title)
+    author_keys, unknown_author_key = _resolved_author_identity_state(
         author, additional_authors
     )
     return exact_titles, prefix_titles, author_keys, unknown_author_key
