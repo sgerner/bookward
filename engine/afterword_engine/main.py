@@ -8008,13 +8008,17 @@ def delete_reading_history_entry(
                 if not remaining_index.matches(projected_srow):
                     shortlisted_index.add(projected_srow)
 
+            decision_index = active_decision_identity_index(con)
+
             eligible_read_unmatched: list[dict[str, Any]] = []
             for rcand in unmatched_candidates:
                 rcid = int(rcand["id"])
                 discover_reconcile_ids.append(rcid)
                 projected_rcand = _projected_verified_identity_row(rcand)
-                if currently_reading_index.matches(projected_rcand) or shortlisted_index.matches(
-                    projected_rcand
+                if (
+                    currently_reading_index.matches(projected_rcand)
+                    or shortlisted_index.matches(projected_rcand)
+                    or decision_index.matches(projected_rcand)
                 ):
                     suppressed_read_ids.append(rcid)
                 else:
@@ -8057,8 +8061,10 @@ def delete_reading_history_entry(
                     intrinsically_rejected_overlaps.append(hcand)
                     continue
                 discover_reconcile_ids.append(hcid)
-                if currently_reading_index.matches(projected_hcand) or shortlisted_index.matches(
-                    projected_hcand
+                if (
+                    currently_reading_index.matches(projected_hcand)
+                    or shortlisted_index.matches(projected_hcand)
+                    or decision_index.matches(projected_hcand)
                 ):
                     continue
                 matched_hidden_candidates.append(hcand)
