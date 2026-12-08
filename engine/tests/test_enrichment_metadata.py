@@ -2422,3 +2422,592 @@ def test_resolve_openlibrary_work_metadata_fetches_real_work_authors_without_ech
     assert metadata["metadata_provenance"]["source_payloads"][0]["payload"]["authors"] == [
         "Different Author"
     ]
+
+
+def test_catalog_guards_leaf_module_and_quality_reexports():
+    import ast
+    from pathlib import Path
+    from afterword_engine import catalog_guards, quality
+
+    assert quality.catalog_title_allowed is catalog_guards.catalog_title_allowed
+    assert (
+        quality.catalog_derivative_subjects_conflict
+        is catalog_guards.catalog_derivative_subjects_conflict
+    )
+    assert quality.catalog_language_allowed is catalog_guards.catalog_language_allowed
+    assert quality.catalog_edition_markers is catalog_guards.catalog_edition_markers
+    assert quality.catalog_language_codes is catalog_guards.catalog_language_codes
+    assert quality._non_latin_scripts is catalog_guards._non_latin_scripts
+
+    tree = ast.parse(Path(catalog_guards.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "catalog_guards must remain a dependency-free leaf module"
+            assert not (node.module or "").startswith("afterword_engine")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("afterword_engine")
+
+
+def test_openlibrary_search_requests_include_language_field():
+    seen_fields = []
+
+    def handler(request):
+        if request.url.host == "openlibrary.org" and request.url.path == "/search.json":
+            seen_fields.append(request.url.params.get("fields", ""))
+            return httpx.Response(200, json={"docs": []})
+        if request.url.host == "www.googleapis.com":
+            return httpx.Response(200, json={"items": []})
+        raise AssertionError(f"Unexpected provider request: {request.url}")
+
+    async def run():
+        async with _provider_client(handler) as client:
+            return await resolve_book_metadata("Dune", "Frank Herbert", client=client)
+
+    asyncio.run(run())
+    assert seen_fields
+    for fields in seen_fields:
+        assert "language" in fields.split(",")
+
+
+def test_resolve_book_metadata_rejects_longer_spanish_record_for_english_book():
+    long_spanish_blurb = (
+        "En el planeta desértico Arrakis, Paul Atreides se enfrenta a intrigas políticas "
+        "y ecológicas en una edición en español deliberadamente mucho más larga que la sinopsis en inglés."
+    )
+    short_english_blurb = "Paul Atreides navigates desert politics on Arrakis."
+
+    def handler(request):
+        if request.url.host == "openlibrary.org" and request.url.path == "/search.json":
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL_ES_1W",
+                            "title": "Dune",
+                            "author_name": ["Frank Herbert"],
+                            "language": ["spa"],
+                            "description": long_spanish_blurb,
+                            "subject": ["Science fiction"],
+                        },
+                        {
+                            "key": "/works/OL_EN_1W",
+                            "title": "Dune",
+                            "author_name": ["Frank Herbert"],
+                            "language": ["eng"],
+                            "description": short_english_blurb,
+                            "subject": ["Science fiction"],
+                        },
+                    ]
+                },
+            )
+        if request.url.host == "www.googleapis.com":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "gb-es-1",
+                            "volumeInfo": {
+                                "title": "Dune",
+                                "authors": ["Frank Herbert"],
+                                "language": "es",
+                                "description": long_spanish_blurb + " Extra Spanish detail.",
+                                "categories": ["Fiction / Science Fiction"],
+                            },
+                        },
+                        {
+                            "id": "gb-en-1",
+                            "volumeInfo": {
+                                "title": "Dune",
+                                "authors": ["Frank Herbert"],
+                                "language": "en",
+                                "description": "Short English Google Books blurb.",
+                                "categories": ["Fiction / Science Fiction"],
+                            },
+                        },
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected provider request: {request.url}")
+
+    secret_key = "secret-google-books-key-do-not-log"
+
+    async def run():
+        async with _provider_client(handler) as client:
+            return await resolve_book_metadata(
+                "Dune",
+                "Frank Herbert",
+                client=client,
+                google_books_api_key=secret_key,
+            )
+
+    metadata = asyncio.run(run())
+    assert metadata["description"] == short_english_blurb
+    assert metadata["description_provider"] == "openlibrary"
+    assert metadata["description_provider_id"] == "/works/OL_EN_1W"
+
+    traces = metadata["metadata_provenance"]["fetch_trace"]
+    ol_trace = next(t for t in traces if t["provider"] == "openlibrary")
+    gb_trace = next(t for t in traces if t["provider"] == "google_books")
+    assert ol_trace["rejected_language_count"] == 1
+    assert gb_trace["rejected_language_count"] == 1
+    assert secret_key not in json.dumps(metadata["metadata_provenance"])
+
+
+def test_resolve_book_metadata_rejects_longer_study_guide_and_avoids_local_quality_rejection(
+    tmp_path, monkeypatch
+):
+    from afterword_engine.quality import local_flags
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "study-guide-guard.db"))
+    initialize(seed_demo=False)
+
+    long_study_guide_blurb = (
+        "Complete chapter-by-chapter summary, character analysis, and discussion questions "
+        "for Dune by Frank Herbert, designed for students and book clubs."
+    )
+    short_fiction_blurb = "Desert epic set on Arrakis."
+
+    def handler(request):
+        if request.url.host == "openlibrary.org" and request.url.path == "/search.json":
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL_STUDY_1W",
+                            "title": "Dune",
+                            "author_name": ["Frank Herbert"],
+                            "language": ["eng"],
+                            "description": long_study_guide_blurb,
+                            "subject": ["Study Aids / Book Notes"],
+                        },
+                        {
+                            "key": "/works/OL_FICTION_1W",
+                            "title": "Dune",
+                            "author_name": ["Frank Herbert"],
+                            "language": ["eng"],
+                            "description": short_fiction_blurb,
+                            "subject": ["Science fiction"],
+                        },
+                    ]
+                },
+            )
+        if request.url.host == "www.googleapis.com":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "gb-study-1",
+                            "volumeInfo": {
+                                "title": "Dune",
+                                "authors": ["Frank Herbert"],
+                                "language": "en",
+                                "description": long_study_guide_blurb + " Extra study notes.",
+                                "categories": ["Study Aids / Book Notes"],
+                            },
+                        },
+                    ]
+                },
+            )
+        raise AssertionError(f"Unexpected provider request: {request.url}")
+
+    async def run():
+        async with _provider_client(handler) as client:
+            enriched = await resolve_book_metadata("Dune", "Frank Herbert", client=client)
+            candidate = {
+                "id": 42,
+                "title": "Dune",
+                "author": "Frank Herbert",
+                "description": enriched["description"],
+                "genres": enriched["genres"],
+            }
+            audit = await _audit_one(candidate, client, {})
+            return enriched, candidate, audit
+
+    enriched, candidate, audit = asyncio.run(run())
+    assert enriched["description"] == short_fiction_blurb
+    assert enriched["description_provider_id"] == "/works/OL_FICTION_1W"
+    assert enriched["genres"] == ["Science fiction"]
+
+    traces = enriched["metadata_provenance"]["fetch_trace"]
+    ol_trace = next(t for t in traces if t["provider"] == "openlibrary")
+    gb_trace = next(t for t in traces if t["provider"] == "google_books")
+    assert ol_trace["rejected_derivative_subject_count"] == 1
+    assert gb_trace["rejected_derivative_subject_count"] == 1
+    assert gb_trace["status"] == "no_match"
+
+    flags = local_flags(candidate)
+    assert "study_guide" not in flags
+    assert audit["quality_status"] == "accepted"
+    assert "study_guide" not in audit["flags"]
+
+
+def test_resolve_book_metadata_unverified_fallback_enforces_guards_and_keeps_source_metadata():
+    def handler(request):
+        if request.url.host == "openlibrary.org" and request.url.path == "/search.json":
+            if request.url.params.get("isbn"):
+                return httpx.Response(200, json={"docs": []})
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL_STUDY_FALLBACK",
+                            "title": "Dune",
+                            "author_name": ["Frank Herbert"],
+                            "language": ["eng"],
+                            "description": "Study guide summary.",
+                            "subject": ["Study Aids / Book Notes"],
+                        },
+                        {
+                            "key": "/works/OL_ES_FALLBACK",
+                            "title": "Dune",
+                            "author_name": ["Frank Herbert"],
+                            "language": ["spa"],
+                            "description": "Sinopsis en español.",
+                            "subject": ["Science fiction"],
+                        },
+                    ]
+                },
+            )
+        if request.url.host == "www.googleapis.com":
+            return httpx.Response(200, json={"items": []})
+        raise AssertionError(f"Unexpected provider request: {request.url}")
+
+    async def run():
+        async with _provider_client(handler) as client:
+            return await resolve_book_metadata(
+                "Dune",
+                "Frank Herbert",
+                isbn13="9780441172719",
+                description="Existing source description.",
+                client=client,
+            )
+
+    metadata = asyncio.run(run())
+    assert metadata["description"] == "Existing source description."
+    assert metadata["description_provider"] == ""
+    assert metadata["genres"] == []
+    fallback_trace = next(
+        t
+        for t in metadata["metadata_provenance"]["fetch_trace"]
+        if t["provider"] == "openlibrary" and t["query_kind"] == "title_author"
+    )
+    assert fallback_trace["status"] == "no_match"
+    assert fallback_trace["rejected_derivative_subject_count"] == 1
+    assert fallback_trace["rejected_language_count"] == 1
+
+
+def test_resolve_book_metadata_allows_explicit_foreign_edition_title():
+    def handler(request):
+        if request.url.host == "openlibrary.org" and request.url.path == "/search.json":
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL_ES_EXPLICIT",
+                            "title": "Dune (Spanish Edition)",
+                            "author_name": ["Frank Herbert"],
+                            "language": ["spa"],
+                            "description": "Sinopsis oficial en español.",
+                            "subject": ["Science fiction"],
+                        }
+                    ]
+                },
+            )
+        if request.url.host == "www.googleapis.com":
+            return httpx.Response(200, json={"items": []})
+        raise AssertionError(f"Unexpected provider request: {request.url}")
+
+    async def run():
+        async with _provider_client(handler) as client:
+            return await resolve_book_metadata(
+                "Dune (Spanish Edition)",
+                "Frank Herbert",
+                client=client,
+            )
+
+    metadata = asyncio.run(run())
+    assert metadata["description"] == "Sinopsis oficial en español."
+    assert metadata["description_provider_id"] == "/works/OL_ES_EXPLICIT"
+
+
+def test_resolve_openlibrary_work_metadata_guards_derivative_work_subjects():
+    from afterword_engine.quality import local_flags
+
+    def handler(request):
+        if request.url.path == "/works/OL808W.json":
+            return httpx.Response(
+                200,
+                json={
+                    "key": "/works/OL808W",
+                    "title": "Dune",
+                    "description": "Desert saga.",
+                    "authors": [{"author": {"key": "/authors/OL88A"}}],
+                    "subjects": ["Study Aids / Book Notes", "Science fiction"],
+                },
+            )
+        if request.url.path == "/authors/OL88A.json":
+            return httpx.Response(200, json={"name": "Frank Herbert"})
+        return httpx.Response(404)
+
+    async def run(requested_title):
+        async with _provider_client(handler) as client:
+            return await resolve_openlibrary_work_metadata(
+                "/works/OL808W",
+                requested_title,
+                "Frank Herbert",
+                client=client,
+            )
+
+    normal = asyncio.run(run("Dune"))
+    assert normal["genres"] == []
+    assert normal["genres_provider"] == ""
+    assert "genres" not in normal["metadata_provenance"]["fields"]
+    work_trace = normal["metadata_provenance"]["fetch_trace"][0]
+    assert work_trace["rejected_derivative_subject_count"] == 1
+    assert "study_guide" not in local_flags(
+        {"title": "Dune", "author": "Frank Herbert", "genres": normal["genres"]}
+    )
+
+    explicit_guide = asyncio.run(run("Dune: Study Guide"))
+    assert explicit_guide["genres"]
+    assert explicit_guide["metadata_provenance"]["fetch_trace"][0][
+        "rejected_derivative_subject_count"
+    ] == 0
+
+
+def test_verified_read_metadata_enforces_language_and_derivative_guards():
+    isbn = "9780441172719"
+
+    def make_metadata(title, *, languages=None, genres=None, provider="openlibrary", provider_id="/works/OL1W"):
+        payload = {
+            "title": title,
+            "authors": ["Frank Herbert"],
+            "identifiers": [isbn],
+            "genres": genres if genres is not None else ["Science fiction"],
+        }
+        if languages is not None:
+            payload["languages"] = languages
+        return {
+            "description": "A catalog description.",
+            "genres": payload["genres"],
+            "description_provider": provider,
+            "description_provider_id": provider_id,
+            "genres_provider": provider,
+            "genres_provider_id": provider_id,
+            "metadata_provenance": {
+                "fields": {
+                    "description": {
+                        "provider": provider,
+                        "provider_id": provider_id,
+                        "source_field": "description",
+                    },
+                    "genres": {
+                        "provider": provider,
+                        "provider_id": provider_id,
+                        "source_field": "subject",
+                    },
+                },
+                "fetch_trace": [
+                    {
+                        "provider": provider,
+                        "provider_id": provider_id,
+                        "query_kind": "isbn",
+                        "status": "matched",
+                    }
+                ],
+                "source_payloads": [
+                    {
+                        "provider": provider,
+                        "provider_id": provider_id,
+                        "payload": payload,
+                    }
+                ],
+            },
+        }
+
+    english_read = {"title": "Dune", "author": "Frank Herbert", "isbn": isbn, "openlibrary_work_id": ""}
+    spanish_read = {
+        "title": "Dune (Spanish Edition)",
+        "author": "Frank Herbert",
+        "isbn": isbn,
+        "openlibrary_work_id": "",
+    }
+
+    # Standard English read rejects foreign-language and derivative-subject payloads.
+    filtered_es, evidence_es, _ = ingestion._verified_read_metadata(
+        make_metadata("Dune", languages=["es"]), english_read
+    )
+    assert filtered_es == {}
+    assert evidence_es == {}
+
+    filtered_deriv, evidence_deriv, _ = ingestion._verified_read_metadata(
+        make_metadata("Dune", languages=["en"], genres=["Study Aids / Book Notes"]), english_read
+    )
+    assert filtered_deriv == {}
+    assert evidence_deriv == {}
+
+    # Standard English read accepts valid English non-derivative payload.
+    filtered_ok, evidence_ok, _ = ingestion._verified_read_metadata(
+        make_metadata("Dune", languages=["en"], genres=["Science fiction"]), english_read
+    )
+    assert evidence_ok["provider"] == "openlibrary"
+    assert filtered_ok["genres"] == ["Science fiction"]
+
+    # Explicit foreign-edition read preserves verified Spanish match.
+    filtered_explicit_es, evidence_explicit_es, _ = ingestion._verified_read_metadata(
+        make_metadata("Dune (Spanish Edition)", languages=["es"], genres=["Science fiction"]),
+        spanish_read,
+    )
+    assert evidence_explicit_es["provider"] == "openlibrary"
+    assert filtered_explicit_es["genres"] == ["Science fiction"]
+def test_covers_folded_title_and_author_matching_predicates():
+    assert covers._title_matches("Cien anos de soledad", "Cien años de soledad")
+    assert covers._title_matches("Piranesi", "Piranesi: A Novel")
+    assert covers._title_matches("Piranesi: A Novel", "Piranesi")
+    assert not covers._title_matches("Dune", "Dune: Messiah")
+    assert not covers._title_matches(
+        "The Dark Tower: The Gunslinger",
+        "The Dark Tower: The Drawing of the Three",
+    )
+
+    assert covers._author_matches("Gabriel Garcia Marquez", ["Gabriel García Márquez"])
+    assert covers._author_matches("Jose Saramago", ["José Saramago"])
+    assert covers._author_matches("Frank Herbert (Author)", ["Frank Herbert"])
+    assert covers._author_matches("F. Herbert", ["Frank Herbert"])
+    assert not covers._author_matches("Brian Herbert", ["Frank Herbert"])
+    assert not covers._author_matches("Herbert", ["Frank Herbert"])
+
+
+def test_catalog_lookups_strip_author_role_tags_and_match_folded_variants_and_share_cache():
+    ol_author_params = []
+    gb_queries = []
+
+    def handler(request):
+        if request.url.host == "openlibrary.org" and request.url.path == "/search.json":
+            ol_author_params.append(request.url.params.get("author", ""))
+            title_param = request.url.params.get("title", "")
+            if "Cien" in title_param:
+                return httpx.Response(
+                    200,
+                    json={
+                        "docs": [
+                            {
+                                "key": "/works/OLCIENW",
+                                "title": "Cien años de soledad",
+                                "author_name": ["Gabriel García Márquez"],
+                                "description": "The story of the Buendía family in Macondo.",
+                                "first_publish_year": 1967,
+                                "subject": ["Fiction", "Magical realism"],
+                                "cover_i": 12345,
+                            }
+                        ]
+                    },
+                )
+            if "Piranesi" in title_param:
+                return httpx.Response(
+                    200,
+                    json={
+                        "docs": [
+                            {
+                                "key": "/works/OLPIRANW",
+                                "title": "Piranesi: A Novel",
+                                "author_name": ["Susanna Clarke"],
+                                "description": "Piranesi lives in the House.",
+                                "first_publish_year": 2020,
+                                "subject": ["Fantasy"],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"docs": []})
+        if request.url.host == "www.googleapis.com":
+            gb_queries.append(request.url.params.get("q", ""))
+            q_param = request.url.params.get("q", "")
+            if "Cien" in q_param:
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": "gb-cien",
+                                "volumeInfo": {
+                                    "title": "Cien años de soledad",
+                                    "authors": ["Gabriel García Márquez"],
+                                    "description": "Classic Latin American novel.",
+                                    "categories": ["Fiction"],
+                                    "publishedDate": "1967-05-30",
+                                },
+                            }
+                        ]
+                    },
+                )
+            if "Piranesi" in q_param:
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": "gb-piranesi",
+                                "volumeInfo": {
+                                    "title": "Piranesi",
+                                    "authors": ["Susanna Clarke"],
+                                    "description": "Google Books synopsis for Piranesi.",
+                                    "categories": ["Fantasy"],
+                                    "publishedDate": "2020-09-15",
+                                },
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"items": []})
+        return httpx.Response(404)
+
+    async def run():
+        lookup_cache = {}
+        async with _provider_client(handler) as client:
+            first = await resolve_book_metadata(
+                "Cien anos de soledad",
+                "Gabriel Garcia Marquez (Author)",
+                client=client,
+                lookup_cache=lookup_cache,
+            )
+            # Second call with diacritics and no role tag must reuse lookup_cache.
+            second = await resolve_book_metadata(
+                "Cien años de soledad",
+                "Gabriel García Márquez",
+                client=client,
+                lookup_cache=lookup_cache,
+            )
+            subtitled = await resolve_book_metadata(
+                "Piranesi: A Novel",
+                "Susanna Clarke (Author)",
+                client=client,
+                lookup_cache=lookup_cache,
+            )
+        return first, second, subtitled
+
+    first, second, subtitled = asyncio.run(run())
+
+    # Outbound author queries must have stripped "(Author)".
+    assert ol_author_params == ["Gabriel Garcia Marquez", "Susanna Clarke"]
+    assert all("(Author)" not in q for q in gb_queries)
+    assert any("inauthor:Gabriel Garcia Marquez" in q for q in gb_queries)
+    assert any("inauthor:Susanna Clarke" in q for q in gb_queries)
+
+    # Folded diacritic and role-tag matching succeeded and shared cache (only 2 OL requests total).
+    assert first["provider"] == "openlibrary"
+    assert first["description"] == "The story of the Buendía family in Macondo."
+    assert first["cover_url"]
+    assert second["provider"] == "openlibrary"
+    assert second["description"] == first["description"]
+
+    # Explicit genre subtitle matched in both directions.
+    assert subtitled["description"] == "Google Books synopsis for Piranesi."
+

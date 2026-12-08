@@ -142,7 +142,7 @@ MAX_ARCHIVED_OUTCOMES_PER_RUN = 2_000
 
 POOL_FIELDS = (
     "id", "title", "author", "additional_authors", "description", "genres", "score", "explanation",
-    "status", "source_id", "source_name", "source_weight",
+    "status", "source_id", "source_name", "source_weight", "series_label",
     "isbn13", "isbn10", "catalog_confidence",
     "quality_score", "quality_status", "quality_work_id", "quality_openlibrary_work_id",
     "quality_provider", "quality_provider_id", "quality_isbn13", "quality_isbn10",
@@ -182,9 +182,11 @@ LLM_RERANK_DIAGNOSTIC_FIELDS = (
     "applied", "mode", "reason", "cached", "adjusted_count", "reranked_count", "top_k", "max_delta",
 )
 SLATE_DIAGNOSTIC_FIELDS = (
-    "policy_version", "scope", "applied", "reason", "slate_size",
+    "policy_version", "scope", "applied", "reason", "slate_size", "window_size",
     "max_displacement", "max_score_sacrifice", "max_books_per_author",
+    "max_books_per_series", "max_books_per_source",
     "near_duplicate_cosine", "author_repeat_swaps", "similarity_swaps",
+    "series_repeat_swaps", "source_repeat_swaps",
     "reordered_items",
 )
 
@@ -2486,6 +2488,8 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
 
     from .discovery_slate import (
         DEFAULT_SLATE_SIZE,
+        DEFAULT_WINDOW_SIZE,
+        LEGACY_MAX_DISPLACEMENT,
         MAX_DISPLACEMENT,
         MAX_SCORE_SACRIFICE,
         POLICY_VERSION as SLATE_POLICY_VERSION,
@@ -2562,6 +2566,12 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
             or (not slate_policy_version and use_v3_policy)
         )
     )
+    use_v3_slate = (
+        not use_legacy_slate
+        and not use_v2_slate
+        and slate_policy_version == "discovery-slate-v3"
+    )
+    is_pre_v4_slate = use_legacy_slate or use_v2_slate or use_v3_slate
 
     pools = decision.get("pools") or {}
     base_pool = [dict(item) for item in pools.get("base") or []]
@@ -2642,6 +2652,8 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
                     if use_legacy_slate
                     else "discovery-slate-v2"
                     if use_v2_slate
+                    else "discovery-slate-v3"
+                    if use_v3_slate
                     else SLATE_POLICY_VERSION
                 ),
             )
@@ -2652,18 +2664,25 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
             configured_slate_size = (
                 int(slate_policy["slate_size"])
                 if "slate_size" in slate_policy and int(slate_policy["slate_size"]) > 0
-                else DEFAULT_SLATE_SIZE
+                else (DEFAULT_SLATE_SIZE if is_pre_v4_slate else None)
+            )
+            default_max_displacement = (
+                LEGACY_MAX_DISPLACEMENT if is_pre_v4_slate else MAX_DISPLACEMENT
             )
             diversified, slate_diag = diversify_discovery_slate(
                 recommended,
                 vector_map,
                 slate_size=configured_slate_size,
-                max_displacement=int(slate_policy.get("max_displacement", MAX_DISPLACEMENT)),
+                window_size=int(slate_policy.get("window_size", DEFAULT_WINDOW_SIZE)),
+                max_displacement=int(
+                    slate_policy.get("max_displacement", default_max_displacement)
+                ),
                 max_score_sacrifice=float(
                     slate_policy.get("max_score_sacrifice", MAX_SCORE_SACRIFICE)
                 ),
                 legacy_author_keys=use_legacy_slate,
                 v2_author_keys=use_v2_slate,
+                v3_slate_policy=use_v3_slate,
             )
             replayed_final = diversified + [
                 item for item in replayed_personalized if item.get("status") != "recommended"
@@ -2676,6 +2695,8 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
                 if use_legacy_slate
                 else "discovery-slate-v2"
                 if use_v2_slate
+                else "discovery-slate-v3"
+                if use_v3_slate
                 else SLATE_POLICY_VERSION
             ),
         )

@@ -358,10 +358,17 @@ export function mergeDiscoverPaginationSlice<T extends ReconcilableBook>(params:
   }
 
   const nextAdditional = [...additionalDiscoverBooks, ...newItems];
-  const liveOffset =
+  const baseLiveOffset =
     countDistinctRecommended(existingBooks, nextAdditional) +
     priorNonRecommendedCursor +
     incomingNonRecommendedCount;
+  const stalledDuplicateOnlySlice =
+    incomingItems.length > 0 &&
+    newItems.length === 0 &&
+    baseLiveOffset <= params.unfilteredDiscoverOffset;
+  const liveOffset = stalledDuplicateOnlySlice
+    ? params.unfilteredDiscoverOffset + incomingItems.length
+    : baseLiveOffset;
 
   const nextRunPatch =
     responseRunId && !activeRunId
@@ -426,6 +433,7 @@ export type DiscoverSessionContext = {
   activeFilterKey: string;
   search: string;
   genre: string;
+  sourceId?: number | null;
   digestRequested: boolean;
   digestVisible?: boolean;
   ssrRunId: string;
@@ -522,6 +530,7 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     key: string,
     searchQuery: string,
     selectedGenre: string,
+    selectedSourceId?: number | null,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1120,13 +1129,24 @@ export function createDiscoverSessionController<
     key: string,
     searchQuery: string,
     selectedGenre: string,
+    selectedSourceId: number | null = null,
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
     const expectedEpoch = sessionEpoch;
     const expectedProfileId = ctx.profileId;
     const requestSeq = ++sessionClock;
-    const seedRunId = getActiveRunId(slices, ctx);
+    const normalizedSourceId =
+      typeof selectedSourceId === "number" &&
+      Number.isSafeInteger(selectedSourceId) &&
+      selectedSourceId > 0
+        ? selectedSourceId
+        : null;
+    // Reset continuation seed whenever starting a new filtered slate, and do
+    // not inherit the unfiltered Discover run seed when scoping to a source so
+    // paginated offsets never mix slates across sources.
+    filteredContinuationSeed = "";
+    const seedRunId = normalizedSourceId !== null ? "" : getActiveRunId(slices, ctx);
     inFlightFilterKey = key;
 
     try {
@@ -1138,6 +1158,7 @@ export function createDiscoverSessionController<
           ...(seedRunId ? { seedRunId } : {}),
           search: searchQuery,
           genre: selectedGenre,
+          ...(normalizedSourceId !== null ? { sourceId: normalizedSourceId } : {}),
         },
         headers: ctx.headers,
         fallbackError,
@@ -1284,6 +1305,7 @@ export function createDiscoverSessionController<
       ctx.activeFilterKey,
       ctx.search.trim(),
       ctx.genre.trim(),
+      ctx.sourceId ?? null,
     );
   }
 
@@ -1333,7 +1355,15 @@ export function createDiscoverSessionController<
     const expectedFilterKey = ctx.activeFilterKey;
     const expectedRunGen = runGeneration;
     const expectedRunId = getActiveRunId(slices, ctx);
-    const seedRunId = filteredMode ? filteredContinuationSeed || expectedRunId : expectedRunId;
+    const normalizedSourceId =
+      typeof ctx.sourceId === "number" &&
+      Number.isSafeInteger(ctx.sourceId) &&
+      ctx.sourceId > 0
+        ? ctx.sourceId
+        : null;
+    const seedRunId = filteredMode
+      ? filteredContinuationSeed || (normalizedSourceId !== null ? "" : expectedRunId)
+      : expectedRunId;
     const requestSeq = ++sessionClock;
     const offset = filteredMode
       ? slices.filteredDiscoverOffset
@@ -1349,6 +1379,9 @@ export function createDiscoverSessionController<
           ? {
               search: ctx.search.trim(),
               genre: ctx.genre.trim(),
+              ...(normalizedSourceId !== null
+                ? { sourceId: normalizedSourceId }
+                : {}),
             }
           : {}),
       },
@@ -1443,13 +1476,24 @@ export function createDiscoverSessionController<
           const newRecommendedAdded =
             appended.items.length - latestSlices.filteredDiscoverBooks.length;
           const triagedDuringLoad = appended.items.length - finalFiltered.length;
-          const nextFilteredOffset = Math.max(
+          const baseNextFilteredOffset = Math.max(
             countDistinctRecommended(finalFiltered),
             offset +
               newRecommendedAdded +
               nonRecommendedIncomingCount -
               triagedDuringLoad,
           );
+          const stalledFilteredDuplicateOnlySlice =
+            result.items.length > 0 &&
+            newRecommendedAdded === 0 &&
+            nonRecommendedIncomingCount === 0 &&
+            baseNextFilteredOffset <= offset;
+          const nextFilteredOffset = stalledFilteredDuplicateOnlySlice
+            ? Math.max(
+                countDistinctRecommended(finalFiltered),
+                offset + result.items.length - triagedDuringLoad,
+              )
+            : baseNextFilteredOffset;
           options.applyState({
             ...(appliedNewer
               ? {
@@ -1549,8 +1593,17 @@ export function createDiscoverSessionController<
         const incomingNonRecommendedCount = result.items.filter(
           (book) => book.status !== "recommended",
         ).length;
+        const stallOffsetAdvance =
+          result.items.length > 0 &&
+          merged.additionalDiscoverBooks.length ===
+            latestSlices.additionalDiscoverBooks.length &&
+          incomingNonRecommendedCount === 0
+            ? result.items.length
+            : 0;
         const extraNonRecommendedCursor =
-          priorNonRecommendedCursor + incomingNonRecommendedCount;
+          priorNonRecommendedCursor +
+          incomingNonRecommendedCount +
+          stallOffsetAdvance;
         const reconciledUnfilteredOffset = appliedNewer
           ? appliedNewer.unfilteredDiscoverOffset + extraNonRecommendedCursor
           : merged.unfilteredDiscoverOffset;

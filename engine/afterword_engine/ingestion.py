@@ -28,6 +28,11 @@ import xml.etree.ElementTree as ET
 import feedparser
 import httpx
 from bs4 import BeautifulSoup, Tag
+from .catalog_guards import (
+    catalog_derivative_subjects_conflict,
+    catalog_language_allowed,
+    catalog_title_allowed,
+)
 from .config import settings
 from . import covers as covers_module
 from .covers import (
@@ -75,6 +80,9 @@ from .identity import (
     book_row_author_identity_keys,
     book_row_identity_match_keys,
     candidate_quality_identity_projection,
+    folded_author_matches,
+    folded_catalog_title_identity_key,
+    folded_title_matches,
     read_metadata_identity_hash,
 )
 from .tenancy import ProfileDeletedError, profile_database_path
@@ -585,6 +593,7 @@ def resolve_eligible_candidate_sources(
     candidates,
     *,
     con=None,
+    source_id: int | None = None,
 ) -> dict[int, dict]:
     """Return the highest-priority enabled source whose filters accept each candidate.
 
@@ -611,6 +620,14 @@ def resolve_eligible_candidate_sources(
     enabled_expr = "s.enabled" if "enabled" in source_cols else "1"
     filters_expr = "s.filters" if "filters" in source_cols else "'{}'"
     url_expr = "s.url" if "url" in source_cols else "''"
+    source_filter_sql = " AND s.id = ?" if source_id is not None else ""
+    source_filter_params = (int(source_id),) if source_id is not None else ()
+
+    cs_absence_guard = (
+        "AND NOT EXISTS (SELECT 1 FROM candidate_sources cs2 WHERE cs2.candidate_id = c.id AND cs2.source_id = c.source_id)"
+        if source_id is not None
+        else "AND NOT EXISTS (SELECT 1 FROM candidate_sources cs2 WHERE cs2.candidate_id = c.id)"
+    )
 
     def _query_batch(batch_ids: list[int]) -> list[dict]:
         placeholders = ",".join("?" for _ in batch_ids)
@@ -622,20 +639,25 @@ def resolve_eligible_candidate_sources(
                 f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
                 "FROM candidate_sources cs "
                 "JOIN sources s ON s.id = cs.source_id "
-                f"WHERE cs.candidate_id IN ({placeholders}) AND {enabled_expr} = 1 "
+                f"WHERE cs.candidate_id IN ({placeholders}) AND {enabled_expr} = 1{source_filter_sql} "
                 "UNION "
                 f"SELECT c.id AS candidate_id, s.id, s.name, {url_expr} AS url, "
                 f"c.source_url AS candidate_source_url, {weight_expr} AS weight, "
                 f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
                 "FROM candidates c "
                 "JOIN sources s ON s.id = c.source_id "
-                f"WHERE c.id IN ({placeholders}) AND {enabled_expr} = 1 "
-                "AND NOT EXISTS (SELECT 1 FROM candidate_sources cs2 WHERE cs2.candidate_id = c.id)"
+                f"WHERE c.id IN ({placeholders}) AND {enabled_expr} = 1{source_filter_sql} "
+                f"{cs_absence_guard}"
                 ") ORDER BY candidate_id ASC, "
                 "CASE WHEN kind != 'association' THEN 1 ELSE 0 END DESC, "
                 "weight DESC, id ASC"
             )
-            params = (*batch_ids, *batch_ids)
+            params = (
+                *batch_ids,
+                *source_filter_params,
+                *batch_ids,
+                *source_filter_params,
+            )
             if con is not None:
                 return [dict(row_item) for row_item in con.execute(union_sql, params).fetchall()]
             return rows(union_sql, params)
@@ -645,14 +667,15 @@ def resolve_eligible_candidate_sources(
             f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
             "FROM candidates c "
             "JOIN sources s ON s.id = c.source_id "
-            f"WHERE c.id IN ({placeholders}) AND {enabled_expr} = 1 "
+            f"WHERE c.id IN ({placeholders}) AND {enabled_expr} = 1{source_filter_sql} "
             "ORDER BY c.id ASC, "
             f"CASE WHEN {kind_expr} != 'association' THEN 1 ELSE 0 END DESC, "
             f"{weight_expr} DESC, s.id ASC"
         )
+        fallback_params = (*batch_ids, *source_filter_params)
         if con is not None:
-            return [dict(row_item) for row_item in con.execute(fallback_sql, batch_ids).fetchall()]
-        return rows(fallback_sql, batch_ids)
+            return [dict(row_item) for row_item in con.execute(fallback_sql, fallback_params).fetchall()]
+        return rows(fallback_sql, fallback_params)
 
     sources_by_candidate: dict[int, list[dict]] = {}
     for start in range(0, len(candidate_ids), 400):
@@ -2110,6 +2133,7 @@ SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
             "status",
             "#shelf",
             "shelf",
+            "exclusive shelf",
             "#read",
             "read",
         }
@@ -3008,9 +3032,7 @@ def import_csv(
     except csv.Error as exc:
         raise ValueError("CSV is malformed") from exc
     header_set = {header for header in normalized_headers if header}
-    has_shelf_column = bool(header_set & SHELF_CAPABLE_HEADERS_BY_SOURCE[source]) or (
-        source == "calibre_csv" and any(header.startswith("#") for header in header_set)
-    )
+    has_shelf_column = bool(header_set & SHELF_CAPABLE_HEADERS_BY_SOURCE[source])
     shelf_rows: list[tuple] = []
     parsed_reads: dict[tuple[str, ...], dict] = {}
     work_key_by_ol_id: dict[str, tuple[str, ...]] = {}
@@ -3498,7 +3520,7 @@ def import_csv(
         [("shelf", shelf_rows)] if shelf_rows else (),
         read_count=count,
         csv_source=source,
-        replace_shelves=has_shelf_rows or (has_shelf_column and count == 0),
+        replace_shelves=has_shelf_rows or has_shelf_column,
         parsed_reads=parsed_reads,
         raw_read_keys=raw_read_keys,
         connection=connection,
@@ -3698,22 +3720,25 @@ async def _request_openlibrary_edition(client, isbn13: str):
     )
 
 
-def _openlibrary_payload_title_keys(payload: object) -> set[str]:
+def _openlibrary_payload_titles(payload: object) -> list[str]:
     if not isinstance(payload, dict):
-        return set()
+        return []
     raw_title = str(payload.get("title") or "").strip()
     if not raw_title:
-        return set()
-    keys = set()
-    primary = book_catalog_title_identity_key(raw_title)
-    if primary:
-        keys.add(primary)
+        return []
+    titles = [raw_title]
     subtitle = str(payload.get("subtitle") or "").strip()
     if subtitle:
-        combined = book_catalog_title_identity_key(f"{raw_title}: {subtitle}")
-        if combined:
-            keys.add(combined)
-    return keys
+        titles.append(f"{raw_title}: {subtitle}")
+    return titles
+
+
+def _openlibrary_payload_title_keys(payload: object) -> set[str]:
+    return {
+        key
+        for candidate_title in _openlibrary_payload_titles(payload)
+        if (key := folded_catalog_title_identity_key(candidate_title))
+    }
 
 
 def _openlibrary_work_from_edition(
@@ -3761,25 +3786,28 @@ def _openlibrary_work_from_edition(
     if read is None:
         return candidate_work_id
 
-    read_title = book_catalog_title_identity_key(read.get("title", ""))
-    if not read_title:
+    read_title = str(read.get("title") or "").strip()
+    if not folded_catalog_title_identity_key(read_title):
         return ""
-    edition_title_keys = _openlibrary_payload_title_keys(payload)
-    if edition_title_keys:
-        if read_title not in edition_title_keys:
+    edition_titles = _openlibrary_payload_titles(payload)
+    if edition_titles:
+        if not any(
+            folded_title_matches(read_title, candidate_title)
+            for candidate_title in edition_titles
+        ):
             return ""
     else:
-        work_title_keys = _openlibrary_payload_title_keys(work_payload)
-        if read_title not in work_title_keys:
+        work_titles = _openlibrary_payload_titles(work_payload)
+        if not any(
+            folded_title_matches(read_title, candidate_title)
+            for candidate_title in work_titles
+        ):
             return ""
 
-    read_authors = book_row_author_identity_keys(read)
-    author_matches = bool(read_authors) and any(
-        bool(read_authors & book_author_identity_keys(author))
-        for author in resolved_authors
-        if author
-    )
-    if not author_matches:
+    if not folded_author_matches(
+        (read.get("author"), read.get("additional_authors")),
+        resolved_authors,
+    ):
         return ""
     return candidate_work_id
 
@@ -4670,21 +4698,17 @@ def _read_metadata_attempt_is_due(read, retry_before):
             )
             if not isinstance(matched_payload, dict):
                 return True
-            read_title = book_catalog_title_identity_key(read.get("title", ""))
-            payload_title = book_catalog_title_identity_key(matched_payload.get("title", ""))
             payload_authors = matched_payload.get("authors", [])
             if not isinstance(payload_authors, (list, tuple)):
                 payload_authors = [payload_authors]
-            read_authors = book_row_author_identity_keys(read)
-            author_matches = bool(read_authors) and any(
-                bool(read_authors & book_author_identity_keys(author))
-                for author in payload_authors
-                if author
+            title_matches = folded_title_matches(
+                read.get("title", ""), matched_payload.get("title", "")
             )
-            if not author_matches or (
-                not title_variant_attempt
-                and (not read_title or payload_title != read_title)
-            ):
+            author_matches = folded_author_matches(
+                (read.get("author"), read.get("additional_authors")),
+                payload_authors,
+            )
+            if not author_matches or (not title_variant_attempt and not title_matches):
                 return True
         elif (
             not title_variant_attempt
@@ -4722,10 +4746,9 @@ def _openlibrary_work_identity_match(metadata, read) -> tuple[bool, bool, bool]:
         {"openlibrary_work_id": metadata.get("work_id") or metadata.get("provider_id", "")}
     )
     returned_id_matches = returned_id == known_work_id
-    candidate_title = book_catalog_title_identity_key(metadata.get("catalog_title", ""))
-    read_title = book_catalog_title_identity_key(read.get("title", ""))
-    title_matches = bool(read_title) and candidate_title == read_title
-    read_authors = book_row_author_identity_keys(read)
+    title_matches = folded_title_matches(
+        read.get("title", ""), metadata.get("catalog_title", "")
+    )
     source = next(
         (
             item for item in payloads
@@ -4745,12 +4768,48 @@ def _openlibrary_work_identity_match(metadata, read) -> tuple[bool, bool, bool]:
             catalog_authors.append(raw_authors)
     if not catalog_authors and metadata.get("catalog_author"):
         catalog_authors.append(metadata.get("catalog_author"))
-    author_matches = bool(read_authors) and any(
-        bool(read_authors & book_author_identity_keys(author))
-        for author in catalog_authors
-        if author
+    author_matches = folded_author_matches(
+        (read.get("author"), read.get("additional_authors")),
+        catalog_authors,
     )
     return returned_id_matches, title_matches, author_matches
+
+
+def _read_payload_passes_catalog_guards(
+    requested_title: object,
+    source_payload: dict | None,
+    *,
+    fallback_title: object = "",
+    fallback_genres: object = None,
+    fallback_languages: object = None,
+) -> bool:
+    payload = source_payload if isinstance(source_payload, dict) else {}
+    catalog_title = payload.get("title") or fallback_title or ""
+    if not catalog_title_allowed(requested_title, catalog_title):
+        return False
+    languages = (
+        payload.get("language")
+        if payload.get("language") is not None
+        else payload.get("languages")
+        if payload.get("languages") is not None
+        else fallback_languages
+    )
+    if not catalog_language_allowed(requested_title, languages):
+        return False
+    subjects = (
+        payload.get("subjects")
+        if payload.get("subjects") is not None
+        else payload.get("subject")
+        if payload.get("subject") is not None
+        else payload.get("categories")
+        if payload.get("categories") is not None
+        else payload.get("genres")
+        if payload.get("genres") is not None
+        else fallback_genres
+    )
+    if catalog_derivative_subjects_conflict(requested_title, subjects):
+        return False
+    return True
 
 
 def _verified_read_metadata(metadata, read):
@@ -4764,11 +4823,22 @@ def _verified_read_metadata(metadata, read):
     if not isinstance(traces, list) or not isinstance(payloads, list):
         return {}, {}, ""
 
+    read_raw_title = read.get("title", "")
     known_work_id = book_openlibrary_work_id(read)
     verified: dict[tuple[str, str], dict] = {}
     if known_work_id:
         returned_id_matches, title_matches, author_matches = (
             _openlibrary_work_identity_match(metadata, read)
+        )
+        work_source = next(
+            (
+                item for item in payloads
+                if isinstance(item, dict)
+                and item.get("provider") == "openlibrary"
+                and str(item.get("provider_id") or "") == known_work_id
+                and isinstance(item.get("payload"), dict)
+            ),
+            None,
         )
         matching_trace = any(
             isinstance(trace, dict)
@@ -4778,18 +4848,28 @@ def _verified_read_metadata(metadata, read):
             for trace in traces
         )
         has_transient_trace = any(_trace_is_transient_work_failure(trace) for trace in traces)
+        guards_ok = _read_payload_passes_catalog_guards(
+            read_raw_title,
+            work_source["payload"] if work_source else None,
+            fallback_title=metadata.get("catalog_title", ""),
+            fallback_genres=metadata.get("genres"),
+            fallback_languages=(
+                metadata.get("language")
+                if metadata.get("language") is not None
+                else metadata.get("languages")
+            ),
+        )
         if (
             returned_id_matches
             and title_matches
             and author_matches
             and matching_trace
             and not has_transient_trace
+            and guards_ok
         ):
             verified[("openlibrary", known_work_id)] = {"kind": "verified_work_id"}
     else:
         wanted13, wanted10 = isbn_parts(read.get("isbn"))
-        read_title = book_catalog_title_identity_key(read.get("title", ""))
-        read_authors = book_row_author_identity_keys(read)
         matched_isbn_traces = [
             trace for trace in traces
             if isinstance(trace, dict)
@@ -4817,16 +4897,21 @@ def _verified_read_metadata(metadata, read):
             identifier_matches = _returned_identifiers_match_read(
                 source_payload.get("identifiers", []), wanted13, wanted10
             )
-            catalog_title = book_catalog_title_identity_key(source_payload.get("title", ""))
+            title_matches = folded_title_matches(
+                read.get("title", ""), source_payload.get("title", "")
+            )
             catalog_authors = source_payload.get("authors", [])
             if not isinstance(catalog_authors, (list, tuple)):
                 catalog_authors = [catalog_authors]
-            author_matches = bool(read_authors) and any(
-                bool(read_authors & book_author_identity_keys(author))
-                for author in catalog_authors
-                if author
+            author_matches = folded_author_matches(
+                (read.get("author"), read.get("additional_authors")),
+                catalog_authors,
             )
-            if identifier_matches and catalog_title == read_title and author_matches:
+            guards_ok = _read_payload_passes_catalog_guards(
+                read_raw_title,
+                source_payload,
+            )
+            if identifier_matches and title_matches and author_matches and guards_ok:
                 verified[(provider, provider_id)] = {
                     "kind": "isbn_record",
                     "query_kind": "isbn",
@@ -11325,6 +11410,7 @@ _PASTED_COLON_IGNORED_PREFIXES = frozenset(
     }
 )
 PASTED_SKIP_REASONS_LIMIT = 50
+_PASTED_SKIP_SNIPPET_LIMIT = 140
 
 
 def _clean_pasted_title(value: str) -> str:
@@ -11420,16 +11506,65 @@ def _split_author_and_rest(raw_author_part: str) -> tuple[str, str]:
     return part, ""
 
 
+def _paren_depth_before(text: str, pos: int) -> int:
+    depth = 0
+    for ch in text[:pos]:
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+    return depth
+
+
+_PASTED_BY_ROLE_WORDS = frozenset(
+    {
+        "translated",
+        "edited",
+        "illustrated",
+        "narrated",
+        "read",
+        "foreword",
+        "introduction",
+        "adapted",
+        "retold",
+        "compiled",
+        "selected",
+    }
+)
+
+
+_PASTED_BY_ROLE_CLAUSE_RE = re.compile(
+    r"[,;]?\s+(?:" + "|".join(sorted(_PASTED_BY_ROLE_WORDS)) + r")\s+by\s+.*$",
+    re.IGNORECASE,
+)
+
+
 def _parse_pasted_line_by(line: str) -> tuple[str, str, str] | None:
     lower = line.lower()
     for marker in (", by ", " by "):
-        pos = lower.find(marker)
-        if pos > 0:
+        candidates: list[int] = []
+        search_start = 1
+        while True:
+            pos = lower.find(marker, search_start)
+            if pos == -1:
+                break
+            if (
+                _paren_depth_before(line, pos) == 0
+                and _find_author_sentence_period(line, pos) == -1
+            ):
+                candidates.append(pos)
+            search_start = pos + 1
+        for pos in reversed(candidates):
             title = line[:pos].strip()
+            preceding = title.split()[-1].strip(".,;:()[]").lower() if title else ""
+            if preceding in _PASTED_BY_ROLE_WORDS:
+                continue
             author_part = line[pos + len(marker) :].strip()
             if title and author_part:
                 author, rest = _split_author_and_rest(author_part)
-                return title, author, rest
+                author = _PASTED_BY_ROLE_CLAUSE_RE.sub("", author).strip(" ,;")
+                if author:
+                    return title, author, rest
     return None
 
 
@@ -11540,7 +11675,7 @@ def parse_pasted_book_list_detailed(
             skip_reasons.append(
                 {
                     "line": line_no,
-                    "text": _clean_text(raw_line, 160),
+                    "text": _clean_text(raw_line, _PASTED_SKIP_SNIPPET_LIMIT),
                     "reason": reason,
                 }
             )

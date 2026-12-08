@@ -3620,3 +3620,266 @@ def test_unified_folded_identity_suppresses_editions_in_discover_digest_decision
     assert not shelf_asym_lookup.matches(unrelated_translator_book)
 
 
+def test_decoupled_folded_author_dispatch_and_particle_surname_and_secondary_role_parity(
+    monkeypatch,
+):
+    from afterword_engine import identity as identity_mod
+    from afterword_engine.identity import (
+        AsymmetricIdentityLookup,
+        WorkIdentityIndex,
+        book_row_slate_author_keys_readonly,
+        book_rows_match_asymmetrically,
+    )
+
+    # 0) Non-ASCII title punctuation/diacritics must not force pure-ASCII authors
+    #    onto _folded_author_identity_state.
+    folded_author_calls: list[tuple[object, object]] = []
+    orig_folded_author_state = identity_mod._folded_author_identity_state
+
+    def _spy_folded_author_state(author: object, additional_authors: object = ""):
+        folded_author_calls.append((author, additional_authors))
+        return orig_folded_author_state(author, additional_authors)
+
+    monkeypatch.setattr(
+        identity_mod, "_folded_author_identity_state", _spy_folded_author_state
+    )
+    exact_titles, _, author_keys, unknown_key = (
+        identity_mod._resolved_title_and_author_identity_state(
+            "Les Misérables — Édition",
+            "Victor Hugo",
+            "Jane Doe (Reader)",
+        )
+    )
+    assert "les miserables edition" in exact_titles
+    assert author_keys == {"victor hugo"}
+    assert unknown_key is None
+    assert folded_author_calls == []
+    monkeypatch.undo()
+
+    # 1) Pure-ASCII inverted particle surnames and accented inverted particle surnames
+    #    must stay combined (single- and compound-particle) in slate keys and all matchers.
+    particle_cases = [
+        ("de Beauvoir, Simone", "de beauvoir simone", "Other, Simone"),
+        ("de Beauvoir, Simône", "de beauvoir simone", "Other, Simone"),
+        ("Le Guin, Ursula K.", "le guin ursula k", "Other, Ursula K."),
+        ("Le Guín, Úrsula K.", "le guin ursula k", "Other, Ursula K."),
+        ("de la Mare, Walter", "de la mare walter", "Other, Walter"),
+        ("de la Mare, Wálter", "de la mare walter", "Other, Walter"),
+        ("van der Post, Laurens", "van der post laurens", "Other, Laurens"),
+        ("van den Berg, Láura", "van den berg laura", "Other, Laura"),
+        ("von der Leyen, Úrsula", "von der leyen ursula", "Other, Ursula"),
+    ]
+    for raw_author, expected_key, colliding_given_name in particle_cases:
+        assert book_row_slate_author_keys_readonly({"author": raw_author}) == {
+            expected_key
+        }
+        assert identity_mod._folded_author_identity_keys_uncached(raw_author) == {
+            expected_key
+        }
+
+        non_ascii_read = {
+            "title": "Mémoires — Édition spéciale",
+            "author": raw_author,
+        }
+        ascii_candidate = {
+            "title": "Memoires - Edition speciale",
+            "author": raw_author,
+        }
+        wrong_author_candidate = {
+            "title": "Memoires - Edition speciale",
+            "author": colliding_given_name,
+        }
+
+        work_idx = WorkIdentityIndex.from_items([non_ascii_read])
+        read_idx = ReadIdentityIndex.from_reads([non_ascii_read])
+        asym_idx = AsymmetricIdentityLookup.from_rows([non_ascii_read])
+
+        assert work_idx.matches(ascii_candidate), raw_author
+        assert read_idx.matches(ascii_candidate), raw_author
+        assert asym_idx.matches(ascii_candidate), raw_author
+        assert book_rows_match_asymmetrically(non_ascii_read, ascii_candidate), raw_author
+
+        assert not work_idx.matches(wrong_author_candidate), raw_author
+        assert not read_idx.matches(wrong_author_candidate), raw_author
+        assert not asym_idx.matches(wrong_author_candidate), raw_author
+        assert not book_rows_match_asymmetrically(
+            non_ascii_read, wrong_author_candidate
+        ), raw_author
+
+    # Explicit co-author separators still split two-segment particle + single-word credits.
+    assert book_row_slate_author_keys_readonly(
+        {"author": "de Beauvoir & Simone"}
+    ) == {"de beauvoir", "simone"}
+    assert identity_mod._folded_author_identity_keys_uncached(
+        "de la Mare & Wálter"
+    ) == {"de la mare", "walter"}
+
+    # 2) Secondary roles covered by _SECONDARY_ROLE_CLAUSE_RE (beyond _EXCLUDED_ROLE_HINT)
+    #    must be filtered in both (...) and [...] forms across ASCII and non-ASCII titles/authors,
+    #    including omitted-subtitle prefix matching (which requires clean full author sets).
+    secondary_roles = (
+        "Reader",
+        "Compiler",
+        "Cover Artist",
+        "Adapter",
+        "Performer",
+        "Commentary",
+        "Notes",
+        "Preface",
+        "Photographer",
+        "Trans.",
+    )
+    for role in secondary_roles:
+        for bracket_open, bracket_close in (("(", ")"), ("[", "]")):
+            tagged_secondary = f"Alex Mercer {bracket_open}{role}{bracket_close}"
+            # Pure-ASCII primary author with non-ASCII title + subtitled vs bare edition.
+            ascii_author_read = {
+                "title": "Les Misérables: A Story of Redemption",
+                "author": "Victor Hugo",
+                "additional_authors": tagged_secondary,
+            }
+            ascii_author_bare = {
+                "title": "Les Miserables",
+                "author": "Victor Hugo",
+            }
+            # Accented primary author (always folded path) with non-ASCII title.
+            accented_author_read = {
+                "title": "L’Étranger: Collected Edition",
+                "author": f"Stanisław Lem, {tagged_secondary}",
+            }
+            accented_author_bare = {
+                "title": "L'Etranger",
+                "author": "Stanislaw Lem",
+            }
+            unrelated_as_primary = {
+                "title": "L'Etranger",
+                "author": "Alex Mercer",
+            }
+
+            assert book_row_slate_author_keys_readonly(ascii_author_read) == {
+                "victor hugo"
+            }
+            assert book_row_slate_author_keys_readonly(accented_author_read) == {
+                "stanislaw lem"
+            }
+
+            for read_row, bare_row in (
+                (ascii_author_read, ascii_author_bare),
+                (accented_author_read, accented_author_bare),
+            ):
+                work_idx = WorkIdentityIndex.from_items([read_row])
+                read_idx = ReadIdentityIndex.from_reads([read_row])
+                asym_idx = AsymmetricIdentityLookup.from_rows([read_row])
+
+                assert work_idx.matches(bare_row), (role, bracket_open)
+                assert read_idx.matches(bare_row), (role, bracket_open)
+                assert asym_idx.matches(bare_row), (role, bracket_open)
+                assert book_rows_match_asymmetrically(read_row, bare_row), (
+                    role,
+                    bracket_open,
+                )
+
+            accented_work_idx = WorkIdentityIndex.from_items([accented_author_read])
+            accented_read_idx = ReadIdentityIndex.from_reads([accented_author_read])
+            accented_asym_idx = AsymmetricIdentityLookup.from_rows(
+                [accented_author_read]
+            )
+            assert not accented_work_idx.matches(unrelated_as_primary)
+            assert not accented_read_idx.matches(unrelated_as_primary)
+            assert not accented_asym_idx.matches(unrelated_as_primary)
+            assert not book_rows_match_asymmetrically(
+                accented_author_read, unrelated_as_primary
+            )
+
+    # 3) Edge cases: secondary-only fallback, explicit author overrides, leading/trailing credits,
+    #    and omitted-subtitle sequel guard.
+    for secondary_only in (
+        "Alex Mercer (Reader)",
+        "Alex Mercer [Compiler]",
+        "Alex Mercer (Cover Artist)",
+        "Alex Mercer (Editor)",
+        "Translated by Alex Mercer",
+        "Alex Mercer - Translator",
+    ):
+        assert book_row_slate_author_keys_readonly({"author": secondary_only}) == {
+            "alex mercer"
+        }
+        assert identity_mod._folded_author_identity_keys_uncached(secondary_only) == {
+            "alex mercer"
+        }
+
+    # Explicit author overrides remain primary contributors with role tags stripped.
+    assert book_row_slate_author_keys_readonly(
+        {"author": "José Saramago (Author, Illustrator), Alex Mercer (Cover Artist)"}
+    ) == {"jose saramago"}
+    assert book_row_slate_author_keys_readonly(
+        {"author": "Gabriel García Márquez [Author], Sam Lee [Reader]"}
+    ) == {"gabriel garcia marquez"}
+    assert book_row_slate_author_keys_readonly(
+        {"author": "Stanisław Lem, Translated by Bill Johnston"}
+    ) == {"stanislaw lem"}
+
+    # Omitted-subtitle sequel guard stays intact for non-ASCII titles with particle surnames.
+    sequel_one = {"title": "Chroniques: Book One", "author": "de la Mare, Walter"}
+    sequel_two = {"title": "Chroniques: Book Two", "author": "de la Mare, Walter"}
+    assert not book_rows_match_asymmetrically(sequel_one, sequel_two)
+    assert not WorkIdentityIndex.from_items([sequel_one]).matches(sequel_two)
+    assert not ReadIdentityIndex.from_reads([sequel_one]).matches(sequel_two)
+    assert not AsymmetricIdentityLookup.from_rows([sequel_one]).matches(sequel_two)
+def test_shared_folded_title_and_author_predicates_preserve_guardrails():
+    from afterword_engine.identity import (
+        book_catalog_title_identity_key,
+        canonical_part,
+        clean_author_query,
+        folded_author_cache_key,
+        folded_author_matches,
+        folded_title_matches,
+    )
+
+    # Folded title matching: diacritics, explicit genre/edition subtitles, and omitted-subtitle prefix.
+    assert folded_title_matches("Cien anos de soledad", "Cien años de soledad")
+    assert folded_title_matches("Piranesi", "Piranesi: A Novel")
+    assert folded_title_matches("Piranesi: A Novel", "Piranesi")
+    assert folded_title_matches("Dune", "Dune: Deluxe Edition")
+    assert folded_title_matches("The Dark Tower", "The Dark Tower: The Gunslinger")
+
+    # Strict sequel separation: never match distinct sequels or prefix-to-prefix.
+    assert not folded_title_matches("Dune", "Dune: Messiah")
+    assert not folded_title_matches(
+        "The Dark Tower: The Gunslinger",
+        "The Dark Tower: The Drawing of the Three",
+    )
+    assert not folded_title_matches("", "Dune")
+    assert not folded_title_matches("Dune", None)
+
+    # Folded author matching: diacritics, role tags, primary priority, and initial+surname fallback.
+    assert folded_author_matches("Gabriel Garcia Marquez", "Gabriel García Márquez")
+    assert folded_author_matches("Jose Saramago", ["José Saramago"])
+    assert folded_author_matches("Frank Herbert (Author)", ["Frank Herbert"])
+    assert folded_author_matches("F. Herbert", ["Frank Herbert"])
+    assert folded_author_matches("Ursula K. Le Guin", ["Ursula Le Guin"])
+    assert not folded_author_matches("Brian Herbert", ["Frank Herbert"])
+    assert not folded_author_matches("Herbert", ["Frank Herbert"])
+    assert not folded_author_matches(
+        "José Saramago (Author), Giovanni Pontiero (Translator)",
+        ["Giovanni Pontiero"],
+    )
+
+    # Query cleaning and cache-key normalization.
+    assert clean_author_query("Frank Herbert (Author)") == "Frank Herbert"
+    assert clean_author_query("Frank Herbert [Author]") == "Frank Herbert"
+    assert (
+        clean_author_query("José Saramago (Author), Giovanni Pontiero (Translator)")
+        == "José Saramago"
+    )
+    assert clean_author_query("Unknown (Author)") == ""
+    assert folded_author_cache_key("Gabriel García Márquez (Author)") == folded_author_cache_key(
+        "Gabriel Garcia Marquez"
+    )
+
+    # Backward compatibility: unfolded helpers stay unfolded.
+    assert canonical_part("Cien años de soledad") == "cien años de soledad"
+    assert book_catalog_title_identity_key("Cien años de soledad") == "cien años de soledad"
+
+
+

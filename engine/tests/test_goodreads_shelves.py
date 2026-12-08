@@ -243,8 +243,8 @@ def test_goodreads_imports_delete_matching_items_from_both_shelves_using_title_a
     )
 
     csv_promotion = (
-        "Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
-        "Project Hail Mary,Andy Weir,5,2026/03/10,2026/01/10,read,=\"9780593135204\"\n"
+        "Title,Author,My Rating,Date Read,Date Added,ISBN13\n"
+        "Project Hail Mary,Andy Weir,5,2026/03/10,2026/01/10,=\"9780593135204\"\n"
     ).encode("utf-8")
     assert import_goodreads_csv(csv_promotion) == 1
 
@@ -776,8 +776,8 @@ def test_import_storygraph_csv_populates_shelves_skips_dnf_and_clears_completed_
     assert shortlist_count == 0
 
     followup_csv = (
-        "Title,Authors,ISBN/UID,Read Status,Last Date Read,Star Rating\n"
-        "Project Hail Mary,Andy Weir,9780593135204,read,2026/03/01,5.0\n"
+        "Title,Authors,ISBN/UID,Last Date Read,Star Rating\n"
+        "Project Hail Mary,Andy Weir,9780593135204,2026/03/01,5.0\n"
     ).encode("utf-8")
     assert import_csv(followup_csv) == {"imported": 1, "source": "storygraph_csv"}
 
@@ -4829,10 +4829,10 @@ def test_asymmetric_identity_lookup_cleans_completed_read_variants_across_csv_an
     # 1. StoryGraph CSV read import cleans StoryGraph subtitle, ISBN, and co-author shelf variants,
     #    while preserving the unread series sequel and Goodreads' shelf copy of Piranesi.
     sg_reads = (
-        "Title,Authors,Contributors,ISBN/UID,Read Status,Star Rating,Last Date Read\n"
-        "Piranesi,Susanna Clarke,,9781635575637,read,5.0,2026/02/15\n"
-        "Good Omens,\"Terry Pratchett, Neil Gaiman\",,,read,4.5,2026/02/16\n"
-        "The Dark Tower: The Gunslinger,Stephen King,,,read,4.0,2026/02/17\n"
+        "Title,Authors,Contributors,ISBN/UID,Star Rating,Last Date Read\n"
+        "Piranesi,Susanna Clarke,,9781635575637,5.0,2026/02/15\n"
+        "Good Omens,\"Terry Pratchett, Neil Gaiman\",,,4.5,2026/02/16\n"
+        "The Dark Tower: The Gunslinger,Stephen King,,,4.0,2026/02/17\n"
     ).encode("utf-8")
     assert import_csv(sg_reads) == {"imported": 3, "source": "storygraph_csv"}
 
@@ -6469,3 +6469,430 @@ def test_dnf_reimport_keeps_suppressed_candidates_hidden_clears_demo_reads_and_h
         ).fetchone()[0]
     assert gr_shelves == [("did-not-finish", "GR Quit Shelf")]
     assert gr_reads_count == 0
+
+
+def test_zero_shelf_reimport_with_completed_reads_clears_stale_shelves_across_all_tracker_formats(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.ingestion import SHELF_CAPABLE_HEADERS_BY_SOURCE, import_csv
+
+    db_path = tmp_path / "zero_shelf_reimport_all_formats.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    # Seed a Goodreads RSS shelf row that must never be cleared by any CSV/TSV re-import.
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, title, author, source) "
+            "VALUES('to-read', 'RSS Anchor Book', 'RSS Author', 'goodreads_rss')"
+        )
+
+    tracker_cases: list[tuple[str, bytes, bytes]] = [
+        (
+            "goodreads_csv",
+            (
+                "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+                "GR Shelf Book,GR Author,0,,to-read\n"
+                "GR Reading Book,GR Author Two,0,,currently-reading\n"
+            ).encode("utf-8"),
+            (
+                "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+                "GR Finished Book,GR Finisher,5,2026/02/14,read\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "storygraph_csv",
+            (
+                "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+                "SG Shelf Book,SG Author,to-read,,\n"
+                "SG DNF Book,SG Author Two,did-not-finish,2.0,2026/01/10\n"
+            ).encode("utf-8"),
+            (
+                "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+                "SG Finished Book,SG Finisher,read,4.5,2026/02/14\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "bookwyrm_csv",
+            (
+                "remote_id,title,author_text,shelf_name,finish_date\n"
+                "https://bw.example/1,BW Shelf Book,BW Author,to-read,\n"
+            ).encode("utf-8"),
+            (
+                "remote_id,title,author_text,shelf_name,finish_date\n"
+                "https://bw.example/2,BW Finished Book,BW Finisher,read,2026-02-14\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "openlibrary_csv",
+            (
+                "Work ID,Title,Authors,Bookshelf,My Ratings,Date Read\n"
+                "OL1001W,OL Shelf Book,OL Author,Want to Read,,\n"
+            ).encode("utf-8"),
+            (
+                "Work ID,Title,Authors,Bookshelf,My Ratings,Date Read\n"
+                "OL1002W,OL Finished Book,OL Finisher,Already Read,5,2026-02-14\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "openreads_csv",
+            (
+                "title,author,olid,status,rating,finish_date\n"
+                "OR Shelf Book,OR Author,OL2001W,2,,\n"
+            ).encode("utf-8"),
+            (
+                "title,author,olid,status,rating,finish_date\n"
+                "OR Finished Book,OR Finisher,OL2002W,0,4.5,2026-02-14\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "calibre_csv",
+            (
+                "title,authors,author_sort,#status,rating\n"
+                "Calibre Shelf Book,Calibre Author,Author Calibre,to-read,\n"
+            ).encode("utf-8"),
+            (
+                "title,authors,author_sort,#status,rating\n"
+                "Calibre Finished Book,Calibre Finisher,Finisher Calibre,read,5\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "librarything_tsv",
+            (
+                "Book ID\tTitle\tPrimary Author\tCollections\tRating\tDate Read\n"
+                "LT1\tLT Shelf Book\tLT Author\tTo Read\t\t\n"
+            ).encode("utf-8"),
+            (
+                "Book ID\tTitle\tPrimary Author\tCollections\tRating\tDate Read\n"
+                "LT2\tLT Finished Book\tLT Finisher\tYour library\t4.5\t2026-02-14\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "hardcover_csv",
+            (
+                "Title,Author,Status,Rating,Date Finished,Slug\n"
+                "HC Shelf Book,HC Author,Want to Read,,,hc-shelf-book\n"
+            ).encode("utf-8"),
+            (
+                "Title,Author,Status,Rating,Date Finished,Slug\n"
+                "HC Finished Book,HC Finisher,Read,5,2026-02-14,hc-finished-book\n"
+            ).encode("utf-8"),
+        ),
+        (
+            "fable_csv",
+            (
+                "title,author,bookshelves,rating,date_finished,review\n"
+                "Fable Shelf Book,Fable Author,want to read,,,\n"
+            ).encode("utf-8"),
+            (
+                "title,author,bookshelves,rating,date_finished,review\n"
+                "Fable Finished Book,Fable Finisher,finished,5,2026-02-14,Great\n"
+            ).encode("utf-8"),
+        ),
+    ]
+
+    assert {source for source, _, _ in tracker_cases} == set(SHELF_CAPABLE_HEADERS_BY_SOURCE)
+
+    # First import shelves for every tracker so cross-source isolation is exercised simultaneously.
+    for expected_source, initial_payload, _ in tracker_cases:
+        initial_result = import_csv(initial_payload, include_shelves=True)
+        assert initial_result["source"] == expected_source
+        assert sum(initial_result["shelves"].values()) >= 1
+
+    # Re-import each tracker with completed read(s) and 0 shelf rows; verify only that source clears.
+    remaining_sources = {source for source, _, _ in tracker_cases}
+    for expected_source, _, reimport_payload in tracker_cases:
+        reimport_result = import_csv(reimport_payload, include_shelves=True)
+        assert reimport_result == {
+            "imported": 1,
+            "source": expected_source,
+            "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
+        }
+        remaining_sources.remove(expected_source)
+        with connect() as con:
+            rows_by_source = {
+                str(r["source"]): int(r["total"])
+                for r in con.execute(
+                    "SELECT source, COUNT(*) AS total FROM goodreads_shelf_items GROUP BY source"
+                ).fetchall()
+            }
+        assert rows_by_source.get(expected_source, 0) == 0
+        assert rows_by_source.get("goodreads_rss") == 1
+        for untouched_source in remaining_sources:
+            assert rows_by_source.get(untouched_source, 0) >= 1
+
+    # Verify /api/import/csv response matches the cleared DB state on 0-shelf re-import with reads.
+    api_initial = (
+        "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+        "API Stale Book,API Author,currently-reading,,\n"
+    ).encode("utf-8")
+    api_reimport = (
+        "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+        "API Completed Book,API Finisher,read,5,2026/02/15\n"
+    ).encode("utf-8")
+    with TestClient(app, headers=authenticated_headers()) as client:
+        res_initial = client.post(
+            "/api/import/csv",
+            files={"file": ("storygraph.csv", api_initial, "text/csv")},
+        )
+        assert res_initial.status_code == 200
+        assert res_initial.json()["shelf_items"] == 1
+
+        res_reimport = client.post(
+            "/api/import/csv",
+            files={"file": ("storygraph.csv", api_reimport, "text/csv")},
+        )
+        assert res_reimport.status_code == 200
+        body = res_reimport.json()
+        assert body["imported"] == 1
+        assert body["source"] == "storygraph_csv"
+        assert body["shelves"] == {"to-read": 0, "currently-reading": 0, "did-not-finish": 0}
+        assert body["shelf_items"] == 0
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM goodreads_shelf_items WHERE source='storygraph_csv'"
+            ).fetchone()[0]
+            == 0
+        )
+
+
+def test_zero_shelf_reimport_with_completed_reads_unhides_removed_candidates_and_respects_guards(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / "zero_shelf_reimport_unhide.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    candidates = [
+        (101, "Removed Reading Book", "Author One"),
+        (102, "Removed DNF Book", "Author Two"),
+        (103, "Cross Tracker Book", "Author Three"),
+        (104, "Rejected DNF Book", "Author Four"),
+        (105, "Maybe Later Book", "Author Five"),
+        (106, "Promoted Read Book", "Author Six"),
+    ]
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(id, name, url, kind, enabled) "
+            "VALUES(999, 'Curated Feed', 'https://example.com/feed', 'rss', 1)"
+        )
+        for cid, title, author in candidates:
+            con.execute(
+                "INSERT INTO candidates(id, source_id, title, author, normalized_key, status) "
+                "VALUES(?, 999, ?, ?, ?, 'new')",
+                (cid, title, author, normalize_key(title, author)),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', metadata_confidence=1.0 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+        # Active user feedback guards on candidates 104 and 105.
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action) VALUES(104, 'reject')"
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action) VALUES(105, 'maybe_later')"
+        )
+        con.execute("UPDATE candidates SET status='hidden' WHERE id IN (104, 105)")
+
+    # Keep candidate 103 suppressed on StoryGraph as well.
+    sg_initial = (
+        "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+        "Cross Tracker Book,Author Three,currently-reading,,\n"
+    ).encode("utf-8")
+    assert import_csv(sg_initial, include_shelves=True)["shelves"]["currently-reading"] == 1
+
+    # Import Goodreads shelves covering all six candidates so they are suppressed.
+    gr_initial = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        "Removed Reading Book,Author One,0,,currently-reading\n"
+        "Removed DNF Book,Author Two,1,,did-not-finish\n"
+        "Cross Tracker Book,Author Three,0,,currently-reading\n"
+        "Rejected DNF Book,Author Four,1,,did-not-finish\n"
+        "Maybe Later Book,Author Five,0,,currently-reading\n"
+        "Promoted Read Book,Author Six,0,,currently-reading\n"
+    ).encode("utf-8")
+    assert import_csv(gr_initial, include_shelves=True) == {
+        "imported": 0,
+        "source": "goodreads_csv",
+        "shelves": {"to-read": 0, "currently-reading": 4, "did-not-finish": 2},
+    }
+    asyncio.run(score_all())
+
+    with connect() as con:
+        statuses_before = {
+            int(r["id"]): str(r["status"])
+            for r in con.execute("SELECT id, status FROM candidates").fetchall()
+        }
+    assert statuses_before == {cid: "hidden" for cid, _, _ in candidates}
+
+    # Re-import Goodreads CSV with completed reads (including promoting candidate 106) and 0 shelf rows.
+    gr_reimport = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        "Promoted Read Book,Author Six,5,2026/02/15,read\n"
+        "Unrelated Completed Book,Author Seven,4,2026/02/16,read\n"
+    ).encode("utf-8")
+    assert import_csv(gr_reimport, include_shelves=True) == {
+        "imported": 2,
+        "source": "goodreads_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
+    }
+
+    with connect() as con:
+        statuses_after = {
+            int(r["id"]): str(r["status"])
+            for r in con.execute("SELECT id, status FROM candidates").fetchall()
+        }
+        gr_shelf_count = con.execute(
+            "SELECT COUNT(*) FROM goodreads_shelf_items WHERE source='goodreads_csv'"
+        ).fetchone()[0]
+        sg_shelf_count = con.execute(
+            "SELECT COUNT(*) FROM goodreads_shelf_items WHERE source='storygraph_csv'"
+        ).fetchone()[0]
+
+    assert gr_shelf_count == 0
+    assert sg_shelf_count == 1
+    assert statuses_after[101] == "new"
+    assert statuses_after[102] == "new"
+    assert statuses_after[103] == "hidden"  # Still on StoryGraph currently-reading
+    assert statuses_after[104] == "hidden"  # Active reject feedback
+    assert statuses_after[105] == "hidden"  # Active maybe_later feedback
+    assert statuses_after[106] == "hidden"  # Promoted into reads
+
+
+def test_header_minimal_readonly_and_calibre_custom_non_shelf_columns_preserve_shelves(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / "preserve_readonly_and_calibre_custom.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    # 1. Header-minimal read-only Goodreads CSV must preserve existing Goodreads shelves.
+    gr_initial = (
+        "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+        "GR Preserved Queue,GR Author,0,,to-read\n"
+    ).encode("utf-8")
+    assert import_csv(gr_initial, include_shelves=True)["shelves"]["to-read"] == 1
+
+    gr_minimal_readonly = (
+        "Title,Author,My Rating,Date Read\n"
+        "GR Minimal Read,GR Reader,5,2026/02/14\n"
+    ).encode("utf-8")
+    assert import_csv(gr_minimal_readonly, include_shelves=True) == {
+        "imported": 1,
+        "source": "goodreads_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
+    }
+    with connect() as con:
+        assert [
+            tuple(r)
+            for r in con.execute(
+                "SELECT title FROM goodreads_shelf_items WHERE source='goodreads_csv'"
+            ).fetchall()
+        ] == [("GR Preserved Queue",)]
+
+    # 2. Calibre CSV with non-shelf custom '#' columns (#rating, #date_read) must preserve Calibre shelves.
+    calibre_initial = (
+        "title,authors,author_sort,#status,rating\n"
+        "Calibre Preserved Queue,Calibre Author,Author Calibre,to-read,\n"
+    ).encode("utf-8")
+    assert import_csv(calibre_initial, include_shelves=True)["shelves"]["to-read"] == 1
+
+    calibre_custom_non_shelf = (
+        "title,authors,author_sort,#rating,#date_read\n"
+        "Calibre Rated Read,Calibre Reader,Reader Calibre,5,2026-02-14\n"
+    ).encode("utf-8")
+    assert import_csv(calibre_custom_non_shelf, include_shelves=True) == {
+        "imported": 1,
+        "source": "calibre_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
+    }
+    with connect() as con:
+        assert [
+            tuple(r)
+            for r in con.execute(
+                "SELECT title FROM goodreads_shelf_items WHERE source='calibre_csv'"
+            ).fetchall()
+        ] == [("Calibre Preserved Queue",)]
+
+    # 3. Calibre CSV with 'Exclusive Shelf' header IS shelf-capable and clears prior Calibre shelves when 0 shelf rows.
+    calibre_exclusive_shelf_reads_only = (
+        "title,authors,author_sort,Exclusive Shelf,rating\n"
+        "Calibre Exclusive Read,Calibre Finisher,Finisher Calibre,read,4\n"
+    ).encode("utf-8")
+    assert import_csv(calibre_exclusive_shelf_reads_only, include_shelves=True) == {
+        "imported": 1,
+        "source": "calibre_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
+    }
+    with connect() as con:
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM goodreads_shelf_items WHERE source='calibre_csv'"
+            ).fetchone()[0]
+            == 0
+        )
+
+
+def test_legacy_schema_zero_shelf_non_goodreads_reimport_preserves_goodreads_shelves(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from afterword_engine.database import connect, transaction
+    from afterword_engine.ingestion import import_csv
+
+    db_path = tmp_path / "legacy_schema_preserve_gr.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+
+    # Simulate an older schema whose CHECK constraint does not include 'storygraph_csv'.
+    with transaction() as con:
+        con.execute("DROP TABLE goodreads_shelf_items")
+        con.execute(
+            """
+            CREATE TABLE goodreads_shelf_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                shelf TEXT NOT NULL CHECK (shelf IN ('to-read', 'currently-reading', 'did-not-finish')),
+                title TEXT NOT NULL,
+                author TEXT NOT NULL,
+                additional_authors TEXT DEFAULT '',
+                isbn TEXT DEFAULT '',
+                openlibrary_work_id TEXT DEFAULT '',
+                added_at TEXT,
+                source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK (source IN ('goodreads_rss', 'goodreads_csv', 'legacy')),
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(shelf, title, author, source)
+            )
+            """
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, title, author, source) "
+            "VALUES('to-read', 'Legacy GR Shelf Book', 'Legacy Author', 'goodreads_csv')"
+        )
+
+    sg_reads_only = (
+        "Title,Authors,Read Status,Star Rating,Last Date Read\n"
+        "SG Completed Book,SG Author,read,5,2026/02/15\n"
+    ).encode("utf-8")
+    assert import_csv(sg_reads_only, include_shelves=True) == {
+        "imported": 1,
+        "source": "storygraph_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
+    }
+    with connect() as con:
+        assert [
+            tuple(r)
+            for r in con.execute(
+                "SELECT title, source FROM goodreads_shelf_items"
+            ).fetchall()
+        ] == [("Legacy GR Shelf Book", "goodreads_csv")]
+

@@ -4544,28 +4544,78 @@ def test_delete_read_to_discover_after_edition_pass_and_paused_source_restores_o
             ).fetchone()[0]
         )
 
+        # Work D: unscored hidden edition on enabled_src behind a paused_src read (no active sibling decision)
+        # waits in status='new' and promotes once score_all runs.
+        paused_read_d_cid = _insert_accepted_candidate(
+            con,
+            title="Piranesi",
+            author="Susanna Clarke",
+            score=80.0,
+            status="read",
+            source_id=paused_src,
+        )
+        enabled_unscored_d_cid = _insert_accepted_candidate(
+            con,
+            title="Piranesi (Hardcover)",
+            author="Susanna Clarke",
+            score=0.0,
+            status="hidden",
+            source_id=enabled_src,
+            explanation=[],
+        )
+        for cid, sid, qscore in (
+            (paused_read_d_cid, paused_src, 0.88),
+            (enabled_unscored_d_cid, enabled_src, 0.94),
+        ):
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (cid, sid, f"https://example.com/src/{sid}/{cid}"),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=?,provider='openlibrary',"
+                "work_id='/works/OL20832864W',audit_version=? WHERE candidate_id=?",
+                (qscore, QUALITY_VERSION, cid),
+            )
+        read_d_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Piranesi','Susanna Clarke',5,'2025-02-16','manual') RETURNING id"
+            ).fetchone()[0]
+        )
+
         reconcile_hidden_candidates(con)
 
-    # Delete Work A read -> unscored hidden_ed_cid gets 'restore' feedback and waits in status='new' (not Rank 0.0 recommended).
+    # Delete Work A read -> active 'reject' sibling keeps hidden_ed_cid suppressed without writing restore feedback.
     res_a = client.delete(f"/api/reading-history/{read_a_id}?target_status=discover")
     assert res_a.status_code == 200
-    assert res_a.json()["restored_candidates"] == [{"id": hidden_ed_cid, "status": "new"}]
-    assert row("SELECT status FROM candidates WHERE id=?", (hidden_ed_cid,))["status"] == "new"
+    assert res_a.json()["restored_candidates"] == []
+    assert row("SELECT status FROM candidates WHERE id=?", (hidden_ed_cid,))["status"] == "hidden"
+    assert json.loads(
+        row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (hidden_ed_cid,))["flags_json"]
+    ) == []
     assert (
         row(
-            "SELECT action, previous_status FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+            "SELECT COUNT(*) count FROM feedback WHERE candidate_id=? AND action='restore'",
             (hidden_ed_cid,),
-        )
-        == {"action": "restore", "previous_status": "read"}
+        )["count"]
+        == 0
     )
 
-    # Delete Work B read -> enabled_sibling_cid waits in status='new' while paused_read_cid hides behind it as duplicate_identity.
+    # Delete Work B read -> active 'maybe_later' sibling transitions paused_read_cid to hidden and keeps
+    # enabled_sibling_cid suppressed without writing restore feedback.
     res_b = client.delete(f"/api/reading-history/{read_b_id}?target_status=discover")
     assert res_b.status_code == 200
-    assert res_b.json()["restored_candidates"] == [
-        {"id": enabled_sibling_cid, "status": "new"}
-    ]
-    assert row("SELECT status FROM candidates WHERE id=?", (enabled_sibling_cid,))["status"] == "new"
+    assert res_b.json()["restored_candidates"] == []
+    assert paused_read_cid in res_b.json()["updated_candidate_ids"]
+    assert row("SELECT status FROM candidates WHERE id=?", (paused_read_cid,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (enabled_sibling_cid,))["status"] == "hidden"
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM feedback WHERE candidate_id IN (?,?) AND action='restore'",
+            (paused_read_cid, enabled_sibling_cid),
+        )["count"]
+        == 0
+    )
 
     # Delete Work C read -> scored_hidden_cid returns immediately to status='recommended'.
     res_c = client.delete(f"/api/reading-history/{read_c_id}?target_status=discover")
@@ -4574,26 +4624,42 @@ def test_delete_read_to_discover_after_edition_pass_and_paused_source_restores_o
         {"id": scored_hidden_cid, "status": "recommended"}
     ]
 
-    # Before score_all runs, Discover shows Work C (scored > 0) and omits unscored Works A & B (zero Rank 0.0 cards).
+    # Delete Work D read (no active sibling decision) -> enabled_unscored_d_cid waits in status='new'
+    # while paused_read_d_cid hides behind it as duplicate_identity.
+    res_d = client.delete(f"/api/reading-history/{read_d_id}?target_status=discover")
+    assert res_d.status_code == 200
+    assert res_d.json()["restored_candidates"] == [
+        {"id": enabled_unscored_d_cid, "status": "new"}
+    ]
+    assert row("SELECT status FROM candidates WHERE id=?", (enabled_unscored_d_cid,))["status"] == "new"
+    assert (
+        row(
+            "SELECT action, previous_status FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+            (paused_read_d_cid,),
+        )
+        == {"action": "restore", "previous_status": "read"}
+    )
+
+    # Before score_all runs, Discover shows Work C (scored > 0) and omits unscored Work D and suppressed Works A & B.
     pre_score_discover = client.get("/api/recommendations?status=recommended").json()
     pre_score_ids = {item["id"] for item in pre_score_discover}
     assert scored_hidden_cid in pre_score_ids
     assert hidden_ed_cid not in pre_score_ids
     assert enabled_sibling_cid not in pre_score_ids
+    assert enabled_unscored_d_cid not in pre_score_ids
     assert all(float(item["score"]) > 0 for item in pre_score_discover)
 
-    # Once score_all finishes, restore decisions on status='new' override prior edition dismissals and promote both works!
-    assert asyncio.run(score_all("local", "hashing-768")) >= 3
+    # Once score_all finishes, Work D promotes to Discover while suppressed Works A & B remain out of Discover.
+    assert asyncio.run(score_all("local", "hashing-768")) >= 2
     post_score_discover = {
         item["id"]: item
         for item in client.get("/api/recommendations?status=recommended").json()
     }
-    assert hidden_ed_cid in post_score_discover
-    assert enabled_sibling_cid in post_score_discover
-    assert float(post_score_discover[hidden_ed_cid]["score"]) > 0
-    assert post_score_discover[hidden_ed_cid]["explanation"]
-    assert float(post_score_discover[enabled_sibling_cid]["score"]) > 0
-    assert post_score_discover[enabled_sibling_cid]["explanation"]
+    assert hidden_ed_cid not in post_score_discover
+    assert enabled_sibling_cid not in post_score_discover
+    assert enabled_unscored_d_cid in post_score_discover
+    assert float(post_score_discover[enabled_unscored_d_cid]["score"]) > 0
+    assert post_score_discover[enabled_unscored_d_cid]["explanation"]
 
 
 def test_delete_read_keeps_remaining_read_and_active_shelf_hidden_and_shortlist_removal_preserves_dismissals(
@@ -5087,6 +5153,47 @@ def test_delete_imported_read_discover_reconciles_hidden_overlaps_and_respects_s
             ).lastrowid
         )
 
+        # 1b. Imported read with two hidden read_overlap editions and NO active sibling decision
+        # promotes the best hidden edition to recommended and marks the lower one duplicate_identity.
+        lower_clean_hidden_id = _insert_accepted_candidate(
+            con,
+            title="Sea of Tranquility (Mass Market)",
+            author="Emily St. John Mandel",
+            score=83.0,
+            status="hidden",
+            source_id=src_id,
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.80, "
+            "provider='openlibrary', work_id='/works/OL26348731W', openlibrary_work_id='/works/OL26348731W', "
+            "flags_json='[\"read_overlap\"]', audit_version='candidate-quality-v6' WHERE candidate_id=?",
+            (lower_clean_hidden_id,),
+        )
+        best_clean_hidden_id = _insert_accepted_candidate(
+            con,
+            title="Sea of Tranquility",
+            author="Emily St. John Mandel",
+            score=91.0,
+            status="hidden",
+            source_id=src_id,
+        )
+        con.execute(
+            "UPDATE candidates SET cover_url='https://example.com/sot.jpg' WHERE id=?",
+            (best_clean_hidden_id,),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.97, "
+            "provider='openlibrary', work_id='/works/OL26348731W', openlibrary_work_id='/works/OL26348731W', "
+            "flags_json='[\"read_overlap\"]', audit_version='candidate-quality-v6' WHERE candidate_id=?",
+            (best_clean_hidden_id,),
+        )
+        sot_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, openlibrary_work_id, rating, source) "
+                "VALUES('Sea of Tranquility', 'Emily St. John Mandel', '/works/OL26348731W', 5, 'goodreads_csv')"
+            ).lastrowid
+        )
+
         # 2. Transitive remaining-read suppression: deleted read has work_id, remaining read has bare US title,
         #    hidden candidate has UK title + work_id -> stays suppressed until both reads are deleted.
         uk_hidden_id = _insert_accepted_candidate(
@@ -5154,45 +5261,69 @@ def test_delete_imported_read_discover_reconciles_hidden_overlaps_and_respects_s
             ).lastrowid
         )
 
+    # Active maybe_later sibling keeps both hidden read_overlap editions suppressed and strips stale flags.
     del_s11 = client.delete(f"/api/reading-history/{s11_read_id}")
     assert del_s11.status_code == 200
     s11_body = del_s11.json()
-    assert s11_body["restored_candidates"] == [
-        {"id": best_hidden_id, "status": "recommended"}
-    ]
-    assert s11_body["updated_candidate_ids"] == [best_hidden_id]
-    assert row("SELECT status FROM candidates WHERE id=?", (best_hidden_id,))["status"] == "recommended"
+    assert s11_body["restored_candidates"] == []
+    assert s11_body["updated_candidate_ids"] == []
+    assert row("SELECT status FROM candidates WHERE id=?", (best_hidden_id,))["status"] == "hidden"
     assert json.loads(
         row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (best_hidden_id,))["flags_json"]
     ) == []
     assert row("SELECT status FROM candidates WHERE id=?", (lower_hidden_id,))["status"] == "hidden"
     assert json.loads(
         row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (lower_hidden_id,))["flags_json"]
-    ) == ["duplicate_identity"]
-
-    restore_fb = row(
-        "SELECT id, action, previous_status, undone_at FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
-        (best_hidden_id,),
+    ) == []
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM feedback WHERE candidate_id IN (?,?) AND action='restore'",
+            (best_hidden_id, lower_hidden_id),
+        )["count"]
+        == 0
     )
-    assert restore_fb["action"] == "restore"
-    assert restore_fb["previous_status"] == "read"
-    assert restore_fb["undone_at"] is None
-    assert int(restore_fb["id"]) > older_deferred_fid
     assert (
         row("SELECT undone_at FROM feedback WHERE id=?", (older_deferred_fid,))["undone_at"]
         is None
     )
 
+    # Without an active sibling decision, the best hidden edition restores to recommended and the lower becomes duplicate_identity.
+    del_sot = client.delete(f"/api/reading-history/{sot_read_id}")
+    assert del_sot.status_code == 200
+    sot_body = del_sot.json()
+    assert sot_body["restored_candidates"] == [
+        {"id": best_clean_hidden_id, "status": "recommended"}
+    ]
+    assert sot_body["updated_candidate_ids"] == [best_clean_hidden_id]
+    assert row("SELECT status FROM candidates WHERE id=?", (best_clean_hidden_id,))["status"] == "recommended"
+    assert json.loads(
+        row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (best_clean_hidden_id,))["flags_json"]
+    ) == []
+    assert row("SELECT status FROM candidates WHERE id=?", (lower_clean_hidden_id,))["status"] == "hidden"
+    assert json.loads(
+        row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (lower_clean_hidden_id,))["flags_json"]
+    ) == ["duplicate_identity"]
+
+    restore_fb = row(
+        "SELECT id, action, previous_status, undone_at FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+        (best_clean_hidden_id,),
+    )
+    assert restore_fb["action"] == "restore"
+    assert restore_fb["previous_status"] == "read"
+    assert restore_fb["undone_at"] is None
+
     discover_ids = {
         item["id"]
         for item in client.get("/api/recommendations?status=recommended").json()
     }
-    assert best_hidden_id in discover_ids
+    assert best_hidden_id not in discover_ids
+    assert best_clean_hidden_id in discover_ids
     digest_ids = {
         int(item["id"])
         for item in digest_candidate_rows(digest_config(), include_seen=True)
     }
-    assert best_hidden_id in digest_ids
+    assert best_hidden_id not in digest_ids
+    assert best_clean_hidden_id in digest_ids
 
     # Remaining-read guardrail (transitive work_id + bare title/author).
     del_us_work = client.delete(f"/api/reading-history/{us_work_read_id}")
@@ -5603,3 +5734,184 @@ def test_cross_state_restore_undo_paused_source_and_eager_rescore(database, monk
     )
     assert res_standalone_undo.status_code == 200
     assert res_standalone_undo.json()["status"] == "saved"
+
+
+@pytest.mark.parametrize("explicit_discover_target", [True, False])
+def test_delete_reading_history_discover_keeps_active_passed_and_deferred_decisions_suppressed(
+    database, explicit_discover_target
+):
+    from afterword_engine.quality import active_decision_identity_index, reconcile_hidden_candidates
+
+    headers = authenticated_headers()
+    client = TestClient(app, headers=headers)
+
+    with transaction() as con:
+        # 1. Hidden candidate (with stale read_overlap) sharing work identity with an active rejected sibling.
+        rejected_sibling_cid = _insert_accepted_candidate(
+            con,
+            title="The Sunken Atlas",
+            author="Clara Vance",
+            score=84.0,
+            status="recommended",
+        )
+        hidden_overlap_cid = _insert_accepted_candidate(
+            con,
+            title="The Sunken Atlas (Paperback)",
+            author="Clara Vance",
+            score=86.0,
+            status="hidden",
+        )
+        con.execute(
+            "UPDATE candidate_quality SET flags_json='[\"read_overlap\"]' WHERE candidate_id=?",
+            (hidden_overlap_cid,),
+        )
+        rejected_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES('The Sunken Atlas','Clara Vance',4,'manual')"
+            ).lastrowid
+        )
+
+        # 2. Read candidate (with stale read_overlap) sharing work identity with an active maybe_later sibling.
+        deferred_sibling_cid = _insert_accepted_candidate(
+            con,
+            title="Lanterns Over Kestrel",
+            author="Owen Mercer",
+            score=82.0,
+            status="recommended",
+        )
+        read_overlap_cid = _insert_accepted_candidate(
+            con,
+            title="Lanterns Over Kestrel (Hardcover)",
+            author="Owen Mercer",
+            score=88.0,
+            status="read",
+        )
+        con.execute(
+            "UPDATE candidate_quality SET flags_json='[\"read_overlap\"]' WHERE candidate_id=?",
+            (read_overlap_cid,),
+        )
+        deferred_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES('Lanterns Over Kestrel','Owen Mercer',5,'manual')"
+            ).lastrowid
+        )
+
+        # 3. Unaffected read candidate with no active sibling decision.
+        unaffected_cid = _insert_accepted_candidate(
+            con,
+            title="Saltwind Almanac",
+            author="Nadia Brooks",
+            score=89.0,
+            status="read",
+        )
+        con.execute(
+            "UPDATE candidate_quality SET flags_json='[\"read_overlap\"]' WHERE candidate_id=?",
+            (unaffected_cid,),
+        )
+        unaffected_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES('Saltwind Almanac','Nadia Brooks',4,'manual')"
+            ).lastrowid
+        )
+
+    assert (
+        client.post(
+            f"/api/recommendations/{rejected_sibling_cid}/feedback",
+            json={"action": "reject"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/api/recommendations/{deferred_sibling_cid}/feedback",
+            json={"action": "maybe_later"},
+        ).status_code
+        == 200
+    )
+
+    def _delete_read(read_id: int):
+        if explicit_discover_target:
+            return client.request(
+                "DELETE",
+                f"/api/reading-history/{read_id}",
+                json={"target_status": "discover"},
+            )
+        return client.delete(f"/api/reading-history/{read_id}")
+
+    # Case 1: hidden candidate with rejected sibling stays hidden, no restore feedback, stale flag cleared.
+    res_hidden = _delete_read(rejected_read_id)
+    assert res_hidden.status_code == 200
+    assert res_hidden.json()["restored_candidates"] == []
+    assert row("SELECT status FROM candidates WHERE id=?", (hidden_overlap_cid,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (rejected_sibling_cid,))["status"] == "rejected"
+    assert json.loads(
+        row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (hidden_overlap_cid,))[
+            "flags_json"
+        ]
+    ) == []
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM feedback WHERE candidate_id=? AND action='restore'",
+            (hidden_overlap_cid,),
+        )["count"]
+        == 0
+    )
+
+    # Case 2: read candidate with maybe_later sibling becomes hidden, reported in updated_candidate_ids,
+    # excluded from restored_candidates, no restore feedback, stale flag cleared.
+    res_deferred = _delete_read(deferred_read_id)
+    assert res_deferred.status_code == 200
+    assert res_deferred.json()["restored_candidates"] == []
+    assert read_overlap_cid in res_deferred.json()["updated_candidate_ids"]
+    assert row("SELECT status FROM candidates WHERE id=?", (read_overlap_cid,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (deferred_sibling_cid,))["status"] == "maybe_later"
+    assert json.loads(
+        row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (read_overlap_cid,))[
+            "flags_json"
+        ]
+    ) == []
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM feedback WHERE candidate_id=? AND action='restore'",
+            (read_overlap_cid,),
+        )["count"]
+        == 0
+    )
+
+    # Active decision index must still suppress both dismissed/deferred works, and subsequent
+    # reconciliation must keep both out of Discover.
+    with transaction() as con:
+        decision_index = active_decision_identity_index(con)
+        assert decision_index.matches({"title": "The Sunken Atlas", "author": "Clara Vance"})
+        assert decision_index.matches({"title": "Lanterns Over Kestrel", "author": "Owen Mercer"})
+        reconcile_hidden_candidates(con, candidate_ids=[hidden_overlap_cid, read_overlap_cid])
+
+    assert row("SELECT status FROM candidates WHERE id=?", (hidden_overlap_cid,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (read_overlap_cid,))["status"] == "hidden"
+
+    # Case 3: unaffected candidate with no active decision restores normally to Discover with restore feedback.
+    res_unaffected = _delete_read(unaffected_read_id)
+    assert res_unaffected.status_code == 200
+    assert res_unaffected.json()["restored_candidates"] == [
+        {"id": unaffected_cid, "status": "recommended"}
+    ]
+    assert row("SELECT status FROM candidates WHERE id=?", (unaffected_cid,))["status"] == "recommended"
+    assert json.loads(
+        row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (unaffected_cid,))[
+            "flags_json"
+        ]
+    ) == []
+    unaffected_fb = row(
+        "SELECT action, previous_status FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
+        (unaffected_cid,),
+    )
+    assert unaffected_fb["action"] == "restore"
+    assert unaffected_fb["previous_status"] == "read"
+
+    discover_ids = {
+        item["id"] for item in client.get("/api/recommendations?status=recommended").json()
+    }
+    assert unaffected_cid in discover_ids
+    assert hidden_overlap_cid not in discover_ids
+    assert read_overlap_cid not in discover_ids
+

@@ -1,6 +1,7 @@
 """Operator commands for identity-registry, restore-journal, and recovery-hold disaster recovery."""
 
 import argparse
+import getpass
 import logging
 import os
 import sys
@@ -29,6 +30,7 @@ from .profiles import (
     auth_path,
     profile_ids,
     profiles_journal_summary,
+    reset_password_by_target,
     set_account_role_by_target,
 )
 from .tenancy import ProfileDeletedError, profile_scope
@@ -140,6 +142,24 @@ def main(argv: list[str] | None = None):
         "--confirm",
         action="store_true",
         help="Confirm updating the account role (revoking active browser sessions upon demotion)",
+    )
+    reset_pw = commands.add_parser(
+        "reset-password",
+        help="Reset a local account's password to a temporary password and require a password change on next sign-in",
+    )
+    reset_pw.add_argument(
+        "username",
+        help="Username or account ID to reset",
+    )
+    reset_pw.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Confirm resetting the password (revoking active browser sessions and personal API tokens and clearing sign-in lockouts)",
+    )
+    reset_pw.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read the new temporary password from standard input instead of prompting interactively",
     )
     args = parser.parse_args(argv)
     if args.command == "list":
@@ -395,6 +415,63 @@ def main(argv: list[str] | None = None):
                 f"Updated account {safe_label} ({updated['id']}) role from "
                 f"{updated['previous_role']} to {updated['role']}."
             )
+        return
+    if args.command == "reset-password":
+        target_account = args.username.strip()
+        if not target_account:
+            parser.error("Provide a username or account ID to reset")
+        if not args.confirm:
+            parser.error(
+                "Resetting a password replaces the account's credentials, revokes active browser sessions, and requires a password change on next sign-in; pass --confirm to proceed"
+            )
+        if not auth_path().is_file():
+            print("Identity registry database not found.", file=sys.stderr)
+            raise SystemExit(1)
+        if args.password_stdin:
+            raw_password = sys.stdin.read(2049)
+            if raw_password.endswith("\r\n"):
+                password = raw_password[:-2]
+            elif raw_password.endswith("\n"):
+                password = raw_password[:-1]
+            else:
+                password = raw_password
+            if not password:
+                print("No password provided on stdin.", file=sys.stderr)
+                raise SystemExit(1)
+        else:
+            try:
+                password = getpass.getpass("New temporary password: ")
+                confirm_password = getpass.getpass("Confirm new temporary password: ")
+            except (EOFError, KeyboardInterrupt) as exc:
+                print("Password reset cancelled.", file=sys.stderr)
+                raise SystemExit(1) from exc
+            if password != confirm_password:
+                print("Passwords do not match.", file=sys.stderr)
+                raise SystemExit(1)
+        try:
+            operator = getpass.getuser()
+        except Exception:
+            operator = "unknown"
+        try:
+            with guard_against_offline_auth_restore():
+                if not auth_path().is_file():
+                    print("Identity registry database not found.", file=sys.stderr)
+                    raise SystemExit(1)
+                reset_password_by_target(
+                    target_account,
+                    password,
+                    actor_label=f"cli:{operator}",
+                )
+        except BackupError as exc:
+            parser.error(str(exc))
+        except (LookupError, ValueError) as exc:
+            print(_sanitize_log_field(exc), file=sys.stderr)
+            raise SystemExit(1) from exc
+        print(
+            f"Reset password for account {_sanitize_log_field(target_account)}. "
+            "Active browser sessions and personal API tokens were revoked, failed sign-in lockouts were cleared, "
+            "and a password change is required on next sign-in."
+        )
         return
     if not args.confirm:
         parser.error("Restoring replaces the account registry; pass --confirm after stopping the engine")

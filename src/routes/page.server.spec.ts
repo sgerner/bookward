@@ -1283,6 +1283,300 @@ describe("page actions", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  it("saves filter edits on an unchanged URL even when live preview fails", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Upstream feed timed out." }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 7, job_id: "job-recover-7" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // When url is omitted from the form, look up existing.url and still treat urlChanged as false
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              id: 8,
+              name: "Failing Feed",
+              url: "https://books.example/failing",
+              kind: "web",
+              enabled: 1,
+              is_default: 0,
+              is_custom: true,
+              lifecycle: "permanent",
+              filters: { include_genres: ["horror"], exclude_genres: [] },
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Upstream HTTP 502" }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 8, job_id: "job-recover-8" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const body = new FormData();
+    body.set("id", "7");
+    body.set("url", "https://books.example/failing");
+    body.set("currentUrl", "https://books.example/failing");
+    body.set("includeGenres", "Science fiction");
+    body.set("excludeGenres", "Romance");
+    body.set("intent", "save");
+    const result = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message:
+        "Source filters updated (live preview unavailable); a fresh scan is queued.",
+      job_id: "job-recover-7",
+      delta: {
+        sourcePatch: {
+          id: 7,
+          filters: {
+            include_genres: ["Science fiction"],
+            exclude_genres: ["Romance"],
+          },
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+    expect(fetchMock.mock.calls.slice(0, 2).map(([url]) => new URL(url).pathname)).toEqual([
+      "/api/sources/preview",
+      "/api/sources/7",
+    ]);
+
+    const omittedUrlBody = new FormData();
+    omittedUrlBody.set("id", "8");
+    omittedUrlBody.set("includeGenres", "Fantasy");
+    omittedUrlBody.set("intent", "save");
+    const omittedUrlResult = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: omittedUrlBody,
+      }),
+    } as never);
+
+    expect(omittedUrlResult).toEqual({
+      message:
+        "Source filters updated (live preview unavailable); a fresh scan is queued.",
+      job_id: "job-recover-8",
+      delta: {
+        sourcePatch: {
+          id: 8,
+          filters: {
+            include_genres: ["Fantasy"],
+            exclude_genres: [],
+          },
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+    expect(fetchMock.mock.calls.slice(2).map(([url]) => new URL(url).pathname)).toEqual([
+      "/api/sources",
+      "/api/sources/preview",
+      "/api/sources/8",
+    ]);
+  });
+
+  it("clears all source filters on an unchanged URL without calling preview", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: 7, job_id: "job-clear-7" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const body = new FormData();
+    body.set("id", "7");
+    body.set("url", "https://books.example/failing");
+    body.set("currentUrl", "https://books.example/failing");
+    body.set("includeGenres", "");
+    body.set("excludeGenres", "");
+    body.set("intent", "save");
+    const result = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message: "Source filters updated; a fresh scan is queued.",
+      job_id: "job-clear-7",
+      delta: {
+        sourcePatch: {
+          id: 7,
+          filters: {
+            include_genres: [],
+            exclude_genres: [],
+          },
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "http://127.0.0.1:8000/api/sources/7",
+      expect.objectContaining({
+        method: "PUT",
+        body: JSON.stringify({
+          filters: {
+            include_genres: [],
+            exclude_genres: [],
+          },
+        }),
+      }),
+    );
+  });
+
+  it("saves active filters on an empty feed (raw_count 0) without zeroMatchConfirm when URL is unchanged", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ count: 0, raw_count: 0 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 7, job_id: "job-empty-7" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const body = new FormData();
+    body.set("id", "7");
+    body.set("url", "https://books.example/empty");
+    body.set("currentUrl", "https://books.example/empty");
+    body.set("includeGenres", "mystery");
+    body.set("intent", "save");
+    const result = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message: "Source filters updated (0 books matched); a fresh scan is queued.",
+      job_id: "job-empty-7",
+      delta: {
+        sourcePatch: {
+          id: 7,
+          filters: {
+            include_genres: ["mystery"],
+            exclude_genres: [],
+          },
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+    expect(fetchMock.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      "/api/sources/preview",
+      "/api/sources/7",
+    ]);
+  });
+
+  it("still fails on preview errors for explicit preview or changed URLs, and on PUT errors", async () => {
+    const fetchMock = vi
+      .fn()
+      // 1: explicit intent="preview" error
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Preview fetch failed (HTTP 502)." }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // 2: urlChanged=true save preview error
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Could not reach new URL." }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // 3-4: unchanged URL preview fails, then PUT fails with 503
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Upstream timeout." }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Engine unavailable." }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const previewBody = new FormData();
+    previewBody.set("id", "7");
+    previewBody.set("url", "https://books.example/failing");
+    previewBody.set("currentUrl", "https://books.example/failing");
+    previewBody.set("includeGenres", "fantasy");
+    previewBody.set("intent", "preview");
+    const previewFailure = (await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: previewBody,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(previewFailure.status).toBe(400);
+    expect(previewFailure.data.message).toBe("Preview fetch failed (HTTP 502).");
+
+    const urlChangeBody = new FormData();
+    urlChangeBody.set("id", "7");
+    urlChangeBody.set("url", "https://books.example/new-failing");
+    urlChangeBody.set("currentUrl", "https://books.example/old");
+    urlChangeBody.set("includeGenres", "fantasy");
+    urlChangeBody.set("intent", "save");
+    const urlChangeFailure = (await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: urlChangeBody,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(urlChangeFailure.status).toBe(400);
+    expect(urlChangeFailure.data.message).toBe("Could not reach new URL.");
+
+    const putErrorBody = new FormData();
+    putErrorBody.set("id", "7");
+    putErrorBody.set("url", "https://books.example/failing");
+    putErrorBody.set("currentUrl", "https://books.example/failing");
+    putErrorBody.set("includeGenres", "fantasy");
+    putErrorBody.set("intent", "save");
+    const putFailure = (await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: putErrorBody,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(putFailure.status).toBe(503);
+    expect(putFailure.data.message).toBe(
+      "Bookward's recommendation engine is unavailable.",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
   it("previews and updates custom source URLs and switches lifecycles both ways", async () => {
     const fetchMock = vi
       .fn()
@@ -9889,6 +10183,75 @@ describe("page actions", () => {
     expect(isbnRes.bookCheck.isbn13).toBe("9780441172719");
     expect(isbnRes.bookCheck.library_status).toBe("read");
     expect(isbnRes.bookCheck.library_rating).toBe(5);
+    expect(isbnRes.message).toBe("Dune: Mixed fit (ranking score 48).");
+    expect(isbnRes.message).not.toContain("%");
+  });
+
+  it("rejects checksum-invalid ISBNs in searchBook and checkBook before calling the engine and omits numeric scores when has_reads is false", async () => {
+    const requests: Array<{ url: string; method: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push({ url: String(input), method: init?.method ?? "GET" });
+        return new Response(
+          JSON.stringify({
+            candidate_id: 88,
+            matched_candidate_id: null,
+            candidate_status: "checked",
+            title: "Dune",
+            author: "Frank Herbert",
+            description: "",
+            cover_url: "",
+            genres: [],
+            score: null,
+            verdict: "Add read books to personalize",
+            explanation: ["Import or mark a few books as read to personalize match scores."],
+            has_reads: false,
+            library_status: null,
+            library_rating: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+
+    const badSearchForm = new FormData();
+    badSearchForm.set("q", "9780441172710");
+    const badSearchRes = (await actions.searchBook!({
+      request: new Request("http://localhost/?/searchBook", {
+        method: "POST",
+        body: badSearchForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(badSearchRes.status).toBe(400);
+    expect(badSearchRes.data.message.toLowerCase()).toContain("checksum");
+
+    const badCheckForm = new FormData();
+    badCheckForm.set("isbn", "0441172710");
+    const badCheckRes = (await actions.checkBook!({
+      request: new Request("http://localhost/?/checkBook", {
+        method: "POST",
+        body: badCheckForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(badCheckRes.status).toBe(400);
+    expect(badCheckRes.data.message.toLowerCase()).toContain("checksum");
+    expect(requests).toHaveLength(0);
+
+    const unscoredForm = new FormData();
+    unscoredForm.set("title", "Dune");
+    unscoredForm.set("author", "Frank Herbert");
+    const unscoredRes = (await actions.checkBook!({
+      request: new Request("http://localhost/?/checkBook", {
+        method: "POST",
+        body: unscoredForm,
+      }),
+    } as never)) as { message: string; bookCheck: { score: number | null; has_reads: boolean } };
+    expect(requests).toHaveLength(1);
+    expect(unscoredRes.message).toBe("Dune: Add read books to personalize.");
+    expect(unscoredRes.message).not.toContain("%");
+    expect(unscoredRes.message).not.toContain("0");
+    expect(unscoredRes.bookCheck.score).toBeNull();
   });
 
   it("forwards run_id from markRead FormData to the engine and omits it when blank", async () => {
@@ -10454,6 +10817,50 @@ describe("page actions", () => {
     expect(pasteRes.pastedSourceImport.skipReasons).toHaveLength(1);
     expect(pasteRes.delta?.sourceUpsert?.id).toBe(42);
     expect(pasteRes.job_id).toBe("job-paste-1");
+
+    // 2b. pasteSource caps skipReasons at 20 entries and 140-char snippets
+    const prevFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 43,
+            imported: 1,
+            skipped: 25,
+            skip_reasons: Array.from({ length: 25 }, (_, i) => ({
+              line: i + 2,
+              text: "x".repeat(200),
+              reason: "Unrecognized format",
+            })),
+            job_id: "job-paste-2",
+            source: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    );
+    try {
+      const cappedBody = new FormData();
+      cappedBody.set("name", "Capped List");
+      cappedBody.set("text", "Stand by Me by Stephen King\nUnmatched");
+      const cappedRes = (await actions.pasteSource!({
+        request: new Request("http://localhost/?/pasteSource", {
+          method: "POST",
+          body: cappedBody,
+        }),
+      } as never)) as {
+        pastedSourceImport: {
+          skipped: number;
+          skipReasons: Array<{ line: number; text: string; reason: string }>;
+        };
+      };
+      expect(cappedRes.pastedSourceImport.skipped).toBe(25);
+      expect(cappedRes.pastedSourceImport.skipReasons).toHaveLength(20);
+      expect(cappedRes.pastedSourceImport.skipReasons[0]?.text).toHaveLength(140);
+    } finally {
+      vi.stubGlobal("fetch", prevFetch);
+    }
 
     // 3. appendPastedSource
     const appendBody = new FormData();

@@ -2744,6 +2744,55 @@ def set_account_role_by_target(
     return set_account_role(str(found["id"]), role, actor_label=actor_label)
 
 
+def reset_password_by_target(
+    target: str,
+    password: str,
+    *,
+    actor_label: str = "cli",
+) -> dict:
+    raw = (target or "").strip()
+    if not raw:
+        raise ValueError("Provide an account username or ID.")
+    normalized = normalize_username(raw)
+    with auth_connect() as con:
+        found = con.execute(
+            "SELECT id FROM accounts WHERE normalized_username=? OR id=? ORDER BY CASE WHEN normalized_username=? THEN 0 ELSE 1 END LIMIT 1",
+            (normalized, raw, normalized),
+        ).fetchone()
+    if not found:
+        raise LookupError(f"Account not found: {raw}")
+    account_id = str(found["id"])
+    reset_password(account_id, password)
+    updated = account_by_id(account_id)
+    if not updated:
+        raise LookupError(f"Account not found: {raw}")
+    # Host-level recovery assumes possible credential compromise, like a registry restore.
+    with auth_connect() as con:
+        profile_row = con.execute(
+            "SELECT profile_id FROM accounts WHERE id=?", (account_id,)
+        ).fetchone()
+        if profile_row:
+            con.execute(
+                "UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE profile_id=?",
+                (iso(utc_now()), profile_row["profile_id"]),
+            )
+    if profile_row:
+        invalidate_auth_caches(profile_id=profile_row["profile_id"])
+    resolved_actor = _sanitize_log_field(actor_label or "cli")
+    target_label = (
+        updated["username"]
+        if updated["has_local_username"]
+        else (updated["display_name"].strip() or updated["id"])
+    )
+    LOGGER.warning(
+        "Reset account password actor=%s account_id=%s target=%s",
+        resolved_actor,
+        _sanitize_log_field(account_id),
+        _sanitize_log_field(target_label),
+    )
+    return updated
+
+
 def delete_account(
     account_id: str,
     *,

@@ -25,6 +25,10 @@ import {
 } from "#lib/server/engine.js";
 import { formatReadingSourceProvider } from "#lib/reading-sources.js";
 import {
+  canonicalIsbn,
+  looksLikeIsbnQuery,
+} from "#lib/reading-history-metadata.js";
+import {
   RESTORE_FENCE_DETAIL,
   isRestoreFenceMessage,
 } from "#lib/restore-fence.js";
@@ -1852,6 +1856,11 @@ export const actions: Actions = {
         message: "Enter a book title, author, or ISBN to search.",
       });
     }
+    if (looksLikeIsbnQuery(q) && !canonicalIsbn(q)) {
+      return fail(400, {
+        message: "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
+      });
+    }
     try {
       const result = await engine<{
         query: string;
@@ -1928,6 +1937,13 @@ export const actions: Actions = {
         genres = [];
       }
     }
+    for (const candidateIsbn of [isbn, isbn13, isbn10]) {
+      if (candidateIsbn && !canonicalIsbn(candidateIsbn)) {
+        return fail(400, {
+          message: "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
+        });
+      }
+    }
     const hasIsbn = Boolean(isbn || isbn13 || isbn10);
     if (!title && !hasIsbn) {
       return fail(400, { message: "Enter a book title and author, or an ISBN." });
@@ -1951,6 +1967,7 @@ export const actions: Actions = {
     try {
       const result = await engine<{
         candidate_id: number;
+        matched_candidate_id?: number | null;
         candidate_status?: string;
         title: string;
         author: string;
@@ -1961,7 +1978,7 @@ export const actions: Actions = {
         date_kind?: string;
         isbn13?: string;
         isbn10?: string;
-        score: number;
+        score: number | null;
         verdict: string;
         explanation: string[];
         has_reads: boolean;
@@ -1980,8 +1997,14 @@ export const actions: Actions = {
         method: "POST",
         body: JSON.stringify(payload),
       });
+      const hasScore =
+        Boolean(result.has_reads) &&
+        typeof result.score === "number" &&
+        Number.isFinite(result.score);
       return {
-        message: `${result.title}: ${result.verdict} (${Math.round(result.score)}%).`,
+        message: hasScore
+          ? `${result.title}: ${result.verdict} (ranking score ${Math.round(result.score as number)}).`
+          : `${result.title}: ${result.verdict}.`,
         bookCheck: result,
       };
     } catch (error) {
@@ -2083,9 +2106,9 @@ export const actions: Actions = {
       const label = result.source?.name || name || "Pasted list";
       const skipped = Math.max(0, Number(result.skipped ?? 0));
       const skipReasons = Array.isArray(result.skip_reasons)
-        ? result.skip_reasons.slice(0, 25).map((entry) => ({
+        ? result.skip_reasons.slice(0, 20).map((entry) => ({
             line: Math.max(1, Number(entry?.line ?? 1)),
-            text: String(entry?.text ?? "").slice(0, 160),
+            text: String(entry?.text ?? "").slice(0, 140),
             reason: String(entry?.reason ?? "").slice(0, 240),
           }))
         : [];
@@ -2488,120 +2511,143 @@ export const actions: Actions = {
         });
       }
 
+      const urlChanged = Boolean(
+        submittedUrlRaw && (!currentUrlRaw || submittedUrlRaw !== currentUrlRaw),
+      );
+      const hasIncludeGenres = filters.include_genres.length > 0;
+      const hasFilters = Boolean(
+        filters.include_genres.length || filters.exclude_genres.length,
+      );
+      if (intent === "save" && !urlChanged && !hasFilters) {
+        skipLivePreview = true;
+      }
+
       let previewCount: number | null = null;
       let previewRawCount: number | null = null;
       let previewUntaggedCount = 0;
+      let previewUnavailable = false;
       let resolvedTargetUrl = targetUrl;
-      const hasIncludeGenres = filters.include_genres.length > 0;
       if (!skipLivePreview) {
-        const preview = await engine<{
+        type SourcePreviewResponse = {
           count: number;
           raw_count?: number;
           untagged_count?: number;
           url?: string;
           sample?: Array<{ title?: unknown; author?: unknown }>;
-        }>(
-          "/api/sources/preview",
-          {
-            method: "POST",
-            body: JSON.stringify({
-              url: targetUrl,
-              filters,
-              ...(sourceLifecycle === "one_time"
-                ? { lifecycle: sourceLifecycle }
-                : {}),
-            }),
-          },
-        );
-        if (typeof preview.url === "string" && preview.url.trim()) {
-          resolvedTargetUrl = preview.url.trim();
-        }
-        previewCount = preview.count;
-        previewUntaggedCount =
-          typeof preview.untagged_count === "number"
-            ? preview.untagged_count
-            : 0;
-        previewRawCount =
-          typeof preview.raw_count === "number"
-            ? preview.raw_count
-            : preview.count + previewUntaggedCount;
-
-        if (intent === "preview") {
-          const sample = Array.isArray(preview.sample)
-            ? preview.sample
-                .slice(0, 5)
-                .flatMap((item) => {
-                  const title =
-                    typeof item?.title === "string"
-                      ? item.title.replace(/\s+/g, " ").trim().slice(0, 300)
-                      : "";
-                  if (!title) return [];
-                  const rawAuthor =
-                    typeof item?.author === "string"
-                      ? item.author.replace(/\s+/g, " ").trim().slice(0, 200)
-                      : "";
-                  const author = ["unknown", "unknown author"].includes(
-                    rawAuthor.toLowerCase(),
-                  )
-                    ? ""
-                    : rawAuthor;
-                  return [{ title, author }];
-                })
-            : [];
-          const messageText =
-            hasIncludeGenres && previewUntaggedCount > 0 && previewRawCount > 0
-              ? previewCount === 0
-                ? `Preview matched 0 of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"} directly; ${previewUntaggedCount} untagged book${previewUntaggedCount === 1 ? "" : "s"} will be verified in catalog audits.`
-                : `Preview matched ${previewCount} of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"} (${previewUntaggedCount} untagged queued for catalog verification).`
-              : previewCount === 0
-                ? previewRawCount > 0
-                  ? `Preview found ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}, but 0 matched these filters.`
-                  : "Preview found 0 recognizable books at that URL."
-                : `Preview matched ${previewCount} of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}.`;
-          return {
-            message: messageText,
-            sourcePreview: {
-              id: id.data,
-              url: resolvedTargetUrl,
-              count: previewCount,
-              rawCount: previewRawCount,
-              untaggedCount: previewUntaggedCount,
-              includeGenres: includeGenresRaw,
-              excludeGenres: excludeGenresRaw,
-              ...(sample.length ? { sample } : {}),
+        };
+        const fetchPreview = () =>
+          engine<SourcePreviewResponse>(
+            "/api/sources/preview",
+            {
+              method: "POST",
+              body: JSON.stringify({
+                url: targetUrl,
+                filters,
+                ...(sourceLifecycle === "one_time"
+                  ? { lifecycle: sourceLifecycle }
+                  : {}),
+              }),
             },
-          };
-        }
-
-        const urlChanged = Boolean(
-          submittedUrlRaw && (!currentUrlRaw || submittedUrlRaw !== currentUrlRaw),
-        );
-        if (previewRawCount === 0 && urlChanged) {
-          return fail(400, {
-            message: "No recognizable books were found at that URL.",
-          });
-        }
-
-        const hasDeferredUntagged =
-          hasIncludeGenres && previewUntaggedCount > 0 && previewRawCount > 0;
-        if (previewCount === 0 && !hasDeferredUntagged && !confirmZeroMatch) {
-          const hasFilters = Boolean(
-            filters.include_genres.length || filters.exclude_genres.length,
           );
-          const warningMessage =
-            previewRawCount > 0 && hasFilters
-              ? `0 of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"} in this feed matched these filters. Confirm to save anyway (existing candidates will be kept).`
-              : "No books matched this source configuration. Confirm to save anyway (existing candidates will be kept).";
-          return fail(400, {
-            message: warningMessage,
-            zeroMatchConfirm: {
-              id: id.data,
-              url: submittedUrlRaw || resolvedTargetUrl,
-              rawCount: previewRawCount,
-              includeGenres: includeGenresRaw,
-              excludeGenres: excludeGenresRaw,
-            },
-          });
+        let preview: SourcePreviewResponse | null = null;
+        if (intent === "save" && !urlChanged) {
+          try {
+            preview = await fetchPreview();
+          } catch {
+            previewUnavailable = true;
+          }
+        } else {
+          preview = await fetchPreview();
+        }
+
+        if (preview) {
+          if (typeof preview.url === "string" && preview.url.trim()) {
+            resolvedTargetUrl = preview.url.trim();
+          }
+          previewCount = preview.count;
+          previewUntaggedCount =
+            typeof preview.untagged_count === "number"
+              ? preview.untagged_count
+              : 0;
+          previewRawCount =
+            typeof preview.raw_count === "number"
+              ? preview.raw_count
+              : preview.count + previewUntaggedCount;
+
+          if (intent === "preview") {
+            const sample = Array.isArray(preview.sample)
+              ? preview.sample
+                  .slice(0, 5)
+                  .flatMap((item) => {
+                    const title =
+                      typeof item?.title === "string"
+                        ? item.title.replace(/\s+/g, " ").trim().slice(0, 300)
+                        : "";
+                    if (!title) return [];
+                    const rawAuthor =
+                      typeof item?.author === "string"
+                        ? item.author.replace(/\s+/g, " ").trim().slice(0, 200)
+                        : "";
+                    const author = ["unknown", "unknown author"].includes(
+                      rawAuthor.toLowerCase(),
+                    )
+                      ? ""
+                      : rawAuthor;
+                    return [{ title, author }];
+                  })
+              : [];
+            const messageText =
+              hasIncludeGenres && previewUntaggedCount > 0 && previewRawCount > 0
+                ? previewCount === 0
+                  ? `Preview matched 0 of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"} directly; ${previewUntaggedCount} untagged book${previewUntaggedCount === 1 ? "" : "s"} will be verified in catalog audits.`
+                  : `Preview matched ${previewCount} of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"} (${previewUntaggedCount} untagged queued for catalog verification).`
+                : previewCount === 0
+                  ? previewRawCount > 0
+                    ? `Preview found ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}, but 0 matched these filters.`
+                    : "Preview found 0 recognizable books at that URL."
+                  : `Preview matched ${previewCount} of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"}.`;
+            return {
+              message: messageText,
+              sourcePreview: {
+                id: id.data,
+                url: resolvedTargetUrl,
+                count: previewCount,
+                rawCount: previewRawCount,
+                untaggedCount: previewUntaggedCount,
+                includeGenres: includeGenresRaw,
+                excludeGenres: excludeGenresRaw,
+                ...(sample.length ? { sample } : {}),
+              },
+            };
+          }
+
+          if (previewRawCount === 0 && urlChanged) {
+            return fail(400, {
+              message: "No recognizable books were found at that URL.",
+            });
+          }
+
+          const hasDeferredUntagged =
+            hasIncludeGenres && previewUntaggedCount > 0 && previewRawCount > 0;
+          if (
+            hasFilters &&
+            previewRawCount > 0 &&
+            previewCount === 0 &&
+            !hasDeferredUntagged &&
+            !confirmZeroMatch
+          ) {
+            const warningMessage = `0 of ${previewRawCount} book${previewRawCount === 1 ? "" : "s"} in this feed matched these filters. Confirm to save anyway (existing candidates will be kept).`;
+            return fail(400, {
+              message: warningMessage,
+              zeroMatchConfirm: {
+                id: id.data,
+                url: submittedUrlRaw || resolvedTargetUrl,
+                rawCount: previewRawCount,
+                includeGenres: includeGenresRaw,
+                excludeGenres: excludeGenresRaw,
+              },
+            });
+          }
         }
       }
 
@@ -2609,7 +2655,7 @@ export const actions: Actions = {
         url?: string;
         filters: SourceFilters;
       } = { filters };
-      if (!isPastedSource && submittedUrlRaw && (!currentUrlRaw || submittedUrlRaw !== currentUrlRaw)) {
+      if (!isPastedSource && urlChanged) {
         updatePayload.url = resolvedTargetUrl;
       }
       const updated = await engine<{
@@ -2666,7 +2712,12 @@ export const actions: Actions = {
           updated?.job_id,
         );
       }
-      if (previewCount === 0 && !(hasIncludeGenres && previewUntaggedCount > 0)) {
+      if (
+        hasFilters &&
+        (previewRawCount ?? 0) > 0 &&
+        previewCount === 0 &&
+        !(hasIncludeGenres && previewUntaggedCount > 0)
+      ) {
         return withQueuedJobId(
           {
             message: `Zero-match source filters confirmed and saved${scanSuffix}`,
@@ -2679,7 +2730,9 @@ export const actions: Actions = {
         {
           message:
             matchSummary === null
-              ? `Source filters updated${scanSuffix}`
+              ? previewUnavailable
+                ? `Source filters updated (live preview unavailable)${scanSuffix}`
+                : `Source filters updated${scanSuffix}`
               : `Source filters updated (${matchSummary})${scanSuffix}`,
           delta: sourceDelta,
         },

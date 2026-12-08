@@ -48,6 +48,37 @@ def canonical_isbn(value: object) -> str:
     return ""
 
 
+def _is_isbn_token_body(value: str) -> bool:
+    if not value or not ("0" <= value[0] <= "9"):
+        return False
+    last_index = len(value) - 1
+    for index, ch in enumerate(value):
+        if "0" <= ch <= "9" or ch in {"-", " "}:
+            continue
+        if index == last_index and ch in {"X", "x"}:
+            continue
+        return False
+    return True
+
+
+def looks_like_isbn_query(value: object) -> bool:
+    """Return True when a free-text query is clearly an attempted ISBN."""
+
+    trimmed = str(value or "").strip()
+    if not trimmed:
+        return False
+    lowered = trimmed.lower()
+    if lowered.startswith("isbn"):
+        rest = trimmed[4:]
+        if rest and rest[0] in {" ", "\t", ":", "-"}:
+            body = rest.lstrip(" \t:-")
+            return _is_isbn_token_body(body)
+        return False
+    if not _is_isbn_token_body(trimmed):
+        return False
+    return len(normalize_isbn_identifier(trimmed)) >= 10
+
+
 def isbn_parts(*values: object) -> tuple[str, str]:
     """Return the first valid ISBN-13 and ISBN-10 represented by ``values``.
 

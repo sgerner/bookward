@@ -29,11 +29,11 @@ def test_third_author_repeat_uses_close_candidate_with_bounded_displacement():
 
     assert [item["id"] for item in ranked] == [1, 2, 4, 3, 5]
     assert [item["score"] for item in ranked] == [100, 99, 97, 98, 40]
-    assert diagnostics["policy_version"] == "discovery-slate-v3"
+    assert diagnostics["policy_version"] == "discovery-slate-v4"
     assert diagnostics["applied"] is True
     assert diagnostics["author_repeat_swaps"] == 1
     assert diagnostics["similarity_swaps"] == 0
-    assert diagnostics["max_displacement"] == 3
+    assert diagnostics["max_displacement"] == 6
     assert ranked[2]["explanation"] == [
         "Moved up for variety so one author does not crowd your top picks"
     ]
@@ -237,7 +237,7 @@ def test_diversity_layer_is_deterministic_before_paginated_responses(tmp_path: P
     )
     metadata = json.loads(run["metadata"])
     assert run["policy_version"] == "rating-kernel-recency-era-confidence-interaction-installation-slate-v4"
-    assert metadata["discovery_slate"]["policy_version"] == "discovery-slate-v3"
+    assert metadata["discovery_slate"]["policy_version"] == "discovery-slate-v4"
     assert metadata["discovery_slate"]["author_repeat_swaps"] > 0
     assert "Series Author" not in json.dumps(metadata["discovery_slate"])
 
@@ -358,9 +358,10 @@ def test_mixed_coauthor_identities_skip_saturated_partner_and_reuse_identity_cac
         item["id"] for item in ranked_second
     ]
     assert diag_first == diag_second
-    # Slot 7 promotes id=9 (skipping saturated co-author id=8), and slot 8 promotes id=10!
+    # Slot 7 promotes id=9 (skipping saturated co-author id=8), slot 8 promotes id=10,
+    # and v4 continues past slot 8 to promote distinct author id=11 ahead of evicted repeats.
     assert [item["id"] for item in ranked_first[:8]] == [1, 2, 3, 4, 5, 6, 9, 10]
-    assert [item["id"] for item in ranked_first[8:]] == [7, 8, 11]
+    assert [item["id"] for item in ranked_first[8:]] == [11, 7, 8]
 
     original_pos = {item["id"]: idx for idx, item in enumerate(recommendations)}
     for idx, item in enumerate(ranked_first[:8]):
@@ -443,7 +444,7 @@ def test_slate_caps_mixed_accented_bylines_retains_mononyms_and_ignores_non_auth
     # 3rd Saramago (id=7) and 3rd Homer (id=8) are pushed out of the top 8!
     assert top_eight_ids == [1, 2, 3, 4, 5, 6, 9, 10]
     assert [item["id"] for item in ranked[8:]] == [7, 8]
-    assert diagnostics["policy_version"] == "discovery-slate-v3"
+    assert diagnostics["policy_version"] == "discovery-slate-v4"
     assert diagnostics["applied"] is True
     assert diagnostics["author_repeat_swaps"] == 2
 
@@ -540,3 +541,330 @@ def test_author_search_exempts_matched_contributors_while_retaining_unfiltered_a
             seeded_ids[5],
         ]
 
+
+def test_six_book_author_cluster_on_page_one_reduces_to_at_most_two():
+    recommendations = [
+        book(1, "Cluster Author", 100.0),
+        book(2, "Cluster Author", 99.5),
+        book(3, "Cluster Author", 99.0),
+        book(4, "Cluster Author", 98.5),
+        book(5, "Cluster Author", 98.0),
+        book(6, "Cluster Author", 97.5),
+        book(7, "Distinct Author One", 97.0),
+        book(8, "Distinct Author Two", 96.5),
+        book(9, "Distinct Author Three", 96.0),
+        book(10, "Distinct Author Four", 95.5),
+        book(11, "Distinct Author Five", 95.0),
+        book(12, "Distinct Author Six", 94.5),
+    ]
+
+    ranked, diagnostics = diversify_discovery_slate(recommendations)
+
+    page_one = ranked[:8]
+    cluster_on_page_one = [item for item in page_one if item["author"] == "Cluster Author"]
+    assert len(cluster_on_page_one) <= 2
+    assert diagnostics["policy_version"] == "discovery-slate-v4"
+    assert diagnostics["max_displacement"] == 6
+    assert diagnostics["author_repeat_swaps"] >= 4
+
+    original_positions = {item["id"]: idx for idx, item in enumerate(recommendations)}
+    original_scores = {item["id"]: item["score"] for item in recommendations}
+    for idx, item in enumerate(ranked):
+        assert abs(idx - original_positions[item["id"]]) <= 6
+        assert item["score"] == original_scores[item["id"]]
+
+
+def test_multipage_v4_reevaluates_evicted_page_one_repeats_on_page_two():
+    recommendations = [
+        book(1, "Repeat Author", 100.0),
+        book(2, "Repeat Author", 99.6),
+        book(3, "Author C", 99.2),
+        book(4, "Author D", 98.8),
+        book(5, "Author E", 98.4),
+        book(6, "Repeat Author", 98.0),
+        book(7, "Repeat Author", 97.6),
+        book(8, "Author F", 97.2),
+        book(9, "Author G", 96.8),
+        book(10, "Author H", 96.4),
+        book(11, "Author I", 96.0),
+        book(12, "Author J", 95.6),
+        book(13, "Author K", 95.2),
+        book(14, "Author L", 94.8),
+        book(15, "Author M", 94.4),
+        book(16, "Author N", 94.0),
+    ]
+
+    ranked, diagnostics = diversify_discovery_slate(recommendations)
+
+    # Page 1 caps Repeat Author at 2.
+    assert sum(item["author"] == "Repeat Author" for item in ranked[:8]) == 2
+    # Page 2 does not start with an unexamined consecutive block of evicted page-one repeats.
+    assert not (
+        ranked[8]["author"] == "Repeat Author" and ranked[9]["author"] == "Repeat Author"
+    )
+    assert diagnostics["slate_size"] == len(recommendations)
+    assert diagnostics["window_size"] == 8
+
+    original_positions = {item["id"]: idx for idx, item in enumerate(recommendations)}
+    for idx, item in enumerate(ranked):
+        assert abs(idx - original_positions[item["id"]]) <= 6
+
+    # Trailing 8-slot window allows at most 2 books by Repeat Author in every 8-item window.
+    for start in range(len(ranked) - 7):
+        window = ranked[start : start + 8]
+        assert sum(item["author"] == "Repeat Author" for item in window) <= 2
+
+
+def test_series_cap_volume_normalization_and_search_exemption():
+    recommendations = [
+        {**book(1, "Author One", 100.0), "series_label": "Dune #1"},
+        {**book(2, "Author Two", 99.5), "series_label": "Dune #2"},
+        {**book(3, "Author Three", 99.0), "series_label": "Dune #3"},
+        {**book(4, "Author Four", 98.5), "series_label": "Foundation #1"},
+        {**book(5, "Author Five", 98.0), "series_label": "Culture #1"},
+        {**book(6, "Author Six", 97.5), "series_label": None},
+    ]
+
+    ranked, diagnostics = diversify_discovery_slate(recommendations)
+
+    assert [item["id"] for item in ranked[:4]] == [1, 4, 5, 6]
+    assert diagnostics["series_repeat_swaps"] == 3
+    assert any(
+        "one series does not crowd" in line
+        for line in ranked[1].get("explanation", [])
+    )
+
+    # Search matching the series exempts that series from series-cap swaps.
+    searched, searched_diag = diversify_discovery_slate(recommendations, search="Dune")
+    assert [item["id"] for item in searched] == [1, 2, 3, 4, 5, 6]
+    assert searched_diag["series_repeat_swaps"] == 0
+
+    # Non-matching search still enforces series cap.
+    topic_out, topic_diag = diversify_discovery_slate(recommendations, search="politics")
+    assert topic_diag["series_repeat_swaps"] == 3
+    assert [item["id"] for item in topic_out[:4]] == [1, 4, 5, 6]
+
+    # Generic volume-only badges never collide as the same series.
+    volume_only = [
+        {**book(10, "Author A", 100.0), "series_label": "Book 1"},
+        {**book(11, "Author B", 99.5), "series_label": "Book 1"},
+        {**book(12, "Author C", 99.0), "series_label": "Vol. 2"},
+        {**book(13, "Author D", 98.5), "series_label": "Vol. 2"},
+    ]
+    vol_ranked, vol_diag = diversify_discovery_slate(volume_only)
+    assert [item["id"] for item in vol_ranked] == [10, 11, 12, 13]
+    assert vol_diag["series_repeat_swaps"] == 0
+
+
+def test_source_cap_diversifies_single_source_blocks_without_spurious_swaps():
+    recommendations = [
+        {**book(1, "Author 1", 100.0), "source_id": 10},
+        {**book(2, "Author 2", 99.5), "source_id": 10},
+        {**book(3, "Author 3", 99.0), "source_id": 10},
+        {**book(4, "Author 4", 98.5), "source_id": 10},
+        {**book(5, "Author 5", 98.0), "source_id": 10},
+        {**book(6, "Author 6", 97.5), "source_id": 20},
+        {**book(7, "Author 7", 97.0), "source_id": 30},
+        {**book(8, "Author 8", 96.5), "source_id": 40},
+    ]
+
+    ranked, diagnostics = diversify_discovery_slate(recommendations)
+
+    assert sum(item["source_id"] == 10 for item in ranked[:6]) == 3
+    assert [item["id"] for item in ranked[:6]] == [1, 2, 3, 6, 7, 8]
+    assert diagnostics["source_repeat_swaps"] == 3
+    assert any(
+        "across recommendation sources" in line
+        for line in ranked[3].get("explanation", [])
+    )
+
+    # A single-source pool never performs pointless swaps.
+    same_source = [
+        {**book(idx, f"Author {idx}", 100.0 - idx * 0.2), "source_id": 10}
+        for idx in range(1, 7)
+    ]
+    same_ranked, same_diag = diversify_discovery_slate(same_source)
+    assert [item["id"] for item in same_ranked] == [1, 2, 3, 4, 5, 6]
+    assert same_diag["applied"] is False
+    assert same_diag["source_repeat_swaps"] == 0
+
+
+def test_end_to_end_series_hydration_and_v4_decision_evidence_replay(
+    tmp_path: Path, monkeypatch
+):
+    from afterword_engine.database import connect
+    from afterword_engine.decision_evidence import (
+        load_decision_evidence,
+        verify_decision_evidence_replay,
+    )
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "slate-v4-e2e.db"))
+    monkeypatch.setattr(settings, "exploration_enabled", False)
+    initialize()
+
+    with transaction() as con:
+        source_one = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        source_two = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled) VALUES('Alt Feed', 'https://example.invalid/alt.xml', 'rss', 1)"
+        ).lastrowid
+        con.execute("UPDATE candidates SET status='rejected'")
+        seeded = [
+            ("Dune (Dune #1)", "Frank Herbert", 100.0, source_one),
+            ("Dune Messiah (Dune #2)", "Frank Herbert", 99.5, source_one),
+            ("Children of Dune (Dune #3)", "Brian Herbert", 99.0, source_one),
+            ("Left Hand of Darkness", "Ursula K. Le Guin", 98.5, source_one),
+            ("Parable of the Sower", "Octavia E. Butler", 98.0, source_two),
+            ("Piranesi", "Susanna Clarke", 97.5, source_two),
+            ("Stories of Your Life", "Ted Chiang", 97.0, source_two),
+            ("A Memory Called Empire", "Arkady Martine", 96.5, source_two),
+        ]
+        ids = []
+        for idx, (title, author, score, src) in enumerate(seeded, start=1):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,'recommended',?,?)",
+                (title, author, score, src, f"v4-e2e-{idx}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+            ids.append(cid)
+
+    vectors = {cid: [0.0] * len(ids) for cid in ids}
+    for pos, cid in enumerate(ids):
+        vectors[cid][pos] = 1.0
+    monkeypatch.setattr(
+        "afterword_engine.main.load_cached_candidate_vectors",
+        lambda items, connection=None: vectors,
+    )
+
+    full, run_id = tracked_recommendations(status="recommended", limit=20)
+    page_one, _ = tracked_recommendations(status="recommended", limit=4, offset=0)
+    page_two, _ = tracked_recommendations(status="recommended", limit=4, offset=4)
+
+    full_ids = [item["id"] for item in full]
+    assert [item["id"] for item in page_one] == full_ids[:4]
+    assert [item["id"] for item in page_two] == full_ids[4:8]
+    # Series hydration ran before diversification, pushing Dune #2 out of slot 1.
+    assert full_ids[0] == ids[0]
+    assert full_ids[1] != ids[1]
+
+    with connect() as con:
+        evidence = load_decision_evidence(con, run_id)
+    assert evidence is not None
+    assert evidence["decision"]["policy"]["discovery_slate"]["policy_version"] == "discovery-slate-v4"
+    assert evidence["decision"]["policy"]["discovery_slate"]["series_repeat_swaps"] >= 1
+    assert any(
+        item.get("series_label") == "Dune #1"
+        for item in evidence["decision"]["pools"]["base"]
+    )
+    replay = verify_decision_evidence_replay(evidence)
+    assert replay["matches_archived"] is True
+
+    # Verify archived discovery-slate-v3 snapshot still replays identically.
+    import copy
+
+    v3_decision = copy.deepcopy(evidence["decision"])
+    v3_decision["policy"]["discovery_slate"]["policy_version"] = "discovery-slate-v3"
+    v3_decision["policy"]["discovery_slate"]["max_displacement"] = 3
+    v3_decision["policy"]["discovery_slate"]["slate_size"] = 8
+    v3_rec = [
+        dict(item)
+        for item in v3_decision["pools"]["personalized"]
+        if item.get("status") == "recommended"
+    ]
+    v3_final, v3_diag = diversify_discovery_slate(v3_rec, vectors, v3_slate_policy=True)
+    assert v3_diag["policy_version"] == "discovery-slate-v3"
+    assert v3_diag["series_repeat_swaps"] == 0
+    assert v3_diag["source_repeat_swaps"] == 0
+    v3_decision["pools"]["final"] = v3_final + [
+        item for item in v3_decision["pools"]["personalized"] if item.get("status") != "recommended"
+    ]
+    v3_replay = verify_decision_evidence_replay({**evidence, "decision": v3_decision})
+    assert v3_replay["matches_archived"] is True
+
+
+
+
+def test_v4_decision_record_with_hydrated_series_labels_replays_same_order(
+    tmp_path: Path, monkeypatch
+):
+    import copy
+
+    from afterword_engine.database import connect
+    from afterword_engine.decision_evidence import (
+        load_decision_evidence,
+        replay_decision_evidence,
+    )
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "slate-v4-replay.db"))
+    monkeypatch.setattr(settings, "exploration_enabled", False)
+    initialize()
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("UPDATE candidates SET status='rejected'")
+        seeded = [
+            ("Dune (Dune #1)", "Frank Herbert", 100.0),
+            ("Dune Messiah (Dune #2)", "Frank Herbert", 99.5),
+            ("Children of Dune (Dune #3)", "Brian Herbert", 99.0),
+            ("Left Hand of Darkness", "Ursula K. Le Guin", 98.5),
+            ("Parable of the Sower", "Octavia E. Butler", 98.0),
+            ("Piranesi", "Susanna Clarke", 97.5),
+        ]
+        ids = []
+        for idx, (title, author, score) in enumerate(seeded, start=1):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,'recommended',?,?)",
+                (title, author, score, source_id, f"v4-replay-{idx}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+            ids.append(cid)
+
+    vectors = {cid: [0.0] * len(ids) for cid in ids}
+    for pos, cid in enumerate(ids):
+        vectors[cid][pos] = 1.0
+    monkeypatch.setattr(
+        "afterword_engine.main.load_cached_candidate_vectors",
+        lambda items, connection=None: vectors,
+    )
+
+    served, run_id = tracked_recommendations(status="recommended", limit=20)
+    served_ids = [item["id"] for item in served]
+
+    with connect() as con:
+        evidence = load_decision_evidence(con, run_id)
+    assert evidence is not None
+    decision = evidence["decision"]
+    assert decision["policy"]["discovery_slate"]["policy_version"] == "discovery-slate-v4"
+
+    # Every recommended item in the stored base pool carries its hydrated series label.
+    base = decision["pools"]["base"]
+    assert all("series_label" in item for item in base if item["status"] == "recommended")
+    assert {i["id"]: i["series_label"] for i in base}[ids[0]] == "Dune #1"
+
+    replay = replay_decision_evidence(evidence)
+    assert replay["verification"]["matches_archived"] is True
+    replayed_ids = [item["id"] for item in replay["pools"]["final"]]
+    assert replayed_ids[: len(served_ids)] == served_ids
+
+    # Without the stored series labels the slate would order differently, so replay
+    # depends on the hydrated labels being persisted.
+    stripped = copy.deepcopy(evidence)
+    for item in stripped["decision"]["pools"]["base"]:
+        item.pop("series_label", None)
+    stripped_ids = [
+        item["id"] for item in replay_decision_evidence(stripped)["pools"]["final"]
+    ]
+    assert stripped_ids != served_ids

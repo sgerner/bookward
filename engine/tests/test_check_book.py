@@ -638,3 +638,144 @@ def test_checked_candidates_are_excluded_from_audits_and_pruned_after_30_days(tm
         assert row("SELECT id FROM candidates WHERE id=?", (old_id,)) is None
         assert row("SELECT id FROM candidates WHERE id=?", (kept_id,)) is not None
         assert row("SELECT id FROM candidates WHERE id=?", (third.json()["candidate_id"],)) is not None
+
+
+@respx.mock
+def test_check_book_rejects_invalid_isbns_before_catalog_lookups(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    ol_route = respx.get(covers.OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(200, json={"docs": []})
+    )
+    gb_route = respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        for payload in (
+            {"isbn": "not-an-isbn"},
+            {"isbn": "9780441172710"},  # bad ISBN-13 checksum
+            {"isbn": "0441172710"},  # bad ISBN-10 checksum
+            {"title": "Dune", "author": "Frank Herbert", "isbn13": "9780441172710"},
+            {"title": "Dune", "author": "Frank Herbert", "isbn10": "0441172710"},
+        ):
+            resp = client.post("/api/check-book", json=payload)
+            assert resp.status_code == 400, (payload, resp.text)
+            assert "checksum" in resp.json()["detail"].lower()
+
+        for bad_q in ("9780441172710", "0441172710", "ISBN 978-0-441-17271-0", "ISBN 12345"):
+            search_resp = client.get("/api/check-book/search", params={"q": bad_q})
+            assert search_resp.status_code == 400, (bad_q, search_resp.text)
+            assert "checksum" in search_resp.json()["detail"].lower()
+
+        assert not ol_route.called
+        assert not gb_route.called
+
+        # Numeric book titles like "1984" must NOT be rejected as invalid ISBNs
+        title_resp = client.get("/api/check-book/search", params={"q": "1984"})
+        assert title_resp.status_code == 200, title_resp.text
+        assert ol_route.called
+
+
+@respx.mock
+def test_check_book_unresolved_isbn_returns_404_without_fabricating_score_or_candidate(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    respx.get(covers.OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(200, json={"docs": []})
+    )
+    respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("Dune", "Frank Herbert", 5),
+            )
+
+        before_count = row("SELECT COUNT(*) AS count FROM candidates")["count"]
+        # Valid ISBN-13 checksum (978-0-306-40615-7), absent from mocked catalogs
+        resp = client.post("/api/check-book", json={"isbn": "9780306406157"})
+        assert resp.status_code == 404, resp.text
+        detail = resp.json()["detail"].lower()
+        assert "title" in detail and "author" in detail
+        assert row("SELECT COUNT(*) AS count FROM candidates")["count"] == before_count
+
+
+def test_check_book_zero_read_and_single_read_self_check_omit_numeric_score(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return [
+            {
+                **item,
+                "description": "Desert planet politics and spice melange.",
+                "genres": ["science fiction"],
+            }
+            for item in items
+        ]
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        with transaction() as con:
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM candidates")
+
+        # 1. Zero reads
+        zero_resp = client.post(
+            "/api/check-book",
+            json={"title": "Dune", "author": "Frank Herbert"},
+        )
+        assert zero_resp.status_code == 200, zero_resp.text
+        zero_data = zero_resp.json()
+        assert zero_data["has_reads"] is False
+        assert zero_data["score"] is None
+        assert zero_data["matched_candidate_id"] is None
+        assert "personalize" in zero_data["verdict"].lower()
+
+        # 2. Single read, checking that same read (0 remaining comparison reads)
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("Dune", "Frank Herbert", 5),
+            )
+            saved_cur = con.execute(
+                "INSERT INTO candidates(title, author, status, normalized_key) VALUES(?, ?, 'saved', 'k-dm-match')",
+                ("Dune Messiah", "Frank Herbert"),
+            )
+            saved_id = int(saved_cur.lastrowid)
+
+        self_resp = client.post(
+            "/api/check-book",
+            json={"title": "Dune", "author": "Frank Herbert"},
+        )
+        assert self_resp.status_code == 200, self_resp.text
+        self_data = self_resp.json()
+        assert self_data["library_status"] == "read"
+        assert self_data["has_reads"] is False
+        assert self_data["score"] is None
+        assert "compare" in self_data["verdict"].lower()
+        assert any("no other read" in line.lower() for line in self_data["explanation"])
+
+        # 3. Checking a DIFFERENT book with 1 read produces a real score and matched_candidate_id
+        other_resp = client.post(
+            "/api/check-book",
+            json={"title": "Dune Messiah", "author": "Frank Herbert"},
+        )
+        assert other_resp.status_code == 200, other_resp.text
+        other_data = other_resp.json()
+        assert other_data["has_reads"] is True
+        assert isinstance(other_data["score"], (int, float))
+        assert other_data["matched_candidate_id"] == saved_id
+        assert other_data["candidate_id"] == saved_id
+

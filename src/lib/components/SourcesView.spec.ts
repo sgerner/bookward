@@ -277,7 +277,11 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
     expect(body).toContain('data-check-action="shortlist"');
     expect(body).toContain('data-check-action="mark-read"');
     expect(body).toContain('data-check-action="librarr"');
+    expect(body).toContain('data-check-action="view-history"');
+    expect(body).toContain("View in History");
     expect(body).toContain("Request in Librarr");
+    expect(body).toContain("48 · Mixed fit");
+    expect(body).not.toContain("48%");
   });
 
   it("renders library status badges for shelved, shortlisted, and dismissed books", () => {
@@ -294,6 +298,7 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
       const { body } = renderSourcesView({
         bookCheck: {
           candidate_id: 99,
+          matched_candidate_id: status === "saved" || status === "imported" || status === "rejected" ? 99 : null,
           candidate_status: status === "saved" || status === "imported" || status === "rejected" ? status : "checked",
           title: "Piranesi",
           author: "Susanna Clarke",
@@ -310,7 +315,45 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
       });
       expect(body).toContain(`data-library-status="${status}"`);
       expect(body).toContain(expectedLabel);
+      expect(body).toContain("72 · Good fit");
+      expect(body).not.toContain("72%");
+      if (status === "saved" || status === "imported") {
+        expect(body).toContain('data-check-action="view-shortlist"');
+        expect(body).toContain("View in Shortlist");
+      }
+      if (status === "rejected") {
+        expect(body).toContain('data-check-action="view-history"');
+        expect(body).toContain("View in History");
+      }
     }
+  });
+
+  it("omits numeric score and % on unscored checks and shows Send to Paste a list for unmatched books", () => {
+    const { body } = renderSourcesView({
+      bookCheck: {
+        candidate_id: 105,
+        matched_candidate_id: null,
+        candidate_status: "checked",
+        title: "Dune Messiah",
+        author: "Frank Herbert",
+        description: "",
+        cover_url: "",
+        genres: [],
+        score: null,
+        verdict: "Add read books to personalize",
+        explanation: ["Import or mark a few books as read to personalize match scores."],
+        has_reads: false,
+        library_status: null,
+        library_rating: null,
+      },
+    });
+
+    expect(body).toContain("Add read books to personalize");
+    expect(body).not.toContain("0%");
+    expect(body).not.toContain("0 ·");
+    expect(body).toContain('data-check-action="paste-list"');
+    expect(body).toContain("Send to Paste a list");
+    expect(body).toContain("Not in your sources yet");
   });
 });
 
@@ -387,6 +430,94 @@ describe("SourcesView OPML export scope & filtered bulk pause/resume controls", 
     expect(multi.body).toContain("Resume all shown (1)");
     expect(multi.body).toContain('name="sourceIds" value="18,17"');
     expect(multi.body).toContain('name="sourceIds" value="19"');
+  });
+
+  it("renders Browse in Discover deep links for enabled sources and default demo source, and omits them for paused sources", () => {
+    const { body } = render(SourcesView, {
+      props: {
+        data: createReaderData([sampleSource, pausedWebSource]),
+        sources: [sampleSource, pausedWebSource],
+        profile: { ...baseProfile, default_source_id: 1 },
+        formState: null,
+        activeView: "sources",
+        defaultSourceEnabled: true,
+        activeSourceCount: 2,
+        sourceEnabled: (source) => Boolean(source.enabled),
+        optimisticDefaultToggle: () => ({ commit: () => {}, rollback: () => {} }),
+        optimisticSourceToggle: () => ({ commit: () => {}, rollback: () => {} }),
+        setPending: () => () => {},
+        withPending: () => {},
+        isPending: () => false,
+        announceActionError: () => {},
+        onSourceEditSuccess: () => {},
+        onBrowseSource: () => {},
+        motionDuration: () => 0,
+        motionDelay: () => 0,
+      },
+    });
+
+    expect(body).toContain('href="/?source=17"');
+    expect(body).toContain('data-browse-source="17"');
+    expect(body).toContain('href="/?source=1"');
+    expect(body).toContain('data-browse-source="1"');
+    expect(body).toContain("Browse in Discover");
+    expect(body).not.toContain('href="/?source=19"');
+    expect(body).not.toContain('data-browse-source="19"');
+  });
+});
+
+describe("SourcesView pasted list import banners", () => {
+  it("renders a green success banner without skipped-line disclosure on clean imports", () => {
+    const { body } = renderSourcesView({
+      pastedSourceImport: {
+        id: 42,
+        name: "Sci-Fi & Classic Favorites",
+        imported: 6,
+        skipped: 0,
+        skipReasons: [],
+      },
+    });
+
+    expect(body).toContain("border-success-500 preset-tonal-success");
+    expect(body).toContain("Imported 6 books from Sci-Fi &amp; Classic Favorites.");
+    expect(body).toContain("View pasted lists");
+    expect(body).not.toContain("Skipped lines (");
+  });
+
+  it("renders a warning-tone banner with expandable skipped-line details and StatusRegion announcement on partial imports", () => {
+    const { body } = renderSourcesView({
+      pastedSourceImport: {
+        id: 42,
+        name: "Sci-Fi & Classic Favorites",
+        imported: 6,
+        skipped: 2,
+        skipReasons: [
+          {
+            line: 1,
+            text: "Summer Reading Picks",
+            reason: "Unrecognized format",
+          },
+          {
+            line: 8,
+            text: "Notes to check later",
+            reason: "Unrecognized format",
+          },
+        ],
+      },
+    });
+
+    expect(body).toContain("border-warning-500 preset-tonal-warning");
+    expect(body).toContain(
+      "Imported 6 books from Sci-Fi &amp; Classic Favorites · 2 lines skipped.",
+    );
+    expect(body).toContain("View pasted lists");
+    expect(body).toContain("<details");
+    expect(body).toContain("Skipped lines (2)");
+    expect(body).toContain("Line 1:");
+    expect(body).toContain("Summer Reading Picks");
+    expect(body).toContain("Line 8:");
+    expect(body).toContain("Notes to check later");
+    expect(body).toContain('role="status"');
   });
 });
 
