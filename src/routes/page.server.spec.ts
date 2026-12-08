@@ -10299,5 +10299,4 @@ describe("page actions", () => {
     expect(res.delta?.sourceUpserts?.map((s) => s.id)).toEqual([11, 12]);
     expect(res.delta?.sourceToggles?.map((t) => t.id)).toEqual([11, 12]);
   });
-
 });
