@@ -16,6 +16,7 @@ TYPED_FIELD_PADDED_SAMPLES: dict[str, tuple[str, int | float | bool]] = {
     "retention_enabled": ("  true  ", True),
     "evidence_rotation_enabled": ("  true  ", True),
     "source_timeout_seconds": ("  20.5  ", 20.5),
+    "source_parse_timeout_seconds": ("  45.0  ", 45.0),
     "source_max_bytes": ("  3000000  ", 3_000_000),
     "librarr_max_bytes": ("  3000000  ", 3_000_000),
     "librarr_stream_max_bytes": ("  18000000  ", 18_000_000),
@@ -65,7 +66,7 @@ def test_all_typed_and_string_settings_fields_use_defaults_when_blank_or_whitesp
     blank_value: str,
 ) -> None:
     typed_names = _typed_field_names()
-    assert len(typed_names) == 31
+    assert len(typed_names) == 32
     assert set(TYPED_FIELD_PADDED_SAMPLES) == typed_names
 
     _clean_afterword_env(monkeypatch)

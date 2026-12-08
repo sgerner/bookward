@@ -88,6 +88,7 @@ class Settings(BaseSettings):
     embedding_url: str = "http://ollama:11434"
     embedding_api_key: str = ""
     source_timeout_seconds: float = 15.0
+    source_parse_timeout_seconds: float = 30.0
     source_max_bytes: int = 2_000_000
     librarr_max_bytes: int = 2_000_000
     librarr_stream_max_bytes: int = 16_000_000

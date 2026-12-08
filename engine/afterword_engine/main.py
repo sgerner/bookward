@@ -342,6 +342,16 @@ GOODREADS_RSS_MAX_ATTEMPTS = 3
 SCHEDULER_INITIAL_DELAY_SECONDS = 5
 SCHEDULER_POLL_SECONDS = 60
 LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS = 20.0
+EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS = 5.0
+
+
+async def _shutdown_background_executors() -> None:
+    timeout = max(0.0, float(EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS))
+    await asyncio.gather(
+        ingestion.shutdown_source_parse_pool_async(timeout=timeout),
+        ingestion.shutdown_import_executor_async(timeout=timeout),
+        return_exceptions=True,
+    )
 ENRICHMENT_RETRY_POLL_SECONDS = 300
 QUALITY_RECOVERY_CHAIN_BUDGET_SECONDS = 120.0
 QUALITY_RECOVERY_CHAIN_STARTED_AT_KEY = "candidate_quality_recovery_chain_started_at"
@@ -2217,8 +2227,7 @@ async def _engine_lifespan(app):
             yield
         finally:
             shutdown_opml_resolver()
-            ingestion.shutdown_source_parse_pool(wait=True)
-            ingestion.shutdown_import_executor(wait=True)
+            await _shutdown_background_executors()
         return
     stop = asyncio.Event()
     worker = asyncio.create_task(worker_loop(handle_job, stop))
@@ -2304,8 +2313,7 @@ async def _engine_lifespan(app):
                     if exc is not None:
                         raise exc
         finally:
-            ingestion.shutdown_source_parse_pool(wait=True)
-            ingestion.shutdown_import_executor(wait=True)
+            await _shutdown_background_executors()
 
 app = FastAPI(title="Bookward Engine", version="0.1.0", lifespan=lifespan)
 
