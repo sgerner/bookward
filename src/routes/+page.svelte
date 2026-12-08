@@ -2939,6 +2939,31 @@
           )
         : [...workspaceSources, upserted];
     }
+    if (delta.sourceUpserts?.length) {
+      const upsertById = new Map<number, PageSource>();
+      for (const upserted of delta.sourceUpserts) {
+        if (!upserted.is_default) {
+          upsertById.set(upserted.id, upserted);
+        }
+      }
+      if (upsertById.size > 0) {
+        const seenIds = new Set<number>();
+        const updated = workspaceSources.map((source) => {
+          const replacement = upsertById.get(source.id);
+          if (replacement) {
+            seenIds.add(source.id);
+            return replacement;
+          }
+          return source;
+        });
+        for (const [id, replacement] of upsertById) {
+          if (!seenIds.has(id)) {
+            updated.push(replacement);
+          }
+        }
+        workspaceSources = updated;
+      }
+    }
     if (delta.sourcePatch) {
       const patch = delta.sourcePatch;
       workspaceSources = workspaceSources.map((source) =>
@@ -2951,25 +2976,29 @@
           : source,
       );
     }
-    if (delta.sourceToggle) {
-      const updatedSlices = applySourceEnabledToBookSlices(
-        {
-          serverBooks: workspaceDiscoverBooks,
-          serverShortlistBooks: workspaceShortlistBooks,
-          serverDecisions: workspaceDecisions,
-          digestReviewBooks: workspaceDigestBooks ?? [],
-          additionalDiscoverBooks,
-          additionalDecisionBooks,
-          filteredDiscoverBooks,
-          queriedDecisionBooks,
-          detachedBooks,
-        },
-        {
-          id: delta.sourceToggle.id,
-          enabled: Boolean(delta.sourceToggle.enabled),
-          isDefault: delta.sourceToggle.isDefault,
-        },
-      );
+    const toggleDeltas = [
+      ...(delta.sourceToggle ? [delta.sourceToggle] : []),
+      ...(delta.sourceToggles ?? []),
+    ];
+    if (toggleDeltas.length > 0) {
+      let updatedSlices = {
+        serverBooks: workspaceDiscoverBooks,
+        serverShortlistBooks: workspaceShortlistBooks,
+        serverDecisions: workspaceDecisions,
+        digestReviewBooks: workspaceDigestBooks ?? [],
+        additionalDiscoverBooks,
+        additionalDecisionBooks,
+        filteredDiscoverBooks,
+        queriedDecisionBooks,
+        detachedBooks,
+      };
+      for (const toggleDelta of toggleDeltas) {
+        updatedSlices = applySourceEnabledToBookSlices(updatedSlices, {
+          id: toggleDelta.id,
+          enabled: Boolean(toggleDelta.enabled),
+          isDefault: toggleDelta.isDefault,
+        });
+      }
       workspaceDiscoverBooks = updatedSlices.serverBooks;
       workspaceShortlistBooks = updatedSlices.serverShortlistBooks;
       workspaceDecisions = updatedSlices.serverDecisions;
@@ -3074,7 +3103,10 @@
       };
       catalogPollerControls?.reset();
     }
-    if (!commitOptions?.skipRefill && (delta.books?.length || delta.sourceToggle)) {
+    if (
+      !commitOptions?.skipRefill &&
+      (delta.books?.length || delta.sourceToggle || delta.sourceToggles?.length)
+    ) {
       refillDrainedActiveSlice(
         commitOptions?.focusSnapshot ?? lastCardActionFocusSnapshot,
       );
@@ -3723,14 +3755,27 @@
       },
       shouldReloadSourceToggle: (resultData) => {
         const typed = resultData as ActionResponseData | undefined;
+        const activeBooks = [
+          ...workspaceDiscoverBooks,
+          ...additionalDiscoverBooks,
+          ...filteredDiscoverBooks,
+        ];
+        if (typed?.delta?.sourceToggles?.length) {
+          return (
+            typed.reloadWorkspace === true ||
+            typed.delta.sourceToggles.some((toggle) =>
+              shouldReloadForSourceToggle({
+                reloadWorkspace: false,
+                toggle,
+                activeBooks,
+              }),
+            )
+          );
+        }
         return shouldReloadForSourceToggle({
           reloadWorkspace: typed?.reloadWorkspace,
           toggle: typed?.delta?.sourceToggle,
-          activeBooks: [
-            ...workspaceDiscoverBooks,
-            ...additionalDiscoverBooks,
-            ...filteredDiscoverBooks,
-          ],
+          activeBooks,
         });
       },
       reloadWorkspace: runCoordinatedWorkspaceRefresh,
@@ -4416,6 +4461,54 @@
         if (previous === undefined) delete next[id];
         else next[id] = previous;
         sourceEnabledOverrides = next;
+      },
+    };
+  }
+
+  function optimisticBulkSourceToggle(formData: FormData) {
+    const rawEnabled = String(formData.get("enabled") ?? "").trim().toLowerCase();
+    if (!["0", "1", "true", "false"].includes(rawEnabled)) return;
+    const nextValue = rawEnabled === "1" || rawEnabled === "true";
+    const rawIds = String(formData.get("sourceIds") ?? "")
+      .split(",")
+      .map((part) => Number(part.trim()))
+      .filter((id) => Number.isInteger(id) && id > 0);
+    const ids = [...new Set(rawIds)].filter((id) =>
+      workspaceSources.some((item) => item.id === id),
+    );
+    if (ids.length === 0) return;
+
+    const previousById = new Map<number, boolean | undefined>();
+    const updated = { ...sourceEnabledOverrides };
+    for (const id of ids) {
+      previousById.set(id, sourceEnabledOverrides[id]);
+      updated[id] = nextValue;
+    }
+    sourceEnabledOverrides = updated;
+    return {
+      commit: () => {
+        const next = { ...sourceEnabledOverrides };
+        let changed = false;
+        for (const id of ids) {
+          if (next[id] === nextValue) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        if (changed) sourceEnabledOverrides = next;
+      },
+      rollback: () => {
+        const next = { ...sourceEnabledOverrides };
+        let changed = false;
+        for (const id of ids) {
+          if (next[id] === nextValue) {
+            const previous = previousById.get(id);
+            if (previous === undefined) delete next[id];
+            else next[id] = previous;
+            changed = true;
+          }
+        }
+        if (changed) sourceEnabledOverrides = next;
       },
     };
   }
@@ -7633,6 +7726,7 @@
                 {sourceEnabled}
                 {optimisticDefaultToggle}
                 {optimisticSourceToggle}
+                {optimisticBulkSourceToggle}
                 {setPending}
                 {withPending}
                 {isPending}

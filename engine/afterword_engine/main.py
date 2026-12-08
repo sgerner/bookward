@@ -3559,6 +3559,11 @@ class SourceScheduleIn(BaseModel):
     interval_hours: int = Field(ge=SOURCE_SYNC_MIN_HOURS, le=SOURCE_SYNC_MAX_HOURS)
 
 
+class SourceBulkToggleIn(BaseModel):
+    source_ids: list[int] = Field(min_length=1, max_length=500)
+    enabled: bool
+
+
 class DigestSettingsIn(BaseModel):
     enabled: bool = False
     channels: list[Literal["discord", "email"]] = Field(default_factory=list)
@@ -11861,6 +11866,7 @@ _OPML_IMPORT_OPENAPI_EXTRA: dict[str, Any] = {
                         "filters": {"type": "string"},
                         "include_genres": {"type": "string"},
                         "exclude_genres": {"type": "string"},
+                        "override_metadata": {"type": "boolean", "default": False},
                     },
                 }
             },
@@ -11883,6 +11889,12 @@ def _export_sources_opml_response() -> Response:
     )
 
 
+def _parse_bool_flag(raw: object) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 @fenced_async
 async def _import_opml_request(
     request: Request,
@@ -11890,6 +11902,7 @@ async def _import_opml_request(
     lifecycle_query: str | None = None,
     include_genres_query: list[str] | None = None,
     exclude_genres_query: list[str] | None = None,
+    override_metadata_query: bool = False,
 ) -> dict[str, Any]:
     content_type = (request.headers.get("content-type") or "").lower()
     raw_content_length = request.headers.get("content-length")
@@ -11948,6 +11961,16 @@ async def _import_opml_request(
                     *form.getlist("excludeGenres"),
                     *(exclude_genres_query or []),
                 ]
+                raw_override_field = (
+                    form.get("override_metadata")
+                    if "override_metadata" in form
+                    else form.get("overrideMetadata")
+                )
+                override_metadata = (
+                    _parse_bool_flag(raw_override_field)
+                    if raw_override_field is not None
+                    else bool(override_metadata_query)
+                )
         except HTTPException:
             raise
         except Exception as exc:
@@ -11967,6 +11990,7 @@ async def _import_opml_request(
         raw_filters_json = None
         include_values = list(include_genres_query or [])
         exclude_values = list(exclude_genres_query or [])
+        override_metadata = bool(override_metadata_query)
 
     if raw_lifecycle not in {"permanent", "one_time"}:
         raise HTTPException(400, "Source lifecycle must be 'permanent' or 'one_time'")
@@ -11985,6 +12009,7 @@ async def _import_opml_request(
             content,
             lifecycle=lifecycle_literal,
             filters=filters,
+            override_metadata=override_metadata,
             reject_inline_nyt_key=_reject_inline_nyt_key,
             validate_url=validate_public_url,
         )
@@ -12016,12 +12041,14 @@ async def import_opml(
     lifecycle: str | None = Query(default=None),
     include_genres: list[str] | None = Query(default=None),
     exclude_genres: list[str] | None = Query(default=None),
+    override_metadata: bool = Query(default=False),
 ):
     return await _import_opml_request(
         request,
         lifecycle_query=lifecycle,
         include_genres_query=include_genres,
         exclude_genres_query=exclude_genres,
+        override_metadata_query=override_metadata,
     )
 
 
@@ -12111,6 +12138,115 @@ def toggle_default_source():
         "affected_recommended": affected_recommended,
         "purged_demo": purged_demo,
         "source": _serialize_source(updated_source) if updated_source else None,
+        "candidate_eligibility": _candidate_eligibility_patches(),
+    }
+
+
+@app.put("/api/sources/bulk-toggle")
+def bulk_toggle_sources(payload: SourceBulkToggleIn):
+    requested_ids: list[int] = []
+    seen_ids: set[int] = set()
+    for raw_id in payload.source_ids:
+        sid = int(raw_id)
+        if sid <= 0:
+            raise HTTPException(400, "Invalid source ID")
+        if sid not in seen_ids:
+            seen_ids.add(sid)
+            requested_ids.append(sid)
+    if not requested_ids:
+        raise HTTPException(400, "Select at least one custom source")
+
+    target_enabled = bool(payload.enabled)
+    placeholders = ",".join("?" for _ in requested_ids)
+    with transaction() as con:
+        fetched = con.execute(
+            f"SELECT id,url,enabled,kind,is_default,lifecycle,last_scanned_at,last_attempted_at,last_status "
+            f"FROM sources WHERE id IN ({placeholders})",
+            requested_ids,
+        ).fetchall()
+        eligible_sources = [
+            source
+            for source in fetched
+            if not source["is_default"]
+            and not _is_builtin_demo_source(source)
+            and source["kind"] not in {"builtin", "association"}
+        ]
+        if not eligible_sources:
+            raise HTTPException(400, "No eligible custom sources selected")
+
+        changed_sources = [
+            source
+            for source in eligible_sources
+            if bool(source["enabled"]) != target_enabled
+        ]
+        changed_ids = [int(source["id"]) for source in changed_sources]
+        demoted_candidates = 0
+        owned_recommended = 0
+        if changed_ids:
+            changed_marks = ",".join("?" for _ in changed_ids)
+            if not target_enabled:
+                owned_recommended = int(
+                    con.execute(
+                        f"SELECT COUNT(*) AS count FROM candidates "
+                        f"WHERE status='recommended' AND source_id IN ({changed_marks})",
+                        changed_ids,
+                    ).fetchone()["count"]
+                )
+                con.execute(
+                    f"UPDATE sources SET enabled=0 WHERE id IN ({changed_marks})",
+                    changed_ids,
+                )
+                for sid in changed_ids:
+                    recompute_candidate_sources(con, source_id=sid)
+                    demoted_candidates += demote_orphaned_recommended_candidates(
+                        con, source_id=sid
+                    )
+            else:
+                for source in changed_sources:
+                    sid = int(source["id"])
+                    reset_attempt = int(
+                        source["lifecycle"] == "one_time"
+                        and not _one_time_source_completed(source)
+                    )
+                    con.execute(
+                        "UPDATE sources SET enabled=1, "
+                        "last_attempted_at=CASE WHEN ?=1 THEN NULL ELSE last_attempted_at END "
+                        "WHERE id=?",
+                        (reset_attempt, sid),
+                    )
+                reconcile_reenabled_sources(con, changed_ids)
+            updated_rows = con.execute(
+                f"SELECT * FROM sources WHERE id IN ({changed_marks}) ORDER BY id",
+                changed_ids,
+            ).fetchall()
+        else:
+            updated_rows = []
+
+    job_id: str | None = None
+    if target_enabled and changed_sources:
+        needs_scan_ids = [
+            int(source["id"])
+            for source in changed_sources
+            if source["kind"] not in {"builtin", "association"}
+            and not _completed_one_time_snapshot(source)
+        ]
+        if needs_scan_ids:
+            for sid in needs_scan_ids:
+                _bump_source_scan_generation(sid)
+            job_id = enqueue_followup_job("sync")
+        else:
+            job_id = enqueue_followup_job("score")
+
+    return {
+        "enabled": int(target_enabled),
+        "updated_ids": changed_ids,
+        "updated_count": len(changed_ids),
+        "unchanged_count": len(eligible_sources) - len(changed_ids),
+        "job_id": job_id,
+        "demoted_candidates": demoted_candidates,
+        "affected_recommended": max(demoted_candidates, owned_recommended),
+        "purged_demo": 0,
+        "sources": [_serialize_source(source) for source in updated_rows],
         "candidate_eligibility": _candidate_eligibility_patches(),
     }
 
@@ -14753,13 +14889,20 @@ async def api_import_opml(
     lifecycle: str | None = Query(default=None),
     include_genres: list[str] | None = Query(default=None),
     exclude_genres: list[str] | None = Query(default=None),
+    override_metadata: bool = Query(default=False),
 ):
     return await import_opml(
         request,
         lifecycle=lifecycle,
         include_genres=include_genres,
         exclude_genres=exclude_genres,
+        override_metadata=override_metadata,
     )
+
+
+@api_v1.put("/sources/bulk-toggle")
+def api_bulk_toggle_sources(payload: SourceBulkToggleIn):
+    return bulk_toggle_sources(payload)
 
 
 @api_v1.put("/sources/{source_id}/toggle")

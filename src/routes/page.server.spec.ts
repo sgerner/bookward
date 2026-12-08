@@ -9735,4 +9735,135 @@ describe("page actions", () => {
     expect(isbnRes.bookCheck.library_status).toBe("read");
     expect(isbnRes.bookCheck.library_rating).toBe(5);
   });
+
+  it("forwards overrideMetadata on OPML import and omits scan notice when only paused feeds are added", async () => {
+    let capturedOverride: FormDataEntryValue | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/sources/opml") && init?.method === "POST") {
+          const form = init.body as FormData;
+          capturedOverride = form.get("override_metadata");
+          return new Response(
+            JSON.stringify({
+              imported: 2,
+              imported_paused: 2,
+              reactivated: 0,
+              duplicates: 0,
+              skipped: 0,
+              skip_reasons: [],
+              job_id: null,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ detail: "Unexpected" }), { status: 404 });
+      }),
+    );
+
+    const xml =
+      '<opml version="2.0"><body><outline xmlUrl="https://paused.example/rss.xml"/></body></opml>';
+    const form = new FormData();
+    form.set("file", new File([xml], "paused.opml", { type: "application/xml" }));
+    form.set("overrideMetadata", "1");
+
+    const res = await actions.importOpml!({
+      request: new Request("http://afterword.test", { method: "POST", body: form }),
+    } as never);
+
+    expect(capturedOverride).toBe("true");
+    expect(res).toEqual({
+      message: "Added 2 permanent sources (2 paused).",
+      reloadWorkspace: true,
+      opmlImport: {
+        imported: 2,
+        importedPaused: 2,
+        duplicates: 0,
+        skipped: 0,
+        skipReasons: [],
+      },
+    });
+  });
+
+  it("executes bulkToggleSources in one request and returns sourceUpserts, sourceToggles, and reloadWorkspace when pausing demotes recommendations", async () => {
+    let sentBody: unknown = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/sources/bulk-toggle") && init?.method === "PUT") {
+          sentBody = JSON.parse(String(init.body));
+          return new Response(
+            JSON.stringify({
+              enabled: 0,
+              updated_ids: [11, 12],
+              updated_count: 2,
+              unchanged_count: 0,
+              demoted_candidates: 3,
+              affected_recommended: 3,
+              purged_demo: 0,
+              job_id: null,
+              sources: [
+                {
+                  id: 11,
+                  name: "Feed One",
+                  url: "https://one.example/rss",
+                  enabled: 0,
+                  kind: "web",
+                  is_default: 0,
+                  is_custom: true,
+                  lifecycle: "permanent",
+                  filters: { include_genres: [], exclude_genres: [] },
+                  last_status: "error:timeout",
+                  last_scanned_at: null,
+                  last_attempted_at: null,
+                },
+                {
+                  id: 12,
+                  name: "Feed Two",
+                  url: "https://two.example/rss",
+                  enabled: 0,
+                  kind: "web",
+                  is_default: 0,
+                  is_custom: true,
+                  lifecycle: "permanent",
+                  filters: { include_genres: [], exclude_genres: [] },
+                  last_status: "error:timeout",
+                  last_scanned_at: null,
+                  last_attempted_at: null,
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ detail: "Unexpected" }), { status: 404 });
+      }),
+    );
+
+    const form = new FormData();
+    form.set("enabled", "0");
+    form.set("sourceIds", "11,12,11");
+
+    const res = (await actions.bulkToggleSources!({
+      request: new Request("http://afterword.test", { method: "POST", body: form }),
+    } as never)) as {
+      message: string;
+      reloadWorkspace?: boolean;
+      bulkSourceToggle?: { enabled: boolean; updatedCount: number };
+      delta?: {
+        sourceUpserts?: Array<{ id: number; enabled: number }>;
+        sourceToggles?: Array<{ id: number; enabled: number }>;
+      };
+    };
+
+    expect(sentBody).toEqual({ source_ids: [11, 12], enabled: false });
+    expect(res.message).toBe("Paused 2 sources.");
+    expect(res.reloadWorkspace).toBe(true);
+    expect(res.bulkSourceToggle).toEqual({ enabled: false, updatedCount: 2 });
+    expect(res.delta?.sourceUpserts?.map((s) => s.id)).toEqual([11, 12]);
+    expect(res.delta?.sourceToggles?.map((t) => t.id)).toEqual([11, 12]);
+  });
 });
+

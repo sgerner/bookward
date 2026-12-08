@@ -230,3 +230,80 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
     }
   });
 });
+
+describe("SourcesView OPML export scope & filtered bulk pause/resume controls", () => {
+  const activeWebSourceTwo: PageSource = {
+    ...sampleSource,
+    id: 18,
+    name: "Locus Forthcoming",
+    label: "Locus Forthcoming",
+    url: "https://locus.example/rss.xml",
+    enabled: 1,
+    last_status: "error:timeout",
+  };
+  const pausedWebSource: PageSource = {
+    ...sampleSource,
+    id: 19,
+    name: "Paused Weird Feed",
+    label: "Paused Weird Feed",
+    url: "https://paused.example/rss.xml",
+    enabled: 0,
+  };
+  const pastedListSource: PageSource = {
+    ...sampleSource,
+    id: 20,
+    name: "Best of 2026",
+    label: "Best of 2026",
+    url: "pasted://best-2026",
+    kind: "pasted",
+    is_custom: false,
+    lifecycle: "one_time",
+    enabled: 1,
+  };
+
+  it("discloses active and paused exportable web feed counts and omitted pasted/demo sources in the OPML panel", () => {
+    const { body } = renderSourcesView(
+      {
+        opmlImport: {
+          imported: 2,
+          importedPaused: 1,
+          duplicates: 0,
+          skipped: 0,
+          skipReasons: [],
+        },
+      },
+      [sampleSource, activeWebSourceTwo, pausedWebSource, pastedListSource],
+    );
+
+    expect(body).toContain("data-opml-export-scope");
+    expect(body).toContain(
+      "Export includes 2 active and 1 paused custom web feeds with lifecycles and genre filters.",
+    );
+    expect(body).toContain(
+      "Pasted lists (1) and the bundled demo source are omitted from OPML exports.",
+    );
+    expect(body).toContain('name="overrideMetadata"');
+    expect(body).toContain("2 added (1 paused)");
+  });
+
+  it("shows contextual bulk Pause/Resume buttons when at least two custom sources are visible and hides them for one source", () => {
+    const single = renderSourcesView(null, [sampleSource]);
+    expect(single.body).not.toContain("data-bulk-source-actions");
+    expect(single.body).not.toContain("Pause all shown");
+
+    const multi = renderSourcesView(
+      {
+        message: "Paused 2 sources.",
+        bulkSourceToggle: { enabled: false, updatedCount: 2 },
+      },
+      [sampleSource, activeWebSourceTwo, pausedWebSource],
+    );
+    expect(multi.body).toContain("data-bulk-source-actions");
+    expect(multi.body).toContain('action="?/bulkToggleSources"');
+    expect(multi.body).toContain("Pause all shown (2)");
+    expect(multi.body).toContain("Resume all shown (1)");
+    expect(multi.body).toContain('name="sourceIds" value="18,17"');
+    expect(multi.body).toContain('name="sourceIds" value="19"');
+  });
+});
+
