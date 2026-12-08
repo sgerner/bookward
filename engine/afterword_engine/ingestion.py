@@ -1929,7 +1929,7 @@ def metadata_url(value, fallback=""):
 
 SUPPORTED_IMPORT_FORMATS_ERROR = (
     "CSV or TSV must match Goodreads, The StoryGraph, BookWyrm, Calibre, "
-    "Open Library, OpenReads, or LibraryThing export format"
+    "Open Library, OpenReads, LibraryThing, Hardcover, or Fable export format"
 )
 STORYGRAPH_IDENTIFYING_HEADERS = frozenset(
     {"read status", "isbn/uid", "star rating", "last date read", "dates read"}
@@ -2012,14 +2012,46 @@ OPENREADS_IDENTIFYING_HEADERS = frozenset(
         "start_date_0",
     }
 )
-GOODREADS_IDENTIFYING_HEADERS = frozenset(
+GOODREADS_EXCLUSIVE_HEADERS = frozenset(
     {
         "exclusive shelf",
         "my rating",
         "author l-f",
-        "bookshelves",
         "bookshelves with positions",
         "additional authors",
+        "date read",
+        "date_read",
+        "book id",
+        "isbn13",
+        "average rating",
+        "number of pages",
+        "original publication year",
+        "read count",
+        "owned copies",
+        "my review",
+    }
+)
+GOODREADS_IDENTIFYING_HEADERS = GOODREADS_EXCLUSIVE_HEADERS | frozenset({"bookshelves"})
+HARDCOVER_IDENTIFYING_HEADERS = frozenset(
+    {
+        "hardcover id",
+        "hardcover_id",
+        "date finished",
+        "date_finished",
+        "date started",
+        "date_started",
+        "isbn 13",
+        "isbn 10",
+        "reading format",
+        "reading_format",
+    }
+)
+FABLE_IDENTIFYING_HEADERS = frozenset(
+    {
+        "date_finished",
+        "date_started",
+        "num_pages",
+        "date_published",
     }
 )
 CALIBRE_EXCLUSIVE_HEADERS = frozenset(
@@ -2085,6 +2117,8 @@ SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
     "librarything_tsv": frozenset(
         {"collections", "collection", "tags", "to read", "currently reading", "wishlist"}
     ),
+    "hardcover_csv": frozenset({"status", "read status", "shelf"}),
+    "fable_csv": frozenset({"bookshelves"}),
 }
 _COMPLETED_STATUS_VALUES = frozenset(
     {
@@ -2227,17 +2261,44 @@ def _detect_csv_source(fieldnames) -> str:
         return "storygraph_csv"
     if has_author_col and (headers & OPENLIBRARY_IDENTIFYING_HEADERS):
         return "openlibrary_csv"
-    if has_author_col and (
-        (headers & OPENREADS_IDENTIFYING_HEADERS)
-        or ("status" in headers and "author" in headers and not (headers & GOODREADS_IDENTIFYING_HEADERS))
+    if (
+        has_author_col
+        and not (headers & GOODREADS_EXCLUSIVE_HEADERS)
+        and (
+            (
+                "bookshelves" in headers
+                and (headers & (FABLE_IDENTIFYING_HEADERS | {"rating", "isbn", "review"}))
+            )
+            or (
+                (headers & {"num_pages", "date_published"})
+                and (headers & {"date_finished", "date_started"})
+            )
+        )
     ):
+        return "fable_csv"
+    if (
+        has_author_col
+        and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
+        and (
+            (headers & HARDCOVER_IDENTIFYING_HEADERS)
+            or ("status" in headers and ("date added" in headers or "date_added" in headers))
+        )
+    ):
+        return "hardcover_csv"
+    if has_author_col and (headers & OPENREADS_IDENTIFYING_HEADERS):
         return "openreads_csv"
     if "authors" in headers and (
-        (headers & CALIBRE_IDENTIFYING_HEADERS)
+        (headers & CALIBRE_EXCLUSIVE_HEADERS)
+        or (headers & {"pubdate", "identifiers", "formats"})
         or any(header.startswith("#") for header in headers)
+        or (
+            "rating" in headers
+            and "isbn" in headers
+            and headers <= ({"title", "authors", "id"} | CALIBRE_IDENTIFYING_HEADERS)
+        )
     ):
         return "calibre_csv"
-    if "author" in headers:
+    if "author" in headers and (headers & GOODREADS_EXCLUSIVE_HEADERS):
         return "goodreads_csv"
     raise ValueError(SUPPORTED_IMPORT_FORMATS_ERROR)
 
@@ -3301,6 +3362,59 @@ def import_csv(
                     )
                 else:
                     shelf = "skip"
+            elif source == "hardcover_csv":
+                author, additional_authors = _split_author_contributors(
+                    _first_present(row_map, "authors", "author")
+                )
+                isbn = _extract_canonical_isbn(
+                    row_map.get("isbn 13"),
+                    row_map.get("isbn_13"),
+                    row_map.get("isbn13"),
+                    row_map.get("isbn 10"),
+                    row_map.get("isbn_10"),
+                    row_map.get("isbn10"),
+                    row_map.get("isbn"),
+                )
+                rating_raw = row_map.get("rating", "")
+                read_at = _latest_read_date(
+                    row_map.get("date finished"),
+                    row_map.get("date_finished"),
+                    row_map.get("date read"),
+                    row_map.get("date_read"),
+                    row_map.get("last date read"),
+                )
+                added_at = _latest_read_date(
+                    row_map.get("date added"),
+                    row_map.get("date_added"),
+                    row_map.get("date started"),
+                    row_map.get("date_started"),
+                )
+                shelf = _classify_exclusive_shelf(
+                    _first_present(row_map, "status", "read status", "shelf")
+                )
+            elif source == "fable_csv":
+                author, additional_authors = _split_author_contributors(
+                    _first_present(row_map, "author", "authors")
+                )
+                isbn = _extract_canonical_isbn(
+                    row_map.get("isbn"),
+                    row_map.get("isbn_13"),
+                    row_map.get("isbn13"),
+                    row_map.get("isbn_10"),
+                    row_map.get("isbn10"),
+                )
+                rating_raw = row_map.get("rating", "")
+                read_at = _latest_read_date(
+                    row_map.get("date_finished"),
+                    row_map.get("date finished"),
+                )
+                added_at = _latest_read_date(
+                    row_map.get("date_started"),
+                    row_map.get("date started"),
+                    row_map.get("date_added"),
+                    row_map.get("date added"),
+                )
+                shelf = _classify_exclusive_shelf(row_map.get("bookshelves", ""))
             else:
                 author = row_map.get("author", "")[:300]
                 additional_authors = _first_present(
