@@ -49,14 +49,28 @@ function isIgnoredByDockerignore(relativePath: string, rules: string[]): boolean
 	return ignored;
 }
 
+const FROM_STAGE_REGEX = /^FROM(?:\s+--platform=(\S+))?\s+(?!--)\S+(?:\s+AS\s+(\S+))?$/i;
+
+function parseStagePlatforms(dockerfileLines: string[]): Map<string, string | null> {
+	const platforms = new Map<string, string | null>();
+	for (const line of dockerfileLines) {
+		const fromMatch = FROM_STAGE_REGEX.exec(line);
+		if (fromMatch) {
+			const stageName = fromMatch[2] ?? '';
+			platforms.set(stageName, fromMatch[1] ?? null);
+		}
+	}
+	return platforms;
+}
+
 function parseStageInstructions(dockerfileLines: string[], stageName: string): string[] {
 	const stages = new Map<string, string[]>();
 	let currentStage: string | null = null;
 
 	for (const line of dockerfileLines) {
-		const fromMatch = /^FROM\s+\S+(?:\s+AS\s+(\S+))?$/i.exec(line);
+		const fromMatch = FROM_STAGE_REGEX.exec(line);
 		if (fromMatch) {
-			currentStage = fromMatch[1] ?? '';
+			currentStage = fromMatch[2] ?? '';
 			stages.set(currentStage, []);
 			continue;
 		}
@@ -134,10 +148,12 @@ function validateEngineDockerConfig(dockerfileLines: string[]): string[] {
 
 	const stageNames: string[] = [];
 	const seenStages = new Set<string>();
+	const stagePlatforms = new Map<string, string | null>();
 	for (const line of joinedLines) {
-		const fromMatch = /^FROM\s+\S+(?:\s+AS\s+(\S+))?$/i.exec(line);
+		const fromMatch = FROM_STAGE_REGEX.exec(line);
 		if (!fromMatch) continue;
-		const stageName = fromMatch[1] ?? '';
+		const platform = fromMatch[1] ?? null;
+		const stageName = fromMatch[2] ?? '';
 		if (!stageName) {
 			errors.push('engine/Dockerfile must name every FROM stage');
 		} else if (seenStages.has(stageName)) {
@@ -146,6 +162,7 @@ function validateEngineDockerConfig(dockerfileLines: string[]): string[] {
 		if (!seenStages.has(stageName)) {
 			seenStages.add(stageName);
 			stageNames.push(stageName);
+			stagePlatforms.set(stageName, platform);
 		}
 	}
 
@@ -153,6 +170,15 @@ function validateEngineDockerConfig(dockerfileLines: string[]): string[] {
 		if (parseStageInstructions(joinedLines, requiredStage).length === 0) {
 			errors.push(`engine/Dockerfile missing ${requiredStage} stage`);
 		}
+	}
+
+	for (const hostStage of ['export', 'build']) {
+		if (seenStages.has(hostStage) && stagePlatforms.get(hostStage) !== '$BUILDPLATFORM') {
+			errors.push(`engine/Dockerfile ${hostStage} stage must set --platform=$BUILDPLATFORM`);
+		}
+	}
+	if (seenStages.has('runtime') && stagePlatforms.get('runtime') !== null) {
+		errors.push('engine/Dockerfile runtime stage must omit --platform');
 	}
 
 	let sawBuildRequirementsInstall = false;
@@ -484,10 +510,14 @@ function validateWebDockerConfig(dockerignoreRules: string[], dockerfileLines: s
 		}
 	}
 
+	const stagePlatforms = parseStagePlatforms(dockerfileLines);
 	const buildStage = parseStageInstructions(dockerfileLines, 'build');
 	if (buildStage.length === 0) {
 		errors.push('Dockerfile missing build stage');
 	} else {
+		if (stagePlatforms.get('build') !== '$BUILDPLATFORM') {
+			errors.push('Dockerfile build stage must set --platform=$BUILDPLATFORM');
+		}
 		if (buildStage.includes('COPY . .')) {
 			errors.push('build stage must not use COPY . .');
 		}
@@ -524,6 +554,9 @@ function validateWebDockerConfig(dockerignoreRules: string[], dockerfileLines: s
 	if (runtimeStage.length === 0) {
 		errors.push('Dockerfile missing runtime stage');
 	} else {
+		if (stagePlatforms.get('runtime') !== null) {
+			errors.push('Dockerfile runtime stage must omit --platform');
+		}
 		const manifestCopyIndex = runtimeStage.findIndex(
 			(line) =>
 				copyInstructionIncludesInput(line, 'package*.json') &&
@@ -806,6 +839,28 @@ describe.skipIf(!hasDockerConfig)('root Docker web build configuration', () => {
 			'HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD node -e',
 		);
 		expect(runtimeStage[healthcheckIndex]).toContain('/login?manual=1');
+	});
+
+	it('targets $BUILDPLATFORM in the build stage while omitting --platform in runtime', () => {
+		const stagePlatforms = parseStagePlatforms(dockerfileLines);
+		expect(stagePlatforms.get('build')).toBe('$BUILDPLATFORM');
+		expect(stagePlatforms.get('runtime')).toBeNull();
+
+		const buildWithoutPlatform = dockerfileLines.map((line) =>
+			/\bAS\s+build$/i.test(line) ? line.replace(/\s+--platform=\$BUILDPLATFORM\b/, '') : line,
+		);
+		expect(validateWebDockerConfig(dockerignoreRules, buildWithoutPlatform)).toContain(
+			'Dockerfile build stage must set --platform=$BUILDPLATFORM',
+		);
+
+		const runtimeWithPlatform = dockerfileLines.map((line) =>
+			/\bAS\s+runtime$/i.test(line)
+				? line.replace(/^FROM\s+/i, 'FROM --platform=$BUILDPLATFORM ')
+				: line,
+		);
+		expect(validateWebDockerConfig(dockerignoreRules, runtimeWithPlatform)).toContain(
+			'Dockerfile runtime stage must omit --platform',
+		);
 	});
 });
 
@@ -1108,6 +1163,36 @@ describe.skipIf(!hasEngineDockerConfig)('engine Docker build configuration (./en
 		);
 		expect(exportStageErrors).toContain(
 			'engine/Dockerfile export stage pip install must pass --only-binary=:all:',
+		);
+	});
+
+	it('targets $BUILDPLATFORM in export and build stages while omitting --platform in runtime', () => {
+		const stagePlatforms = parseStagePlatforms(engineDockerfileLines);
+		expect(stagePlatforms.get('export')).toBe('$BUILDPLATFORM');
+		expect(stagePlatforms.get('build')).toBe('$BUILDPLATFORM');
+		expect(stagePlatforms.get('runtime')).toBeNull();
+
+		const exportWithoutPlatform = engineDockerfileLines.map((line) =>
+			/\bAS\s+export$/i.test(line) ? line.replace(/\s+--platform=\$BUILDPLATFORM\b/, '') : line,
+		);
+		expect(validateEngineDockerConfig(exportWithoutPlatform)).toContain(
+			'engine/Dockerfile export stage must set --platform=$BUILDPLATFORM',
+		);
+
+		const buildWithoutPlatform = engineDockerfileLines.map((line) =>
+			/\bAS\s+build$/i.test(line) ? line.replace(/\s+--platform=\$BUILDPLATFORM\b/, '') : line,
+		);
+		expect(validateEngineDockerConfig(buildWithoutPlatform)).toContain(
+			'engine/Dockerfile build stage must set --platform=$BUILDPLATFORM',
+		);
+
+		const runtimeWithPlatform = engineDockerfileLines.map((line) =>
+			/\bAS\s+runtime$/i.test(line)
+				? line.replace(/^FROM\s+/i, 'FROM --platform=$BUILDPLATFORM ')
+				: line,
+		);
+		expect(validateEngineDockerConfig(runtimeWithPlatform)).toContain(
+			'engine/Dockerfile runtime stage must omit --platform',
 		);
 	});
 

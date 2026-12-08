@@ -1083,7 +1083,7 @@ def _validate_uv_pin_parity(
         return ["engine/Dockerfile must not be empty"]
 
     export_from_match = re.fullmatch(
-        r"FROM\s+ghcr\.io/astral-sh/uv:(\d+\.\d+\.\d+)-python3\.12-[^\s@]+@sha256:[0-9a-f]{64}\s+AS\s+export",
+        r"FROM\s+(?:--platform=\$BUILDPLATFORM\s+)?ghcr\.io/astral-sh/uv:(\d+\.\d+\.\d+)-python3\.12-[^\s@]+@sha256:[0-9a-f]{64}\s+AS\s+export",
         dockerfile_lines[0],
     )
     if export_from_match is None:
@@ -1422,7 +1422,7 @@ def test_dependabot_isolates_uv_docker_updates_without_registry_prefix_and_prese
 
     alt_digest = "b" * 64 if f"@sha256:{'a' * 64}" in dockerfile_raw else "a" * 64
     rebuilt_digest_dockerfile = re.sub(
-        r"(FROM\s+ghcr\.io/astral-sh/uv:\d+\.\d+\.\d+-python3\.12-[^\s@]+@sha256:)[0-9a-f]{64}",
+        r"(FROM\s+(?:--platform=\$BUILDPLATFORM\s+)?ghcr\.io/astral-sh/uv:\d+\.\d+\.\d+-python3\.12-[^\s@]+@sha256:)[0-9a-f]{64}",
         rf"\g<1>{alt_digest}",
         dockerfile_raw,
         count=1,
@@ -1439,7 +1439,7 @@ def test_dependabot_isolates_uv_docker_updates_without_registry_prefix_and_prese
     )
 
     drifted_uv_dockerfile = re.sub(
-        r"(FROM\s+ghcr\.io/astral-sh/uv:\d+\.\d+\.)(\d+)(-python3\.12-)",
+        r"(FROM\s+(?:--platform=\$BUILDPLATFORM\s+)?ghcr\.io/astral-sh/uv:\d+\.\d+\.)(\d+)(-python3\.12-)",
         lambda m: f"{m.group(1)}{int(m.group(2)) + 1}{m.group(3)}",
         dockerfile_raw,
         count=1,
