@@ -1498,7 +1498,7 @@
         </div>
       {/if}
     </div>
-    <div class="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+    <div class="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2">
       {#if sourceEnabled(source)}
         <a
           href={`/?source=${source.id}`}
@@ -1568,7 +1568,7 @@
       </h3>
       <span class="mt-0.5 block text-xs text-surface-600-400">Bundled sample</span>
     </div>
-    <div class="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+    <div class="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2">
       {#if defaultSourceEnabled && profile.default_source_id != null}
         {@const defaultSourceId = profile.default_source_id}
         <a

@@ -7251,10 +7251,7 @@
                   selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
                   label="Source"
                   srLabel="for books"
-                  bind:value={
-                    () => (effectiveDiscoverSourceId !== null ? String(effectiveDiscoverSourceId) : ""),
-                    (next) => selectDiscoverSource(next ? Number(next) : null)
-                  }
+                  bind:value={() => (effectiveDiscoverSourceId !== null ? String(effectiveDiscoverSourceId) : ""), (next) => selectDiscoverSource(next ? Number(next) : null)}
                 >
                   <option value="">All sources</option>
                   {#each discoverSources as source (source.id)}<option value={String(source.id)} selected={effectiveDiscoverSourceId === source.id}>{source.label}</option>{/each}

@@ -307,7 +307,13 @@ describe('+page.svelte interactive slice retention, refill, home reset, and stat
 							flushSync();
 						},
 						genreOptions() {
-							const select = document.querySelector('[data-view="recommendations"] select');
+							const selects = [...document.querySelectorAll('[data-view="recommendations"] select')];
+							const select = selects.find((el) => {
+								const label = el.id
+									? document.querySelector(\`label[for="\${CSS.escape(el.id)}"]\`)
+									: el.closest('label');
+								return label?.textContent?.trim().startsWith('Genre');
+							});
 							if (!select) return [];
 							return [...select.querySelectorAll('option')].map((o) => o.textContent.trim());
 						},
