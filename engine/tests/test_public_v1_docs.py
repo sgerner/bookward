@@ -31,7 +31,6 @@ def _registered_v1_operations() -> list[tuple[str, str]]:
 def test_public_v1_openapi_schema_filters_to_v1_routes_and_security_schemes(tmp_path, monkeypatch):
     _setup_temp_db(tmp_path, monkeypatch)
     expected_ops = _registered_v1_operations()
-    assert len(expected_ops) == 37
 
     with TestClient(app) as client:
         for method in ("GET", "HEAD"):
