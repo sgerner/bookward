@@ -11212,6 +11212,10 @@ async def scan_source(source):
 _PASTED_ISBN_RE = re.compile(r"\b(?:97[89][-\s]?)?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,7}[-\s]?[\dXx]\b")
 _PASTED_MD_LINK_RE = re.compile(r"\[([^\[\]]+)\]\(([^()\s]+)\)")
 _PASTED_TRAILING_YEAR_RE = re.compile(r",\s*(?:19|20)\d{2}\s*$")
+_PASTED_PAREN_SERIES_RE = re.compile(
+    r"\b(?:book|volume|vol\.|part|chapter|episode|edition|series|trilogy|quartet|duology|omnibus)\b",
+    re.IGNORECASE,
+)
 _PASTED_NON_AUTHOR_PAREN_TOKENS = frozenset(
     {
         "hardcover",
@@ -11254,6 +11258,11 @@ _PASTED_COLON_IGNORED_PREFIXES = frozenset(
         "section",
         "part",
         "chapter",
+        "book",
+        "volume",
+        "vol",
+        "vol.",
+        "series",
         "http",
         "https",
         "ftp",
@@ -11350,7 +11359,11 @@ def _parse_pasted_line_paren(line: str) -> tuple[str, str] | None:
     author = _PASTED_TRAILING_YEAR_RE.sub("", inside).strip(" .,;:")
     if len(author) < 2 or not any(ch.isalpha() for ch in author):
         return None
+    if any(ch.isdigit() for ch in author) or "#" in author:
+        return None
     if author.lower() in _PASTED_NON_AUTHOR_PAREN_TOKENS:
+        return None
+    if _PASTED_PAREN_SERIES_RE.search(author):
         return None
     return title, author
 
@@ -11367,7 +11380,17 @@ def _parse_pasted_line_colon(line: str) -> tuple[str, str] | None:
         return None
     if len(author) < 2 or len(author) > 120 or not any(ch.isalpha() for ch in author):
         return None
-    if author.lower() in _PASTED_COLON_IGNORED_PREFIXES:
+    if any(ch.isdigit() for ch in author):
+        return None
+    if any(sym in author for sym in ("?", "!", ";", "/", "[", "]", "(", ")")):
+        return None
+    words = author.split()
+    if len(words) < 2:
+        return None
+    if (
+        author.lower() in _PASTED_COLON_IGNORED_PREFIXES
+        or words[0].lower() in _PASTED_COLON_IGNORED_PREFIXES
+    ):
         return None
     if len(title) < 2:
         return None

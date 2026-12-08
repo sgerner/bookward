@@ -54,6 +54,34 @@ def test_parse_pasted_book_list_detailed_supports_extended_formats_and_skip_reas
     assert "Duplicate" in parsed["skip_reasons"][1]["reason"]
 
 
+def test_parse_pasted_book_list_rejects_colon_subtitles_and_paren_series_markers():
+    sample = "\n".join(
+        [
+            "Dune: Messiah",
+            "2001: A Space Odyssey",
+            "Book One: The Beginning",
+            "Dune (Book 1)",
+            "Dune (Book One)",
+            "Foundation (Vol. 2)",
+            "Dune (Dune #1)",
+            "Dune: Messiah by Frank Herbert",
+            "Frank Herbert: Dune",
+            "Kindred (Octavia E. Butler, 1979)",
+            "An Immense World (Ed Yong)",
+        ]
+    )
+    parsed = parse_pasted_book_list_detailed(sample)
+    assert [(i["title"], i["author"]) for i in parsed["items"]] == [
+        ("Dune: Messiah", "Frank Herbert"),
+        ("Dune", "Frank Herbert"),
+        ("Kindred", "Octavia E. Butler"),
+        ("An Immense World", "Ed Yong"),
+    ]
+    assert parsed["total_lines"] == 11
+    assert parsed["skipped"] == 7
+    assert [r["line"] for r in parsed["skip_reasons"]] == [1, 2, 3, 4, 5, 6, 7]
+
+
 def test_parse_pasted_book_list_detailed_respects_max_items_and_skip_cap(monkeypatch):
     monkeypatch.setattr(settings, "source_max_items", 2)
     sample = "\n".join(
@@ -209,7 +237,7 @@ def test_append_rename_and_filter_pasted_source(tmp_path, monkeypatch):
 
         # All 4 books (original 2 + appended 2) must remain linked to this source.
         linked = rows(
-            "SELECT c.title, c.author FROM candidates c "
+            "SELECT c.title, c.author, c.source_url FROM candidates c "
             "JOIN candidate_sources cs ON cs.candidate_id=c.id "
             "WHERE cs.source_id=? ORDER BY c.title",
             (source_id,),
@@ -220,9 +248,16 @@ def test_append_rename_and_filter_pasted_source(tmp_path, monkeypatch):
             ("Piranesi", "Susanna Clarke"),
             ("The Left Hand of Darkness", "Ursula K. Le Guin"),
         ]
+        # Appended candidates must not receive synthetic pasted:// URLs.
+        appended_urls = {
+            r["title"]: r["source_url"]
+            for r in linked
+            if r["title"] in {"Piranesi", "The Left Hand of Darkness"}
+        }
+        assert appended_urls == {"Piranesi": "", "The Left Hand of Darkness": ""}
 
         jobs = rows("SELECT kind FROM jobs")
-        assert [j["kind"] for j in jobs] == ["score"]
+        assert [j["kind"] for j in jobs] == ["candidate_quality"]
 
         # Rename pasted list without changing pasted:// URL.
         with transaction() as con:

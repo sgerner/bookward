@@ -1128,13 +1128,13 @@
                     class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
                     type="submit"
                     formaction="?/previewPasteSource"
-                    aria-disabled={isPending(`append-pasted-${source.id}`)}
-                    aria-busy={isPending(`append-pasted-${source.id}`)}
-                  ><Search size={14} /> Preview books</button>
+                    aria-disabled={isPending(`append-pasted-${source.id}`) || isPending(`append-pasted-${source.id}-preview`)}
+                    aria-busy={isPending(`append-pasted-${source.id}-preview`)}
+                  >{#if isPending(`append-pasted-${source.id}-preview`)}<RefreshCw size={14} class="animate-spin" />{:else}<Search size={14} />{/if} Preview books</button>
                   <button
                     class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
                     type="submit"
-                    aria-disabled={isPending(`append-pasted-${source.id}`)}
+                    aria-disabled={isPending(`append-pasted-${source.id}`) || isPending(`append-pasted-${source.id}-preview`)}
                     aria-busy={isPending(`append-pasted-${source.id}`)}
                   >{#if isPending(`append-pasted-${source.id}`)}<RefreshCw size={14} class="animate-spin" />{:else}<Plus size={14} />{/if} Add books</button>
                 </div>
@@ -1635,10 +1635,10 @@
                         class="btn btn-reflow min-h-11 flex-1 preset-tonal-secondary"
                         type="submit"
                         formaction="?/previewPasteSource"
-                        aria-disabled={isPending("paste-source")}
-                        aria-busy={isPending("paste-source")}
+                        aria-disabled={isPending("paste-source") || isPending("paste-source-preview")}
+                        aria-busy={isPending("paste-source-preview")}
                       >
-                        {#if isPending("paste-source")}
+                        {#if isPending("paste-source-preview")}
                           <RefreshCw size={16} class="animate-spin" />
                         {:else}
                           <Search size={16} />
@@ -1648,7 +1648,7 @@
                       <button
                         class="btn btn-reflow min-h-11 flex-1 preset-filled-primary-500"
                         type="submit"
-                        aria-disabled={isPending("paste-source")}
+                        aria-disabled={isPending("paste-source") || isPending("paste-source-preview")}
                         aria-busy={isPending("paste-source")}
                       >
                         {#if isPending("paste-source")}

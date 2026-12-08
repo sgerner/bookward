@@ -682,6 +682,8 @@ export function createPendingActionSubmit<
 		options.key === 'embeddings' && pendingKey === 'embeddings-test';
 	const isStandaloneConnectionTest = (pendingKey: string): boolean =>
 		isLlmRerankTest(pendingKey) || isEmbeddingsTest(pendingKey);
+	const isPasteSourcePreviewKey = (key: string): boolean =>
+		key === 'paste-source' || key.startsWith('append-pasted-');
 
 	return createOptimisticSubmit<TState>({
 		key: ({ action }) =>
@@ -689,7 +691,10 @@ export function createPendingActionSubmit<
 				? 'llm-rerank-test'
 				: options.key === 'embeddings' && Boolean(action?.search.includes('testEmbeddings'))
 					? 'embeddings-test'
-					: options.key,
+					: isPasteSourcePreviewKey(options.key) &&
+						  Boolean(action?.search.includes('previewPasteSource'))
+						? `${options.key}-preview`
+						: options.key,
 		isPending: options.isPending,
 		shouldCancel: ({ submitter, formElement, formData }, pendingKey) =>
 			(pendingKey !== options.key && Boolean(options.isPending?.(options.key))) ||
@@ -699,6 +704,9 @@ export function createPendingActionSubmit<
 			(options.key === 'embeddings' &&
 				pendingKey !== 'embeddings-test' &&
 				Boolean(options.isPending?.('embeddings-test'))) ||
+			(isPasteSourcePreviewKey(options.key) &&
+				pendingKey !== `${options.key}-preview` &&
+				Boolean(options.isPending?.(`${options.key}-preview`))) ||
 			Boolean(
 				options.shouldCancel?.({
 					key: options.key,

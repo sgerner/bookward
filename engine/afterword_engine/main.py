@@ -11676,7 +11676,7 @@ class PastedSourceAppendIn(BaseModel):
 
 @app.post("/api/sources/paste/preview")
 def preview_pasted_source(payload: PastedSourcePreviewIn):
-    parsed = parse_pasted_book_list_detailed(payload.text, source_url="pasted://preview")
+    parsed = parse_pasted_book_list_detailed(payload.text, source_url="")
     preview_items = [
         {
             "title": item["title"],
@@ -11737,7 +11737,7 @@ def append_pasted_source_endpoint(source_id: int, payload: PastedSourceAppendIn)
         raise HTTPException(404, "Source not found")
     if source["kind"] != "pasted":
         raise HTTPException(400, "Only pasted lists support appending books")
-    parsed = parse_pasted_book_list_detailed(payload.text, source_url=str(source["url"] or ""))
+    parsed = parse_pasted_book_list_detailed(payload.text, source_url="")
     items = parsed["items"]
     if not items:
         raise HTTPException(
@@ -11745,7 +11745,7 @@ def append_pasted_source_endpoint(source_id: int, payload: PastedSourceAppendIn)
             "No books found in the pasted text. Try one book per line (for example: Title by Author).",
         )
     result = append_pasted_source(dict(source), items)
-    job_id = enqueue_followup_job("score") if result["added"] > 0 else None
+    job_id = enqueue_followup_job("candidate_quality") if result["added"] > 0 else None
     updated = row("SELECT * FROM sources WHERE id=?", (source_id,))
     return {
         "id": source_id,
