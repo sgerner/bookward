@@ -174,6 +174,7 @@ export const actions: Actions = {
 		const hasDisplayNameField = form.has('display_name');
 		const display_name = String(form.get('display_name') || '').trim();
 		const password = String(form.get('password') || '');
+		const confirm_password = String(form.get('confirm_password') || '');
 		const values: Record<string, string> = hasDisplayNameField
 			? { username: cleanUsername, display_name }
 			: { username: cleanUsername };
@@ -193,11 +194,19 @@ export const actions: Actions = {
 		} else if (password.length < 12 || password.length > 1024) {
 			fieldErrors.password = 'Use a password between 12 and 1024 characters.';
 		}
+		if (!confirm_password) {
+			fieldErrors.confirm_password = 'Confirm your password.';
+		} else if (password && confirm_password !== password) {
+			fieldErrors.confirm_password = 'Passwords do not match.';
+		}
 		if (Object.keys(fieldErrors).length > 0) {
 			const summary =
 				!cleanUsername && !password && !fieldErrors.display_name
 					? 'Enter a username and password.'
-					: (fieldErrors.username ?? fieldErrors.display_name ?? fieldErrors.password!);
+					: (fieldErrors.username ??
+						fieldErrors.display_name ??
+						fieldErrors.password ??
+						fieldErrors.confirm_password!);
 			return formFail(400, 'setup', summary, fieldErrors, values);
 		}
 		const clientIp = currentClientIp() ?? resolveClientAddress(event);

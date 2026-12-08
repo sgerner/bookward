@@ -155,6 +155,31 @@ describe('authentication boundary', () => {
 		expect(response.headers.get('permissions-policy')).toBe('camera=(), geolocation=(), microphone=()');
 	});
 
+	it('allows public v1 API docs and OpenAPI routes without a browser session and applies security headers', async () => {
+		for (const docPath of [
+			'/api/v1/docs',
+			'/api/v1/openapi.json',
+			'/api/v1/docs/assets/swagger-ui-bundle.js',
+			'/api/v1/docs/assets/swagger-ui.css'
+		]) {
+			expect(isPublicApiPath(docPath)).toBe(true);
+			const resolve = vi.fn().mockResolvedValue(
+				new Response('ok', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } })
+			);
+			const response = await handle({
+				event: eventFor(new Request(`http://afterword.test${docPath}`)),
+				resolve
+			} as never);
+
+			expect(resolve).toHaveBeenCalledTimes(1);
+			expect(response.status).toBe(200);
+			expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+			expect(response.headers.get('x-frame-options')).toBe('DENY');
+			expect(response.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
+			expect(response.headers.get('permissions-policy')).toBe('camera=(), geolocation=(), microphone=()');
+		}
+	});
+
 	it('denies private API routes without a browser session', async () => {
 		const request = new Request('http://afterword.test/api/telemetry');
 		const response = await handle({
@@ -2940,5 +2965,39 @@ describe('authentication boundary', () => {
 				}
 			}
 		});
+	});
+
+	it('allows unauthenticated access to /setup-password/[token] with no-store and no-referrer headers while enforcing CSRF on POST', async () => {
+		const getResponse = await handle({
+			event: eventFor(new Request('https://books.test/setup-password/test-token-123')),
+			resolve: async () => new Response('setup page', { status: 200 })
+		});
+		expect(getResponse.status).toBe(200);
+		expect(getResponse.headers.get('cache-control')).toBe('no-store');
+		expect(getResponse.headers.get('referrer-policy')).toBe('no-referrer');
+
+		const crossOriginPost = await handle({
+			event: eventFor(
+				new Request('https://books.test/setup-password/test-token-123', {
+					method: 'POST',
+					headers: { origin: 'https://evil.example' }
+				})
+			),
+			resolve: async () => new Response('should not reach', { status: 200 })
+		});
+		expect(crossOriginPost.status).toBe(403);
+
+		const sameOriginPost = await handle({
+			event: eventFor(
+				new Request('https://books.test/setup-password/test-token-123', {
+					method: 'POST',
+					headers: { origin: 'https://books.test' }
+				})
+			),
+			resolve: async () => new Response('ok', { status: 200 })
+		});
+		expect(sameOriginPost.status).toBe(200);
+		expect(sameOriginPost.headers.get('cache-control')).toBe('no-store');
+		expect(sameOriginPost.headers.get('referrer-policy')).toBe('no-referrer');
 	});
 });

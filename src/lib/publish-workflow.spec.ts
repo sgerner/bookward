@@ -97,7 +97,7 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
     errors.push("top-level permissions must be { contents: read }");
   }
 
-  for (const requiredJob of ["release-ref", "checks", "publish"]) {
+  for (const requiredJob of ["release-ref", "checks", "publish", "attest"]) {
     if (!workflow.jobs.has(requiredJob)) {
       errors.push(`publish.yml must define the ${requiredJob} job`);
     }
@@ -136,6 +136,23 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
         })
       ) {
         errors.push("publish job permissions must be { contents: read, packages: write }");
+      }
+    } else if (jobId === "attest") {
+      if (grantsPackagesWrite(job.permissions)) {
+        errors.push(
+          `packages: write permission must be restricted to the publish job (found on ${jobId})`,
+        );
+      }
+      if (
+        !isExactPermissionScopes(job.permissions, {
+          "id-token": "write",
+          attestations: "write",
+          packages: "read",
+        })
+      ) {
+        errors.push(
+          "attest job permissions must be { id-token: write, attestations: write, packages: read }",
+        );
       }
     } else {
       if (grantsPackagesWrite(job.permissions)) {
@@ -198,12 +215,82 @@ function validatePublishWorkflowPolicy(workflowSource: string): string[] {
     errors.push("checks job must invoke ./.github/workflows/ci.yml");
   }
 
+  const attestJob = workflow.jobs.get("attest");
+  if (attestJob) {
+    if (attestJob.uses !== undefined) {
+      errors.push("attest job must run attestation steps directly");
+    }
+    if (attestJob.runsOn !== "ubuntu-latest") {
+      errors.push("attest job must set runs-on: ubuntu-latest");
+    }
+    if (!attestJob.needs || attestJob.needs.length !== 1 || attestJob.needs[0] !== "publish") {
+      errors.push("attest job must set needs: publish");
+    }
+    for (const step of attestJob.steps) {
+      if (step.uses?.startsWith("actions/checkout@")) {
+        errors.push("attest job must not run actions/checkout");
+      }
+      if (step.run !== undefined) {
+        errors.push("attest job must not define shell run steps");
+      }
+    }
+
+    const attestSteps = attestJob.steps.filter((step) =>
+      step.uses?.startsWith("actions/attest-build-provenance@"),
+    );
+    if (attestJob.steps.length !== 2 || attestSteps.length !== 2) {
+      errors.push("attest job must define exactly 2 actions/attest-build-provenance steps");
+    }
+    for (const step of attestSteps) {
+      if ("push-to-registry" in step.with) {
+        errors.push(`attest step "${step.name ?? step.uses}" must leave push-to-registry unset`);
+      }
+    }
+
+    const expectedAttestTargets = [
+      {
+        label: "bookward",
+        subjectName: "ghcr.io/${{ needs.publish.outputs.owner }}/bookward",
+        subjectDigest: "${{ needs.publish.outputs.web_digest }}",
+      },
+      {
+        label: "bookward-engine",
+        subjectName: "ghcr.io/${{ needs.publish.outputs.owner }}/bookward-engine",
+        subjectDigest: "${{ needs.publish.outputs.engine_digest }}",
+      },
+    ] as const;
+
+    for (const target of expectedAttestTargets) {
+      const matchingStep = attestSteps.find(
+        (step) => step.with["subject-name"] === target.subjectName,
+      );
+      if (!matchingStep) {
+        errors.push(`attest job must attest subject-name ${target.subjectName}`);
+      } else if (matchingStep.with["subject-digest"] !== target.subjectDigest) {
+        errors.push(
+          `attest step for ${target.label} must set subject-digest to ${target.subjectDigest}`,
+        );
+      }
+    }
+  }
+
   const publishJob = workflow.jobs.get("publish");
   if (!publishJob) {
     return errors;
   }
   if (publishJob.uses !== undefined) {
     errors.push("publish job must run image build and promotion steps directly");
+  }
+
+  const expectedPublishOutputs: Record<string, string> = {
+    owner: "${{ steps.release.outputs.owner }}",
+    web_digest: "${{ steps.web-build.outputs.digest }}",
+    engine_digest: "${{ steps.engine-build.outputs.digest }}",
+  };
+  for (const [outputKey, expectedExpr] of Object.entries(expectedPublishOutputs)) {
+    if (publishJob.outputs?.[outputKey] !== expectedExpr) {
+      errors.push(`publish job outputs.${outputKey} must be ${expectedExpr}`);
+    }
   }
 
   const steps = publishJob.steps;
@@ -643,6 +730,27 @@ describe("GHCR publish workflow digest-before-tag guardrails", () => {
       kind: "map",
       scopes: { contents: "read", packages: "write" },
     });
+    expect(publishJob?.outputs).toEqual({
+      owner: "${{ steps.release.outputs.owner }}",
+      web_digest: "${{ steps.web-build.outputs.digest }}",
+      engine_digest: "${{ steps.engine-build.outputs.digest }}",
+    });
+
+    const attestJob = workflow.jobs.get("attest");
+    expect(attestJob?.needs).toEqual(["publish"]);
+    expect(attestJob?.runsOn).toBe("ubuntu-latest");
+    expect(attestJob?.timeoutMinutes).toBe("10");
+    expect(attestJob?.permissions).toEqual({
+      kind: "map",
+      scopes: { "id-token": "write", attestations: "write", packages: "read" },
+    });
+    expect(attestJob?.steps).toHaveLength(2);
+    for (const step of attestJob?.steps ?? []) {
+      expect(step.uses).toMatch(PINNED_EXTERNAL_ACTION_RE);
+      expect(step.uses?.startsWith("actions/attest-build-provenance@")).toBe(true);
+      expect(step.with["push-to-registry"]).toBeUndefined();
+      expect(step.run).toBeUndefined();
+    }
 
     const externalActionSteps = (publishJob?.steps ?? []).filter(
       (step) => step.uses !== undefined && !step.uses.startsWith("./"),
@@ -1129,6 +1237,108 @@ describe("GHCR publish workflow digest-before-tag guardrails", () => {
     );
     expect(validatePublishWorkflowPolicy(regressedPublishContentsWrite)).toContain(
       "publish job permissions must be { contents: read, packages: write }",
+    );
+  });
+
+  it("rejects regressed attest job fixtures with missing job, broadened scopes, unpinned actions, or wrong wiring", () => {
+    const publishSource = readRepoFile("../../.github/workflows/publish.yml");
+
+    const regressedMissingAttestJob = publishSource.replace(/\n  attest:[\s\S]*$/, "\n");
+    expect(validatePublishWorkflowPolicy(regressedMissingAttestJob)).toContain(
+      "publish.yml must define the attest job",
+    );
+
+    const regressedMissingWebDigestOutput = publishSource.replace(
+      "      web_digest: ${{ steps.web-build.outputs.digest }}\n",
+      "",
+    );
+    expect(validatePublishWorkflowPolicy(regressedMissingWebDigestOutput)).toContain(
+      "publish job outputs.web_digest must be ${{ steps.web-build.outputs.digest }}",
+    );
+
+    const regressedWrongAttestNeeds = publishSource.replace(
+      "  attest:\n    name: Attest GHCR images\n    needs: publish",
+      "  attest:\n    name: Attest GHCR images\n    needs: checks",
+    );
+    expect(validatePublishWorkflowPolicy(regressedWrongAttestNeeds)).toContain(
+      "attest job must set needs: publish",
+    );
+
+    const regressedMissingAttestTimeout = publishSource.replace("    timeout-minutes: 10\n", "");
+    expect(validatePublishWorkflowPolicy(regressedMissingAttestTimeout)).toContain(
+      "attest job must set a positive integer timeout-minutes up to 60",
+    );
+
+    const regressedAttestPackagesWrite = publishSource.replace(
+      "      id-token: write\n      attestations: write\n      packages: read",
+      "      id-token: write\n      attestations: write\n      packages: write",
+    );
+    const attestPackagesWriteErrors = validatePublishWorkflowPolicy(regressedAttestPackagesWrite);
+    expect(attestPackagesWriteErrors).toContain(
+      "packages: write permission must be restricted to the publish job (found on attest)",
+    );
+    expect(attestPackagesWriteErrors).toContain(
+      "attest job permissions must be { id-token: write, attestations: write, packages: read }",
+    );
+
+    const regressedAttestContentsWrite = publishSource.replace(
+      "      id-token: write\n      attestations: write\n      packages: read",
+      "      id-token: write\n      attestations: write\n      packages: read\n      contents: write",
+    );
+    expect(validatePublishWorkflowPolicy(regressedAttestContentsWrite)).toContain(
+      "attest job permissions must be { id-token: write, attestations: write, packages: read }",
+    );
+
+    const regressedUnpinnedAttestAction = publishSource.replace(
+      /actions\/attest-build-provenance@[0-9a-f]{40}/,
+      "actions/attest-build-provenance@v4",
+    );
+    expect(validatePublishWorkflowPolicy(regressedUnpinnedAttestAction)).toContain(
+      'external action "actions/attest-build-provenance@v4" in attest must be pinned to a full 40-char commit SHA',
+    );
+
+    const regressedSwappedDigest = publishSource.replace(
+      "          subject-digest: ${{ needs.publish.outputs.engine_digest }}",
+      "          subject-digest: ${{ needs.publish.outputs.web_digest }}",
+    );
+    expect(validatePublishWorkflowPolicy(regressedSwappedDigest)).toContain(
+      "attest step for bookward-engine must set subject-digest to ${{ needs.publish.outputs.engine_digest }}",
+    );
+
+    const regressedWrongSubjectName = publishSource.replace(
+      "          subject-name: ghcr.io/${{ needs.publish.outputs.owner }}/bookward\n",
+      "          subject-name: ghcr.io/${{ github.repository_owner }}/bookward\n",
+    );
+    expect(validatePublishWorkflowPolicy(regressedWrongSubjectName)).toContain(
+      "attest job must attest subject-name ghcr.io/${{ needs.publish.outputs.owner }}/bookward",
+    );
+
+    const regressedPushToRegistry = publishSource.replace(
+      "          subject-digest: ${{ needs.publish.outputs.web_digest }}\n",
+      "          subject-digest: ${{ needs.publish.outputs.web_digest }}\n          push-to-registry: true\n",
+    );
+    expect(validatePublishWorkflowPolicy(regressedPushToRegistry)).toContain(
+      'attest step "Attest Bookward image" must leave push-to-registry unset',
+    );
+
+    const regressedAttestCheckout = publishSource.replace(
+      "    steps:\n      - name: Attest Bookward image",
+      "    steps:\n      - name: Check out source\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n\n      - name: Attest Bookward image",
+    );
+    const attestCheckoutErrors = validatePublishWorkflowPolicy(regressedAttestCheckout);
+    expect(attestCheckoutErrors).toContain("attest job must not run actions/checkout");
+    expect(attestCheckoutErrors).toContain(
+      "attest job must define exactly 2 actions/attest-build-provenance steps",
+    );
+
+    const regressedAttestRunStep = publishSource.replace(
+      "    steps:\n      - name: Attest Bookward image",
+      '    steps:\n      - name: Debug\n        run: echo "${{ needs.publish.outputs.owner }}"\n\n      - name: Attest Bookward image',
+    );
+    const attestRunErrors = validatePublishWorkflowPolicy(regressedAttestRunStep);
+    expect(attestRunErrors).toContain("attest job must not define shell run steps");
+    expect(attestRunErrors).toContain(
+      'attest step "Debug" run script must not interpolate ${{ ... }} expressions directly',
     );
   });
 });

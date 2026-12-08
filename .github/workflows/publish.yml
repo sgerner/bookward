@@ -47,6 +47,10 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      owner: ${{ steps.release.outputs.owner }}
+      web_digest: ${{ steps.web-build.outputs.digest }}
+      engine_digest: ${{ steps.engine-build.outputs.digest }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -205,3 +209,25 @@ jobs:
 
           docker buildx imagetools create "${web_tag_args[@]}" "${web_repo}@${WEB_DIGEST}"
           docker buildx imagetools create "${engine_tag_args[@]}" "${engine_repo}@${ENGINE_DIGEST}"
+
+  attest:
+    name: Attest GHCR images
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+      packages: read
+    steps:
+      - name: Attest Bookward image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ needs.publish.outputs.owner }}/bookward
+          subject-digest: ${{ needs.publish.outputs.web_digest }}
+
+      - name: Attest engine image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ needs.publish.outputs.owner }}/bookward-engine
+          subject-digest: ${{ needs.publish.outputs.engine_digest }}

@@ -71,6 +71,9 @@ LOGGER = logging.getLogger(__name__)
 SESSION_IDLE_HOURS = 24
 SESSION_RENEWAL_INTERVAL = timedelta(minutes=1)
 SESSION_ABSOLUTE_DAYS = 7
+SETUP_LINK_TTL = timedelta(hours=24)
+SETUP_TOKEN_MAX_LENGTH = 256
+SETUP_LINK_RATE_LIMIT_KEY = "oidc:setup_link"
 ENROLLMENT_VERIFICATION_MINUTES = 10
 LOGIN_FAILURE_LIMIT = 10
 LOGIN_LOCKOUT_WINDOW = timedelta(minutes=15)
@@ -127,6 +130,15 @@ class LoginRateLimitError(PermissionError):
     def __init__(self, retry_after_seconds: int):
         self.retry_after_seconds = max(1, int(retry_after_seconds))
         super().__init__(format_lockout_message(self.retry_after_seconds))
+
+
+class SetupTokenError(ValueError):
+    """Raised when a password setup or reset link is invalid, expired, used, or revoked."""
+
+    def __init__(self, code: Literal["invalid", "expired", "used", "revoked"], message: str):
+        self.code = code
+        self.status_code = 404 if code == "invalid" else 410
+        super().__init__(message)
 
 AUTH_SCHEMA = """
 CREATE TABLE IF NOT EXISTS auth_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -213,6 +225,17 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_profile_api_tokens
     ON api_tokens(profile_id, revoked_at, created_at DESC);
+CREATE TABLE IF NOT EXISTS password_setup_tokens (
+    token_hash TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    purpose TEXT NOT NULL CHECK(purpose IN ('invite','reset')),
+    expires_at TEXT NOT NULL,
+    used_at TEXT,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_password_setup_tokens_account
+    ON password_setup_tokens(account_id, used_at, revoked_at, expires_at);
 """
 
 
@@ -886,54 +909,91 @@ async def create_first_admin_async(
 
 
 def _precheck_create_account(
-    username: str, password: str, display_name: str = "", role: str = "user"
+    username: str, password: str | None, display_name: str = "", role: str = "user"
 ) -> tuple[str, str]:
     if role not in {"user", "admin"}:
         raise ValueError("Choose a valid account role.")
     clean = validate_username(username)
-    _validate_password_length(password)
+    if password is not None:
+        _validate_password_length(password)
     normalized = normalize_username(clean)
     with auth_connect() as con:
         if con.execute(
             "SELECT 1 FROM accounts WHERE normalized_username=?", (normalized,)
         ).fetchone():
             raise sqlite3.IntegrityError("UNIQUE constraint failed: accounts.normalized_username")
-    display = (display_name.strip() or clean)[:160]
+    display = (validate_display_name(display_name) or clean)[:160]
     return clean, display
 
 
-def _commit_create_account(clean: str, display: str, role: str, password_hash: str):
+def _hash_setup_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _commit_create_account(clean: str, display: str, role: str, password_hash: str | None):
     account_id = uuid.uuid4().hex
     profile_id = uuid.uuid4().hex
+    setup_link: dict | None = None
     with auth_connect() as con:
         con.execute("BEGIN IMMEDIATE")
         con.execute(
             "INSERT INTO profiles(id,display_name) VALUES(?,?)", (profile_id, display)
         )
+        must_change = 1 if password_hash is not None else 0
         con.execute(
             "INSERT INTO accounts(id,profile_id,username,normalized_username,display_name,role,password_hash,must_change_password) "
-            "VALUES(?,?,?,?,?,?,?,1)",
-            (account_id, profile_id, clean, normalize_username(clean), display, role, password_hash),
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (account_id, profile_id, clean, normalize_username(clean), display, role, password_hash, must_change),
         )
-    return account_by_id(account_id)
+        if password_hash is None:
+            now_dt = utc_now()
+            expires_at = iso(now_dt + SETUP_LINK_TTL)
+            raw_token = secrets.token_urlsafe(32)
+            con.execute(
+                "INSERT INTO password_setup_tokens(token_hash,account_id,purpose,expires_at,created_at) "
+                "VALUES(?,?,?,?,?)",
+                (_hash_setup_token(raw_token), account_id, "invite", expires_at, iso(now_dt)),
+            )
+            setup_link = {
+                "token": raw_token,
+                "expires_at": expires_at,
+                "purpose": "invite",
+            }
+    account = account_by_id(account_id)
+    if account is not None and setup_link is not None:
+        account["setup_link"] = setup_link
+    return account
 
 
-def create_account(username: str, password: str, display_name: str = "", role: str = "user"):
+def create_account(
+    username: str,
+    password: str | None = None,
+    display_name: str = "",
+    role: str = "user",
+):
     if role not in {"user", "admin"}:
         raise ValueError("Choose a valid account role.")
+    if password is None:
+        clean, display = _precheck_create_account(username, None, display_name, role)
+        return _commit_create_account(clean, display, role, None)
     clean, password_hash = validate_credentials(username, password)
-    display = (display_name.strip() or clean)[:160]
+    display = (validate_display_name(display_name) or clean)[:160]
     return _commit_create_account(clean, display, role, password_hash)
 
 
 async def create_account_async(
     username: str,
-    password: str,
+    password: str | None = None,
     display_name: str = "",
     role: str = "user",
     *,
     is_disconnected: DisconnectChecker | None = None,
 ):
+    if password is None:
+        clean, display = await asyncio.to_thread(
+            _precheck_create_account, username, None, display_name, role
+        )
+        return await asyncio.to_thread(_commit_create_account, clean, display, role, None)
     if validate_credentials is not _DEFAULT_VALIDATE_CREDENTIALS:
         if role not in {"user", "admin"}:
             raise ValueError("Choose a valid account role.")
@@ -943,7 +1003,7 @@ async def create_account_async(
             password,
             is_disconnected=is_disconnected,
         )
-        display = (display_name.strip() or clean)[:160]
+        display = (validate_display_name(display_name) or clean)[:160]
     else:
         clean, display = await asyncio.to_thread(
             _precheck_create_account, username, password, display_name, role
@@ -1072,6 +1132,11 @@ def _commit_account_password(
                 )
             con.execute(
                 "UPDATE auth_sessions SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL",
+                (now_iso, account_id),
+            )
+            con.execute(
+                "UPDATE password_setup_tokens SET revoked_at=? "
+                "WHERE account_id=? AND used_at IS NULL AND revoked_at IS NULL",
                 (now_iso, account_id),
             )
             for norm_username in cleared_usernames:
@@ -1531,6 +1596,22 @@ def accounts_list():
             "ORDER BY COALESCE(julianday(attempted_at), 0.0) DESC,id DESC",
             (cutoff_index_lower, cutoff),
         ).fetchall()
+        setup_token_rows = con.execute(
+            "SELECT account_id,purpose,expires_at,created_at FROM password_setup_tokens "
+            "WHERE used_at IS NULL AND revoked_at IS NULL "
+            "ORDER BY COALESCE(julianday(created_at), 0.0) DESC,rowid DESC"
+        ).fetchall()
+    pending_setup_by_account: dict[str, dict] = {}
+    for token_row in setup_token_rows:
+        acct_id = str(token_row["account_id"])
+        if acct_id in pending_setup_by_account:
+            continue
+        if _session_timestamp_active(token_row["expires_at"], now_dt):
+            pending_setup_by_account[acct_id] = {
+                "purpose": str(token_row["purpose"]),
+                "expires_at": str(token_row["expires_at"]),
+                "created_at": str(token_row["created_at"]),
+            }
     remote_buckets_by_user: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     session_buckets_by_user: dict[str, dict[str, list[tuple[str, str]]]] = defaultdict(
         lambda: defaultdict(list)
@@ -1575,6 +1656,7 @@ def accounts_list():
         item["lockout_retry_after_seconds"] = max_retry_after
         item["has_restore_journal"] = _safe_has_restore_journal(str(item["profile_id"]))
         item["has_recovery_hold"] = _safe_has_recovery_hold(str(item["profile_id"]))
+        item["pending_setup_link"] = pending_setup_by_account.get(str(item["id"]))
         result.append(item)
     return result
 
@@ -2138,6 +2220,353 @@ def revoke_session(raw: str | None):
                 "UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,?) WHERE token_hash=?",
                 (now_iso, digest),
             )
+
+
+def _is_valid_setup_token_format(raw_token: str | None) -> bool:
+    return bool(
+        raw_token
+        and 16 <= len(raw_token) <= SETUP_TOKEN_MAX_LENGTH
+        and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_token)
+    )
+
+
+def _check_setup_link_rate_limit(
+    con,
+    remote_address: str,
+    now_dt: datetime,
+    now_iso: str,
+):
+    bucket_specs, stored_remote, stored_session = _rate_limit_bucket_specs(
+        remote_address, "login", remote_address
+    )
+    cutoff = iso(now_dt - LOGIN_LOCKOUT_WINDOW)
+    prune_expired_login_attempts(con, now_dt, retention=LOGIN_ATTEMPT_RETENTION)
+    prune_expired_lockout_notices(con, now_iso)
+    rows_by_bucket, locked_info = _inspect_rate_limit_buckets(
+        con, SETUP_LINK_RATE_LIMIT_KEY, bucket_specs, cutoff, now_dt, now_iso
+    )
+    if locked_info is not None:
+        retry_after, _ = locked_info
+        con.commit()
+        raise LoginRateLimitError(retry_after)
+    return rows_by_bucket, bucket_specs, stored_remote, stored_session
+
+
+def _record_setup_link_failure(
+    con,
+    rows_by_bucket: dict[str, list],
+    bucket_specs: list[tuple[Literal["remote_address", "session_bucket"], str]],
+    stored_remote: str,
+    stored_session: str | None,
+    now_dt: datetime,
+    now_iso: str,
+) -> None:
+    con.execute(
+        "INSERT INTO login_attempts(normalized_username,remote_address,session_bucket,succeeded,attempted_at) "
+        "VALUES(?,?,?,0,?)",
+        (SETUP_LINK_RATE_LIMIT_KEY, stored_remote, stored_session, now_iso),
+    )
+    cap_login_attempts(
+        con,
+        LOGIN_ATTEMPTS_MAX_ROWS,
+        now_dt=now_dt,
+        lockout_window=LOGIN_LOCKOUT_WINDOW,
+    )
+    for _, bucket_key in bucket_specs:
+        recent_rows = rows_by_bucket[bucket_key]
+        if len(recent_rows) + 1 >= LOGIN_FAILURE_LIMIT:
+            tenth_raw = (
+                recent_rows[LOGIN_FAILURE_LIMIT - 2]["attempted_at"]
+                if LOGIN_FAILURE_LIMIT >= 2 and len(recent_rows) >= LOGIN_FAILURE_LIMIT - 1
+                else now_iso
+            )
+            _, unlock_iso = _retry_after_from_attempt(tenth_raw, now_dt)
+            con.execute(
+                "INSERT INTO auth_meta(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (_lockout_notice_key(SETUP_LINK_RATE_LIMIT_KEY, bucket_key), unlock_iso),
+            )
+
+
+def _classify_setup_token_row(row, now_dt: datetime) -> tuple[Literal["invalid", "expired", "used", "revoked"], str] | None:
+    if row is None:
+        return ("invalid", "This setup link is invalid or no longer exists.")
+    if row["used_at"] is not None:
+        return ("used", "This setup link has already been used.")
+    if row["revoked_at"] is not None:
+        return ("revoked", "This setup link was revoked by an administrator.")
+    if not _session_timestamp_active(row["expires_at"], now_dt):
+        return ("expired", "This setup link has expired. Ask an administrator for a new link.")
+    from .database import is_profile_tombstoned
+
+    if (
+        row["account_status"] != "active"
+        or row["profile_status"] != "active"
+        or is_profile_tombstoned(str(row["profile_id"]))
+    ):
+        return ("invalid", "This setup link is no longer valid.")
+    return None
+
+
+def issue_password_setup_link(
+    account_id: str,
+    *,
+    purpose: Literal["invite", "reset"] = "reset",
+) -> dict:
+    if purpose not in {"invite", "reset"}:
+        raise ValueError("Invalid setup link purpose.")
+    now_dt = utc_now()
+    now_iso = iso(now_dt)
+    expires_at = iso(now_dt + SETUP_LINK_TTL)
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = _hash_setup_token(raw_token)
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            current = con.execute(
+                "SELECT id,profile_id,username,has_local_username,display_name,status "
+                "FROM accounts WHERE id=?",
+                (account_id,),
+            ).fetchone()
+            if not current or current["status"] != "active":
+                raise LookupError("Account not found.")
+            if not _row_has_local_username(current):
+                raise ValueError(
+                    "SSO-only accounts must choose a local username before a password link can be created."
+                )
+            con.execute(
+                "UPDATE password_setup_tokens SET revoked_at=? "
+                "WHERE account_id=? AND used_at IS NULL AND revoked_at IS NULL",
+                (now_iso, account_id),
+            )
+            if purpose == "reset":
+                con.execute(
+                    "UPDATE accounts SET auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
+                    "WHERE id=? AND status='active'",
+                    (account_id,),
+                )
+                con.execute(
+                    "UPDATE auth_sessions SET revoked_at=? "
+                    "WHERE account_id=? AND revoked_at IS NULL",
+                    (now_iso, account_id),
+                )
+            con.execute(
+                "INSERT INTO password_setup_tokens(token_hash,account_id,purpose,expires_at,created_at) "
+                "VALUES(?,?,?,?,?)",
+                (token_hash, account_id, purpose, expires_at, now_iso),
+            )
+            con.commit()
+        except Exception:
+            if con.in_transaction:
+                con.rollback()
+            raise
+    invalidate_auth_caches(account_id=account_id)
+    LOGGER.info(
+        "audit action=issue_setup_link account_id=%s purpose=%s",
+        _sanitize_log_field(account_id),
+        _sanitize_log_field(purpose),
+    )
+    return {
+        "account_id": str(current["id"]),
+        "username": str(current["username"]),
+        "display_name": str(current["display_name"]),
+        "purpose": purpose,
+        "token": raw_token,
+        "expires_at": expires_at,
+    }
+
+
+def revoke_password_setup_links(account_id: str) -> dict:
+    now_iso = iso(utc_now())
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            current = con.execute(
+                "SELECT id FROM accounts WHERE id=?",
+                (account_id,),
+            ).fetchone()
+            if not current:
+                raise LookupError("Account not found.")
+            revoked_count = int(
+                con.execute(
+                    "UPDATE password_setup_tokens SET revoked_at=? "
+                    "WHERE account_id=? AND used_at IS NULL AND revoked_at IS NULL",
+                    (now_iso, account_id),
+                ).rowcount
+            )
+            con.commit()
+        except Exception:
+            if con.in_transaction:
+                con.rollback()
+            raise
+    LOGGER.info(
+        "audit action=revoke_setup_link account_id=%s revoked_count=%d",
+        _sanitize_log_field(account_id),
+        revoked_count,
+    )
+    return {"account_id": account_id, "revoked": True, "revoked_count": revoked_count}
+
+
+def inspect_password_setup_token(raw_token: str, remote_address: str = "") -> dict:
+    now_dt = utc_now()
+    now_iso = iso(now_dt)
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        rows_by_bucket, bucket_specs, stored_remote, stored_session = _check_setup_link_rate_limit(
+            con, remote_address, now_dt, now_iso
+        )
+        if not _is_valid_setup_token_format(raw_token):
+            _record_setup_link_failure(
+                con, rows_by_bucket, bucket_specs, stored_remote, stored_session, now_dt, now_iso
+            )
+            con.commit()
+            raise SetupTokenError("invalid", "This setup link is invalid or no longer exists.")
+        digest = _hash_setup_token(raw_token)
+        row = con.execute(
+            "SELECT t.token_hash,t.account_id,t.purpose,t.expires_at,t.used_at,t.revoked_at,"
+            "a.profile_id,a.username,a.display_name,a.status AS account_status,"
+            "p.status AS profile_status "
+            "FROM password_setup_tokens t "
+            "JOIN accounts a ON a.id=t.account_id "
+            "JOIN profiles p ON p.id=a.profile_id "
+            "WHERE t.token_hash=?",
+            (digest,),
+        ).fetchone()
+        problem = _classify_setup_token_row(row, now_dt)
+        if problem is not None:
+            _record_setup_link_failure(
+                con, rows_by_bucket, bucket_specs, stored_remote, stored_session, now_dt, now_iso
+            )
+            con.commit()
+            raise SetupTokenError(problem[0], problem[1])
+        con.commit()
+        return {
+            "valid": True,
+            "username": str(row["username"]),
+            "display_name": str(row["display_name"]),
+            "purpose": str(row["purpose"]),
+            "expires_at": str(row["expires_at"]),
+        }
+
+
+def _commit_setup_token_redemption(
+    raw_token: str,
+    password_hash: str,
+    remote_address: str = "",
+) -> dict:
+    now_dt = utc_now()
+    now_iso = iso(now_dt)
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        rows_by_bucket, bucket_specs, stored_remote, stored_session = _check_setup_link_rate_limit(
+            con, remote_address, now_dt, now_iso
+        )
+        if not _is_valid_setup_token_format(raw_token):
+            _record_setup_link_failure(
+                con, rows_by_bucket, bucket_specs, stored_remote, stored_session, now_dt, now_iso
+            )
+            con.commit()
+            raise SetupTokenError("invalid", "This setup link is invalid or no longer exists.")
+        digest = _hash_setup_token(raw_token)
+        row = con.execute(
+            "SELECT t.token_hash,t.account_id,t.purpose,t.expires_at,t.used_at,t.revoked_at,"
+            "a.profile_id,a.username,a.normalized_username,a.display_name,a.status AS account_status,"
+            "p.status AS profile_status "
+            "FROM password_setup_tokens t "
+            "JOIN accounts a ON a.id=t.account_id "
+            "JOIN profiles p ON p.id=a.profile_id "
+            "WHERE t.token_hash=?",
+            (digest,),
+        ).fetchone()
+        problem = _classify_setup_token_row(row, now_dt)
+        if problem is not None:
+            _record_setup_link_failure(
+                con, rows_by_bucket, bucket_specs, stored_remote, stored_session, now_dt, now_iso
+            )
+            con.commit()
+            raise SetupTokenError(problem[0], problem[1])
+        consumed = con.execute(
+            "UPDATE password_setup_tokens SET used_at=? "
+            "WHERE token_hash=? AND used_at IS NULL AND revoked_at IS NULL",
+            (now_iso, digest),
+        ).rowcount
+        if consumed != 1:
+            _record_setup_link_failure(
+                con, rows_by_bucket, bucket_specs, stored_remote, stored_session, now_dt, now_iso
+            )
+            con.commit()
+            raise SetupTokenError("used", "This setup link has already been used.")
+        account_id = str(row["account_id"])
+        con.execute(
+            "UPDATE password_setup_tokens SET revoked_at=? "
+            "WHERE account_id=? AND token_hash<>? AND used_at IS NULL AND revoked_at IS NULL",
+            (now_iso, account_id, digest),
+        )
+        con.execute(
+            "UPDATE accounts SET password_hash=?,must_change_password=0,auth_version=auth_version+1,"
+            "updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='active'",
+            (password_hash, account_id),
+        )
+        con.execute(
+            "UPDATE auth_sessions SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL",
+            (now_iso, account_id),
+        )
+        norm_username = str(row["normalized_username"])
+        con.execute(
+            "DELETE FROM login_attempts WHERE normalized_username=? AND succeeded=0",
+            (norm_username,),
+        )
+        _clear_account_lockout_notices(con, norm_username, password_change_only=False)
+        con.execute(
+            "INSERT INTO login_attempts(normalized_username,remote_address,session_bucket,succeeded,attempted_at) "
+            "VALUES(?,?,?,1,?)",
+            (SETUP_LINK_RATE_LIMIT_KEY, stored_remote, stored_session, now_iso),
+        )
+        cap_login_attempts(
+            con,
+            LOGIN_ATTEMPTS_MAX_ROWS,
+            now_dt=now_dt,
+            lockout_window=LOGIN_LOCKOUT_WINDOW,
+        )
+        updated = con.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
+        con.commit()
+    invalidate_auth_caches(account_id=account_id)
+    LOGGER.info(
+        "audit action=redeem_setup_link account_id=%s purpose=%s",
+        _sanitize_log_field(account_id),
+        _sanitize_log_field(str(row["purpose"])),
+    )
+    return _account(updated)
+
+
+def redeem_password_setup_token(
+    raw_token: str,
+    password: str,
+    remote_address: str = "",
+) -> dict:
+    _validate_password_length(password)
+    inspect_password_setup_token(raw_token, remote_address=remote_address)
+    password_hash = _hash_password_sync(password)
+    return _commit_setup_token_redemption(raw_token, password_hash, remote_address=remote_address)
+
+
+async def redeem_password_setup_token_async(
+    raw_token: str,
+    password: str,
+    remote_address: str = "",
+    *,
+    is_disconnected: DisconnectChecker | None = None,
+) -> dict:
+    _validate_password_length(password)
+    await asyncio.to_thread(inspect_password_setup_token, raw_token, remote_address)
+    password_hash = await _run_password_hasher(
+        _hash_password_sync,
+        password,
+        is_disconnected=is_disconnected,
+    )
+    return await asyncio.to_thread(
+        _commit_setup_token_redemption, raw_token, password_hash, remote_address
+    )
 
 
 def set_account_status(account_id: str, status: str):

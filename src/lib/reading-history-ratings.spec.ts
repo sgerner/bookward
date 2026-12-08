@@ -17,6 +17,13 @@ import {
   type FocusDocumentLike,
   type FocusableElementLike,
 } from "./reading-history-ratings";
+import {
+  getOrCreateReadingHistoryCacheEntry,
+  markCachedReadingHistoryDate,
+  markCachedReadingHistoryRating,
+  markCachedReadingHistorySource,
+  subscribeCachedReadingHistoryItems,
+} from "./components/reader/shared-rating-session";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -986,5 +993,138 @@ describe("reading history rating focus handling", () => {
       false,
     );
     expect(commitHarness.filterSelect.focus).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("reading history controller & cache unchanged notifications", () => {
+  it("skips state emissions in rating controller reconcileServerHistory when no entries are removed", async () => {
+    const firstPut = deferred<number | null>();
+    const secondPut = deferred<number | null>();
+    let call = 0;
+    const onStateChange = vi.fn();
+
+    const controller = createReadingHistoryRatingController({
+      saveRating: vi.fn(() => {
+        call += 1;
+        return call === 1 ? firstPut.promise : secondPut.promise;
+      }),
+      onStateChange,
+      doc: null,
+    });
+
+    const initialState = controller.getState();
+    controller.reconcileServerHistory();
+    expect(onStateChange).not.toHaveBeenCalled();
+    expect(controller.getState().overrides).toBe(initialState.overrides);
+    expect(controller.getState().committed).toBe(initialState.committed);
+
+    const p1 = controller.update({ id: 10, title: "Book 10", rating: 3 }, 5);
+    const p2 = controller.update({ id: 20, title: "Book 20", rating: 2 }, 4);
+
+    onStateChange.mockClear();
+    const pendingState = controller.getState();
+    controller.reconcileServerHistory();
+    expect(onStateChange).not.toHaveBeenCalled();
+    expect(controller.getState().overrides).toBe(pendingState.overrides);
+
+    firstPut.resolve(5);
+    await p1;
+    onStateChange.mockClear();
+    controller.reconcileServerHistory();
+    expect(onStateChange).toHaveBeenCalledTimes(1);
+    expect(controller.getState().overrides).toEqual({ 20: 4 });
+    expect(controller.getState().committed).toEqual({ 20: 2 });
+
+    onStateChange.mockClear();
+    controller.reconcileServerHistory();
+    expect(onStateChange).not.toHaveBeenCalled();
+
+    secondPut.resolve(4);
+    await p2;
+    onStateChange.mockClear();
+    controller.reconcileServerHistory();
+    expect(onStateChange).toHaveBeenCalledTimes(1);
+    expect(controller.getState().overrides).toEqual({});
+    expect(controller.getState().committed).toEqual({});
+
+    onStateChange.mockClear();
+    controller.reconcileServerHistory();
+    expect(onStateChange).not.toHaveBeenCalled();
+  });
+
+  it("skips cache clones and subscriber notifications for empty or unchanged reading-history cache updates", () => {
+    const cacheKey = {};
+    const listener = vi.fn();
+    const unsubscribe = subscribeCachedReadingHistoryItems(cacheKey, listener);
+    expect(listener).toHaveBeenCalledTimes(1);
+    listener.mockClear();
+
+    // Empty cache emits nothing.
+    markCachedReadingHistoryRating(cacheKey, 10, 5);
+    markCachedReadingHistorySource(cacheKey, 10, "manual");
+    markCachedReadingHistoryDate(cacheKey, 10, { read_at: "2026-10-01", source: "manual" });
+    expect(listener).not.toHaveBeenCalled();
+
+    const entry = getOrCreateReadingHistoryCacheEntry(cacheKey);
+    const initialItems = [
+      {
+        id: 10,
+        title: "Piranesi",
+        author: "Susanna Clarke",
+        rating: 4 as number | null,
+        read_at: "2026-08-01" as string | null,
+        source: "goodreads_csv",
+        created_at: "2026-08-01 00:00:00",
+        rank_score: null,
+        algorithm_score: null,
+        algorithm_explanation: [],
+        metadata_confidence: null,
+      },
+    ];
+    entry.items = initialItems;
+
+    // Absent IDs and identical values emit nothing and keep the items array reference.
+    markCachedReadingHistoryRating(cacheKey, 999, 5);
+    markCachedReadingHistoryRating(cacheKey, 10, 4);
+    markCachedReadingHistorySource(cacheKey, 999, "manual");
+    markCachedReadingHistorySource(cacheKey, 10, "goodreads_csv");
+    markCachedReadingHistoryDate(cacheKey, 999, { read_at: "2026-09-01" });
+    markCachedReadingHistoryDate(cacheKey, 10, { read_at: "2026-08-01" });
+    markCachedReadingHistoryDate(cacheKey, 10, {
+      read_at: "2026-08-01",
+      source: "goodreads_csv",
+    });
+    expect(listener).not.toHaveBeenCalled();
+    expect(entry.items).toBe(initialItems);
+
+    // Real updates propagate and notify once per change.
+    markCachedReadingHistoryRating(cacheKey, 10, 5);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(entry.items[0].rating).toBe(5);
+
+    markCachedReadingHistorySource(cacheKey, 10, "manual");
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(entry.items[0].source).toBe("manual");
+
+    markCachedReadingHistoryDate(cacheKey, 10, {
+      read_at: "2026-09-15",
+      source: "manual_history",
+    });
+    expect(listener).toHaveBeenCalledTimes(3);
+    expect(entry.items[0]).toMatchObject({
+      read_at: "2026-09-15",
+      source: "manual_history",
+    });
+
+    // Repeating the newly applied values emits nothing.
+    markCachedReadingHistoryRating(cacheKey, 10, 5);
+    markCachedReadingHistorySource(cacheKey, 10, "manual_history");
+    markCachedReadingHistoryDate(cacheKey, 10, {
+      read_at: "2026-09-15",
+      source: "manual_history",
+    });
+    expect(listener).toHaveBeenCalledTimes(3);
+
+    unsubscribe();
   });
 });

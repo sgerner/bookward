@@ -2181,24 +2181,44 @@ def scrub_account_from_auth_backups(
                     staged = None
                     scrubbed += 1
             except Exception as exc:
-                LOGGER.warning(
-                    "Removing unreadable identity-registry snapshot %s during account erasure",
-                    snapshot_path.name,
-                )
-                try:
-                    snapshot_path.unlink(missing_ok=True)
-                    _remove_sidecars(snapshot_path)
-                except OSError as unlink_exc:
-                    LOGGER.exception(
-                        "Could not remove damaged identity-registry snapshot %s",
+                is_confirmed_corrupt = _is_sqlite_corruption_error(
+                    exc
+                ) and _is_auth_snapshot_corrupt_readonly(snapshot_path)
+                if is_confirmed_corrupt:
+                    if auth_recovery_hold_active():
+                        LOGGER.warning(
+                            "Deferring removal of corrupt identity-registry snapshot %s while recovery hold is active",
+                            snapshot_path.name,
+                        )
+                        if deferred_error is None:
+                            deferred_error = BackupError(
+                                "Recovery hold is active; corrupt snapshot removal is deferred."
+                            )
+                    else:
+                        LOGGER.warning(
+                            "Removing unreadable identity-registry snapshot %s during account erasure",
+                            snapshot_path.name,
+                        )
+                        try:
+                            snapshot_path.unlink(missing_ok=True)
+                            _remove_sidecars(snapshot_path)
+                        except OSError as unlink_exc:
+                            LOGGER.exception(
+                                "Could not remove damaged identity-registry snapshot %s",
+                                snapshot_path.name,
+                            )
+                            if deferred_error is None:
+                                deferred_error = unlink_exc
+                        else:
+                            if snapshot_path.exists() and deferred_error is None:
+                                deferred_error = exc
+                else:
+                    LOGGER.warning(
+                        "Deferring scrub of identity-registry snapshot %s after retryable error: %s",
                         snapshot_path.name,
+                        _safe_scrub_error_reason(exc),
                     )
                     if deferred_error is None:
-                        deferred_error = unlink_exc
-                else:
-                    # Only fail the scrub if snapshot_path still exists (e.g. a
-                    # transient copy/chmod/replace error where unlink was mocked or blocked).
-                    if snapshot_path.exists() and deferred_error is None:
                         deferred_error = exc
             finally:
                 if con is not None:
@@ -2219,7 +2239,10 @@ def scrub_account_from_auth_backups(
             except OSError:
                 pass
         if deferred_error is not None:
-            raise BackupError("Could not scrub all identity-registry snapshots.") from deferred_error
+            reason = _safe_scrub_error_reason(deferred_error)
+            raise BackupError(
+                f"Could not scrub all identity-registry snapshots: {reason}"
+            ) from deferred_error
         return scrubbed
 
 
@@ -3633,6 +3656,117 @@ def _is_sqlite_lock_error(exc: sqlite3.Error) -> bool:
         return True
     lowered = str(exc).casefold()
     return "locked" in lowered or "busy" in lowered
+
+
+_SQLITE_TRANSIENT_PRIMARY_CODES = frozenset(
+    {
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+        sqlite3.SQLITE_FULL,
+        sqlite3.SQLITE_IOERR,
+        sqlite3.SQLITE_PERM,
+        sqlite3.SQLITE_READONLY,
+        sqlite3.SQLITE_NOMEM,
+        sqlite3.SQLITE_CANTOPEN,
+    }
+)
+
+_SQLITE_CORRUPTION_PRIMARY_CODES = frozenset(
+    {
+        sqlite3.SQLITE_CORRUPT,
+        sqlite3.SQLITE_NOTADB,
+    }
+)
+
+_SQLITE_CORRUPTION_MESSAGES = (
+    "database disk image is malformed",
+    "file is not a database",
+    "file is encrypted or is not a database",
+    "malformed database schema",
+)
+
+_INTEGRITY_CORRUPTION_BACKUP_ERRORS = frozenset(
+    {
+        "Scrubbed identity-registry snapshot failed integrity check.",
+        "That identity-registry snapshot is damaged.",
+    }
+)
+
+
+def _is_sqlite_corruption_error(exc: Exception) -> bool:
+    if isinstance(exc, sqlite3.Error):
+        code = getattr(exc, "sqlite_errorcode", None)
+        if isinstance(code, int):
+            primary = code & 0xFF
+            if primary in _SQLITE_CORRUPTION_PRIMARY_CODES:
+                return True
+            if primary in _SQLITE_TRANSIENT_PRIMARY_CODES:
+                return False
+        lowered = str(exc).casefold()
+        return any(marker in lowered for marker in _SQLITE_CORRUPTION_MESSAGES)
+    if isinstance(exc, BackupError):
+        return str(exc) in _INTEGRITY_CORRUPTION_BACKUP_ERRORS
+    return False
+
+
+def _is_auth_snapshot_corrupt_readonly(snapshot_path: Path) -> bool:
+    """Re-check the original snapshot read-only before classifying it as corrupt."""
+    con = None
+    try:
+        con = sqlite3.connect(
+            snapshot_path.resolve().as_uri() + "?mode=ro",
+            uri=True,
+            timeout=30,
+        )
+        con.execute("PRAGMA busy_timeout=5000")
+        integrity = con.execute("PRAGMA integrity_check").fetchone()
+        if (
+            not integrity
+            or integrity[0] != "ok"
+            or con.execute("PRAGMA foreign_key_check").fetchone()
+        ):
+            return True
+        return False
+    except sqlite3.Error as exc:
+        return _is_sqlite_corruption_error(exc)
+    except OSError:
+        return False
+    finally:
+        if con is not None:
+            con.close()
+
+
+def _safe_scrub_error_reason(exc: Exception) -> str:
+    """Return a path-free, actionable error reason for deferred scrub telemetry."""
+    if isinstance(exc, OSError):
+        if exc.strerror:
+            return safe_error_message(exc.strerror, limit=160)
+        if exc.errno is not None:
+            try:
+                return safe_error_message(os.strerror(exc.errno), limit=160)
+            except (ValueError, OverflowError):
+                pass
+        message = safe_error_message(exc, limit=160)
+        if "/" not in message and "\\" not in message:
+            return message
+        return "filesystem error"
+    if isinstance(exc, sqlite3.Error):
+        message = safe_error_message(exc, limit=160)
+        if "/" not in message and "\\" not in message:
+            return message
+        code = getattr(exc, "sqlite_errorcode", None)
+        if isinstance(code, int):
+            primary = code & 0xFF
+            if primary in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                return "database is locked"
+            if primary == sqlite3.SQLITE_FULL:
+                return "database or disk is full"
+            if primary == sqlite3.SQLITE_IOERR:
+                return "disk I/O error"
+        return "database error"
+    if isinstance(exc, BackupError):
+        return safe_error_message(exc, limit=160)
+    return type(exc).__name__
 
 
 def _is_lock_backup_error(exc: BackupError) -> bool:

@@ -1,5 +1,6 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
+import errno
 import logging
 from pathlib import Path
 import sqlite3
@@ -1350,6 +1351,302 @@ def test_auth_backup_scrub_failure_records_pending_marker_and_retries_cleanly(
         assert erased_hash_bytes not in raw
         assert b"survivorscrub" in raw
         assert survivor["id"].encode("utf-8") in raw
+
+
+def test_auth_backup_scrub_enospc_in_copyfile_preserves_snapshot_and_recovers_on_retry(
+    identity_store, monkeypatch
+):
+    survivor = profiles.create_account(
+        "survivorenospc", _fake_cred("survivor-enospc"), "Survivor Enospc"
+    )
+    erased = profiles.create_account(
+        "erasedenospc", _fake_cred("erased-enospc"), "Erased Enospc"
+    )
+    with profile_scope(erased["profile_id"]):
+        initialize(seed_demo=False)
+
+    pre_snapshot = backups.create_auth_backup()
+    auth_dir = backups.auth_backup_directory()
+    pre_snapshot_path = auth_dir / f"{pre_snapshot['id']}.sqlite3"
+    assert b"erasedenospc" in pre_snapshot_path.read_bytes()
+
+    real_copyfile = backups.shutil.copyfile
+
+    def fail_enospc(src, dst, *args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device", str(dst))
+
+    monkeypatch.setattr(backups.shutil, "copyfile", fail_enospc)
+    summary = profiles.delete_account(erased["id"], actor_account_id=identity_store["id"])
+    assert summary["deleted"] is True
+
+    assert pre_snapshot_path.is_file()
+    assert list(auth_dir.glob("*.tmp")) == []
+    assert backups.has_pending_auth_backup_scrubs() is True
+    assert database.read_tombstone_marker(erased["profile_id"])["scrub_pending"] is True
+
+    status_after_fail = backups.identity_backup_status()
+    assert status_after_fail["last_error"] is not None
+    assert "No space left on device" in status_after_fail["last_error"]
+    assert str(auth_dir) not in status_after_fail["last_error"]
+
+    monkeypatch.setattr(backups.shutil, "copyfile", real_copyfile)
+    retried = backups.retry_pending_auth_backup_scrubs()
+    assert retried == 1
+    assert backups.has_pending_auth_backup_scrubs() is False
+    assert database.read_tombstone_marker(erased["profile_id"])["scrub_pending"] is False
+    assert backups.identity_backup_status()["last_error"] is None
+    assert pre_snapshot_path.is_file()
+    raw = pre_snapshot_path.read_bytes()
+    assert b"erasedenospc" not in raw
+    assert b"survivorenospc" in raw
+    assert survivor["id"].encode("utf-8") in raw
+
+
+@pytest.mark.parametrize(
+    ("error_factory", "expected_snippet"),
+    [
+        (
+            lambda target: PermissionError(
+                errno.EACCES, "Permission denied", str(target)
+            ),
+            "Permission denied",
+        ),
+        (
+            lambda _target: backups.BackupError(
+                "The backup file permissions do not allow required access."
+            ),
+            "permissions do not allow required access",
+        ),
+    ],
+)
+def test_auth_backup_scrub_eacces_in_chmod_preserves_snapshot_and_recovers_on_retry(
+    identity_store, monkeypatch, error_factory, expected_snippet
+):
+    survivor = profiles.create_account(
+        "survivoreacces", _fake_cred("survivor-eacces"), "Survivor Eacces"
+    )
+    erased = profiles.create_account(
+        "erasedeacces", _fake_cred("erased-eacces"), "Erased Eacces"
+    )
+    with profile_scope(erased["profile_id"]):
+        initialize(seed_demo=False)
+
+    pre_snapshot = backups.create_auth_backup()
+    auth_dir = backups.auth_backup_directory()
+    pre_snapshot_path = auth_dir / f"{pre_snapshot['id']}.sqlite3"
+    assert b"erasedeacces" in pre_snapshot_path.read_bytes()
+
+    real_chmod = backups._chmod_private_file
+
+    def fail_chmod(target, *, require_write=False):
+        if target.parent == auth_dir and target.suffix == ".tmp":
+            raise error_factory(target)
+        return real_chmod(target, require_write=require_write)
+
+    monkeypatch.setattr(backups, "_chmod_private_file", fail_chmod)
+    summary = profiles.delete_account(erased["id"], actor_account_id=identity_store["id"])
+    assert summary["deleted"] is True
+
+    assert pre_snapshot_path.is_file()
+    assert list(auth_dir.glob("*.tmp")) == []
+    assert backups.has_pending_auth_backup_scrubs() is True
+    assert database.read_tombstone_marker(erased["profile_id"])["scrub_pending"] is True
+
+    status_after_fail = backups.identity_backup_status()
+    assert status_after_fail["last_error"] is not None
+    assert expected_snippet in status_after_fail["last_error"]
+    assert str(auth_dir) not in status_after_fail["last_error"]
+
+    monkeypatch.setattr(backups, "_chmod_private_file", real_chmod)
+    retried = backups.retry_pending_auth_backup_scrubs()
+    assert retried == 1
+    assert backups.has_pending_auth_backup_scrubs() is False
+    assert database.read_tombstone_marker(erased["profile_id"])["scrub_pending"] is False
+    assert backups.identity_backup_status()["last_error"] is None
+    assert pre_snapshot_path.is_file()
+    raw = pre_snapshot_path.read_bytes()
+    assert b"erasedeacces" not in raw
+    assert b"survivoreacces" in raw
+    assert survivor["id"].encode("utf-8") in raw
+
+
+@pytest.mark.parametrize(
+    ("sqlite_code", "sqlite_msg"),
+    [
+        (sqlite3.SQLITE_BUSY, "database is locked"),
+        (sqlite3.SQLITE_FULL, "database or disk is full"),
+    ],
+)
+def test_auth_backup_scrub_sqlite_transient_vacuum_errors_preserve_snapshot_and_recover(
+    identity_store, monkeypatch, sqlite_code, sqlite_msg
+):
+    survivor = profiles.create_account(
+        "survivorvac", _fake_cred("survivor-vac"), "Survivor Vac"
+    )
+    erased = profiles.create_account(
+        "erasedvac", _fake_cred("erased-vac"), "Erased Vac"
+    )
+    with profile_scope(erased["profile_id"]):
+        initialize(seed_demo=False)
+
+    pre_snapshot = backups.create_auth_backup()
+    auth_dir = backups.auth_backup_directory()
+    pre_snapshot_path = auth_dir / f"{pre_snapshot['id']}.sqlite3"
+    assert b"erasedvac" in pre_snapshot_path.read_bytes()
+
+    real_connect = backups.sqlite3.connect
+
+    class _FailingVacuumConnection:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql, *args, **kwargs):
+            if str(sql).strip().upper() == "VACUUM":
+                err = sqlite3.OperationalError(sqlite_msg)
+                err.sqlite_errorcode = sqlite_code
+                raise err
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def connect_with_vacuum_fault(database_target, *args, **kwargs):
+        con = real_connect(database_target, *args, **kwargs)
+        if kwargs.get("isolation_level", "DEFERRED") is None and str(
+            database_target
+        ).endswith(".tmp"):
+            return _FailingVacuumConnection(con)
+        return con
+
+    monkeypatch.setattr(backups.sqlite3, "connect", connect_with_vacuum_fault)
+    summary = profiles.delete_account(erased["id"], actor_account_id=identity_store["id"])
+    assert summary["deleted"] is True
+
+    assert pre_snapshot_path.is_file()
+    assert list(auth_dir.glob("*.tmp")) == []
+    assert backups.has_pending_auth_backup_scrubs() is True
+    assert database.read_tombstone_marker(erased["profile_id"])["scrub_pending"] is True
+
+    status_after_fail = backups.identity_backup_status()
+    assert status_after_fail["last_error"] is not None
+    assert sqlite_msg in status_after_fail["last_error"]
+
+    monkeypatch.setattr(backups.sqlite3, "connect", real_connect)
+    retried = backups.retry_pending_auth_backup_scrubs()
+    assert retried == 1
+    assert backups.has_pending_auth_backup_scrubs() is False
+    assert database.read_tombstone_marker(erased["profile_id"])["scrub_pending"] is False
+    assert backups.identity_backup_status()["last_error"] is None
+    assert pre_snapshot_path.is_file()
+    raw = pre_snapshot_path.read_bytes()
+    assert b"erasedvac" not in raw
+    assert b"survivorvac" in raw
+    assert survivor["id"].encode("utf-8") in raw
+
+
+def test_auth_backup_scrub_staged_copy_corruption_rechecks_original_and_preserves_healthy_snapshot(
+    identity_store, monkeypatch
+):
+    survivor = profiles.create_account(
+        "survivorstage", _fake_cred("survivor-stage"), "Survivor Stage"
+    )
+    erased = profiles.create_account(
+        "erasedstage", _fake_cred("erased-stage"), "Erased Stage"
+    )
+    with profile_scope(erased["profile_id"]):
+        initialize(seed_demo=False)
+
+    pre_snapshot = backups.create_auth_backup()
+    auth_dir = backups.auth_backup_directory()
+    pre_snapshot_path = auth_dir / f"{pre_snapshot['id']}.sqlite3"
+    assert b"erasedstage" in pre_snapshot_path.read_bytes()
+
+    real_copyfile = backups.shutil.copyfile
+
+    def corrupt_staged_copy(src, dst, *args, **kwargs):
+        Path(dst).write_bytes(b"corrupted staged copy bytes")
+        return dst
+
+    monkeypatch.setattr(backups.shutil, "copyfile", corrupt_staged_copy)
+    summary = profiles.delete_account(erased["id"], actor_account_id=identity_store["id"])
+    assert summary["deleted"] is True
+
+    # Original snapshot is healthy so read-only re-check must preserve it.
+    assert pre_snapshot_path.is_file()
+    assert list(auth_dir.glob("*.tmp")) == []
+    assert backups.has_pending_auth_backup_scrubs() is True
+    assert backups.identity_backup_status()["last_error"] is not None
+
+    monkeypatch.setattr(backups.shutil, "copyfile", real_copyfile)
+    retried = backups.retry_pending_auth_backup_scrubs()
+    assert retried == 1
+    assert backups.has_pending_auth_backup_scrubs() is False
+    assert backups.identity_backup_status()["last_error"] is None
+    raw = pre_snapshot_path.read_bytes()
+    assert b"erasedstage" not in raw
+    assert b"survivorstage" in raw
+    assert survivor["id"].encode("utf-8") in raw
+
+
+def test_auth_backup_scrub_corrupt_snapshot_respects_recovery_hold_and_scrubs_healthy_siblings(
+    identity_store,
+):
+    survivor = profiles.create_account(
+        "survivorhold", _fake_cred("survivor-hold"), "Survivor Hold"
+    )
+    erased = profiles.create_account(
+        "erasedhold", _fake_cred("erased-hold"), "Erased Hold"
+    )
+    with profile_scope(erased["profile_id"]):
+        initialize(seed_demo=False)
+
+    pre_snapshot = backups.create_auth_backup()
+    auth_dir = backups.auth_backup_directory()
+    healthy_path = auth_dir / f"{pre_snapshot['id']}.sqlite3"
+    corrupt_path = auth_dir / "bookward-auth-20260101T000000Z-deadbeef.sqlite3"
+    corrupt_path.write_bytes(b"not a valid sqlite database")
+    assert b"erasedhold" in healthy_path.read_bytes()
+
+    with profiles.auth_connect() as con:
+        con.execute(
+            "INSERT INTO auth_meta(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (backups.AUTH_BACKUP_HOLD_KEY, "2026-01-01T00:00:00Z"),
+        )
+        con.commit()
+    assert backups.auth_recovery_hold_active() is True
+
+    summary = profiles.delete_account(erased["id"], actor_account_id=identity_store["id"])
+    assert summary["deleted"] is True
+
+    # Under active recovery hold, corrupt snapshot is preserved and scrub is deferred,
+    # while healthy sibling snapshots are still scrubbed.
+    assert corrupt_path.is_file()
+    assert healthy_path.is_file()
+    assert list(auth_dir.glob("*.tmp")) == []
+    healthy_raw = healthy_path.read_bytes()
+    assert b"erasedhold" not in healthy_raw
+    assert b"survivorhold" in healthy_raw
+    assert survivor["id"].encode("utf-8") in healthy_raw
+    assert backups.has_pending_auth_backup_scrubs() is True
+    assert database.read_tombstone_marker(erased["profile_id"])["scrub_pending"] is True
+
+    status_under_hold = backups.identity_backup_status()
+    assert status_under_hold["last_error"] is not None
+    assert "recovery hold" in status_under_hold["last_error"].casefold()
+
+    # Once recovery hold is released, retry unlinks the genuinely corrupt snapshot
+    # and clears pending scrub markers.
+    backups.dismiss_auth_recovery_hold(confirm=True)
+    assert backups.auth_recovery_hold_active() is False
+
+    retried = backups.retry_pending_auth_backup_scrubs()
+    assert retried == 1
+    assert not corrupt_path.exists()
+    assert healthy_path.is_file()
+    assert backups.has_pending_auth_backup_scrubs() is False
+    assert database.read_tombstone_marker(erased["profile_id"])["scrub_pending"] is False
+    assert backups.identity_backup_status()["last_error"] is None
 
 
 def test_interrupted_self_delete_cleans_restore_journal_key_and_completes_via_scheduler(

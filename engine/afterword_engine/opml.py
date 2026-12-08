@@ -32,6 +32,8 @@ OPML_MAX_SKIP_REASONS = 25
 OPML_MAX_OUTLINES = 5_000
 OPML_DNS_CONCURRENCY = 16
 OPML_FILENAME = "bookward-sources.opml"
+BOOKWARD_OPML_NAMESPACE = "https://bookward.app/ns/opml/1.0"
+ET.register_namespace("bookward", BOOKWARD_OPML_NAMESPACE)
 
 _HTTP_URL_ADAPTER = TypeAdapter(HttpUrl)
 _DEFAULT_VALIDATE_PUBLIC_URL = security.validate_public_url
@@ -82,6 +84,51 @@ def _sanitize_xml_text(raw: object) -> str:
     return _XML_ILLEGAL_CHARS_RE.sub("", str(raw or ""))
 
 
+def _bookward_attr(name: str) -> str:
+    return f"{{{BOOKWARD_OPML_NAMESPACE}}}{name}"
+
+
+def _parse_bookward_bool(raw: object) -> bool | None:
+    cleaned = str(raw or "").strip().lower()
+    if cleaned in {"true", "1", "yes"}:
+        return True
+    if cleaned in {"false", "0", "no"}:
+        return False
+    return None
+
+
+def _parse_bookward_genres(raw: object) -> list[str]:
+    text = str(raw or "")
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def _extract_bookward_metadata(attrib: Mapping[str, str]) -> dict[str, Any]:
+    metadata: dict[str, Any] = {}
+    for key, val in attrib.items():
+        if not key.startswith("{") or "}" not in key:
+            continue
+        namespace, local = key[1:].split("}", 1)
+        if (
+            namespace != BOOKWARD_OPML_NAMESPACE
+            and not namespace.lower().startswith("https://bookward.app/ns/opml")
+        ):
+            continue
+        local_key = local.strip().lower()
+        if local_key == "lifecycle":
+            cleaned = str(val or "").strip().lower()
+            if cleaned in {"permanent", "one_time"}:
+                metadata["lifecycle"] = cleaned
+        elif local_key == "enabled":
+            parsed_bool = _parse_bookward_bool(val)
+            if parsed_bool is not None:
+                metadata["enabled"] = parsed_bool
+        elif local_key in {"includegenres", "include_genres"}:
+            metadata["include_genres"] = _parse_bookward_genres(val)
+        elif local_key in {"excludegenres", "exclude_genres"}:
+            metadata["exclude_genres"] = _parse_bookward_genres(val)
+    return metadata
+
+
 def _decode_opml_xml(content: bytes) -> str:
     if len(content) > OPML_MAX_BYTES:
         raise OPMLTooLargeError("OPML file is larger than 2 MB")
@@ -125,8 +172,8 @@ def _decode_opml_xml(content: bytes) -> str:
     return _VALID_XML_PROLOG_ENCODING_RE.sub(r"\g<1>UTF-8\g<2>", text, count=1)
 
 
-def parse_opml_outlines(content: bytes) -> list[dict[str, str]]:
-    """Extract feed URLs and titles from flat or nested OPML 1.0 and 2.0 outlines."""
+def parse_opml_outlines(content: bytes) -> list[dict[str, Any]]:
+    """Extract feed URLs, titles, and optional Bookward metadata from OPML 1.0/2.0 outlines."""
 
     text = _decode_opml_xml(content)
     try:
@@ -141,7 +188,7 @@ def parse_opml_outlines(content: bytes) -> list[dict[str, str]]:
     if body is None:
         raise ValueError("Invalid OPML document")
 
-    outlines: list[dict[str, str]] = []
+    outlines: list[dict[str, Any]] = []
     stack = list(reversed(list(body)))
     visited = 0
     while stack:
@@ -161,6 +208,7 @@ def parse_opml_outlines(content: bytes) -> list[dict[str, str]]:
             title = _clean_outline_title(attrs.get("title")) or _clean_outline_title(
                 attrs.get("text")
             )
+            bookward_meta = _extract_bookward_metadata(elem.attrib)
             has_feed_url_attr = "xmlurl" in attrs or "url" in attrs
             outline_type = attrs.get("type", "").strip().lower()
             has_child_outlines = any(
@@ -171,11 +219,17 @@ def parse_opml_outlines(content: bytes) -> list[dict[str, str]]:
                 raw_url = (
                     attrs["xmlurl"] if "xmlurl" in attrs else attrs.get("url", "")
                 )
-                outlines.append({"url": str(raw_url or "").strip(), "title": title})
+                entry: dict[str, Any] = {"url": str(raw_url or "").strip(), "title": title}
+                if bookward_meta:
+                    entry["bookward"] = bookward_meta
+                outlines.append(entry)
                 if len(outlines) > OPML_MAX_OUTLINES:
                     raise ValueError("OPML file contains too many outlines")
             elif outline_type in {"rss", "atom", "feed"} and not has_child_outlines:
-                outlines.append({"url": "", "title": title})
+                entry = {"url": "", "title": title}
+                if bookward_meta:
+                    entry["bookward"] = bookward_meta
+                outlines.append(entry)
                 if len(outlines) > OPML_MAX_OUTLINES:
                     raise ValueError("OPML file contains too many outlines")
 
@@ -452,11 +506,47 @@ def _is_paused_custom_source(source: Mapping[str, Any]) -> bool:
     )
 
 
+def _resolve_outline_settings(
+    item: Mapping[str, Any],
+    *,
+    default_lifecycle: Literal["permanent", "one_time"],
+    default_filters: dict[str, list[str]],
+    override_metadata: bool,
+) -> tuple[Literal["permanent", "one_time"], bool, dict[str, list[str]]]:
+    if override_metadata:
+        return default_lifecycle, True, default_filters
+    meta = item.get("bookward")
+    if not isinstance(meta, Mapping) or not meta:
+        return default_lifecycle, True, default_filters
+    raw_lifecycle = meta.get("lifecycle")
+    entry_lifecycle: Literal["permanent", "one_time"] = (
+        "one_time"
+        if raw_lifecycle == "one_time"
+        else ("permanent" if raw_lifecycle == "permanent" else default_lifecycle)
+    )
+    entry_enabled = meta["enabled"] if isinstance(meta.get("enabled"), bool) else True
+    include_genres = (
+        meta["include_genres"]
+        if "include_genres" in meta
+        else default_filters["include_genres"]
+    )
+    exclude_genres = (
+        meta["exclude_genres"]
+        if "exclude_genres" in meta
+        else default_filters["exclude_genres"]
+    )
+    entry_filters = normalize_source_filters(
+        {"include_genres": include_genres, "exclude_genres": exclude_genres}
+    )
+    return entry_lifecycle, entry_enabled, entry_filters
+
+
 def import_opml_sources(
     content: bytes,
     *,
     lifecycle: Literal["permanent", "one_time"] = "permanent",
     filters: dict[str, Any] | None = None,
+    override_metadata: bool = False,
     reject_inline_nyt_key: Callable[[str], None] | None = None,
     validate_url: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
@@ -543,6 +633,13 @@ def import_opml_sources(
                 planned_entries.append(("skip", raw_url, exc))
                 continue
 
+        entry_settings = _resolve_outline_settings(
+            item,
+            default_lifecycle=lifecycle,
+            default_filters=normalized_filters,
+            override_metadata=override_metadata,
+        )
+
         if is_default_public_validator:
             try:
                 public_target = security.parse_public_target(raw_url)
@@ -556,12 +653,26 @@ def import_opml_sources(
                 seen_public_targets.add(public_target)
                 public_targets.append(public_target)
             planned_entries.append(
-                ("candidate_public", raw_url, normalized_url, item["title"], public_target)
+                (
+                    "candidate_public",
+                    raw_url,
+                    normalized_url,
+                    item["title"],
+                    public_target,
+                    entry_settings,
+                )
             )
         else:
             custom_targets.setdefault(key, raw_url)
             planned_entries.append(
-                ("candidate_custom", raw_url, normalized_url, item["title"], key)
+                (
+                    "candidate_custom",
+                    raw_url,
+                    normalized_url,
+                    item["title"],
+                    key,
+                    entry_settings,
+                )
             )
 
     pool = _resolver_pool()
@@ -576,8 +687,8 @@ def import_opml_sources(
         else _resolve_custom_targets(pool, custom_targets, url_validator)
     )
 
-    to_insert: list[tuple[str, str]] = []
-    to_reactivate: list[tuple[int, str, str]] = []
+    to_insert: list[tuple[str, str, bool, Literal["permanent", "one_time"], str]] = []
+    to_reactivate: list[tuple[int, str, str, Literal["permanent", "one_time"], str]] = []
     planned_reactivate_ids: set[int] = set()
     duplicates = 0
     skipped = 0
@@ -604,7 +715,8 @@ def import_opml_sources(
             record_skip(skip_url, reason)
             continue
 
-        _, raw_url, normalized_url, title, target_key = entry
+        _, raw_url, normalized_url, title, target_key, entry_settings = entry
+        entry_lifecycle, entry_enabled, entry_filters = entry_settings
         target_error = (
             public_target_errors.get(target_key)
             if kind == "candidate_public"
@@ -629,6 +741,10 @@ def import_opml_sources(
             or paused_custom_by_url.get(normalized_url)
         )
         if paused_source is not None:
+            if not entry_enabled:
+                duplicates += 1
+                existing_urls.add(normalized_url)
+                continue
             paused_id = int(paused_source["id"])
             if paused_id in planned_reactivate_ids:
                 duplicates += 1
@@ -646,7 +762,15 @@ def import_opml_sources(
             if len(reactivated_name) < 2:
                 reactivated_name = _fallback_hostname_title(normalized_url)
             planned_reactivate_ids.add(paused_id)
-            to_reactivate.append((paused_id, reactivated_name, normalized_url))
+            to_reactivate.append(
+                (
+                    paused_id,
+                    reactivated_name,
+                    normalized_url,
+                    entry_lifecycle,
+                    json.dumps(entry_filters),
+                )
+            )
             existing_urls.add(normalized_url)
             continue
 
@@ -658,28 +782,59 @@ def import_opml_sources(
         if len(name) < 2:
             name = _fallback_hostname_title(normalized_url)
 
-        to_insert.append((name, normalized_url))
+        to_insert.append(
+            (
+                name,
+                normalized_url,
+                entry_enabled,
+                entry_lifecycle,
+                json.dumps(entry_filters),
+            )
+        )
         existing_urls.add(normalized_url)
 
     source_ids: list[int] = []
+    active_imported = 0
+    imported_paused = 0
     reactivated_source_ids: list[int] = []
     if to_insert or to_reactivate:
-        filters_json = json.dumps(normalized_filters)
         with transaction() as con:
-            for name, normalized_url in to_insert:
+            for (
+                name,
+                normalized_url,
+                entry_enabled,
+                entry_lifecycle,
+                entry_filters_json,
+            ) in to_insert:
                 try:
                     cursor = con.execute(
                         "INSERT INTO sources(name,url,enabled,weight,lifecycle,filters) "
-                        "VALUES(?,?,1,1.0,?,?)",
-                        (name, normalized_url, lifecycle, filters_json),
+                        "VALUES(?,?,?,1.0,?,?)",
+                        (
+                            name,
+                            normalized_url,
+                            1 if entry_enabled else 0,
+                            entry_lifecycle,
+                            entry_filters_json,
+                        ),
                     )
                     if cursor.lastrowid is not None:
                         source_ids.append(int(cursor.lastrowid))
+                        if entry_enabled:
+                            active_imported += 1
+                        else:
+                            imported_paused += 1
                 except sqlite3.IntegrityError:
                     duplicates += 1
-            for paused_id, reactivated_name, normalized_url in to_reactivate:
+            for (
+                paused_id,
+                reactivated_name,
+                normalized_url,
+                entry_lifecycle,
+                entry_filters_json,
+            ) in to_reactivate:
                 try:
-                    if lifecycle == "one_time":
+                    if entry_lifecycle == "one_time":
                         cursor = con.execute(
                             "UPDATE sources SET name=?,url=?,enabled=1,lifecycle=?,filters=?,"
                             "last_scanned_at=NULL,last_attempted_at=NULL "
@@ -687,8 +842,8 @@ def import_opml_sources(
                             (
                                 reactivated_name,
                                 normalized_url,
-                                lifecycle,
-                                filters_json,
+                                entry_lifecycle,
+                                entry_filters_json,
                                 paused_id,
                             ),
                         )
@@ -699,8 +854,8 @@ def import_opml_sources(
                             (
                                 reactivated_name,
                                 normalized_url,
-                                lifecycle,
-                                filters_json,
+                                entry_lifecycle,
+                                entry_filters_json,
                                 paused_id,
                             ),
                         )
@@ -717,11 +872,12 @@ def import_opml_sources(
     reactivated = len(reactivated_source_ids)
     job_id = (
         enqueue_followup_job("sync")
-        if imported > 0 or reactivated > 0
+        if active_imported > 0 or reactivated > 0
         else None
     )
     return {
         "imported": imported,
+        "imported_paused": imported_paused,
         "reactivated": reactivated,
         "duplicates": duplicates,
         "skipped": skipped,
@@ -739,12 +895,11 @@ def _is_exportable_custom_source(source: dict[str, Any]) -> bool:
         source.get("kind") == "web"
         and not source.get("is_default")
         and source.get("url") not in DEFAULT_SOURCE_URLS
-        and source.get("enabled")
     )
 
 
 def export_sources_opml() -> bytes:
-    """Serialize enabled custom sources in the active profile as OPML 2.0 UTF-8 XML."""
+    """Serialize active and paused custom web sources in the active profile as OPML 2.0 UTF-8 XML."""
 
     custom_sources = [
         source
@@ -765,6 +920,17 @@ def export_sources_opml() -> bytes:
             str(source["url"])
         )
         url = _sanitize_xml_text(source["url"]).strip()
+        source_lifecycle = (
+            "one_time" if source.get("lifecycle") == "one_time" else "permanent"
+        )
+        source_enabled = "true" if source.get("enabled") else "false"
+        source_filters = normalize_source_filters(source.get("filters"))
+        include_genres = _sanitize_xml_text(
+            ", ".join(source_filters["include_genres"])
+        ).strip()
+        exclude_genres = _sanitize_xml_text(
+            ", ".join(source_filters["exclude_genres"])
+        ).strip()
         ET.SubElement(
             body_el,
             "outline",
@@ -773,6 +939,10 @@ def export_sources_opml() -> bytes:
                 "title": name,
                 "type": "rss",
                 "xmlUrl": url,
+                _bookward_attr("lifecycle"): source_lifecycle,
+                _bookward_attr("enabled"): source_enabled,
+                _bookward_attr("includeGenres"): include_genres,
+                _bookward_attr("excludeGenres"): exclude_genres,
             },
         )
 

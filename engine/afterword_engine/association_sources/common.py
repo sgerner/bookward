@@ -8,9 +8,8 @@ from typing import Any
 import httpx
 
 from ..associations import record_association_request
-from ..http_bounds import stream_json_async
 from ..identity import book_identity
-from ..security import redact_url, resolve_public_target, sanitize_pinned_error_message
+from ..security import resolve_pinned_target_async, send_pinned_json_async
 
 
 DEFAULT_USER_AGENT = "Bookward/0.1 (+self-hosted book recommender)"
@@ -43,10 +42,7 @@ async def fetch_pinned_association_json(
 ) -> tuple[Any, httpx.Headers]:
     """Fetch JSON over SSRF-pinned HTTPS and record association request telemetry."""
 
-    original = httpx.URL(url)
-    _, address, hostname = resolve_public_target(str(original))
-    pinned = original.copy_with(host=address)
-    host_header = hostname if original.port in (None, 443) else f"{hostname}:{original.port}"
+    target = await resolve_pinned_target_async(url)
     try:
         async with httpx.AsyncClient(
             timeout=timeout_seconds,
@@ -54,32 +50,15 @@ async def fetch_pinned_association_json(
             trust_env=False,
             headers={"User-Agent": user_agent},
         ) as client:
-            unpinned_url = client.build_request("GET", original, params=params).url
-            public_request = client.build_request("GET", redact_url(unpinned_url))
-            try:
-                response, payload = await stream_json_async(
-                    client,
-                    "GET",
-                    pinned,
-                    params=params,
-                    headers={"Host": host_header},
-                    extensions={"sni_hostname": hostname},
-                    max_bytes=max_bytes,
-                    content_type_error=f"{source_label} returned an unsupported content type",
-                    size_error=f"{source_label} response is too large",
-                    public_request=public_request,
-                )
-            except httpx.RequestError as exc:
-                sanitized = sanitize_pinned_error_message(
-                    exc,
-                    address=address,
-                    hostname=hostname,
-                )
-                try:
-                    rewritten = type(exc)(sanitized, request=public_request)
-                except TypeError:
-                    rewritten = httpx.RequestError(sanitized, request=public_request)
-                raise rewritten from None
+            response, payload = await send_pinned_json_async(
+                "GET",
+                target,
+                client=client,
+                params=params,
+                max_bytes=max_bytes,
+                content_type_error=f"{source_label} returned an unsupported content type",
+                size_error=f"{source_label} response is too large",
+            )
             if require_mapping and not isinstance(payload, Mapping):
                 raise ValueError(f"{source_label} response must be an object")
             if on_response is not None:

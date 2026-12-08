@@ -359,21 +359,22 @@ def test_archive_verification_collision_and_replay_error_parity(
     ranked = rank_candidates([valid_read], [vec1], [valid_cand], [vec2])
 
     # Partial vector_count is preserved when vector_bytes_exceeded triggers on the 2nd vector.
-    monkeypatch.setattr(scoring_evidence_module, "MAX_SCORING_VECTOR_BYTES", 8)
-    with connect() as con:
-        over_bytes = build_scoring_batch_evidence(
-            con,
-            captured_at="2026-11-28T00:00:00+00:00",
-            read_history=[valid_read],
-            rated_reads=[valid_read],
-            candidates=[valid_cand],
-            ranked=ranked,
-            read_vectors=[vec1],
-            candidate_vectors={2: vec2},
-            backend="local",
-            model="test-model",
-            scoring_batch_size=SCORING_BATCH_SIZE,
-        )
+    with monkeypatch.context() as mp:
+        mp.setattr(scoring_evidence_module, "MAX_SCORING_VECTOR_BYTES", 8)
+        with connect() as con:
+            over_bytes = build_scoring_batch_evidence(
+                con,
+                captured_at="2026-11-28T00:00:00+00:00",
+                read_history=[valid_read],
+                rated_reads=[valid_read],
+                candidates=[valid_cand],
+                ranked=ranked,
+                read_vectors=[vec1],
+                candidate_vectors={2: vec2},
+                backend="local",
+                model="test-model",
+                scoring_batch_size=SCORING_BATCH_SIZE,
+            )
     assert over_bytes == {
         "schema_version": 2,
         "capture_status": "incomplete",
@@ -383,7 +384,6 @@ def test_archive_verification_collision_and_replay_error_parity(
         "candidate_count": 1,
         "vector_count": 2,
     }
-    monkeypatch.undo()
 
     with transaction() as con:
         full_ev = build_scoring_batch_evidence(

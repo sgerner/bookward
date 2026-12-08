@@ -648,6 +648,7 @@
     id: number;
     title: string;
     author: string;
+    status?: string;
   } | null>(null);
   let librarrSearchTrigger = $state(0);
   let librarrOpener = $state<Element | null>(null);
@@ -683,6 +684,7 @@
   let sourceEnabledOverrides = $state<Record<number, boolean>>({});
   let librarrUrlOverride = $state<string | null>(null);
   let librarrConnectedOverride = $state<boolean | null>(null);
+  let checkedBookStatusOverrides = $state<Record<number, string>>({});
   let librarrMediaTypeOverride = $state<MediaType | null>(null);
   let bookStatusOverrides = $state<Record<number, string>>({});
   const hasUncommittedBookStatusOverrides = $derived(
@@ -2794,6 +2796,13 @@
     commitOptions?: CommitDeltaOptions,
   ) {
     if (!updates.length) return;
+    const nextCheckedOverrides = { ...checkedBookStatusOverrides };
+    for (const update of updates) {
+      if (typeof update.id === "number" && typeof update.status === "string") {
+        nextCheckedOverrides[update.id] = update.status;
+      }
+    }
+    checkedBookStatusOverrides = nextCheckedOverrides;
     const snapshots = new Map<number, PageBook>();
     const sliceRunIds = commitOptions?.sliceRunIds ?? new Map();
     for (const [id, snap] of undoBookSnapshots.entries()) {
@@ -2939,6 +2948,31 @@
           )
         : [...workspaceSources, upserted];
     }
+    if (delta.sourceUpserts?.length) {
+      const upsertById = new Map<number, PageSource>();
+      for (const upserted of delta.sourceUpserts) {
+        if (!upserted.is_default) {
+          upsertById.set(upserted.id, upserted);
+        }
+      }
+      if (upsertById.size > 0) {
+        const seenIds = new Set<number>();
+        const updated = workspaceSources.map((source) => {
+          const replacement = upsertById.get(source.id);
+          if (replacement) {
+            seenIds.add(source.id);
+            return replacement;
+          }
+          return source;
+        });
+        for (const [id, replacement] of upsertById) {
+          if (!seenIds.has(id)) {
+            updated.push(replacement);
+          }
+        }
+        workspaceSources = updated;
+      }
+    }
     if (delta.sourcePatch) {
       const patch = delta.sourcePatch;
       workspaceSources = workspaceSources.map((source) =>
@@ -2951,25 +2985,29 @@
           : source,
       );
     }
-    if (delta.sourceToggle) {
-      const updatedSlices = applySourceEnabledToBookSlices(
-        {
-          serverBooks: workspaceDiscoverBooks,
-          serverShortlistBooks: workspaceShortlistBooks,
-          serverDecisions: workspaceDecisions,
-          digestReviewBooks: workspaceDigestBooks ?? [],
-          additionalDiscoverBooks,
-          additionalDecisionBooks,
-          filteredDiscoverBooks,
-          queriedDecisionBooks,
-          detachedBooks,
-        },
-        {
-          id: delta.sourceToggle.id,
-          enabled: Boolean(delta.sourceToggle.enabled),
-          isDefault: delta.sourceToggle.isDefault,
-        },
-      );
+    const toggleDeltas = [
+      ...(delta.sourceToggle ? [delta.sourceToggle] : []),
+      ...(delta.sourceToggles ?? []),
+    ];
+    if (toggleDeltas.length > 0) {
+      let updatedSlices = {
+        serverBooks: workspaceDiscoverBooks,
+        serverShortlistBooks: workspaceShortlistBooks,
+        serverDecisions: workspaceDecisions,
+        digestReviewBooks: workspaceDigestBooks ?? [],
+        additionalDiscoverBooks,
+        additionalDecisionBooks,
+        filteredDiscoverBooks,
+        queriedDecisionBooks,
+        detachedBooks,
+      };
+      for (const toggleDelta of toggleDeltas) {
+        updatedSlices = applySourceEnabledToBookSlices(updatedSlices, {
+          id: toggleDelta.id,
+          enabled: Boolean(toggleDelta.enabled),
+          isDefault: toggleDelta.isDefault,
+        });
+      }
       workspaceDiscoverBooks = updatedSlices.serverBooks;
       workspaceShortlistBooks = updatedSlices.serverShortlistBooks;
       workspaceDecisions = updatedSlices.serverDecisions;
@@ -3074,7 +3112,10 @@
       };
       catalogPollerControls?.reset();
     }
-    if (!commitOptions?.skipRefill && (delta.books?.length || delta.sourceToggle)) {
+    if (
+      !commitOptions?.skipRefill &&
+      (delta.books?.length || delta.sourceToggle || delta.sourceToggles?.length)
+    ) {
       refillDrainedActiveSlice(
         commitOptions?.focusSnapshot ?? lastCardActionFocusSnapshot,
       );
@@ -3723,14 +3764,27 @@
       },
       shouldReloadSourceToggle: (resultData) => {
         const typed = resultData as ActionResponseData | undefined;
+        const activeBooks = [
+          ...workspaceDiscoverBooks,
+          ...additionalDiscoverBooks,
+          ...filteredDiscoverBooks,
+        ];
+        if (typed?.delta?.sourceToggles?.length) {
+          return (
+            typed.reloadWorkspace === true ||
+            typed.delta.sourceToggles.some((toggle) =>
+              shouldReloadForSourceToggle({
+                reloadWorkspace: false,
+                toggle,
+                activeBooks,
+              }),
+            )
+          );
+        }
         return shouldReloadForSourceToggle({
           reloadWorkspace: typed?.reloadWorkspace,
           toggle: typed?.delta?.sourceToggle,
-          activeBooks: [
-            ...workspaceDiscoverBooks,
-            ...additionalDiscoverBooks,
-            ...filteredDiscoverBooks,
-          ],
+          activeBooks,
         });
       },
       reloadWorkspace: runCoordinatedWorkspaceRefresh,
@@ -4420,6 +4474,54 @@
     };
   }
 
+  function optimisticBulkSourceToggle(formData: FormData) {
+    const rawEnabled = String(formData.get("enabled") ?? "").trim().toLowerCase();
+    if (!["0", "1", "true", "false"].includes(rawEnabled)) return;
+    const nextValue = rawEnabled === "1" || rawEnabled === "true";
+    const rawIds = String(formData.get("sourceIds") ?? "")
+      .split(",")
+      .map((part) => Number(part.trim()))
+      .filter((id) => Number.isInteger(id) && id > 0);
+    const ids = [...new Set(rawIds)].filter((id) =>
+      workspaceSources.some((item) => item.id === id),
+    );
+    if (ids.length === 0) return;
+
+    const previousById = new Map<number, boolean | undefined>();
+    const updated = { ...sourceEnabledOverrides };
+    for (const id of ids) {
+      previousById.set(id, sourceEnabledOverrides[id]);
+      updated[id] = nextValue;
+    }
+    sourceEnabledOverrides = updated;
+    return {
+      commit: () => {
+        const next = { ...sourceEnabledOverrides };
+        let changed = false;
+        for (const id of ids) {
+          if (next[id] === nextValue) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        if (changed) sourceEnabledOverrides = next;
+      },
+      rollback: () => {
+        const next = { ...sourceEnabledOverrides };
+        let changed = false;
+        for (const id of ids) {
+          if (next[id] === nextValue) {
+            const previous = previousById.get(id);
+            if (previous === undefined) delete next[id];
+            else next[id] = previous;
+            changed = true;
+          }
+        }
+        if (changed) sourceEnabledOverrides = next;
+      },
+    };
+  }
+
   function optimisticDefaultToggle() {
     const previous = defaultSourceEnabledOverride;
     const nextValue = !defaultSourceEnabled;
@@ -5051,12 +5153,25 @@
       : "";
   }
 
+  function getBookAttributionRunId(bookId: number) {
+    const targetBook = resolveActiveSurfaceBook(bookId);
+    if (!targetBook) return "";
+    if (activeView === "discover" && targetBook.status === "recommended") {
+      return String(targetBook.recommendation_run_id || "").trim();
+    }
+    if (targetBook.status === "saved" || targetBook.status === "imported") {
+      return String(targetBook.recommendation_run_id || "").trim();
+    }
+    return "";
+  }
+
 
   function openLibrarrSearch(
     book: {
       id: number;
       title: string;
       author: string;
+      status?: string;
     },
     options: { preserveOpener?: boolean } = {},
   ) {
@@ -7295,7 +7410,7 @@
                       {#if book.status === "saved"}
                         <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/importLibrar" use:enhance={setPending(`import-${book.id}`, optimisticImport)}>
                           <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                          <input type="hidden" name="id" value={book.id} /><button type="submit" data-card-action="import" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Add ${configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`import-${book.id}`)} aria-busy={isPending(`import-${book.id}`)}>{#if isPending(`import-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Library size={15} />{/if} Add {configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist</button>
+                          <input type="hidden" name="id" value={book.id} />{#if getBookAttributionRunId(book.id)}<input type="hidden" name="run_id" value={getBookAttributionRunId(book.id)} />{/if}<button type="submit" data-card-action="import" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Add ${configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`import-${book.id}`)} aria-busy={isPending(`import-${book.id}`)}>{#if isPending(`import-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Library size={15} />{/if} Add {configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist</button>
                         </form>
                       {/if}
                     {:else if book.status === "saved"}
@@ -7633,12 +7748,17 @@
                 {sourceEnabled}
                 {optimisticDefaultToggle}
                 {optimisticSourceToggle}
+                {optimisticBulkSourceToggle}
                 {setPending}
                 {withPending}
                 {isPending}
                 {isSourceScanning}
                 {announceActionError}
                 onSourceEditSuccess={handleSourceEditSuccess}
+                {librarrConnected}
+                candidateStatusOverrides={checkedBookStatusOverrides}
+                onOpenMarkRead={openMarkRead}
+                onOpenLibrarrSearch={openLibrarrSearch}
                 {motionDuration}
                 {motionDelay}
               />
@@ -7797,6 +7917,7 @@
       {resolveMarkReadFallback}
       profileId={data.user?.profile_id}
       view={activeView}
+      runId={markReadBook ? getBookAttributionRunId(markReadBook.id) : ""}
       onRefreshToday={refreshLocalToday}
       {isPending}
       {submitMarkRead}
@@ -7816,7 +7937,7 @@
       profileId={data.user?.profile_id}
       view={activeView}
       {profileHeaders}
-      getRunId={getBookRunId}
+      getRunId={getBookAttributionRunId}
       {isPending}
       {submitLibrarrWaitlist}
       {recordBookEvent}

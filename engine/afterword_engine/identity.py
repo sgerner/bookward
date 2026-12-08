@@ -7,9 +7,10 @@ import re
 import threading
 import time
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import Any
 from urllib.parse import urlparse
 
 from .isbn import canonical_isbn, isbn_parts
@@ -1588,7 +1589,9 @@ def _quality_isbn_usable(item) -> bool:
     return True
 
 
-def _raw_isbn_disqualified(item) -> bool:
+def raw_isbn_disqualified(item) -> bool:
+    """Return True when quality flags disqualify raw catalog ISBNs for matching."""
+
     raw_flags = _row_value(item, "flags_json", None)
     if raw_flags is None:
         raw_flags = _row_value(item, "quality_flags_json", None)
@@ -1608,6 +1611,9 @@ def _raw_isbn_disqualified(item) -> bool:
             for flag in raw_flags
         )
     return False
+
+
+_raw_isbn_disqualified = raw_isbn_disqualified
 
 
 def _isbn_match_keys(item) -> set[tuple[str, str]]:
@@ -2701,49 +2707,249 @@ class BookRowIdentityMatcher:
         return False
 
 
-def candidate_quality_identity_projection(
+CANDIDATE_QUALITY_IDENTITY_FIELDS: tuple[str, ...] = (
+    "quality_openlibrary_work_id",
+    "quality_work_id",
+    "quality_provider",
+    "quality_provider_id",
+    "quality_isbn13",
+    "quality_isbn10",
+    "quality_isbn_verified",
+    "quality_status",
+    "quality_audit_version",
+    "flags_json",
+)
+
+CANDIDATE_QUALITY_FLAG_FIELDS: tuple[str, ...] = (
+    "flags_json",
+    "quality_flags_json",
+)
+
+_QUARANTINE_GATED_QUALITY_FIELDS: tuple[tuple[str, str, Any], ...] = (
+    ("quality_openlibrary_work_id", "openlibrary_work_id", ""),
+    ("quality_work_id", "work_id", ""),
+    ("quality_provider", "provider", ""),
+    ("quality_provider_id", "provider_id", ""),
+    ("quality_isbn13", "isbn13", ""),
+    ("quality_isbn10", "isbn10", ""),
+    ("quality_isbn_verified", "isbn_verified", 0),
+)
+
+
+def _candidate_quality_available_columns(
     connection=None,
     *,
-    exclude_quarantined: bool = False,
-) -> str:
-    """Return SQL SELECT expressions projecting ``candidate_quality`` identity fields."""
-
+    available_columns: Collection[str] | None = None,
+    has_quality_table: bool = True,
+) -> set[str] | None:
+    if not has_quality_table:
+        return set()
+    if available_columns is not None:
+        return {str(col) for col in available_columns}
     if connection is None:
-        ol_expr = "q.openlibrary_work_id"
-        provider_id_expr = "q.provider_id"
-        verified_expr = "COALESCE(q.isbn_verified,0)"
-        version_expr = "q.audit_version"
-        flags_expr = "COALESCE(q.flags_json,'[]')"
-    else:
-        available = {
-            str(col[1])
-            for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
-        }
-        ol_expr = "q.openlibrary_work_id" if "openlibrary_work_id" in available else "''"
-        provider_id_expr = "q.provider_id" if "provider_id" in available else "''"
-        verified_expr = "COALESCE(q.isbn_verified,0)" if "isbn_verified" in available else "0"
-        version_expr = "q.audit_version" if "audit_version" in available else "''"
-        flags_expr = "COALESCE(q.flags_json,'[]')" if "flags_json" in available else "'[]'"
+        return None
+    return {
+        str(col[1])
+        for col in connection.execute("PRAGMA table_info(candidate_quality)").fetchall()
+    }
 
-    if exclude_quarantined:
-        return (
-            f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {ol_expr} ELSE '' END AS quality_openlibrary_work_id,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END AS quality_work_id,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END AS quality_provider,"
-            f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {provider_id_expr} ELSE '' END AS quality_provider_id,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END AS quality_isbn13,"
-            "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END AS quality_isbn10,"
-            f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {verified_expr} ELSE 0 END AS quality_isbn_verified,"
-            f"q.quality_status quality_status,{version_expr} quality_audit_version,"
-            f"{flags_expr} AS flags_json"
+
+def candidate_quality_identity_sql_expressions(
+    connection=None,
+    *,
+    available_columns: Collection[str] | None = None,
+    has_quality_table: bool = True,
+    exclude_quarantined: bool = False,
+    table_alias: str = "q",
+    missing_verified_expr: str = "0",
+    missing_status_expr: str = "''",
+) -> tuple[tuple[str, str], ...]:
+    """Return ``(alias, sql_expression)`` pairs for ``CANDIDATE_QUALITY_IDENTITY_FIELDS``."""
+
+    available = _candidate_quality_available_columns(
+        connection,
+        available_columns=available_columns,
+        has_quality_table=has_quality_table,
+    )
+
+    def _has_col(col: str) -> bool:
+        return has_quality_table and (available is None or col in available)
+
+    prefix = f"{table_alias}."
+    ol_expr = f"{prefix}openlibrary_work_id" if _has_col("openlibrary_work_id") else "''"
+    work_id_expr = f"{prefix}work_id" if _has_col("work_id") else "''"
+    provider_expr = f"{prefix}provider" if _has_col("provider") else "''"
+    provider_id_expr = f"{prefix}provider_id" if _has_col("provider_id") else "''"
+    isbn13_expr = f"{prefix}isbn13" if _has_col("isbn13") else "''"
+    isbn10_expr = f"{prefix}isbn10" if _has_col("isbn10") else "''"
+    verified_expr = (
+        f"COALESCE({prefix}isbn_verified,0)"
+        if _has_col("isbn_verified")
+        else missing_verified_expr
+    )
+    status_expr = (
+        f"{prefix}quality_status" if _has_col("quality_status") else missing_status_expr
+    )
+    version_expr = f"{prefix}audit_version" if _has_col("audit_version") else "''"
+    flags_expr = f"COALESCE({prefix}flags_json,'[]')" if _has_col("flags_json") else "'[]'"
+
+    if exclude_quarantined and _has_col("quality_status"):
+        gate = f"COALESCE({prefix}quality_status,'')!='quarantine'"
+        ol_expr = f"CASE WHEN {gate} THEN {ol_expr} ELSE '' END" if ol_expr != "''" else "''"
+        work_id_expr = (
+            f"CASE WHEN {gate} THEN {work_id_expr} ELSE '' END"
+            if work_id_expr != "''"
+            else "''"
+        )
+        provider_expr = (
+            f"CASE WHEN {gate} THEN {provider_expr} ELSE '' END"
+            if provider_expr != "''"
+            else "''"
+        )
+        provider_id_expr = (
+            f"CASE WHEN {gate} THEN {provider_id_expr} ELSE '' END"
+            if provider_id_expr != "''"
+            else "''"
+        )
+        isbn13_expr = (
+            f"CASE WHEN {gate} THEN {isbn13_expr} ELSE '' END"
+            if isbn13_expr != "''"
+            else "''"
+        )
+        isbn10_expr = (
+            f"CASE WHEN {gate} THEN {isbn10_expr} ELSE '' END"
+            if isbn10_expr != "''"
+            else "''"
+        )
+        verified_expr = (
+            f"CASE WHEN {gate} THEN {verified_expr} ELSE 0 END"
+            if verified_expr != missing_verified_expr
+            else missing_verified_expr
         )
 
     return (
-        f"{ol_expr} quality_openlibrary_work_id,"
-        "q.work_id quality_work_id,q.provider quality_provider,"
-        f"{provider_id_expr} AS quality_provider_id,"
-        "q.isbn13 quality_isbn13,q.isbn10 quality_isbn10,"
-        f"{verified_expr} quality_isbn_verified,"
-        f"q.quality_status quality_status,{version_expr} quality_audit_version,"
-        f"{flags_expr} AS flags_json"
+        ("quality_openlibrary_work_id", ol_expr),
+        ("quality_work_id", work_id_expr),
+        ("quality_provider", provider_expr),
+        ("quality_provider_id", provider_id_expr),
+        ("quality_isbn13", isbn13_expr),
+        ("quality_isbn10", isbn10_expr),
+        ("quality_isbn_verified", verified_expr),
+        ("quality_status", status_expr),
+        ("quality_audit_version", version_expr),
+        ("flags_json", flags_expr),
     )
+
+
+def candidate_quality_identity_projection(
+    connection=None,
+    *,
+    available_columns: Collection[str] | None = None,
+    has_quality_table: bool = True,
+    exclude_quarantined: bool = False,
+    table_alias: str = "q",
+    missing_verified_expr: str = "0",
+    missing_status_expr: str = "''",
+) -> str:
+    """Return SQL SELECT expressions projecting ``candidate_quality`` identity fields."""
+
+    expressions = candidate_quality_identity_sql_expressions(
+        connection,
+        available_columns=available_columns,
+        has_quality_table=has_quality_table,
+        exclude_quarantined=exclude_quarantined,
+        table_alias=table_alias,
+        missing_verified_expr=missing_verified_expr,
+        missing_status_expr=missing_status_expr,
+    )
+    return ",".join(f"{expr} AS {alias}" for alias, expr in expressions)
+
+
+def candidate_quality_identity_json_array_projection(
+    connection=None,
+    *,
+    leading_fields: Sequence[tuple[str, str]] = (),
+    available_columns: Collection[str] | None = None,
+    has_quality_table: bool = True,
+    exclude_quarantined: bool = False,
+    table_alias: str = "q",
+) -> tuple[str, str, tuple[str, ...]]:
+    """Return ``(json_array_sql, select_projection_sql, field_names)`` for candidate identity."""
+
+    quality_expressions = candidate_quality_identity_sql_expressions(
+        connection,
+        available_columns=available_columns,
+        has_quality_table=has_quality_table,
+        exclude_quarantined=exclude_quarantined,
+        table_alias=table_alias,
+    )
+    all_fields = (*leading_fields, *quality_expressions)
+    json_array_sql = f"json_array({','.join(expr for _alias, expr in all_fields)})"
+    select_projection_sql = ",".join(
+        f"{expr} AS {alias}" for alias, expr in quality_expressions
+    )
+    field_names = tuple(alias for alias, _expr in all_fields)
+    return json_array_sql, select_projection_sql, field_names
+
+
+def enrich_candidate_with_quality_identity(
+    candidate: Mapping[str, Any],
+    quality_row: Mapping[str, Any] | None = None,
+    *,
+    exclude_quarantined: bool = True,
+) -> dict[str, Any]:
+    """Attach canonical ``CANDIDATE_QUALITY_IDENTITY_FIELDS`` to a candidate mapping."""
+
+    row = dict(candidate)
+    q: Mapping[str, Any] = quality_row or {}
+    q_status = str(q.get("quality_status") or row.get("quality_status") or "")
+    clear_quarantined = exclude_quarantined and q_status == "quarantine"
+    if clear_quarantined:
+        for target_field, _source_field, empty_value in _QUARANTINE_GATED_QUALITY_FIELDS:
+            row[target_field] = empty_value
+    else:
+        for target_field, source_field, empty_value in _QUARANTINE_GATED_QUALITY_FIELDS:
+            row.setdefault(target_field, q.get(source_field) or empty_value)
+    row["quality_status"] = q_status
+    row.setdefault("quality_audit_version", q.get("audit_version") or "")
+    raw_flags = row.get("flags_json")
+    if raw_flags is None:
+        raw_flags = q.get("flags_json")
+    if raw_flags is None:
+        raw_flags = row.get("quality_flags_json")
+    row["flags_json"] = raw_flags if raw_flags is not None else "[]"
+    return row
+
+
+def enrich_candidates_with_quality_identity(
+    candidates: Sequence[Mapping[str, Any]],
+    quality_rows: Sequence[Mapping[str, Any]],
+    *,
+    exclude_quarantined: bool = True,
+) -> list[dict[str, Any]]:
+    """Enrich candidate mappings with canonical ``candidate_quality`` identity fields."""
+
+    quality_by_cid: dict[int, Mapping[str, Any]] = {}
+    for q in quality_rows:
+        cid = q.get("candidate_id")
+        if cid is not None and not isinstance(cid, bool):
+            try:
+                quality_by_cid[int(cid)] = q
+            except (TypeError, ValueError, OverflowError):
+                continue
+
+    enriched: list[dict[str, Any]] = []
+    for cand in candidates:
+        cid_raw = cand.get("id")
+        q: Mapping[str, Any] | None = None
+        if cid_raw is not None and not isinstance(cid_raw, bool):
+            try:
+                q = quality_by_cid.get(int(cid_raw))
+            except (TypeError, ValueError, OverflowError):
+                q = None
+        enriched.append(
+            enrich_candidate_with_quality_identity(
+                cand, q, exclude_quarantined=exclude_quarantined
+            )
+        )
+    return enriched

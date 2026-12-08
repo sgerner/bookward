@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import ipaddress
 import secrets
 import socket
@@ -95,36 +95,37 @@ def _format_target(target: Any) -> str:
 
 
 @pytest.fixture(autouse=True)
-def disable_background_loops(monkeypatch: pytest.MonkeyPatch) -> None:
+def disable_background_loops() -> Iterator[None]:
     """Keep TestClient startup synchronous and worker-free unless opted in."""
-    monkeypatch.setattr(settings, "enable_background_loops", False)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(settings, "enable_background_loops", False)
+        yield
 
 
 @pytest.fixture(autouse=True)
-def fast_kdf_defaults(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
-):
+def fast_kdf_defaults(request: pytest.FixtureRequest) -> Iterator[None]:
     """Use lightweight Argon2id and PBKDF2 work factors unless @pytest.mark.production_kdf is set."""
     profiles.invalidate_auth_caches(clear_all=True)
-    if request.node.get_closest_marker("production_kdf") is not None:
-        if profiles.PASSWORD_HASHER is not PRODUCTION_PASSWORD_HASHER:
-            monkeypatch.setattr(profiles, "PASSWORD_HASHER", PRODUCTION_PASSWORD_HASHER)
-        if profiles.DUMMY_PASSWORD_HASH != PRODUCTION_DUMMY_PASSWORD_HASH:
-            monkeypatch.setattr(
-                profiles, "DUMMY_PASSWORD_HASH", PRODUCTION_DUMMY_PASSWORD_HASH
-            )
-        if api_tokens.TOKEN_HASH_ITERATIONS != PRODUCTION_TOKEN_HASH_ITERATIONS:
-            monkeypatch.setattr(
-                api_tokens, "TOKEN_HASH_ITERATIONS", PRODUCTION_TOKEN_HASH_ITERATIONS
-            )
-    else:
-        monkeypatch.setattr(profiles, "PASSWORD_HASHER", FAST_PASSWORD_HASHER)
-        monkeypatch.setattr(profiles, "DUMMY_PASSWORD_HASH", FAST_DUMMY_PASSWORD_HASH)
-        monkeypatch.setattr(
-            api_tokens, "TOKEN_HASH_ITERATIONS", FAST_TOKEN_HASH_ITERATIONS
-        )
     try:
-        yield
+        with pytest.MonkeyPatch.context() as mp:
+            if request.node.get_closest_marker("production_kdf") is not None:
+                if profiles.PASSWORD_HASHER is not PRODUCTION_PASSWORD_HASHER:
+                    mp.setattr(profiles, "PASSWORD_HASHER", PRODUCTION_PASSWORD_HASHER)
+                if profiles.DUMMY_PASSWORD_HASH != PRODUCTION_DUMMY_PASSWORD_HASH:
+                    mp.setattr(
+                        profiles, "DUMMY_PASSWORD_HASH", PRODUCTION_DUMMY_PASSWORD_HASH
+                    )
+                if api_tokens.TOKEN_HASH_ITERATIONS != PRODUCTION_TOKEN_HASH_ITERATIONS:
+                    mp.setattr(
+                        api_tokens, "TOKEN_HASH_ITERATIONS", PRODUCTION_TOKEN_HASH_ITERATIONS
+                    )
+            else:
+                mp.setattr(profiles, "PASSWORD_HASHER", FAST_PASSWORD_HASHER)
+                mp.setattr(profiles, "DUMMY_PASSWORD_HASH", FAST_DUMMY_PASSWORD_HASH)
+                mp.setattr(
+                    api_tokens, "TOKEN_HASH_ITERATIONS", FAST_TOKEN_HASH_ITERATIONS
+                )
+            yield
     finally:
         profiles.invalidate_auth_caches(clear_all=True)
 
@@ -147,13 +148,15 @@ def restore_production_kdf(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None
 
 
 @pytest.fixture(autouse=True)
-def no_real_rate_limit_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+def no_real_rate_limit_wait() -> Iterator[None]:
     """Skip real Open Library sleeps unless a test installs its own fake clock."""
 
     async def advance_without_wait(delay: float) -> None:
         return None
 
-    monkeypatch.setattr(covers, "_openlibrary_rate_sleep", advance_without_wait)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(covers, "_openlibrary_rate_sleep", advance_without_wait)
+        yield
 
 
 def install_non_loopback_socket_guard(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -264,11 +267,11 @@ def install_non_loopback_socket_guard(monkeypatch: pytest.MonkeyPatch) -> list[s
 
 
 @pytest.fixture(autouse=True)
-def block_non_loopback_sockets(monkeypatch: pytest.MonkeyPatch):
+def block_non_loopback_sockets() -> Iterator[None]:
     """Fail immediately on unmocked non-loopback TCP/UDP socket traffic."""
-    background_failures = install_non_loopback_socket_guard(monkeypatch)
-
-    yield
+    with pytest.MonkeyPatch.context() as mp:
+        background_failures = install_non_loopback_socket_guard(mp)
+        yield
 
     if background_failures:
         raise ExternalSocketBlockedError(background_failures[0], pytrace=False)

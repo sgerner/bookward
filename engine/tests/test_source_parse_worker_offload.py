@@ -570,7 +570,7 @@ def test_html_autodiscovery_reuses_single_soup_preserves_ssrf_validation_and_set
         )
     assert html_doc_parses == 1
 
-    # Verify full async autodiscovery path uses real subprocess pool + event-loop SSRF checks.
+    # Verify full async autodiscovery path uses real subprocess pool + off-loop SSRF checks.
     ingestion.shutdown_source_parse_pool(wait=True)
     try:
         validator_calls: list[tuple[int, str]] = []
@@ -612,10 +612,12 @@ def test_html_autodiscovery_reuses_single_soup_preserves_ssrf_validation_and_set
             worker_pids,
         ) = asyncio.run(run())
 
-        assert validator_calls == [
-            (loop_thread, discovered_feed),
-            (loop_thread, unsafe_feed),
+        # Public URL validation ran off the event loop via asyncio.to_thread; HTTP fetches ran on the event loop; unsafe feed was never fetched.
+        assert [url for _tid, url in validator_calls] == [
+            discovered_feed,
+            unsafe_feed,
         ]
+        assert all(tid != loop_thread for tid, _url in validator_calls)
         assert fetch_calls == [
             (loop_thread, landing_url),
             (loop_thread, discovered_feed),

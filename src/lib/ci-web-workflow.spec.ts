@@ -17,6 +17,8 @@ import { parseWorkflow } from "./test-workflow-yaml";
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const VITEST_CLI_PATH = join(REPO_ROOT, "node_modules/vitest/vitest.mjs");
 const CLIENT_MANIFEST_ENV_VAR = "BOOKWARD_REQUIRE_CLIENT_MANIFEST";
+const VITEST_BUNDLE_CACHE_PATH = "node_modules/.cache/bookward-vitest-bundles";
+const PINNED_ACTIONS_CACHE_RE = /^actions\/cache@[0-9a-f]{40}$/;
 const LAZY_SURFACE_PATHS = [
   "src/lib/components/reader/SourcesView.svelte",
   "src/lib/components/reader/SettingsView.svelte",
@@ -96,6 +98,7 @@ function validateCiWebWorkflowPolicy(options: {
     const installIdx = steps.findIndex(
       (step) => step.run?.trim() === "npm ci --ignore-scripts",
     );
+    const cacheIdx = steps.findIndex((step) => step.uses?.startsWith("actions/cache@"));
     const checkIdx = steps.findIndex((step) => step.run?.trim() === "npm run check");
     const buildIdx = steps.findIndex((step) => step.run?.trim() === "npm run build");
     const testIdx = steps.findIndex((step) => step.run?.trim() === "npm test");
@@ -105,6 +108,11 @@ function validateCiWebWorkflowPolicy(options: {
 
     if (installIdx < 0) {
       errors.push("ci.yml jobs.web must run npm ci --ignore-scripts");
+    }
+    if (cacheIdx < 0) {
+      errors.push(
+        `ci.yml jobs.web must cache ${VITEST_BUNDLE_CACHE_PATH} with actions/cache`,
+      );
     }
     if (checkIdx < 0) {
       errors.push("ci.yml jobs.web must run npm run check");
@@ -117,6 +125,53 @@ function validateCiWebWorkflowPolicy(options: {
     }
     if (uploadIdx < 0) {
       errors.push("ci.yml jobs.web must upload the web-build artifact");
+    }
+
+    if (installIdx >= 0 && cacheIdx >= 0 && !(installIdx < cacheIdx)) {
+      errors.push(
+        "ci.yml jobs.web must run actions/cache after npm ci --ignore-scripts",
+      );
+    }
+    if (cacheIdx >= 0 && testIdx >= 0 && !(cacheIdx < testIdx)) {
+      errors.push("ci.yml jobs.web must run actions/cache before npm test");
+    }
+    if (cacheIdx >= 0) {
+      const cacheStep = steps[cacheIdx];
+      if (!cacheStep.uses || !PINNED_ACTIONS_CACHE_RE.test(cacheStep.uses)) {
+        errors.push(
+          "ci.yml jobs.web actions/cache step must be pinned to a 40-char commit SHA",
+        );
+      }
+      if (cacheStep.with.path !== VITEST_BUNDLE_CACHE_PATH) {
+        errors.push(
+          `ci.yml jobs.web actions/cache step must set path: ${VITEST_BUNDLE_CACHE_PATH}`,
+        );
+      }
+      const cacheKey = cacheStep.with.key ?? "";
+      for (const requiredToken of [
+        "${{ runner.os }}",
+        "node24",
+        "hashFiles('package-lock.json')",
+        "hashFiles('src/**', 'vite.config.ts')",
+      ]) {
+        if (!cacheKey.includes(requiredToken)) {
+          errors.push(
+            `ci.yml jobs.web actions/cache key must include ${requiredToken}`,
+          );
+        }
+      }
+      const restoreKeys = cacheStep.with["restore-keys"] ?? "";
+      for (const requiredToken of [
+        "${{ runner.os }}",
+        "node24",
+        "hashFiles('package-lock.json')",
+      ]) {
+        if (!restoreKeys.includes(requiredToken)) {
+          errors.push(
+            `ci.yml jobs.web actions/cache restore-keys must include ${requiredToken}`,
+          );
+        }
+      }
     }
 
     if (installIdx >= 0 && checkIdx >= 0 && !(installIdx < checkIdx)) {
@@ -400,6 +455,7 @@ describe("CI web build-before-test workflow and client manifest guardrails", () 
       "Check out source",
       "Set up Node",
       "Install dependencies",
+      "Cache Vitest Chromium bundles",
       "Type and Svelte checks",
       "Production build",
       "Unit tests",
@@ -423,6 +479,64 @@ describe("CI web build-before-test workflow and client manifest guardrails", () 
       dockerfileSource: readRepoFile("Dockerfile"),
       pageLoadSpecSource: readRepoFile("src/routes/page-load.spec.ts"),
     };
+
+    const cacheStepBlock = [
+      "      - name: Cache Vitest Chromium bundles",
+      "        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0",
+      "        with:",
+      "          path: node_modules/.cache/bookward-vitest-bundles",
+      "          key: vitest-bundles-${{ runner.os }}-node24-${{ hashFiles('package-lock.json') }}-${{ hashFiles('src/**', 'vite.config.ts') }}",
+      "          restore-keys: |",
+      "            vitest-bundles-${{ runner.os }}-node24-${{ hashFiles('package-lock.json') }}-",
+    ].join("\n");
+
+    const regressedMissingCacheStep = live.ciSource.replace(`${cacheStepBlock}\n\n`, "");
+    expect(regressedMissingCacheStep).not.toBe(live.ciSource);
+    expect(
+      validateCiWebWorkflowPolicy({ ...live, ciSource: regressedMissingCacheStep }),
+    ).toContain(
+      `ci.yml jobs.web must cache ${VITEST_BUNDLE_CACHE_PATH} with actions/cache`,
+    );
+
+    const regressedCacheBeforeInstall = live.ciSource.replace(
+      [
+        "      - name: Install dependencies",
+        "        run: npm ci --ignore-scripts",
+        "",
+        cacheStepBlock,
+      ].join("\n"),
+      [
+        cacheStepBlock,
+        "",
+        "      - name: Install dependencies",
+        "        run: npm ci --ignore-scripts",
+      ].join("\n"),
+    );
+    expect(regressedCacheBeforeInstall).not.toBe(live.ciSource);
+    expect(
+      validateCiWebWorkflowPolicy({ ...live, ciSource: regressedCacheBeforeInstall }),
+    ).toContain("ci.yml jobs.web must run actions/cache after npm ci --ignore-scripts");
+
+    const regressedCacheAfterTests = live.ciSource
+      .replace(`${cacheStepBlock}\n\n`, "")
+      .replace(
+        "        run: npm test\n",
+        `        run: npm test\n\n${cacheStepBlock}\n`,
+      );
+    expect(regressedCacheAfterTests).not.toBe(live.ciSource);
+    expect(
+      validateCiWebWorkflowPolicy({ ...live, ciSource: regressedCacheAfterTests }),
+    ).toContain("ci.yml jobs.web must run actions/cache before npm test");
+
+    const regressedWrongCachePath = live.ciSource.replace(
+      "          path: node_modules/.cache/bookward-vitest-bundles",
+      "          path: node_modules/.cache/wrong-dir",
+    );
+    expect(
+      validateCiWebWorkflowPolicy({ ...live, ciSource: regressedWrongCachePath }),
+    ).toContain(
+      `ci.yml jobs.web actions/cache step must set path: ${VITEST_BUNDLE_CACHE_PATH}`,
+    );
 
     const regressedPreBuildTestOrder = live.ciSource.replace(
       [

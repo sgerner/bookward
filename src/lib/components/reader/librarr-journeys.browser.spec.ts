@@ -8,6 +8,11 @@ describe("LibrarrModal live SSE search, Retry keyboard focus retention, and part
   let session: CdpBrowserSession;
   let searchMode: "error" | "stream" = "error";
   let failSecondDownload = true;
+  let handoffsResponse: {
+    candidate_id: number;
+    handoffs: Array<Record<string, unknown>>;
+    result_identities: string[];
+  } | null = null;
   const downloadAttempts: string[] = [];
 
   beforeAll(async () => {
@@ -104,6 +109,20 @@ describe("LibrarrModal live SSE search, Retry keyboard focus retention, and part
       { width: 1280, height: 900 },
       {
         onRequest: async (req) => {
+          if (req.url.pathname === "/api/librarr/handoffs") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json; charset=utf-8" },
+              body: JSON.stringify(
+                handoffsResponse ?? {
+                  candidate_id: 501,
+                  handoffs: [],
+                  result_identities: [],
+                },
+              ),
+            };
+          }
+
           if (req.url.pathname === "/api/librarr/search/stream") {
             if (searchMode === "error") {
               return {
@@ -319,5 +338,75 @@ describe("LibrarrModal live SSE search, Retry keyboard focus retention, and part
       announcements: ["1 high-confidence match added to Librarr."],
       restoredTriggerFocus: true,
     });
+  });
+
+  it("hydrates persistent handoff banner and Requested badges across reopen and keeps alternate format requestable", async () => {
+    searchMode = "stream";
+    handoffsResponse = {
+      candidate_id: 501,
+      handoffs: [
+        {
+          id: 10,
+          candidate_id: 501,
+          media_type: "ebook",
+          handoff_kind: "download",
+          result_identity: "ebook:ed-epub-1",
+          result_title: "Children of Time (EPUB)",
+          updated_at: "2026-12-07 18:00:00",
+        },
+      ],
+      result_identities: ["ebook:ed-epub-1"],
+    };
+
+    const hydrated = await session.evaluate<{
+      bannerText: string;
+      requestedBadges: number;
+      firstActionDisabled: string | null;
+      firstActionText: string;
+      secondActionDisabled: string | null;
+      altFormatFirstActionDisabled: string | null;
+    }>(`(async () => {
+      const trigger = document.getElementById("open-librarr-trigger");
+      trigger.click();
+      for (let i = 0; i < 40 && !document.querySelector('dialog[open] [data-librarr-handoff-banner]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      for (let i = 0; i < 40 && document.querySelectorAll('dialog[open] article').length < 3; i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const dialog = document.querySelector('dialog[open][aria-labelledby="librarr-search-title"]');
+      const bannerText = dialog.querySelector('[data-librarr-handoff-banner]')?.textContent?.replace(/\\s+/g, " ").trim() ?? "";
+      const requestedBadges = dialog.querySelectorAll('[data-librarr-requested-badge]').length;
+      const actions = Array.from(dialog.querySelectorAll('[data-librarr-result-action]'));
+      const firstActionDisabled = actions[0]?.getAttribute("aria-disabled") ?? null;
+      const firstActionText = actions[0]?.textContent?.trim() ?? "";
+      const secondActionDisabled = actions[1]?.getAttribute("aria-disabled") ?? null;
+
+      // Switch to alternate format (audiobook) — banner stays visible while audiobook results remain requestable
+      const select = dialog.querySelector('#librarr-media-type');
+      select.value = "audiobook";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      for (let i = 0; i < 40 && dialog.querySelectorAll('article').length < 3; i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 40));
+      const altActions = Array.from(dialog.querySelectorAll('[data-librarr-result-action]'));
+      const altFormatFirstActionDisabled = altActions[0]?.getAttribute("aria-disabled") ?? null;
+      return {
+        bannerText,
+        requestedBadges,
+        firstActionDisabled,
+        firstActionText,
+        secondActionDisabled,
+        altFormatFirstActionDisabled,
+      };
+    })()`);
+
+    expect(hydrated.bannerText).toContain("Previously sent to Librarr:");
+    expect(hydrated.bannerText).toContain("Ebook downloaded");
+    expect(hydrated.requestedBadges).toBeGreaterThanOrEqual(1);
+    expect(hydrated.firstActionDisabled).toBe("true");
+    expect(hydrated.firstActionText).toContain("Requested");
+    expect(hydrated.altFormatFirstActionDisabled).toBe("false");
   });
 });

@@ -9,10 +9,13 @@ import shlex
 import subprocess
 import sys
 import tomllib
+from urllib.parse import unquote, urlparse
 
+from packaging.markers import InvalidMarker, Marker
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
-from packaging.utils import canonicalize_name
+from packaging.tags import Tag, compatible_tags, cpython_tags
+from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 import pytest
 import yaml
@@ -20,8 +23,12 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 AGENTS_DOC_PATH = REPO_ROOT / "AGENTS.md"
+GITIGNORE_PATH = REPO_ROOT / ".gitignore"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 CODEQL_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "codeql.yml"
+DEPENDENCY_REVIEW_WORKFLOW_PATH = (
+    REPO_ROOT / ".github" / "workflows" / "dependency-review.yml"
+)
 PUBLISH_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "publish.yml"
 ENGINE_DOCKERFILE_PATH = REPO_ROOT / "engine" / "Dockerfile"
 DEPENDABOT_CONFIG_PATH = REPO_ROOT / ".github" / "dependabot.yml"
@@ -37,6 +44,8 @@ CI_EXPECTED_PERMISSIONS = {"contents": "read"}
 CI_REQUIRED_JOBS = ("web", "engine", "smoke", "containers")
 CODEQL_EXPECTED_PERMISSIONS = {"contents": "read", "security-events": "write"}
 CODEQL_REQUIRED_JOBS = ("analyze",)
+DEPENDENCY_REVIEW_EXPECTED_PERMISSIONS = {"contents": "read"}
+DEPENDENCY_REVIEW_REQUIRED_JOBS = ("dependency-review",)
 
 
 def _load_workflow(path: Path) -> dict:
@@ -742,6 +751,17 @@ def _validate_codeql_workflow_policy(codeql: dict) -> list[str]:
     )
 
 
+def _validate_dependency_review_workflow_policy(
+    dependency_review: dict,
+) -> list[str]:
+    return _validate_workflow_security_policy(
+        dependency_review,
+        workflow_name="dependency-review.yml",
+        expected_permissions=DEPENDENCY_REVIEW_EXPECTED_PERMISSIONS,
+        required_jobs=DEPENDENCY_REVIEW_REQUIRED_JOBS,
+    )
+
+
 def test_ci_workflow_runs_engine_pytest_and_protects_main_and_tag_refs():
     ci = _load_workflow(CI_WORKFLOW_PATH)
 
@@ -831,11 +851,14 @@ def _rotate_action_shas(workflow_text: str) -> str:
 def test_ci_and_codeql_workflows_enforce_security_policy_and_allow_dependabot_sha_rotations():
     ci_raw = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
     codeql_raw = CODEQL_WORKFLOW_PATH.read_text(encoding="utf-8")
+    dependency_review_raw = DEPENDENCY_REVIEW_WORKFLOW_PATH.read_text(encoding="utf-8")
     ci = _load_workflow(CI_WORKFLOW_PATH)
     codeql = _load_workflow(CODEQL_WORKFLOW_PATH)
+    dependency_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
 
     assert _validate_ci_workflow_policy(ci) == []
     assert _validate_codeql_workflow_policy(codeql) == []
+    assert _validate_dependency_review_workflow_policy(dependency_review) == []
 
     # Verify Docker Go templates in ci.yml containers job remain intact and allowed.
     containers_runs = "\n".join(
@@ -847,10 +870,18 @@ def test_ci_and_codeql_workflows_enforce_security_policy_and_allow_dependabot_sh
     # Weekly Dependabot github-actions updates rotate 40-char lowercase hex SHAs.
     rotated_ci_raw = _rotate_action_shas(ci_raw)
     rotated_codeql_raw = _rotate_action_shas(codeql_raw)
+    rotated_dependency_review_raw = _rotate_action_shas(dependency_review_raw)
     assert rotated_ci_raw != ci_raw
     assert rotated_codeql_raw != codeql_raw
+    assert rotated_dependency_review_raw != dependency_review_raw
     assert _validate_ci_workflow_policy(yaml.safe_load(rotated_ci_raw)) == []
     assert _validate_codeql_workflow_policy(yaml.safe_load(rotated_codeql_raw)) == []
+    assert (
+        _validate_dependency_review_workflow_policy(
+            yaml.safe_load(rotated_dependency_review_raw)
+        )
+        == []
+    )
 
     # Local ./ actions and boundary timeout-minutes (1 and 60) with matching explicit
     # job-level permissions are accepted.
@@ -869,6 +900,16 @@ def test_ci_and_codeql_workflows_enforce_security_policy_and_allow_dependabot_sh
         "security-events": "write",
     }
     assert _validate_codeql_workflow_policy(explicit_perm_codeql) == []
+
+    local_action_dep_review = copy.deepcopy(dependency_review)
+    local_action_dep_review["jobs"]["dependency-review"]["timeout-minutes"] = 60
+    local_action_dep_review["jobs"]["dependency-review"]["permissions"] = {
+        "contents": "read"
+    }
+    local_action_dep_review["jobs"]["dependency-review"]["steps"].append(
+        {"name": "Local helper", "uses": "./.github/actions/local-helper"}
+    )
+    assert _validate_dependency_review_workflow_policy(local_action_dep_review) == []
 
 
 @pytest.mark.parametrize(
@@ -898,10 +939,31 @@ def test_ci_and_codeql_policy_rejects_mutable_tags_and_invalid_action_shas(
     codeql_errors = _validate_codeql_workflow_policy(codeql)
     assert any("must be pinned to a 40-char commit SHA" in err for err in codeql_errors)
 
+    dep_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
+    dep_review["jobs"]["dependency-review"]["steps"][0]["uses"] = bad_uses
+    dep_review_errors = _validate_dependency_review_workflow_policy(dep_review)
+    assert any(
+        "must be pinned to a 40-char commit SHA" in err for err in dep_review_errors
+    )
+
+    extra_job_dep_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
+    extra_job_dep_review["jobs"]["extra"] = {
+        "runs-on": "ubuntu-latest",
+        "timeout-minutes": 5,
+        "steps": [{"name": "Unpinned extra step", "uses": bad_uses}],
+    }
+    extra_job_errors = _validate_dependency_review_workflow_policy(extra_job_dep_review)
+    assert any(
+        "dependency-review.yml jobs.extra" in err
+        and "must be pinned to a 40-char commit SHA" in err
+        for err in extra_job_errors
+    )
+
 
 def test_ci_and_codeql_policy_rejects_altered_permissions_and_privileged_triggers():
     base_ci = _load_workflow(CI_WORKFLOW_PATH)
     base_codeql = _load_workflow(CODEQL_WORKFLOW_PATH)
+    base_dep_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
 
     # CI root and job permissions mutations.
     for bad_ci_perms in (
@@ -930,6 +992,30 @@ def test_ci_and_codeql_policy_rejects_altered_permissions_and_privileged_trigger
                 for err in job_errors
             )
 
+        mutated_dep_root = copy.deepcopy(base_dep_review)
+        if bad_ci_perms is None:
+            mutated_dep_root.pop("permissions", None)
+        else:
+            mutated_dep_root["permissions"] = copy.deepcopy(bad_ci_perms)
+        dep_root_errors = _validate_dependency_review_workflow_policy(mutated_dep_root)
+        assert any(
+            "dependency-review.yml root permissions" in err for err in dep_root_errors
+        )
+        assert any(
+            "dependency-review.yml jobs.dependency-review effective permissions" in err
+            for err in dep_root_errors
+        )
+
+        mutated_dep_job = copy.deepcopy(base_dep_review)
+        mutated_dep_job["jobs"]["dependency-review"]["permissions"] = copy.deepcopy(
+            bad_ci_perms
+        )
+        dep_job_errors = _validate_dependency_review_workflow_policy(mutated_dep_job)
+        assert any(
+            "dependency-review.yml jobs.dependency-review effective permissions" in err
+            for err in dep_job_errors
+        )
+
     missing_ci_job = copy.deepcopy(base_ci)
     missing_ci_job["jobs"].pop("smoke", None)
     assert "ci.yml must define job 'smoke'" in _validate_ci_workflow_policy(
@@ -941,6 +1027,36 @@ def test_ci_and_codeql_policy_rejects_altered_permissions_and_privileged_trigger
     assert [
         "codeql.yml must define a non-empty jobs mapping"
     ] == _validate_codeql_workflow_policy(missing_codeql_job)
+
+    missing_dep_review_job = copy.deepcopy(base_dep_review)
+    missing_dep_review_job["jobs"].pop("dependency-review", None)
+    assert [
+        "dependency-review.yml must define a non-empty jobs mapping"
+    ] == _validate_dependency_review_workflow_policy(missing_dep_review_job)
+
+    extra_job_escalated = copy.deepcopy(base_dep_review)
+    extra_job_escalated["jobs"]["extra"] = {
+        "runs-on": "ubuntu-latest",
+        "timeout-minutes": 5,
+        "permissions": {"contents": "write"},
+        "steps": [{"name": "Safe step", "run": "echo ok"}],
+    }
+    assert any(
+        "dependency-review.yml jobs.extra effective permissions" in err
+        for err in _validate_dependency_review_workflow_policy(extra_job_escalated)
+    )
+
+    reusable_job_dep_review = copy.deepcopy(base_dep_review)
+    reusable_job_dep_review["jobs"]["extra"] = {
+        "uses": "org/repo/.github/workflows/reusable.yml@main",
+        "timeout-minutes": 5,
+        "steps": [{"name": "Placeholder", "run": "echo ok"}],
+    }
+    assert any(
+        "dependency-review.yml jobs.extra must run steps directly rather than calling a reusable workflow"
+        in err
+        for err in _validate_dependency_review_workflow_policy(reusable_job_dep_review)
+    )
 
     # CodeQL root and analyze job permissions mutations.
     for bad_codeql_perms in (
@@ -995,6 +1111,13 @@ def test_ci_and_codeql_policy_rejects_altered_permissions_and_privileged_trigger
         in _validate_codeql_workflow_policy(prt_scalar_codeql)
     )
 
+    prt_dep_review = copy.deepcopy(base_dep_review)
+    prt_dep_review[True]["pull_request_target"] = None
+    assert (
+        "dependency-review.yml must not use pull_request_target trigger"
+        in _validate_dependency_review_workflow_policy(prt_dep_review)
+    )
+
 
 @pytest.mark.parametrize(
     "bad_timeout",
@@ -1035,6 +1158,33 @@ def test_ci_and_codeql_policy_rejects_missing_boolean_and_unbounded_timeouts(
         for err in codeql_errors
     )
 
+    dep_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
+    if bad_timeout is None:
+        dep_review["jobs"]["dependency-review"].pop("timeout-minutes", None)
+    else:
+        dep_review["jobs"]["dependency-review"]["timeout-minutes"] = bad_timeout
+    dep_review_errors = _validate_dependency_review_workflow_policy(dep_review)
+    assert any(
+        "dependency-review.yml jobs.dependency-review timeout-minutes must be an integer from 1 to 60"
+        in err
+        for err in dep_review_errors
+    )
+
+    extra_job_dep_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
+    extra_job: dict[str, object] = {
+        "runs-on": "ubuntu-latest",
+        "steps": [{"name": "Safe step", "run": "echo ok"}],
+    }
+    if bad_timeout is not None:
+        extra_job["timeout-minutes"] = bad_timeout
+    extra_job_dep_review["jobs"]["extra"] = extra_job
+    extra_errors = _validate_dependency_review_workflow_policy(extra_job_dep_review)
+    assert any(
+        "dependency-review.yml jobs.extra timeout-minutes must be an integer from 1 to 60"
+        in err
+        for err in extra_errors
+    )
+
 
 @pytest.mark.parametrize(
     "injected_script",
@@ -1064,6 +1214,29 @@ def test_ci_and_codeql_policy_rejects_gha_expressions_in_run_scripts(
         "must not interpolate ${{ ... }} expressions" in err for err in codeql_errors
     )
 
+    dep_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
+    dep_review["jobs"]["dependency-review"]["steps"].append(
+        {"name": "Unsafe script", "run": injected_script}
+    )
+    dep_review_errors = _validate_dependency_review_workflow_policy(dep_review)
+    assert any(
+        "must not interpolate ${{ ... }} expressions" in err
+        for err in dep_review_errors
+    )
+
+    extra_job_dep_review = _load_workflow(DEPENDENCY_REVIEW_WORKFLOW_PATH)
+    extra_job_dep_review["jobs"]["extra"] = {
+        "runs-on": "ubuntu-latest",
+        "timeout-minutes": 5,
+        "steps": [{"name": "Unsafe extra script", "run": injected_script}],
+    }
+    extra_errors = _validate_dependency_review_workflow_policy(extra_job_dep_review)
+    assert any(
+        "dependency-review.yml jobs.extra" in err
+        and "must not interpolate ${{ ... }} expressions" in err
+        for err in extra_errors
+    )
+
 
 def _validate_uv_pin_parity(
     *,
@@ -1083,7 +1256,7 @@ def _validate_uv_pin_parity(
         return ["engine/Dockerfile must not be empty"]
 
     export_from_match = re.fullmatch(
-        r"FROM\s+ghcr\.io/astral-sh/uv:(\d+\.\d+\.\d+)-python3\.12-[^\s@]+@sha256:[0-9a-f]{64}\s+AS\s+export",
+        r"FROM\s+(?:--platform=\$BUILDPLATFORM\s+)?ghcr\.io/astral-sh/uv:(\d+\.\d+\.\d+)-python3\.12-[^\s@]+@sha256:[0-9a-f]{64}\s+AS\s+export",
         dockerfile_lines[0],
     )
     if export_from_match is None:
@@ -1422,7 +1595,7 @@ def test_dependabot_isolates_uv_docker_updates_without_registry_prefix_and_prese
 
     alt_digest = "b" * 64 if f"@sha256:{'a' * 64}" in dockerfile_raw else "a" * 64
     rebuilt_digest_dockerfile = re.sub(
-        r"(FROM\s+ghcr\.io/astral-sh/uv:\d+\.\d+\.\d+-python3\.12-[^\s@]+@sha256:)[0-9a-f]{64}",
+        r"(FROM\s+(?:--platform=\$BUILDPLATFORM\s+)?ghcr\.io/astral-sh/uv:\d+\.\d+\.\d+-python3\.12-[^\s@]+@sha256:)[0-9a-f]{64}",
         rf"\g<1>{alt_digest}",
         dockerfile_raw,
         count=1,
@@ -1439,7 +1612,7 @@ def test_dependabot_isolates_uv_docker_updates_without_registry_prefix_and_prese
     )
 
     drifted_uv_dockerfile = re.sub(
-        r"(FROM\s+ghcr\.io/astral-sh/uv:\d+\.\d+\.)(\d+)(-python3\.12-)",
+        r"(FROM\s+(?:--platform=\$BUILDPLATFORM\s+)?ghcr\.io/astral-sh/uv:\d+\.\d+\.)(\d+)(-python3\.12-)",
         lambda m: f"{m.group(1)}{int(m.group(2)) + 1}{m.group(3)}",
         dockerfile_raw,
         count=1,
@@ -1857,6 +2030,140 @@ def _validate_publish_multiplatform_policy(publish: dict) -> list[str]:
     return errors
 
 
+def _validate_publish_attestation_policy(publish: dict) -> list[str]:
+    errors: list[str] = []
+    jobs = publish.get("jobs", {})
+    if not isinstance(jobs, dict):
+        return ["publish.yml missing jobs mapping"]
+
+    publish_job = jobs.get("publish")
+    if not isinstance(publish_job, dict):
+        errors.append("publish.yml missing jobs.publish mapping")
+    else:
+        outputs = publish_job.get("outputs")
+        expected_outputs = {
+            "owner": "${{ steps.release.outputs.owner }}",
+            "web_digest": "${{ steps.web-build.outputs.digest }}",
+            "engine_digest": "${{ steps.engine-build.outputs.digest }}",
+        }
+        if not isinstance(outputs, dict):
+            errors.append("jobs.publish must define outputs for owner, web_digest, and engine_digest")
+        else:
+            for key, expected_expr in expected_outputs.items():
+                if outputs.get(key) != expected_expr:
+                    errors.append(f"jobs.publish.outputs.{key} must be {expected_expr}")
+
+    attest_job = jobs.get("attest")
+    if not isinstance(attest_job, dict):
+        return [*errors, "publish.yml missing jobs.attest mapping"]
+
+    if "uses" in attest_job:
+        errors.append("jobs.attest must run attestation steps directly")
+
+    needs = attest_job.get("needs")
+    if needs != "publish" and needs != ["publish"]:
+        errors.append(f"jobs.attest must set needs: publish, got {needs!r}")
+
+    if attest_job.get("runs-on") != "ubuntu-latest":
+        errors.append(
+            f"jobs.attest must set runs-on: ubuntu-latest, got {attest_job.get('runs-on')!r}"
+        )
+
+    timeout_minutes = attest_job.get("timeout-minutes")
+    if (
+        isinstance(timeout_minutes, bool)
+        or not isinstance(timeout_minutes, int)
+        or not (1 <= timeout_minutes <= MAX_JOB_TIMEOUT_MINUTES)
+    ):
+        errors.append(
+            "jobs.attest timeout-minutes must be an integer "
+            f"from 1 to {MAX_JOB_TIMEOUT_MINUTES}, got {timeout_minutes!r}"
+        )
+
+    expected_permissions = {
+        "id-token": "write",
+        "attestations": "write",
+        "packages": "read",
+    }
+    permissions = attest_job.get("permissions")
+    if isinstance(permissions, dict) and permissions.get("packages") == "write":
+        errors.append("jobs.attest must not grant packages: write")
+    if isinstance(permissions, dict) and permissions.get("contents") == "write":
+        errors.append("jobs.attest must not grant contents: write")
+    if permissions != expected_permissions:
+        errors.append(
+            f"jobs.attest permissions must be {expected_permissions!r}, got {permissions!r}"
+        )
+
+    steps = attest_job.get("steps")
+    if not isinstance(steps, list):
+        return [*errors, "jobs.attest.steps must be a list"]
+
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        uses = step.get("uses")
+        if isinstance(uses, str) and uses.startswith("actions/checkout@"):
+            errors.append("jobs.attest must not run actions/checkout")
+        if "run" in step:
+            errors.append("jobs.attest must not define shell run steps")
+        if isinstance(uses, str) and not uses.startswith("./"):
+            if PINNED_EXTERNAL_ACTION_RE.fullmatch(uses) is None:
+                errors.append(
+                    f"External action {uses!r} in jobs.attest must be pinned to a 40-char commit SHA"
+                )
+
+    attest_steps = [
+        step
+        for step in steps
+        if isinstance(step, dict)
+        and isinstance(step.get("uses"), str)
+        and step["uses"].startswith("actions/attest-build-provenance@")
+    ]
+    if len(steps) != 2 or len(attest_steps) != 2:
+        errors.append(
+            f"jobs.attest must define exactly 2 actions/attest-build-provenance steps, found {len(attest_steps)} of {len(steps)}"
+        )
+
+    for step in attest_steps:
+        step_with = step.get("with")
+        if not isinstance(step_with, dict):
+            errors.append(f"attest step {step.get('name')!r} missing with inputs")
+            continue
+        if "push-to-registry" in step_with:
+            errors.append(
+                f"attest step {step.get('name')!r} must leave push-to-registry unset"
+            )
+
+    expected_targets = (
+        (
+            "bookward",
+            "ghcr.io/${{ needs.publish.outputs.owner }}/bookward",
+            "${{ needs.publish.outputs.web_digest }}",
+        ),
+        (
+            "bookward-engine",
+            "ghcr.io/${{ needs.publish.outputs.owner }}/bookward-engine",
+            "${{ needs.publish.outputs.engine_digest }}",
+        ),
+    )
+    for label, subject_name, subject_digest in expected_targets:
+        matching = [
+            step
+            for step in attest_steps
+            if isinstance(step.get("with"), dict)
+            and step["with"].get("subject-name") == subject_name
+        ]
+        if len(matching) != 1:
+            errors.append(f"jobs.attest must attest subject-name {subject_name}")
+        elif matching[0]["with"].get("subject-digest") != subject_digest:
+            errors.append(
+                f"attest step for {label} must set subject-digest to {subject_digest}"
+            )
+
+    return errors
+
+
 def test_publish_job_determines_latest_release_after_lock_with_full_tag_history():
     publish = _load_workflow(PUBLISH_WORKFLOW_PATH)
     assert _validate_publish_oci_annotations(publish) == []
@@ -2060,6 +2367,124 @@ def test_publish_workflow_enforces_qemu_multiplatform_builds_and_ci_cache_alignm
     )
 
 
+def test_publish_workflow_attests_promoted_digests_with_least_privilege_oidc():
+    publish_raw = PUBLISH_WORKFLOW_PATH.read_text(encoding="utf-8")
+    publish = _load_workflow(PUBLISH_WORKFLOW_PATH)
+
+    assert publish["jobs"]["publish"]["permissions"] == {
+        "contents": "read",
+        "packages": "write",
+    }
+    assert publish["jobs"]["publish"]["outputs"] == {
+        "owner": "${{ steps.release.outputs.owner }}",
+        "web_digest": "${{ steps.web-build.outputs.digest }}",
+        "engine_digest": "${{ steps.engine-build.outputs.digest }}",
+    }
+
+    attest_job = publish["jobs"]["attest"]
+    assert attest_job["needs"] == "publish"
+    assert attest_job["runs-on"] == "ubuntu-latest"
+    assert attest_job["timeout-minutes"] == 10
+    assert attest_job["permissions"] == {
+        "id-token": "write",
+        "attestations": "write",
+        "packages": "read",
+    }
+    assert len(attest_job["steps"]) == 2
+    assert _validate_publish_attestation_policy(publish) == []
+
+    # Weekly Dependabot 40-char SHA rotations remain valid for jobs.attest too.
+    rotated_publish_raw = _rotate_action_shas(publish_raw)
+    assert rotated_publish_raw != publish_raw
+    assert _validate_publish_attestation_policy(yaml.safe_load(rotated_publish_raw)) == []
+
+    # Reject missing attest job.
+    missing_attest = copy.deepcopy(publish)
+    missing_attest["jobs"].pop("attest")
+    assert "publish.yml missing jobs.attest mapping" in _validate_publish_attestation_policy(
+        missing_attest
+    )
+
+    # Reject missing publish output.
+    missing_output = copy.deepcopy(publish)
+    missing_output["jobs"]["publish"]["outputs"].pop("engine_digest")
+    assert (
+        "jobs.publish.outputs.engine_digest must be ${{ steps.engine-build.outputs.digest }}"
+        in _validate_publish_attestation_policy(missing_output)
+    )
+
+    # Reject wrong needs.
+    wrong_needs = copy.deepcopy(publish)
+    wrong_needs["jobs"]["attest"]["needs"] = "checks"
+    assert any(
+        "jobs.attest must set needs: publish" in err
+        for err in _validate_publish_attestation_policy(wrong_needs)
+    )
+
+    # Reject invalid timeout.
+    bad_timeout = copy.deepcopy(publish)
+    bad_timeout["jobs"]["attest"]["timeout-minutes"] = 0
+    assert any(
+        "jobs.attest timeout-minutes must be an integer from 1 to 60" in err
+        for err in _validate_publish_attestation_policy(bad_timeout)
+    )
+
+    # Reject broadened permissions (packages: write or contents: write).
+    packages_write = copy.deepcopy(publish)
+    packages_write["jobs"]["attest"]["permissions"]["packages"] = "write"
+    packages_write_errors = _validate_publish_attestation_policy(packages_write)
+    assert "jobs.attest must not grant packages: write" in packages_write_errors
+
+    contents_write = copy.deepcopy(publish)
+    contents_write["jobs"]["attest"]["permissions"]["contents"] = "write"
+    contents_write_errors = _validate_publish_attestation_policy(contents_write)
+    assert "jobs.attest must not grant contents: write" in contents_write_errors
+
+    # Reject unpinned action ref.
+    unpinned = copy.deepcopy(publish)
+    unpinned["jobs"]["attest"]["steps"][0]["uses"] = "actions/attest-build-provenance@v4"
+    assert (
+        "External action 'actions/attest-build-provenance@v4' in jobs.attest must be pinned to a 40-char commit SHA"
+        in _validate_publish_attestation_policy(unpinned)
+    )
+
+    # Reject swapped subject-digest wiring.
+    swapped_digest = copy.deepcopy(publish)
+    swapped_digest["jobs"]["attest"]["steps"][1]["with"]["subject-digest"] = (
+        "${{ needs.publish.outputs.web_digest }}"
+    )
+    assert (
+        "attest step for bookward-engine must set subject-digest to ${{ needs.publish.outputs.engine_digest }}"
+        in _validate_publish_attestation_policy(swapped_digest)
+    )
+
+    # Reject explicit push-to-registry.
+    push_to_registry = copy.deepcopy(publish)
+    push_to_registry["jobs"]["attest"]["steps"][0]["with"]["push-to-registry"] = True
+    assert (
+        "attest step 'Attest Bookward image' must leave push-to-registry unset"
+        in _validate_publish_attestation_policy(push_to_registry)
+    )
+
+    # Reject actions/checkout or shell run step in jobs.attest.
+    with_checkout = copy.deepcopy(publish)
+    with_checkout["jobs"]["attest"]["steps"].insert(
+        0,
+        {
+            "name": "Check out source",
+            "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        },
+    )
+    checkout_errors = _validate_publish_attestation_policy(with_checkout)
+    assert "jobs.attest must not run actions/checkout" in checkout_errors
+
+    with_run = copy.deepcopy(publish)
+    with_run["jobs"]["attest"]["steps"].append({"name": "Debug", "run": "echo hi"})
+    assert "jobs.attest must not define shell run steps" in _validate_publish_attestation_policy(
+        with_run
+    )
+
+
 @pytest.mark.parametrize(
     ("existing_tags", "candidate_tag", "expected_latest"),
     [
@@ -2127,3 +2552,509 @@ def test_serialized_publish_orders_always_leave_latest_on_highest_release(tmp_pa
         if _run_determine_latest_release(backfill_repo, release_script, tag) == "true":
             ghcr_latest = tag
     assert ghcr_latest == "v1.0.2"
+
+
+def test_gitignore_excludes_runtime_secrets_databases_and_backups_without_hiding_tracked_routes(
+    tmp_path: Path,
+):
+    repo_dir = tmp_path / "gitignore_repo"
+    _init_git_repo(repo_dir)
+    (repo_dir / ".gitignore").write_text(
+        GITIGNORE_PATH.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    def _check_ignored(paths: list[str]) -> set[str]:
+        result = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.excludesFile=/dev/null",
+                "check-ignore",
+                "--no-index",
+                *paths,
+            ],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode in (0, 1), result.stderr
+        return set(result.stdout.splitlines())
+
+    ignored_runtime_paths = [
+        ".env",
+        ".env.local",
+        ".env.test",
+        "src/.env.test",
+        "engine/.env",
+        "data/afterword.db",
+        "data/afterword.db-wal",
+        "data/afterword.db-shm",
+        "data/afterword.db.auth.sqlite3",
+        "data/afterword.db.auth.sqlite3-wal",
+        "data/afterword.db.auth.sqlite3-shm",
+        "data/secret.key",
+        "data/auth_registry.secret.key",
+        "data/profiles/test-profile.sqlite3",
+        "data/profiles/test-profile.sqlite3-wal",
+        "data/profiles/test-profile.sqlite3-shm",
+        "data/profiles/test-profile.sqlite3.secret.key",
+        "data/.afterword.bookward-restore-in-progress.json",
+        "data/.afterword.bookward-restore-in-progress.json.key",
+        "data/.bookward-restore-in-progress.json.key",
+        "backups/bookward-20260101T000000Z-12345678.sqlite3",
+        "backups/bookward-20260101T000000Z-12345678.secret.key",
+        "backups/bookward-20260101T000000Z-12345678.manifest.json",
+        "engine/backups/bookward-20260101T000000Z-12345678.sqlite3",
+        "data/backups/bookward-20260101T000000Z-12345678.sqlite3",
+        "bookward-20260101T000000Z-12345678.manifest.json",
+        "secret.key",
+        "auth_registry.secret.key",
+        "bookward-20260101T000000Z-12345678.secret.key",
+    ]
+    ignored = _check_ignored(ignored_runtime_paths)
+    missing_ignores = [path for path in ignored_runtime_paths if path not in ignored]
+    assert missing_ignores == [], f"Expected runtime paths to be ignored: {missing_ignores}"
+
+    unignored_tracked_paths = [
+        ".env.example",
+        "src/routes/api/backups/+server.ts",
+        "src/lib/backup-status.ts",
+        "engine/afterword_engine/backups.py",
+        "engine/afterword_engine/secrets.py",
+        "engine/afterword_engine/registry_keys.py",
+        "engine/tests/test_backups.py",
+    ]
+    unexpectedly_ignored = sorted(_check_ignored(unignored_tracked_paths))
+    assert (
+        unexpectedly_ignored == []
+    ), f"Tracked paths must not be ignored by .gitignore: {unexpectedly_ignored}"
+
+
+def test_git_tracked_files_match_no_gitignore_rules_and_only_env_example_for_sensitive_globs():
+    tracked_ignored = subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.excludesFile=/dev/null",
+            "ls-files",
+            "-ci",
+            "--exclude-standard",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert (
+        tracked_ignored == []
+    ), f"Tracked files must not match .gitignore rules: {tracked_ignored}"
+
+    sensitive_globs = [
+        ":(glob)**/.env*",
+        ":(glob)**/*.db*",
+        ":(glob)**/*.sqlite*",
+        ":(glob)**/*secret.key",
+        ":(glob)**/*.bookward-restore-in-progress.json*",
+        ":(glob)**/bookward-*.manifest.json",
+        "backups/",
+        "engine/backups/",
+        "data/backups/",
+        "data/profiles/",
+    ]
+    tracked_sensitive = subprocess.run(
+        ["git", "ls-files", "--", *sensitive_globs],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert tracked_sensitive == [".env.example"]
+
+
+TARGET_LINUX_ARCHITECTURES = ("x86_64", "aarch64")
+ENGINE_CONTAINER_PYTHON_VERSION = (3, 12)
+ENGINE_CONTAINER_GLIBC_VERSION = (2, 41)  # Debian Trixie in python:3.12-slim
+WHEEL_SHA256_HASH_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
+
+
+def _linux_cp312_marker_environment(arch: str) -> dict[str, str]:
+    py_major, py_minor = ENGINE_CONTAINER_PYTHON_VERSION
+    py_ver = f"{py_major}.{py_minor}"
+    return {
+        "os_name": "posix",
+        "sys_platform": "linux",
+        "platform_machine": arch,
+        "platform_python_implementation": "CPython",
+        "platform_release": "6.6.0",
+        "platform_system": "Linux",
+        "platform_version": "#1 SMP",
+        "python_version": py_ver,
+        "python_full_version": f"{py_ver}.0",
+        "implementation_name": "cpython",
+        "implementation_version": f"{py_ver}.0",
+    }
+
+
+def _linux_cp312_compatible_tags(
+    arch: str,
+    *,
+    python_version: tuple[int, int] = ENGINE_CONTAINER_PYTHON_VERSION,
+    glibc_version: tuple[int, int] = ENGINE_CONTAINER_GLIBC_VERSION,
+) -> frozenset[Tag]:
+    glibc_major, glibc_minor = glibc_version
+    platforms = [
+        f"manylinux_{glibc_major}_{minor}_{arch}" for minor in range(glibc_minor, 4, -1)
+    ]
+    if glibc_version >= (2, 17):
+        platforms.append(f"manylinux2014_{arch}")
+    if arch == "x86_64":
+        if glibc_version >= (2, 12):
+            platforms.append("manylinux2010_x86_64")
+        if glibc_version >= (2, 5):
+            platforms.append("manylinux1_x86_64")
+    platforms.append(f"linux_{arch}")
+
+    py_major, py_minor = python_version
+    abi = f"cp{py_major}{py_minor}"
+    tags = set(cpython_tags(python_version, abis=[abi], platforms=platforms))
+    tags.update(compatible_tags(python_version, interpreter=abi, platforms=platforms))
+    return frozenset(tags)
+
+
+def _evaluate_uv_lock_marker(
+    raw_marker: object,
+    env: dict[str, str],
+    *,
+    context: str,
+    errors: list[str],
+) -> bool:
+    if raw_marker is None:
+        return True
+    if not isinstance(raw_marker, str):
+        errors.append(f"Invalid marker on {context}: expected string, got {raw_marker!r}")
+        return False
+    try:
+        return Marker(raw_marker).evaluate(env)
+    except InvalidMarker as exc:
+        errors.append(f"Invalid PEP 508 marker on {context}: {raw_marker!r} ({exc})")
+        return False
+
+
+def _collect_engine_container_closure(
+    uv_lock: dict,
+    *,
+    arch: str,
+    root_name: str = "bookward-engine",
+) -> tuple[list[dict], list[str]]:
+    errors: list[str] = []
+    packages = uv_lock.get("package")
+    if not isinstance(packages, list):
+        return [], ["engine/uv.lock must define a [[package]] list"]
+
+    by_name: dict[str, list[tuple[int, dict]]] = {}
+    for idx, pkg in enumerate(packages):
+        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
+            by_name.setdefault(canonicalize_name(pkg["name"]), []).append((idx, pkg))
+
+    canonical_root = canonicalize_name(root_name)
+    root_entries = by_name.get(canonical_root, [])
+    if not root_entries:
+        return [], [f"engine/uv.lock is missing root package {root_name!r}"]
+
+    root_idx, root_pkg = root_entries[0]
+    build_deps = root_pkg.get("dev-dependencies", {}).get("build")
+    if not isinstance(build_deps, list) or not build_deps:
+        errors.append(
+            f"engine/uv.lock root package {root_name!r} must define non-empty dev-dependencies.build"
+        )
+        build_deps = []
+
+    runtime_deps = root_pkg.get("dependencies", [])
+    if not isinstance(runtime_deps, list):
+        errors.append(f"engine/uv.lock root package {root_name!r} dependencies must be a list")
+        runtime_deps = []
+
+    env = _linux_cp312_marker_environment(arch)
+    visited_pkgs: set[int] = set()
+    visited_extras: set[tuple[int, str]] = set()
+    queue: list[tuple[str, dict]] = [
+        (f"{root_name} runtime dependency", dep) for dep in runtime_deps if isinstance(dep, dict)
+    ]
+    queue.extend(
+        (f"{root_name} build dependency", dep) for dep in build_deps if isinstance(dep, dict)
+    )
+
+    while queue:
+        origin, dep = queue.pop(0)
+        dep_raw_name = dep.get("name")
+        if not isinstance(dep_raw_name, str) or not dep_raw_name:
+            errors.append(f"Invalid dependency entry under {origin} for linux_{arch}: {dep!r}")
+            continue
+        if not _evaluate_uv_lock_marker(
+            dep.get("marker"),
+            env,
+            context=f"{origin} -> {dep_raw_name} (linux_{arch})",
+            errors=errors,
+        ):
+            continue
+
+        dep_name = canonicalize_name(dep_raw_name)
+        candidates = by_name.get(dep_name, [])
+        if not candidates:
+            errors.append(
+                f"Dependency {dep_raw_name!r} referenced by {origin} is missing from engine/uv.lock for linux_{arch}"
+            )
+            continue
+
+        raw_extras = dep.get("extra", [])
+        if isinstance(raw_extras, str):
+            extras = [raw_extras]
+        elif isinstance(raw_extras, list):
+            extras = [extra for extra in raw_extras if isinstance(extra, str)]
+        else:
+            extras = []
+
+        matched_any = False
+        for idx, pkg in candidates:
+            if "version" in dep and pkg.get("version") != dep["version"]:
+                continue
+            if "source" in dep and pkg.get("source") != dep["source"]:
+                continue
+            if not _evaluate_uv_lock_marker(
+                pkg.get("marker"),
+                env,
+                context=f"package {pkg.get('name')}=={pkg.get('version')} (linux_{arch})",
+                errors=errors,
+            ):
+                continue
+
+            matched_any = True
+            if idx == root_idx:
+                continue
+
+            if idx not in visited_pkgs:
+                visited_pkgs.add(idx)
+                for child in pkg.get("dependencies", []):
+                    if isinstance(child, dict):
+                        queue.append((f"{pkg['name']}=={pkg.get('version', '?')}", child))
+
+            opt_deps = pkg.get("optional-dependencies", {})
+            if isinstance(opt_deps, dict):
+                normalized_opt_deps = {
+                    canonicalize_name(k): v
+                    for k, v in opt_deps.items()
+                    if isinstance(k, str) and isinstance(v, list)
+                }
+                for extra in extras:
+                    norm_extra = canonicalize_name(extra)
+                    if (idx, norm_extra) not in visited_extras:
+                        visited_extras.add((idx, norm_extra))
+                        for child in normalized_opt_deps.get(norm_extra, []):
+                            if isinstance(child, dict):
+                                queue.append(
+                                    (
+                                        f"{pkg['name']}[{extra}]=={pkg.get('version', '?')}",
+                                        child,
+                                    )
+                                )
+
+        if not matched_any:
+            errors.append(
+                f"Dependency {dep_raw_name!r} referenced by {origin} matched no engine/uv.lock package for linux_{arch}"
+            )
+
+    closure = [packages[idx] for idx in sorted(visited_pkgs)]
+    return closure, errors
+
+
+def _validate_engine_uv_lock_wheels(
+    uv_lock: dict,
+    *,
+    root_name: str = "bookward-engine",
+    architectures: tuple[str, ...] = TARGET_LINUX_ARCHITECTURES,
+) -> list[str]:
+    errors: list[str] = []
+    for arch in architectures:
+        closure, closure_errors = _collect_engine_container_closure(
+            uv_lock,
+            arch=arch,
+            root_name=root_name,
+        )
+        errors.extend(closure_errors)
+        compatible_tags_set = _linux_cp312_compatible_tags(arch)
+
+        for pkg in closure:
+            pkg_name = str(pkg.get("name", "<unknown>"))
+            pkg_version = str(pkg.get("version", "<unknown>"))
+            wheels = pkg.get("wheels")
+            if not isinstance(wheels, list) or not wheels:
+                errors.append(
+                    f"{pkg_name}=={pkg_version} in engine/uv.lock has no binary wheels (sdist-only) for linux_{arch}"
+                )
+                continue
+
+            has_compatible_tag = False
+            has_hashed_compatible_wheel = False
+            for wheel in wheels:
+                if not isinstance(wheel, dict):
+                    continue
+                raw_ref = wheel.get("filename") or wheel.get("url") or ""
+                if not isinstance(raw_ref, str) or not raw_ref:
+                    continue
+                wheel_filename = unquote(urlparse(raw_ref).path.rsplit("/", 1)[-1])
+                try:
+                    _, _, _, wheel_tags = parse_wheel_filename(wheel_filename)
+                except InvalidWheelFilename:
+                    continue
+                if not (wheel_tags & compatible_tags_set):
+                    continue
+                has_compatible_tag = True
+                raw_hash = wheel.get("hash")
+                if isinstance(raw_hash, str) and WHEEL_SHA256_HASH_RE.match(raw_hash):
+                    has_hashed_compatible_wheel = True
+                    break
+
+            if not has_hashed_compatible_wheel:
+                if has_compatible_tag:
+                    errors.append(
+                        f"{pkg_name}=={pkg_version} in engine/uv.lock lacks a valid sha256 hash on its compatible CPython 3.12 linux_{arch} wheel"
+                    )
+                else:
+                    errors.append(
+                        f"{pkg_name}=={pkg_version} in engine/uv.lock lacks a compatible CPython 3.12 glibc linux_{arch} wheel"
+                    )
+
+    return errors
+
+
+def test_engine_uv_lock_provides_linux_x86_64_and_aarch64_container_wheels():
+    pyproject = _load_toml(ENGINE_PYPROJECT_PATH)
+    uv_lock = _load_toml(ENGINE_UV_LOCK_PATH)
+    root_name = pyproject["project"]["name"]
+
+    assert _validate_engine_uv_lock_wheels(uv_lock, root_name=root_name) == []
+
+    for arch in TARGET_LINUX_ARCHITECTURES:
+        closure, errors = _collect_engine_container_closure(
+            uv_lock,
+            arch=arch,
+            root_name=root_name,
+        )
+        assert errors == []
+        names = {canonicalize_name(pkg["name"]) for pkg in closure}
+        # Runtime compiled + extra-activated + build-group packages are included.
+        assert {
+            "argon2-cffi-bindings",
+            "cffi",
+            "cryptography",
+            "hatchling",
+            "hf-xet",
+            "numpy",
+            "trove-classifiers",
+            "uvloop",
+        } <= names
+        # Windows-only and non-container optional dependencies are excluded.
+        assert "colorama" not in names
+        assert "win32-setctime" not in names
+        assert "pytest" not in names
+        assert "sentence-transformers" not in names
+
+
+def test_engine_uv_lock_wheel_validator_rejects_incompatible_and_unhashed_wheels():
+    base_lock = _load_toml(ENGINE_UV_LOCK_PATH)
+
+    def _find_pkg(lock: dict, name: str) -> dict:
+        canonical = canonicalize_name(name)
+        return next(
+            pkg for pkg in lock["package"] if canonicalize_name(pkg["name"]) == canonical
+        )
+
+    # 1. Missing aarch64 wheel on a compiled runtime dependency.
+    missing_arm64 = copy.deepcopy(base_lock)
+    cffi_pkg = _find_pkg(missing_arm64, "cffi")
+    cffi_pkg["wheels"] = [
+        w for w in cffi_pkg["wheels"] if "aarch64" not in w.get("url", "")
+    ]
+    missing_arm64_errors = _validate_engine_uv_lock_wheels(missing_arm64)
+    assert any(
+        "cffi==" in err and "linux_aarch64" in err for err in missing_arm64_errors
+    ), missing_arm64_errors
+    assert not any("linux_x86_64" in err for err in missing_arm64_errors)
+
+    # 2. musllinux-only wheels for aarch64.
+    musl_only = copy.deepcopy(base_lock)
+    cffi_musl = _find_pkg(musl_only, "cffi")
+    cffi_musl["wheels"] = [
+        w
+        for w in cffi_musl["wheels"]
+        if "aarch64" not in w.get("url", "") or "musllinux" in w.get("url", "")
+    ]
+    musl_errors = _validate_engine_uv_lock_wheels(musl_only)
+    assert any(
+        "cffi==" in err and "linux_aarch64" in err for err in musl_errors
+    ), musl_errors
+
+    # 3. Incompatible Python ABI tag only (e.g. cp314t free-threaded wheel on aarch64).
+    cp314t_only = copy.deepcopy(base_lock)
+    argon2_pkg = _find_pkg(cp314t_only, "argon2-cffi-bindings")
+    argon2_pkg["wheels"] = [
+        w
+        for w in argon2_pkg["wheels"]
+        if "aarch64" not in w.get("url", "") or "cp314-cp314t" in w.get("url", "")
+    ]
+    cp314t_errors = _validate_engine_uv_lock_wheels(cp314t_only)
+    assert any(
+        "argon2-cffi-bindings==" in err and "linux_aarch64" in err
+        for err in cp314t_errors
+    ), cp314t_errors
+
+    # 4. manylinux glibc tag above python:3.12-slim ceiling.
+    future_glibc = copy.deepcopy(base_lock)
+    cffi_glibc = _find_pkg(future_glibc, "cffi")
+    cffi_glibc["wheels"] = [
+        w for w in cffi_glibc["wheels"] if "aarch64" not in w.get("url", "")
+    ] + [
+        {
+            "url": f"https://files.pythonhosted.org/packages/xx/cffi-{cffi_glibc['version']}-cp312-cp312-manylinux_2_99_aarch64.whl",
+            "hash": f"sha256:{'a' * 64}",
+        }
+    ]
+    glibc_errors = _validate_engine_uv_lock_wheels(future_glibc)
+    assert any(
+        "cffi==" in err and "linux_aarch64" in err for err in glibc_errors
+    ), glibc_errors
+
+    # 5. Sdist-only package (empty wheels list) on runtime or build-group dependency.
+    sdist_only = copy.deepcopy(base_lock)
+    hatchling_pkg = _find_pkg(sdist_only, "hatchling")
+    hatchling_pkg["wheels"] = []
+    sdist_errors = _validate_engine_uv_lock_wheels(sdist_only)
+    assert any(
+        "hatchling==" in err and "sdist-only" in err and "linux_x86_64" in err
+        for err in sdist_errors
+    ), sdist_errors
+    assert any(
+        "hatchling==" in err and "sdist-only" in err and "linux_aarch64" in err
+        for err in sdist_errors
+    ), sdist_errors
+
+    # 6. Missing or empty sha256 hash on the only compatible aarch64 wheel.
+    missing_hash = copy.deepcopy(base_lock)
+    cffi_unhashed = _find_pkg(missing_hash, "cffi")
+    for wheel in cffi_unhashed["wheels"]:
+        if "aarch64" in wheel.get("url", ""):
+            wheel["hash"] = ""
+    hash_errors = _validate_engine_uv_lock_wheels(missing_hash)
+    assert any(
+        "cffi==" in err and "sha256" in err and "linux_aarch64" in err
+        for err in hash_errors
+    ), hash_errors
+
+    # 7. Windows-only and non-container optional packages do not cause false failures.
+    non_container_mutated = copy.deepcopy(base_lock)
+    for excluded_name in ("colorama", "sentence-transformers"):
+        _find_pkg(non_container_mutated, excluded_name)["wheels"] = []
+    assert _validate_engine_uv_lock_wheels(non_container_mutated) == []
+

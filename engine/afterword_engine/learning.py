@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .database import (
     IMPRESSION_EFFECTIVE_US_SQL,
@@ -43,10 +44,12 @@ from .decision_evidence import (
     build_decision_evidence,
 )
 from .identity import (
+    CANDIDATE_QUALITY_IDENTITY_FIELDS,
     AsymmetricIdentityLookup,
     _isbn_match_keys,
     book_identity,
     book_row_exact_and_prefix_match_keys,
+    candidate_quality_identity_json_array_projection,
     candidate_quality_identity_projection,
 )
 from .read_dates import normalized_date_sql
@@ -85,6 +88,8 @@ HISTORICAL_READ_SOURCES = frozenset(
         "openlibrary_csv",
         "openreads_csv",
         "librarything_tsv",
+        "hardcover_csv",
+        "fable_csv",
     }
 )
 INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "maybe_later", "hidden"})
@@ -454,13 +459,105 @@ def _existing_event_matches(
     )
 
 
-def _find_latest_impression(con, candidate_id: int, run_id: str | None = None):
+_IANA_TIMEZONE_RE = re.compile(r"^[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*$")
+
+
+def validated_iana_timezone(timezone_name: str | None) -> str | None:
+    if not isinstance(timezone_name, str):
+        return None
+    cleaned = timezone_name.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 64
+        or ".." in cleaned
+        or not _IANA_TIMEZONE_RE.fullmatch(cleaned)
+    ):
+        return None
+    try:
+        ZoneInfo(cleaned)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return None
+    return cleaned
+
+
+def _event_read_timezone(raw_metadata: Any) -> str | None:
+    if isinstance(raw_metadata, Mapping):
+        parsed = raw_metadata
+    elif isinstance(raw_metadata, str) and raw_metadata.strip():
+        try:
+            parsed = json.loads(raw_metadata)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(parsed, Mapping):
+            return None
+    else:
+        return None
+    return validated_iana_timezone(parsed.get("read_timezone"))
+
+
+def active_save_run_ids_in_connection(
+    con,
+    candidate_ids: Iterable[int],
+) -> dict[int, str]:
+    ids = sorted({int(cid) for cid in candidate_ids if int(cid) > 0})
+    if not ids:
+        return {}
+    resolved: dict[int, str] = {}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = con.execute(
+            "SELECT e.candidate_id, e.event_type, e.run_id "
+            "FROM recommendation_events e "
+            f"WHERE e.candidate_id IN ({placeholders}) "
+            "AND e.event_type IN ('save', 'restore', 'reject', 'maybe_later') "
+            f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
+            f"AND {event_not_undone_feedback_sql('e', 'f')} "
+            f"ORDER BY e.candidate_id ASC, datetime({normalized_date_sql('e.occurred_at')}) DESC, e.id DESC",
+            chunk,
+        ).fetchall()
+        seen: set[int] = set()
+        for row in rows:
+            cid = int(row["candidate_id"])
+            if cid in seen:
+                continue
+            seen.add(cid)
+            if str(row["event_type"] or "") != "save":
+                continue
+            raw_run_id = str(row["run_id"] or "").strip()
+            if raw_run_id:
+                matched = _run_impression(con, raw_run_id, cid)
+                if matched is not None and int(matched["is_discover"]) == 1:
+                    resolved[cid] = raw_run_id
+    return resolved
+
+
+def active_save_run_id_in_connection(con, candidate_id: int) -> str | None:
+    cid = int(candidate_id)
+    if cid <= 0:
+        return None
+    return active_save_run_ids_in_connection(con, (cid,)).get(cid)
+
+
+def _find_latest_impression(
+    con,
+    candidate_id: int,
+    run_id: str | None = None,
+    *,
+    prefer_active_save: bool = False,
+):
     normalized_run_id = run_id.strip() if isinstance(run_id, str) else run_id
     if normalized_run_id is not None and normalized_run_id != "":
         matched = _run_impression(con, str(normalized_run_id), candidate_id)
         if matched is not None and int(matched["is_discover"]) == 1:
             return matched
         return None
+    if prefer_active_save:
+        active_save_run_id = active_save_run_id_in_connection(con, candidate_id)
+        if active_save_run_id:
+            matched = _run_impression(con, active_save_run_id, candidate_id)
+            if matched is not None and int(matched["is_discover"]) == 1:
+                return matched
     return con.execute(
         f"SELECT id,run_id,rank,score,propensity,presented_at,visible_at,"
         f"{_DISCOVER_IMPRESSION_SQL} AS is_discover "
@@ -657,7 +754,12 @@ def record_event_in_connection(
             impression = None
             outcome_status = "unchanged"
         else:
-            impression = _find_latest_impression(con, candidate_id, effective_run_id)
+            impression = _find_latest_impression(
+                con,
+                candidate_id,
+                effective_run_id,
+                prefer_active_save=event_type in {"librarr_import", "read"},
+            )
             if event_type == "read":
                 if impression is None:
                     deleted_superseded = con.execute(
@@ -843,26 +945,46 @@ def _read_time(value: Any):
     return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC), False
 
 
-def _impression_precedes(impression, read_time: datetime, day_precision: bool) -> bool:
+def _impression_precedes(
+    impression,
+    read_time: datetime,
+    day_precision: bool,
+    read_timezone: str | None = None,
+) -> bool:
     impression_time, _ = _read_time(impression["presented_at"])
     if impression_time is None:
         return False
     return _impression_cutoff_us(impression_time, False) < _impression_cutoff_us(
-        read_time, day_precision
+        read_time, day_precision, read_timezone=read_timezone
     )
 
 
-def _impression_cutoff_us(read_time: datetime, day_precision: bool) -> int:
+def _impression_cutoff_us(
+    read_time: datetime,
+    day_precision: bool,
+    read_timezone: str | None = None,
+) -> int:
     utc_time = read_time.astimezone(UTC)
     if day_precision:
-        # A Goodreads date without a time is deliberately strict: an exposure on
-        # the same date could have happened after the book was finished.
-        utc_time = datetime(
-            utc_time.year,
-            utc_time.month,
-            utc_time.day,
-            tzinfo=UTC,
-        )
+        # A date without a time is deliberately strict: an exposure on the same
+        # date could have happened after the book was finished. When a caller
+        # IANA timezone was captured on the read event, evaluate the cutoff at
+        # local midnight; otherwise retain 00:00:00Z UTC midnight.
+        valid_tz = validated_iana_timezone(read_timezone)
+        if valid_tz is not None:
+            utc_time = datetime(
+                utc_time.year,
+                utc_time.month,
+                utc_time.day,
+                tzinfo=ZoneInfo(valid_tz),
+            ).astimezone(UTC)
+        else:
+            utc_time = datetime(
+                utc_time.year,
+                utc_time.month,
+                utc_time.day,
+                tzinfo=UTC,
+            )
     return (utc_time - _UNIX_EPOCH) // timedelta(microseconds=1)
 
 
@@ -897,13 +1019,14 @@ def _latest_preceding_impression(
     candidate_id: int,
     read_time: datetime | None,
     day_precision: bool,
+    read_timezone: str | None = None,
 ):
     if read_time is None:
         return None
     return _latest_preceding_impression_before_cutoff(
         con,
         candidate_id,
-        _impression_cutoff_us(read_time, day_precision),
+        _impression_cutoff_us(read_time, day_precision, read_timezone=read_timezone),
     )
 
 
@@ -1316,55 +1439,27 @@ def _connection_database_cache_key(con) -> str:
     return str(profile_database_path().resolve())
 
 
+_CANDIDATE_ATTRIBUTION_LEADING_FIELDS: tuple[tuple[str, str], ...] = (
+    ("id", "c.id"),
+    ("title", "c.title"),
+    ("author", "c.author"),
+    ("source_url", "c.source_url"),
+    ("isbn13", "c.isbn13"),
+    ("isbn10", "c.isbn10"),
+)
+_CANDIDATE_ATTRIBUTION_JSON_FIELDS: tuple[str, ...] = (
+    *(field_name for field_name, _expr in _CANDIDATE_ATTRIBUTION_LEADING_FIELDS),
+    *CANDIDATE_QUALITY_IDENTITY_FIELDS,
+)
+
+
 def _candidate_quality_attribution_sql_parts(con) -> tuple[str, str]:
-    available = {
-        str(col[1])
-        for col in con.execute("PRAGMA table_info(candidate_quality)").fetchall()
-    }
-    ol_expr = "q.openlibrary_work_id" if "openlibrary_work_id" in available else "''"
-    provider_id_expr = "q.provider_id" if "provider_id" in available else "''"
-    verified_expr = (
-        "COALESCE(q.isbn_verified,0)" if "isbn_verified" in available else "0"
-    )
-    version_expr = "q.audit_version" if "audit_version" in available else "''"
-    non_quarantine_ol = (
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {ol_expr} ELSE '' END"
-    )
-    non_quarantine_work = (
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.work_id ELSE '' END"
-    )
-    non_quarantine_provider = (
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.provider ELSE '' END"
-    )
-    non_quarantine_provider_id = (
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {provider_id_expr} ELSE '' END"
-    )
-    non_quarantine_isbn13 = (
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn13 ELSE '' END"
-    )
-    non_quarantine_isbn10 = (
-        "CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN q.isbn10 ELSE '' END"
-    )
-    non_quarantine_verified = (
-        f"CASE WHEN COALESCE(q.quality_status,'')!='quarantine' THEN {verified_expr} ELSE 0 END"
-    )
-    json_expr = (
-        "json_array("
-        "c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,"
-        f"{non_quarantine_ol},{non_quarantine_work},{non_quarantine_provider},"
-        f"{non_quarantine_provider_id},{non_quarantine_isbn13},{non_quarantine_isbn10},"
-        f"{non_quarantine_verified},q.quality_status,{version_expr}"
-        ")"
-    )
-    select_projection = (
-        f"{non_quarantine_ol} AS quality_openlibrary_work_id,"
-        f"{non_quarantine_work} AS quality_work_id,"
-        f"{non_quarantine_provider} AS quality_provider,"
-        f"{non_quarantine_provider_id} AS quality_provider_id,"
-        f"{non_quarantine_isbn13} AS quality_isbn13,"
-        f"{non_quarantine_isbn10} AS quality_isbn10,"
-        f"{non_quarantine_verified} AS quality_isbn_verified,"
-        f"q.quality_status quality_status,{version_expr} quality_audit_version"
+    json_expr, select_projection, _field_names = (
+        candidate_quality_identity_json_array_projection(
+            con,
+            leading_fields=_CANDIDATE_ATTRIBUTION_LEADING_FIELDS,
+            exclude_quarantined=True,
+        )
     )
     return json_expr, select_projection
 
@@ -1400,41 +1495,14 @@ def _cached_candidate_identity_lookup_in_connection(
     by_any: dict[tuple[str, ...], list[object]] = {}
     by_identity_raw: dict[str, list[int]] = {}
     for raw_json in json_rows:
-        (
-            raw_id,
-            title,
-            author,
-            source_url,
-            isbn13,
-            isbn10,
-            q_ol_work_id,
-            q_work_id,
-            q_provider,
-            q_provider_id,
-            q_isbn13,
-            q_isbn10,
-            q_isbn_verified,
-            q_status,
-            q_audit_version,
-        ) = json.loads(raw_json)
-        cand_id = int(raw_id)
-        identity_row = {
-            "id": cand_id,
-            "title": title,
-            "author": author,
-            "source_url": source_url,
-            "isbn13": isbn13,
-            "isbn10": isbn10,
-            "quality_openlibrary_work_id": q_ol_work_id,
-            "quality_work_id": q_work_id,
-            "quality_provider": q_provider,
-            "quality_provider_id": q_provider_id,
-            "quality_isbn13": q_isbn13,
-            "quality_isbn10": q_isbn10,
-            "quality_isbn_verified": q_isbn_verified,
-            "quality_status": q_status,
-            "quality_audit_version": q_audit_version,
-        }
+        values = json.loads(raw_json)
+        identity_row = dict(
+            zip(_CANDIDATE_ATTRIBUTION_JSON_FIELDS, values, strict=True)
+        )
+        cand_id = int(identity_row["id"])
+        identity_row["id"] = cand_id
+        title = identity_row["title"]
+        author = identity_row["author"]
         cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(identity_row)
         for key in cand_exact:
             exact_keys_set.add(key)
@@ -1498,6 +1566,7 @@ def select_best_candidate_for_read_in_connection(
     *,
     read_time: datetime | None,
     day_precision: bool,
+    read_timezone: str | None = None,
     preferred_candidate_id: int | None = None,
     extra_match_rows: Iterable[Mapping[str, Any]] = (),
 ) -> tuple[dict[str, Any] | None, Any]:
@@ -1569,7 +1638,9 @@ def select_best_candidate_for_read_in_connection(
 
     impressions_by_candidate: dict[int, Any] = {
         cand_id: (
-            _latest_preceding_impression(con, cand_id, read_time, day_precision)
+            _latest_preceding_impression(
+                con, cand_id, read_time, day_precision, read_timezone=read_timezone
+            )
             if read_time is not None
             else None
         )
@@ -1950,6 +2021,7 @@ def reconcile_read_outcomes_in_connection(
     rating_updated: bool = False,
     force_historical: bool = False,
     rated_at: str | None = None,
+    read_timezone: str | None = None,
 ) -> dict[str, Any]:
     """Reconcile linked recommendation_events and recommendation_outcomes for one read.
 
@@ -2026,19 +2098,67 @@ def reconcile_read_outcomes_in_connection(
     skip_attribution = force_historical or (
         was_historical_triage and not read_at_updated and not existing_outcomes
     )
+    effective_read_timezone = (
+        validated_iana_timezone(read_timezone)
+        if read_at_updated
+        else (
+            validated_iana_timezone(read_timezone)
+            or _event_read_timezone(existing_meta)
+        )
+    )
+    if not day_precision:
+        effective_read_timezone = None
 
     impression = None
     if candidate_id is not None and read_time is not None and not skip_attribution:
-        impression = _latest_preceding_impression(con, candidate_id, read_time, day_precision)
         is_manual_read_choice = chosen is not None and str(chosen["event_key"]).startswith(
             "manual-read:"
         )
+        if is_manual_read_choice and chosen is not None:
+            prior_run_id = str(chosen.get("run_id") or "").strip()
+            if prior_run_id:
+                prior_imp = _run_impression(con, prior_run_id, candidate_id)
+                if (
+                    prior_imp is not None
+                    and int(prior_imp["is_discover"]) == 1
+                    and _impression_precedes(
+                        prior_imp,
+                        read_time,
+                        day_precision,
+                        read_timezone=effective_read_timezone,
+                    )
+                ):
+                    impression = prior_imp
+        if impression is None:
+            active_save_run_id = active_save_run_id_in_connection(con, candidate_id)
+            if active_save_run_id:
+                save_imp = _run_impression(con, active_save_run_id, candidate_id)
+                if (
+                    save_imp is not None
+                    and int(save_imp["is_discover"]) == 1
+                    and _impression_precedes(
+                        save_imp,
+                        read_time,
+                        day_precision,
+                        read_timezone=effective_read_timezone,
+                    )
+                ):
+                    impression = save_imp
+        if impression is None:
+            impression = _latest_preceding_impression(
+                con,
+                candidate_id,
+                read_time,
+                day_precision,
+                read_timezone=effective_read_timezone,
+            )
         if impression is None or (read_at_updated and not is_manual_read_choice):
             best_cand, best_imp = select_best_candidate_for_read_in_connection(
                 con,
                 read_row,
                 read_time=read_time,
                 day_precision=day_precision,
+                read_timezone=effective_read_timezone,
                 preferred_candidate_id=candidate_id if impression is None else None,
             )
             if (
@@ -2072,6 +2192,7 @@ def reconcile_read_outcomes_in_connection(
             read_row,
             read_time=None if skip_attribution else read_time,
             day_precision=day_precision,
+            read_timezone=effective_read_timezone,
         )
         if best_cand is not None:
             candidate_id = int(best_cand["id"])
@@ -2102,6 +2223,8 @@ def reconcile_read_outcomes_in_connection(
             else ("day" if day_precision else "timestamp")
         ),
     }
+    if effective_read_timezone:
+        metadata["read_timezone"] = effective_read_timezone
     if effective_rated_at:
         metadata["rated_at"] = effective_rated_at
     if skip_attribution:
