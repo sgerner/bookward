@@ -9309,6 +9309,68 @@ describe("page actions", () => {
     expect(failed429.data.message).toContain("HTTP 429: rate limit exceeded");
   });
 
+  it("tests Librarr connections via ?/testLibrar without mutating saved settings", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            checked: true,
+            media_type: "audiobook",
+            latency_ms: 23,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: "Librarr rejected the API key (HTTP 401).",
+          }),
+          { status: 401, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const okForm = new FormData();
+    okForm.set("url", "http://librarr:5050");
+    okForm.set("apiKey", "librarr-k1");
+    okForm.set("mediaType", "audiobook");
+    const ok = await actions.testLibrar!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: okForm,
+      }),
+    } as never);
+    expect(ok).toEqual({
+      message: "Librarr connection verified (audiobook · 23 ms).",
+    });
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "http://127.0.0.1:8000/api/settings/librarr/test",
+    );
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body)),
+    ).toEqual({
+      url: "http://librarr:5050",
+      api_key: "librarr-k1",
+      media_type: "audiobook",
+    });
+
+    const badForm = new FormData();
+    badForm.set("url", "http://librarr:5050");
+    badForm.set("apiKey", "wrong-k1");
+    badForm.set("mediaType", "audiobook");
+    const failed = (await actions.testLibrar!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: badForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(failed.status).toBe(401);
+    expect(failed.data.message).toContain("HTTP 401");
+  });
+
   it("reports singular and plural source error counts when a sync completes with errors", async () => {
     vi.useFakeTimers();
     const fetchMock = vi

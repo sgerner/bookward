@@ -91,6 +91,10 @@
     isInProcessEmbeddingBackend,
     normalizedEmbeddingEndpointKey,
   } from "#lib/embeddings.js";
+  import {
+    checkLibrarrHostGuidance,
+    normalizedLibrarrEndpointKey,
+  } from "#lib/librarr.js";
   import { formatLlmCatalogStatus } from "#lib/live-status.js";
   import type { DecisionFilter, View } from "#lib/page-state.js";
   import RemoveReadModal from "./RemoveReadModal.svelte";
@@ -285,6 +289,31 @@
       historyRatingOverrides,
     ),
   );
+
+  let librarrUrlDraft = $state<string | null>(null);
+  let librarrApiKeyDraft = $state("");
+  let lastSavedLibrarrUrl = $state(untrack(() => librarrUrl));
+
+  $effect(() => {
+    if (librarrUrl !== lastSavedLibrarrUrl) {
+      lastSavedLibrarrUrl = librarrUrl;
+      librarrUrlDraft = null;
+    }
+    if (!librarrConnected) {
+      librarrApiKeyDraft = "";
+    }
+  });
+
+  const effectiveLibrarrUrl = $derived(librarrUrlDraft ?? librarrUrl);
+  const librarrHostGuidance = $derived(
+    checkLibrarrHostGuidance(effectiveLibrarrUrl),
+  );
+  const canReuseSavedLibrarrKey = $derived.by(() => {
+    if (!librarrConnected) return false;
+    const targetEndpoint = normalizedLibrarrEndpointKey(effectiveLibrarrUrl);
+    const savedEndpoint = normalizedLibrarrEndpointKey(librarrUrl);
+    return Boolean(targetEndpoint && targetEndpoint === savedEndpoint);
+  });
 
   let embeddingBackendOverride = $state<string | null>(null);
   let embeddingModelOverride = $state<string | null>(null);
@@ -2015,18 +2044,31 @@
         class="input mt-2"
         name="url"
         type="url"
-        value={librarrUrl}
+        value={effectiveLibrarrUrl}
+        oninput={(event) => {
+          librarrUrlDraft = (event.currentTarget as HTMLInputElement).value;
+        }}
         placeholder="http://librarr:5050"
         required
       /></label
-    ><label
+    >
+    <InlineAlert
+      message={librarrHostGuidance.warningMessage}
+      tone="warning"
+      size="sm"
+      class="mt-3 break-words"
+    />
+    <label
       class="mt-4 block text-sm font-medium text-surface-800-200"
       >API key<span class="sr-only"> for Librarr</span><input
         class="input mt-2"
         name="apiKey"
         type="password"
+        bind:value={librarrApiKeyDraft}
         placeholder={librarrConnected
-          ? "Leave blank to keep current key"
+          ? canReuseSavedLibrarrKey
+            ? "Leave blank to keep current key"
+            : "Enter new API key for updated server URL"
           : "Your Librarr API key"}
       /></label
     ><label
@@ -2044,23 +2086,37 @@
           >Ebook</option
         ></select
       ></label
-    ><button
-      class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
-      type="submit"
-      aria-disabled={isPending("librarr")}
-      aria-busy={isPending("librarr")}
-      >{#if isPending("librarr")}<RefreshCw
-          size={16}
-          class="animate-spin"
-        />{:else}<Library size={16} />{/if} Save Librarr connection</button
     >
+    <div class="mt-5 grid gap-2 sm:grid-cols-2">
+      <button
+        class="btn btn-reflow min-h-11 w-full preset-tonal-secondary"
+        type="submit"
+        formaction="?/testLibrar"
+        aria-disabled={isPending("librarr") || isPending("librarr-test")}
+        aria-busy={isPending("librarr-test")}
+        >{#if isPending("librarr-test")}<RefreshCw
+            size={16}
+            class="animate-spin"
+          />{:else}<Send size={16} />{/if} Test connection</button
+      >
+      <button
+        class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500"
+        type="submit"
+        aria-disabled={isPending("librarr") || isPending("librarr-test")}
+        aria-busy={isPending("librarr")}
+        >{#if isPending("librarr")}<RefreshCw
+            size={16}
+            class="animate-spin"
+          />{:else}<Library size={16} />{/if} Save Librarr connection</button
+      >
+    </div>
     {#if librarrConnected || hasUnreadableSecret("librarr_api_key")}
       <button
         class="btn btn-reflow mt-2 min-h-10 w-full preset-tonal-surface"
         type="submit"
         formaction="?/disconnectLibrar"
         formnovalidate
-        aria-disabled={isPending("librarr")}
+        aria-disabled={isPending("librarr") || isPending("librarr-test")}
       >Disconnect Librarr</button>
     {/if}
   </form>

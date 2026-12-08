@@ -648,6 +648,7 @@
     id: number;
     title: string;
     author: string;
+    status?: string;
   } | null>(null);
   let librarrSearchTrigger = $state(0);
   let librarrOpener = $state<Element | null>(null);
@@ -5057,6 +5058,7 @@
       id: number;
       title: string;
       author: string;
+      status?: string;
     },
     options: { preserveOpener?: boolean } = {},
   ) {

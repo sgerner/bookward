@@ -1027,6 +1027,61 @@ describe('reader-form-actions enhancers and reload policy', () => {
 		expect(embPasswordInput.value).toBe('sk-unsaved-embedding-key');
 		expect(embClearCheckbox.checked).toBe(true);
 
+		// 3d. librarr / librarr-test mutually block duplicate submissions, skip startOptimistic, and preserve unsaved API key input
+		const librarrKeyInput = { value: 'librarr-unsaved-k1' };
+		const librarrFormElement = {
+			querySelectorAll: (selector: string) =>
+				selector === 'input[type="password"]' ? [librarrKeyInput] : []
+		} as unknown as HTMLFormElement;
+		const librarrStartOptimistic = vi.fn(() => ({ commit: vi.fn(), rollback: vi.fn() }));
+		const librarrSubmit = createPendingActionSubmit({
+			key: 'librarr',
+			isPending,
+			setPending,
+			startOptimistic: librarrStartOptimistic,
+			announceError: () => {}
+		});
+		const inFlightLibrarrTest = librarrSubmit({
+			action: new URL('http://bookward.test/?/testLibrar'),
+			formData: new FormData(),
+			formElement: librarrFormElement,
+			submitter: null
+		} as never);
+		expect(pendingKeys.has('librarr-test')).toBe(true);
+		expect(librarrStartOptimistic).not.toHaveBeenCalled();
+		const cancelDupLibrarrTest = vi.fn();
+		expect(
+			librarrSubmit({
+				action: new URL('http://bookward.test/?/testLibrar'),
+				formData: new FormData(),
+				formElement: librarrFormElement,
+				submitter: null,
+				cancel: cancelDupLibrarrTest
+			} as never)
+		).toBeUndefined();
+		expect(cancelDupLibrarrTest).toHaveBeenCalledTimes(1);
+		const cancelConcurrentLibrarrSave = vi.fn();
+		expect(
+			librarrSubmit({
+				action: new URL('http://bookward.test/?/configureLibrar'),
+				formData: new FormData(),
+				formElement: librarrFormElement,
+				submitter: null,
+				cancel: cancelConcurrentLibrarrSave
+			} as never)
+		).toBeUndefined();
+		expect(cancelConcurrentLibrarrSave).toHaveBeenCalledTimes(1);
+		await (inFlightLibrarrTest as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: {
+				type: 'success',
+				status: 200,
+				data: { message: 'Librarr connection verified (audiobook · 14 ms).' }
+			}
+		});
+		expect(pendingKeys.has('librarr-test')).toBe(false);
+		expect(librarrKeyInput.value).toBe('librarr-unsaved-k1');
+
 		// 4. createSourceEditSubmit: blocks aria-disabled="true" or isPending duplicate submits and recovers after error
 		const ariaDisabledSubmitter = {
 			getAttribute: (name: string) => (name === 'aria-disabled' ? 'true' : null)
