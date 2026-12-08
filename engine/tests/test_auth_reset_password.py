@@ -97,7 +97,7 @@ def test_cli_reset_password_interactive_updates_hash_revokes_sessions_clears_loc
 
     out, err = capsys.readouterr()
     assert err == ""
-    assert "Reset password for account SoleAdmin" in out
+    assert "Reset password for account SOLEADMIN." in out
     assert new_temp_pw not in out
 
     with profiles.auth_connect() as con:
@@ -158,7 +158,7 @@ def test_cli_reset_password_stdin_supports_non_interactive_recovery(
     auth_admin.main(["reset-password", admin["id"], "--confirm", "--password-stdin"])
     out, err = capsys.readouterr()
     assert err == ""
-    assert "Reset password for account owner" in out
+    assert f"Reset password for account {admin['id']}." in out
     assert stdin_pw not in out
     authed = profiles.authenticate_local("owner", stdin_pw, "198.51.100.10")
     assert authed is not None
@@ -193,7 +193,7 @@ def test_cli_reset_password_stdin_supports_non_interactive_recovery(
         text=True,
         check=True,
     )
-    assert "Reset password for account owner" in sub_stdin.stdout
+    assert "Reset password for account owner." in sub_stdin.stdout
     assert sub_pw not in sub_stdin.stdout
     assert profiles.authenticate_local("owner", sub_pw, "198.51.100.60") is not None
 

@@ -457,7 +457,7 @@ def main(argv: list[str] | None = None):
                 if not auth_path().is_file():
                     print("Identity registry database not found.", file=sys.stderr)
                     raise SystemExit(1)
-                updated = reset_password_by_target(
+                reset_password_by_target(
                     target_account,
                     password,
                     actor_label=f"cli:{operator}",
@@ -467,14 +467,8 @@ def main(argv: list[str] | None = None):
         except (LookupError, ValueError) as exc:
             print(_sanitize_log_field(exc), file=sys.stderr)
             raise SystemExit(1) from exc
-        label = (
-            updated["username"]
-            if updated["has_local_username"]
-            else (updated["display_name"].strip() or updated["id"])
-        )
-        safe_label = _sanitize_log_field(label)
         print(
-            f"Reset password for account {safe_label} ({updated['id']}). "
+            f"Reset password for account {_sanitize_log_field(target_account)}. "
             "Active browser sessions and personal API tokens were revoked, failed sign-in lockouts were cleared, "
             "and a password change is required on next sign-in."
         )
