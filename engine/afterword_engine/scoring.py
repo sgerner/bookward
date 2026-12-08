@@ -1578,6 +1578,48 @@ MANUAL_CHECK_SOURCE_URL = "manual-check://"
 MANUAL_CHECK_SOURCE_KIND = "manual_check"
 MANUAL_CHECK_SOURCE_NAME = "Manual check"
 DORMANT_CHECK_STATUS = "checked"
+DORMANT_CHECK_RETENTION_DAYS = 30
+
+
+def _prune_stale_checked_candidates(con) -> int:
+    """Delete old, untouched manual-check candidates (never ones with user history)."""
+
+    has_llm_scores = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='llm_scores'"
+    ).fetchone()
+    llm_scores_guard = (
+        "AND NOT EXISTS (SELECT 1 FROM llm_scores ls WHERE ls.candidate_id=candidates.id)"
+        if has_llm_scores
+        else ""
+    )
+    stale_ids = [
+        int(item["id"])
+        for item in con.execute(
+            f"""SELECT id FROM candidates
+            WHERE status=?
+              AND updated_at < datetime('now', ?)
+              AND source_id IN (SELECT id FROM sources WHERE kind=?)
+              AND NOT EXISTS (
+                  SELECT 1 FROM candidate_sources cs JOIN sources s ON s.id=cs.source_id
+                  WHERE cs.candidate_id=candidates.id AND s.kind!=?
+              )
+              AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.candidate_id=candidates.id)
+              AND NOT EXISTS (SELECT 1 FROM librarr_imports li WHERE li.candidate_id=candidates.id)
+              {llm_scores_guard}""",
+            (
+                DORMANT_CHECK_STATUS,
+                f"-{DORMANT_CHECK_RETENTION_DAYS} days",
+                MANUAL_CHECK_SOURCE_KIND,
+                MANUAL_CHECK_SOURCE_KIND,
+            ),
+        ).fetchall()
+    ]
+    for start in range(0, len(stale_ids), 500):
+        batch = stale_ids[start : start + 500]
+        marks = ",".join("?" for _ in batch)
+        con.execute(f"DELETE FROM candidate_sources WHERE candidate_id IN ({marks})", batch)
+        con.execute(f"DELETE FROM candidates WHERE id IN ({marks})", batch)
+    return len(stale_ids)
 
 
 def _load_library_status_context(reads: list[dict]) -> dict[str, object]:
@@ -1851,6 +1893,7 @@ def _upsert_checked_candidate(
             )
             return cid, current_status
 
+        _prune_stale_checked_candidates(con)
         source_id = _ensure_manual_check_source(con)
         cursor = con.execute(
             """INSERT INTO candidates(

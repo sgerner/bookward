@@ -577,3 +577,64 @@ def test_check_book_upsert_idempotency_and_discover_exclusion(tmp_path, monkeypa
         assert row("SELECT status FROM candidates WHERE id=?", (cid,))["status"] == "read"
 
 
+
+
+def test_check_book_rejects_non_http_cover_urls(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return items
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        for bad in ("javascript:alert(1)", "data:image/png;base64,AAAA", "//evil.example/c.png", "ftp://x.example/c.png"):
+            resp = client.post(
+                "/api/check-book",
+                json={"title": "Dune", "author": "Frank Herbert", "cover_url": bad},
+            )
+            assert resp.status_code == 422, (bad, resp.text)
+        ok = client.post(
+            "/api/check-book",
+            json={"title": "Dune", "author": "Frank Herbert", "cover_url": "https://covers.example/dune.jpg"},
+        )
+        assert ok.status_code == 200, ok.text
+        assert (
+            row("SELECT cover_url FROM candidates WHERE id=?", (ok.json()["candidate_id"],))["cover_url"]
+            == "https://covers.example/dune.jpg"
+        )
+
+
+def test_checked_candidates_are_excluded_from_audits_and_pruned_after_30_days(tmp_path, monkeypatch):
+    from afterword_engine.quality import _due_candidate_quality_breakdown
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return items
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        first = client.post("/api/check-book", json={"title": "Old Check", "author": "A. Author"})
+        second = client.post("/api/check-book", json={"title": "Kept Check", "author": "B. Author"})
+        assert first.status_code == second.status_code == 200
+        old_id = first.json()["candidate_id"]
+        kept_id = second.json()["candidate_id"]
+        assert _due_candidate_quality_breakdown()[0] == 0
+
+        with transaction() as con:
+            for cid in (old_id, kept_id):
+                con.execute(
+                    "UPDATE candidates SET updated_at=datetime('now','-40 days') WHERE id=?",
+                    (cid,),
+                )
+            con.execute("INSERT INTO feedback(candidate_id, action) VALUES(?, 'save')", (kept_id,))
+
+        third = client.post("/api/check-book", json={"title": "New Check", "author": "C. Author"})
+        assert third.status_code == 200
+        assert row("SELECT id FROM candidates WHERE id=?", (old_id,)) is None
+        assert row("SELECT id FROM candidates WHERE id=?", (kept_id,)) is not None
+        assert row("SELECT id FROM candidates WHERE id=?", (third.json()["candidate_id"],)) is not None

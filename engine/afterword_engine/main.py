@@ -12055,6 +12055,16 @@ class CheckBookIn(BaseModel):
     provider_id: str = Field(default="", max_length=200)
     openlibrary_work_id: str = Field(default="", max_length=100)
 
+    @field_validator("cover_url")
+    @classmethod
+    def _cover_url_must_be_http(cls, value: str) -> str:
+        value = value.strip()
+        if value:
+            parsed = urlparse(value)
+            if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+                raise ValueError("cover_url must be an http(s) URL")
+        return value
+
 
 @app.get("/api/check-book/search")
 async def search_check_book(
