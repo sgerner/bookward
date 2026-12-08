@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 import hashlib
 import hmac
 import ipaddress
@@ -937,13 +938,70 @@ def _with_work_identity_fields(item: Mapping[str, Any]) -> dict[str, Any]:
     return projected
 
 
-def _work_match_keys(item: Mapping[str, Any], *, cid: int | None = None) -> WorkIdentityIndex:
+_WORK_IDENTITY_CACHE_FIELDS: tuple[str, ...] = (
+    "title",
+    "author",
+    "additional_authors",
+    "isbn",
+    "isbn10",
+    "isbn13",
+    "quality_isbn10",
+    "quality_isbn13",
+    "flags_json",
+    "quality_flags_json",
+    "quality_isbn_verified",
+    "isbn_verified",
+    "quality_status",
+    "quality_audit_version",
+    "audit_version",
+    "openlibrary_work_id",
+    "quality_openlibrary_work_id",
+    "publication_work_id",
+    "quality_provider",
+    "work_id_provider",
+    "identity_provider",
+    "provider",
+    "quality_work_id",
+    "work_id",
+    "verified_work_id",
+    "quality_provider_id",
+    "source_url",
+)
+
+
+def _work_match_key_sets_uncached(
+    item: Mapping[str, Any],
+) -> tuple[set[tuple[str, ...]], set[tuple[str, ...]]]:
     projected = _with_work_identity_fields(item)
     exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected)
     if not exact_keys and not prefix_keys:
         ident = book_identity(item.get("title", ""), item.get("author", ""))
         if ident != "\x1f":
             exact_keys.add(("identity", ident))
+    return exact_keys, prefix_keys
+
+
+@lru_cache(maxsize=32768)
+def _work_match_key_sets_cached(
+    cache_tuple: tuple[Any, ...],
+) -> tuple[frozenset[tuple[str, ...]], frozenset[tuple[str, ...]]]:
+    row = {
+        field: value
+        for field, value in zip(_WORK_IDENTITY_CACHE_FIELDS, cache_tuple)
+        if value is not None
+    }
+    exact_keys, prefix_keys = _work_match_key_sets_uncached(row)
+    return frozenset(exact_keys), frozenset(prefix_keys)
+
+
+def _work_match_keys(item: Mapping[str, Any], *, cid: int | None = None) -> WorkIdentityIndex:
+    raw_values = tuple(item.get(field) for field in _WORK_IDENTITY_CACHE_FIELDS)
+    if all(v is None or type(v) is str or type(v) is int for v in raw_values):
+        exact_frozen, prefix_frozen = _work_match_key_sets_cached(raw_values)
+        exact_keys = set(exact_frozen)
+        prefix_keys = set(prefix_frozen)
+    else:
+        exact_keys, prefix_keys = _work_match_key_sets_uncached(item)
     if cid is not None and cid > 0:
         exact_keys.add(("candidate_id", str(cid)))
     return WorkIdentityIndex(exact_keys=exact_keys, prefix_keys=prefix_keys)
@@ -968,8 +1026,72 @@ def _parse_genres(raw_genres: object, *, limit: int = 4) -> list[str]:
     return result
 
 
-def _event_chronological_key(seq_index: int, event: Mapping[str, Any]) -> tuple[int, float, int, int]:
-    occurred = effective_event_datetime(event, allow_legacy_fallbacks=True)
+@lru_cache(maxsize=8192)
+def _parse_datetime_str_cached(raw: str) -> datetime | None:
+    return parse_event_datetime(raw)
+
+
+def _parse_datetime_cached(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if not value:
+            return None
+        return _parse_datetime_str_cached(value)
+    return parse_event_datetime(value)
+
+
+@lru_cache(maxsize=8192)
+def _cached_read_event_datetime(
+    raw_occurred_at: str | None,
+    raw_created_at: str | None,
+    raw_metadata: str | None,
+) -> datetime | None:
+    return effective_event_datetime(
+        {
+            "event_type": "read",
+            "occurred_at": raw_occurred_at,
+            "created_at": raw_created_at,
+            "metadata": raw_metadata,
+        },
+        event_type="read",
+        allow_legacy_fallbacks=True,
+    )
+
+
+def _effective_event_datetime_cached(
+    event: Mapping[str, Any],
+    *,
+    event_type: str | None = None,
+) -> datetime | None:
+    resolved_type = (
+        event_type
+        if event_type is not None
+        else str(event.get("event_type") or event.get("action") or "").strip().casefold()
+    )
+    raw_occurred_at = event.get("occurred_at")
+    raw_created_at = event.get("created_at")
+    if resolved_type != "read":
+        return _parse_datetime_cached(raw_occurred_at or raw_created_at)
+    raw_metadata = event.get("metadata")
+    if (
+        (raw_occurred_at is None or isinstance(raw_occurred_at, str))
+        and (raw_created_at is None or isinstance(raw_created_at, str))
+        and (raw_metadata is None or isinstance(raw_metadata, str))
+    ):
+        return _cached_read_event_datetime(raw_occurred_at, raw_created_at, raw_metadata)
+    return effective_event_datetime(
+        event, event_type="read", allow_legacy_fallbacks=True
+    )
+
+
+def _event_chronological_key(
+    seq_index: int,
+    event: Mapping[str, Any],
+    *,
+    event_type: str | None = None,
+) -> tuple[int, float, int, int]:
+    occurred = _effective_event_datetime_cached(event, event_type=event_type)
     has_ts = 1 if occurred is not None else 0
     ts = occurred.timestamp() if occurred is not None else float("-inf")
     event_id = normalize_event_order_id(event.get("id"))
@@ -977,7 +1099,7 @@ def _event_chronological_key(seq_index: int, event: Mapping[str, Any]) -> tuple[
 
 
 def _read_recency_key(seq_index: int, read_item: Mapping[str, Any]) -> tuple[int, float, int, int]:
-    read_dt = parse_event_datetime(read_item.get("read_at")) or parse_event_datetime(
+    read_dt = _parse_datetime_cached(read_item.get("read_at")) or _parse_datetime_cached(
         read_item.get("created_at")
     )
     has_ts = 1 if read_dt is not None else 0
@@ -993,19 +1115,61 @@ def _resolve_active_discovery_decisions(
     if not interaction_events:
         return []
 
-    indexed_events: list[tuple[tuple[int, float, int, int], dict[str, Any]]] = []
+    indexed_events: list[tuple[tuple[int, float, int, int], str, dict[str, Any]]] = []
     for seq_idx, raw in enumerate(filter_active_interaction_events(interaction_events)):
         event_type = str(raw.get("event_type") or raw.get("action") or "").strip().casefold()
         if event_type not in _DECISION_EVENT_TYPES:
             continue
-        indexed_events.append((_event_chronological_key(seq_idx, raw), dict(raw)))
+        indexed_events.append(
+            (_event_chronological_key(seq_idx, raw, event_type=event_type), event_type, raw)
+        )
 
     # Process oldest-to-newest so later decisions supersede earlier decisions on the same work.
-    indexed_events.sort(key=lambda pair: pair[0])
+    indexed_events.sort(key=lambda triple: triple[0])
 
-    work_records: list[dict[str, Any]] = []
-    for order_key, event in indexed_events:
-        event_type = str(event.get("event_type") or event.get("action") or "").strip().casefold()
+    # Append-only slot table plus two-tier inverted key maps matching WorkIdentityIndex.matches_index:
+    # exact_keys match both exact_keys and prefix_keys, while prefix_keys only match exact_keys.
+    work_slots: list[dict[str, Any] | None] = []
+    exact_key_slots: dict[tuple[str, ...], set[int]] = {}
+    prefix_key_slots: dict[tuple[str, ...], set[int]] = {}
+
+    def _register_slot(record: dict[str, Any]) -> None:
+        slot_idx = len(work_slots)
+        work_slots.append(record)
+        rec_keys: WorkIdentityIndex = record["keys"]
+        for key in rec_keys.exact_keys:
+            bucket = exact_key_slots.get(key)
+            if bucket is None:
+                exact_key_slots[key] = {slot_idx}
+            else:
+                bucket.add(slot_idx)
+        for key in rec_keys.prefix_keys:
+            bucket = prefix_key_slots.get(key)
+            if bucket is None:
+                prefix_key_slots[key] = {slot_idx}
+            else:
+                bucket.add(slot_idx)
+
+    def _pop_slot(slot_idx: int) -> dict[str, Any]:
+        prior = work_slots[slot_idx]
+        assert prior is not None
+        work_slots[slot_idx] = None
+        prior_keys: WorkIdentityIndex = prior["keys"]
+        for key in prior_keys.exact_keys:
+            bucket = exact_key_slots.get(key)
+            if bucket is not None:
+                bucket.discard(slot_idx)
+                if not bucket:
+                    del exact_key_slots[key]
+        for key in prior_keys.prefix_keys:
+            bucket = prefix_key_slots.get(key)
+            if bucket is not None:
+                bucket.discard(slot_idx)
+                if not bucket:
+                    del prefix_key_slots[key]
+        return prior
+
+    for order_key, event_type, event in indexed_events:
         is_fallback = is_undo_compensation_event(event)
         cid_raw = event.get("candidate_id")
         cid = _safe_int(cid_raw, -1) if cid_raw is not None else -1
@@ -1015,20 +1179,30 @@ def _resolve_active_discovery_decisions(
         if not keys:
             continue
 
-        matching_indices = [
-            idx
-            for idx, existing in enumerate(work_records)
-            if existing["keys"].matches_index(keys)
-        ]
+        matched_slot_set: set[int] = set()
+        for key in keys.exact_keys:
+            slots = exact_key_slots.get(key)
+            if slots:
+                matched_slot_set.update(slots)
+            slots = prefix_key_slots.get(key)
+            if slots:
+                matched_slot_set.update(slots)
+        for key in keys.prefix_keys:
+            slots = exact_key_slots.get(key)
+            if slots:
+                matched_slot_set.update(slots)
+
         merged_keys = keys.copy()
         merged_title = title
         merged_author = author
         merged_genres = _parse_genres(event.get("genres"))
         merged_raw = dict(event)
         popped_priors: list[dict[str, Any]] = []
-        if matching_indices:
-            for idx in reversed(matching_indices):
-                prior = work_records.pop(idx)
+        if matched_slot_set:
+            # Clear matched slots in reverse insertion order so cross-edition merges and
+            # undo fallbacks inherit fields identically to a reverse list.pop() pass.
+            for slot_idx in sorted(matched_slot_set, reverse=True):
+                prior = _pop_slot(slot_idx)
                 popped_priors.append(prior)
                 merged_keys.update(prior["keys"])
                 if not merged_title:
@@ -1059,7 +1233,7 @@ def _resolve_active_discovery_decisions(
         prior_primary = [item for item in popped_priors if not item["is_fallback"]]
         if is_fallback and prior_primary:
             winner = max(prior_primary, key=lambda item: item["order_key"])
-            work_records.append(
+            _register_slot(
                 {
                     "keys": merged_keys,
                     "cid": winner["cid"],
@@ -1075,7 +1249,7 @@ def _resolve_active_discovery_decisions(
             )
             continue
 
-        work_records.append(
+        _register_slot(
             {
                 "keys": merged_keys,
                 "cid": cid,
@@ -1091,6 +1265,7 @@ def _resolve_active_discovery_decisions(
         )
 
     # Return newest-first so prompt caps retain the most recent active decisions.
+    work_records = [entry for entry in work_slots if entry is not None]
     work_records.sort(key=lambda entry: entry["order_key"], reverse=True)
     return work_records
 
@@ -1100,6 +1275,7 @@ def _build_rerank_prompt_data(
     candidates: Sequence[Mapping[str, Any]],
     *,
     interaction_events: Sequence[Mapping[str, Any]] | None = None,
+    active_decisions: Sequence[Mapping[str, Any]] | None = None,
     top_k: int = 24,
     max_history_items: int = 15,
     max_delta: float | None = None,
@@ -1140,7 +1316,7 @@ def _build_rerank_prompt_data(
     # Sort reads newest-first and deduplicate canonical works while excluding slate items.
     ordered_reads = sorted(
         (
-            (_read_recency_key(idx, r), dict(r))
+            (_read_recency_key(idx, r), r)
             for idx, r in enumerate(reads)
             if isinstance(r, Mapping)
         ),
@@ -1175,23 +1351,47 @@ def _build_rerank_prompt_data(
         elif 0.0 < rating <= 2.5 and len(disliked) < disliked_cap:
             disliked.append(entry)
 
-    active_decisions = _resolve_active_discovery_decisions(interaction_events)
+    resolved_decisions = (
+        active_decisions
+        if active_decisions is not None
+        else _resolve_active_discovery_decisions(interaction_events)
+    )
     saved_discovery: list[dict[str, Any]] = []
     acquired_discovery: list[dict[str, Any]] = []
     rejected_discovery: list[dict[str, Any]] = []
 
-    for decision in active_decisions:
+    for decision in resolved_decisions:
+        if (
+            len(liked) == cap_items
+            and len(disliked) == disliked_cap
+            and len(saved_discovery) >= cap_items
+            and len(acquired_discovery) >= cap_items
+            and len(rejected_discovery) >= cap_items
+        ):
+            break
         event_type = decision["event_type"]
-        if event_type == "read" and len(liked) == cap_items and len(disliked) == disliked_cap:
+        if event_type in {"restore", "maybe_later", "undo"}:
             continue
-        if _is_on_slate(decision["raw_event"], cid=decision["cid"]):
+        if event_type == "read":
+            if len(liked) == cap_items and len(disliked) == disliked_cap:
+                continue
+        elif event_type == "save":
+            if len(saved_discovery) >= cap_items:
+                continue
+        elif event_type == "librarr_import":
+            if len(acquired_discovery) >= cap_items:
+                continue
+        elif event_type == "reject":
+            if len(rejected_discovery) >= cap_items:
+                continue
+        else:
             continue
         title = decision["title"]
         if not title:
             continue
-        author = decision["author"]
-        if event_type in {"restore", "maybe_later", "undo"}:
+        if _is_on_slate(decision["raw_event"], cid=decision["cid"]):
             continue
+        author = decision["author"]
         if event_type == "read":
             rating = decision["value"]
             if rating is not None and not seen_reads.matches_index(decision["keys"]):
@@ -1209,14 +1409,11 @@ def _build_rerank_prompt_data(
             "genres": decision["genres"],
         }
         if event_type == "save":
-            if len(saved_discovery) < cap_items:
-                saved_discovery.append(item_info)
+            saved_discovery.append(item_info)
         elif event_type == "librarr_import":
-            if len(acquired_discovery) < cap_items:
-                acquired_discovery.append(item_info)
+            acquired_discovery.append(item_info)
         elif event_type == "reject":
-            if len(rejected_discovery) < cap_items:
-                rejected_discovery.append(item_info)
+            rejected_discovery.append(item_info)
 
     user_payload: dict[str, Any] = {
         "rated_reads_liked": liked,
@@ -2156,6 +2353,7 @@ def _build_cache_key(
     candidates: Sequence[Mapping[str, Any]],
     reads: Sequence[Mapping[str, Any]],
     interaction_events: Sequence[Mapping[str, Any]] | None,
+    active_decisions: Sequence[Mapping[str, Any]] | None = None,
     mode: str = "",
     database_path: str | Path | None = None,
     restore_epoch: int | None = None,
@@ -2180,6 +2378,11 @@ def _build_cache_key(
         for r in reads
         if isinstance(r, Mapping)
     ]
+    resolved_decisions = (
+        active_decisions
+        if active_decisions is not None
+        else _resolve_active_discovery_decisions(interaction_events)
+    )
     active_fp = [
         (
             d["cid"],
@@ -2188,7 +2391,7 @@ def _build_cache_key(
             d["title"],
             d["author"],
         )
-        for d in _resolve_active_discovery_decisions(interaction_events)
+        for d in resolved_decisions
     ]
     eff_mode = effective_llm_rerank_mode(mode)
     db_path = (
@@ -2899,10 +3102,26 @@ def _prepare_rerank_cache_lookup(
         if not url:
             return unconfigured, None
 
+    active_decisions: list[dict[str, Any]] | None = None
     try:
-        messages, _payload, evidence_count = _build_rerank_prompt_data(
-            reads, safe_candidates, interaction_events=interaction_events, top_k=k, max_delta=delta
-        )
+        if _build_rerank_prompt_data is _DEFAULT_PROMPT_DATA_FN:
+            active_decisions = _resolve_active_discovery_decisions(interaction_events)
+            messages, _payload, evidence_count = _build_rerank_prompt_data(
+                reads,
+                safe_candidates,
+                interaction_events=interaction_events,
+                active_decisions=active_decisions,
+                top_k=k,
+                max_delta=delta,
+            )
+        else:
+            messages, _payload, evidence_count = _build_rerank_prompt_data(
+                reads,
+                safe_candidates,
+                interaction_events=interaction_events,
+                top_k=k,
+                max_delta=delta,
+            )
     except Exception:
         if strict_url_validation:
             raise
@@ -2930,6 +3149,7 @@ def _prepare_rerank_cache_lookup(
         candidates=safe_candidates,
         reads=reads,
         interaction_events=interaction_events,
+        active_decisions=active_decisions,
         mode=norm_mode,
         database_path=db_path,
         restore_epoch=restore_epoch,
