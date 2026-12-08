@@ -120,11 +120,50 @@ export type FormState =
         enabled: boolean;
         updatedCount: number;
       };
+      pastedSourcePreview?: {
+        sourceId?: number;
+        matched: number;
+        totalLines: number;
+        skipped: number;
+        items: Array<{
+          title: string;
+          author: string;
+          isbn?: string;
+        }>;
+        truncatedItems?: number;
+        skipReasons: Array<{
+          line: number;
+          text: string;
+          reason: string;
+        }>;
+        truncatedSkips?: boolean;
+      };
+      pastedSourcePreviewSourceId?: number;
       pastedSourceImport?: {
         id: number;
         name: string;
         imported: number;
+        skipped?: number;
+        skipReasons?: Array<{
+          line: number;
+          text: string;
+          reason: string;
+        }>;
       };
+      pastedSourceAppend?: {
+        id: number;
+        name: string;
+        added: number;
+        duplicates: number;
+        total: number;
+        skipped: number;
+        skipReasons: Array<{
+          line: number;
+          text: string;
+          reason: string;
+        }>;
+      };
+      pastedSourceAppendErrorId?: number;
       bookSearch?: {
         query: string;
         results: CatalogSearchResult[];

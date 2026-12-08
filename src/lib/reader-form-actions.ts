@@ -686,6 +686,8 @@ export function createPendingActionSubmit<
 		options.key === 'librarr' && pendingKey === 'librarr-test';
 	const isStandaloneConnectionTest = (pendingKey: string): boolean =>
 		isLlmRerankTest(pendingKey) || isEmbeddingsTest(pendingKey) || isLibrarrTest(pendingKey);
+	const isPasteSourcePreviewKey = (key: string): boolean =>
+		key === 'paste-source' || key.startsWith('append-pasted-');
 
 	return createOptimisticSubmit<TState>({
 		key: ({ action }) =>
@@ -695,6 +697,9 @@ export function createPendingActionSubmit<
 					? 'embeddings-test'
 					: options.key === 'librarr' && Boolean(action?.search.includes('testLibrar'))
 						? 'librarr-test'
+					: isPasteSourcePreviewKey(options.key) &&
+						  Boolean(action?.search.includes('previewPasteSource'))
+						? `${options.key}-preview`
 						: options.key,
 		isPending: options.isPending,
 		shouldCancel: ({ submitter, formElement, formData }, pendingKey) =>
@@ -708,6 +713,9 @@ export function createPendingActionSubmit<
 			(options.key === 'librarr' &&
 				pendingKey !== 'librarr-test' &&
 				Boolean(options.isPending?.('librarr-test'))) ||
+			(isPasteSourcePreviewKey(options.key) &&
+				pendingKey !== `${options.key}-preview` &&
+				Boolean(options.isPending?.(`${options.key}-preview`))) ||
 			Boolean(
 				options.shouldCancel?.({
 					key: options.key,

@@ -780,6 +780,10 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 			(() => {
 				document.getElementById('sources-panel-tab-pasted')?.click();
 				window.__flush();
+				for (const details of Array.from(document.querySelectorAll('#app details'))) {
+					details.open = true;
+				}
+				window.__flush();
 			})()
 		`);
 		const pastedAudit = await collectDomAndVerifyAxTree();
@@ -789,6 +793,18 @@ describe('SettingsView and SourcesView ARIA landmarks, groups, articles, and uni
 		expect(
 			pastedAudit.landmarkSummaries.filter((l) => l.role === 'article').map((l) => l.name)
 		).toEqual(['Book Club Picks', 'Summer Reading Stack']);
+		expect(pastedAudit.controlSummaries.map((c) => c.name)).toEqual(
+			expect.arrayContaining([
+				'Name for Book Club Picks',
+				'Books to add to Book Club Picks',
+				'Include genres for Book Club Picks',
+				'Exclude genres for Book Club Picks',
+				'Name for Summer Reading Stack',
+				'Books to add to Summer Reading Stack',
+				'Include genres for Summer Reading Stack',
+				'Exclude genres for Summer Reading Stack'
+			])
+		);
 
 		// 4. Import panel across all 4 modes: paste, check, url, opml
 		await session.evaluate(`
