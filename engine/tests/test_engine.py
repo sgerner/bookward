@@ -28,6 +28,7 @@ from afterword_engine.covers import (
     safe_cover_url,
 )
 from afterword_engine.ingestion import (
+    _normalize_stored_candidate_subject_ids,
     _nyt_request_url,
     _source_client,
     discover_feed_urls,
@@ -39,7 +40,6 @@ from afterword_engine.ingestion import (
     import_goodreads_csv,
     import_goodreads_rss,
     normalize_source_filters,
-    normalize_stored_candidate_subjects,
     parse_book_items,
     parse_source_title,
     preview_source,
@@ -3646,7 +3646,7 @@ def test_existing_subject_cleanup_updates_catalog_artifacts(database):
             ),
         )
 
-    assert normalize_stored_candidate_subjects() >= 1
+    assert cursor.lastrowid in _normalize_stored_candidate_subject_ids()
     assert json.loads(row("SELECT genres FROM candidates WHERE id=?", (cursor.lastrowid,))["genres"]) == [
         "Fiction",
         "Politics",

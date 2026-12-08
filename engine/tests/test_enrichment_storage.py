@@ -1082,7 +1082,7 @@ def test_legacy_catalog_dates_are_normalized_only_when_valid(database):
                 (title, "A Writer", release_date, date_kind, "https://example.com/book", source_id, title.casefold()),
             ).lastrowid
 
-    assert ingestion.normalize_stored_candidate_catalog_dates() == 3
+    assert len(ingestion._normalize_stored_candidate_catalog_date_ids()) == 3
     normalized = rows(
         "SELECT title,release_date,date_kind FROM candidates WHERE id IN (%s) ORDER BY title"
         % ",".join("?" for _ in ids),
