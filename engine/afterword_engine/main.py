@@ -4439,11 +4439,16 @@ def _matches_recommendation_filter(
     *,
     search: str | None = None,
     genre: str | None = None,
+    source_id: int | None = None,
 ) -> bool:
     search_norm = (search or "").strip().casefold()
     genre_norm = (genre or "").strip().casefold()
-    if not search_norm and not genre_norm:
+    if not search_norm and not genre_norm and source_id is None:
         return True
+    if source_id is not None:
+        item_source_id = item.get("source_id")
+        if item_source_id is None or int(item_source_id) != int(source_id):
+            return False
     raw_genres = _parse_json_list(item.get("genres"))
     genres = normalize_subjects(raw_genres, limit=8)
     if genre_norm and not any(value.casefold() == genre_norm for value in genres):
@@ -5132,6 +5137,7 @@ def _prepare_tracked_recommendations(
     offset: int = 0,
     search: str | None = None,
     genre: str | None = None,
+    source_id: int | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -5176,7 +5182,9 @@ def _prepare_tracked_recommendations(
     ranking_at = datetime.now(UTC)
     if decision_index is None and status not in {"decisions", "rejected", "maybe_later", "saved", "imported"}:
         decision_index = active_decision_identity_index(connection)
-    is_filtered = bool((search and search.strip()) or (genre and genre.strip()))
+    is_filtered = bool(
+        (search and search.strip()) or (genre and genre.strip()) or source_id is not None
+    )
     base_pool = personalized_pool = None
     ranked = None
     recommendations = None
@@ -5268,6 +5276,7 @@ def _prepare_tracked_recommendations(
                 status=status,
                 limit=None,
                 offset=0,
+                source_id=source_id,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 include_imported=include_imported,
@@ -5517,6 +5526,7 @@ def _prepare_tracked_recommendations(
                 status=status,
                 limit=None,
                 offset=0,
+                source_id=source_id,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 include_imported=include_imported,
@@ -5535,6 +5545,7 @@ def _prepare_tracked_recommendations(
             offset=offset,
             search=search,
             genre=genre,
+            source_id=source_id,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -5563,6 +5574,7 @@ def _prepare_tracked_recommendations(
         "offset": offset,
         "search": search,
         "genre": genre,
+        "source_id": source_id,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
         "page_summary": page_summary,
@@ -5637,6 +5649,7 @@ def _complete_tracked_recommendations(
     offset = prepared["offset"]
     search = prepared["search"]
     genre = prepared["genre"]
+    source_id = prepared.get("source_id")
     is_filtered = prepared["is_filtered"]
     pool_summary = prepared["pool_summary"]
     recommended_limit = prepared["recommended_limit"]
@@ -5690,6 +5703,12 @@ def _complete_tracked_recommendations(
             pool_summary["recommended_total"] = len(fallback_recommended)
             pool_summary["recommendation_genres"] = _distinct_genres(fallback_recommended)
         if is_filtered:
+            if source_id is not None:
+                fallback_recommended = [
+                    item
+                    for item in fallback_recommended
+                    if _matches_recommendation_filter(item, source_id=source_id)
+                ]
             if genre and genre.strip():
                 fallback_recommended = [
                     item
@@ -5888,6 +5907,12 @@ def _complete_tracked_recommendations(
                 item for item in ranked if item.get("status") != "recommended"
             ]
             if is_filtered:
+                if source_id is not None:
+                    recommended = [
+                        item
+                        for item in recommended
+                        if _matches_recommendation_filter(item, source_id=source_id)
+                    ]
                 if genre and genre.strip():
                     recommended = [
                         item
@@ -6275,6 +6300,7 @@ def tracked_recommendations_page(
     offset: int = 0,
     search: str | None = None,
     genre: str | None = None,
+    source_id: int | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -6296,6 +6322,7 @@ def tracked_recommendations_page(
         offset=offset,
         search=search,
         genre=genre,
+        source_id=source_id,
         connection=connection,
         recommended_limit=recommended_limit,
         identity_context=identity_context,
@@ -6322,6 +6349,7 @@ def tracked_recommendations(
     offset: int = 0,
     search: str | None = None,
     genre: str | None = None,
+    source_id: int | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -6346,6 +6374,7 @@ def tracked_recommendations(
             offset=offset,
             search=search,
             genre=genre,
+            source_id=source_id,
             connection=connection,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -6376,6 +6405,7 @@ def tracked_recommendations(
             offset=offset,
             search=search,
             genre=genre,
+            source_id=source_id,
             connection=read_con,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -6432,6 +6462,7 @@ def _decision_archive_query(
     statuses: tuple[str, ...],
     select_fields: str,
     candidate_ids: Sequence[int] | None = None,
+    source_id: int | None = None,
 ):
     """Build the ordered active-decision query shared by the archive readers."""
     archive_terms = []
@@ -6447,6 +6478,18 @@ def _decision_archive_query(
         placeholders = ",".join("?" for _ in candidate_ids)
         clauses.append(f"c.id IN ({placeholders})")
         params.extend(candidate_ids)
+    if source_id is not None:
+        if has_candidate_sources_table(connection):
+            clauses.append(
+                "(c.source_id=? OR EXISTS ("
+                "SELECT 1 FROM candidate_sources cs_filter "
+                "WHERE cs_filter.source_id=? AND cs_filter.candidate_id=c.id"
+                "))"
+            )
+            params.extend((int(source_id), int(source_id)))
+        else:
+            clauses.append("c.source_id=?")
+            params.append(int(source_id))
 
     decision_select = (
         f",COALESCE((SELECT f.created_at FROM feedback f "
@@ -9538,6 +9581,7 @@ def _recommendation_rows(
     offset: int = 0,
     search: str | None = None,
     genre: str | None = None,
+    source_id: int | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
     include_imported: bool = False,
@@ -9593,6 +9637,18 @@ def _recommendation_rows(
         id_placeholders = ",".join("?" for _ in clean_candidate_ids)
         clauses.append(f"c.id IN ({id_placeholders})")
         params.extend(clean_candidate_ids)
+    if source_id is not None and not is_decision_archive:
+        if has_candidate_sources_table(connection):
+            clauses.append(
+                "(c.source_id=? OR EXISTS ("
+                "SELECT 1 FROM candidate_sources cs_filter "
+                "WHERE cs_filter.source_id=? AND cs_filter.candidate_id=c.id"
+                "))"
+            )
+            params.extend((int(source_id), int(source_id)))
+        else:
+            clauses.append("c.source_id=?")
+            params.append(int(source_id))
     if keep_digest_duplicates:
         clauses.append(
             """(c.status='recommended' OR (
@@ -9619,6 +9675,7 @@ def _recommendation_rows(
             connection,
             statuses=statuses,
             select_fields=select_fields,
+            source_id=source_id,
         )
     else:
         query = (
@@ -9652,6 +9709,7 @@ def _recommendation_rows(
                 if item["status"] not in {"saved", "imported"}
             ],
             con=connection,
+            source_id=source_id,
         )
     )
     if is_shortlist_only:
@@ -9667,7 +9725,9 @@ def _recommendation_rows(
         if not is_decision_archive and decision_index is None:
             decision_index = active_decision_identity_index(connection)
     visible_shortlist_ids = getattr(shortlisted_index, "visible_shortlist_ids", None)
-    has_filters = bool((search and search.strip()) or (genre and genre.strip()))
+    has_filters = bool(
+        (search and search.strip()) or (genre and genre.strip()) or source_id is not None
+    )
     visible = []
     seen_recommendations = WorkIdentityIndex()
     for item in result:
@@ -9728,7 +9788,18 @@ def _recommendation_rows(
         visible = [
             item
             for item in visible
-            if _matches_recommendation_filter(item, search=search, genre=genre)
+            if _matches_recommendation_filter(
+                item,
+                search=search,
+                genre=genre,
+                source_id=(
+                    None
+                    if is_decision_archive
+                    or is_shortlist_only
+                    or item.get("status") in {"saved", "imported"}
+                    else source_id
+                ),
+            )
         ]
     end = None if limit is None else offset + limit
     if page_summary is not None:
@@ -9881,6 +9952,7 @@ def recommendation_list(
     offset: int = 0,
     search: str | None = None,
     genre: str | None = None,
+    source_id: int | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
@@ -9907,6 +9979,7 @@ def recommendation_list(
             limit=recommended_limit,
             search=search,
             genre=genre,
+            source_id=source_id,
             identity_context=identity_context,
             decision_index=decision_index,
             page_summary=page_summary,
@@ -9920,6 +9993,7 @@ def recommendation_list(
                 limit=None,
                 search=search,
                 genre=genre,
+                source_id=source_id,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 include_imported=effective_include_imported,
@@ -9942,6 +10016,7 @@ def recommendation_list(
             offset=offset,
             search=search,
             genre=genre,
+            source_id=source_id,
             identity_context=identity_context,
             decision_index=decision_index,
             include_imported=effective_include_imported,
@@ -9977,6 +10052,7 @@ def recommendations(
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
     genre: Annotated[str | None, Query(max_length=100)] = None,
+    source_id: Annotated[int | None, Query(ge=1)] = None,
     seed_run_id: Annotated[
         str | None,
         Query(
@@ -9992,6 +10068,7 @@ def recommendations(
         offset=offset,
         search=search,
         genre=genre,
+        source_id=source_id,
         include_imported=status in {"saved", "imported", "all"},
         seed_run_id=seed_run_id,
     )
@@ -15495,6 +15572,7 @@ def api_recommendations(
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
     genre: Annotated[str | None, Query(max_length=100)] = None,
+    source_id: Annotated[int | None, Query(ge=1)] = None,
     seed_run_id: Annotated[
         str | None,
         Query(
@@ -15511,6 +15589,7 @@ def api_recommendations(
         offset,
         search=search,
         genre=genre,
+        source_id=source_id,
         seed_run_id=seed_run_id,
     )
 

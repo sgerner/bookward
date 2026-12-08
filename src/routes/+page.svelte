@@ -478,6 +478,9 @@
   let savedSearch = $state("");
   let decisionsSearch = $state("");
   let discoverGenre = $state("");
+  let discoverSourceId = $state<number | null>(
+    untrack(() => initialUrlState.discoverSourceId),
+  );
   let savedGenre = $state("");
   let decisionsGenre = $state("");
   let shortlistSort = $state<"score" | "title" | "author">("score");
@@ -766,7 +769,12 @@
     }
     return [...seen.values()].sort((left, right) => left.localeCompare(right));
   }
-  function matchesBookFilter(book: PageBook, searchQuery: string, selectedGenre: string) {
+  function matchesBookFilter(
+    book: PageBook,
+    searchQuery: string,
+    selectedGenre: string,
+    selectedSourceId: number | null = null,
+  ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
     return (
@@ -775,7 +783,8 @@
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
-        book.genres.some((item) => item.trim().toLowerCase() === genre))
+        book.genres.some((item) => item.trim().toLowerCase() === genre)) &&
+      (selectedSourceId === null || book.source_id === selectedSourceId)
     );
   }
   function normalizeBookProvenance(book: PageBook): PageBook {
@@ -1009,11 +1018,43 @@
     }
     return items;
   });
+  const discoverSources = $derived.by(() => {
+    const items: Array<{ id: number; label: string }> = [];
+    const seen = new Set<number>();
+    for (const source of workspaceSources) {
+      if (!sourceEnabled(source) || seen.has(source.id)) continue;
+      seen.add(source.id);
+      items.push({ id: source.id, label: source.label });
+    }
+    const defaultId = workspaceProfile.default_source_id ?? null;
+    if (
+      defaultSourceEnabled &&
+      typeof defaultId === "number" &&
+      Number.isSafeInteger(defaultId) &&
+      defaultId > 0 &&
+      !seen.has(defaultId)
+    ) {
+      seen.add(defaultId);
+      items.push({ id: defaultId, label: "Bookward demo books" });
+    }
+    return items.sort((left, right) => left.label.localeCompare(right.label));
+  });
+  const activeDiscoverSource = $derived(
+    discoverSourceId !== null
+      ? (discoverSources.find((source) => source.id === discoverSourceId) ?? null)
+      : null,
+  );
+  const effectiveDiscoverSourceId = $derived(activeDiscoverSource?.id ?? null);
   const hasActiveDiscoverFilter = $derived(
-    !digestVisible && Boolean(discoverSearch.trim() || discoverGenre.trim()),
+    !digestVisible &&
+      Boolean(
+        discoverSearch.trim() ||
+          discoverGenre.trim() ||
+          effectiveDiscoverSourceId !== null,
+      ),
   );
   const activeDiscoverFilterKey = $derived(
-    `${discoverSearch.trim().toLowerCase()}\u0000${discoverGenre.trim().toLowerCase()}`,
+    `${discoverSearch.trim().toLowerCase()}\u0000${discoverGenre.trim().toLowerCase()}\u0000${effectiveDiscoverSourceId ?? ""}`,
   );
   const discoverQueryPending = $derived(
     hasActiveDiscoverFilter &&
@@ -1043,7 +1084,12 @@
             !seen.has(book.id) &&
             bookStatusOverrides[book.id] === "recommended" &&
             book.status === "recommended" &&
-            matchesBookFilter(book, discoverSearch, discoverGenre),
+            matchesBookFilter(
+              book,
+              discoverSearch,
+              discoverGenre,
+              effectiveDiscoverSourceId,
+            ),
         )
         .sort((left, right) => {
           const leftSnap = undoBookSnapshots.get(left.id);
@@ -1423,6 +1469,7 @@
     discoverSession.abortFiltered();
     discoverSearch = "";
     discoverGenre = "";
+    discoverSourceId = null;
     filteredDiscoverPending = false;
     filteredDiscoverBooks = [];
     filteredDiscoverOffset = 0;
@@ -2071,6 +2118,7 @@
         view: activeView,
         decisionFilter,
         digestMode,
+        discoverSourceId,
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -2084,6 +2132,9 @@
         decisionFilter = patch.decisionFilter;
       }
       if (patch.digestMode !== undefined) digestMode = patch.digestMode;
+      if (patch.discoverSourceId !== undefined) {
+        discoverSourceId = patch.discoverSourceId;
+      }
     },
     getDigestReviewRequested: () => data.digestReview.requested,
     getCurrentLocationUrl: () =>
@@ -2159,13 +2210,15 @@
       view: activeView,
       decisionFilter,
       digestMode,
+      discoverSourceId,
     }));
     urlNavigation.syncFromUrl(url);
     const navigationChanged = untrack(
       () =>
         previousState.view !== activeView ||
         previousState.decisionFilter !== decisionFilter ||
-        previousState.digestMode !== digestMode,
+        previousState.digestMode !== digestMode ||
+        previousState.discoverSourceId !== discoverSourceId,
     );
     if (hadConnectedFocus && navigationChanged && typeof window !== "undefined") {
       void tick().then(() => {
@@ -2186,6 +2239,17 @@
     recommendationsImmediate = inDecisionsView;
     readingHistoryImmediate = inDecisionsView;
     urlNavigation.selectDecisionFilter(nextFilter);
+  }
+  function selectDiscoverSource(nextSourceId: number | null) {
+    const normalized =
+      typeof nextSourceId === "number" &&
+      Number.isSafeInteger(nextSourceId) &&
+      nextSourceId > 0
+        ? nextSourceId
+        : null;
+    recommendationsImmediate = activeView === "discover";
+    urlNavigation.selectDiscoverSource(normalized);
+    ensureDiscoverRunLoaded();
   }
   function toggleRecommendationDetails(id: number) {
     const next = new Set(expandedRecommendationDetails);
@@ -2307,6 +2371,7 @@
       view: activeView,
       decisionFilter,
       digestMode,
+      discoverSourceId: effectiveDiscoverSourceId,
       clearDigestPeriod: !preserveDigestPeriod,
     });
     await goto(refreshUrl, { replace: true, reset: false, refreshAll: true });
@@ -2703,7 +2768,12 @@
       items = filteredDiscoverBooks.filter(
         (book) =>
           book.status === "recommended" &&
-          matchesBookFilter(book, discoverSearch, discoverGenre),
+          matchesBookFilter(
+            book,
+            discoverSearch,
+            discoverGenre,
+            effectiveDiscoverSourceId,
+          ),
       );
     } else {
       const seen = new Set<number>();
@@ -2852,7 +2922,12 @@
         activeFilteredKey: filteredDiscoverLoadedKey,
         hasLoadedActiveFilter,
         activeFilterMatcher: (candidate) =>
-          matchesBookFilter(candidate, discoverSearch, discoverGenre),
+          matchesBookFilter(
+            candidate,
+            discoverSearch,
+            discoverGenre,
+            effectiveDiscoverSourceId,
+          ),
         queriedDecisionApiStatus: activeDecisionApiStatus,
         hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
         queriedDecisionMatcher: (candidate) =>
@@ -4609,6 +4684,7 @@
       activeFilterKey: activeDiscoverFilterKey,
       search: discoverSearch,
       genre: discoverGenre,
+      sourceId: effectiveDiscoverSourceId,
       digestRequested,
       digestVisible,
       ssrRunId: data.recommendation_run_id ?? "",
@@ -4640,7 +4716,12 @@
       bookStatusOverrides,
       pendingOverrideIds: getPendingBookOverrideIds(),
       activeFilterMatcher: (candidate) =>
-        matchesBookFilter(candidate, discoverSearch, discoverGenre),
+        matchesBookFilter(
+          candidate,
+          discoverSearch,
+          discoverGenre,
+          effectiveDiscoverSourceId,
+        ),
       queriedDecisionApiStatus: activeDecisionApiStatus,
       hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
       queriedDecisionMatcher: (candidate) =>
@@ -4701,8 +4782,14 @@
     key: string,
     searchQuery: string,
     selectedGenre: string,
+    selectedSourceId: number | null = null,
   ) {
-    await discoverSession.fetchInitialFiltered(key, searchQuery, selectedGenre);
+    await discoverSession.fetchInitialFiltered(
+      key,
+      searchQuery,
+      selectedGenre,
+      selectedSourceId,
+    );
   }
 
   function reloadFilteredDiscover() {
@@ -6186,6 +6273,7 @@
     const loadedKey = untrack(() => filteredDiscoverLoadedKey);
     const searchQuery = discoverSearch.trim();
     const selectedGenre = discoverGenre.trim();
+    const selectedSourceId = effectiveDiscoverSourceId;
     if (!filtered) {
       const wasCommitted = untrack(() => filteredDiscoverCommitted);
       const wasFiltered =
@@ -6246,7 +6334,12 @@
     discoverLoadError = "";
     discoverFilterDebounceTimer = setTimeout(() => {
       discoverFilterDebounceTimer = null;
-      void fetchInitialFilteredDiscover(key, searchQuery, selectedGenre);
+      void fetchInitialFilteredDiscover(
+        key,
+        searchQuery,
+        selectedGenre,
+        selectedSourceId,
+      );
     }, FILTER_DEBOUNCE_MS);
     return () => {
       if (discoverFilterDebounceTimer) {
@@ -6318,6 +6411,28 @@
     const selected = discoverGenre.trim().toLowerCase();
     if (selected && !discoverGenres.some((genre) => genre.toLowerCase() === selected)) {
       discoverGenre = "";
+    }
+  });
+
+  $effect(() => {
+    const selectedId = discoverSourceId;
+    if (selectedId === null) return;
+    if (discoverSources.some((source) => source.id === selectedId)) return;
+    discoverSourceId = null;
+    if (typeof window !== "undefined" && activeView === "discover") {
+      const currentLocation = new URL(window.location.href);
+      if (currentLocation.searchParams.has("source")) {
+        const nextUrl = buildViewUrl(currentLocation, {
+          view: activeView,
+          decisionFilter,
+          digestMode,
+          discoverSourceId: null,
+          clearDigestPeriod: !digestMode,
+        });
+        if (nextUrl.href !== currentLocation.href) {
+          void goto(nextUrl, { replaceState: true, shallow: true });
+        }
+      }
     }
   });
 
@@ -6986,7 +7101,11 @@
         {@const viewSearch = searchForView(view)}
         {@const viewGenre = genreForView(view)}
         {@const viewGenres = genresForView(view)}
-        {@const viewHasFilter = Boolean(viewSearch.trim() || viewGenre.trim())}
+        {@const viewHasFilter = Boolean(
+          viewSearch.trim() ||
+            viewGenre.trim() ||
+            (view === "discover" && effectiveDiscoverSourceId !== null),
+        )}
         {@const viewSliceHydrated =
           view === "discover"
             ? digestRequested || hydratedSlices.discover
@@ -7126,6 +7245,21 @@
                   {#each viewGenres as genre (genre)}<option value={genre} selected={viewGenre.toLowerCase() === genre.toLowerCase()}>{genre}</option>{/each}
                 </LabeledSelect>
               {/if}
+              {#if view === "discover" && !digestVisible && discoverSources.length > 0}
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
+                  label="Source"
+                  srLabel="for books"
+                  bind:value={
+                    () => (effectiveDiscoverSourceId !== null ? String(effectiveDiscoverSourceId) : ""),
+                    (next) => selectDiscoverSource(next ? Number(next) : null)
+                  }
+                >
+                  <option value="">All sources</option>
+                  {#each discoverSources as source (source.id)}<option value={String(source.id)} selected={effectiveDiscoverSourceId === source.id}>{source.label}</option>{/each}
+                </LabeledSelect>
+              {/if}
               {#if view === "saved"}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
@@ -7141,6 +7275,24 @@
               {/if}
           </div>
         </section>
+        {#if view === "discover" && !digestVisible && activeDiscoverSource}
+          <div
+            data-active-source-strip
+            class="mb-6 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-sm text-surface-700-300 sm:px-0"
+          >
+            <span>
+              Showing books from <strong class="font-medium text-surface-950-50">{activeDiscoverSource.label}</strong>
+            </span>
+            <button
+              type="button"
+              data-clear-source-filter
+              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+              onclick={() => selectDiscoverSource(null)}
+            >
+              Clear source
+            </button>
+          </div>
+        {/if}
         {#if view === "decisions"}
           <section class="mb-6" aria-label="History filters">
             <ToggleButtonGroup
@@ -7291,6 +7443,17 @@
                   {#if book.series_label}<span class="badge badge-sm preset-tonal-secondary max-w-full whitespace-normal text-left" data-series-badge>{book.series_label}</span>{/if}
                   {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => setGenreForView(view, next ? canonicalGenreForView(view, genre) : "")} />{/each}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
+                  {#if view === "discover" && !digestVisible && book.source_id != null && book.source_name && discoverSources.some((source) => source.id === book.source_id)}
+                    {@const sourcePressed = effectiveDiscoverSourceId === book.source_id}
+                    <ChipToggle
+                      pressed={sourcePressed}
+                      label={book.source_name}
+                      ariaLabel={`${book.source_name} source filter`}
+                      activeClass="preset-filled-primary-500"
+                      inactiveClass="preset-tonal-primary"
+                      onToggle={(next) => selectDiscoverSource(next ? book.source_id : null)}
+                    />
+                  {/if}
                   {#if book.source_url}<a
                       in:scale={{ duration: motionDuration(180) }}
                       class="btn btn-icon btn-xs min-h-8 min-w-8 preset-tonal-surface shrink-0"
@@ -7554,7 +7717,7 @@
                 </span>
                 <div>
                   <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" ? "No past decisions" : digestPeriodRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
-                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : viewHasFilter ? "Change the search or genre filter to see more books." : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" ? "Books you pass on or set aside for later will appear here." : digestPeriodRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
+                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : viewHasFilter ? (view === "discover" && activeDiscoverSource ? "Change the search, genre, or source filter to see more books." : "Change the search or genre filter to see more books.") : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" ? "Books you pass on or set aside for later will appear here." : digestPeriodRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
                 </div>
                 {#if view === "saved" && shortlistTotalCount === 0}<button in:fly={{ y: 8, duration: motionDuration(220) }} type="button" class="btn btn-reflow preset-filled-primary-500" onclick={() => go("discover")}>Browse recommendations <ArrowRight size={16} /></button>{/if}
                 {#if view === "discover" && !viewHasFilter && !digestVisible && !effectiveDiscoverHasMore && !discoverLoadError}
@@ -7759,6 +7922,7 @@
                 candidateStatusOverrides={checkedBookStatusOverrides}
                 onOpenMarkRead={openMarkRead}
                 onOpenLibrarrSearch={openLibrarrSearch}
+                onBrowseSource={selectDiscoverSource}
                 {motionDuration}
                 {motionDelay}
               />

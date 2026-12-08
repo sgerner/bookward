@@ -8,6 +8,7 @@
     BookOpen,
     Check,
     ClipboardList,
+    Compass,
     Download,
     Link2,
     Pause,
@@ -79,6 +80,7 @@
     candidateStatusOverrides = {},
     onOpenMarkRead,
     onOpenLibrarrSearch,
+    onBrowseSource,
     motionDuration,
     motionDelay,
   }: {
@@ -110,6 +112,7 @@
       book: { id: number; title: string; author: string },
       options?: { preserveOpener?: boolean },
     ) => void;
+    onBrowseSource?: (sourceId: number) => void;
     motionDuration: (duration: number) => number;
     motionDelay: (index: number, step?: number) => number;
   } = $props();
@@ -1045,6 +1048,21 @@
       opmlExporting = false;
     }
   }
+  function handleBrowseSourceClick(event: MouseEvent, sourceId: number) {
+    if (
+      !onBrowseSource ||
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    onBrowseSource(sourceId);
+  }
 </script>
 
 {#snippet sourceRow(source: PageSource, index: number)}
@@ -1480,7 +1498,18 @@
         </div>
       {/if}
     </div>
-    <div class="ml-auto flex shrink-0 items-center gap-2">
+    <div class="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+      {#if sourceEnabled(source)}
+        <a
+          href={`/?source=${source.id}`}
+          data-browse-source={source.id}
+          class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+          onclick={(event) => handleBrowseSourceClick(event, source.id)}
+        >
+          <Compass size={15} aria-hidden="true" />
+          <span>Browse in Discover<span class="sr-only">{` for ${source.label}`}</span></span>
+        </a>
+      {/if}
       {#if source.kind === "web" && sourceEnabled(source)}
         <form
           method="POST"
@@ -1539,23 +1568,37 @@
       </h3>
       <span class="mt-0.5 block text-xs text-surface-600-400">Bundled sample</span>
     </div>
-    <form
-      class="ml-auto shrink-0"
-      method="POST"
-      action="?/toggleDefault"
-      aria-labelledby="toggle-default-source-switch"
-      use:enhance={setPending("toggle-default", () => optimisticDefaultToggle())}
-    >
-      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-      <SwitchControl
-        id="toggle-default-source-switch"
-        type="submit"
-        tone="primary"
-        checked={defaultSourceEnabled}
-        ariaLabel="Toggle Bookward demo books"
-        busy={isPending("toggle-default")}
-      />
-    </form>
+    <div class="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+      {#if defaultSourceEnabled && profile.default_source_id != null}
+        {@const defaultSourceId = profile.default_source_id}
+        <a
+          href={`/?source=${defaultSourceId}`}
+          data-browse-source={defaultSourceId}
+          class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+          onclick={(event) => handleBrowseSourceClick(event, defaultSourceId)}
+        >
+          <Compass size={15} aria-hidden="true" />
+          <span>Browse in Discover<span class="sr-only"> for Bookward demo books</span></span>
+        </a>
+      {/if}
+      <form
+        class="shrink-0"
+        method="POST"
+        action="?/toggleDefault"
+        aria-labelledby="toggle-default-source-switch"
+        use:enhance={setPending("toggle-default", () => optimisticDefaultToggle())}
+      >
+        <ProfileField profileId={data.user?.profile_id} view={activeView} />
+        <SwitchControl
+          id="toggle-default-source-switch"
+          type="submit"
+          tone="primary"
+          checked={defaultSourceEnabled}
+          ariaLabel="Toggle Bookward demo books"
+          busy={isPending("toggle-default")}
+        />
+      </form>
+    </div>
   </article>
 {/snippet}
 

@@ -426,6 +426,7 @@ export type DiscoverSessionContext = {
   activeFilterKey: string;
   search: string;
   genre: string;
+  sourceId?: number | null;
   digestRequested: boolean;
   digestVisible?: boolean;
   ssrRunId: string;
@@ -522,6 +523,7 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     key: string,
     searchQuery: string,
     selectedGenre: string,
+    selectedSourceId?: number | null,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1120,13 +1122,24 @@ export function createDiscoverSessionController<
     key: string,
     searchQuery: string,
     selectedGenre: string,
+    selectedSourceId: number | null = null,
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
     const expectedEpoch = sessionEpoch;
     const expectedProfileId = ctx.profileId;
     const requestSeq = ++sessionClock;
-    const seedRunId = getActiveRunId(slices, ctx);
+    const normalizedSourceId =
+      typeof selectedSourceId === "number" &&
+      Number.isSafeInteger(selectedSourceId) &&
+      selectedSourceId > 0
+        ? selectedSourceId
+        : null;
+    // Reset continuation seed whenever starting a new filtered slate, and do
+    // not inherit the unfiltered Discover run seed when scoping to a source so
+    // paginated offsets never mix slates across sources.
+    filteredContinuationSeed = "";
+    const seedRunId = normalizedSourceId !== null ? "" : getActiveRunId(slices, ctx);
     inFlightFilterKey = key;
 
     try {
@@ -1138,6 +1151,7 @@ export function createDiscoverSessionController<
           ...(seedRunId ? { seedRunId } : {}),
           search: searchQuery,
           genre: selectedGenre,
+          ...(normalizedSourceId !== null ? { sourceId: normalizedSourceId } : {}),
         },
         headers: ctx.headers,
         fallbackError,
@@ -1284,6 +1298,7 @@ export function createDiscoverSessionController<
       ctx.activeFilterKey,
       ctx.search.trim(),
       ctx.genre.trim(),
+      ctx.sourceId ?? null,
     );
   }
 
@@ -1333,7 +1348,15 @@ export function createDiscoverSessionController<
     const expectedFilterKey = ctx.activeFilterKey;
     const expectedRunGen = runGeneration;
     const expectedRunId = getActiveRunId(slices, ctx);
-    const seedRunId = filteredMode ? filteredContinuationSeed || expectedRunId : expectedRunId;
+    const normalizedSourceId =
+      typeof ctx.sourceId === "number" &&
+      Number.isSafeInteger(ctx.sourceId) &&
+      ctx.sourceId > 0
+        ? ctx.sourceId
+        : null;
+    const seedRunId = filteredMode
+      ? filteredContinuationSeed || (normalizedSourceId !== null ? "" : expectedRunId)
+      : expectedRunId;
     const requestSeq = ++sessionClock;
     const offset = filteredMode
       ? slices.filteredDiscoverOffset
@@ -1349,6 +1372,9 @@ export function createDiscoverSessionController<
           ? {
               search: ctx.search.trim(),
               genre: ctx.genre.trim(),
+              ...(normalizedSourceId !== null
+                ? { sourceId: normalizedSourceId }
+                : {}),
             }
           : {}),
       },

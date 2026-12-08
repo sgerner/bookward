@@ -2998,4 +2998,172 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     expect(state.filteredDiscoverPending).toBe(false);
     expect(state.filteredDiscoverBooks.map((b) => b.id)).toEqual([504]);
   });
+
+  it("forwards source_id on filtered Discover fetches and resets continuation seeds when switching sources", async () => {
+    const requestedUrls: string[] = [];
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      const parsed = new URL(url, "http://bookward.test");
+      const sourceId = parsed.searchParams.get("source_id");
+      const offset = Number(parsed.searchParams.get("offset") ?? "0");
+      if (sourceId === "7" && offset === 0) {
+        return Response.json({
+          items: Array.from({ length: 8 }, (_, idx) => ({
+            ...makeBook(701 + idx, "recommended", "run-source-7", 95 - idx),
+            source_id: 7,
+          })),
+          has_more: true,
+          recommendation_run_id: "run-source-7",
+        });
+      }
+      if (sourceId === "7" && offset === 8) {
+        return Response.json({
+          items: [
+            {
+              ...makeBook(709, "recommended", "run-source-7", 80),
+              source_id: 7,
+            },
+          ],
+          has_more: false,
+          recommendation_run_id: "run-source-7",
+        });
+      }
+      if (sourceId === "9" && offset === 0) {
+        return Response.json({
+          items: [
+            {
+              ...makeBook(901, "recommended", "run-source-9", 94),
+              source_id: 9,
+            },
+          ],
+          has_more: false,
+          recommendation_run_id: "run-source-9",
+        });
+      }
+      return Response.json({
+        items: [],
+        has_more: false,
+        recommendation_run_id: "run-empty",
+      });
+    }) as unknown as typeof fetch;
+
+    const state = {
+      profileId: "profile-a",
+      activeView: "discover",
+      search: "",
+      genre: "",
+      sourceId: 7 as number | null,
+      digestRequested: false,
+      ssrRunId: "run-unfiltered-ssr",
+      workspaceBooks: [makeBook(1, "recommended", "run-unfiltered-ssr", 99)],
+      workspaceDecisions: [] as TestBook[],
+      additionalDiscoverBooks: [] as TestBook[],
+      additionalDecisionBooks: [] as TestBook[],
+      filteredDiscoverBooks: [] as TestBook[],
+      queriedDecisionBooks: [] as TestBook[],
+      detachedBooks: new Map<number, TestBook>(),
+      unfilteredDiscoverOffset: 1,
+      unfilteredDiscoverHasMore: true,
+      filteredDiscoverOffset: 0,
+      filteredDiscoverHasMore: false,
+      filteredDiscoverLoadedKey: "",
+      filteredDiscoverPending: false,
+      unfilteredDecisionOffset: 0,
+      queriedDecisionOffset: 0,
+      discoverVisibleCount: 8,
+      activeRunIdOverride: null as string | null,
+      discoverSessionInitializedOverride: true,
+      discoverSessionStarting: false,
+      discoverLoading: false,
+      discoverLoadError: "",
+      discoverRunRetryMode: "none" as DiscoverRunRetryMode,
+      recommendationsImmediate: false,
+    };
+
+    const filterKey = () =>
+      `${state.search}\u0000${state.genre}\u0000${state.sourceId ?? ""}`;
+
+    const controller = createDiscoverSessionController<TestBook>({
+      pageSize: 8,
+      initialLimit: 24,
+      fetchFn,
+      getContext: () => ({
+        profileId: state.profileId,
+        headers: { "x-bookward-profile": state.profileId },
+        activeView: state.activeView,
+        hasActiveFilter: Boolean(state.search || state.genre || state.sourceId),
+        activeFilterKey: filterKey(),
+        search: state.search,
+        genre: state.genre,
+        sourceId: state.sourceId,
+        digestRequested: state.digestRequested,
+        ssrRunId: state.ssrRunId,
+      }),
+      getSlices: () => ({
+        workspaceBooks: state.workspaceBooks,
+        workspaceDecisions: state.workspaceDecisions,
+        workspaceDigestBooks: undefined,
+        additionalDiscoverBooks: state.additionalDiscoverBooks,
+        additionalDecisionBooks: state.additionalDecisionBooks,
+        filteredDiscoverBooks: state.filteredDiscoverBooks,
+        queriedDecisionBooks: state.queriedDecisionBooks,
+        detachedBooks: state.detachedBooks,
+        unfilteredDiscoverOffset: state.unfilteredDiscoverOffset,
+        unfilteredDiscoverHasMore: state.unfilteredDiscoverHasMore,
+        filteredDiscoverOffset: state.filteredDiscoverOffset,
+        filteredDiscoverHasMore: state.filteredDiscoverHasMore,
+        filteredDiscoverLoadedKey: state.filteredDiscoverLoadedKey,
+        unfilteredDecisionOffset: state.unfilteredDecisionOffset,
+        queriedDecisionOffset: state.queriedDecisionOffset,
+        discoverVisibleCount: state.discoverVisibleCount,
+        discoverViewCount: state.filteredDiscoverBooks.length,
+        activeRunIdOverride: state.activeRunIdOverride,
+        discoverSessionInitializedOverride:
+          state.discoverSessionInitializedOverride,
+        discoverSessionStarting: state.discoverSessionStarting,
+        discoverLoading: state.discoverLoading,
+        filteredDiscoverPending: state.filteredDiscoverPending,
+        activeFilterMatcher: () => true,
+        queriedDecisionApiStatus: "decisions",
+        hasLoadedQueriedDecisions: false,
+      }),
+      applyState: (patch) => {
+        Object.assign(state, patch);
+      },
+    });
+
+    // 1. Initial fetch for source 7 omits the unfiltered SSR seed_run_id.
+    await controller.fetchInitialFiltered(
+      filterKey(),
+      state.search,
+      state.genre,
+      state.sourceId,
+    );
+    expect(requestedUrls[0]).toContain("source_id=7");
+    expect(requestedUrls[0]).toContain("offset=0");
+    expect(requestedUrls[0]).not.toContain("seed_run_id=");
+    expect(state.filteredDiscoverBooks).toHaveLength(8);
+    expect(state.filteredDiscoverHasMore).toBe(true);
+
+    // 2. Paginating within source 7 reuses run-source-7 as seed_run_id.
+    await controller.loadMore();
+    expect(requestedUrls[1]).toContain("source_id=7");
+    expect(requestedUrls[1]).toContain("offset=8");
+    expect(requestedUrls[1]).toContain("seed_run_id=run-source-7");
+    expect(state.filteredDiscoverBooks).toHaveLength(9);
+
+    // 3. Switching to source 9 resets continuation seed_run_id and starts at offset=0.
+    state.sourceId = 9;
+    await controller.fetchInitialFiltered(
+      filterKey(),
+      state.search,
+      state.genre,
+      state.sourceId,
+    );
+    expect(requestedUrls[2]).toContain("source_id=9");
+    expect(requestedUrls[2]).toContain("offset=0");
+    expect(requestedUrls[2]).not.toContain("seed_run_id=");
+    expect(state.filteredDiscoverBooks.map((b) => b.id)).toEqual([901]);
+  });
 });

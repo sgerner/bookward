@@ -25,6 +25,13 @@ const querySchema = z.object({
     .optional(),
   search: z.string().trim().max(200).optional(),
   genre: z.string().trim().max(100).optional(),
+  source_id: z
+    .string()
+    .trim()
+    .regex(/^[1-9]\d*$/)
+    .transform((value) => Number(value))
+    .pipe(z.number().int().positive().safe())
+    .optional(),
 });
 
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : "Recommendations could not be loaded.";
@@ -41,6 +48,9 @@ export const GET: RequestHandler = async ({ url }) => {
   });
   if (parsed.data.search) params.set("search", parsed.data.search);
   if (parsed.data.genre) params.set("genre", parsed.data.genre);
+  if (parsed.data.source_id !== undefined) {
+    params.set("source_id", String(parsed.data.source_id));
+  }
   try {
     const { data, headers } = await engineWithHeaders<UpstreamRecommendationsPage>(
       `/api/recommendations?${params.toString()}`,

@@ -30,6 +30,7 @@ export type UrlViewState = {
   view: View;
   decisionFilter: DecisionFilter;
   digestMode: boolean;
+  discoverSourceId?: number | null;
 };
 
 export type UrlLike = {
@@ -248,10 +249,17 @@ export function readDecisionFilter(value: string | null): DecisionFilter {
     : "all";
 }
 
+export function readSourceId(value: string | null): number | null {
+  const trimmed = value?.trim() ?? "";
+  if (!/^[1-9]\d*$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
 export function readUrlViewState(
   url: UrlLike,
   digestReviewRequested = false,
-): UrlViewState {
+): UrlViewState & { discoverSourceId: number | null } {
   const view = readView(url.searchParams.get("view"));
   const decisionFilter =
     view === "decisions"
@@ -262,10 +270,16 @@ export function readUrlViewState(
   const rawDigestPeriod = url.searchParams.get("digest_period")?.trim() ?? "";
   const staleDigestPeriod =
     hasDigestPeriod && (!rawDigestPeriod || !digestReviewRequested);
+  const digestMode = digestRequested && !staleDigestPeriod;
+  const discoverSourceId =
+    view === "discover" && !digestMode
+      ? readSourceId(url.searchParams.get("source"))
+      : null;
   return {
     view,
     decisionFilter,
-    digestMode: digestRequested && !staleDigestPeriod,
+    digestMode,
+    discoverSourceId,
   };
 }
 
@@ -275,6 +289,7 @@ export function buildViewUrl(
     view: View;
     decisionFilter?: DecisionFilter;
     digestMode?: boolean;
+    discoverSourceId?: number | null;
     clearDigestPeriod?: boolean;
   },
 ): URL {
@@ -306,6 +321,20 @@ export function buildViewUrl(
     url.searchParams.delete("filter");
   } else {
     url.searchParams.set("filter", filter);
+  }
+
+  const discoverSourceId =
+    next.view === "discover" &&
+    !digestMode &&
+    typeof next.discoverSourceId === "number" &&
+    Number.isSafeInteger(next.discoverSourceId) &&
+    next.discoverSourceId > 0
+      ? next.discoverSourceId
+      : null;
+  if (discoverSourceId !== null) {
+    url.searchParams.set("source", String(discoverSourceId));
+  } else {
+    url.searchParams.delete("source");
   }
   return url;
 }
@@ -373,12 +402,14 @@ export function buildActiveWorkspaceReloadUrl(params: {
   activeView: View;
   decisionFilter: DecisionFilter;
   digestMode: boolean;
+  discoverSourceId?: number | null;
   preserveDigestPeriod?: boolean;
 }): URL {
   return buildViewUrl(params.baseUrl, {
     view: params.activeView,
     decisionFilter: params.decisionFilter,
     digestMode: params.digestMode,
+    discoverSourceId: params.discoverSourceId,
     clearDigestPeriod: !params.preserveDigestPeriod,
   });
 }
@@ -443,6 +474,53 @@ export function createUrlNavigationController(
         options.setState({ digestMode: nextUrlState.digestMode });
         if (!nextUrlState.digestMode) {
           options.onExitDigestMode?.();
+        }
+      }
+      if ((previous.discoverSourceId ?? null) !== nextUrlState.discoverSourceId) {
+        options.setState({ discoverSourceId: nextUrlState.discoverSourceId });
+      }
+    },
+
+    selectDiscoverSource(nextSourceId: number | null) {
+      const normalizedSourceId =
+        typeof nextSourceId === "number" &&
+        Number.isSafeInteger(nextSourceId) &&
+        nextSourceId > 0
+          ? nextSourceId
+          : null;
+      const current = options.getState();
+      const viewChanged = current.view !== "discover";
+      const exitingDigest = current.digestMode;
+      options.onViewEvaluated?.("discover", {
+        viewChanged,
+        source: "navigate",
+      });
+      options.setState({
+        view: "discover",
+        decisionFilter: "all",
+        digestMode: false,
+        discoverSourceId: normalizedSourceId,
+      });
+      if (viewChanged) {
+        options.onViewChange?.("discover", current.view);
+      }
+      if (exitingDigest) {
+        options.onExitDigestMode?.();
+      }
+      const currentUrl = options.getCurrentLocationUrl();
+      if (currentUrl) {
+        const nextUrl = buildViewUrl(currentUrl, {
+          view: "discover",
+          decisionFilter: "all",
+          digestMode: false,
+          discoverSourceId: normalizedSourceId,
+          clearDigestPeriod: true,
+        });
+        if (!isSameNavigationUrl(currentUrl, nextUrl)) {
+          options.pushUrl(nextUrl);
+        }
+        if (viewChanged) {
+          options.scrollToTop?.();
         }
       }
     },
@@ -513,6 +591,10 @@ export function createUrlNavigationController(
           view,
           decisionFilter: targetFilter,
           digestMode: keepDigestMode,
+          discoverSourceId:
+            view === "discover" && !keepDigestMode
+              ? (current.discoverSourceId ?? null)
+              : null,
           clearDigestPeriod: !keepDigestMode,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -535,6 +617,7 @@ export function createUrlNavigationController(
         view: "discover",
         decisionFilter: "all",
         digestMode: false,
+        discoverSourceId: null,
       });
       options.onResetDiscoverFilters?.();
       if (viewChanged) {
@@ -661,6 +744,7 @@ export type PagedRecommendationsQuery = {
   seedRunId?: string;
   search?: string;
   genre?: string;
+  sourceId?: number | null;
 };
 
 export type PagedRecommendationsResult<T> = {
@@ -707,6 +791,13 @@ export function buildRecommendationsSearchParams(
   if (search) params.set("search", search);
   const genre = query.genre?.trim();
   if (genre) params.set("genre", genre);
+  if (
+    typeof query.sourceId === "number" &&
+    Number.isSafeInteger(query.sourceId) &&
+    query.sourceId > 0
+  ) {
+    params.set("source_id", String(query.sourceId));
+  }
   return params;
 }
 

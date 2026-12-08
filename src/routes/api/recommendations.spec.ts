@@ -690,4 +690,56 @@ describe("recommendations endpoint", () => {
       }),
     ]);
   });
+
+  it("forwards positive integer source_id to the engine and rejects invalid source_id values with 400", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
+        {
+          ...recommendation(51),
+          status: "recommended",
+          source_id: 7,
+          source_name: "Tor.com",
+        },
+      ],
+      headers: new Headers({
+        "x-bookward-has-more": "true",
+        "x-bookward-recommendation-run": "run-source-7",
+      }),
+    });
+
+    const validResponse = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&source_id=7",
+      ),
+    } as never);
+    const validPayload = await validResponse.json();
+
+    expect(validResponse.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0&source_id=7",
+    );
+    expect(validResponse.headers.get("X-Bookward-Has-More")).toBe("true");
+    expect(validResponse.headers.get("X-Bookward-Recommendation-Run")).toBe(
+      "run-source-7",
+    );
+    expect(validPayload.items).toEqual([
+      expect.objectContaining({
+        id: 51,
+        source_id: 7,
+        source_name: "Tor.com",
+      }),
+    ]);
+
+    engineWithHeadersMock.mockClear();
+
+    for (const badValue of ["0", "-1", "abc", "1.5", "", "07", "99999999999999999999"]) {
+      const badResponse = await GET({
+        url: new URL(
+          `http://bookward.test/api/recommendations?status=recommended&source_id=${encodeURIComponent(badValue)}`,
+        ),
+      } as never);
+      expect(badResponse.status).toBe(400);
+      expect(engineWithHeadersMock).not.toHaveBeenCalled();
+    }
+  });
 });
