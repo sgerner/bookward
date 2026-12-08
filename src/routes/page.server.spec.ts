@@ -10299,4 +10299,225 @@ describe("page actions", () => {
     expect(res.delta?.sourceUpserts?.map((s) => s.id)).toEqual([11, 12]);
     expect(res.delta?.sourceToggles?.map((t) => t.id)).toEqual([11, 12]);
   });
+
+  it("previews, imports with skip reasons, appends, renames, and filters pasted lists without web URL checks", async () => {
+    const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+    const pastedSource = {
+      id: 42,
+      name: "Spring List",
+      url: "pasted://abc123",
+      kind: "pasted",
+      enabled: 1,
+      weight: 1.0,
+      is_default: 0,
+      is_custom: false,
+      lifecycle: "one_time",
+      filters: { include_genres: [], exclude_genres: [] },
+      last_status: "ok:2",
+      last_scanned_at: "2026-06-01T00:00:00Z",
+      last_attempted_at: "2026-06-01T00:00:00Z",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const method = init?.method ?? "GET";
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        requests.push({ url, method, body });
+
+        if (url.endsWith("/api/sources/paste/preview")) {
+          return new Response(
+            JSON.stringify({
+              matched: 2,
+              total_lines: 3,
+              skipped: 1,
+              items: [
+                { title: "James", author: "Percival Everett" },
+                { title: "Piranesi", author: "Susanna Clarke" },
+              ],
+              skip_reasons: [
+                { line: 2, text: "not a book", reason: "Unrecognized format" },
+              ],
+              truncated: false,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/api/sources/paste")) {
+          return new Response(
+            JSON.stringify({
+              id: 42,
+              imported: 2,
+              skipped: 1,
+              skip_reasons: [
+                { line: 2, text: "not a book", reason: "Unrecognized format" },
+              ],
+              total_lines: 3,
+              job_id: "job-paste-1",
+              source: pastedSource,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/api/sources/42/append")) {
+          return new Response(
+            JSON.stringify({
+              id: 42,
+              added: 1,
+              duplicates: 1,
+              total: 3,
+              skipped: 1,
+              skip_reasons: [
+                { line: 3, text: "bad line", reason: "Unrecognized format" },
+              ],
+              job_id: "job-append-1",
+              source: { ...pastedSource, last_status: "ok:3" },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/api/sources") && method === "GET") {
+          return new Response(JSON.stringify([pastedSource]), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.endsWith("/api/sources/42") && method === "PUT") {
+          const updatedName = (body as { name?: string })?.name ?? pastedSource.name;
+          const updatedFilters = (body as { filters?: typeof pastedSource.filters })?.filters ?? pastedSource.filters;
+          return new Response(
+            JSON.stringify({
+              id: 42,
+              name: updatedName,
+              url: pastedSource.url,
+              filters: updatedFilters,
+              lifecycle: "one_time",
+              job_id: (body as { filters?: unknown })?.filters ? "job-score-1" : null,
+              source: { ...pastedSource, name: updatedName, filters: updatedFilters },
+              candidate_eligibility: [],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${method} ${url}`);
+      }),
+    );
+
+    // 1. previewPasteSource
+    const previewBody = new FormData();
+    previewBody.set("name", "Spring List");
+    previewBody.set("text", "James — Percival Everett\nnot a book\nPiranesi (Susanna Clarke)");
+    const previewRes = (await actions.previewPasteSource!({
+      request: new Request("http://localhost/?/previewPasteSource", {
+        method: "POST",
+        body: previewBody,
+      }),
+    } as never)) as {
+      message: string;
+      pastedSourcePreview: {
+        matched: number;
+        totalLines: number;
+        skipped: number;
+        items: Array<{ title: string; author: string }>;
+        skipReasons: Array<{ line: number; text: string; reason: string }>;
+      };
+    };
+    expect(previewRes.pastedSourcePreview.matched).toBe(2);
+    expect(previewRes.pastedSourcePreview.skipped).toBe(1);
+    expect(previewRes.pastedSourcePreview.skipReasons[0]?.line).toBe(2);
+
+    // 2. pasteSource includes skipped, skipReasons, and delta.sourceUpsert
+    const pasteBody = new FormData();
+    pasteBody.set("name", "Spring List");
+    pasteBody.set("text", "James — Percival Everett\nnot a book\nPiranesi (Susanna Clarke)");
+    const pasteRes = (await actions.pasteSource!({
+      request: new Request("http://localhost/?/pasteSource", {
+        method: "POST",
+        body: pasteBody,
+      }),
+    } as never)) as {
+      message: string;
+      job_id?: string;
+      delta?: { sourceUpsert?: { id: number; kind: string } };
+      pastedSourceImport: {
+        id: number;
+        imported: number;
+        skipped: number;
+        skipReasons: Array<{ line: number; text: string; reason: string }>;
+      };
+    };
+    expect(pasteRes.pastedSourceImport.imported).toBe(2);
+    expect(pasteRes.pastedSourceImport.skipped).toBe(1);
+    expect(pasteRes.pastedSourceImport.skipReasons).toHaveLength(1);
+    expect(pasteRes.delta?.sourceUpsert?.id).toBe(42);
+    expect(pasteRes.job_id).toBe("job-paste-1");
+
+    // 3. appendPastedSource
+    const appendBody = new FormData();
+    appendBody.set("id", "42");
+    appendBody.set("text", "James — Percival Everett\nKindred (Octavia Butler)\nbad line");
+    const appendRes = (await actions.appendPastedSource!({
+      request: new Request("http://localhost/?/appendPastedSource", {
+        method: "POST",
+        body: appendBody,
+      }),
+    } as never)) as {
+      message: string;
+      job_id?: string;
+      delta?: { sourceUpsert?: { id: number; last_status: string } };
+      pastedSourceAppend: {
+        id: number;
+        added: number;
+        duplicates: number;
+        total: number;
+        skipped: number;
+      };
+    };
+    expect(appendRes.pastedSourceAppend.added).toBe(1);
+    expect(appendRes.pastedSourceAppend.duplicates).toBe(1);
+    expect(appendRes.pastedSourceAppend.skipped).toBe(1);
+    expect(appendRes.delta?.sourceUpsert?.last_status).toBe("ok:3");
+    expect(appendRes.job_id).toBe("job-append-1");
+
+    // 4. editSource renames pasted list without URL validation or /api/sources/preview
+    const editBody = new FormData();
+    editBody.set("id", "42");
+    editBody.set("label", "Renamed Spring List");
+    const editRes = (await actions.editSource!({
+      request: new Request("http://localhost/?/editSource", {
+        method: "POST",
+        body: editBody,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: { sourceUpsert?: { id: number; label: string; url: string } };
+    };
+    expect(editRes.message).toContain("renamed");
+    expect(editRes.delta?.sourceUpsert?.label).toBe("Renamed Spring List");
+    expect(editRes.delta?.sourceUpsert?.url).toBe("pasted://abc123");
+
+    // 5. configureSourceFilters updates genres on pasted list without /api/sources/preview
+    const filterBody = new FormData();
+    filterBody.set("id", "42");
+    filterBody.set("includeGenres", "science fiction");
+    filterBody.set("excludeGenres", "romance");
+    filterBody.set("intent", "save");
+    const filterRes = (await actions.configureSourceFilters!({
+      request: new Request("http://localhost/?/configureSourceFilters", {
+        method: "POST",
+        body: filterBody,
+      }),
+    } as never)) as {
+      message: string;
+      job_id?: string;
+      delta?: { sourceUpsert?: { filters: { include_genres: string[]; exclude_genres: string[] } } };
+    };
+    expect(filterRes.delta?.sourceUpsert?.filters).toEqual({
+      include_genres: ["science fiction"],
+      exclude_genres: ["romance"],
+    });
+    expect(filterRes.job_id).toBe("job-score-1");
+    expect(requests.some((req) => req.url.includes("/api/sources/preview"))).toBe(false);
+  });
 });

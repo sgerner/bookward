@@ -12,6 +12,7 @@
     Link2,
     Pause,
     Play,
+    Plus,
     RefreshCw,
     Search,
     Sparkles,
@@ -121,9 +122,14 @@
       formStateProp?.sourceZeroMatchConfirm ||
       formStateProp?.bookSearch ||
       formStateProp?.bookCheck ||
-      formStateProp?.pastedSourceImport
+      formStateProp?.pastedSourceImport ||
+      (formStateProp?.pastedSourcePreview &&
+        formStateProp.pastedSourcePreview.sourceId == null)
         ? "import"
-        : "permanent",
+        : formStateProp?.pastedSourceAppend ||
+            formStateProp?.pastedSourcePreview?.sourceId != null
+          ? "pasted"
+          : "permanent",
     ),
   );
   let importMode = $state<ImportMode>(
@@ -137,6 +143,7 @@
             : "paste",
     ),
   );
+  let pasteName = $state("");
   let pasteText = $state("");
   let bookSearchQuery = $state(untrack(() => formStateProp?.bookSearch?.query ?? ""));
   let bookSearchValidationError = $state("");
@@ -156,6 +163,8 @@
   let sourceEditDrafts = $state<Record<number, { label: string; url: string }>>(
     {},
   );
+  let openSourceAppendIds = $state(new Set<number>());
+  let sourceAppendDrafts = $state<Record<number, string>>({});
   let openSourceFilterIds = $state(new Set<number>());
   let sourceFilterDrafts = $state<
     Record<number, { includeGenres: string; excludeGenres: string }>
@@ -625,12 +634,51 @@
     return parts.join(separator);
   }
 
-  const pasteLineCount = $derived(
-    pasteText
+  function countNonEmptyLines(text: string): number {
+    return text
       .split(/\r?\n/)
       .map((line) => line.trim())
-      .filter(Boolean).length,
-  );
+      .filter(Boolean).length;
+  }
+
+  function formatPastedPreviewSummary(
+    preview: NonNullable<NonNullable<FormState>["pastedSourcePreview"]>,
+  ): string {
+    const bookLabel = preview.matched === 1 ? "book" : "books";
+    if (preview.skipped > 0) {
+      return `Matched ${preview.matched} ${bookLabel} from ${preview.totalLines} line${preview.totalLines === 1 ? "" : "s"} · ${preview.skipped} skipped`;
+    }
+    return `Matched ${preview.matched} ${bookLabel} from ${preview.totalLines} line${preview.totalLines === 1 ? "" : "s"}`;
+  }
+
+  function formatPastedImportSummary(
+    imp: NonNullable<NonNullable<FormState>["pastedSourceImport"]>,
+  ): string {
+    const base = `Imported ${imp.imported} book${imp.imported === 1 ? "" : "s"} from ${imp.name}`;
+    const skipped = imp.skipped ?? 0;
+    return skipped > 0 ? `${base} · ${skipped} skipped` : base;
+  }
+
+  function formatPastedAppendSummary(
+    app: NonNullable<NonNullable<FormState>["pastedSourceAppend"]>,
+  ): string {
+    const parts = [
+      app.added > 0
+        ? `Added ${app.added} book${app.added === 1 ? "" : "s"}`
+        : "No new books added",
+    ];
+    if (app.duplicates > 0) {
+      parts.push(
+        `${app.duplicates} duplicate${app.duplicates === 1 ? "" : "s"}`,
+      );
+    }
+    if (app.skipped > 0) {
+      parts.push(`${app.skipped} skipped`);
+    }
+    return parts.join(" · ");
+  }
+
+  const pasteLineCount = $derived(countNonEmptyLines(pasteText));
 
   const panelTabs = $derived([
     {
@@ -666,13 +714,30 @@
       formState?.editSource?.id ??
       formState?.sourcePreview?.id ??
       formState?.zeroMatchConfirm?.id ??
-      formState?.editZeroMatchConfirm?.id;
+      formState?.editZeroMatchConfirm?.id ??
+      formState?.pastedSourceAppend?.id ??
+      formState?.pastedSourceAppendErrorId ??
+      formState?.pastedSourcePreview?.sourceId ??
+      formState?.pastedSourcePreviewSourceId;
     if (targetId != null) {
       const target = sources.find((s) => s.id === targetId);
       if (target) {
         if (target.kind === "pasted") activePanel = "pasted";
         else if (target.lifecycle === "one_time") activePanel = "one_time";
         else activePanel = "permanent";
+      }
+      if (
+        formState?.pastedSourceAppend &&
+        formState.pastedSourceAppend.id === targetId &&
+        formState.pastedSourceAppend.added > 0
+      ) {
+        untrack(() => {
+          if (targetId in sourceAppendDrafts) {
+            const nextDrafts = { ...sourceAppendDrafts };
+            delete nextDrafts[targetId];
+            sourceAppendDrafts = nextDrafts;
+          }
+        });
       }
     } else if (formState?.sourceZeroMatchConfirm) {
       activePanel = "import";
@@ -699,7 +764,15 @@
           localCandidateStatusOverrides = nextLocal;
         }
       }
+    } else if (formState?.pastedSourcePreview) {
+      if (formState.pastedSourcePreview.sourceId == null) {
+        activePanel = "import";
+        importMode = "paste";
+      } else {
+        activePanel = "pasted";
+      }
     } else if (formState?.pastedSourceImport) {
+      pasteName = "";
       pasteText = "";
     }
   });
@@ -736,6 +809,25 @@
     if (isOpen) next.add(id);
     else next.delete(id);
     openSourceEditIds = next;
+  }
+
+  function setSourceAppendOpen(id: number, isOpen: boolean) {
+    if (openSourceAppendIds.has(id) === isOpen) return;
+    const next = new Set(openSourceAppendIds);
+    if (isOpen) next.add(id);
+    else next.delete(id);
+    openSourceAppendIds = next;
+  }
+
+  function sourceAppendDraftValue(sourceId: number): string {
+    return sourceAppendDrafts[sourceId] ?? "";
+  }
+
+  function updateSourceAppendDraft(sourceId: number, value: string) {
+    sourceAppendDrafts = {
+      ...sourceAppendDrafts,
+      [sourceId]: value,
+    };
   }
 
   function sourceEditDraftValue(
@@ -1025,9 +1117,9 @@
         {/if}
       </div>
 
-      {#if source.kind !== "pasted" && (source.is_custom || (source.kind !== "association" && source.kind !== "builtin"))}
+      {#if source.kind === "pasted" || source.is_custom || (source.kind !== "association" && source.kind !== "builtin")}
         <div class="mt-2 flex flex-col gap-1">
-          {#if source.is_custom}
+          {#if source.is_custom || source.kind === "pasted"}
             <details
               class="w-full max-w-full"
               open={openSourceEditIds.has(source.id) || formState?.editSource?.id === source.id}
@@ -1063,18 +1155,20 @@
                     required
                   />
                 </label>
-                <label class="block text-xs font-medium text-surface-800-200">
-                  Public URL<span class="sr-only">{` for ${source.label}`}</span>
-                  <input
-                    class="input mt-1 w-full min-w-0 max-w-full text-sm"
-                    name="url"
-                    type="url"
-                    value={sourceEditDraftValue(source, "url")}
-                    oninput={(event) => updateSourceEditDraft(source, "url", (event.currentTarget as HTMLInputElement).value)}
-                    placeholder="https://…"
-                    required
-                  />
-                </label>
+                {#if source.kind !== "pasted"}
+                  <label class="block text-xs font-medium text-surface-800-200">
+                    Public URL<span class="sr-only">{` for ${source.label}`}</span>
+                    <input
+                      class="input mt-1 w-full min-w-0 max-w-full text-sm"
+                      name="url"
+                      type="url"
+                      value={sourceEditDraftValue(source, "url")}
+                      oninput={(event) => updateSourceEditDraft(source, "url", (event.currentTarget as HTMLInputElement).value)}
+                      placeholder="https://…"
+                      required
+                    />
+                  </label>
+                {/if}
                 <InlineAlert
                   size="sm"
                   message={formState?.error && formState?.editSource?.id === source.id && formState?.editZeroMatchConfirm?.id !== source.id ? formState.message : ""}
@@ -1106,6 +1200,158 @@
               </form>
             </details>
           {/if}
+          {#if source.kind === "pasted"}
+            {@const appendDraft = sourceAppendDraftValue(source.id)}
+            {@const appendLineCount = countNonEmptyLines(appendDraft)}
+            {@const appendPreview = formState?.pastedSourcePreview?.sourceId === source.id ? formState.pastedSourcePreview : null}
+            {@const appendResult = formState?.pastedSourceAppend?.id === source.id ? formState.pastedSourceAppend : null}
+            <details
+              class="w-full max-w-full"
+              open={openSourceAppendIds.has(source.id) ||
+                appendPreview != null ||
+                appendResult != null ||
+                formState?.pastedSourcePreviewSourceId === source.id ||
+                formState?.pastedSourceAppendErrorId === source.id ||
+                undefined}
+              ontoggle={(event) => {
+                setSourceAppendOpen(
+                  source.id,
+                  (event.currentTarget as HTMLDetailsElement).open,
+                );
+              }}
+            >
+              <summary
+                id={`append-source-summary-${source.id}`}
+                class="min-h-8 cursor-pointer py-1.5 text-xs font-medium text-secondary-600-400 hover:text-secondary-800-200"
+              >
+                Add books
+              </summary>
+              <form
+                class="mt-2 w-full min-w-0 space-y-3 border-l-2 border-secondary-500/30 pl-3"
+                method="POST"
+                action="?/appendPastedSource"
+                aria-labelledby={`append-source-summary-${source.id} ${sourceHeadingId}`}
+                use:enhance={setPending(`append-pasted-${source.id}`)}
+              >
+                <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                <input type="hidden" name="id" value={source.id} />
+                <input type="hidden" name="sourceId" value={source.id} />
+                <label class="block text-xs font-medium text-surface-800-200">
+                  <span class="flex items-center justify-between gap-2">
+                    <span>Books to add<span class="sr-only">{` to ${source.label}`}</span></span>
+                    {#if appendLineCount > 0}
+                      <span class="font-normal text-surface-600-400">
+                        {appendLineCount} line{appendLineCount === 1 ? "" : "s"}
+                      </span>
+                    {/if}
+                  </span>
+                  <textarea
+                    class="textarea mt-1 min-h-28 w-full min-w-0 max-w-full font-mono text-xs leading-relaxed"
+                    name="text"
+                    value={appendDraft}
+                    oninput={(event) =>
+                      updateSourceAppendDraft(
+                        source.id,
+                        (event.currentTarget as HTMLTextAreaElement).value,
+                      )}
+                    placeholder={"Piranesi (Susanna Clarke)\nUrsula K. Le Guin: The Left Hand of Darkness"}
+                    required
+                  ></textarea>
+                </label>
+                <InlineAlert
+                  size="sm"
+                  message={formState?.error &&
+                  (formState?.pastedSourceAppendErrorId === source.id ||
+                    formState?.pastedSourcePreviewSourceId === source.id)
+                    ? formState.message
+                    : ""}
+                />
+                {#if appendPreview}
+                  <div
+                    transition:slide={{ duration: motionDuration(180) }}
+                    class="space-y-2 text-xs leading-5"
+                  >
+                    <div
+                      class={`border-l-2 p-2.5 ${appendPreview.matched === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+                    >
+                      <p class="text-reflow font-medium">
+                        {formatPastedPreviewSummary(appendPreview)}
+                      </p>
+                      {#if appendPreview.items.length > 0}
+                        <ul class="mt-1.5 max-h-44 space-y-1 overflow-y-auto">
+                          {#each appendPreview.items as item, idx (idx)}
+                            <li class="text-reflow">
+                              <span class="font-medium">{item.title}</span>{#if item.author}{" — "}{item.author}{/if}
+                            </li>
+                          {/each}
+                        </ul>
+                        {#if (appendPreview.truncatedItems ?? 0) > 0}
+                          <p class="mt-1 text-surface-600-400">
+                            +{appendPreview.truncatedItems} more matched book{appendPreview.truncatedItems === 1 ? "" : "s"}
+                          </p>
+                        {/if}
+                      {/if}
+                    </div>
+                    {#if appendPreview.skipped > 0}
+                      <div
+                        class="border-l-2 border-warning-500 preset-tonal-warning p-2.5 text-xs leading-5"
+                        role="alert"
+                      >
+                        <p class="font-medium">
+                          {appendPreview.skipped} skipped line{appendPreview.skipped === 1 ? "" : "s"}
+                        </p>
+                        {#if appendPreview.skipReasons.length > 0}
+                          <ul class="mt-1.5 max-h-36 space-y-1 overflow-y-auto">
+                            {#each appendPreview.skipReasons as item, idx (idx)}
+                              <li class="text-reflow">
+                                <span class="font-medium">Line {item.line}:</span>{" "}
+                                {#if item.text}<span class="font-mono">{item.text}</span>{" — "}{/if}{item.reason}
+                              </li>
+                            {/each}
+                          </ul>
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+                {#if appendResult}
+                  <div
+                    transition:slide={{ duration: motionDuration(180) }}
+                    class={`border-l-2 p-2.5 text-xs leading-5 ${appendResult.skipped > 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+                  >
+                    <p class="text-reflow font-medium">
+                      {formatPastedAppendSummary(appendResult)}
+                    </p>
+                    {#if appendResult.skipReasons.length > 0}
+                      <ul class="mt-1.5 space-y-1">
+                        {#each appendResult.skipReasons as item, idx (idx)}
+                          <li class="text-reflow">
+                            <span class="font-medium">Line {item.line}:</span>{" "}
+                            {#if item.text}<span class="font-mono">{item.text}</span>{" — "}{/if}{item.reason}
+                          </li>
+                        {/each}
+                      </ul>
+                    {/if}
+                  </div>
+                {/if}
+                <div class="flex flex-wrap items-center gap-2">
+                  <button
+                    class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                    type="submit"
+                    formaction="?/previewPasteSource"
+                    aria-disabled={isPending(`append-pasted-${source.id}`) || isPending(`append-pasted-${source.id}-preview`)}
+                    aria-busy={isPending(`append-pasted-${source.id}-preview`)}
+                  >{#if isPending(`append-pasted-${source.id}-preview`)}<RefreshCw size={14} class="animate-spin" />{:else}<Search size={14} />{/if} Preview books</button>
+                  <button
+                    class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
+                    type="submit"
+                    aria-disabled={isPending(`append-pasted-${source.id}`) || isPending(`append-pasted-${source.id}-preview`)}
+                    aria-busy={isPending(`append-pasted-${source.id}`)}
+                  >{#if isPending(`append-pasted-${source.id}`)}<RefreshCw size={14} class="animate-spin" />{:else}<Plus size={14} />{/if} Add books</button>
+                </div>
+              </form>
+            </details>
+          {/if}
           {#if source.kind !== "association" && source.kind !== "builtin"}
             <details
               class="w-full max-w-full"
@@ -1133,8 +1379,10 @@
               >
                 <ProfileField profileId={data.user?.profile_id} view={activeView} />
                 <input type="hidden" name="id" value={source.id} />
-                <input type="hidden" name="url" value={source.url} />
-                <input type="hidden" name="currentUrl" value={source.url} />
+                {#if source.kind !== "pasted"}
+                  <input type="hidden" name="url" value={source.url} />
+                  <input type="hidden" name="currentUrl" value={source.url} />
+                {/if}
                 <input type="hidden" name="lifecycle" value={source.lifecycle} />
                 <div class="grid gap-3 sm:grid-cols-2">
                   <label class="block text-xs font-medium text-surface-800-200">
@@ -1207,14 +1455,16 @@
                   </div>
                 {/if}
                 <div class="flex flex-wrap items-center gap-2">
-                  <button
-                    class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
-                    type="submit"
-                    name="intent"
-                    value="preview"
-                    aria-disabled={isPending(`source-filters-${source.id}`)}
-                    aria-busy={isPending(`source-filters-${source.id}`)}
-                  ><Search size={14} /> Preview</button>
+                  {#if source.kind !== "pasted"}
+                    <button
+                      class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                      type="submit"
+                      name="intent"
+                      value="preview"
+                      aria-disabled={isPending(`source-filters-${source.id}`)}
+                      aria-busy={isPending(`source-filters-${source.id}`)}
+                    ><Search size={14} /> Preview</button>
+                  {/if}
                   <button
                     class="btn btn-sm btn-reflow min-h-9 preset-tonal-secondary"
                     type="submit"
@@ -1402,13 +1652,17 @@
 <StatusRegion
   message={formState?.sourcePreview
     ? formatSourcePreviewSummary(formState.sourcePreview)
-    : formState?.pastedSourceImport
-      ? `Imported ${formState.pastedSourceImport.imported} book${formState.pastedSourceImport.imported === 1 ? "" : "s"} from ${formState.pastedSourceImport.name}.`
-      : formState?.opmlImport
-        ? `${formatOpmlSummary(formState.opmlImport, ", ")}.`
-        : formState?.bulkSourceToggle
-          ? (formState.message ?? "")
-          : ""}
+    : formState?.pastedSourcePreview
+      ? `${formatPastedPreviewSummary(formState.pastedSourcePreview)}.`
+      : formState?.pastedSourceImport
+        ? `${formatPastedImportSummary(formState.pastedSourceImport)}.`
+        : formState?.pastedSourceAppend
+          ? `${formatPastedAppendSummary(formState.pastedSourceAppend)}.`
+          : formState?.opmlImport
+            ? `${formatOpmlSummary(formState.opmlImport, ", ")}.`
+            : formState?.bulkSourceToggle
+              ? (formState.message ?? "")
+              : ""}
   immediate
   paused={activeView !== "sources"}
 />
@@ -1486,6 +1740,7 @@
                       <input
                         class="input mt-1.5 w-full min-w-0 max-w-full"
                         name="name"
+                        bind:value={pasteName}
                         maxlength={100}
                         placeholder="e.g. NYT Notable Books 2026"
                       />
@@ -1504,38 +1759,121 @@
                         class="textarea mt-1.5 min-h-48 w-full min-w-0 max-w-full font-mono text-sm leading-relaxed"
                         name="text"
                         bind:value={pasteText}
-                        placeholder={"James — Percival Everett\nMartyr! by Kaveh Akbar\nTHE MINISTRY OF TIME, by Kaliane Bradley."}
+                        placeholder={"James — Percival Everett\nMartyr! by Kaveh Akbar\nPiranesi (Susanna Clarke)\nUrsula K. Le Guin: The Left Hand of Darkness"}
                         required
                       ></textarea>
                     </label>
-                    {#if formState?.pastedSourceImport}
+                    {#if formState?.pastedSourcePreview && formState.pastedSourcePreview.sourceId == null}
+                      {@const pastePreview = formState.pastedSourcePreview}
                       <div
                         transition:slide={{ duration: motionDuration(180) }}
-                        class="flex flex-wrap items-center justify-between gap-2 border-l-2 border-success-500 preset-tonal-success p-3 text-xs font-medium"
+                        class="space-y-3 text-xs leading-5"
                       >
-                        <span>
-                          Imported {formState.pastedSourceImport.imported} book{formState.pastedSourceImport.imported === 1 ? "" : "s"} from {formState.pastedSourceImport.name}.
-                        </span>
-                        <button
-                          type="button"
-                          class="underline underline-offset-2"
-                          onclick={() => (activePanel = "pasted")}
-                        >View pasted lists</button>
+                        <div
+                          class={`border-l-2 p-3 ${pastePreview.matched === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+                        >
+                          <p class="text-reflow font-medium">
+                            {formatPastedPreviewSummary(pastePreview)}
+                          </p>
+                          {#if pastePreview.items.length > 0}
+                            <ul class="mt-2 max-h-56 space-y-1 overflow-y-auto">
+                              {#each pastePreview.items as item, idx (idx)}
+                                <li class="text-reflow">
+                                  <span class="font-medium">{item.title}</span>{#if item.author}{" — "}{item.author}{/if}
+                                </li>
+                              {/each}
+                            </ul>
+                            {#if (pastePreview.truncatedItems ?? 0) > 0}
+                              <p class="mt-1.5 text-surface-600-400">
+                                +{pastePreview.truncatedItems} more matched book{pastePreview.truncatedItems === 1 ? "" : "s"}
+                              </p>
+                            {/if}
+                          {/if}
+                        </div>
+                        {#if pastePreview.skipped > 0}
+                          <div
+                            class="border-l-2 border-warning-500 preset-tonal-warning p-3 text-xs leading-5"
+                            role="alert"
+                          >
+                            <p class="font-medium">
+                              {pastePreview.skipped} skipped line{pastePreview.skipped === 1 ? "" : "s"}
+                            </p>
+                            {#if pastePreview.skipReasons.length > 0}
+                              <ul class="mt-2 max-h-48 space-y-1 overflow-y-auto">
+                                {#each pastePreview.skipReasons as item, idx (idx)}
+                                  <li class="text-reflow">
+                                    <span class="font-medium">Line {item.line}:</span>{" "}
+                                    {#if item.text}<span class="font-mono">{item.text}</span>{" — "}{/if}{item.reason}
+                                  </li>
+                                {/each}
+                              </ul>
+                            {/if}
+                            {#if pastePreview.truncatedSkips}
+                              <p class="mt-1.5 text-surface-600-400">
+                                Showing the first {pastePreview.skipReasons.length} skipped lines.
+                              </p>
+                            {/if}
+                          </div>
+                        {/if}
                       </div>
                     {/if}
-                    <button
-                      class="btn btn-reflow min-h-11 w-full preset-filled-primary-500"
-                      type="submit"
-                      aria-disabled={isPending("paste-source")}
-                      aria-busy={isPending("paste-source")}
-                    >
-                      {#if isPending("paste-source")}
-                        <RefreshCw size={16} class="animate-spin" />
-                      {:else}
-                        <ClipboardList size={16} />
-                      {/if}
-                      Import list
-                    </button>
+                    {#if formState?.pastedSourceImport}
+                      {@const pasteImport = formState.pastedSourceImport}
+                      <div
+                        transition:slide={{ duration: motionDuration(180) }}
+                        class={`space-y-2 border-l-2 p-3 text-xs leading-5 ${(pasteImport.skipped ?? 0) > 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+                      >
+                        <div class="flex flex-wrap items-center justify-between gap-2 font-medium">
+                          <span class="text-reflow">
+                            {formatPastedImportSummary(pasteImport)}.
+                          </span>
+                          <button
+                            type="button"
+                            class="underline underline-offset-2"
+                            onclick={() => (activePanel = "pasted")}
+                          >View pasted lists</button>
+                        </div>
+                        {#if (pasteImport.skipReasons?.length ?? 0) > 0}
+                          <ul class="space-y-1">
+                            {#each pasteImport.skipReasons ?? [] as item, idx (idx)}
+                              <li class="text-reflow">
+                                <span class="font-medium">Line {item.line}:</span>{" "}
+                                {#if item.text}<span class="font-mono">{item.text}</span>{" — "}{/if}{item.reason}
+                              </li>
+                            {/each}
+                          </ul>
+                        {/if}
+                      </div>
+                    {/if}
+                    <div class="flex flex-wrap items-center gap-2">
+                      <button
+                        class="btn btn-reflow min-h-11 flex-1 preset-tonal-secondary"
+                        type="submit"
+                        formaction="?/previewPasteSource"
+                        aria-disabled={isPending("paste-source") || isPending("paste-source-preview")}
+                        aria-busy={isPending("paste-source-preview")}
+                      >
+                        {#if isPending("paste-source-preview")}
+                          <RefreshCw size={16} class="animate-spin" />
+                        {:else}
+                          <Search size={16} />
+                        {/if}
+                        Preview books
+                      </button>
+                      <button
+                        class="btn btn-reflow min-h-11 flex-1 preset-filled-primary-500"
+                        type="submit"
+                        aria-disabled={isPending("paste-source") || isPending("paste-source-preview")}
+                        aria-busy={isPending("paste-source")}
+                      >
+                        {#if isPending("paste-source")}
+                          <RefreshCw size={16} class="animate-spin" />
+                        {:else}
+                          <ClipboardList size={16} />
+                        {/if}
+                        Import list
+                      </button>
+                    </div>
                   </form>
                   </section>
                 {:else if importMode === "check"}

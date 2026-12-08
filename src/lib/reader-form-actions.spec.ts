@@ -1085,6 +1085,64 @@ describe('reader-form-actions enhancers and reload policy', () => {
 		expect(pendingKeys.has('librarr-test')).toBe(false);
 		expect(librarrKeyInput.value).toBe('librarr-unsaved-k1');
 
+		// 3d. paste-source / paste-source-preview use separate pending keys, mutually block, and preview does not reload or reset
+		const pasteReload = vi.fn().mockResolvedValue(undefined);
+		const pastePreviewUpdate = vi.fn().mockResolvedValue(undefined);
+		const pasteOnSuccess = vi.fn();
+		const pasteSubmit = createPendingActionSubmit({
+			key: 'paste-source',
+			isPending,
+			setPending,
+			reloadWorkspace: pasteReload,
+			onSuccess: pasteOnSuccess,
+			announceError: () => {}
+		});
+		const inFlightPastePreview = pasteSubmit({
+			action: new URL('http://bookward.test/?/previewPasteSource'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		expect(pendingKeys.has('paste-source-preview')).toBe(true);
+		expect(pendingKeys.has('paste-source')).toBe(false);
+		const cancelConcurrentPasteImport = vi.fn();
+		expect(
+			pasteSubmit({
+				action: new URL('http://bookward.test/?/pasteSource'),
+				formData: new FormData(),
+				submitter: null,
+				cancel: cancelConcurrentPasteImport
+			} as never)
+		).toBeUndefined();
+		expect(cancelConcurrentPasteImport).toHaveBeenCalledTimes(1);
+		await (inFlightPastePreview as (arg: unknown) => Promise<void>)({
+			update: pastePreviewUpdate,
+			result: {
+				type: 'success',
+				status: 200,
+				data: { message: 'Found 2 books.' }
+			}
+		});
+		expect(pendingKeys.has('paste-source-preview')).toBe(false);
+		expect(pasteReload).not.toHaveBeenCalled();
+		expect(pastePreviewUpdate).toHaveBeenCalledWith({
+			reset: false,
+			navigate: false,
+			invalidateAll: false
+		});
+		expect(pasteOnSuccess).toHaveBeenCalledWith(
+			expect.objectContaining({
+				key: 'paste-source-preview',
+				reloadedWorkspace: false
+			})
+		);
+		expect(shouldResetPendingForm('paste-source-preview')).toBe(false);
+		expect(
+			shouldReloadPendingAction({
+				key: 'paste-source-preview',
+				formData: new FormData()
+			})
+		).toBe(false);
+
 		// 4. createSourceEditSubmit: blocks aria-disabled="true" or isPending duplicate submits and recovers after error
 		const ariaDisabledSubmitter = {
 			getAttribute: (name: string) => (name === 'aria-disabled' ? 'true' : null)
