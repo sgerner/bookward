@@ -727,7 +727,9 @@ function parseDockerfileStages(source: string): DockerfileStage[] {
   for (const rawLine of normalized.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
-    const fromMatch = /^FROM\s+\S+(?:\s+AS\s+([A-Za-z0-9._-]+))?/i.exec(line);
+    const fromMatch = /^FROM(?:\s+--platform=\S+)?\s+(?!--)\S+(?:\s+AS\s+([A-Za-z0-9._-]+))?/i.exec(
+      line,
+    );
     if (fromMatch) {
       current = { name: fromMatch[1] ?? `stage-${stages.length}`, lines: [] };
       stages.push(current);
