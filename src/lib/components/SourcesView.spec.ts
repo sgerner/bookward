@@ -277,7 +277,11 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
     expect(body).toContain('data-check-action="shortlist"');
     expect(body).toContain('data-check-action="mark-read"');
     expect(body).toContain('data-check-action="librarr"');
+    expect(body).toContain('data-check-action="view-history"');
+    expect(body).toContain("View in History");
     expect(body).toContain("Request in Librarr");
+    expect(body).toContain("48 · Mixed fit");
+    expect(body).not.toContain("48%");
   });
 
   it("renders library status badges for shelved, shortlisted, and dismissed books", () => {
@@ -294,6 +298,7 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
       const { body } = renderSourcesView({
         bookCheck: {
           candidate_id: 99,
+          matched_candidate_id: status === "saved" || status === "imported" || status === "rejected" ? 99 : null,
           candidate_status: status === "saved" || status === "imported" || status === "rejected" ? status : "checked",
           title: "Piranesi",
           author: "Susanna Clarke",
@@ -310,7 +315,45 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
       });
       expect(body).toContain(`data-library-status="${status}"`);
       expect(body).toContain(expectedLabel);
+      expect(body).toContain("72 · Good fit");
+      expect(body).not.toContain("72%");
+      if (status === "saved" || status === "imported") {
+        expect(body).toContain('data-check-action="view-shortlist"');
+        expect(body).toContain("View in Shortlist");
+      }
+      if (status === "rejected") {
+        expect(body).toContain('data-check-action="view-history"');
+        expect(body).toContain("View in History");
+      }
     }
+  });
+
+  it("omits numeric score and % on unscored checks and shows Send to Paste a list for unmatched books", () => {
+    const { body } = renderSourcesView({
+      bookCheck: {
+        candidate_id: 105,
+        matched_candidate_id: null,
+        candidate_status: "checked",
+        title: "Dune Messiah",
+        author: "Frank Herbert",
+        description: "",
+        cover_url: "",
+        genres: [],
+        score: null,
+        verdict: "Add read books to personalize",
+        explanation: ["Import or mark a few books as read to personalize match scores."],
+        has_reads: false,
+        library_status: null,
+        library_rating: null,
+      },
+    });
+
+    expect(body).toContain("Add read books to personalize");
+    expect(body).not.toContain("0%");
+    expect(body).not.toContain("0 ·");
+    expect(body).toContain('data-check-action="paste-list"');
+    expect(body).toContain("Send to Paste a list");
+    expect(body).toContain("Not in your sources yet");
   });
 });
 

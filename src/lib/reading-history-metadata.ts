@@ -140,6 +140,17 @@ function isIsbnSearchToken(value: string): boolean {
   return true;
 }
 
+export function looksLikeIsbnQuery(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (/^isbn[\s:-]/i.test(trimmed)) {
+    const body = stripLeadingIsbnLabel(trimmed);
+    return isIsbnSearchToken(body);
+  }
+  if (!isIsbnSearchToken(trimmed)) return false;
+  return normalizeIsbnIdentifier(trimmed).length >= 10;
+}
+
 export function matchesIsbnSearch(
   storedIsbn: string | null | undefined,
   rawQuery: string,

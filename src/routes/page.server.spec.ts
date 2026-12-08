@@ -9889,6 +9889,75 @@ describe("page actions", () => {
     expect(isbnRes.bookCheck.isbn13).toBe("9780441172719");
     expect(isbnRes.bookCheck.library_status).toBe("read");
     expect(isbnRes.bookCheck.library_rating).toBe(5);
+    expect(isbnRes.message).toBe("Dune: Mixed fit (ranking score 48).");
+    expect(isbnRes.message).not.toContain("%");
+  });
+
+  it("rejects checksum-invalid ISBNs in searchBook and checkBook before calling the engine and omits numeric scores when has_reads is false", async () => {
+    const requests: Array<{ url: string; method: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push({ url: String(input), method: init?.method ?? "GET" });
+        return new Response(
+          JSON.stringify({
+            candidate_id: 88,
+            matched_candidate_id: null,
+            candidate_status: "checked",
+            title: "Dune",
+            author: "Frank Herbert",
+            description: "",
+            cover_url: "",
+            genres: [],
+            score: null,
+            verdict: "Add read books to personalize",
+            explanation: ["Import or mark a few books as read to personalize match scores."],
+            has_reads: false,
+            library_status: null,
+            library_rating: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+
+    const badSearchForm = new FormData();
+    badSearchForm.set("q", "9780441172710");
+    const badSearchRes = (await actions.searchBook!({
+      request: new Request("http://localhost/?/searchBook", {
+        method: "POST",
+        body: badSearchForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(badSearchRes.status).toBe(400);
+    expect(badSearchRes.data.message.toLowerCase()).toContain("checksum");
+
+    const badCheckForm = new FormData();
+    badCheckForm.set("isbn", "0441172710");
+    const badCheckRes = (await actions.checkBook!({
+      request: new Request("http://localhost/?/checkBook", {
+        method: "POST",
+        body: badCheckForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(badCheckRes.status).toBe(400);
+    expect(badCheckRes.data.message.toLowerCase()).toContain("checksum");
+    expect(requests).toHaveLength(0);
+
+    const unscoredForm = new FormData();
+    unscoredForm.set("title", "Dune");
+    unscoredForm.set("author", "Frank Herbert");
+    const unscoredRes = (await actions.checkBook!({
+      request: new Request("http://localhost/?/checkBook", {
+        method: "POST",
+        body: unscoredForm,
+      }),
+    } as never)) as { message: string; bookCheck: { score: number | null; has_reads: boolean } };
+    expect(requests).toHaveLength(1);
+    expect(unscoredRes.message).toBe("Dune: Add read books to personalize.");
+    expect(unscoredRes.message).not.toContain("%");
+    expect(unscoredRes.message).not.toContain("0");
+    expect(unscoredRes.bookCheck.score).toBeNull();
   });
 
   it("forwards run_id from markRead FormData to the engine and omits it when blank", async () => {

@@ -7759,6 +7759,7 @@
                 candidateStatusOverrides={checkedBookStatusOverrides}
                 onOpenMarkRead={openMarkRead}
                 onOpenLibrarrSearch={openLibrarrSearch}
+                onNavigateView={go}
                 {motionDuration}
                 {motionDelay}
               />

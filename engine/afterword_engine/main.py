@@ -175,6 +175,7 @@ from .jobs import (
 from .password_hasher import is_disconnect_signaled
 from .scoring import (
     MANUAL_CHECK_SOURCE_KIND,
+    UnresolvedIsbnError,
     annotate_catalog_matches_with_library_status,
     cached_vectors,
     rebuild_all_embeddings,
@@ -340,7 +341,7 @@ from .identity import (
     derive_series_label,
     read_metadata_identity_hash,
 )
-from .isbn import isbn_parts
+from .isbn import canonical_isbn, isbn_parts, looks_like_isbn_query
 from .subjects import normalize_subjects
 from . import profiles as identity_store
 from .oidc import (
@@ -12100,6 +12101,11 @@ async def search_check_book(
     cleaned_query = " ".join(q.split()).strip()
     if not cleaned_query:
         raise HTTPException(400, "Enter a book title, author, or ISBN to search.")
+    if looks_like_isbn_query(cleaned_query) and not canonical_isbn(cleaned_query):
+        raise HTTPException(
+            400,
+            "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
+        )
     private = await asyncio.to_thread(private_settings)
     google_books_api_key = str(private.get("association_google_books_api_key") or "").strip()
     matches = await search_catalog_books(
@@ -12121,6 +12127,12 @@ async def check_book(payload: CheckBookIn):
     isbn = payload.isbn.strip()
     isbn13 = payload.isbn13.strip()
     isbn10 = payload.isbn10.strip()
+    for candidate_isbn in (isbn, isbn13, isbn10):
+        if candidate_isbn and not canonical_isbn(candidate_isbn):
+            raise HTTPException(
+                400,
+                "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
+            )
     has_isbn = bool(isbn or isbn13 or isbn10)
     if not title and not has_isbn:
         raise HTTPException(400, "Enter a book title and author, or an ISBN.")
@@ -12129,19 +12141,22 @@ async def check_book(payload: CheckBookIn):
             400,
             "Enter an author alongside the title, or provide an ISBN instead.",
         )
-    return await score_single_book(
-        title=title,
-        author=author,
-        isbn=isbn,
-        isbn13=isbn13,
-        isbn10=isbn10,
-        description=payload.description,
-        cover_url=payload.cover_url,
-        release_date=payload.release_date,
-        date_kind=payload.date_kind,
-        genres=payload.genres,
-        openlibrary_work_id=payload.openlibrary_work_id,
-    )
+    try:
+        return await score_single_book(
+            title=title,
+            author=author,
+            isbn=isbn,
+            isbn13=isbn13,
+            isbn10=isbn10,
+            description=payload.description,
+            cover_url=payload.cover_url,
+            release_date=payload.release_date,
+            date_kind=payload.date_kind,
+            genres=payload.genres,
+            openlibrary_work_id=payload.openlibrary_work_id,
+        )
+    except UnresolvedIsbnError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 class PastedSourceIn(BaseModel):
