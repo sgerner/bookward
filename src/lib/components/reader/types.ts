@@ -124,10 +124,24 @@ export type FormState =
         description: string;
         cover_url: string;
         genres: string[];
+        release_date?: string | null;
+        isbn13?: string;
+        isbn10?: string;
         score: number;
         verdict: string;
         explanation: string[];
         has_reads: boolean;
+        library_status?:
+          | "read"
+          | "currently-reading"
+          | "did-not-finish"
+          | "to-read"
+          | "saved"
+          | "imported"
+          | "maybe_later"
+          | "rejected"
+          | null;
+        library_rating?: number | null;
       };
     }
   | null
