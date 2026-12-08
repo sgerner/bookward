@@ -13,6 +13,7 @@ import httpx
 import pytest
 import respx
 
+from afterword_engine import api_tokens, covers
 from afterword_engine import main as main_module
 from afterword_engine import profiles
 from afterword_engine.api_tokens import generate_api_token, legacy_hash_api_token
@@ -22,7 +23,16 @@ from afterword_engine.database import connect, initialize, transaction
 from afterword_engine.main import app
 from afterword_engine.quality import QUALITY_VERSION, audit_candidates
 from afterword_engine.tenancy import profile_scope
-from conftest import ExternalSocketBlockedError, _is_loopback_host
+from conftest import (
+    ExternalSocketBlockedError,
+    FAST_DUMMY_PASSWORD_HASH,
+    FAST_PASSWORD_HASHER,
+    FAST_TOKEN_HASH_ITERATIONS,
+    PRODUCTION_DUMMY_PASSWORD_HASH,
+    PRODUCTION_PASSWORD_HASHER,
+    PRODUCTION_TOKEN_HASH_ITERATIONS,
+    _is_loopback_host,
+)
 
 
 def test_settings_enable_background_loops_defaults_true_and_reads_env(
@@ -320,6 +330,69 @@ def test_socket_guard_allows_loopback_asgi_and_respx_transports(
     monkeypatch.setattr(settings, "backup_dir", "")
     with TestClient(app) as client:
         assert client.get("/api/health").status_code == 200
+
+
+def test_monkeypatch_undo_preserves_autouse_guards_and_reverts_per_test_overrides(
+    monkeypatch: pytest.MonkeyPatch, restore_production_kdf
+) -> None:
+    baseline_rate_sleep = covers._openlibrary_rate_sleep
+    assert settings.enable_background_loops is False
+    assert profiles.PASSWORD_HASHER is FAST_PASSWORD_HASHER
+    assert profiles.DUMMY_PASSWORD_HASH == FAST_DUMMY_PASSWORD_HASH
+    assert api_tokens.TOKEN_HASH_ITERATIONS == FAST_TOKEN_HASH_ITERATIONS
+    assert baseline_rate_sleep is not asyncio.sleep
+
+    recorded_delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        recorded_delays.append(delay)
+
+    monkeypatch.setattr(settings, "enable_background_loops", True)
+    restore_production_kdf()
+    monkeypatch.setattr(covers, "_openlibrary_rate_sleep", fake_sleep)
+
+    assert settings.enable_background_loops is True
+    assert profiles.PASSWORD_HASHER is PRODUCTION_PASSWORD_HASHER
+    assert profiles.DUMMY_PASSWORD_HASH == PRODUCTION_DUMMY_PASSWORD_HASH
+    assert api_tokens.TOKEN_HASH_ITERATIONS == PRODUCTION_TOKEN_HASH_ITERATIONS
+    assert covers._openlibrary_rate_sleep is fake_sleep
+
+    monkeypatch.undo()
+
+    # All four autouse guards stay active and per-test overrides revert to fixture baselines.
+    assert settings.enable_background_loops is False
+    assert profiles.PASSWORD_HASHER is FAST_PASSWORD_HASHER
+    assert profiles.DUMMY_PASSWORD_HASH == FAST_DUMMY_PASSWORD_HASH
+    assert api_tokens.TOKEN_HASH_ITERATIONS == FAST_TOKEN_HASH_ITERATIONS
+    assert covers._openlibrary_rate_sleep is baseline_rate_sleep
+
+    started = time.monotonic()
+    asyncio.run(covers._openlibrary_rate_sleep(5.0))
+    assert recorded_delays == []
+    with pytest.raises(ExternalSocketBlockedError, match="93.184.216.34:443"):
+        socket.create_connection(("93.184.216.34", 443), timeout=5)
+    with pytest.raises(ExternalSocketBlockedError, match="openlibrary.org:443"):
+        httpx.get(OPEN_LIBRARY_SEARCH, timeout=5)
+    assert time.monotonic() - started < 1.0
+
+
+@pytest.mark.production_kdf
+def test_monkeypatch_undo_preserves_production_kdf_marker_and_other_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    baseline_rate_sleep = covers._openlibrary_rate_sleep
+    monkeypatch.setattr(settings, "enable_background_loops", True)
+    monkeypatch.setattr(api_tokens, "TOKEN_HASH_ITERATIONS", 123)
+
+    monkeypatch.undo()
+
+    assert settings.enable_background_loops is False
+    assert profiles.PASSWORD_HASHER is PRODUCTION_PASSWORD_HASHER
+    assert profiles.DUMMY_PASSWORD_HASH == PRODUCTION_DUMMY_PASSWORD_HASH
+    assert api_tokens.TOKEN_HASH_ITERATIONS == PRODUCTION_TOKEN_HASH_ITERATIONS
+    assert covers._openlibrary_rate_sleep is baseline_rate_sleep
+    with pytest.raises(ExternalSocketBlockedError, match="93.184.216.34:443"):
+        socket.create_connection(("93.184.216.34", 443), timeout=5)
 
 
 def test_pytester_unmocked_external_call_fails_active_test_immediately(

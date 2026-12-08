@@ -28,6 +28,7 @@ from afterword_engine.covers import (
     safe_cover_url,
 )
 from afterword_engine.ingestion import (
+    _normalize_stored_candidate_subject_ids,
     _nyt_request_url,
     _source_client,
     discover_feed_urls,
@@ -39,7 +40,6 @@ from afterword_engine.ingestion import (
     import_goodreads_csv,
     import_goodreads_rss,
     normalize_source_filters,
-    normalize_stored_candidate_subjects,
     parse_book_items,
     parse_source_title,
     preview_source,
@@ -3646,7 +3646,7 @@ def test_existing_subject_cleanup_updates_catalog_artifacts(database):
             ),
         )
 
-    assert normalize_stored_candidate_subjects() >= 1
+    assert cursor.lastrowid in _normalize_stored_candidate_subject_ids()
     assert json.loads(row("SELECT genres FROM candidates WHERE id=?", (cursor.lastrowid,))["genres"]) == [
         "Fiction",
         "Politics",
@@ -6874,10 +6874,25 @@ def test_runtime_purge_and_migration_31_preserve_real_outcomes_and_feedback_on_s
         "SELECT COUNT(*) count FROM recommendation_impressions WHERE run_id=?",
         (shared_run_id,),
     )["count"]
-    exposure_count_before = row(
-        "SELECT COUNT(*) count FROM recommendation_evidence_exposures WHERE run_id=?",
-        (shared_run_id,),
-    )["count"]
+    exposures_before = {
+        int(item["candidate_id"])
+        for item in rows(
+            "SELECT candidate_id FROM recommendation_evidence_exposures WHERE run_id=?",
+            (shared_run_id,),
+        )
+    }
+    demo_tainted_exposures = {
+        int(item["candidate_id"])
+        for item in rows(
+            "SELECT DISTINCT e.candidate_id "
+            "FROM recommendation_exposure_explanation_reads e "
+            "JOIN reads r ON r.id = e.read_id "
+            "WHERE e.run_id=? AND r.source='demo'",
+            (shared_run_id,),
+        )
+    }
+    expected_untainted_exposures = exposures_before - demo_tainted_exposures
+    assert expected_untainted_exposures
 
     client = TestClient(app, headers=authenticated_headers())
     marked = client.post(
@@ -6900,13 +6915,13 @@ def test_runtime_purge_and_migration_31_preserve_real_outcomes_and_feedback_on_s
         )["count"]
         == impression_count_before
     )
-    assert (
-        row(
-            "SELECT COUNT(*) count FROM recommendation_evidence_exposures WHERE run_id=?",
+    assert {
+        int(item["candidate_id"])
+        for item in rows(
+            "SELECT candidate_id FROM recommendation_evidence_exposures WHERE run_id=?",
             (shared_run_id,),
-        )["count"]
-        == exposure_count_before
-    )
+        )
+    } == expected_untainted_exposures
     # Demo outcome and event are gone, while real read outcome, explicit feedback outcome,
     # and the newly recorded manual read outcome on the shared run all remain intact.
     remaining_events = rows(
@@ -10189,7 +10204,7 @@ def test_parse_source_title_formats_bounds_and_surfaces_in_recommendation_explan
     assert rec["source_name"] == "Translated Fiction Dispatch"
     assert any("From Translated Fiction Dispatch" in line for line in rec["explanation"])
 
-def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_all_37_endpoints(
+def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_all_38_endpoints(
     database,
 ):
     from fastapi.routing import APIRoute
@@ -10209,7 +10224,7 @@ def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_a
                 mutating_routes.append((method, route.path))
 
     assert len(get_routes) == 15
-    assert len(mutating_routes) == 22
+    assert len(mutating_routes) == 23
 
     # Seed a candidate, a reading-history entry, a custom source, and a completed job so real IDs exist.
     with transaction() as con:
@@ -10278,7 +10293,7 @@ def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_a
             if not route_path.startswith("/api/v1/librarr/"):
                 assert res.status_code == 200, f"GET {url} expected 200, got {res.status_code}"
 
-        # 2) All 22 mutating (POST, PUT, DELETE) /api/v1 endpoints return 403 Forbidden for a read token.
+        # 2) All 23 mutating (POST, PUT, DELETE) /api/v1 endpoints return 403 Forbidden for a read token.
         for method, route_path in mutating_routes:
             url = materialize_path(route_path)
             res = client.request(method, url, json={}, headers=read_headers)

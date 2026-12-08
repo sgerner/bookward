@@ -195,4 +195,42 @@ describe("shared workflow YAML test helpers", () => {
     expect(parseJobSteps(buildJob!.rawBody)).toEqual(buildJob?.steps);
     expect(parseJobConfig(buildJob!.rawBody)).toEqual(buildJob);
   });
+
+  it("parses job needs (scalar, flow, and block sequences), runs-on, and outputs", () => {
+    const workflowSource = [
+      "name: Release",
+      "jobs:",
+      "  publish:",
+      "    needs: checks",
+      "    runs-on: ubuntu-latest",
+      "    outputs:",
+      "      owner: ${{ steps.release.outputs.owner }}",
+      "      web_digest: ${{ steps.web-build.outputs.digest }}",
+      "    steps:",
+      "      - run: echo ok",
+      "  attest:",
+      "    needs: [publish, verify]",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: echo attest",
+      "  notify:",
+      "    needs:",
+      "      - publish",
+      "      - attest",
+      "    outputs: { status: ok }",
+      "    steps:",
+      "      - run: echo done",
+    ].join("\n");
+
+    const parsed = parseWorkflow(workflowSource);
+    expect(parsed.get("publish")?.needs).toEqual(["checks"]);
+    expect(parsed.get("publish")?.runsOn).toBe("ubuntu-latest");
+    expect(parsed.get("publish")?.outputs).toEqual({
+      owner: "${{ steps.release.outputs.owner }}",
+      web_digest: "${{ steps.web-build.outputs.digest }}",
+    });
+    expect(parsed.get("attest")?.needs).toEqual(["publish", "verify"]);
+    expect(parsed.get("notify")?.needs).toEqual(["publish", "attest"]);
+    expect(parsed.get("notify")?.outputs).toEqual({ status: "ok" });
+  });
 });

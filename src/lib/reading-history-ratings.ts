@@ -14,6 +14,13 @@ export type ParsedValue<T> =
 const hasOwn = (record: object, key: PropertyKey): boolean =>
   Object.prototype.hasOwnProperty.call(record, key);
 
+function hasAnyOwnKeys(record: object): boolean {
+  for (const key in record) {
+    if (hasOwn(record, key)) return true;
+  }
+  return false;
+}
+
 export function isQuarterStarRating(value: unknown, max = 5): value is number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return false;
@@ -365,23 +372,51 @@ export function createReadingHistoryRatingController(
 
   function reconcileServerHistory(): void {
     if (pendingIds.size === 0) {
-      committed = {};
-      overrides = {};
+      const hasCommitted = hasAnyOwnKeys(committed);
+      const hasOverrides = hasAnyOwnKeys(overrides);
+      if (!hasCommitted && !hasOverrides) {
+        return;
+      }
+      if (hasCommitted) committed = {};
+      if (hasOverrides) overrides = {};
       emitState();
       return;
     }
-    const nextCommitted: Record<number, number | null> = {};
-    const nextOverrides: Record<number, number | null> = {};
-    for (const id of pendingIds) {
-      if (hasOwn(committed, id)) {
-        nextCommitted[id] = committed[id];
-      }
-      if (hasOwn(overrides, id)) {
-        nextOverrides[id] = overrides[id];
+    let removedCommitted = false;
+    for (const key in committed) {
+      if (hasOwn(committed, key) && !pendingIds.has(Number(key))) {
+        removedCommitted = true;
+        break;
       }
     }
-    committed = nextCommitted;
-    overrides = nextOverrides;
+    let removedOverrides = false;
+    for (const key in overrides) {
+      if (hasOwn(overrides, key) && !pendingIds.has(Number(key))) {
+        removedOverrides = true;
+        break;
+      }
+    }
+    if (!removedCommitted && !removedOverrides) {
+      return;
+    }
+    if (removedCommitted) {
+      const nextCommitted: Record<number, number | null> = {};
+      for (const id of pendingIds) {
+        if (hasOwn(committed, id)) {
+          nextCommitted[id] = committed[id];
+        }
+      }
+      committed = nextCommitted;
+    }
+    if (removedOverrides) {
+      const nextOverrides: Record<number, number | null> = {};
+      for (const id of pendingIds) {
+        if (hasOwn(overrides, id)) {
+          nextOverrides[id] = overrides[id];
+        }
+      }
+      overrides = nextOverrides;
+    }
     emitState();
   }
 

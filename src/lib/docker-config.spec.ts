@@ -45,14 +45,28 @@ function isIgnoredByDockerignore(relativePath: string, rules: string[]): boolean
 	return ignored;
 }
 
+const FROM_STAGE_REGEX = /^FROM(?:\s+--platform=(\S+))?\s+(?!--)\S+(?:\s+AS\s+(\S+))?$/i;
+
+function parseStagePlatforms(dockerfileLines: string[]): Map<string, string | null> {
+	const platforms = new Map<string, string | null>();
+	for (const line of dockerfileLines) {
+		const fromMatch = FROM_STAGE_REGEX.exec(line);
+		if (fromMatch) {
+			const stageName = fromMatch[2] ?? '';
+			platforms.set(stageName, fromMatch[1] ?? null);
+		}
+	}
+	return platforms;
+}
+
 function parseStageInstructions(dockerfileLines: string[], stageName: string): string[] {
 	const stages = new Map<string, string[]>();
 	let currentStage: string | null = null;
 
 	for (const line of dockerfileLines) {
-		const fromMatch = /^FROM\s+\S+(?:\s+AS\s+(\S+))?$/i.exec(line);
+		const fromMatch = FROM_STAGE_REGEX.exec(line);
 		if (fromMatch) {
-			currentStage = fromMatch[1] ?? '';
+			currentStage = fromMatch[2] ?? '';
 			stages.set(currentStage, []);
 			continue;
 		}
@@ -130,10 +144,12 @@ function validateEngineDockerConfig(dockerfileLines: string[]): string[] {
 
 	const stageNames: string[] = [];
 	const seenStages = new Set<string>();
+	const stagePlatforms = new Map<string, string | null>();
 	for (const line of joinedLines) {
-		const fromMatch = /^FROM\s+\S+(?:\s+AS\s+(\S+))?$/i.exec(line);
+		const fromMatch = FROM_STAGE_REGEX.exec(line);
 		if (!fromMatch) continue;
-		const stageName = fromMatch[1] ?? '';
+		const platform = fromMatch[1] ?? null;
+		const stageName = fromMatch[2] ?? '';
 		if (!stageName) {
 			errors.push('engine/Dockerfile must name every FROM stage');
 		} else if (seenStages.has(stageName)) {
@@ -142,6 +158,7 @@ function validateEngineDockerConfig(dockerfileLines: string[]): string[] {
 		if (!seenStages.has(stageName)) {
 			seenStages.add(stageName);
 			stageNames.push(stageName);
+			stagePlatforms.set(stageName, platform);
 		}
 	}
 
@@ -149,6 +166,15 @@ function validateEngineDockerConfig(dockerfileLines: string[]): string[] {
 		if (parseStageInstructions(joinedLines, requiredStage).length === 0) {
 			errors.push(`engine/Dockerfile missing ${requiredStage} stage`);
 		}
+	}
+
+	for (const hostStage of ['export', 'build']) {
+		if (seenStages.has(hostStage) && stagePlatforms.get(hostStage) !== '$BUILDPLATFORM') {
+			errors.push(`engine/Dockerfile ${hostStage} stage must set --platform=$BUILDPLATFORM`);
+		}
+	}
+	if (seenStages.has('runtime') && stagePlatforms.get('runtime') !== null) {
+		errors.push('engine/Dockerfile runtime stage must omit --platform');
 	}
 
 	let sawBuildRequirementsInstall = false;
@@ -354,6 +380,12 @@ function validateEngineRuntimeAndCiBackupConfig(
 }
 
 const REQUIRED_DOCKERIGNORE_RULES = [
+	'backups',
+	'**/.env*',
+	'**/*.db*',
+	'**/*.sqlite*',
+	'**/*secret.key',
+	'**/*.bookward-restore-in-progress.json*',
 	'engine',
 	'docs',
 	'scripts',
@@ -374,6 +406,9 @@ const REQUIRED_DOCKERIGNORE_RULES = [
 ];
 
 const EXCLUDED_DOCKER_CONTEXT_PATHS = [
+	'backups',
+	'backups/bookward-20260101T000000Z-12345678.sqlite3',
+	'backups/bookward-20260101T000000Z-12345678.secret.key',
 	'engine',
 	'engine/afterword_engine/main.py',
 	'docs',
@@ -396,7 +431,20 @@ const EXCLUDED_DOCKER_CONTEXT_PATHS = [
 	'build',
 	'.env',
 	'.env.example',
+	'.env.test',
+	'src/.env.test',
 	'.git',
+	'afterword.db',
+	'afterword.db-wal',
+	'src/local.sqlite3-wal',
+	'src/local.sqlite3-shm',
+	'secret.key',
+	'auth_registry.secret.key',
+	'src/auth_registry.secret.key',
+	'src/profile.sqlite3.secret.key',
+	'.bookward-restore-in-progress.json',
+	'.bookward-restore-in-progress.json.key',
+	'src/.afterword.bookward-restore-in-progress.json.key',
 	'src/hooks.server.spec.ts',
 	'src/lib/docker-config.spec.ts',
 	'src/lib/unit.test.ts',
@@ -429,6 +477,7 @@ const KEPT_WEB_INPUTS = [
 	'src/hooks.server.ts',
 	'src/lib/server/theme-contrast.ts',
 	'src/routes/+page.svelte',
+	'src/routes/api/backups/+server.ts',
 ];
 
 const REQUIRED_BUILD_INPUTS = ['tsconfig.json', 'vite.config.ts', 'server.js', 'static', 'src'];
@@ -480,10 +529,14 @@ function validateWebDockerConfig(dockerignoreRules: string[], dockerfileLines: s
 		}
 	}
 
+	const stagePlatforms = parseStagePlatforms(dockerfileLines);
 	const buildStage = parseStageInstructions(dockerfileLines, 'build');
 	if (buildStage.length === 0) {
 		errors.push('Dockerfile missing build stage');
 	} else {
+		if (stagePlatforms.get('build') !== '$BUILDPLATFORM') {
+			errors.push('Dockerfile build stage must set --platform=$BUILDPLATFORM');
+		}
 		if (buildStage.includes('COPY . .')) {
 			errors.push('build stage must not use COPY . .');
 		}
@@ -520,6 +573,9 @@ function validateWebDockerConfig(dockerignoreRules: string[], dockerfileLines: s
 	if (runtimeStage.length === 0) {
 		errors.push('Dockerfile missing runtime stage');
 	} else {
+		if (stagePlatforms.get('runtime') !== null) {
+			errors.push('Dockerfile runtime stage must omit --platform');
+		}
 		const manifestCopyIndex = runtimeStage.findIndex(
 			(line) =>
 				copyInstructionIncludesInput(line, 'package*.json') &&
@@ -722,6 +778,15 @@ describe('root Docker web build configuration', () => {
 		);
 
 		const requiredTestExclusions: ReadonlyArray<[string, string]> = [
+			['backups', 'backups'],
+			['**/.env*', 'src/.env.test'],
+			['**/*.db*', 'afterword.db-wal'],
+			['**/*.sqlite*', 'src/local.sqlite3-wal'],
+			['**/*secret.key', 'src/auth_registry.secret.key'],
+			[
+				'**/*.bookward-restore-in-progress.json*',
+				'src/.afterword.bookward-restore-in-progress.json.key',
+			],
 			['**/*.spec.ts', 'src/hooks.server.spec.ts'],
 			['**/*.test.ts', 'src/lib/unit.test.ts'],
 			['**/*.spec.js', 'src/lib/unit.spec.js'],
@@ -803,6 +868,28 @@ describe('root Docker web build configuration', () => {
 		);
 		expect(runtimeStage[healthcheckIndex]).toContain('/login?manual=1');
 	});
+
+	it('targets $BUILDPLATFORM in the build stage while omitting --platform in runtime', () => {
+		const stagePlatforms = parseStagePlatforms(dockerfileLines);
+		expect(stagePlatforms.get('build')).toBe('$BUILDPLATFORM');
+		expect(stagePlatforms.get('runtime')).toBeNull();
+
+		const buildWithoutPlatform = dockerfileLines.map((line) =>
+			/\bAS\s+build$/i.test(line) ? line.replace(/\s+--platform=\$BUILDPLATFORM\b/, '') : line,
+		);
+		expect(validateWebDockerConfig(dockerignoreRules, buildWithoutPlatform)).toContain(
+			'Dockerfile build stage must set --platform=$BUILDPLATFORM',
+		);
+
+		const runtimeWithPlatform = dockerfileLines.map((line) =>
+			/\bAS\s+runtime$/i.test(line)
+				? line.replace(/^FROM\s+/i, 'FROM --platform=$BUILDPLATFORM ')
+				: line,
+		);
+		expect(validateWebDockerConfig(dockerignoreRules, runtimeWithPlatform)).toContain(
+			'Dockerfile runtime stage must omit --platform',
+		);
+	});
 });
 
 describe('engine Docker build configuration (./engine)', () => {
@@ -828,6 +915,7 @@ describe('engine Docker build configuration (./engine)', () => {
 			'dist',
 			'wheels',
 			'data',
+			'backups',
 			'scripts',
 			'.git',
 			'.gitignore',
@@ -835,7 +923,8 @@ describe('engine Docker build configuration (./engine)', () => {
 			'**/.env*',
 			'**/*.db*',
 			'**/*.sqlite*',
-			'**/secret.key',
+			'**/*secret.key',
+			'**/*.bookward-restore-in-progress.json*',
 			'*.md',
 			'**/*.md',
 			'Dockerfile*',
@@ -858,13 +947,23 @@ describe('engine Docker build configuration (./engine)', () => {
 			'afterword_engine/NOTES.md',
 			'.env',
 			'.env.local',
+			'.env.test',
 			'afterword_engine/.env',
+			'afterword_engine/.env.test',
 			'afterword.db',
 			'afterword.db-wal',
 			'afterword_engine/local.db',
 			'afterword_engine/auth.sqlite3',
+			'afterword_engine/auth.sqlite3-wal',
+			'afterword_engine/auth.sqlite3-shm',
 			'secret.key',
+			'auth_registry.secret.key',
 			'afterword_engine/secret.key',
+			'afterword_engine/auth_registry.secret.key',
+			'afterword_engine/profile.sqlite3.secret.key',
+			'.bookward-restore-in-progress.json',
+			'.bookward-restore-in-progress.json.key',
+			'afterword_engine/.afterword.bookward-restore-in-progress.json.key',
 			'.venv',
 			'afterword_engine/.venv',
 			'.pytest_cache',
@@ -881,6 +980,9 @@ describe('engine Docker build configuration (./engine)', () => {
 			'dist',
 			'wheels',
 			'data',
+			'backups',
+			'backups/bookward-20260101T000000Z-12345678.sqlite3',
+			'backups/bookward-20260101T000000Z-12345678.secret.key',
 		];
 		for (const candidate of excludedPaths) {
 			expect(
@@ -893,6 +995,7 @@ describe('engine Docker build configuration (./engine)', () => {
 			'pyproject.toml',
 			'uv.lock',
 			'afterword_engine',
+			'afterword_engine/backups.py',
 			'afterword_engine/main.py',
 			'afterword_engine/seed.json',
 			'afterword_engine/association_sources/openlibrary.py',
@@ -1104,6 +1207,36 @@ describe('engine Docker build configuration (./engine)', () => {
 		);
 		expect(exportStageErrors).toContain(
 			'engine/Dockerfile export stage pip install must pass --only-binary=:all:',
+		);
+	});
+
+	it('targets $BUILDPLATFORM in export and build stages while omitting --platform in runtime', () => {
+		const stagePlatforms = parseStagePlatforms(engineDockerfileLines);
+		expect(stagePlatforms.get('export')).toBe('$BUILDPLATFORM');
+		expect(stagePlatforms.get('build')).toBe('$BUILDPLATFORM');
+		expect(stagePlatforms.get('runtime')).toBeNull();
+
+		const exportWithoutPlatform = engineDockerfileLines.map((line) =>
+			/\bAS\s+export$/i.test(line) ? line.replace(/\s+--platform=\$BUILDPLATFORM\b/, '') : line,
+		);
+		expect(validateEngineDockerConfig(exportWithoutPlatform)).toContain(
+			'engine/Dockerfile export stage must set --platform=$BUILDPLATFORM',
+		);
+
+		const buildWithoutPlatform = engineDockerfileLines.map((line) =>
+			/\bAS\s+build$/i.test(line) ? line.replace(/\s+--platform=\$BUILDPLATFORM\b/, '') : line,
+		);
+		expect(validateEngineDockerConfig(buildWithoutPlatform)).toContain(
+			'engine/Dockerfile build stage must set --platform=$BUILDPLATFORM',
+		);
+
+		const runtimeWithPlatform = engineDockerfileLines.map((line) =>
+			/\bAS\s+runtime$/i.test(line)
+				? line.replace(/^FROM\s+/i, 'FROM --platform=$BUILDPLATFORM ')
+				: line,
+		);
+		expect(validateEngineDockerConfig(runtimeWithPlatform)).toContain(
+			'engine/Dockerfile runtime stage must omit --platform',
 		);
 	});
 

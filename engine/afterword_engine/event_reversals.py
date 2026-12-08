@@ -104,7 +104,7 @@ def event_not_undo_compensation_sql(
         return key_clause
     return (
         f"({key_clause} "
-        f"AND COALESCE(LOWER(TRIM({ev}.source)), '') != 'ui_undo')"
+        f"AND COALESCE(LOWER(TRIM({ev}.source)), '') NOT IN ('ui_undo', 'api_v1_undo'))"
     )
 
 
@@ -193,7 +193,7 @@ def is_undo_compensation_event(event: EventRowLike) -> bool:
     """Return True when `event` is a synthetic Undo compensation fallback."""
     if str(_row_get(event, "event_key") or "").startswith("undo-feedback:"):
         return True
-    if str(_row_get(event, "source") or "").strip().casefold() == "ui_undo":
+    if str(_row_get(event, "source") or "").strip().casefold() in {"ui_undo", "api_v1_undo"}:
         return True
     raw_id = _row_get(event, "id")
     if raw_id is not None and not isinstance(raw_id, bool):

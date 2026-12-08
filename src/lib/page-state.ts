@@ -773,12 +773,15 @@ export async function fetchRecommendationsPage<T>(params: {
       typeof item === "object" &&
       item !== null &&
       "recommendation_run_id" in item &&
-      (!statusAllowsRun ||
-        ("status" in item &&
-          (item as { status?: unknown }).status !== "recommended")) &&
       (item as { recommendation_run_id?: unknown }).recommendation_run_id !== ""
     ) {
-      return { ...item, recommendation_run_id: "" } as T;
+      const itemStatus =
+        "status" in item ? (item as { status?: unknown }).status : undefined;
+      const isShortlistItem =
+        itemStatus === "saved" || itemStatus === "imported";
+      if (!isShortlistItem && (!statusAllowsRun || itemStatus !== "recommended")) {
+        return { ...item, recommendation_run_id: "" } as T;
+      }
     }
     return item;
   });
@@ -1641,14 +1644,20 @@ export function applyBookStatusDeltas<
     const hasRunField = "recommendation_run_id" in book;
     const currentRun = readBookRunId(book);
     if (nextStatus !== "recommended") {
-      const needsRunClear = hasRunField && Boolean(currentRun);
+      const preserveShortlistRun =
+        (nextStatus === "saved" || nextStatus === "imported") &&
+        (book.status === "recommended" ||
+          book.status === "saved" ||
+          book.status === "imported");
+      const needsRunClear =
+        !preserveShortlistRun && hasRunField && Boolean(currentRun);
       if (nextStatus === book.status && !needsRunClear) {
         return book;
       }
       return {
         ...book,
         status: nextStatus,
-        ...(hasRunField ? { recommendation_run_id: "" } : {}),
+        ...(needsRunClear ? { recommendation_run_id: "" } : {}),
       } as T;
     }
 

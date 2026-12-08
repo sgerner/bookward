@@ -515,10 +515,10 @@ def test_put_reading_history_updates_and_clears_fields_reconciles_outcomes_and_v
     v1_headers = {"Authorization": f"Bearer {token}"}
 
     root_endpoints = client.get("/api/v1", headers=v1_headers).json()["endpoints"]
-    assert root_endpoints["mark_read"] == "POST /api/v1/recommendations/{id}/read"
+    assert root_endpoints["mark_read"] == "POST /api/v1/recommendations/{candidate_id}/read"
     assert root_endpoints["reading_history"] == "GET /api/v1/reading-history"
-    assert root_endpoints["reading_history_rating"] == "PUT /api/v1/reading-history/{id}"
-    assert root_endpoints["reading_history_delete"] == "DELETE /api/v1/reading-history/{id}"
+    assert root_endpoints["reading_history_rating"] == "PUT /api/v1/reading-history/{read_id}"
+    assert root_endpoints["reading_history_delete"] == "DELETE /api/v1/reading-history/{read_id}"
 
     marked = client.post(
         f"/api/v1/recommendations/{cid}/read",

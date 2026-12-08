@@ -958,8 +958,9 @@ def test_opml_export_and_v1_profile_isolation(database, monkeypatch: pytest.Monk
         assert imported_alpha.status_code == 200
         disabled_id = imported_alpha.json()["source_ids"][1]
 
-        # Disable the second custom source; export should include only enabled custom sources
-        # and exclude default, builtin, association, and disabled sources.
+        # Disable the second custom source; export should include both active and paused
+        # custom web sources with Bookward metadata, while excluding default, builtin,
+        # association, and pasted sources.
         toggled = client.put(f"/api/sources/{disabled_id}/toggle", headers=admin_headers)
         assert toggled.status_code == 200
 
@@ -979,9 +980,17 @@ def test_opml_export_and_v1_profile_isolation(database, monkeypatch: pytest.Monk
         assert root.tag == "opml"
         assert root.attrib.get("version") == "2.0"
         outlines = root.findall("./body/outline")
-        assert len(outlines) == 1
+        assert len(outlines) == 2
         assert outlines[0].attrib["xmlUrl"] == "https://alpha-books.example/feed.xml"
         assert outlines[0].attrib["title"] == "Alpha Sci-Fi & Fantasy"
+        assert (
+            outlines[0].attrib[f"{{{opml.BOOKWARD_OPML_NAMESPACE}}}enabled"] == "true"
+        )
+        assert outlines[1].attrib["xmlUrl"] == "https://disabled-books.example/feed.xml"
+        assert outlines[1].attrib["title"] == "Disabled Custom"
+        assert (
+            outlines[1].attrib[f"{{{opml.BOOKWARD_OPML_NAMESPACE}}}enabled"] == "false"
+        )
 
         # Second profile starts with zero custom sources in its OPML export.
         second_initial_export = client.get(
@@ -1023,7 +1032,10 @@ def test_opml_export_and_v1_profile_isolation(database, monkeypatch: pytest.Monk
             el.attrib["xmlUrl"]
             for el in ET.fromstring(admin_reexport.content).findall("./body/outline")
         ]
-        assert admin_urls == ["https://alpha-books.example/feed.xml"]
+        assert admin_urls == [
+            "https://alpha-books.example/feed.xml",
+            "https://disabled-books.example/feed.xml",
+        ]
 
         # Second profile exports both Alpha and Beta.
         second_reexport = client.get(
@@ -1664,3 +1676,437 @@ def test_opml_import_reactivates_paused_custom_sources_restores_eligibility_and_
         assert patches[rejected_id]["source_id"] == s2
         assert patches[rejected_id]["source_enabled"] is True
         assert patches[rejected_id]["source_filter_eligible"] is True
+
+
+def test_opml_roundtrip_preserves_paused_lifecycles_and_genre_filters(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    _mock_public_dns(
+        monkeypatch,
+        {
+            "perm-active.example": "93.184.216.71",
+            "onetime-active.example": "93.184.216.72",
+            "perm-paused.example": "93.184.216.73",
+            "onetime-paused.example": "93.184.216.74",
+        },
+    )
+    admin_headers = authenticated_headers()
+    second_account = profiles.create_account(
+        "roundtrip-reader", "roundtrip-strong-password", role="user"
+    )
+    profiles.update_password(second_account["id"], f"cred-{uuid.uuid4().hex}")
+    second_profile_id = second_account["profile_id"]
+    with profile_scope(second_profile_id):
+        initialize()
+    second_session, _ = profiles.create_session(second_account["id"])
+    second_headers = {"x-bookward-session": second_session}
+
+    with TestClient(app) as client:
+        s1 = client.post(
+            "/api/sources",
+            headers=admin_headers,
+            json={
+                "name": "Active Permanent",
+                "url": "https://perm-active.example/feed.xml",
+                "lifecycle": "permanent",
+                "filters": {
+                    "include_genres": ["science fiction", "fantasy"],
+                    "exclude_genres": ["romance"],
+                },
+            },
+        )
+        assert s1.status_code == 200, s1.text
+        s2 = client.post(
+            "/api/sources",
+            headers=admin_headers,
+            json={
+                "name": "Active One-Time",
+                "url": "https://onetime-active.example/list.xml",
+                "lifecycle": "one_time",
+                "filters": {"include_genres": ["mystery"], "exclude_genres": []},
+            },
+        )
+        assert s2.status_code == 200, s2.text
+        s3 = client.post(
+            "/api/sources",
+            headers=admin_headers,
+            json={
+                "name": "Paused Permanent",
+                "url": "https://perm-paused.example/feed.xml",
+                "lifecycle": "permanent",
+                "filters": {
+                    "include_genres": ["history"],
+                    "exclude_genres": ["cookbook"],
+                },
+            },
+        )
+        assert s3.status_code == 200, s3.text
+        s4 = client.post(
+            "/api/sources",
+            headers=admin_headers,
+            json={
+                "name": "Paused One-Time",
+                "url": "https://onetime-paused.example/list.xml",
+                "lifecycle": "one_time",
+                "filters": {"include_genres": [], "exclude_genres": ["horror"]},
+            },
+        )
+        assert s4.status_code == 200, s4.text
+
+        # Pause s3 and s4, plus insert a pasted list that must be omitted from OPML export.
+        assert (
+            client.put(f"/api/sources/{s3.json()['id']}/toggle", headers=admin_headers).status_code
+            == 200
+        )
+        assert (
+            client.put(f"/api/sources/{s4.json()['id']}/toggle", headers=admin_headers).status_code
+            == 200
+        )
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle,filters) "
+                "VALUES('Pasted List','pasted://list-1','pasted',1,1.0,'one_time','{}')"
+            )
+
+        exported = client.get("/api/sources/opml", headers=admin_headers)
+        assert exported.status_code == 200, exported.text
+        xml_text = exported.content.decode("utf-8")
+        assert 'xmlns:bookward="' in xml_text
+        root = ET.fromstring(exported.content)
+        assert root.tag == "opml"
+        assert root.attrib["version"] == "2.0"
+        outlines = root.findall("./body/outline")
+        assert len(outlines) == 4
+        by_url = {el.attrib["xmlUrl"]: el for el in outlines}
+        assert set(by_url.keys()) == {
+            "https://perm-active.example/feed.xml",
+            "https://onetime-active.example/list.xml",
+            "https://perm-paused.example/feed.xml",
+            "https://onetime-paused.example/list.xml",
+        }
+        ns = opml.BOOKWARD_OPML_NAMESPACE
+        for el in outlines:
+            assert el.attrib["text"]
+            assert el.attrib["title"] == el.attrib["text"]
+            assert el.attrib["type"] == "rss"
+            assert el.attrib["xmlUrl"]
+
+        assert by_url["https://perm-paused.example/feed.xml"].attrib[f"{{{ns}}}enabled"] == "false"
+        assert by_url["https://perm-paused.example/feed.xml"].attrib[f"{{{ns}}}lifecycle"] == "permanent"
+        assert by_url["https://perm-paused.example/feed.xml"].attrib[f"{{{ns}}}includeGenres"] == "history"
+        assert by_url["https://perm-paused.example/feed.xml"].attrib[f"{{{ns}}}excludeGenres"] == "cookbook"
+
+        # Import exported OPML into a clean profile with conflicting form defaults;
+        # embedded Bookward metadata must win by default.
+        reimported = client.post(
+            "/api/sources/opml",
+            headers=second_headers,
+            files={"file": ("bookward-sources.opml", exported.content, "application/xml")},
+            data={
+                "lifecycle": "one_time",
+                "filters": json.dumps({"include_genres": ["poetry"], "exclude_genres": []}),
+            },
+        )
+        assert reimported.status_code == 200, reimported.text
+        payload = reimported.json()
+        assert payload["imported"] == 4
+        assert payload["imported_paused"] == 2
+        assert payload["job_id"] is not None
+
+        with profile_scope(second_profile_id):
+            migrated = {
+                item["url"]: item
+                for item in rows(
+                    "SELECT name, url, kind, is_default, enabled, lifecycle, filters FROM sources"
+                )
+                if opml._is_exportable_custom_source(item)
+            }
+            assert len(migrated) == 4
+            assert migrated["https://perm-active.example/feed.xml"]["enabled"] == 1
+            assert migrated["https://perm-active.example/feed.xml"]["lifecycle"] == "permanent"
+            assert json.loads(migrated["https://perm-active.example/feed.xml"]["filters"]) == {
+                "include_genres": ["science fiction", "fantasy"],
+                "exclude_genres": ["romance"],
+            }
+            assert migrated["https://onetime-active.example/list.xml"]["enabled"] == 1
+            assert migrated["https://onetime-active.example/list.xml"]["lifecycle"] == "one_time"
+            assert json.loads(migrated["https://onetime-active.example/list.xml"]["filters"]) == {
+                "include_genres": ["mystery"],
+                "exclude_genres": [],
+            }
+            assert migrated["https://perm-paused.example/feed.xml"]["enabled"] == 0
+            assert migrated["https://perm-paused.example/feed.xml"]["lifecycle"] == "permanent"
+            assert json.loads(migrated["https://perm-paused.example/feed.xml"]["filters"]) == {
+                "include_genres": ["history"],
+                "exclude_genres": ["cookbook"],
+            }
+            assert migrated["https://onetime-paused.example/list.xml"]["enabled"] == 0
+            assert migrated["https://onetime-paused.example/list.xml"]["lifecycle"] == "one_time"
+            assert json.loads(migrated["https://onetime-paused.example/list.xml"]["filters"]) == {
+                "include_genres": [],
+                "exclude_genres": ["horror"],
+            }
+
+
+def test_opml_paused_only_import_override_and_no_reactivation_when_paused(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    _mock_public_dns(
+        monkeypatch,
+        {
+            "paused-feed.example": "93.184.216.81",
+            "override-feed.example": "93.184.216.82",
+        },
+    )
+    headers = authenticated_headers()
+    paused_opml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0" xmlns:bookward="{opml.BOOKWARD_OPML_NAMESPACE}">
+  <body>
+    <outline text="Paused Feed" title="Paused Feed" type="rss"
+      xmlUrl="https://paused-feed.example/rss.xml"
+      bookward:lifecycle="one_time"
+      bookward:enabled="false"
+      bookward:includeGenres="fantasy"
+      bookward:excludeGenres="romance" />
+  </body>
+</opml>
+""".encode("utf-8")
+
+    with TestClient(app) as client:
+        with transaction() as con:
+            con.execute("DELETE FROM jobs")
+
+        first = client.post(
+            "/api/sources/opml",
+            headers=headers,
+            files={"file": ("paused.opml", paused_opml, "application/xml")},
+        )
+        assert first.status_code == 200, first.text
+        first_body = first.json()
+        assert first_body["imported"] == 1
+        assert first_body["imported_paused"] == 1
+        assert first_body["job_id"] is None
+        assert rows("SELECT id FROM jobs WHERE kind='sync'") == []
+
+        # Re-importing the paused outline must NOT reactivate the paused source.
+        second = client.post(
+            "/api/sources/opml",
+            headers=headers,
+            files={"file": ("paused.opml", paused_opml, "application/xml")},
+        )
+        assert second.status_code == 200, second.text
+        second_body = second.json()
+        assert second_body["imported"] == 0
+        assert second_body["reactivated"] == 0
+        assert second_body["duplicates"] == 1
+        assert second_body["job_id"] is None
+        assert (
+            row("SELECT enabled FROM sources WHERE url='https://paused-feed.example/rss.xml'")[
+                "enabled"
+            ]
+            == 0
+        )
+
+        # Importing with override_metadata=true overrides embedded paused/lifecycle/filters
+        # with the form defaults and queues a sync job.
+        override_opml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0" xmlns:bookward="{opml.BOOKWARD_OPML_NAMESPACE}">
+  <body>
+    <outline text="Override Feed" title="Override Feed" type="rss"
+      xmlUrl="https://override-feed.example/rss.xml"
+      bookward:lifecycle="one_time"
+      bookward:enabled="false"
+      bookward:includeGenres="fantasy"
+      bookward:excludeGenres="romance" />
+  </body>
+</opml>
+""".encode("utf-8")
+        overridden = client.post(
+            "/api/sources/opml",
+            headers=headers,
+            files={"file": ("override.opml", override_opml, "application/xml")},
+            data={
+                "lifecycle": "permanent",
+                "filters": json.dumps({"include_genres": ["sci-fi"], "exclude_genres": []}),
+                "override_metadata": "true",
+            },
+        )
+        assert overridden.status_code == 200, overridden.text
+        overridden_body = overridden.json()
+        assert overridden_body["imported"] == 1
+        assert overridden_body["imported_paused"] == 0
+        assert overridden_body["job_id"] is not None
+        inserted = row(
+            "SELECT enabled, lifecycle, filters FROM sources WHERE url='https://override-feed.example/rss.xml'"
+        )
+        assert inserted["enabled"] == 1
+        assert inserted["lifecycle"] == "permanent"
+        assert json.loads(inserted["filters"]) == {
+            "include_genres": ["sci-fi"],
+            "exclude_genres": [],
+        }
+
+
+def test_bulk_toggle_sources_recomputes_provenance_excludes_demo_and_queues_single_job(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    _mock_public_dns(
+        monkeypatch,
+        {
+            "bulk-one.example": "93.184.216.91",
+            "bulk-two.example": "93.184.216.92",
+            "bulk-stay.example": "93.184.216.93",
+        },
+    )
+    headers = authenticated_headers()
+
+    with TestClient(app) as client:
+        s1 = client.post(
+            "/api/sources",
+            headers=headers,
+            json={"name": "Bulk One", "url": "https://bulk-one.example/rss.xml"},
+        ).json()["id"]
+        s2 = client.post(
+            "/api/sources",
+            headers=headers,
+            json={"name": "Bulk Two", "url": "https://bulk-two.example/rss.xml"},
+        ).json()["id"]
+        s_stay = client.post(
+            "/api/sources",
+            headers=headers,
+            json={"name": "Bulk Stay", "url": "https://bulk-stay.example/rss.xml"},
+        ).json()["id"]
+        default_src = row("SELECT id, enabled FROM sources WHERE is_default=1")
+        assert default_src is not None
+        default_id = int(default_src["id"])
+
+        with transaction() as con:
+            pasted_id = int(
+                con.execute(
+                    "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle,filters,last_scanned_at,last_status) "
+                    "VALUES('Pasted Bulk','pasted://bulk-1','pasted',1,1.0,'one_time','{}','2026-04-01T00:00:00Z','ok:2')"
+                ).lastrowid
+            )
+            # C1 owned exclusively by s1; C2 shared by s1 and s2; C3 shared by s1 and s_stay.
+            c1 = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,normalized_key,status,score,source_id,source_url) "
+                    "VALUES('Exclusive Book','Author A','exclusive-book::author-a','recommended',80,?,'https://bulk-one.example/b1')",
+                    (s1,),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,'https://bulk-one.example/b1')",
+                (c1, s1),
+            )
+            c2 = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,normalized_key,status,score,source_id,source_url) "
+                    "VALUES('Shared Paused Book','Author B','shared-paused-book::author-b','recommended',78,?,'https://bulk-one.example/b2')",
+                    (s1,),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,'https://bulk-one.example/b2')",
+                (c2, s1),
+            )
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,'https://bulk-two.example/b2')",
+                (c2, s2),
+            )
+            c3 = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,normalized_key,status,score,source_id,source_url) "
+                    "VALUES('Reassigned Book','Author C','reassigned-book::author-c','recommended',82,?,'https://bulk-one.example/b3')",
+                    (s1,),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,'https://bulk-one.example/b3')",
+                (c3, s1),
+            )
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,'https://bulk-stay.example/b3')",
+                (c3, s_stay),
+            )
+            con.execute("DELETE FROM jobs")
+
+        # Bulk pause s1, s2, and attempt to include default_id: default demo must remain untouched.
+        paused = client.put(
+            "/api/sources/bulk-toggle",
+            headers=headers,
+            json={"source_ids": [s1, s2, default_id], "enabled": False},
+        )
+        assert paused.status_code == 200, paused.text
+        paused_body = paused.json()
+        assert paused_body["enabled"] == 0
+        assert paused_body["updated_count"] == 2
+        assert set(paused_body["updated_ids"]) == {s1, s2}
+        assert paused_body["job_id"] is None
+        assert paused_body["demoted_candidates"] == 2
+        assert row("SELECT enabled FROM sources WHERE id=?", (default_id,))["enabled"] == 1
+        assert row("SELECT status FROM candidates WHERE id=?", (c1,))["status"] == "new"
+        assert row("SELECT status FROM candidates WHERE id=?", (c2,))["status"] == "new"
+        c3_row = row("SELECT status, source_id FROM candidates WHERE id=?", (c3,))
+        assert c3_row["status"] == "recommended"
+        assert c3_row["source_id"] == s_stay
+
+        # Bulk resume s1 and s2: reconciles and queues exactly one sync job.
+        resumed = client.put(
+            "/api/sources/bulk-toggle",
+            headers=headers,
+            json={"source_ids": [s1, s2], "enabled": True},
+        )
+        assert resumed.status_code == 200, resumed.text
+        resumed_body = resumed.json()
+        assert resumed_body["enabled"] == 1
+        assert resumed_body["updated_count"] == 2
+        assert resumed_body["job_id"] is not None
+        sync_jobs = rows("SELECT id, kind FROM jobs WHERE kind='sync'")
+        assert len(sync_jobs) == 1
+        assert sync_jobs[0]["id"] == resumed_body["job_id"]
+
+        # Pausing and resuming a completed pasted source queues a single score job (not sync).
+        with transaction() as con:
+            con.execute("DELETE FROM jobs")
+        assert (
+            client.put(
+                "/api/sources/bulk-toggle",
+                headers=headers,
+                json={"source_ids": [pasted_id], "enabled": False},
+            ).status_code
+            == 200
+        )
+        resumed_pasted = client.put(
+            "/api/sources/bulk-toggle",
+            headers=headers,
+            json={"source_ids": [pasted_id], "enabled": True},
+        )
+        assert resumed_pasted.status_code == 200, resumed_pasted.text
+        assert resumed_pasted.json()["job_id"] is not None
+        jobs = rows("SELECT id, kind FROM jobs")
+        assert len(jobs) == 1
+        assert jobs[0]["kind"] == "score"
+
+        # Passing only the default demo source must be rejected with 400.
+        demo_only = client.put(
+            "/api/sources/bulk-toggle",
+            headers=headers,
+            json={"source_ids": [default_id], "enabled": False},
+        )
+        assert demo_only.status_code == 400
+
+        # The id cap is generous enough for "all visible sources" selections.
+        many = client.put(
+            "/api/sources/bulk-toggle",
+            headers=headers,
+            json={"source_ids": list(range(10_000, 10_600)) + [s1], "enabled": True},
+        )
+        assert many.status_code != 422, many.text
+        too_many = client.put(
+            "/api/sources/bulk-toggle",
+            headers=headers,
+            json={"source_ids": list(range(1, 10_002)), "enabled": True},
+        )
+        assert too_many.status_code == 422
+

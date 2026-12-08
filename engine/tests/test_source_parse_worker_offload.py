@@ -582,11 +582,12 @@ def test_html_autodiscovery_reuses_single_soup_preserves_ssrf_validation_and_set
 
     loop_thread, content_type, items, resolved_url, last_parse_url = asyncio.run(run())
 
-    # Validator and HTTP fetches ran strictly on the event loop; unsafe feed was never fetched.
-    assert validator_calls == [
-        (loop_thread, discovered_feed),
-        (loop_thread, unsafe_feed),
+    # Public URL validation ran off the event loop via asyncio.to_thread; HTTP fetches ran on the event loop; unsafe feed was never fetched.
+    assert [url for _tid, url in validator_calls] == [
+        discovered_feed,
+        unsafe_feed,
     ]
+    assert all(tid != loop_thread for tid, _url in validator_calls)
     assert fetch_calls == [
         (loop_thread, landing_url),
         (loop_thread, discovered_feed),

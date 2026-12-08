@@ -64,6 +64,14 @@ GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION = 44
 GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER = (
     "-- DYNAMIC_REPAIR_GOODREADS_RSS_STATE_V44"
 )
+EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION = 45
+EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER = (
+    "-- DYNAMIC_EXPLANATION_READ_LINEAGE_INDEX_V45"
+)
+HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION = 46
+HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_MARKER = (
+    "-- DYNAMIC_SHELF_ITEMS_MULTI_TRACKER_V46"
+)
 LOGGER = logging.getLogger(__name__)
 METADATA_PROVENANCE_MAX_BYTES = 8192
 SEEDED_DEFAULT_SOURCES_KEY = "seeded_default_source_urls"
@@ -147,6 +155,7 @@ IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION = 38
 SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 39
 LLM_RERANK_SETTINGS_MIGRATION_VERSION = 40
 OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION = 43
+LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION = 47
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -1316,7 +1325,12 @@ MIGRATIONS = [
                                 PARTITION BY cs.candidate_id
                                 ORDER BY
                                     s.enabled DESC,
-                                    CASE WHEN s.kind != 'association' THEN 1 ELSE 0 END DESC,
+                                    CASE
+                                        WHEN s.kind IN ('web', 'builtin') THEN 2
+                                        WHEN s.kind = 'pasted' THEN 1
+                                        WHEN s.kind = 'association' THEN 0
+                                        ELSE 1
+                                    END DESC,
                                     s.weight DESC,
                                     s.id ASC
                             ) AS rn
@@ -1350,7 +1364,12 @@ MIGRATIONS = [
                             PARTITION BY cs.candidate_id
                             ORDER BY
                                 s.enabled DESC,
-                                CASE WHEN s.kind != 'association' THEN 1 ELSE 0 END DESC,
+                                CASE
+                                    WHEN s.kind IN ('web', 'builtin') THEN 2
+                                    WHEN s.kind = 'pasted' THEN 1
+                                    WHEN s.kind = 'association' THEN 0
+                                    ELSE 1
+                                END DESC,
                                 s.weight DESC,
                                 s.id ASC
                         ) AS rn
@@ -2274,6 +2293,127 @@ MIGRATIONS = [
         GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION,
         f"""
         {GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER}
+        """,
+    ),
+    (
+        EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION,
+        f"""
+        {EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER}
+        CREATE TABLE IF NOT EXISTS recommendation_run_explanation_reads (
+            id INTEGER PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES recommendation_run_evidence(run_id) ON DELETE CASCADE,
+            read_id INTEGER CHECK(read_id IS NULL OR read_id > 0),
+            normalized_title TEXT NOT NULL CHECK(length(normalized_title) > 0),
+            polarity TEXT NOT NULL CHECK(polarity IN ('positive', 'negative')),
+            negative_rating_label TEXT NOT NULL DEFAULT ''
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_recommendation_run_explanation_reads_unique
+            ON recommendation_run_explanation_reads(
+                run_id, COALESCE(read_id, 0), normalized_title, polarity, negative_rating_label
+            );
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_explanation_reads_read_id
+            ON recommendation_run_explanation_reads(read_id)
+            WHERE read_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_explanation_reads_title
+            ON recommendation_run_explanation_reads(
+                normalized_title, polarity, negative_rating_label, run_id
+            );
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_explanation_reads_run
+            ON recommendation_run_explanation_reads(run_id);
+        CREATE TRIGGER IF NOT EXISTS recommendation_run_explanation_reads_immutable
+        BEFORE UPDATE ON recommendation_run_explanation_reads
+        BEGIN SELECT RAISE(ABORT,'recommendation run explanation reads are immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS recommendation_run_explanation_reads_budget_insert
+        AFTER INSERT ON recommendation_run_explanation_reads
+        BEGIN
+            UPDATE recommendation_evidence_budget
+            SET used_bytes=used_bytes+64+length(CAST(NEW.normalized_title AS BLOB))
+                +length(CAST(NEW.polarity AS BLOB))
+                +length(CAST(NEW.negative_rating_label AS BLOB))
+            WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS recommendation_run_explanation_reads_budget_delete
+        AFTER DELETE ON recommendation_run_explanation_reads
+        BEGIN
+            UPDATE recommendation_evidence_budget
+            SET used_bytes=MAX(0,used_bytes-64-length(CAST(OLD.normalized_title AS BLOB))
+                -length(CAST(OLD.polarity AS BLOB))
+                -length(CAST(OLD.negative_rating_label AS BLOB)))
+            WHERE id=1;
+        END;
+
+        CREATE TABLE IF NOT EXISTS recommendation_exposure_explanation_reads (
+            id INTEGER PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            candidate_id INTEGER NOT NULL,
+            read_id INTEGER CHECK(read_id IS NULL OR read_id > 0),
+            normalized_title TEXT NOT NULL CHECK(length(normalized_title) > 0),
+            polarity TEXT NOT NULL CHECK(polarity IN ('positive', 'negative')),
+            negative_rating_label TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (run_id, candidate_id)
+                REFERENCES recommendation_evidence_exposures(run_id, candidate_id)
+                ON DELETE CASCADE
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_recommendation_exposure_explanation_reads_unique
+            ON recommendation_exposure_explanation_reads(
+                run_id, candidate_id, COALESCE(read_id, 0), normalized_title, polarity, negative_rating_label
+            );
+        CREATE INDEX IF NOT EXISTS idx_recommendation_exposure_explanation_reads_read_id
+            ON recommendation_exposure_explanation_reads(read_id)
+            WHERE read_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_exposure_explanation_reads_title
+            ON recommendation_exposure_explanation_reads(
+                normalized_title, polarity, negative_rating_label, run_id, candidate_id
+            );
+        CREATE INDEX IF NOT EXISTS idx_recommendation_exposure_explanation_reads_exposure
+            ON recommendation_exposure_explanation_reads(run_id, candidate_id);
+        CREATE TRIGGER IF NOT EXISTS recommendation_exposure_explanation_reads_immutable
+        BEFORE UPDATE ON recommendation_exposure_explanation_reads
+        BEGIN SELECT RAISE(ABORT,'recommendation exposure explanation reads are immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS recommendation_exposure_explanation_reads_budget_insert
+        AFTER INSERT ON recommendation_exposure_explanation_reads
+        BEGIN
+            UPDATE recommendation_evidence_budget
+            SET used_bytes=used_bytes+64+length(CAST(NEW.normalized_title AS BLOB))
+                +length(CAST(NEW.polarity AS BLOB))
+                +length(CAST(NEW.negative_rating_label AS BLOB))
+            WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS recommendation_exposure_explanation_reads_budget_delete
+        AFTER DELETE ON recommendation_exposure_explanation_reads
+        BEGIN
+            UPDATE recommendation_evidence_budget
+            SET used_bytes=MAX(0,used_bytes-64-length(CAST(OLD.normalized_title AS BLOB))
+                -length(CAST(OLD.polarity AS BLOB))
+                -length(CAST(OLD.negative_rating_label AS BLOB)))
+            WHERE id=1;
+        END;
+
+        CREATE INDEX IF NOT EXISTS idx_recommendation_run_evidence_explanation_unindexed
+            ON recommendation_run_evidence(capture_status, run_id)
+            WHERE explanation_evidence_indexed = 0;
+        CREATE INDEX IF NOT EXISTS idx_recommendation_evidence_exposures_explanation_unindexed
+            ON recommendation_evidence_exposures(run_id, candidate_id)
+            WHERE explanation_evidence_indexed = 0;
+        """,
+    ),
+    (
+        HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION,
+        f"""
+        {HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_MARKER}
+        """,
+    ),
+    (
+        LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION,
+        """
+        ALTER TABLE librarr_imports ADD COLUMN media_type TEXT NOT NULL DEFAULT '';
+        ALTER TABLE librarr_imports ADD COLUMN handoff_kind TEXT NOT NULL DEFAULT 'wishlist';
+        ALTER TABLE librarr_imports ADD COLUMN result_identity TEXT NOT NULL DEFAULT '';
+        ALTER TABLE librarr_imports ADD COLUMN result_title TEXT NOT NULL DEFAULT '';
+        CREATE INDEX IF NOT EXISTS idx_librarr_imports_candidate_status
+            ON librarr_imports(candidate_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_librarr_imports_result_identity
+            ON librarr_imports(result_identity, status);
         """,
     ),
 ]
@@ -3852,6 +3992,8 @@ GOODREADS_SHELF_SOURCES = (
     "openlibrary_csv",
     "openreads_csv",
     "librarything_tsv",
+    "hardcover_csv",
+    "fable_csv",
     "legacy",
 )
 
@@ -4724,10 +4866,45 @@ def _apply_scoring_batch_lineage_columns_migration(con: sqlite3.Connection) -> N
     apply_scoring_batch_lineage_columns_migration(con)
 
 
+def _apply_explanation_read_lineage_index_migration(
+    con: sqlite3.Connection, script: str
+) -> None:
+    """Idempotently add explanation-read lineage index columns, tables, indexes, and triggers."""
+
+    for table_name in (
+        "recommendation_run_evidence",
+        "recommendation_evidence_exposures",
+    ):
+        existing_cols = {
+            str(col[1])
+            for col in con.execute(f"PRAGMA table_info({table_name})").fetchall()
+        }
+        if existing_cols and "explanation_evidence_indexed" not in existing_cols:
+            con.execute(
+                f"ALTER TABLE {table_name} "
+                "ADD COLUMN explanation_evidence_indexed INTEGER NOT NULL DEFAULT 0 "
+                "CHECK(explanation_evidence_indexed IN (0, 1))"
+            )
+    ddl_script = script.replace(EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER, "")
+    start = 0
+    for index, character in enumerate(ddl_script):
+        if character == ";" and sqlite3.complete_statement(ddl_script[start : index + 1]):
+            statement = ddl_script[start : index + 1].strip()
+            if statement:
+                con.execute(statement)
+            start = index + 1
+    pending = ddl_script[start:]
+    if pending.strip():
+        con.execute(pending)
+
+
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     """Execute complete SQL statements on the caller's active transaction."""
 
-    if "-- DYNAMIC_SHELF_ITEMS_MULTI_TRACKER_V37" in script:
+    if (
+        "-- DYNAMIC_SHELF_ITEMS_MULTI_TRACKER_V37" in script
+        or HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_MARKER in script
+    ):
         _widen_goodreads_shelf_items_multi_tracker_migration(con)
         return
     if "-- DYNAMIC_GOODREADS_SHELF_ITEMS_REBUILD" in script:
@@ -4753,16 +4930,30 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     if GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER in script:
         _repair_goodreads_rss_state_migration(con)
         return
+    if EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_MARKER in script:
+        _apply_explanation_read_lineage_index_migration(con, script)
+        return
     start = 0
     for index, character in enumerate(script):
         if character == ";" and sqlite3.complete_statement(script[start : index + 1]):
             statement = script[start : index + 1].strip()
             if statement:
-                con.execute(statement)
+                _execute_migration_statement(con, statement)
             start = index + 1
     pending = script[start:]
     if pending.strip():
-        con.execute(pending)
+        _execute_migration_statement(con, pending)
+
+
+def _execute_migration_statement(con: sqlite3.Connection, statement: str) -> None:
+    """Run one statement; re-running an ADD COLUMN migration is a no-op."""
+
+    try:
+        con.execute(statement)
+    except sqlite3.OperationalError as exc:
+        is_add_column = re.match(r"\s*ALTER\s+TABLE\s+\S+\s+ADD\s+COLUMN\b", statement, re.I)
+        if not (is_add_column and "duplicate column name" in str(exc).lower()):
+            raise
 
 
 def _validate_migrations() -> None:
@@ -4983,15 +5174,172 @@ def initialize(*, seed_demo: bool = True):
             if current and (is_weak_cover_url(current["cover_url"]) or current["cover_url"].startswith("https://placehold.co/")) and not is_weak_cover_url(item.get("cover_url", "")):
                 con.execute("UPDATE candidates SET cover_url=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (fallback_cover_url(item["title"], item["author"], item.get("cover_url", ""), item.get("source_url", "")), current["id"]))
         _backfill_source_isbns(con)
+        _repair_legacy_pasted_source_urls(con)
     _restrict_database_files()
 
 
 _CANDIDATE_SOURCE_PRIORITY_ORDER = """
     s.enabled DESC,
-    CASE WHEN s.kind != 'association' THEN 1 ELSE 0 END DESC,
+    CASE
+        WHEN s.kind IN ('web', 'builtin') THEN 2
+        WHEN s.kind = 'pasted' THEN 1
+        WHEN s.kind = 'association' THEN 0
+        ELSE 1
+    END DESC,
     s.weight DESC,
     s.id ASC
 """
+
+
+def _ensure_candidate_source_priority_triggers(con: sqlite3.Connection) -> None:
+    """Ensure candidate_sources triggers rank web/builtin above pasted above association."""
+
+    trigger_rows = con.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name IN ("
+        "'candidate_sources_after_candidate_source_reassign',"
+        "'candidates_sync_source_after_source_update'"
+        ")"
+    ).fetchall()
+    trigger_sql = {str(r["name"]): str(r["sql"] or "") for r in trigger_rows}
+    if (
+        "candidate_sources_after_candidate_source_reassign" in trigger_sql
+        and "'pasted'" not in trigger_sql["candidate_sources_after_candidate_source_reassign"]
+    ):
+        con.execute("DROP TRIGGER IF EXISTS candidate_sources_after_candidate_source_reassign")
+        con.execute(
+            f"""CREATE TRIGGER candidate_sources_after_candidate_source_reassign
+            AFTER UPDATE OF source_id ON candidates
+            WHEN NEW.source_id IS NOT OLD.source_id
+            BEGIN
+                DELETE FROM candidate_sources
+                WHERE candidate_id = NEW.id
+                  AND (
+                      NEW.source_id IS NULL
+                      OR (
+                          OLD.source_id IS NOT NULL
+                          AND source_id = OLD.source_id
+                          AND NOT EXISTS (
+                              SELECT 1 FROM candidate_sources cs
+                              WHERE cs.candidate_id = NEW.id AND cs.source_id = NEW.source_id
+                          )
+                      )
+                  );
+                INSERT INTO candidate_sources(
+                    candidate_id, source_id, source_url, first_seen_at, last_seen_at
+                )
+                SELECT
+                    NEW.id,
+                    NEW.source_id,
+                    NEW.source_url,
+                    COALESCE(NEW.created_at, CURRENT_TIMESTAMP),
+                    COALESCE(NEW.updated_at, NEW.created_at, CURRENT_TIMESTAMP)
+                WHERE NEW.source_id IS NOT NULL
+                  AND EXISTS (SELECT 1 FROM sources s WHERE s.id = NEW.source_id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM candidate_sources cs
+                      WHERE cs.candidate_id = NEW.id AND cs.source_id = NEW.source_id
+                  );
+                UPDATE candidates
+                SET source_id = resolved.next_source_id
+                FROM (
+                    SELECT c.id AS candidate_id, best.source_id AS next_source_id
+                    FROM candidates c
+                    LEFT JOIN (
+                        SELECT candidate_id, source_id
+                        FROM (
+                            SELECT
+                                cs.candidate_id,
+                                cs.source_id,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY cs.candidate_id
+                                    ORDER BY {_CANDIDATE_SOURCE_PRIORITY_ORDER}
+                                ) AS rn
+                            FROM candidate_sources cs
+                            JOIN sources s ON s.id = cs.source_id
+                            WHERE cs.candidate_id = NEW.id
+                        )
+                        WHERE rn = 1
+                    ) AS best ON best.candidate_id = c.id
+                    WHERE c.id = NEW.id
+                      AND c.source_id IS NOT best.source_id
+                ) AS resolved
+                WHERE candidates.id = resolved.candidate_id;
+            END"""
+        )
+    if (
+        "candidates_sync_source_after_source_update" in trigger_sql
+        and "'pasted'" not in trigger_sql["candidates_sync_source_after_source_update"]
+    ):
+        con.execute("DROP TRIGGER IF EXISTS candidates_sync_source_after_source_update")
+        con.execute(
+            f"""CREATE TRIGGER candidates_sync_source_after_source_update
+            AFTER UPDATE OF enabled, weight, kind ON sources
+            WHEN OLD.enabled IS NOT NEW.enabled
+              OR OLD.weight IS NOT NEW.weight
+              OR OLD.kind IS NOT NEW.kind
+            BEGIN
+                UPDATE candidates
+                SET source_id = resolved.next_source_id,
+                    updated_at = CURRENT_TIMESTAMP
+                FROM (
+                    SELECT candidate_id, source_id AS next_source_id
+                    FROM (
+                        SELECT
+                            cs.candidate_id,
+                            cs.source_id,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY cs.candidate_id
+                                ORDER BY {_CANDIDATE_SOURCE_PRIORITY_ORDER}
+                            ) AS rn
+                        FROM candidate_sources cs
+                        JOIN sources s ON s.id = cs.source_id
+                        WHERE cs.candidate_id IN (
+                            SELECT candidate_id FROM candidate_sources WHERE source_id = NEW.id
+                        )
+                    )
+                    WHERE rn = 1
+                ) AS resolved
+                WHERE candidates.id = resolved.candidate_id
+                  AND candidates.source_id IS NOT resolved.next_source_id;
+            END"""
+        )
+
+
+def _repair_legacy_pasted_source_urls(con: sqlite3.Connection) -> int:
+    """Clear legacy synthetic pasted:// URLs from candidates and recompute source attribution."""
+
+    _ensure_candidate_source_priority_triggers(con)
+    affected_rows = con.execute(
+        """
+        SELECT id AS candidate_id FROM candidates WHERE source_url LIKE 'pasted://%'
+        UNION
+        SELECT candidate_id FROM candidate_sources WHERE source_url LIKE 'pasted://%'
+        UNION
+        SELECT c.id AS candidate_id
+        FROM candidates c
+        JOIN sources s_cur ON s_cur.id = c.source_id
+        WHERE s_cur.kind = 'pasted'
+          AND EXISTS (
+              SELECT 1
+              FROM candidate_sources cs
+              JOIN sources s_alt ON s_alt.id = cs.source_id
+              WHERE cs.candidate_id = c.id
+                AND s_alt.enabled = 1
+                AND s_alt.kind IN ('web', 'builtin')
+          )
+        """
+    ).fetchall()
+    affected_ids = [int(item["candidate_id"]) for item in affected_rows]
+    if not affected_ids:
+        return 0
+    con.execute(
+        "UPDATE candidate_sources SET source_url='' WHERE source_url LIKE 'pasted://%'"
+    )
+    con.execute(
+        "UPDATE candidates SET source_url='', updated_at=CURRENT_TIMESTAMP WHERE source_url LIKE 'pasted://%'"
+    )
+    recompute_candidate_sources(con, affected_ids)
+    return len(affected_ids)
 
 
 def recompute_candidate_sources(
@@ -5366,6 +5714,8 @@ _LEGACY_PERSONAL_TABLES = (
     "recommendation_outcomes",
     "recommendation_events",
     "recommendation_impressions",
+    "recommendation_exposure_explanation_reads",
+    "recommendation_run_explanation_reads",
     "recommendation_exposure_shelf_matches",
     "recommendation_run_shelf_matches",
     "recommendation_runs",

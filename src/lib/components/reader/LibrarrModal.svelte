@@ -35,11 +35,16 @@
     isLibrarrQueryDetachedFromBook,
     isLibrarrResultDetachedFromBook,
     librarrFormatChangeAction,
+    librarrResultIdentity,
     readLibrarrSearchStream,
     resolveLibrarrResultFormat,
     shouldShowLibrarrEmptyBanner,
     type LibrarrResult,
   } from "#lib/librarr-stream.js";
+  import {
+    formatLibrarrHandoffSummary,
+    type LibrarrHandoffRecord,
+  } from "#lib/librarr.js";
   import { formatLibrarrSearchStatus } from "#lib/live-status.js";
   import { createLibrarrWaitlistSubmit } from "#lib/reader-form-actions.js";
   import type { MediaType } from "./types.js";
@@ -66,7 +71,7 @@
     onClose,
   }: {
     open: boolean;
-    book: { id: number; title: string; author: string } | null;
+    book: { id: number; title: string; author: string; status?: string } | null;
     searchTrigger: number;
     configuredMediaType: MediaType;
     opener?: Element | null;
@@ -126,6 +131,9 @@
   let librarrAddingKey = $state<string | null>(null);
   let librarrBulkAdding = $state(false);
   let librarrAdded = $state<Set<string>>(new Set());
+  let persistedHandoffs = $state<LibrarrHandoffRecord[]>([]);
+  let persistedRequestedIdentities = $state<Set<string>>(new Set());
+  let handoffsAbortController: AbortController | null = null;
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let searchSubmitButtonEl = $state<HTMLButtonElement | null>(null);
   let searchErrorContainerEl = $state<HTMLDivElement | null>(null);
@@ -228,14 +236,71 @@
     librarrSearchAbortController = null;
   }
 
+  function abortActiveHandoffsFetch() {
+    handoffsAbortController?.abort();
+    handoffsAbortController = null;
+  }
+
   function closeModal() {
     abortActiveSearch();
+    abortActiveHandoffsFetch();
     onClose();
   }
 
   onDestroy(() => {
     abortActiveSearch();
+    abortActiveHandoffsFetch();
   });
+
+  async function loadPersistedHandoffs(candidateId: number | null | undefined) {
+    abortActiveHandoffsFetch();
+    const controller = new AbortController();
+    handoffsAbortController = controller;
+    try {
+      const params = new URLSearchParams();
+      if (typeof candidateId === "number" && candidateId > 0) {
+        params.set("candidate_id", String(candidateId));
+      }
+      const suffix = params.toString() ? `?${params.toString()}` : "";
+      const response = await fetch(`/api/librarr/handoffs${suffix}`, {
+        headers: profileHeaders,
+        signal: controller.signal,
+      });
+      if (handoffsAbortController !== controller || !response.ok) return;
+      const payload = (await response.json().catch(() => null)) as {
+        handoffs?: unknown;
+        result_identities?: unknown;
+      } | null;
+      if (handoffsAbortController !== controller || !payload) return;
+      const nextHandoffs = Array.isArray(payload.handoffs)
+        ? payload.handoffs.filter(
+            (item): item is LibrarrHandoffRecord =>
+              Boolean(item && typeof item === "object" && !Array.isArray(item)),
+          )
+        : [];
+      const nextIdentities = new Set<string>(persistedRequestedIdentities);
+      if (Array.isArray(payload.result_identities)) {
+        for (const item of payload.result_identities) {
+          if (typeof item === "string" && item.trim()) {
+            nextIdentities.add(item.trim().toLocaleLowerCase());
+          }
+        }
+      }
+      for (const item of nextHandoffs) {
+        if (typeof item.result_identity === "string" && item.result_identity.trim()) {
+          nextIdentities.add(item.result_identity.trim().toLocaleLowerCase());
+        }
+      }
+      persistedHandoffs = nextHandoffs;
+      persistedRequestedIdentities = nextIdentities;
+    } catch {
+      // Non-fatal: keep local state if offline or mocked in unit tests.
+    } finally {
+      if (handoffsAbortController === controller) {
+        handoffsAbortController = null;
+      }
+    }
+  }
 
   function resultText(result: LibrarrResult, keys: string[], fallback: string) {
     for (const key of keys) {
@@ -307,11 +372,32 @@
       ),
   );
 
+  function isResultRequested(result: LibrarrResult): boolean {
+    const identity = resultIdentity(result);
+    return librarrAdded.has(identity) || persistedRequestedIdentities.has(identity);
+  }
+
   const highConfidenceLibrarrResults = $derived(
     allHighConfidenceLibrarrResults.filter(
-      (item) => !librarrAdded.has(resultIdentity(item.result)),
+      (item) => !isResultRequested(item.result),
     ),
   );
+
+  const visibleBookHandoffSummaries = $derived.by(() => {
+    if (!book || librarrQueryDetached || persistedHandoffs.length === 0) {
+      return [] as string[];
+    }
+    const seen = new Set<string>();
+    const summaries: string[] = [];
+    for (const item of persistedHandoffs) {
+      const label = formatLibrarrHandoffSummary(item);
+      if (label && !seen.has(label)) {
+        seen.add(label);
+        summaries.push(label);
+      }
+    }
+    return summaries;
+  });
 
   const librarrStatusMessage = $derived(
     formatLibrarrSearchStatus({
@@ -331,14 +417,7 @@
   );
 
   function resultIdentity(result: LibrarrResult) {
-    const raw = resultText(
-      result,
-      ["id", "guid", "isbn", "asin"],
-      `${resultTitle(result)}-${resultAuthor(result)}-${resultFormat(result)}`,
-    )
-      .trim()
-      .toLocaleLowerCase();
-    return `${librarrSearchedMediaType}:${raw}`;
+    return librarrResultIdentity(result, librarrSearchedMediaType);
   }
 
   function resultKey(result: LibrarrResult, index: number) {
@@ -374,7 +453,6 @@
     moveFocusBeforeSearchErrorUnmount();
     librarrSearchedMediaType = action.searchedMediaType;
     librarrResults = [];
-    librarrAdded = new Set();
     librarrSearchState = action.state;
     librarrQueryInvalid = false;
     librarrQueryError = "";
@@ -399,7 +477,6 @@
     abortActiveSearch();
     if (query.length < 2) {
       librarrResults = [];
-      librarrAdded = new Set();
       librarrQueryInvalid = true;
       librarrStatusSeq += 1;
       librarrSearchState = "error";
@@ -421,7 +498,6 @@
     const controller = new AbortController();
     librarrSearchAbortController = controller;
     librarrResults = [];
-    librarrAdded = new Set();
     librarrQueryInvalid = false;
     librarrQueryError = "";
     librarrSearchState = "searching";
@@ -547,7 +623,7 @@
     closeAfter = true,
   ): Promise<"added" | "already_added" | "failed"> {
     const identity = resultIdentity(result);
-    if (librarrAdded.has(identity)) {
+    if (isResultRequested(result)) {
       return "already_added";
     }
     if (
@@ -584,6 +660,7 @@
       });
       const payload = (await response.json().catch(() => ({}))) as {
         candidate?: { id?: unknown; status?: unknown };
+        handoff?: LibrarrHandoffRecord;
         message?: string;
         detail?: string;
       };
@@ -592,6 +669,13 @@
       }
       if (!response.ok)
         throw new Error(payloadErrorMessage(payload, "Librarr could not add that book."));
+      persistedRequestedIdentities = new Set([
+        ...persistedRequestedIdentities,
+        identity,
+      ]);
+      if (!detachedDownload && payload.handoff) {
+        persistedHandoffs = [payload.handoff, ...persistedHandoffs];
+      }
       onBookImported?.(
         detachedDownload ? undefined : payload.candidate,
         { detached: detachedDownload },
@@ -668,6 +752,7 @@
   $effect(() => {
     if (!open) {
       abortActiveSearch();
+      abortActiveHandoffsFetch();
       return;
     }
     const currentTrigger = searchTrigger;
@@ -689,6 +774,8 @@
       librarrWaitlistError = "";
       setLibrarrModalMessage("");
       librarrAdded = new Set();
+      persistedHandoffs = [];
+      void loadPersistedHandoffs(currentBook?.id);
       void searchLibrarr();
     });
   });
@@ -798,6 +885,16 @@
         immediate
         announceOnMount
       />
+      {#if visibleBookHandoffSummaries.length > 0}<div
+          data-librarr-handoff-banner
+          class="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-secondary-500/30 preset-tonal-secondary p-3 text-sm"
+        >
+          <Check size={16} class="shrink-0 text-secondary-700-300" aria-hidden="true" />
+          <div class="min-w-0 flex-1">
+            <span class="font-medium text-surface-950-50">Previously sent to Librarr:</span>
+            <span class="ml-1 text-reflow text-surface-800-200">{visibleBookHandoffSummaries.join(" · ")}</span>
+          </div>
+        </div>{/if}
       {#if book && librarrQueryDetached}<div
           data-librarr-detached-notice
           class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-surface-200-800/80 preset-tonal-surface p-3 text-sm"
@@ -972,11 +1069,19 @@
                   />{/if}
               </div>
               <div class="min-w-0 flex-1 basis-[8rem]">
-                <h3
-                  class="text-reflow text-base font-semibold text-surface-950-50 sm:text-lg"
-                >
-                  {resultTitle(result)}
-                </h3>
+                <div class="flex flex-wrap items-center gap-2">
+                  <h3
+                    class="text-reflow text-base font-semibold text-surface-950-50 sm:text-lg"
+                  >
+                    {resultTitle(result)}
+                  </h3>
+                  {#if isResultRequested(result)}
+                    <span
+                      data-librarr-requested-badge
+                      class="badge preset-tonal-secondary text-xs font-medium"
+                    >Requested</span>
+                  {/if}
+                </div>
                 <p class="text-reflow mt-1 text-sm text-surface-700-300">
                   {resultAuthor(result)}
                 </p>
@@ -990,18 +1095,20 @@
                 type="button"
                 data-librarr-result-action
                 class="btn btn-sm ml-auto min-h-11 min-w-11 shrink-0 preset-tonal-secondary"
-                aria-label={`${librarrAdded.has(resultIdentity(result)) ? "Added" : "Add"} ${resultTitle(result)} to Librarr`}
-                aria-disabled={waitlistDisabled || librarrAdded.has(resultIdentity(result))}
+                aria-label={isResultRequested(result)
+                  ? `Requested ${resultTitle(result)} in Librarr`
+                  : `Add ${resultTitle(result)} to Librarr`}
+                aria-disabled={waitlistDisabled || isResultRequested(result)}
                 aria-busy={librarrAddingKey === resultIdentity(result)}
                 onclick={() => void addLibrarrResult(result, index)}
                 >{#if librarrAddingKey === resultIdentity(result)}<RefreshCw
                     size={15}
                     class="animate-spin"
-                  />{:else if librarrAdded.has(resultIdentity(result))}<Check
+                  />{:else if isResultRequested(result)}<Check
                     size={15}
                   />{:else}<Library size={15} />{/if}<span
                   class="hidden sm:inline"
-                  >{librarrAdded.has(resultIdentity(result)) ? "Added" : "Add"}</span
+                  >{isResultRequested(result) ? "Requested" : "Add"}</span
                 ></button
               >
             </article>

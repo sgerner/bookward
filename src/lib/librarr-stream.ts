@@ -90,6 +90,49 @@ export function resolveLibrarrResultFormat(
   return searchedMediaType;
 }
 
+function readLibrarrResultField(
+  result: LibrarrResult,
+  keys: readonly string[],
+  fallback: string,
+): string {
+  for (const key of keys) {
+    const value = result[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'number') return String(value);
+    if (Array.isArray(value)) {
+      const values = value
+        .filter((item) => typeof item === 'string' || typeof item === 'number')
+        .map(String)
+        .filter(Boolean);
+      if (values.length) return values.join(', ');
+    }
+    if (value && typeof value === 'object') {
+      for (const nestedKey of ['url', 'href', 'name', 'title']) {
+        const nested = (value as Record<string, unknown>)[nestedKey];
+        if (typeof nested === 'string' && nested.trim()) return nested.trim();
+      }
+    }
+  }
+  return fallback;
+}
+
+export function librarrResultIdentity(
+  result: LibrarrResult,
+  searchedMediaType: LibrarrMediaType,
+): string {
+  const title = readLibrarrResultField(result, ['title', 'name'], 'Untitled result');
+  const author = readLibrarrResultField(result, ['author', 'authors', 'artist'], 'Author unavailable');
+  const format = resolveLibrarrResultFormat(result, searchedMediaType);
+  const raw = readLibrarrResultField(
+    result,
+    ['id', 'guid', 'isbn', 'asin'],
+    `${title}-${author}-${format}`,
+  )
+    .trim()
+    .toLocaleLowerCase();
+  return `${searchedMediaType}:${raw}`;
+}
+
 export interface LibrarrAttributedBook {
   title: string;
   author?: string | null;

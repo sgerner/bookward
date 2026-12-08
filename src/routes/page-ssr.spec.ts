@@ -577,6 +577,10 @@ describe("+page.svelte URL state & Read history initial render", () => {
     expect(body).not.toContain("undefined");
     expect(body).toContain("central account registry");
     expect(body).toContain("bkw_");
+    expect(body).toContain('href="/api/v1/docs"');
+    expect(body).toContain("Interactive API docs");
+    expect(body).toContain('href="/api/v1/openapi.json"');
+    expect(body).toContain("OpenAPI schema");
 
     const expectedHeadings = [
       "Backup &amp; recovery",

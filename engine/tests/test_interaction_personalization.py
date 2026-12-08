@@ -498,17 +498,17 @@ def test_batched_semantic_adjustments_parity_across_slices_early_and_mature(monk
             interaction_vectors=interaction_vectors,
             candidate_vectors=candidate_vectors,
         )
-        monkeypatch.setattr(
-            ip, "_learn_semantic_adjustments", _scalar_reference_semantic_adjustments
-        )
-        expected_ranked, expected_diag = personalize_recommendations(
-            recommendations,
-            events,
-            now=NOW,
-            interaction_vectors=interaction_vectors,
-            candidate_vectors=candidate_vectors,
-        )
-        monkeypatch.undo()
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                ip, "_learn_semantic_adjustments", _scalar_reference_semantic_adjustments
+            )
+            expected_ranked, expected_diag = personalize_recommendations(
+                recommendations,
+                events,
+                now=NOW,
+                interaction_vectors=interaction_vectors,
+                candidate_vectors=candidate_vectors,
+            )
 
         assert [item["id"] for item in actual_ranked] == [
             item["id"] for item in expected_ranked
