@@ -2998,4 +2998,124 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     expect(state.filteredDiscoverPending).toBe(false);
     expect(state.filteredDiscoverBooks.map((b) => b.id)).toEqual([504]);
   });
+
+  it("advances past duplicate-only continuation slices without stalling in unfiltered and filtered Discover modes", async () => {
+    // 1. Direct mergeDiscoverPaginationSlice unit check for duplicate-only slice
+    const page1 = Array.from({ length: 8 }, (_, idx) =>
+      makeBook(idx + 1, "recommended", "run-dup-seed"),
+    );
+    const mergedDup = mergeDiscoverPaginationSlice({
+      existingBooks: page1,
+      additionalDiscoverBooks: [],
+      incomingItems: page1,
+      hasMore: true,
+      responseRunId: "run-dup-p2",
+      activeRunId: "run-dup-seed",
+      unfilteredDiscoverOffset: 8,
+      discoverVisibleCount: 8,
+      priorFilteredCount: 8,
+      pageSize: 8,
+    });
+    expect(mergedDup.additionalDiscoverBooks).toEqual([]);
+    expect(mergedDup.unfilteredDiscoverOffset).toBe(16);
+    expect(mergedDup.unfilteredDiscoverHasMore).toBe(true);
+
+    // 2. Controller unfiltered & filtered loadMore() recover from duplicate-only slices instead of looping on offset=8
+    const requestedUrls: string[] = [];
+    const fetchFn = vi.fn((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requestedUrls.push(url);
+      const parsed = new URL(url, "http://bookward.test");
+      const offset = Number(parsed.searchParams.get("offset") ?? "0");
+      const search = parsed.searchParams.get("search") ?? "";
+      if (search === "dune") {
+        if (offset === 0) {
+          return Promise.resolve(
+            Response.json({
+              items: Array.from({ length: 8 }, (_, idx) =>
+                makeBook(901 + idx, "recommended", "run-filtered-dup-seed"),
+              ),
+              has_more: true,
+              recommendation_run_id: "run-filtered-dup-seed",
+            }),
+          );
+        }
+        if (offset === 8) {
+          // Duplicate-only filtered slice
+          return Promise.resolve(
+            Response.json({
+              items: Array.from({ length: 8 }, (_, idx) =>
+                makeBook(901 + idx, "recommended", "run-filtered-dup-p2"),
+              ),
+              has_more: true,
+              recommendation_run_id: "run-filtered-dup-p2",
+            }),
+          );
+        }
+        return Promise.resolve(
+          Response.json({
+            items: [makeBook(920, "recommended", "run-filtered-dup-p3")],
+            has_more: false,
+            recommendation_run_id: "run-filtered-dup-p3",
+          }),
+        );
+      }
+      if (offset === 8) {
+        // Duplicate-only unfiltered slice
+        return Promise.resolve(
+          Response.json({
+            items: page1,
+            has_more: true,
+            recommendation_run_id: "run-dup-p2",
+          }),
+        );
+      }
+      return Promise.resolve(
+        Response.json({
+          items: [makeBook(101, "recommended", "run-dup-p3")],
+          has_more: false,
+          recommendation_run_id: "run-dup-p3",
+        }),
+      );
+    }) as unknown as typeof fetch;
+
+    const harness = createSessionHarness({
+      activeView: "discover",
+      ssrRunId: "run-dup-seed",
+      workspaceBooks: page1,
+      unfilteredDiscoverHasMore: true,
+      fetchFn,
+    });
+
+    // Unfiltered: offset=8 returns only already-seen items -> advances to offset=16 -> next loadMore fetches offset=16 and terminates
+    await harness.controller.loadMore();
+    expect(harness.state.unfilteredDiscoverOffset).toBe(16);
+    expect(harness.state.unfilteredDiscoverHasMore).toBe(true);
+
+    await harness.controller.loadMore();
+    expect(harness.state.additionalDiscoverBooks.map((b) => b.id)).toEqual([101]);
+    expect(harness.state.unfilteredDiscoverHasMore).toBe(false);
+
+    // Filtered: offset=0 loads 901..908, offset=8 returns duplicate-only 901..908 -> advances to offset=16 -> next loadMore fetches offset=16 and terminates
+    harness.state.search = "dune";
+    await harness.controller.reloadFiltered();
+    expect(harness.state.filteredDiscoverOffset).toBe(8);
+    expect(harness.state.filteredDiscoverHasMore).toBe(true);
+
+    await harness.controller.loadMore();
+    expect(harness.state.filteredDiscoverOffset).toBe(16);
+    expect(harness.state.filteredDiscoverHasMore).toBe(true);
+
+    await harness.controller.loadMore();
+    expect(harness.state.filteredDiscoverBooks.map((b) => b.id)).toContain(920);
+    expect(harness.state.filteredDiscoverHasMore).toBe(false);
+
+    expect(requestedUrls).toEqual([
+      "/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id=run-dup-seed",
+      "/api/recommendations?status=recommended&limit=8&offset=16&seed_run_id=run-dup-seed",
+      "/api/recommendations?status=recommended&limit=8&offset=0&seed_run_id=run-dup-seed&search=dune",
+      "/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id=run-filtered-dup-seed&search=dune",
+      "/api/recommendations?status=recommended&limit=8&offset=16&seed_run_id=run-filtered-dup-seed&search=dune",
+    ]);
+  });
 });
