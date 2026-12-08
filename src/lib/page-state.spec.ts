@@ -1757,7 +1757,9 @@ describe("paged recommendation fetch, abort, and deduplication helpers", () => {
       },
       [{ id: 1, status: "saved" }],
     );
-    expect(applied.serverBooks.find((b) => b.id === 1)?.recommendation_run_id).toBe("");
+    expect(applied.serverBooks.find((b) => b.id === 1)?.recommendation_run_id).toBe(
+      "run-session-42",
+    );
     expect(applied.serverBooks.find((b) => b.id === 2)?.recommendation_run_id).toBe(
       "run-session-42",
     );
@@ -3121,15 +3123,15 @@ describe("per-slice Undo recommendation_run_id restoration and cross-filter isol
         hasLoadedActiveFilter: true,
       },
     );
-    expect(resaved.serverBooks[0].recommendation_run_id).toBe("");
+    expect(resaved.serverBooks[0].recommendation_run_id).toBe("run-unfiltered-10");
     expect(resaved.filteredDiscoverBooks[0]).toMatchObject({
       id: 10,
       status: "saved",
-      recommendation_run_id: "",
+      recommendation_run_id: "run-filtered-scifi",
     });
     expect(resaved.filteredDiscoverOffset).toBe(0);
-    expect(resaved.digestReviewBooks[0].recommendation_run_id).toBe("");
-    expect(resaved.serverShortlistBooks[0].recommendation_run_id).toBe("");
+    expect(resaved.digestReviewBooks[0].recommendation_run_id).toBe("run-digest-w49");
+    expect(resaved.serverShortlistBooks[0].recommendation_run_id).toBe("run-unfiltered-10");
   });
 
   it("isolates run IDs and active-filter membership when Undoing after switching filters", () => {

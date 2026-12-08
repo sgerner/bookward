@@ -369,9 +369,10 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       ? rawDigestPeriod
       : null;
   let review: DigestReviewResponse | null = null;
+  const shouldTrackDigestReview = !isDataRequest && trackImpressions;
   if (digestPeriod) {
     review = await engine<DigestReviewResponse>(
-      `/api/digest/review?period=${encodeURIComponent(digestPeriod)}`,
+      `/api/digest/review?period=${encodeURIComponent(digestPeriod)}${shouldTrackDigestReview ? "" : "&track_impressions=false"}`,
     ).catch(() => null);
     if (!review || review.found === false) {
       digestPeriod = null;
@@ -1525,6 +1526,13 @@ export const actions: Actions = {
   markRead: async ({ request }) => {
     const data = await request.formData();
     const id = idSchema.safeParse(data.get("id"));
+    const runId = z
+      .string()
+      .trim()
+      .max(128)
+      .or(z.literal(""))
+      .catch("")
+      .parse(data.get("run_id"));
     const rawRatingEntry = data.get("rating");
     const rawRating =
       typeof rawRatingEntry === "string" ? rawRatingEntry.trim() : "";
@@ -1586,6 +1594,7 @@ export const actions: Actions = {
           ...(historical ? { historical: true } : {}),
           ...(parsedReadAt.value === undefined ? {} : { read_at: parsedReadAt.value }),
           ...(callerTimezone ? { timezone: callerTimezone } : {}),
+          ...(runId ? { run_id: runId } : {}),
         }),
       });
       const siblingIds = Array.isArray(result?.transitioned_shortlist_ids)

@@ -25,6 +25,7 @@
     resolveMarkReadFallback = undefined,
     profileId = undefined,
     view = undefined,
+    runId = undefined,
     onRefreshToday,
     isPending,
     submitMarkRead,
@@ -39,6 +40,7 @@
     resolveMarkReadFallback?: FocusTarget | readonly FocusTarget[];
     profileId?: string;
     view?: string;
+    runId?: string;
     onRefreshToday?: () => string;
     isPending: (key: string) => boolean;
     submitMarkRead: (bookId: number) => SubmitFunction;
@@ -81,6 +83,9 @@
   }
 
   const pending = $derived(book ? isPending(`shortlist-read-${book.id}`) : false);
+  const effectiveRunId = $derived(
+    (runId !== undefined ? runId : (book?.recommendation_run_id ?? "")).trim(),
+  );
 
   function handleClose() {
     if (!pending) {
@@ -156,6 +161,7 @@
       >
         <ProfileField {profileId} {view} />
         <input type="hidden" name="id" value={book.id} />
+        {#if effectiveRunId}<input type="hidden" name="run_id" value={effectiveRunId} />{/if}
         <input type="hidden" name="rating" value={markReadRating || ""} />
         <input type="hidden" name="historical" value={markReadHistorical ? "1" : ""} />
 

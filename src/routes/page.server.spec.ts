@@ -6018,7 +6018,7 @@ describe("page actions", () => {
     };
     expect(savedOnlyLoad.recommendation_run_id).toBe("");
     expect(savedOnlyLoad.recommendations_has_more).toBe(false);
-    expect(savedOnlyLoad.books[0]?.recommendation_run_id).toBe("");
+    expect(savedOnlyLoad.books[0]?.recommendation_run_id).toBe("run-stale-bogus");
 
     activeOverview = {
       ...baseOverview,
@@ -8211,7 +8211,7 @@ describe("page actions", () => {
       {
         id: 102,
         status: "saved",
-        recommendation_run_id: "",
+        recommendation_run_id: "run-stale-saved",
       },
     ]);
 
@@ -8276,7 +8276,7 @@ describe("page actions", () => {
       {
         id: 102,
         status: "saved",
-        recommendation_run_id: "",
+        recommendation_run_id: "run-stale-saved",
       },
     ]);
   });
@@ -9734,5 +9734,218 @@ describe("page actions", () => {
     expect(isbnRes.bookCheck.title).toBe("Dune");
     expect(isbnRes.bookCheck.library_status).toBe("read");
     expect(isbnRes.bookCheck.library_rating).toBe(5);
+  });
+
+  it("forwards run_id from markRead FormData to the engine and omits it when blank", async () => {
+    const requests: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        requests.push({
+          url,
+          method: init?.method ?? "GET",
+          body: init?.body ? JSON.parse(String(init.body)) : {},
+        });
+        return new Response(
+          JSON.stringify({
+            id: 401,
+            read_id: 901,
+            status: "read",
+            rating: 5,
+            read_at: "2026-10-15",
+            read: {
+              id: 901,
+              title: "Orbital",
+              author: "Samantha Harvey",
+              rating: 5,
+              read_at: "2026-10-15",
+              genres: ["Literary Fiction"],
+              source: "bookward",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+
+    const withRunId = new FormData();
+    withRunId.set("id", "401");
+    withRunId.set("rating", "5");
+    withRunId.set("read_at", "2026-10-15");
+    withRunId.set("run_id", "run-rank-12");
+    await actions.markRead!({
+      request: new Request("http://localhost/?/markRead", {
+        method: "POST",
+        body: withRunId,
+      }),
+    } as never);
+
+    const withoutRunId = new FormData();
+    withoutRunId.set("id", "401");
+    withoutRunId.set("rating", "4");
+    withoutRunId.set("read_at", "2026-10-15");
+    withoutRunId.set("run_id", "   ");
+    await actions.markRead!({
+      request: new Request("http://localhost/?/markRead", {
+        method: "POST",
+        body: withoutRunId,
+      }),
+    } as never);
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0].url).toMatch(/\/api\/recommendations\/401\/read$/);
+    expect(requests[0].body).toEqual({
+      rating: 5,
+      read_at: "2026-10-15",
+      run_id: "run-rank-12",
+    });
+    expect(requests[1].body).toEqual({
+      rating: 4,
+      read_at: "2026-10-15",
+    });
+  });
+
+  it("passes track_impressions=false to /api/digest/review on SvelteKit data reloads and preserves shortlist run_id", async () => {
+    const calledUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        calledUrls.push(url);
+        if (url.includes("/api/digest/review")) {
+          return new Response(
+            JSON.stringify({
+              period: "2026-W40",
+              found: true,
+              recommendation_run_id: url.includes("track_impressions=false") ? "" : "run-digest-1",
+              ids: [301],
+              items: [
+                {
+                  id: 301,
+                  title: "Digest Pick",
+                  author: "Author",
+                  description: "Desc",
+                  cover_url: "",
+                  source_url: "https://books.example/301",
+                  release_date: "2026-10-01",
+                  date_kind: "day",
+                  genres: ["Sci-Fi"],
+                  score: 90,
+                  metadata_confidence: 0.9,
+                  explanation: ["Match"],
+                  status: "recommended",
+                  source_name: "Feed",
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            counts: { reads: 1, candidates: 2, sources: 1 },
+            recommendation_run_id: "run-discover-latest",
+            recommendations: [
+              {
+                id: 101,
+                title: "Discover Pick",
+                author: "A",
+                description: "",
+                cover_url: "",
+                source_url: "",
+                release_date: "",
+                date_kind: "unknown",
+                genres: [],
+                score: 85,
+                metadata_confidence: 0.8,
+                explanation: [],
+                status: "recommended",
+                source_name: "Feed",
+              },
+              {
+                id: 102,
+                title: "Shortlist Pick",
+                author: "B",
+                description: "",
+                cover_url: "",
+                source_url: "",
+                release_date: "",
+                date_kind: "unknown",
+                genres: [],
+                score: 80,
+                metadata_confidence: 0.8,
+                explanation: [],
+                status: "saved",
+                recommendation_run_id: "run-original-save",
+                source_name: "Feed",
+              },
+            ],
+            history: [],
+            sources: [],
+            settings: {
+              embedding_backend: "local",
+              embedding_model: "hashing-768",
+              embedding_url: "",
+              embedding_api_key_set: false,
+              librarr_url: "",
+              librarr_api_key_set: false,
+              librarr_media_type: "audiobook",
+              digest: {},
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+
+    const initial = (await load({
+      url: new URL("http://afterword.test/?view=discover&digest_period=2026-W40"),
+      locals: { user: null },
+      isDataRequest: false,
+    } as never)) as {
+      books: Array<{ id: number; status: string; recommendation_run_id?: string }>;
+    };
+    expect(
+      calledUrls.some(
+        (u) =>
+          u.includes("/api/digest/review?period=2026-W40") &&
+          !u.includes("track_impressions=false"),
+      ),
+    ).toBe(true);
+    expect(initial.books.find((b) => b.id === 102)?.recommendation_run_id).toBe(
+      "run-original-save",
+    );
+
+    calledUrls.length = 0;
+    await load({
+      url: new URL("http://afterword.test/?view=discover&digest_period=2026-W40"),
+      locals: { user: null },
+      isDataRequest: true,
+    } as never);
+    expect(
+      calledUrls.some(
+        (u) =>
+          u.includes("/api/digest/review?period=2026-W40") &&
+          u.includes("track_impressions=false"),
+      ),
+    ).toBe(true);
+
+    calledUrls.length = 0;
+    await load({
+      url: new URL("http://afterword.test/?digest=1&digest_period=2026-W40"),
+      locals: { user: null },
+      isDataRequest: false,
+      request: new Request(
+        "http://afterword.test/?digest=1&digest_period=2026-W40&x-sveltekit-invalidated=1",
+      ),
+    } as never);
+    expect(
+      calledUrls.some(
+        (u) =>
+          u.includes("/api/digest/review?period=2026-W40") &&
+          u.includes("track_impressions=false"),
+      ),
+    ).toBe(true);
   });
 });

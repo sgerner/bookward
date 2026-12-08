@@ -226,6 +226,8 @@ from .event_reversals import (
 from .learning import (
     EVENT_TYPES,
     HISTORICAL_READ_SOURCES,
+    active_save_run_id_in_connection,
+    active_save_run_ids_in_connection,
     create_recommendation_run,
     build_decision_evidence,
     is_discovery_run_metadata,
@@ -235,9 +237,12 @@ from .learning import (
     record_events,
     select_best_candidate_for_read_in_connection,
     validate_candidate_run_id,
+    validated_iana_timezone,
     _event_marked_historical,
+    _event_read_timezone,
     _find_latest_impression,
     _impression_cutoff_us,
+    _impression_precedes,
     _impression_sort_key,
     _latest_preceding_impression,
     _latest_preceding_impression_before_cutoff,
@@ -3658,12 +3663,18 @@ class MarkReadIn(BaseModel):
     historical: bool = False
     read_at: str | None = Field(default=None, max_length=64)
     timezone: str | None = Field(default=None, max_length=64)
+    run_id: str | None = Field(default=None, min_length=8, max_length=128)
     session_id: str | None = Field(
         default=None,
         min_length=8,
         max_length=128,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
     )
+
+    @field_validator("run_id", mode="before")
+    @classmethod
+    def normalize_run_id(cls, value: Any) -> Any:
+        return _normalize_optional_run_id(value)
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -3729,7 +3740,7 @@ class TelemetryEventIn(BaseModel):
     @classmethod
     def valid_event_type(cls, value: str) -> str:
         if value not in EVENT_TYPES - {
-            "save", "reject", "maybe_later", "restore", "read"
+            "save", "reject", "maybe_later", "restore", "read", "librarr_import"
         }:
             raise ValueError("Unsupported recommendation event type")
         return value
@@ -5842,6 +5853,13 @@ def _complete_tracked_recommendations(
             "reason": "filtered_query",
             "captured_at": ranking_at.isoformat(),
         }
+    elif surface == "digest_review":
+        decision_evidence = {
+            "schema_version": EVIDENCE_SCHEMA_VERSION,
+            "capture_status": "incomplete",
+            "reason": "digest_subset",
+            "captured_at": ranking_at.isoformat(),
+        }
     elif base_pool is not None and personalized_pool is not None and final_pool is not None:
         decision_evidence = build_decision_evidence(
             connection,
@@ -6447,6 +6465,7 @@ def overview_payload(
     normalized_filter = (filter or "all").strip().casefold()
     sources_list: list[dict[str, Any]] | None = None
     settings_payload: dict[str, Any] | None = None
+    shortlist_runs_hydrated = False
     with connect() as connection:
         count_tables = (
             ("reads", "candidates")
@@ -6535,6 +6554,25 @@ def overview_payload(
                         _return_has_more=True,
                     )
                 )
+                shortlist_ids_in_view = [
+                    int(item["id"])
+                    for item in (recommendations or [])
+                    if item.get("status") in {"saved", "imported"}
+                    and item.get("id") is not None
+                ]
+                if shortlist_ids_in_view:
+                    save_runs = active_save_run_ids_in_connection(
+                        connection, shortlist_ids_in_view
+                    )
+                    for item in recommendations:
+                        if (
+                            item.get("status") in {"saved", "imported"}
+                            and item.get("id") is not None
+                        ):
+                            item["recommendation_run_id"] = save_runs.get(
+                                int(item["id"]), ""
+                            )
+                shortlist_runs_hydrated = True
             history_list = [
                 dict(item)
                 for item in connection.execute(
@@ -6578,16 +6616,27 @@ def overview_payload(
             assert hydrated is not None
             hydrated["discover"] = effective_track
         elif view == "saved":
+            saved_items = recommendation_list(
+                connection,
+                status="saved",
+                limit=None,
+                include_imported=True,
+            )
+            save_run_ids = active_save_run_ids_in_connection(
+                connection,
+                (int(item["id"]) for item in saved_items if item.get("id") is not None),
+            )
             recommendations = [
-                {**item, "recommendation_run_id": ""}
-                for item in recommendation_list(
-                    connection,
-                    status="saved",
-                    limit=None,
-                    include_imported=True,
-                )
+                {
+                    **item,
+                    "recommendation_run_id": save_run_ids.get(int(item["id"]), "")
+                    if item.get("id") is not None
+                    else "",
+                }
+                for item in saved_items
             ]
             counts["shortlist_candidates"] = len(recommendations)
+            shortlist_runs_hydrated = True
             assert hydrated is not None
             hydrated["saved"] = True
         elif view == "decisions":
@@ -6644,12 +6693,34 @@ def overview_payload(
         if settings_payload is not None:
             settings_payload["llm_rerank"] = safe_llm_rerank_settings(connection=None)
     effective_run_id = str(run_id or "")
+    shortlist_ids_needing_run = [
+        int(item["id"])
+        for item in (recommendations or [])
+        if item.get("status") in {"saved", "imported"}
+        and item.get("id") is not None
+        and not str(item.get("recommendation_run_id") or "").strip()
+    ]
+    hydrated_shortlist_runs: dict[int, str] = {}
+    if shortlist_ids_needing_run and not shortlist_runs_hydrated:
+        with connect() as shortlist_con:
+            hydrated_shortlist_runs = active_save_run_ids_in_connection(
+                shortlist_con, shortlist_ids_needing_run
+            )
     recommendations = [
         {
             **item,
             "recommendation_run_id": (
                 effective_run_id
                 if effective_run_id and item.get("status") == "recommended"
+                else (
+                    str(item.get("recommendation_run_id") or "").strip()
+                    or (
+                        hydrated_shortlist_runs.get(int(item["id"]), "")
+                        if item.get("id") is not None
+                        else ""
+                    )
+                )
+                if item.get("status") in {"saved", "imported"}
                 else ""
             ),
         }
@@ -6940,15 +7011,36 @@ def reading_history():
             projected_reads, served_candidates
         )
         historical_triage_read_ids: set[int] = set()
+        read_timezone_by_read_id: dict[int, str] = {}
         if matches_by_read_id:
             for ev_row in connection.execute(
-                "SELECT event_key,metadata FROM recommendation_events "
-                "WHERE event_type='read' AND event_key GLOB 'manual-read:*'"
+                "SELECT e.event_key, e.metadata, o.read_id AS outcome_read_id "
+                "FROM recommendation_events e "
+                "LEFT JOIN recommendation_outcomes o ON o.event_id=e.id "
+                "WHERE e.event_type='read' "
+                "ORDER BY e.id ASC"
             ).fetchall():
-                if _event_marked_historical(ev_row["metadata"]):
-                    parts = str(ev_row["event_key"]).split(":")
+                ev_key = str(ev_row["event_key"] or "")
+                linked_read_id: int | None = None
+                if ev_row["outcome_read_id"] is not None:
+                    linked_read_id = int(ev_row["outcome_read_id"])
+                elif ev_key.startswith("manual-read:"):
+                    parts = ev_key.split(":")
                     if len(parts) == 3 and parts[2].isdigit():
-                        historical_triage_read_ids.add(int(parts[2]))
+                        linked_read_id = int(parts[2])
+                elif ev_key.startswith(("read:", "goodreads-read:")):
+                    parts = ev_key.split(":")
+                    if len(parts) == 2 and parts[1].isdigit():
+                        linked_read_id = int(parts[1])
+                if linked_read_id is None:
+                    continue
+                if ev_key.startswith("manual-read:") and _event_marked_historical(
+                    ev_row["metadata"]
+                ):
+                    historical_triage_read_ids.add(linked_read_id)
+                ev_tz = _event_read_timezone(ev_row["metadata"])
+                if ev_tz:
+                    read_timezone_by_read_id[linked_read_id] = ev_tz
 
         preceding_impression_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
         items = []
@@ -6962,7 +7054,11 @@ def reading_history():
                 if read_time is None and source not in HISTORICAL_READ_SOURCES:
                     read_time, day_precision = _read_time(raw.get("created_at"))
                 if read_time is not None:
-                    cutoff_us = _impression_cutoff_us(read_time, day_precision)
+                    cutoff_us = _impression_cutoff_us(
+                        read_time,
+                        day_precision,
+                        read_timezone=read_timezone_by_read_id.get(read_id),
+                    )
                     best_exposure_key: tuple[datetime, int] | None = None
                     for candidate in matched_candidates:
                         candidate_id = int(candidate["id"])
@@ -7048,6 +7144,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 updated,
                 read_at_updated=read_at_updated,
                 rating_updated=rating_updated,
+                read_timezone=validated_iana_timezone(payload.timezone),
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -9702,10 +9799,28 @@ def recommendations(
         include_imported=status in {"saved", "imported", "all"},
         seed_run_id=seed_run_id,
     )
+    shortlist_ids = [
+        int(item["id"])
+        for item in values
+        if item.get("status") in {"saved", "imported"} and item.get("id") is not None
+    ]
+    shortlist_run_ids: dict[int, str] = {}
+    if shortlist_ids:
+        with connect() as shortlist_con:
+            shortlist_run_ids = active_save_run_ids_in_connection(
+                shortlist_con, shortlist_ids
+            )
     for item in values:
-        item["recommendation_run_id"] = (
-            run_id if run_id and item.get("status") == "recommended" else ""
-        )
+        if item.get("status") == "recommended":
+            item["recommendation_run_id"] = run_id if run_id else ""
+        elif item.get("status") in {"saved", "imported"}:
+            item["recommendation_run_id"] = (
+                shortlist_run_ids.get(int(item["id"]), "")
+                if item.get("id") is not None
+                else ""
+            )
+        else:
+            item["recommendation_run_id"] = ""
     response.headers["X-Bookward-Has-More"] = "true" if has_more else "false"
     if run_id:
         response.headers["X-Bookward-Recommendation-Run"] = run_id
@@ -9718,6 +9833,8 @@ def _mark_candidate_read_in_connection(
     rating=None,
     session_id=None,
     *,
+    run_id: str | None = None,
+    read_timezone: str | None = None,
     historical: bool = False,
     read_at: str | None = None,
     rating_provided: bool = False,
@@ -9890,6 +10007,21 @@ def _mark_candidate_read_in_connection(
             )
     clicked_candidate_id = int(candidate["id"])
     read_id_int = int(read["id"])
+    validated_read_tz = validated_iana_timezone(read_timezone)
+    normalized_explicit_run_id = run_id.strip() if isinstance(run_id, str) else None
+    if normalized_explicit_run_id == "":
+        normalized_explicit_run_id = None
+    explicit_impression = None
+    if normalized_explicit_run_id is not None:
+        try:
+            _validate_identifier(normalized_explicit_run_id, "recommendation run")
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        explicit_impression = _run_impression(
+            con, normalized_explicit_run_id, clicked_candidate_id
+        )
+        if explicit_impression is None:
+            raise HTTPException(400, "Recommendation run does not contain this candidate")
     if any(
         str(item["event_key"]).startswith("manual-read:")
         for item in existing_read_events
@@ -9900,6 +10032,7 @@ def _mark_candidate_read_in_connection(
                 dict(read),
                 read_at_updated=read_at_provided,
                 force_historical=bool(historical),
+                read_timezone=validated_read_tz,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -9907,22 +10040,54 @@ def _mark_candidate_read_in_connection(
 
     saved_rating = _normalized_read_rating(read["rating"])
     read_time, day_precision = _read_time(read["read_at"])
+    effective_read_tz = validated_read_tz if day_precision else None
     skip_attribution = bool(historical) or was_historical_triage
     target_candidate_id = clicked_candidate_id
     impression = None
     if not skip_attribution and read_time is not None:
-        impression = _latest_preceding_impression(
-            con,
-            clicked_candidate_id,
-            read_time,
-            day_precision,
-        )
+        if (
+            explicit_impression is not None
+            and int(explicit_impression["is_discover"]) == 1
+            and _impression_precedes(
+                explicit_impression,
+                read_time,
+                day_precision,
+                read_timezone=effective_read_tz,
+            )
+        ):
+            impression = explicit_impression
+        if impression is None and normalized_explicit_run_id is None:
+            active_save_run_id = active_save_run_id_in_connection(
+                con, clicked_candidate_id
+            )
+            if active_save_run_id:
+                save_imp = _run_impression(con, active_save_run_id, clicked_candidate_id)
+                if (
+                    save_imp is not None
+                    and int(save_imp["is_discover"]) == 1
+                    and _impression_precedes(
+                        save_imp,
+                        read_time,
+                        day_precision,
+                        read_timezone=effective_read_tz,
+                    )
+                ):
+                    impression = save_imp
+        if impression is None:
+            impression = _latest_preceding_impression(
+                con,
+                clicked_candidate_id,
+                read_time,
+                day_precision,
+                read_timezone=effective_read_tz,
+            )
         if impression is None:
             best_cand, best_imp = select_best_candidate_for_read_in_connection(
                 con,
                 dict(read),
                 read_time=read_time,
                 day_precision=day_precision,
+                read_timezone=effective_read_tz,
                 preferred_candidate_id=clicked_candidate_id,
                 extra_match_rows=[candidate_dict],
             )
@@ -9938,6 +10103,8 @@ def _mark_candidate_read_in_connection(
             else ("day" if day_precision else "timestamp")
         ),
     }
+    if effective_read_tz:
+        event_metadata["read_timezone"] = effective_read_tz
     if skip_attribution:
         event_metadata["historical"] = True
     target_manual_key = f"manual-read:{target_candidate_id}:{read_id_int:08d}"
@@ -10589,6 +10756,8 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             candidate,
             rating=payload.rating,
             session_id=payload.session_id,
+            run_id=payload.run_id,
+            read_timezone=validated_iana_timezone(payload.timezone),
             historical=bool(payload.historical),
             read_at=normalized_read_at,
             rating_provided="rating" in payload.model_fields_set,
@@ -10961,29 +11130,25 @@ def _record_librarr_import_in_connection(
     duplicate_handoff: bool = False,
 ):
     cid = int(candidate_id)
+    resolved_run_id = run_id.strip() if isinstance(run_id, str) else run_id
+    if not resolved_run_id:
+        resolved_run_id = active_save_run_id_in_connection(con, cid)
     if duplicate_handoff:
         existing_import = con.execute(
-            "SELECT id,run_id FROM recommendation_events "
-            "WHERE candidate_id=? AND event_type='librarr_import' "
-            "AND event_key NOT GLOB 'undo-feedback:*' "
-            "ORDER BY datetime(occurred_at) DESC, id DESC LIMIT 1",
+            "SELECT e.id,e.run_id FROM recommendation_events e "
+            "WHERE e.candidate_id=? AND e.event_type='librarr_import' "
+            "AND e.event_key NOT GLOB 'undo-feedback:*' "
+            "AND EXISTS ("
+            "SELECT 1 FROM recommendation_outcomes o "
+            "WHERE o.event_id=e.id AND o.label_kind='librarr_import'"
+            ") "
+            "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
             (cid,),
         ).fetchone()
         if existing_import is not None and (
-            existing_import["run_id"] is not None or run_id is None
+            existing_import["run_id"] is not None or resolved_run_id is None
         ):
             return {"id": int(existing_import["id"]), "duplicate": True, "outcome": "unchanged"}
-    has_impression_import_outcome = False
-    impression = _find_latest_impression(con, cid, run_id)
-    if impression is not None:
-        has_impression_import_outcome = (
-            con.execute(
-                "SELECT 1 FROM recommendation_outcomes "
-                "WHERE impression_id=? AND label_kind='librarr_import' LIMIT 1",
-                (int(impression["id"]),),
-            ).fetchone()
-            is not None
-        )
     for undo_import in con.execute(
         "SELECT event_key FROM recommendation_events "
         "WHERE candidate_id=? AND event_type='librarr_import' "
@@ -10997,6 +11162,17 @@ def _record_librarr_import_in_connection(
             source="librarr",
             event_key=str(undo_import["event_key"]),
             label_kinds=("librarr_import",),
+        )
+    has_impression_import_outcome = False
+    impression = _find_latest_impression(con, cid, resolved_run_id)
+    if impression is not None:
+        has_impression_import_outcome = (
+            con.execute(
+                "SELECT 1 FROM recommendation_outcomes "
+                "WHERE impression_id=? AND label_kind='librarr_import' LIMIT 1",
+                (int(impression["id"]),),
+            ).fetchone()
+            is not None
         )
     for negative_feedback in con.execute(
         "SELECT DISTINCT e.event_key FROM recommendation_events e "
@@ -11020,7 +11196,7 @@ def _record_librarr_import_in_connection(
         event_key=f"librarr-import:{cid}:{next_seq:08d}",
         candidate_id=cid,
         event_type="librarr_import",
-        run_id=run_id,
+        run_id=resolved_run_id,
         source="librarr",
         label=None if has_impression_import_outcome else 1.0,
         label_kind=None if has_impression_import_outcome else "librarr_import",
@@ -13720,7 +13896,10 @@ def preview_digest():
 
 
 @app.get("/api/digest/review")
-def digest_review(period: str = Query(min_length=8, max_length=8)):
+def digest_review(
+    period: str = Query(min_length=8, max_length=8),
+    track_impressions: bool = Query(default=True),
+):
     """Return the candidate IDs and unread book cards for a digest period.
 
     The public review link carries only an ISO week key. Candidate metadata
@@ -13770,6 +13949,7 @@ def digest_review(period: str = Query(min_length=8, max_length=8)):
         limit=max(1, len(ids)),
         candidate_ids=ids,
         surface="digest_review",
+        track_impressions=track_impressions,
     )
     delivery_order = {candidate_id: index for index, candidate_id in enumerate(ids)}
     items.sort(key=lambda item: delivery_order[int(item["id"])])
@@ -14628,7 +14808,11 @@ def api_me(request: Request):
 
 @api_v1.get("/overview")
 def api_overview():
-    return overview_payload(include_api_tokens=False)
+    return overview_payload(
+        include_api_tokens=False,
+        track_recommendations=False,
+        track_impressions=False,
+    )
 
 
 @api_v1.get("/reading-history")

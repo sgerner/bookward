@@ -5051,6 +5051,18 @@
       : "";
   }
 
+  function getBookAttributionRunId(bookId: number) {
+    const targetBook = resolveActiveSurfaceBook(bookId);
+    if (!targetBook) return "";
+    if (activeView === "discover" && targetBook.status === "recommended") {
+      return String(targetBook.recommendation_run_id || "").trim();
+    }
+    if (targetBook.status === "saved" || targetBook.status === "imported") {
+      return String(targetBook.recommendation_run_id || "").trim();
+    }
+    return "";
+  }
+
 
   function openLibrarrSearch(
     book: {
@@ -7295,7 +7307,7 @@
                       {#if book.status === "saved"}
                         <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/importLibrar" use:enhance={setPending(`import-${book.id}`, optimisticImport)}>
                           <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                          <input type="hidden" name="id" value={book.id} /><button type="submit" data-card-action="import" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Add ${configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`import-${book.id}`)} aria-busy={isPending(`import-${book.id}`)}>{#if isPending(`import-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Library size={15} />{/if} Add {configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist</button>
+                          <input type="hidden" name="id" value={book.id} />{#if getBookAttributionRunId(book.id)}<input type="hidden" name="run_id" value={getBookAttributionRunId(book.id)} />{/if}<button type="submit" data-card-action="import" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Add ${configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`import-${book.id}`)} aria-busy={isPending(`import-${book.id}`)}>{#if isPending(`import-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Library size={15} />{/if} Add {configuredLibrarrMediaType === "ebook" ? "ebook" : "audiobook"} to waitlist</button>
                         </form>
                       {/if}
                     {:else if book.status === "saved"}
@@ -7797,6 +7809,7 @@
       {resolveMarkReadFallback}
       profileId={data.user?.profile_id}
       view={activeView}
+      runId={markReadBook ? getBookAttributionRunId(markReadBook.id) : ""}
       onRefreshToday={refreshLocalToday}
       {isPending}
       {submitMarkRead}
@@ -7816,7 +7829,7 @@
       profileId={data.user?.profile_id}
       view={activeView}
       {profileHeaders}
-      getRunId={getBookRunId}
+      getRunId={getBookAttributionRunId}
       {isPending}
       {submitLibrarrWaitlist}
       {recordBookEvent}

@@ -565,16 +565,17 @@ describe("recommendations endpoint", () => {
       status: item.status,
       recommendation_run_id: item.recommendation_run_id,
     }))).toEqual([
-      { id: 1, status: "saved", recommendation_run_id: "" },
+      { id: 1, status: "saved", recommendation_run_id: "run-mixed-1" },
       { id: 2, status: "recommended", recommendation_run_id: "run-mixed-1" },
-      { id: 3, status: "imported", recommendation_run_id: "" },
+      { id: 3, status: "imported", recommendation_run_id: "run-mixed-1" },
     ]);
 
-    // Tail page without eligible exposures (even if an upstream header were present) omits run ID and header.
+    // Tail page without eligible exposures (even if an upstream header were present) omits page-level run ID and header,
+    // while preserving per-item provenance hydrated on saved/imported items.
     engineWithHeadersMock.mockResolvedValueOnce({
       data: [
-        { ...recommendation(4), status: "saved", recommendation_run_id: "run-bogus-1" },
-        { ...recommendation(5), status: "imported", recommendation_run_id: "run-bogus-1" },
+        { ...recommendation(4), status: "saved", recommendation_run_id: "run-saved-origin" },
+        { ...recommendation(5), status: "imported", recommendation_run_id: "" },
       ],
       headers: new Headers({
         "x-bookward-has-more": "false",
@@ -595,7 +596,7 @@ describe("recommendations endpoint", () => {
     expect(tailPayload.has_more).toBe(false);
     expect(tailPayload.recommendation_run_id).toBe("");
     expect(tailPayload.items.map((item: { recommendation_run_id: string }) => item.recommendation_run_id)).toEqual([
-      "",
+      "run-saved-origin",
       "",
     ]);
   });
