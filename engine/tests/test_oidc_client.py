@@ -922,7 +922,7 @@ def test_oidc_client_rejects_unallowlisted_private_discovery_token_and_jwks_with
 
     # 1. Unallowlisted private/loopback discovery URLs fail closed with HTTP 502.
     for blocked_issuer in (
-        "http://127.0.0.1:9000",
+        "https://127.0.0.1:9000",
         "https://10.0.0.5",
         "https://host.docker.internal",
         "https://127.0.0.1.nip.io",
@@ -1612,7 +1612,7 @@ def test_oidc_userinfo_validates_discovery_url_and_pins_public_dns_against_rebin
     issuer = settings.oidc_issuer
     private_key, jwk = _make_rsa_jwk("dns-key")
 
-    # 1. Insecure HTTP userinfo_endpoint in discovery metadata is rejected for HTTPS issuer.
+    # 1. Unallowlisted HTTP userinfo_endpoint in discovery metadata is rejected for HTTPS issuer.
     respx.get(f"{issuer}/.well-known/openid-configuration").mock(
         return_value=httpx.Response(
             200,
@@ -1621,7 +1621,7 @@ def test_oidc_userinfo_validates_discovery_url_and_pins_public_dns_against_rebin
                 "authorization_endpoint": f"{issuer}/authorize",
                 "token_endpoint": f"{issuer}/token",
                 "jwks_uri": f"{issuer}/jwks",
-                "userinfo_endpoint": "http://identity.example/userinfo",
+                "userinfo_endpoint": "http://unallowlisted.example/userinfo",
             },
         )
     )
@@ -1802,6 +1802,175 @@ def test_oidc_userinfo_validates_discovery_url_and_pins_public_dns_against_rebin
         assert cb.status_code == 200
         assert cb.json()["account"]["display_name"] == "Local Dev Reader"
     assert local_userinfo.call_count == 1
+
+
+@respx.mock
+def test_oidc_allowlisted_non_loopback_http_userinfo_and_unallowlisted_rejection(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_key, jwk = _make_rsa_jwk("keycloak-key")
+    private_issuer = "http://keycloak:8080/realms/main"
+    monkeypatch.setattr(settings, "oidc_issuer", private_issuer)
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "keycloak")
+    monkeypatch.setattr(settings, "oidc_auto_provision", True)
+    clear_oidc_cache()
+
+    nonces: dict[str, str] = {}
+    respx.get(f"{private_issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": private_issuer,
+                "authorization_endpoint": f"{private_issuer}/protocol/openid-connect/auth",
+                "token_endpoint": f"{private_issuer}/protocol/openid-connect/token",
+                "jwks_uri": f"{private_issuer}/protocol/openid-connect/certs",
+                "userinfo_endpoint": f"{private_issuer}/protocol/openid-connect/userinfo",
+            },
+        )
+    )
+    respx.get(f"{private_issuer}/protocol/openid-connect/certs").mock(
+        return_value=httpx.Response(200, json={"keys": [jwk]})
+    )
+    respx.post(f"{private_issuer}/protocol/openid-connect/token").mock(
+        side_effect=lambda req: httpx.Response(
+            200,
+            json={
+                "id_token": _sign_minimal_id_token(
+                    private_key,
+                    kid="keycloak-key",
+                    issuer=private_issuer,
+                    subject="keycloak-sub",
+                    nonce=nonces[parse_qs(req.content.decode())["code"][0]],
+                ),
+                "access_token": "at-keycloak",
+            },
+        )
+    )
+    keycloak_userinfo = respx.get(
+        f"{private_issuer}/protocol/openid-connect/userinfo"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "sub": "keycloak-sub",
+                "email": "reader@keycloak.internal",
+                "name": "Keycloak Reader",
+            },
+        )
+    )
+
+    with TestClient(app) as client:
+        start = client.get("/auth/oidc/start")
+        assert start.status_code == 200
+        q = parse_qs(urlparse(start.json()["authorization_url"]).query)
+        nonces["keycloak-ok"] = q["nonce"][0]
+        cb = client.get(
+            "/auth/oidc/callback",
+            params={"code": "keycloak-ok", "state": q["state"][0]},
+            headers={"x-oidc-state": start.json()["csrf"]},
+        )
+        assert cb.status_code == 200
+        assert cb.json()["account"]["display_name"] == "Keycloak Reader"
+    assert keycloak_userinfo.call_count == 1
+
+    # Unallowlisted HTTP userinfo_endpoint must still fail closed with 502 oidc_provider_error.
+    clear_oidc_cache()
+    respx.routes.clear()
+    respx.get(f"{private_issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": private_issuer,
+                "authorization_endpoint": f"{private_issuer}/protocol/openid-connect/auth",
+                "token_endpoint": f"{private_issuer}/protocol/openid-connect/token",
+                "jwks_uri": f"{private_issuer}/protocol/openid-connect/certs",
+                "userinfo_endpoint": "http://auth.example/userinfo",
+            },
+        )
+    )
+    with TestClient(app) as client:
+        rejected = client.get("/auth/oidc/start")
+        assert rejected.status_code == 502
+        assert rejected.json()["code"] == "oidc_provider_error"
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "local_issuer",
+    [
+        "http://localhost:18080",
+        "http://127.0.0.1:18080",
+        "http://[::1]:18080",
+    ],
+)
+def test_oidc_loopback_http_issuer_succeeds_with_blank_allowed_hosts(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    local_issuer: str,
+) -> None:
+    private_key, jwk = _make_rsa_jwk("loopback-key")
+    monkeypatch.setattr(settings, "oidc_issuer", local_issuer)
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "")
+    monkeypatch.setattr(settings, "oidc_redirect_uri", f"{local_issuer}/callback")
+    monkeypatch.setattr(settings, "oidc_auto_provision", True)
+    clear_oidc_cache()
+
+    nonces: dict[str, str] = {}
+    respx.get(f"{local_issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": local_issuer,
+                "authorization_endpoint": f"{local_issuer}/authorize",
+                "token_endpoint": f"{local_issuer}/token",
+                "jwks_uri": f"{local_issuer}/jwks",
+                "userinfo_endpoint": f"{local_issuer}/userinfo",
+            },
+        )
+    )
+    respx.get(f"{local_issuer}/jwks").mock(
+        return_value=httpx.Response(200, json={"keys": [jwk]})
+    )
+    respx.post(f"{local_issuer}/token").mock(
+        side_effect=lambda req: httpx.Response(
+            200,
+            json={
+                "id_token": _sign_minimal_id_token(
+                    private_key,
+                    kid="loopback-key",
+                    issuer=local_issuer,
+                    subject="loopback-sub",
+                    nonce=nonces[parse_qs(req.content.decode())["code"][0]],
+                ),
+                "access_token": "at-loopback",
+            },
+        )
+    )
+    userinfo_route = respx.get(f"{local_issuer}/userinfo").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "sub": "loopback-sub",
+                "email": "loopback@example.test",
+                "name": "Loopback Reader",
+            },
+        )
+    )
+
+    with TestClient(app) as client:
+        start = client.get("/auth/oidc/start")
+        assert start.status_code == 200
+        q = parse_qs(urlparse(start.json()["authorization_url"]).query)
+        nonces["loopback-ok"] = q["nonce"][0]
+        cb = client.get(
+            "/auth/oidc/callback",
+            params={"code": "loopback-ok", "state": q["state"][0]},
+            headers={"x-oidc-state": start.json()["csrf"]},
+        )
+        assert cb.status_code == 200
+        assert cb.json()["account"]["display_name"] == "Loopback Reader"
+    assert userinfo_route.call_count == 1
 
 
 @respx.mock

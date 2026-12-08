@@ -29,8 +29,9 @@ def _redact_single_url(raw: str) -> str:
     try:
         parsed = urlsplit(raw)
         hostname = parsed.hostname or ""
+        host_display = f"[{hostname}]" if ":" in hostname else hostname
         port = f":{parsed.port}" if parsed.port is not None else ""
-        authority = hostname + port
+        authority = host_display + port
         path = "/[redacted]" if "/webhooks/" in parsed.path.casefold() else parsed.path
         query = "[redacted]" if parsed.query else ""
         return urlunsplit((parsed.scheme, authority, path, query, ""))
