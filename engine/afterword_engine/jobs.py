@@ -12,6 +12,7 @@ import time
 from typing import Any
 
 from . import database as _db_module
+from .config import settings
 from .database import (
     JobClaimError,
     RestoreEpochError,
@@ -766,13 +767,30 @@ def _expire_aborted_job(
         return bool(updated)
 
 
-async def worker_loop(handler, stop):
+async def worker_loop(
+    handler,
+    stop,
+    *,
+    max_concurrent_profiles: int | None = None,
+):
     from .backups import has_restore_journal
     from .profiles import profile_ids
     from .tenancy import profile_scope
 
     loop = asyncio.get_running_loop()
     loop_thread_id = get_ident()
+    resolved_max_profiles = (
+        settings.worker_max_concurrent_profiles
+        if max_concurrent_profiles is None
+        else max_concurrent_profiles
+    )
+    if (
+        isinstance(resolved_max_profiles, bool)
+        or not isinstance(resolved_max_profiles, int)
+        or resolved_max_profiles < 1
+    ):
+        raise ValueError("worker_max_concurrent_profiles must be >= 1")
+    max_slots = resolved_max_profiles
     last_reaped_at: dict[str, float] = {}
     ready_profiles: set[str] = set()
     ready_profile_epochs: dict[str, int] = {}
@@ -780,66 +798,132 @@ async def worker_loop(handler, stop):
     profile_retry_after: dict[str, float] = {}
     fenced_profiles: set[str] = set()
     last_quality_recovery_at: dict[str, float] = {}
+    active_tasks: dict[str, asyncio.Task] = {}
 
     def reset_profile_ready(profile_id: str) -> None:
         ready_profiles.discard(profile_id)
         ready_profile_epochs.pop(profile_id, None)
         last_reaped_at.pop(profile_id, None)
 
-    while not stop.is_set():
-        worked = False
+    async def handle_profile_error(
+        profile_id: str, exc: Exception, current: float
+    ) -> None:
+        if isinstance(exc, ProfileDeletedError):
+            reset_profile_ready(profile_id)
+            seen_restore_generations.pop(profile_id, None)
+            fenced_profiles.discard(profile_id)
+            profile_retry_after.pop(profile_id, None)
+            last_quality_recovery_at.pop(profile_id, None)
+            return
+        if isinstance(exc, RestoreEpochError):
+            reset_profile_ready(profile_id)
+            return
+        reset_profile_ready(profile_id)
         try:
-            active_profiles = await asyncio.to_thread(profile_ids)
+            has_journal = await asyncio.to_thread(has_restore_journal, profile_id)
         except Exception:
-            LOGGER.exception("Worker could not enumerate active profiles")
-            active_profiles = []
-        for profile_id in active_profiles:
-            if stop.is_set():
-                break
-            current = time.monotonic()
+            has_journal = False
+        if has_journal:
+            fenced_profiles.add(profile_id)
+        profile_retry_after[profile_id] = current + PROFILE_RETRY_SECONDS
+        LOGGER.exception(
+            "Worker skipped unavailable profile %s", profile_id, exc_info=exc
+        )
+
+    async def claim_profile_job_isolated(profile_id: str, current: float):
+        local_ready = {profile_id} if profile_id in ready_profiles else set()
+        local_epochs = (
+            {profile_id: ready_profile_epochs[profile_id]}
+            if profile_id in ready_profile_epochs
+            else {}
+        )
+        local_generations = (
+            {profile_id: seen_restore_generations[profile_id]}
+            if profile_id in seen_restore_generations
+            else {}
+        )
+        local_reaped = (
+            {profile_id: last_reaped_at[profile_id]}
+            if profile_id in last_reaped_at
+            else {}
+        )
+        local_retry = (
+            {profile_id: profile_retry_after[profile_id]}
+            if profile_id in profile_retry_after
+            else {}
+        )
+        local_fenced = {profile_id} if profile_id in fenced_profiles else set()
+        local_recovery = (
+            {profile_id: last_quality_recovery_at[profile_id]}
+            if profile_id in last_quality_recovery_at
+            else {}
+        )
+        try:
+            return await asyncio.to_thread(
+                _claim_profile_job,
+                profile_id,
+                current,
+                local_ready,
+                local_epochs,
+                local_generations,
+                local_reaped,
+                local_retry,
+                local_fenced,
+                local_recovery,
+            )
+        finally:
+            if profile_id in local_ready:
+                ready_profiles.add(profile_id)
+            else:
+                ready_profiles.discard(profile_id)
+            if profile_id in local_epochs:
+                ready_profile_epochs[profile_id] = local_epochs[profile_id]
+            else:
+                ready_profile_epochs.pop(profile_id, None)
+            if profile_id in local_generations:
+                seen_restore_generations[profile_id] = local_generations[profile_id]
+            if profile_id in local_reaped:
+                last_reaped_at[profile_id] = local_reaped[profile_id]
+            else:
+                last_reaped_at.pop(profile_id, None)
+            if profile_id in local_retry:
+                profile_retry_after[profile_id] = local_retry[profile_id]
+            else:
+                profile_retry_after.pop(profile_id, None)
+            if profile_id in local_fenced:
+                fenced_profiles.add(profile_id)
+            else:
+                fenced_profiles.discard(profile_id)
+            if profile_id in local_recovery:
+                last_quality_recovery_at[profile_id] = local_recovery[profile_id]
+
+    def reap_finished_tasks() -> bool:
+        reaped = False
+        for pid in [key for key, task in active_tasks.items() if task.done()]:
+            task = active_tasks.pop(pid)
+            reaped = True
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    LOGGER.exception(
+                        "Unhandled exception in worker task for profile %s",
+                        pid,
+                        exc_info=exc,
+                    )
+        return reaped
+
+    stop_waiter: asyncio.Task | None = None
+    try:
+        async def run_claimed_profile_job(
+            profile_id: str,
+            job: dict[str, Any],
+            lease_token: str,
+            epoch: int,
+        ) -> None:
+            lease_started_monotonic = time.monotonic()
             try:
-                with profile_scope(profile_id):
-                    lock = database_lock()
-                    if lock.is_deleted:
-                        raise ProfileDeletedError("Profile has been deleted")
-                    if lock.is_locked():
-                        continue
-                    generation = profile_restore_generation()
-                    if seen_restore_generations.get(profile_id, 0) != generation:
-                        seen_restore_generations[profile_id] = generation
-                        reset_profile_ready(profile_id)
-                        profile_retry_after.pop(profile_id, None)
-                        fenced_profiles.discard(profile_id)
-                if current < profile_retry_after.get(profile_id, 0):
-                    if profile_id in fenced_profiles:
-                        has_journal = await asyncio.to_thread(
-                            has_restore_journal, profile_id
-                        )
-                        if not has_journal:
-                            profile_retry_after.pop(profile_id, None)
-                            fenced_profiles.discard(profile_id)
-                        else:
-                            continue
-                    else:
-                        continue
-                status, job, lease_token, epoch = await asyncio.to_thread(
-                    _claim_profile_job,
-                    profile_id,
-                    current,
-                    ready_profiles,
-                    ready_profile_epochs,
-                    seen_restore_generations,
-                    last_reaped_at,
-                    profile_retry_after,
-                    fenced_profiles,
-                    last_quality_recovery_at,
-                )
-                if status != "claimed":
-                    continue
-                worked = True
-                assert job is not None and lease_token is not None and epoch is not None
-                lease_started_monotonic = time.monotonic()
                 with profile_scope(profile_id), bind_restore_epoch(epoch):
+                    lock = database_lock()
                     heartbeat_stop = Event()
                     job_aborted = Event()
                     lease_lost = Event()
@@ -1130,29 +1214,109 @@ async def worker_loop(handler, stop):
                                 await stop_heartbeat()
                     finally:
                         _ACTIVE_JOB_CONTEXT.reset(job_token)
-            except ProfileDeletedError:
-                reset_profile_ready(profile_id)
-                seen_restore_generations.pop(profile_id, None)
-                fenced_profiles.discard(profile_id)
-                profile_retry_after.pop(profile_id, None)
-                last_quality_recovery_at.pop(profile_id, None)
-            except RestoreEpochError:
-                reset_profile_ready(profile_id)
-            except Exception:
-                reset_profile_ready(profile_id)
+            except Exception as exc:
+                await handle_profile_error(profile_id, exc, time.monotonic())
+
+        while not stop.is_set():
+            reap_finished_tasks()
+            worked = False
+            if len(active_tasks) < max_slots:
                 try:
-                    has_journal = await asyncio.to_thread(
-                        has_restore_journal, profile_id
-                    )
+                    active_profiles = await asyncio.to_thread(profile_ids)
                 except Exception:
-                    has_journal = False
-                if has_journal:
-                    fenced_profiles.add(profile_id)
-                profile_retry_after[profile_id] = current + PROFILE_RETRY_SECONDS
-                LOGGER.exception("Worker skipped unavailable profile %s", profile_id)
-        if not worked:
-            try: await asyncio.wait_for(stop.wait(), timeout=.5)
-            except TimeoutError: pass
+                    LOGGER.exception("Worker could not enumerate active profiles")
+                    active_profiles = []
+                for profile_id in active_profiles:
+                    if stop.is_set() or len(active_tasks) >= max_slots:
+                        break
+                    if profile_id in active_tasks:
+                        continue
+                    current = time.monotonic()
+                    try:
+                        with profile_scope(profile_id):
+                            lock = database_lock()
+                            if lock.is_deleted:
+                                raise ProfileDeletedError("Profile has been deleted")
+                            if lock.is_locked():
+                                continue
+                            generation = profile_restore_generation()
+                            if seen_restore_generations.get(profile_id, 0) != generation:
+                                seen_restore_generations[profile_id] = generation
+                                reset_profile_ready(profile_id)
+                                profile_retry_after.pop(profile_id, None)
+                                fenced_profiles.discard(profile_id)
+                        if current < profile_retry_after.get(profile_id, 0):
+                            if profile_id in fenced_profiles:
+                                has_journal = await asyncio.to_thread(
+                                    has_restore_journal, profile_id
+                                )
+                                if not has_journal:
+                                    profile_retry_after.pop(profile_id, None)
+                                    fenced_profiles.discard(profile_id)
+                                else:
+                                    continue
+                            else:
+                                continue
+                        status, job, lease_token, epoch = await claim_profile_job_isolated(
+                            profile_id, current
+                        )
+                        if status != "claimed":
+                            continue
+                        worked = True
+                        assert (
+                            job is not None
+                            and lease_token is not None
+                            and epoch is not None
+                        )
+                        active_tasks[profile_id] = asyncio.create_task(
+                            run_claimed_profile_job(
+                                profile_id, job, lease_token, epoch
+                            )
+                        )
+                    except Exception as exc:
+                        await handle_profile_error(profile_id, exc, current)
+
+            reaped_now = reap_finished_tasks()
+            if stop.is_set():
+                break
+            if reaped_now:
+                continue
+            if not active_tasks:
+                if not worked:
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=0.5)
+                    except TimeoutError:
+                        pass
+                continue
+            if worked and len(active_tasks) < max_slots:
+                await asyncio.sleep(0)
+                continue
+            if stop_waiter is None or stop_waiter.done():
+                stop_waiter = asyncio.create_task(stop.wait())
+            wait_targets = [*active_tasks.values(), stop_waiter]
+            timeout = None if len(active_tasks) >= max_slots else 0.5
+            await asyncio.wait(
+                wait_targets,
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            reap_finished_tasks()
+
+        if active_tasks:
+            await asyncio.gather(*active_tasks.values(), return_exceptions=True)
+            active_tasks.clear()
+    except asyncio.CancelledError:
+        for task in active_tasks.values():
+            if not task.done():
+                task.cancel()
+        if active_tasks:
+            await asyncio.gather(*active_tasks.values(), return_exceptions=True)
+            active_tasks.clear()
+        raise
+    finally:
+        if stop_waiter is not None and not stop_waiter.done():
+            stop_waiter.cancel()
+            await asyncio.gather(stop_waiter, return_exceptions=True)
 
 
 def _heartbeat(
