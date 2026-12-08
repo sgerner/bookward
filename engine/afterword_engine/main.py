@@ -12183,7 +12183,7 @@ def preview_pasted_source(payload: PastedSourcePreviewIn):
 def add_pasted_source(payload: PastedSourceIn):
     label = " ".join(payload.name.split()).strip() or "Pasted list"
     source_url = f"pasted://{uuid.uuid4().hex}"
-    parsed = parse_pasted_book_list_detailed(payload.text, source_url="")
+    parsed = parse_pasted_book_list_detailed(payload.text, source_url="", max_skip_reasons=20)
     items = parsed["items"]
     if not items:
         raise HTTPException(

@@ -656,7 +656,9 @@
   ): string {
     const base = `Imported ${imp.imported} book${imp.imported === 1 ? "" : "s"} from ${imp.name}`;
     const skipped = imp.skipped ?? 0;
-    return skipped > 0 ? `${base} · ${skipped} skipped` : base;
+    return skipped > 0
+      ? `${base} · ${skipped} ${skipped === 1 ? "line" : "lines"} skipped`
+      : base;
   }
 
   function formatPastedAppendSummary(
@@ -772,8 +774,10 @@
         activePanel = "pasted";
       }
     } else if (formState?.pastedSourceImport) {
-      pasteName = "";
-      pasteText = "";
+      if ((formState.pastedSourceImport.skipped ?? 0) === 0) {
+        pasteName = "";
+        pasteText = "";
+      }
     }
   });
 
@@ -1834,14 +1838,24 @@
                           >View pasted lists</button>
                         </div>
                         {#if (pasteImport.skipReasons?.length ?? 0) > 0}
-                          <ul class="space-y-1">
-                            {#each pasteImport.skipReasons ?? [] as item, idx (idx)}
-                              <li class="text-reflow">
-                                <span class="font-medium">Line {item.line}:</span>{" "}
-                                {#if item.text}<span class="font-mono">{item.text}</span>{" — "}{/if}{item.reason}
-                              </li>
-                            {/each}
-                          </ul>
+                          <details class="border-t border-warning-500/25 pt-2">
+                            <summary class="cursor-pointer font-medium select-none">
+                              Skipped lines ({pasteImport.skipped ?? pasteImport.skipReasons?.length ?? 0})
+                            </summary>
+                            <ul class="mt-2 list-disc space-y-1 pl-4">
+                              {#each pasteImport.skipReasons ?? [] as item, idx (idx)}
+                                <li class="text-reflow">
+                                  <span class="font-medium">Line {item.line}:</span>{" "}
+                                  {#if item.text}<span class="font-mono">{item.text}</span>{" — "}{/if}{item.reason}
+                                </li>
+                              {/each}
+                            </ul>
+                            {#if (pasteImport.skipped ?? 0) > (pasteImport.skipReasons?.length ?? 0)}
+                              <p class="mt-1.5 opacity-80">
+                                Showing the first {pasteImport.skipReasons?.length ?? 0} skipped lines.
+                              </p>
+                            {/if}
+                          </details>
                         {/if}
                       </div>
                     {/if}

@@ -390,3 +390,58 @@ describe("SourcesView OPML export scope & filtered bulk pause/resume controls", 
   });
 });
 
+describe("SourcesView pasted list import banners", () => {
+  it("renders a green success banner without skipped-line disclosure on clean imports", () => {
+    const { body } = renderSourcesView({
+      pastedSourceImport: {
+        id: 42,
+        name: "Sci-Fi & Classic Favorites",
+        imported: 6,
+        skipped: 0,
+        skipReasons: [],
+      },
+    });
+
+    expect(body).toContain("border-success-500 preset-tonal-success");
+    expect(body).toContain("Imported 6 books from Sci-Fi &amp; Classic Favorites.");
+    expect(body).toContain("View pasted lists");
+    expect(body).not.toContain("Skipped lines (");
+  });
+
+  it("renders a warning-tone banner with expandable skipped-line details and StatusRegion announcement on partial imports", () => {
+    const { body } = renderSourcesView({
+      pastedSourceImport: {
+        id: 42,
+        name: "Sci-Fi & Classic Favorites",
+        imported: 6,
+        skipped: 2,
+        skipReasons: [
+          {
+            line: 1,
+            text: "Summer Reading Picks",
+            reason: "Unrecognized format",
+          },
+          {
+            line: 8,
+            text: "Notes to check later",
+            reason: "Unrecognized format",
+          },
+        ],
+      },
+    });
+
+    expect(body).toContain("border-warning-500 preset-tonal-warning");
+    expect(body).toContain(
+      "Imported 6 books from Sci-Fi &amp; Classic Favorites · 2 lines skipped.",
+    );
+    expect(body).toContain("View pasted lists");
+    expect(body).toContain("<details");
+    expect(body).toContain("Skipped lines (2)");
+    expect(body).toContain("Line 1:");
+    expect(body).toContain("Summer Reading Picks");
+    expect(body).toContain("Line 8:");
+    expect(body).toContain("Notes to check later");
+    expect(body).toContain('role="status"');
+  });
+});
+

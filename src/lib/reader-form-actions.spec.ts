@@ -163,6 +163,16 @@ describe('reader-form-actions enhancers and reload policy', () => {
 		expect(shouldResetPendingForm('csv-import')).toBe(true);
 		expect(shouldResetPendingForm('goodreads-csv')).toBe(true);
 		expect(shouldResetPendingForm('paste-source')).toBe(true);
+		expect(
+			shouldResetPendingForm('paste-source', {
+				pastedSourceImport: { id: 1, name: 'Clean', imported: 3, skipped: 0 }
+			})
+		).toBe(true);
+		expect(
+			shouldResetPendingForm('paste-source', {
+				pastedSourceImport: { id: 1, name: 'Partial', imported: 3, skipped: 2 }
+			})
+		).toBe(false);
 		expect(shouldResetPendingForm('restore-backup')).toBe(true);
 
 		expect(shouldResetPendingForm('librarr')).toBe(false);

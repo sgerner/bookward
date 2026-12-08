@@ -11325,6 +11325,7 @@ _PASTED_COLON_IGNORED_PREFIXES = frozenset(
     }
 )
 PASTED_SKIP_REASONS_LIMIT = 50
+_PASTED_SKIP_SNIPPET_LIMIT = 140
 
 
 def _clean_pasted_title(value: str) -> str:
@@ -11420,16 +11421,38 @@ def _split_author_and_rest(raw_author_part: str) -> tuple[str, str]:
     return part, ""
 
 
+def _paren_depth_before(text: str, pos: int) -> int:
+    depth = 0
+    for ch in text[:pos]:
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+    return depth
+
+
 def _parse_pasted_line_by(line: str) -> tuple[str, str, str] | None:
     lower = line.lower()
     for marker in (", by ", " by "):
-        pos = lower.find(marker)
-        if pos > 0:
+        candidates: list[int] = []
+        search_start = 1
+        while True:
+            pos = lower.find(marker, search_start)
+            if pos == -1:
+                break
+            if (
+                _paren_depth_before(line, pos) == 0
+                and _find_author_sentence_period(line, pos) == -1
+            ):
+                candidates.append(pos)
+            search_start = pos + 1
+        for pos in reversed(candidates):
             title = line[:pos].strip()
             author_part = line[pos + len(marker) :].strip()
             if title and author_part:
                 author, rest = _split_author_and_rest(author_part)
-                return title, author, rest
+                if author:
+                    return title, author, rest
     return None
 
 
@@ -11540,7 +11563,7 @@ def parse_pasted_book_list_detailed(
             skip_reasons.append(
                 {
                     "line": line_no,
-                    "text": _clean_text(raw_line, 160),
+                    "text": _clean_text(raw_line, _PASTED_SKIP_SNIPPET_LIMIT),
                     "reason": reason,
                 }
             )

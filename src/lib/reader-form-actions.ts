@@ -90,7 +90,16 @@ const RESET_ON_SUCCESS_PENDING_KEYS = new Set([
 	'restore-backup'
 ]);
 
-export function shouldResetPendingForm(key: string): boolean {
+export function shouldResetPendingForm(
+	key: string,
+	resultData?: Record<string, unknown>
+): boolean {
+	if (key === 'paste-source') {
+		const pastedImport = resultData?.pastedSourceImport as { skipped?: unknown } | undefined;
+		if (pastedImport && Number(pastedImport.skipped ?? 0) > 0) {
+			return false;
+		}
+	}
 	return RESET_ON_SUCCESS_PENDING_KEYS.has(key);
 }
 
@@ -757,7 +766,7 @@ export function createPendingActionSubmit<
 				resultData: successData,
 				shouldReloadSourceToggle: options.shouldReloadSourceToggle
 			});
-			const resetForm = shouldResetPendingForm(pendingKey);
+			const resetForm = shouldResetPendingForm(pendingKey, successData);
 			await runWorkspaceUpdate({
 				update,
 				reload: reloadWorkspace,
