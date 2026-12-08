@@ -1881,23 +1881,24 @@ export const actions: Actions = {
       const result = await engine<{
         id: number;
         imported: number;
-        job_id?: number | null;
+        job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
       }>("/api/sources/paste", {
         method: "POST",
         body: JSON.stringify({ name, text }),
       });
       const label = result.source?.name || name || "Pasted list";
-      return {
-        message: `Imported ${result.imported} book${result.imported === 1 ? "" : "s"} from ${label}.`,
-        ...(result.job_id ? { jobId: result.job_id } : {}),
-        ...(result.source ? { source: toPageSource(result.source) } : {}),
-        pastedSourceImport: {
-          id: result.id,
-          name: label,
-          imported: result.imported,
+      return withQueuedJobId(
+        {
+          message: `Imported ${result.imported} book${result.imported === 1 ? "" : "s"} from ${label}.`,
+          pastedSourceImport: {
+            id: result.id,
+            name: label,
+            imported: result.imported,
+          },
         },
-      };
+        result.job_id,
+      );
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }

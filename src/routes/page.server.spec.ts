@@ -9735,4 +9735,120 @@ describe("page actions", () => {
     expect(isbnRes.bookCheck.library_status).toBe("read");
     expect(isbnRes.bookCheck.library_rating).toBe(5);
   });
+
+  it("emits snake_case job_id and omits unused jobId/source on pasteSource", async () => {
+    const queuedJobId = "550e8400-e29b-41d4-a716-446655440042";
+    const requests: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+    let callIndex = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        requests.push({
+          url,
+          method: init?.method ?? "GET",
+          body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+        });
+        callIndex += 1;
+        if (callIndex === 1) {
+          return new Response(
+            JSON.stringify({
+              id: 42,
+              imported: 3,
+              job_id: queuedJobId,
+              source: {
+                id: 42,
+                name: "NYT Notable Books 2026",
+                url: "pasted://42",
+                kind: "pasted",
+                enabled: 1,
+                is_default: 0,
+                lifecycle: "permanent",
+                last_status: "ok:3",
+                last_scanned_at: "2026-12-07T00:00:00Z",
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            id: 43,
+            imported: 1,
+            job_id: null,
+            source: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }),
+    );
+
+    const emptyForm = new FormData();
+    emptyForm.set("name", "Empty");
+    emptyForm.set("text", "   ");
+    const emptyRes = (await actions.pasteSource!({
+      request: new Request("http://localhost/?/pasteSource", {
+        method: "POST",
+        body: emptyForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(emptyRes.status).toBe(400);
+    expect(emptyRes.data.message).toContain("Paste at least one book");
+    expect(requests).toHaveLength(0);
+
+    const queuedForm = new FormData();
+    queuedForm.set("name", "NYT Notable Books 2026");
+    queuedForm.set("text", "James — Percival Everett\nMartyr! by Kaveh Akbar\nDune by Frank Herbert");
+    const queuedRes = (await actions.pasteSource!({
+      request: new Request("http://localhost/?/pasteSource", {
+        method: "POST",
+        body: queuedForm,
+      }),
+    } as never)) as Record<string, unknown>;
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toEqual({
+      url: expect.stringMatching(/\/api\/sources\/paste$/),
+      method: "POST",
+      body: {
+        name: "NYT Notable Books 2026",
+        text: expect.stringMatching(
+          /^James — Percival Everett\r?\nMartyr! by Kaveh Akbar\r?\nDune by Frank Herbert$/,
+        ),
+      },
+    });
+    expect(queuedRes).toEqual({
+      message: "Imported 3 books from NYT Notable Books 2026.",
+      job_id: queuedJobId,
+      pastedSourceImport: {
+        id: 42,
+        name: "NYT Notable Books 2026",
+        imported: 3,
+      },
+    });
+    expect(queuedRes).not.toHaveProperty("jobId");
+    expect(queuedRes).not.toHaveProperty("source");
+
+    const unqueuedForm = new FormData();
+    unqueuedForm.set("text", "Piranesi by Susanna Clarke");
+    const unqueuedRes = (await actions.pasteSource!({
+      request: new Request("http://localhost/?/pasteSource", {
+        method: "POST",
+        body: unqueuedForm,
+      }),
+    } as never)) as Record<string, unknown>;
+
+    expect(unqueuedRes).toEqual({
+      message: "Imported 1 book from Pasted list.",
+      pastedSourceImport: {
+        id: 43,
+        name: "Pasted list",
+        imported: 1,
+      },
+    });
+    expect(unqueuedRes).not.toHaveProperty("job_id");
+    expect(unqueuedRes).not.toHaveProperty("jobId");
+    expect(unqueuedRes).not.toHaveProperty("source");
+  });
 });

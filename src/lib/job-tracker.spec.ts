@@ -1591,4 +1591,100 @@ describe('job-tracker', () => {
 
 		tracker.destroy();
 	});
+
+	it('extracts paste-source job_id, tracks it as active scoring, fences stale score completions, and refreshes Discover on settlement', async () => {
+		const STALE_SCORE_UUID = 'ff0e8400-e29b-41d4-a716-446655440010';
+		const PASTE_SCORE_UUID = 'ff0e8400-e29b-41d4-a716-446655440011';
+		const discoverRefreshes: Array<{ resetPagination: boolean; refreshDecisions: boolean }> = [];
+
+		expect(
+			extractQueuedJobIds({
+				message: 'Imported 3 books from NYT Notable Books 2026.',
+				job_id: PASTE_SCORE_UUID,
+				pastedSourceImport: { id: 42, name: 'NYT Notable Books 2026', imported: 3 }
+			})
+		).toEqual([PASTE_SCORE_UUID]);
+
+		const fetchMock = vi
+			.fn()
+			.mockResolvedValueOnce(
+				Response.json({
+					id: STALE_SCORE_UUID,
+					kind: 'score',
+					status: 'complete',
+					progress: 1,
+					result: { scored: 5 },
+					error: null
+				})
+			)
+			.mockResolvedValueOnce(
+				Response.json({
+					id: PASTE_SCORE_UUID,
+					kind: 'score',
+					status: 'running',
+					progress: 0.5,
+					result: null,
+					error: null
+				})
+			)
+			.mockResolvedValueOnce(
+				Response.json({
+					id: PASTE_SCORE_UUID,
+					kind: 'score',
+					status: 'complete',
+					progress: 1,
+					result: { scored: 12 },
+					error: null
+				})
+			);
+
+		let coordinator!: ReturnType<typeof createActionJobCoordinator>;
+		const tracker = createJobTracker({
+			fetchImpl: fetchMock as unknown as typeof fetch,
+			onSettled: async (batch) => {
+				await coordinator.handleSettledBatch(batch);
+			}
+		});
+		coordinator = createActionJobCoordinator({
+			getActiveView: () => 'discover',
+			getTrackerState: () => tracker.getState(),
+			applyDelta: () => {},
+			refreshDiscoverWorkspace: async (options) => {
+				discoverRefreshes.push(options);
+			}
+		});
+
+		// Track an earlier score job, then record a newer paste-source mutation.
+		const earlierSeq = coordinator.recordAction('history-rating');
+		tracker.track({
+			jobIds: [STALE_SCORE_UUID],
+			actionKey: 'history-rating',
+			trackedSeq: earlierSeq
+		});
+
+		const pasteSeq = coordinator.recordAction('paste-source');
+		tracker.track({
+			jobIds: [PASTE_SCORE_UUID],
+			actionKey: 'paste-source',
+			trackedSeq: pasteSeq
+		});
+
+		expect(tracker.getState().activeCount).toBe(2);
+		expect(tracker.getState().scoringActive).toBe(true);
+
+		// Poll 1: earlier score settles but is fenced by paste-source advancing latestScoreMutationSeq;
+		// PASTE_SCORE_UUID is still running so Discover should not refresh yet.
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(tracker.getState().activeCount).toBe(1);
+		expect(tracker.getState().scoringActive).toBe(true);
+		expect(discoverRefreshes).toHaveLength(0);
+
+		// Poll 2: PASTE_SCORE_UUID settles and triggers Discover refresh.
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+		expect(tracker.getState().activeCount).toBe(0);
+		expect(tracker.getState().scoringActive).toBe(false);
+		expect(discoverRefreshes).toHaveLength(1);
+
+		tracker.destroy();
+	});
 });
