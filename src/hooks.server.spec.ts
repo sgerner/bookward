@@ -155,6 +155,31 @@ describe('authentication boundary', () => {
 		expect(response.headers.get('permissions-policy')).toBe('camera=(), geolocation=(), microphone=()');
 	});
 
+	it('allows public v1 API docs and OpenAPI routes without a browser session and applies security headers', async () => {
+		for (const docPath of [
+			'/api/v1/docs',
+			'/api/v1/openapi.json',
+			'/api/v1/docs/assets/swagger-ui-bundle.js',
+			'/api/v1/docs/assets/swagger-ui.css'
+		]) {
+			expect(isPublicApiPath(docPath)).toBe(true);
+			const resolve = vi.fn().mockResolvedValue(
+				new Response('ok', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } })
+			);
+			const response = await handle({
+				event: eventFor(new Request(`http://afterword.test${docPath}`)),
+				resolve
+			} as never);
+
+			expect(resolve).toHaveBeenCalledTimes(1);
+			expect(response.status).toBe(200);
+			expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+			expect(response.headers.get('x-frame-options')).toBe('DENY');
+			expect(response.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin');
+			expect(response.headers.get('permissions-policy')).toBe('camera=(), geolocation=(), microphone=()');
+		}
+	});
+
 	it('denies private API routes without a browser session', async () => {
 		const request = new Request('http://afterword.test/api/telemetry');
 		const response = await handle({
