@@ -5009,14 +5009,32 @@ def test_shared_digest_and_discover_runs_preserve_outcomes_and_events_across_she
             ).fetchone()[0]
             > 0
         )
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_run_shelf_matches WHERE run_id=?",
+                (discover_run_id,),
+            ).fetchone()[0]
+            > 0
+        )
+        # digest_review records an incomplete digest_subset marker with no full-pool
+        # replay payload, so run-level shelf matches are absent while exposure-level
+        # shelf matches remain indexed for both Discover and digest_review runs.
+        digest_ev_before = con.execute(
+            "SELECT capture_status, reason, payload FROM recommendation_run_evidence WHERE run_id=?",
+            (digest_run_id,),
+        ).fetchone()
+        assert digest_ev_before is not None
+        assert digest_ev_before["capture_status"] == "incomplete"
+        assert digest_ev_before["reason"] == "digest_subset"
+        assert digest_ev_before["payload"] is None
+        assert (
+            con.execute(
+                "SELECT COUNT(*) FROM recommendation_run_shelf_matches WHERE run_id=?",
+                (digest_run_id,),
+            ).fetchone()[0]
+            == 0
+        )
         for rid in (discover_run_id, digest_run_id):
-            assert (
-                con.execute(
-                    "SELECT COUNT(*) FROM recommendation_run_shelf_matches WHERE run_id=?",
-                    (rid,),
-                ).fetchone()[0]
-                > 0
-            )
             assert (
                 con.execute(
                     "SELECT COUNT(*) FROM recommendation_exposure_shelf_matches "

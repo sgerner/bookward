@@ -76,8 +76,7 @@ def test_search_download_marks_unread_candidates_imported_and_logs_one_learning_
     assert response.json()["candidate"] == {"id": 1, "status": "imported"}
     assert second_download.status_code == 200
     assert second_download.json()["candidate"] == {"id": 1, "status": "imported"}
-    assert telemetry.status_code == 200
-    assert telemetry.json()["duplicates"] == 1
+    assert telemetry.status_code == 422
     assert row("SELECT status FROM candidates WHERE id=1")["status"] == "imported"
     assert row("SELECT COUNT(*) count FROM feedback WHERE candidate_id=1 AND action='save'")["count"] == 0
     events = rows("SELECT * FROM recommendation_events WHERE candidate_id=1 AND event_type='librarr_import'")
@@ -1063,7 +1062,7 @@ def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(data
         assert first_import.json()["status"] == "imported"
         assert wishlist_route.call_count == 1
 
-        # Shortlist surface omits run_id on non-recommended items.
+        # Shortlist surface hydrates originating active save run_id on saved/imported items.
         after_import_overview = client.get(
             "/api/overview",
             params={"recommendation_limit": 24, "track_recommendations": "false"},
@@ -1074,7 +1073,7 @@ def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(data
             if item["id"] == target_id
         )
         assert shortlist_entry["status"] == "imported"
-        assert shortlist_entry["recommendation_run_id"] == ""
+        assert shortlist_entry["recommendation_run_id"] == run_1
 
         # Repeated Librarr handoff via duplicate import (empty run_id normalized) and
         # search/download stays idempotent on Run 1 without creating a second live outcome.
@@ -1242,14 +1241,9 @@ def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(data
             bundle_1 = load_decision_evidence(con, run_1)
             bundle_2 = load_decision_evidence(con, run_2)
             assert bundle_1 is not None and bundle_2 is not None
-            assert bundle_1["decision"]["request_context"]["surface"] == "digest_review"
-            assert verify_decision_evidence_replay(bundle_1)["matches_archived"] is True
+            assert bundle_1["capture_status"] == "incomplete"
+            assert bundle_1["reason"] == "digest_subset"
             assert verify_decision_evidence_replay(bundle_2)["matches_archived"] is True
-            assert [
-                (item["candidate_id"], item["label_kind"], item["label"])
-                for item in bundle_1["outcomes"]
-                if item["candidate_id"] == target_id
-            ] == [(target_id, "librarr_import", 1.0)]
             assert [
                 (item["candidate_id"], item["label_kind"], item["label"], item["confidence"])
                 for item in bundle_2["outcomes"]

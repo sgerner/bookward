@@ -434,7 +434,9 @@ export function toRecommendationsPage(options: {
     const recommendationRunId =
       item.status === "recommended"
         ? item.recommendation_run_id?.trim() || fallbackRunId
-        : "";
+        : item.status === "saved" || item.status === "imported"
+          ? item.recommendation_run_id?.trim() || ""
+          : "";
     return toPageBook({ ...item, recommendation_run_id: recommendationRunId });
   });
   const recommendationRunId = hasEligibleExposure

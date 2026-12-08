@@ -939,7 +939,7 @@ def _undo_target_decision_id(event_key: Any) -> int | None:
 def _is_undo_compensation_event(event: Mapping[str, Any]) -> bool:
     if str(event.get("event_key") or "").startswith("undo-feedback:"):
         return True
-    if str(event.get("source") or "").strip().casefold() == "ui_undo":
+    if str(event.get("source") or "").strip().casefold() in {"ui_undo", "api_v1_undo"}:
         return True
     raw_id = event.get("id")
     if raw_id is not None and not isinstance(raw_id, bool):

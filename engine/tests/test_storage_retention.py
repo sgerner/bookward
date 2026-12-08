@@ -217,10 +217,21 @@ def test_non_ranking_recommendation_statuses_skip_run_creation_and_preserve_attr
         )
         assert save_resp.status_code == 200
 
-        for non_ranking_status in ("saved", "decisions"):
-            browse = client.get(f"/api/recommendations?status={non_ranking_status}")
-            assert browse.status_code == 200
-            assert all(item["recommendation_run_id"] == "" for item in browse.json())
+        saved_browse = client.get("/api/recommendations?status=saved")
+        assert saved_browse.status_code == 200
+        assert "X-Bookward-Recommendation-Run" not in saved_browse.headers
+        saved_by_id = {item["id"]: item for item in saved_browse.json()}
+        assert saved_by_id[rec_id]["recommendation_run_id"] == discover_run_id
+        assert all(
+            item["recommendation_run_id"] == ""
+            for cid, item in saved_by_id.items()
+            if cid != rec_id
+        )
+
+        decisions_browse = client.get("/api/recommendations?status=decisions")
+        assert decisions_browse.status_code == 200
+        assert "X-Bookward-Recommendation-Run" not in decisions_browse.headers
+        assert all(item["recommendation_run_id"] == "" for item in decisions_browse.json())
 
         restore_resp = client.post(
             f"/api/recommendations/{rec_id}/feedback",
