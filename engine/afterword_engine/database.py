@@ -148,6 +148,7 @@ SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 39
 LLM_RERANK_SETTINGS_MIGRATION_VERSION = 40
 OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION = 43
 LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION = 45
+LIBRARR_IMPORTS_METADATA_MIGRATION_MARKER = "-- DYNAMIC_LIBRARR_IMPORTS_METADATA_COLUMNS"
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2279,15 +2280,8 @@ MIGRATIONS = [
     ),
     (
         LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION,
-        """
-        ALTER TABLE librarr_imports ADD COLUMN media_type TEXT NOT NULL DEFAULT '';
-        ALTER TABLE librarr_imports ADD COLUMN handoff_kind TEXT NOT NULL DEFAULT 'wishlist';
-        ALTER TABLE librarr_imports ADD COLUMN result_identity TEXT NOT NULL DEFAULT '';
-        ALTER TABLE librarr_imports ADD COLUMN result_title TEXT NOT NULL DEFAULT '';
-        CREATE INDEX IF NOT EXISTS idx_librarr_imports_candidate_status
-            ON librarr_imports(candidate_id, status, updated_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_librarr_imports_result_identity
-            ON librarr_imports(result_identity, status);
+        f"""
+        {LIBRARR_IMPORTS_METADATA_MIGRATION_MARKER}
         """,
     ),
 ]
@@ -4738,6 +4732,44 @@ def _apply_scoring_batch_lineage_columns_migration(con: sqlite3.Connection) -> N
     apply_scoring_batch_lineage_columns_migration(con)
 
 
+def _apply_librarr_imports_metadata_migration(con: sqlite3.Connection) -> None:
+    """Idempotently add Librarr handoff metadata columns and indexes to librarr_imports."""
+
+    table_exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='librarr_imports'"
+    ).fetchone()
+    if not table_exists:
+        return
+    existing_cols = {
+        str(col[1])
+        for col in con.execute("PRAGMA table_info(librarr_imports)").fetchall()
+    }
+    if "media_type" not in existing_cols:
+        con.execute(
+            "ALTER TABLE librarr_imports ADD COLUMN media_type TEXT NOT NULL DEFAULT ''"
+        )
+    if "handoff_kind" not in existing_cols:
+        con.execute(
+            "ALTER TABLE librarr_imports ADD COLUMN handoff_kind TEXT NOT NULL DEFAULT 'wishlist'"
+        )
+    if "result_identity" not in existing_cols:
+        con.execute(
+            "ALTER TABLE librarr_imports ADD COLUMN result_identity TEXT NOT NULL DEFAULT ''"
+        )
+    if "result_title" not in existing_cols:
+        con.execute(
+            "ALTER TABLE librarr_imports ADD COLUMN result_title TEXT NOT NULL DEFAULT ''"
+        )
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_librarr_imports_candidate_status "
+        "ON librarr_imports(candidate_id, status, updated_at DESC)"
+    )
+    con.execute(
+        "CREATE INDEX IF NOT EXISTS idx_librarr_imports_result_identity "
+        "ON librarr_imports(result_identity, status)"
+    )
+
+
 def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     """Execute complete SQL statements on the caller's active transaction."""
 
@@ -4766,6 +4798,9 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         return
     if GOODREADS_RSS_STATE_REPAIR_MIGRATION_MARKER in script:
         _repair_goodreads_rss_state_migration(con)
+        return
+    if LIBRARR_IMPORTS_METADATA_MIGRATION_MARKER in script:
+        _apply_librarr_imports_metadata_migration(con)
         return
     start = 0
     for index, character in enumerate(script):
