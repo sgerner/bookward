@@ -3900,7 +3900,7 @@ def test_manual_quarantined_retry_chains_75_books_without_cooldown_while_unatten
                 with profile_scope("legacy"):
                     pending = row(
                         "SELECT COUNT(*) AS count FROM jobs "
-                        "WHERE kind IN ('candidate_quality_recovery','score') AND status IN ('queued','running')"
+                        "WHERE status IN ('queued','running')"
                     )["count"]
                 if pending == 0:
                     break
