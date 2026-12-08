@@ -12,6 +12,7 @@ import time
 from typing import Any
 
 from . import database as _db_module
+from .config import settings
 from .database import (
     JobClaimError,
     RestoreEpochError,
@@ -42,6 +43,7 @@ JOB_MAX_ATTEMPTS = 3
 JOB_STOP_GRACE_SECONDS = 5.0
 PROFILE_RETRY_SECONDS = 60
 QUALITY_RECOVERY_COOLDOWN_SECONDS = 60
+WORKER_MAX_CONCURRENT_PROFILES = 4
 QUALITY_RETRY_QUARANTINED_BEFORE_KEY = "candidate_quality_retry_quarantined_before"
 QUALITY_RECOVERY_MANUAL_KEY = "candidate_quality_recovery_manual"
 _ACTIVE_JOB_CONTEXT: ContextVar[tuple[str, str, Any] | None] = ContextVar(
@@ -766,13 +768,24 @@ def _expire_aborted_job(
         return bool(updated)
 
 
-async def worker_loop(handler, stop):
+async def worker_loop(
+    handler,
+    stop,
+    *,
+    max_concurrent_profiles: int | None = None,
+):
     from .backups import has_restore_journal
     from .profiles import profile_ids
     from .tenancy import profile_scope
 
     loop = asyncio.get_running_loop()
     loop_thread_id = get_ident()
+    resolved_max_profiles = (
+        settings.worker_max_concurrent_profiles
+        if max_concurrent_profiles is None
+        else max_concurrent_profiles
+    )
+    max_slots = max(1, int(resolved_max_profiles or WORKER_MAX_CONCURRENT_PROFILES))
     last_reaped_at: dict[str, float] = {}
     ready_profiles: set[str] = set()
     ready_profile_epochs: dict[str, int] = {}
@@ -780,379 +793,523 @@ async def worker_loop(handler, stop):
     profile_retry_after: dict[str, float] = {}
     fenced_profiles: set[str] = set()
     last_quality_recovery_at: dict[str, float] = {}
+    active_tasks: dict[str, asyncio.Task] = {}
 
     def reset_profile_ready(profile_id: str) -> None:
         ready_profiles.discard(profile_id)
         ready_profile_epochs.pop(profile_id, None)
         last_reaped_at.pop(profile_id, None)
 
-    while not stop.is_set():
-        worked = False
+    async def handle_profile_error(
+        profile_id: str, exc: Exception, current: float
+    ) -> None:
+        if isinstance(exc, ProfileDeletedError):
+            reset_profile_ready(profile_id)
+            seen_restore_generations.pop(profile_id, None)
+            fenced_profiles.discard(profile_id)
+            profile_retry_after.pop(profile_id, None)
+            last_quality_recovery_at.pop(profile_id, None)
+            return
+        if isinstance(exc, RestoreEpochError):
+            reset_profile_ready(profile_id)
+            return
+        reset_profile_ready(profile_id)
         try:
-            active_profiles = await asyncio.to_thread(profile_ids)
+            has_journal = await asyncio.to_thread(has_restore_journal, profile_id)
         except Exception:
-            LOGGER.exception("Worker could not enumerate active profiles")
-            active_profiles = []
-        for profile_id in active_profiles:
-            if stop.is_set():
-                break
-            current = time.monotonic()
-            try:
-                with profile_scope(profile_id):
-                    lock = database_lock()
-                    if lock.is_deleted:
-                        raise ProfileDeletedError("Profile has been deleted")
-                    if lock.is_locked():
-                        continue
-                    generation = profile_restore_generation()
-                    if seen_restore_generations.get(profile_id, 0) != generation:
-                        seen_restore_generations[profile_id] = generation
-                        reset_profile_ready(profile_id)
-                        profile_retry_after.pop(profile_id, None)
-                        fenced_profiles.discard(profile_id)
-                if current < profile_retry_after.get(profile_id, 0):
-                    if profile_id in fenced_profiles:
-                        has_journal = await asyncio.to_thread(
-                            has_restore_journal, profile_id
-                        )
-                        if not has_journal:
-                            profile_retry_after.pop(profile_id, None)
-                            fenced_profiles.discard(profile_id)
-                        else:
-                            continue
-                    else:
-                        continue
-                status, job, lease_token, epoch = await asyncio.to_thread(
-                    _claim_profile_job,
-                    profile_id,
-                    current,
-                    ready_profiles,
-                    ready_profile_epochs,
-                    seen_restore_generations,
-                    last_reaped_at,
-                    profile_retry_after,
-                    fenced_profiles,
-                    last_quality_recovery_at,
+            has_journal = False
+        if has_journal:
+            fenced_profiles.add(profile_id)
+        profile_retry_after[profile_id] = current + PROFILE_RETRY_SECONDS
+        LOGGER.exception(
+            "Worker skipped unavailable profile %s", profile_id, exc_info=exc
+        )
+
+    async def claim_profile_job_isolated(profile_id: str, current: float):
+        local_ready = {profile_id} if profile_id in ready_profiles else set()
+        local_epochs = (
+            {profile_id: ready_profile_epochs[profile_id]}
+            if profile_id in ready_profile_epochs
+            else {}
+        )
+        local_generations = (
+            {profile_id: seen_restore_generations[profile_id]}
+            if profile_id in seen_restore_generations
+            else {}
+        )
+        local_reaped = (
+            {profile_id: last_reaped_at[profile_id]}
+            if profile_id in last_reaped_at
+            else {}
+        )
+        local_retry = (
+            {profile_id: profile_retry_after[profile_id]}
+            if profile_id in profile_retry_after
+            else {}
+        )
+        local_fenced = {profile_id} if profile_id in fenced_profiles else set()
+        local_recovery = (
+            {profile_id: last_quality_recovery_at[profile_id]}
+            if profile_id in last_quality_recovery_at
+            else {}
+        )
+        try:
+            return await asyncio.to_thread(
+                _claim_profile_job,
+                profile_id,
+                current,
+                local_ready,
+                local_epochs,
+                local_generations,
+                local_reaped,
+                local_retry,
+                local_fenced,
+                local_recovery,
+            )
+        finally:
+            if profile_id in local_ready:
+                ready_profiles.add(profile_id)
+            else:
+                ready_profiles.discard(profile_id)
+            if profile_id in local_epochs:
+                ready_profile_epochs[profile_id] = local_epochs[profile_id]
+            else:
+                ready_profile_epochs.pop(profile_id, None)
+            if profile_id in local_generations:
+                seen_restore_generations[profile_id] = local_generations[profile_id]
+            if profile_id in local_reaped:
+                last_reaped_at[profile_id] = local_reaped[profile_id]
+            else:
+                last_reaped_at.pop(profile_id, None)
+            if profile_id in local_retry:
+                profile_retry_after[profile_id] = local_retry[profile_id]
+            else:
+                profile_retry_after.pop(profile_id, None)
+            if profile_id in local_fenced:
+                fenced_profiles.add(profile_id)
+            else:
+                fenced_profiles.discard(profile_id)
+
+    async def run_claimed_profile_job(
+        profile_id: str,
+        job: dict[str, Any],
+        lease_token: str,
+        epoch: int,
+    ) -> None:
+        lease_started_monotonic = time.monotonic()
+        try:
+            with profile_scope(profile_id), bind_restore_epoch(epoch):
+                lock = database_lock()
+                heartbeat_stop = Event()
+                job_aborted = Event()
+                lease_lost = Event()
+                lease_expired = Event()
+                db_path = str(profile_database_path())
+                claim = _ActiveJobClaim(
+                    profile_id=profile_id,
+                    db_path=db_path,
+                    job_id=job["id"],
+                    lease_token=lease_token,
+                    epoch=epoch,
+                    generation=profile_restore_generation(db_path),
+                    stop_event=stop,
                 )
-                if status != "claimed":
-                    continue
-                worked = True
-                assert job is not None and lease_token is not None and epoch is not None
-                lease_started_monotonic = time.monotonic()
-                with profile_scope(profile_id), bind_restore_epoch(epoch):
-                    heartbeat_stop = Event()
-                    job_aborted = Event()
-                    lease_lost = Event()
-                    lease_expired = Event()
-                    db_path = str(profile_database_path())
-                    claim = _ActiveJobClaim(
-                        profile_id=profile_id,
-                        db_path=db_path,
-                        job_id=job["id"],
-                        lease_token=lease_token,
-                        epoch=epoch,
-                        generation=profile_restore_generation(db_path),
-                        stop_event=stop,
-                    )
-                    job_token = _ACTIVE_JOB_CONTEXT.set((job["id"], lease_token, stop))
-                    claim_token = _ACTIVE_JOB_CLAIM.set(claim)
+                job_token = _ACTIVE_JOB_CONTEXT.set((job["id"], lease_token, stop))
+                claim_token = _ACTIVE_JOB_CLAIM.set(claim)
+                try:
+                    handler_task = asyncio.create_task(handler(job["kind"]))
+                finally:
+                    _ACTIVE_JOB_CLAIM.reset(claim_token)
+
+                def _schedule_handler_cancel(*, lost_lease: bool = False) -> None:
+                    if lost_lease:
+                        lease_lost.set()
+                    job_aborted.set()
+                    claim.mark_cancelled(lease_lost=lost_lease)
+                    lock.notify_waiters()
+                    if get_ident() == loop_thread_id:
+                        handler_task.cancel()
+                        return
                     try:
-                        handler_task = asyncio.create_task(handler(job["kind"]))
-                    finally:
-                        _ACTIVE_JOB_CLAIM.reset(claim_token)
+                        loop.call_soon_threadsafe(handler_task.cancel)
+                    except RuntimeError:
+                        pass
 
-                    def _schedule_handler_cancel(*, lost_lease: bool = False) -> None:
-                        if lost_lease:
-                            lease_lost.set()
-                        job_aborted.set()
-                        claim.mark_cancelled(lease_lost=lost_lease)
-                        lock.notify_waiters()
-                        if get_ident() == loop_thread_id:
-                            handler_task.cancel()
-                            return
+                def cancel_handler() -> None:
+                    _schedule_handler_cancel(lost_lease=False)
+
+                def cancel_on_lost_lease() -> None:
+                    _schedule_handler_cancel(lost_lease=True)
+
+                async def _cleanup_aborted_claim(outer_cancelling: bool) -> bool:
+                    cleanup_fn = (
+                        _expire_aborted_job
+                        if lease_expired.is_set()
+                        else (
+                            _requeue_aborted_job
+                            if not (lease_lost.is_set() or claim.lease_lost.is_set())
+                            else None
+                        )
+                    )
+                    if cleanup_fn is None:
+                        return outer_cancelling
+                    requeue_task = asyncio.ensure_future(
+                        asyncio.to_thread(
+                            cleanup_fn,
+                            profile_id,
+                            job["id"],
+                            lease_token,
+                            epoch,
+                        )
+                    )
+                    requeue_task.add_done_callback(
+                        lambda done_future: (
+                            None
+                            if done_future.cancelled()
+                            else done_future.exception()
+                        )
+                    )
+                    try:
+                        await asyncio.shield(requeue_task)
+                    except ProfileDeletedError:
+                        raise
+                    except RestoreEpochError:
+                        pass
+                    except asyncio.CancelledError:
+                        outer_cancelling = True
                         try:
-                            loop.call_soon_threadsafe(handler_task.cancel)
-                        except RuntimeError:
+                            await requeue_task
+                        except (
+                            ProfileDeletedError,
+                            RestoreEpochError,
+                            asyncio.CancelledError,
+                        ):
                             pass
-
-                    def cancel_handler() -> None:
-                        _schedule_handler_cancel(lost_lease=False)
-
-                    def cancel_on_lost_lease() -> None:
-                        _schedule_handler_cancel(lost_lease=True)
-
-                    async def _cleanup_aborted_claim(outer_cancelling: bool) -> bool:
-                        cleanup_fn = (
-                            _expire_aborted_job
-                            if lease_expired.is_set()
-                            else (
-                                _requeue_aborted_job
-                                if not (lease_lost.is_set() or claim.lease_lost.is_set())
-                                else None
-                            )
-                        )
-                        if cleanup_fn is None:
-                            return outer_cancelling
-                        requeue_task = asyncio.ensure_future(
-                            asyncio.to_thread(
-                                cleanup_fn,
-                                profile_id,
-                                job["id"],
-                                lease_token,
-                                epoch,
-                            )
-                        )
-                        requeue_task.add_done_callback(
-                            lambda done_future: (
-                                None
-                                if done_future.cancelled()
-                                else done_future.exception()
-                            )
-                        )
-                        try:
-                            await asyncio.shield(requeue_task)
-                        except ProfileDeletedError:
-                            raise
-                        except RestoreEpochError:
-                            pass
-                        except asyncio.CancelledError:
-                            outer_cancelling = True
-                            try:
-                                await requeue_task
-                            except (
-                                ProfileDeletedError,
-                                RestoreEpochError,
-                                asyncio.CancelledError,
-                            ):
-                                pass
-                            except Exception:
-                                LOGGER.debug(
-                                    "Could not immediately requeue cancelled job %s",
-                                    job["id"],
-                                    exc_info=True,
-                                )
                         except Exception:
                             LOGGER.debug(
                                 "Could not immediately requeue cancelled job %s",
                                 job["id"],
                                 exc_info=True,
                             )
-                        return outer_cancelling
+                    except Exception:
+                        LOGGER.debug(
+                            "Could not immediately requeue cancelled job %s",
+                            job["id"],
+                            exc_info=True,
+                        )
+                    return outer_cancelling
 
-                    def cancel_on_lease_expired() -> None:
-                        lease_expired.set()
-                        _schedule_handler_cancel(lost_lease=True)
+                def cancel_on_lease_expired() -> None:
+                    lease_expired.set()
+                    _schedule_handler_cancel(lost_lease=True)
 
-                    try:
-                        with lock.track_worker_job(cancel_handler, loop_thread_id):
-                            heartbeat = Thread(
-                                target=_heartbeat,
-                                args=(
+                try:
+                    with lock.track_worker_job(cancel_handler, loop_thread_id):
+                        heartbeat = Thread(
+                            target=_heartbeat,
+                            args=(
+                                profile_id,
+                                job["id"],
+                                lease_token,
+                                heartbeat_stop,
+                                cancel_on_lost_lease,
+                                epoch,
+                            ),
+                            kwargs={
+                                "lease_started_monotonic": lease_started_monotonic,
+                                "on_lease_expired": cancel_on_lease_expired,
+                            },
+                            name=f"job-heartbeat-{job['id'][:8]}",
+                            daemon=True,
+                        )
+                        heartbeat.start()
+                        heartbeat_joined = False
+
+                        async def stop_heartbeat() -> None:
+                            nonlocal heartbeat_joined
+                            heartbeat_stop.set()
+                            if heartbeat_joined:
+                                return
+                            outer = asyncio.current_task()
+                            if outer is not None and outer.cancelling() > 0:
+                                heartbeat.join(timeout=1.0)
+                                heartbeat_joined = not heartbeat.is_alive()
+                            else:
+                                try:
+                                    await asyncio.to_thread(heartbeat.join)
+                                    heartbeat_joined = True
+                                except asyncio.CancelledError:
+                                    heartbeat.join(timeout=1.0)
+                                    heartbeat_joined = not heartbeat.is_alive()
+                                    raise
+
+                        async def cancel_after_stop_grace() -> None:
+                            await stop.wait()
+                            await asyncio.sleep(
+                                max(0.0, float(JOB_STOP_GRACE_SECONDS))
+                            )
+                            if not handler_task.done():
+                                cancel_handler()
+
+                        stop_watcher = asyncio.create_task(
+                            cancel_after_stop_grace()
+                        )
+                        should_record_recovery_cooldown = False
+                        try:
+                            result = await handler_task
+                            stop_watcher.cancel()
+                            await asyncio.gather(
+                                stop_watcher, return_exceptions=True
+                            )
+                            claim.mark_closed()
+                            await _drain_job_write_stages(claim)
+                            if lease_lost.is_set() or claim.lease_lost.is_set():
+                                completed = False
+                                reset_profile_ready(profile_id)
+                            else:
+                                completed = await asyncio.to_thread(
+                                    _complete_claimed_job,
                                     profile_id,
                                     job["id"],
                                     lease_token,
-                                    heartbeat_stop,
-                                    cancel_on_lost_lease,
                                     epoch,
-                                ),
-                                kwargs={
-                                    "lease_started_monotonic": lease_started_monotonic,
-                                    "on_lease_expired": cancel_on_lease_expired,
-                                },
-                                name=f"job-heartbeat-{job['id'][:8]}",
-                                daemon=True,
-                            )
-                            heartbeat.start()
-                            heartbeat_joined = False
-
-                            async def stop_heartbeat() -> None:
-                                nonlocal heartbeat_joined
-                                heartbeat_stop.set()
-                                if heartbeat_joined:
-                                    return
-                                outer = asyncio.current_task()
-                                if outer is not None and outer.cancelling() > 0:
-                                    heartbeat.join(timeout=1.0)
-                                    heartbeat_joined = not heartbeat.is_alive()
-                                else:
-                                    try:
-                                        await asyncio.to_thread(heartbeat.join)
-                                        heartbeat_joined = True
-                                    except asyncio.CancelledError:
-                                        heartbeat.join(timeout=1.0)
-                                        heartbeat_joined = not heartbeat.is_alive()
-                                        raise
-
-                            async def cancel_after_stop_grace() -> None:
-                                await stop.wait()
-                                await asyncio.sleep(
-                                    max(0.0, float(JOB_STOP_GRACE_SECONDS))
+                                    result,
                                 )
-                                if not handler_task.done():
-                                    cancel_handler()
-
-                            stop_watcher = asyncio.create_task(
-                                cancel_after_stop_grace()
-                            )
-                            should_record_recovery_cooldown = False
-                            try:
-                                result = await handler_task
-                                stop_watcher.cancel()
-                                await asyncio.gather(
-                                    stop_watcher, return_exceptions=True
-                                )
-                                claim.mark_closed()
-                                await _drain_job_write_stages(claim)
-                                if lease_lost.is_set() or claim.lease_lost.is_set():
-                                    completed = False
+                                if job_aborted.is_set():
                                     reset_profile_ready(profile_id)
-                                else:
-                                    completed = await asyncio.to_thread(
-                                        _complete_claimed_job,
+                                elif completed and not bool(
+                                    job.get("_manual_recovery")
+                                ):
+                                    should_record_recovery_cooldown = True
+                        except asyncio.CancelledError:
+                            outer = asyncio.current_task()
+                            outer_cancelling = (
+                                outer is not None and outer.cancelling() > 0
+                            )
+                            stop_watcher.cancel()
+                            claim.mark_cancelled()
+                            lock.notify_waiters()
+                            if (
+                                not job_aborted.is_set()
+                                or outer_cancelling
+                                or not handler_task.done()
+                            ):
+                                handler_task.cancel()
+                                gather_task = asyncio.ensure_future(
+                                    asyncio.gather(
+                                        handler_task, return_exceptions=True
+                                    )
+                                )
+                                try:
+                                    await asyncio.shield(gather_task)
+                                except asyncio.CancelledError:
+                                    outer_cancelling = True
+                            await _drain_job_write_stages(claim)
+                            try:
+                                await stop_heartbeat()
+                            except asyncio.CancelledError:
+                                outer_cancelling = True
+                            reset_profile_ready(profile_id)
+                            outer_cancelling = await _cleanup_aborted_claim(
+                                outer_cancelling
+                            )
+                            if not job_aborted.is_set() or outer_cancelling:
+                                raise
+                        except ProfileDeletedError:
+                            stop_watcher.cancel()
+                            claim.mark_cancelled()
+                            lock.notify_waiters()
+                            await _drain_job_write_stages(claim)
+                            raise
+                        except RestoreEpochError:
+                            stop_watcher.cancel()
+                            claim.mark_cancelled()
+                            lock.notify_waiters()
+                            await _drain_job_write_stages(claim)
+                            reset_profile_ready(profile_id)
+                        except JobClaimError:
+                            outer = asyncio.current_task()
+                            outer_cancelling = (
+                                outer is not None and outer.cancelling() > 0
+                            )
+                            stop_watcher.cancel()
+                            claim.mark_cancelled()
+                            lock.notify_waiters()
+                            await _drain_job_write_stages(claim)
+                            try:
+                                await stop_heartbeat()
+                            except asyncio.CancelledError:
+                                outer_cancelling = True
+                            reset_profile_ready(profile_id)
+                            outer_cancelling = await _cleanup_aborted_claim(
+                                outer_cancelling
+                            )
+                            if outer_cancelling:
+                                raise asyncio.CancelledError
+                        except Exception as exc:
+                            stop_watcher.cancel()
+                            claim.mark_closed()
+                            await _drain_job_write_stages(claim)
+                            if lease_lost.is_set() or claim.lease_lost.is_set():
+                                reset_profile_ready(profile_id)
+                            else:
+                                if job_aborted.is_set():
+                                    reset_profile_ready(profile_id)
+                                try:
+                                    await asyncio.to_thread(
+                                        _fail_claimed_job,
                                         profile_id,
                                         job["id"],
                                         lease_token,
                                         epoch,
-                                        result,
+                                        safe_error_message(exc, limit=2000),
                                     )
-                                    if job_aborted.is_set():
-                                        reset_profile_ready(profile_id)
-                                    elif completed and not bool(
-                                        job.get("_manual_recovery")
-                                    ):
-                                        should_record_recovery_cooldown = True
-                            except asyncio.CancelledError:
-                                outer = asyncio.current_task()
-                                outer_cancelling = (
-                                    outer is not None and outer.cancelling() > 0
-                                )
-                                stop_watcher.cancel()
-                                claim.mark_cancelled()
-                                lock.notify_waiters()
-                                if (
-                                    not job_aborted.is_set()
-                                    or outer_cancelling
-                                    or not handler_task.done()
-                                ):
-                                    handler_task.cancel()
-                                    gather_task = asyncio.ensure_future(
-                                        asyncio.gather(
-                                            handler_task, return_exceptions=True
-                                        )
-                                    )
-                                    try:
-                                        await asyncio.shield(gather_task)
-                                    except asyncio.CancelledError:
-                                        outer_cancelling = True
-                                await _drain_job_write_stages(claim)
-                                try:
-                                    await stop_heartbeat()
-                                except asyncio.CancelledError:
-                                    outer_cancelling = True
-                                reset_profile_ready(profile_id)
-                                outer_cancelling = await _cleanup_aborted_claim(
-                                    outer_cancelling
-                                )
-                                if not job_aborted.is_set() or outer_cancelling:
+                                except ProfileDeletedError:
                                     raise
-                            except ProfileDeletedError:
-                                stop_watcher.cancel()
-                                claim.mark_cancelled()
-                                lock.notify_waiters()
-                                await _drain_job_write_stages(claim)
-                                raise
-                            except RestoreEpochError:
-                                stop_watcher.cancel()
-                                claim.mark_cancelled()
-                                lock.notify_waiters()
-                                await _drain_job_write_stages(claim)
-                                reset_profile_ready(profile_id)
-                            except JobClaimError:
-                                outer = asyncio.current_task()
-                                outer_cancelling = (
-                                    outer is not None and outer.cancelling() > 0
-                                )
-                                stop_watcher.cancel()
-                                claim.mark_cancelled()
-                                lock.notify_waiters()
-                                await _drain_job_write_stages(claim)
-                                try:
-                                    await stop_heartbeat()
-                                except asyncio.CancelledError:
-                                    outer_cancelling = True
-                                reset_profile_ready(profile_id)
-                                outer_cancelling = await _cleanup_aborted_claim(
-                                    outer_cancelling
-                                )
-                                if outer_cancelling:
-                                    raise asyncio.CancelledError
-                            except Exception as exc:
-                                stop_watcher.cancel()
-                                claim.mark_closed()
-                                await _drain_job_write_stages(claim)
-                                if lease_lost.is_set() or claim.lease_lost.is_set():
+                                except RestoreEpochError:
                                     reset_profile_ready(profile_id)
-                                else:
-                                    if job_aborted.is_set():
-                                        reset_profile_ready(profile_id)
-                                    try:
-                                        await asyncio.to_thread(
-                                            _fail_claimed_job,
-                                            profile_id,
-                                            job["id"],
-                                            lease_token,
-                                            epoch,
-                                            safe_error_message(exc, limit=2000),
-                                        )
-                                    except ProfileDeletedError:
-                                        raise
-                                    except RestoreEpochError:
-                                        reset_profile_ready(profile_id)
-                            finally:
-                                claim.mark_closed()
-                                lock.notify_waiters()
-                                try:
-                                    await _drain_job_write_stages(claim)
-                                except asyncio.CancelledError:
-                                    pass
-                                if (
-                                    should_record_recovery_cooldown
-                                    and job["kind"] == "candidate_quality_recovery"
-                                ):
-                                    last_quality_recovery_at[profile_id] = time.monotonic()
-                                stop_watcher.cancel()
-                                heartbeat_stop.set()
-                                outer = asyncio.current_task()
-                                if not (outer is not None and outer.cancelling() > 0):
-                                    await asyncio.gather(
-                                        stop_watcher, return_exceptions=True
-                                    )
-                                await stop_heartbeat()
-                    finally:
-                        _ACTIVE_JOB_CONTEXT.reset(job_token)
-            except ProfileDeletedError:
-                reset_profile_ready(profile_id)
-                seen_restore_generations.pop(profile_id, None)
-                fenced_profiles.discard(profile_id)
-                profile_retry_after.pop(profile_id, None)
-                last_quality_recovery_at.pop(profile_id, None)
-            except RestoreEpochError:
-                reset_profile_ready(profile_id)
-            except Exception:
-                reset_profile_ready(profile_id)
-                try:
-                    has_journal = await asyncio.to_thread(
-                        has_restore_journal, profile_id
+                        finally:
+                            claim.mark_closed()
+                            lock.notify_waiters()
+                            try:
+                                await _drain_job_write_stages(claim)
+                            except asyncio.CancelledError:
+                                pass
+                            if (
+                                should_record_recovery_cooldown
+                                and job["kind"] == "candidate_quality_recovery"
+                            ):
+                                last_quality_recovery_at[profile_id] = time.monotonic()
+                            stop_watcher.cancel()
+                            heartbeat_stop.set()
+                            outer = asyncio.current_task()
+                            if not (outer is not None and outer.cancelling() > 0):
+                                await asyncio.gather(
+                                    stop_watcher, return_exceptions=True
+                                )
+                            await stop_heartbeat()
+                finally:
+                    _ACTIVE_JOB_CONTEXT.reset(job_token)
+        except Exception as exc:
+            await handle_profile_error(profile_id, exc, time.monotonic())
+
+    def reap_finished_tasks() -> bool:
+        reaped = False
+        for pid in [key for key, task in active_tasks.items() if task.done()]:
+            task = active_tasks.pop(pid)
+            reaped = True
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    LOGGER.exception(
+                        "Unhandled exception in worker task for profile %s",
+                        pid,
+                        exc_info=exc,
                     )
+        return reaped
+
+    stop_waiter: asyncio.Task | None = None
+    try:
+        while not stop.is_set():
+            reap_finished_tasks()
+            worked = False
+            if len(active_tasks) < max_slots:
+                try:
+                    active_profiles = await asyncio.to_thread(profile_ids)
                 except Exception:
-                    has_journal = False
-                if has_journal:
-                    fenced_profiles.add(profile_id)
-                profile_retry_after[profile_id] = current + PROFILE_RETRY_SECONDS
-                LOGGER.exception("Worker skipped unavailable profile %s", profile_id)
-        if not worked:
-            try: await asyncio.wait_for(stop.wait(), timeout=.5)
-            except TimeoutError: pass
+                    LOGGER.exception("Worker could not enumerate active profiles")
+                    active_profiles = []
+                for profile_id in active_profiles:
+                    if stop.is_set() or len(active_tasks) >= max_slots:
+                        break
+                    if profile_id in active_tasks:
+                        continue
+                    current = time.monotonic()
+                    try:
+                        with profile_scope(profile_id):
+                            lock = database_lock()
+                            if lock.is_deleted:
+                                raise ProfileDeletedError("Profile has been deleted")
+                            if lock.is_locked():
+                                continue
+                            generation = profile_restore_generation()
+                            if seen_restore_generations.get(profile_id, 0) != generation:
+                                seen_restore_generations[profile_id] = generation
+                                reset_profile_ready(profile_id)
+                                profile_retry_after.pop(profile_id, None)
+                                fenced_profiles.discard(profile_id)
+                        if current < profile_retry_after.get(profile_id, 0):
+                            if profile_id in fenced_profiles:
+                                has_journal = await asyncio.to_thread(
+                                    has_restore_journal, profile_id
+                                )
+                                if not has_journal:
+                                    profile_retry_after.pop(profile_id, None)
+                                    fenced_profiles.discard(profile_id)
+                                else:
+                                    continue
+                            else:
+                                continue
+                        status, job, lease_token, epoch = await claim_profile_job_isolated(
+                            profile_id, current
+                        )
+                        if status != "claimed":
+                            continue
+                        worked = True
+                        assert (
+                            job is not None
+                            and lease_token is not None
+                            and epoch is not None
+                        )
+                        active_tasks[profile_id] = asyncio.create_task(
+                            run_claimed_profile_job(
+                                profile_id, job, lease_token, epoch
+                            )
+                        )
+                    except Exception as exc:
+                        await handle_profile_error(profile_id, exc, current)
+
+            reaped_now = reap_finished_tasks()
+            if stop.is_set():
+                break
+            if reaped_now:
+                continue
+            if not active_tasks:
+                if not worked:
+                    try:
+                        await asyncio.wait_for(stop.wait(), timeout=0.5)
+                    except TimeoutError:
+                        pass
+                continue
+            if worked and len(active_tasks) < max_slots:
+                await asyncio.sleep(0)
+                continue
+            if stop_waiter is None or stop_waiter.done():
+                stop_waiter = asyncio.create_task(stop.wait())
+            wait_targets = [*active_tasks.values(), stop_waiter]
+            timeout = None if len(active_tasks) >= max_slots else 0.5
+            await asyncio.wait(
+                wait_targets,
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            reap_finished_tasks()
+
+        if active_tasks:
+            await asyncio.gather(*active_tasks.values(), return_exceptions=True)
+            active_tasks.clear()
+    except asyncio.CancelledError:
+        for task in active_tasks.values():
+            if not task.done():
+                task.cancel()
+        if active_tasks:
+            await asyncio.gather(*active_tasks.values(), return_exceptions=True)
+            active_tasks.clear()
+        raise
+    finally:
+        if stop_waiter is not None and not stop_waiter.done():
+            stop_waiter.cancel()
+            await asyncio.gather(stop_waiter, return_exceptions=True)
 
 
 def _heartbeat(

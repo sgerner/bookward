@@ -2092,19 +2092,43 @@ async def handle_job(kind: str):
                                 "error": message,
                             }
 
-                tasks = [
-                    asyncio.create_task(_scan_synced_source(index, source))
-                    for index, source in enumerate(sources)
-                ]
+                window_size = max(1, int(sync_batch.concurrency))
+                results: list[tuple[Any, int, dict[str, Any] | None] | None] = [
+                    None
+                ] * len(sources)
+                in_flight: dict[asyncio.Task, int] = {}
+                next_index = 0
+
+                def _fill_sync_window() -> None:
+                    nonlocal next_index
+                    while next_index < len(sources) and len(in_flight) < window_size:
+                        task = asyncio.create_task(
+                            _scan_synced_source(next_index, sources[next_index])
+                        )
+                        in_flight[task] = next_index
+                        next_index += 1
+
                 try:
-                    results = await asyncio.gather(*tasks)
+                    _fill_sync_window()
+                    while in_flight:
+                        done, _ = await asyncio.wait(
+                            in_flight.keys(), return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for task in done:
+                            idx = in_flight[task]
+                            results[idx] = task.result()
+                            del in_flight[task]
+                        _fill_sync_window()
                 except BaseException:
-                    for task in tasks:
+                    for task in in_flight:
                         if not task.done():
                             task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    if in_flight:
+                        await asyncio.gather(*in_flight, return_exceptions=True)
                     raise
-            for source_id, collected, error in results:
+            for item_result in results:
+                assert item_result is not None
+                source_id, collected, error = item_result
                 total += collected
                 if error is not None:
                     errors.append(error)

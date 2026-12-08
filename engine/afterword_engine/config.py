@@ -100,6 +100,7 @@ class Settings(BaseSettings):
     oidc_jwks_refresh_cooldown_seconds: float = 10.0
     source_max_items: int = 250
     source_sync_interval_hours: int = 24
+    worker_max_concurrent_profiles: int = 4
     enable_background_loops: bool = True
     # Contact address included in identified Open Library requests.  The
     # provider remains usable without one, but Open Library asks applications

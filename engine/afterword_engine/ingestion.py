@@ -3429,6 +3429,21 @@ def import_goodreads_csv(content: bytes, *, connection=None):
     return int(import_csv(content, connection=connection)["imported"])
 
 SOURCE_SYNC_CONCURRENCY = 8
+SOURCE_ENRICHMENT_CONCURRENCY = 2
+_SOURCE_ENRICHMENT_SEMAPHORES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
+] = weakref.WeakKeyDictionary()
+
+
+def _source_enrichment_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    limit = max(1, int(SOURCE_ENRICHMENT_CONCURRENCY))
+    cached = _SOURCE_ENRICHMENT_SEMAPHORES.get(loop)
+    if cached is None or cached[0] != limit:
+        semaphore = asyncio.Semaphore(limit)
+        _SOURCE_ENRICHMENT_SEMAPHORES[loop] = (limit, semaphore)
+        return semaphore
+    return cached[1]
 
 
 class _SourceSyncSlot(NamedTuple):
@@ -3469,10 +3484,13 @@ class _SourceSyncBatch:
         client: httpx.AsyncClient | None,
         fetch_semaphore: asyncio.Semaphore,
         commit_gates: list[asyncio.Event],
+        *,
+        concurrency: int = SOURCE_SYNC_CONCURRENCY,
     ) -> None:
         self.client = client
         self.fetch_semaphore = fetch_semaphore
         self._commit_gates = commit_gates
+        self.concurrency = max(1, int(concurrency))
 
     @asynccontextmanager
     async def source_slot(self, index: int):
@@ -3480,32 +3498,45 @@ class _SourceSyncBatch:
             raise RuntimeError("Source sync batch has no active HTTP client")
         commit_gate = self._commit_gates[index]
         next_gate = self._commit_gates[index + 1]
-        slot = _SourceSyncSlot(
-            client=self.client,
-            fetch_semaphore=self.fetch_semaphore,
-            commit_gate=commit_gate,
+        window_gate = (
+            self._commit_gates[index - self.concurrency + 1]
+            if index >= self.concurrency
+            else None
         )
-        token = _ACTIVE_SOURCE_SYNC_SLOT.set(slot)
         try:
-            yield commit_gate
+            if window_gate is not None:
+                await window_gate.wait()
+            async with self.fetch_semaphore:
+                slot = _SourceSyncSlot(
+                    client=self.client,
+                    fetch_semaphore=self.fetch_semaphore,
+                    commit_gate=commit_gate,
+                )
+                token = _ACTIVE_SOURCE_SYNC_SLOT.set(slot)
+                try:
+                    yield commit_gate
+                finally:
+                    _ACTIVE_SOURCE_SYNC_SLOT.reset(token)
         finally:
-            _ACTIVE_SOURCE_SYNC_SLOT.reset(token)
             next_gate.set()
 
 
 @asynccontextmanager
 async def source_sync_context(
-    source_count: int, *, concurrency: int = SOURCE_SYNC_CONCURRENCY
+    source_count: int, *, concurrency: int | None = None
 ):
-    max_in_flight = max(1, int(concurrency))
+    resolved_concurrency = (
+        SOURCE_SYNC_CONCURRENCY if concurrency is None else concurrency
+    )
+    max_in_flight = max(1, int(resolved_concurrency))
     semaphore = asyncio.Semaphore(max_in_flight)
     gates = [asyncio.Event() for _ in range(max(0, int(source_count)) + 1)]
     gates[0].set()
     if source_count <= 0:
-        yield _SourceSyncBatch(None, semaphore, gates)
+        yield _SourceSyncBatch(None, semaphore, gates, concurrency=max_in_flight)
         return
     async with _source_client() as client:
-        yield _SourceSyncBatch(client, semaphore, gates)
+        yield _SourceSyncBatch(client, semaphore, gates, concurrency=max_in_flight)
 
 
 @asynccontextmanager
@@ -3524,12 +3555,11 @@ async def _source_sync_fetch_scope():
     if slot is None:
         yield
         return
-    async with slot.fetch_semaphore:
-        token = _ACTIVE_SOURCE_CLIENT.set(slot.client)
-        try:
-            yield
-        finally:
-            _ACTIVE_SOURCE_CLIENT.reset(token)
+    token = _ACTIVE_SOURCE_CLIENT.set(slot.client)
+    try:
+        yield
+    finally:
+        _ACTIVE_SOURCE_CLIENT.reset(token)
 
 
 async def _wait_for_source_commit_gate() -> None:
@@ -10935,7 +10965,6 @@ async def scan_source(source):
     # A prior scan or quality pass may already know identifiers and catalog
     # fields that the current feed omits. Hydrate stored metadata first and
     # skip recently checked items so warm scans do not repeat sparse lookups.
-    await _wait_for_source_commit_gate()
     scan_started_at = datetime.now(UTC)
     possible_keys = list(
         dict.fromkeys(
@@ -11132,13 +11161,17 @@ async def scan_source(source):
     )[:max_enrichment_items]
     enriched_by_id = {}
     persisted_enrichment_ids = set()
+    chunks_to_persist: list[tuple[list[dict], str]] = []
+    defer_chunk_persistence = _ACTIVE_SOURCE_SYNC_SLOT.get() is not None
+    enrichment_semaphore = _source_enrichment_semaphore()
     for start in range(0, len(enrichment_pool), batch_size):
         batch = enrichment_pool[start : start + batch_size]
-        publisher_batch = await enrich_penguin_random_house_items(batch)
-        enriched_batch = await _call_enrich_book_metadata(
-            _clean_parsed_subjects(publisher_batch),
-            feed_url=scan_feed_url,
-        )
+        async with enrichment_semaphore:
+            publisher_batch = await enrich_penguin_random_house_items(batch)
+            enriched_batch = await _call_enrich_book_metadata(
+                _clean_parsed_subjects(publisher_batch),
+                feed_url=scan_feed_url,
+            )
         cleaned_chunk = _clean_parsed_subjects(enriched_batch)
         for source_item, enriched_item in zip(batch, cleaned_chunk):
             enrichment_id = enriched_item.get(
@@ -11156,12 +11189,15 @@ async def scan_source(source):
                 {k: v for k, v in item.items() if k != "_scan_enrichment_id"}
                 for item in chunk_accepted
             ]
-            await asyncio.to_thread(
-                _persist_scanned_candidate_chunk,
-                source,
-                chunk_to_persist,
-                chunk_checked_at,
-            )
+            if defer_chunk_persistence:
+                chunks_to_persist.append((chunk_to_persist, chunk_checked_at))
+            else:
+                await asyncio.to_thread(
+                    _persist_scanned_candidate_chunk,
+                    source,
+                    chunk_to_persist,
+                    chunk_checked_at,
+                )
 
     merged_items = [
         enriched_by_id.get(item.get("_scan_enrichment_id"), item)
@@ -11184,6 +11220,14 @@ async def scan_source(source):
         configured_filters,
         allow_untagged=True,
     )
+    await _wait_for_source_commit_gate()
+    for chunk_to_persist, chunk_checked_at in chunks_to_persist:
+        await asyncio.to_thread(
+            _persist_scanned_candidate_chunk,
+            source,
+            chunk_to_persist,
+            chunk_checked_at,
+        )
     finalize_params = inspect.signature(_finalize_scanned_source_items).parameters
     accepts_resolved_url = "resolved_url" in finalize_params or any(
         param.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}
