@@ -1949,7 +1949,13 @@ export const actions: Actions = {
           "/api/sources/preview",
           {
             method: "POST",
-            body: JSON.stringify({ url: url.data, filters }),
+            body: JSON.stringify({
+              url: url.data,
+              filters,
+              ...(current.lifecycle === "one_time"
+                ? { lifecycle: current.lifecycle }
+                : {}),
+            }),
           },
         );
         const untaggedCount =

@@ -2804,6 +2804,112 @@ describe("page actions", () => {
     expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 
+  it("forwards one_time lifecycle to source preview when editing a one-time source URL", async () => {
+    const sourcesPayload = [
+      {
+        id: 14,
+        name: "Spring Reading List",
+        url: "https://books.example/spring-2026",
+        enabled: 1,
+        kind: "web",
+        is_default: 0,
+        is_custom: true,
+        lifecycle: "one_time",
+        filters: { include_genres: ["Fantasy"], exclude_genres: [] },
+        last_status: "ok:2",
+        last_scanned_at: "2026-03-01T00:00:00Z",
+      },
+      {
+        id: 15,
+        name: "Site Main Feed",
+        url: "https://books.example/feed.xml",
+        enabled: 1,
+        kind: "web",
+        is_default: 0,
+        is_custom: true,
+        lifecycle: "permanent",
+        filters: { include_genres: [], exclude_genres: [] },
+        last_status: "ok:5",
+        last_scanned_at: "2026-03-01T00:00:00Z",
+      },
+    ];
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(sourcesPayload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 2,
+            url: "https://books.example/summer-2026",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 14,
+            name: "Summer Reading List",
+            url: "https://books.example/summer-2026",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const body = new FormData();
+    body.set("id", "14");
+    body.set("label", "Summer Reading List");
+    body.set("url", "https://books.example/summer-2026");
+    const result = await actions.editSource!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message:
+        "Source updated; a fresh scan is queued (2 books detected). Earlier books stay attributed to this source.",
+      delta: {
+        sourceUpsert: {
+          id: 14,
+          name: "Summer Reading List",
+          label: "Summer Reading List",
+          url: "https://books.example/summer-2026",
+          enabled: 1,
+          kind: "web",
+          is_default: 0,
+          is_custom: true,
+          lifecycle: "one_time",
+          filters: { include_genres: ["Fantasy"], exclude_genres: [] },
+          last_status: "ok:2",
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "http://127.0.0.1:8000/api/sources/preview",
+    );
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body)),
+    ).toEqual({
+      url: "https://books.example/summer-2026",
+      filters: { include_genres: ["Fantasy"], exclude_genres: [] },
+      lifecycle: "one_time",
+    });
+    expect(fetchMock.mock.calls[2][0]).toBe("http://127.0.0.1:8000/api/sources/14");
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[2][1] as RequestInit).body)),
+    ).toEqual({
+      name: "Summer Reading List",
+      url: "https://books.example/summer-2026",
+    });
+  });
+
   it("preserves user input when custom source validation, conflict, or preview fails", async () => {
     const invalidBody = new FormData();
     invalidBody.set("id", "14");
