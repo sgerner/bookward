@@ -593,6 +593,7 @@ def resolve_eligible_candidate_sources(
     candidates,
     *,
     con=None,
+    source_id: int | None = None,
 ) -> dict[int, dict]:
     """Return the highest-priority enabled source whose filters accept each candidate.
 
@@ -619,6 +620,14 @@ def resolve_eligible_candidate_sources(
     enabled_expr = "s.enabled" if "enabled" in source_cols else "1"
     filters_expr = "s.filters" if "filters" in source_cols else "'{}'"
     url_expr = "s.url" if "url" in source_cols else "''"
+    source_filter_sql = " AND s.id = ?" if source_id is not None else ""
+    source_filter_params = (int(source_id),) if source_id is not None else ()
+
+    cs_absence_guard = (
+        "AND NOT EXISTS (SELECT 1 FROM candidate_sources cs2 WHERE cs2.candidate_id = c.id AND cs2.source_id = c.source_id)"
+        if source_id is not None
+        else "AND NOT EXISTS (SELECT 1 FROM candidate_sources cs2 WHERE cs2.candidate_id = c.id)"
+    )
 
     def _query_batch(batch_ids: list[int]) -> list[dict]:
         placeholders = ",".join("?" for _ in batch_ids)
@@ -630,20 +639,25 @@ def resolve_eligible_candidate_sources(
                 f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
                 "FROM candidate_sources cs "
                 "JOIN sources s ON s.id = cs.source_id "
-                f"WHERE cs.candidate_id IN ({placeholders}) AND {enabled_expr} = 1 "
+                f"WHERE cs.candidate_id IN ({placeholders}) AND {enabled_expr} = 1{source_filter_sql} "
                 "UNION "
                 f"SELECT c.id AS candidate_id, s.id, s.name, {url_expr} AS url, "
                 f"c.source_url AS candidate_source_url, {weight_expr} AS weight, "
                 f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
                 "FROM candidates c "
                 "JOIN sources s ON s.id = c.source_id "
-                f"WHERE c.id IN ({placeholders}) AND {enabled_expr} = 1 "
-                "AND NOT EXISTS (SELECT 1 FROM candidate_sources cs2 WHERE cs2.candidate_id = c.id)"
+                f"WHERE c.id IN ({placeholders}) AND {enabled_expr} = 1{source_filter_sql} "
+                f"{cs_absence_guard}"
                 ") ORDER BY candidate_id ASC, "
                 "CASE WHEN kind != 'association' THEN 1 ELSE 0 END DESC, "
                 "weight DESC, id ASC"
             )
-            params = (*batch_ids, *batch_ids)
+            params = (
+                *batch_ids,
+                *source_filter_params,
+                *batch_ids,
+                *source_filter_params,
+            )
             if con is not None:
                 return [dict(row_item) for row_item in con.execute(union_sql, params).fetchall()]
             return rows(union_sql, params)
@@ -653,14 +667,15 @@ def resolve_eligible_candidate_sources(
             f"{kind_expr} AS kind, {enabled_expr} AS enabled, {filters_expr} AS filters "
             "FROM candidates c "
             "JOIN sources s ON s.id = c.source_id "
-            f"WHERE c.id IN ({placeholders}) AND {enabled_expr} = 1 "
+            f"WHERE c.id IN ({placeholders}) AND {enabled_expr} = 1{source_filter_sql} "
             "ORDER BY c.id ASC, "
             f"CASE WHEN {kind_expr} != 'association' THEN 1 ELSE 0 END DESC, "
             f"{weight_expr} DESC, s.id ASC"
         )
+        fallback_params = (*batch_ids, *source_filter_params)
         if con is not None:
-            return [dict(row_item) for row_item in con.execute(fallback_sql, batch_ids).fetchall()]
-        return rows(fallback_sql, batch_ids)
+            return [dict(row_item) for row_item in con.execute(fallback_sql, fallback_params).fetchall()]
+        return rows(fallback_sql, fallback_params)
 
     sources_by_candidate: dict[int, list[dict]] = {}
     for start in range(0, len(candidate_ids), 400):

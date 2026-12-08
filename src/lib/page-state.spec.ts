@@ -63,6 +63,7 @@ describe("URL view state helpers", () => {
       view: "discover",
       decisionFilter: "all",
       digestMode: false,
+      discoverSourceId: null,
     });
 
     expect(
@@ -73,6 +74,7 @@ describe("URL view state helpers", () => {
       view: "decisions",
       decisionFilter: "read",
       digestMode: false,
+      discoverSourceId: null,
     });
 
     expect(
@@ -83,6 +85,7 @@ describe("URL view state helpers", () => {
       view: "decisions",
       decisionFilter: "maybe_later",
       digestMode: false,
+      discoverSourceId: null,
     });
 
     expect(
@@ -93,6 +96,7 @@ describe("URL view state helpers", () => {
       view: "discover",
       decisionFilter: "all",
       digestMode: true,
+      discoverSourceId: null,
     });
   });
 
@@ -104,11 +108,13 @@ describe("URL view state helpers", () => {
       view: "discover",
       decisionFilter: "all",
       digestMode: false,
+      discoverSourceId: null,
     });
     expect(readUrlViewState(staleUrl, true)).toEqual({
       view: "discover",
       decisionFilter: "all",
       digestMode: true,
+      discoverSourceId: null,
     });
   });
 
@@ -148,6 +154,7 @@ describe("URL view state helpers", () => {
       view: "discover",
       decisionFilter: "all",
       digestMode: true,
+      discoverSourceId: null,
     });
 
     const emptyPeriodUrl = new URL(
@@ -157,6 +164,7 @@ describe("URL view state helpers", () => {
       view: "discover",
       decisionFilter: "all",
       digestMode: false,
+      discoverSourceId: null,
     });
   });
 
@@ -311,6 +319,7 @@ describe("URL view state helpers", () => {
         view: expected.view,
         decisionFilter: expected.filter,
         digestMode: false,
+        discoverSourceId: null,
       });
     }
     expect(pushCount).toBe(8);
@@ -328,6 +337,7 @@ describe("URL view state helpers", () => {
         view: expected.view,
         decisionFilter: expected.filter,
         digestMode: false,
+        discoverSourceId: null,
       });
     }
     expect(popCount).toBe(16);
@@ -366,6 +376,7 @@ describe("URL view state helpers", () => {
       view: "discover",
       decisionFilter: "all",
       digestMode: true,
+      discoverSourceId: null,
     });
 
     controller.go("saved");
@@ -378,12 +389,14 @@ describe("URL view state helpers", () => {
       view: "saved",
       decisionFilter: "all",
       digestMode: true,
+      discoverSourceId: null,
     });
     // Browser refresh on Shortlist preserves active digest review state.
     expect(readUrlViewState(historyStack[historyIndex], true)).toEqual({
       view: "saved",
       decisionFilter: "all",
       digestMode: true,
+      discoverSourceId: null,
     });
 
     controller.go("decisions");
@@ -395,6 +408,7 @@ describe("URL view state helpers", () => {
       view: "decisions",
       decisionFilter: "maybe_later",
       digestMode: true,
+      discoverSourceId: null,
     });
 
     controller.go("settings");
@@ -418,6 +432,7 @@ describe("URL view state helpers", () => {
       view: "discover",
       decisionFilter: "all",
       digestMode: false,
+      discoverSourceId: null,
     });
 
     // Browser Back restores digestMode from ?view=discover&digest=1&digest_period=2026-W40.
@@ -427,6 +442,7 @@ describe("URL view state helpers", () => {
       view: "discover",
       decisionFilter: "all",
       digestMode: true,
+      discoverSourceId: null,
     });
   });
 
@@ -880,6 +896,7 @@ describe("batched reading-history score buffering and sorting", () => {
       view: "discover",
       decisionFilter: "all",
       digestMode: false,
+      discoverSourceId: null,
     });
     expect(currentUrl.pathname + currentUrl.search).toBe("/");
     expect(resetCalls).toBe(1);
@@ -896,6 +913,82 @@ describe("batched reading-history score buffering and sorting", () => {
     expect(discoverSearch).toBe("");
     expect(discoverGenre).toBe("");
     expect(discoverVisibleCount).toBe(8);
+  });
+
+  it("parses, serializes, and navigates Discover source deep links (?source=<id>)", () => {
+    expect(readUrlViewState(new URL("http://bookward.test/?source=14"))).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: 14,
+    });
+
+    // Non-positive, non-numeric, or non-discover source params are ignored.
+    for (const raw of [
+      "http://bookward.test/?source=0",
+      "http://bookward.test/?source=-3",
+      "http://bookward.test/?source=abc",
+      "http://bookward.test/?view=sources&source=14",
+      "http://bookward.test/?view=discover&digest=1&source=14",
+    ]) {
+      expect(readUrlViewState(new URL(raw)).discoverSourceId).toBeNull();
+    }
+
+    const scopedUrl = buildViewUrl(new URL("http://bookward.test/?view=sources"), {
+      view: "discover",
+      discoverSourceId: 14,
+    });
+    expect(scopedUrl.pathname + scopedUrl.search).toBe("/?source=14");
+
+    const clearedUrl = buildViewUrl(scopedUrl, {
+      view: "discover",
+      discoverSourceId: null,
+    });
+    expect(clearedUrl.pathname + clearedUrl.search).toBe("/");
+
+    // buildRecommendationsSearchParams forwards positive sourceId and omits null/invalid values.
+    const paramsWithSource = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 8,
+      offset: 0,
+      sourceId: 14,
+    });
+    expect(paramsWithSource.get("source_id")).toBe("14");
+    const paramsWithoutSource = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 8,
+      offset: 0,
+      sourceId: null,
+    });
+    expect(paramsWithoutSource.get("source_id")).toBeNull();
+
+    // selectDiscoverSource navigates from Sources to /?source=<id> and clears back to /.
+    let currentUrl = new URL("http://bookward.test/?view=sources");
+    let state: UrlViewState = readUrlViewState(currentUrl);
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => currentUrl,
+      pushUrl: (nextUrl) => {
+        currentUrl = nextUrl;
+      },
+    });
+
+    controller.selectDiscoverSource(14);
+    expect(currentUrl.pathname + currentUrl.search).toBe("/?source=14");
+    expect(state).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: 14,
+    });
+
+    controller.selectDiscoverSource(null);
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverSourceId).toBeNull();
   });
 });
 

@@ -1825,3 +1825,132 @@ def test_coverless_higher_weight_scan_preserves_enabled_publisher_cover_and_batc
     sample_bulk = next(item for item in served_bulk if item["id"] == bulk_ids[-1])
     assert sample_bulk["source_url"] == "https://heavy-digest.example/picks/batch-419"
     assert sample_bulk["cover_url"] == publisher_cover
+
+
+def test_recommendations_api_source_id_filter_and_pagination(database):
+    from fastapi.testclient import TestClient
+
+    from auth_helpers import authenticated_headers
+    from afterword_engine import profiles
+    from afterword_engine.main import app
+
+    headers = authenticated_headers()
+    api_token = profiles.create_profile_api_token("legacy", "source-filter-test")["token"]
+
+    with transaction() as con:
+        source_a = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES('Source Alpha','https://alpha.example/feed',1,2.0) RETURNING id"
+        ).fetchone()[0]
+        source_b = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES('Source Beta','https://beta.example/feed',1,1.0) RETURNING id"
+        ).fetchone()[0]
+        source_disabled = con.execute(
+            "INSERT INTO sources(name,url,enabled,weight) VALUES('Source Paused','https://paused.example/feed',0,1.0) RETURNING id"
+        ).fetchone()[0]
+
+        # Book 1: primary source_a only (remove auto-created candidate_sources row to verify candidates.source_id fallback)
+        book_a_only = con.execute(
+            "INSERT INTO candidates(title,author,description,source_url,source_id,genres,status,score,normalized_key) "
+            "VALUES('Alpha Only','Author A','Desc A','https://alpha.example/a',?,'[\"Fantasy\"]','recommended',95.0,'alpha only author a') RETURNING id",
+            (source_a,),
+        ).fetchone()[0]
+        con.execute(
+            "DELETE FROM candidate_sources WHERE candidate_id=?",
+            (book_a_only,),
+        )
+        # Book 2: shared across source_a (higher weight, primary) and source_b (via candidate_sources)
+        book_shared = con.execute(
+            "INSERT INTO candidates(title,author,description,source_url,source_id,genres,status,score,normalized_key) "
+            "VALUES('Shared Novel','Author S','Desc S','https://alpha.example/shared',?,'[\"Fantasy\"]','recommended',90.0,'shared novel author s') RETURNING id",
+            (source_a,),
+        ).fetchone()[0]
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+            (book_shared, source_a, "https://alpha.example/shared"),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+            (book_shared, source_b, "https://beta.example/shared"),
+        )
+        # Book 3: source_b only
+        book_b_only = con.execute(
+            "INSERT INTO candidates(title,author,description,source_url,source_id,genres,status,score,normalized_key) "
+            "VALUES('Beta Only','Author B','Desc B','https://beta.example/b',?,'[\"Science Fiction\"]','recommended',85.0,'beta only author b') RETURNING id",
+            (source_b,),
+        ).fetchone()[0]
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+            (book_b_only, source_b, "https://beta.example/b"),
+        )
+        # Book 4: disabled source only
+        book_disabled = con.execute(
+            "INSERT INTO candidates(title,author,description,source_url,source_id,genres,status,score,normalized_key) "
+            "VALUES('Paused Only','Author P','Desc P','https://paused.example/p',?,'[\"Fantasy\"]','recommended',80.0,'paused only author p') RETURNING id",
+            (source_disabled,),
+        ).fetchone()[0]
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+            (book_disabled, source_disabled, "https://paused.example/p"),
+        )
+
+        for idx, cid in enumerate((book_a_only, book_shared, book_b_only, book_disabled), start=1):
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.95,"
+                "provider='openlibrary',work_id=? WHERE candidate_id=?",
+                (f"/works/OLSRC{idx}W", cid),
+            )
+
+    client = TestClient(app, headers=headers)
+
+    # Filtering by source_b returns both book_shared (via candidate_sources) and book_b_only,
+    # attributed to Source Beta with accurate pagination headers.
+    page1 = client.get(
+        f"/api/recommendations?status=recommended&source_id={source_b}&limit=1&offset=0"
+    )
+    assert page1.status_code == 200
+    assert page1.headers.get("X-Bookward-Has-More") == "true"
+    run_id = page1.headers.get("X-Bookward-Recommendation-Run")
+    assert run_id
+    items1 = page1.json()
+    assert len(items1) == 1
+    assert items1[0]["id"] == book_shared
+    assert items1[0]["source_id"] == source_b
+    assert items1[0]["source_name"] == "Source Beta"
+    assert items1[0]["source_url"] == "https://beta.example/shared"
+
+    page2 = client.get(
+        f"/api/recommendations?status=recommended&source_id={source_b}&limit=1&offset=1&seed_run_id={run_id}"
+    )
+    assert page2.status_code == 200
+    assert page2.headers.get("X-Bookward-Has-More") == "false"
+    items2 = page2.json()
+    assert len(items2) == 1
+    assert items2[0]["id"] == book_b_only
+    assert items2[0]["source_id"] == source_b
+
+    # Filtering by source_a returns book_a_only (via candidates.source_id fallback) and book_shared.
+    alpha_resp = client.get(
+        f"/api/recommendations?status=recommended&source_id={source_a}&limit=10"
+    )
+    assert alpha_resp.status_code == 200
+    assert [item["id"] for item in alpha_resp.json()] == [book_a_only, book_shared]
+
+    # Filtering by a disabled source returns an empty slate.
+    paused_resp = client.get(
+        f"/api/recommendations?status=recommended&source_id={source_disabled}&limit=10"
+    )
+    assert paused_resp.status_code == 200
+    assert paused_resp.json() == []
+    assert paused_resp.headers.get("X-Bookward-Has-More") == "false"
+
+    # Public v1 endpoint also supports source_id and rejects non-positive source_id.
+    v1_client = TestClient(app, headers={"Authorization": f"Bearer {api_token}"})
+    v1_resp = v1_client.get(
+        f"/api/v1/recommendations?status=recommended&source_id={source_b}&limit=10"
+    )
+    assert v1_resp.status_code == 200
+    assert [item["id"] for item in v1_resp.json()] == [book_shared, book_b_only]
+
+    bad_resp = client.get("/api/recommendations?status=recommended&source_id=0")
+    assert bad_resp.status_code == 422
+

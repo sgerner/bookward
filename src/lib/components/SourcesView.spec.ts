@@ -388,5 +388,38 @@ describe("SourcesView OPML export scope & filtered bulk pause/resume controls", 
     expect(multi.body).toContain('name="sourceIds" value="18,17"');
     expect(multi.body).toContain('name="sourceIds" value="19"');
   });
+
+  it("renders Browse in Discover deep links for enabled sources and default demo source, and omits them for paused sources", () => {
+    const { body } = render(SourcesView, {
+      props: {
+        data: createReaderData([sampleSource, pausedWebSource]),
+        sources: [sampleSource, pausedWebSource],
+        profile: { ...baseProfile, default_source_id: 1 },
+        formState: null,
+        activeView: "sources",
+        defaultSourceEnabled: true,
+        activeSourceCount: 2,
+        sourceEnabled: (source) => Boolean(source.enabled),
+        optimisticDefaultToggle: () => ({ commit: () => {}, rollback: () => {} }),
+        optimisticSourceToggle: () => ({ commit: () => {}, rollback: () => {} }),
+        setPending: () => () => {},
+        withPending: () => {},
+        isPending: () => false,
+        announceActionError: () => {},
+        onSourceEditSuccess: () => {},
+        onBrowseSource: () => {},
+        motionDuration: () => 0,
+        motionDelay: () => 0,
+      },
+    });
+
+    expect(body).toContain('href="/?source=17"');
+    expect(body).toContain('data-browse-source="17"');
+    expect(body).toContain('href="/?source=1"');
+    expect(body).toContain('data-browse-source="1"');
+    expect(body).toContain("Browse in Discover");
+    expect(body).not.toContain('href="/?source=19"');
+    expect(body).not.toContain('data-browse-source="19"');
+  });
 });
 
