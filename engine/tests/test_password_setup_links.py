@@ -1,0 +1,297 @@
+import hashlib
+import threading
+import uuid
+from datetime import timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+
+from afterword_engine import database, profiles
+from afterword_engine.config import settings
+from afterword_engine.main import app
+
+
+def _setup_env(tmp_path, monkeypatch):
+    db_path = tmp_path / "afterword.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    profiles.invalidate_auth_caches(clear_all=True)
+    profiles.initialize_auth()
+    return db_path
+
+
+def _admin_headers(client: TestClient):
+    cred = f"AdminPass-{uuid.uuid4().hex}"
+    setup = client.post(
+        "/auth/setup",
+        json={"username": "owner", "display_name": "Owner", "password": cred},
+    )
+    assert setup.status_code == 200, setup.text
+    token = setup.json()["session_token"]
+    return {"x-bookward-session": token}
+
+
+def test_initialize_auth_migrates_existing_db_without_losing_accounts_or_sessions(tmp_path, monkeypatch):
+    db_path = tmp_path / "legacy-auth.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    profiles.invalidate_auth_caches(clear_all=True)
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("owner", f"AdminPass-{uuid.uuid4().hex}")
+    session_token, _ = profiles.create_session(admin["id"])
+
+    # Simulate an older auth database without password_setup_tokens.
+    with profiles.auth_connect() as con:
+        con.execute("DROP TABLE password_setup_tokens")
+        tables = {
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "password_setup_tokens" not in tables
+
+    profiles.initialize_auth()
+
+    with profiles.auth_connect() as con:
+        tables = {
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "password_setup_tokens" in tables
+    assert profiles.account_by_id(admin["id"]) is not None
+    assert profiles.resolve_session(session_token) is not None
+
+
+def test_passwordless_invite_creation_lookup_and_redemption(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    with TestClient(app) as client:
+        headers = _admin_headers(client)
+
+        created = client.post(
+            "/admin/accounts",
+            json={"username": "maya", "display_name": "Maya Reader", "role": "user"},
+            headers=headers,
+        )
+        assert created.status_code == 200, created.text
+        body = created.json()
+        assert body["username"] == "maya"
+        assert body["display_name"] == "Maya Reader"
+        assert body["status"] == "active"
+        setup_link = body["setup_link"]
+        raw_token = setup_link["token"]
+        assert setup_link["purpose"] == "invite"
+        assert setup_link["expires_at"]
+        assert len(raw_token) >= 32
+
+        # Profile database must be initialized.
+        assert database.profile_database_path(body["profile_id"]).exists()
+
+        # Only SHA-256 hash is stored in SQLite, never plaintext token.
+        expected_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        with profiles.auth_connect() as con:
+            row = con.execute(
+                "SELECT token_hash, purpose, used_at, revoked_at FROM password_setup_tokens WHERE account_id=?",
+                (body["id"],),
+            ).fetchone()
+            assert row is not None
+            assert row["token_hash"] == expected_hash
+            assert row["token_hash"] != raw_token
+            assert row["purpose"] == "invite"
+            assert row["used_at"] is None
+            assert row["revoked_at"] is None
+            acct_row = con.execute(
+                "SELECT password_hash, must_change_password FROM accounts WHERE id=?",
+                (body["id"],),
+            ).fetchone()
+            assert acct_row["password_hash"] is None
+            assert acct_row["must_change_password"] == 0
+
+        # Accounts list exposes pending link metadata without leaking token or hash.
+        listed = client.get("/admin/accounts", headers=headers)
+        assert listed.status_code == 200
+        maya = next(a for a in listed.json()["accounts"] if a["id"] == body["id"])
+        assert maya["pending_setup_link"]["purpose"] == "invite"
+        assert maya["pending_setup_link"]["expires_at"] == setup_link["expires_at"]
+        assert raw_token not in listed.text
+        assert expected_hash not in listed.text
+
+        # Public GET validates the token and sets no-store + no-referrer headers.
+        inspected = client.get(f"/auth/setup-link/{raw_token}")
+        assert inspected.status_code == 200, inspected.text
+        assert inspected.headers.get("cache-control") == "no-store"
+        assert inspected.headers.get("referrer-policy") == "no-referrer"
+        assert inspected.json()["valid"] is True
+        assert inspected.json()["username"] == "maya"
+        assert inspected.json()["purpose"] == "invite"
+
+        # Short password rejected (12-1024 char policy).
+        too_short = client.post(f"/auth/setup-link/{raw_token}", json={"password": "short"})
+        assert too_short.status_code == 422
+
+        # Valid redemption sets password, consumes token, clears must_change_password, opens session.
+        new_cred = f"ReaderPass-{uuid.uuid4().hex}"
+        redeemed = client.post(f"/auth/setup-link/{raw_token}", json={"password": new_cred})
+        assert redeemed.status_code == 200, redeemed.text
+        assert redeemed.headers.get("cache-control") == "no-store"
+        assert redeemed.headers.get("referrer-policy") == "no-referrer"
+        redeem_data = redeemed.json()
+        assert redeem_data["session_token"]
+        assert redeem_data["account"]["username"] == "maya"
+        assert redeem_data["account"]["must_change_password"] is False
+
+        # Session works immediately without forced password change.
+        me = client.get("/auth/me", headers={"x-bookward-session": redeem_data["session_token"]})
+        assert me.status_code == 200
+        assert me.json()["username"] == "maya"
+        assert me.json()["must_change_password"] is False
+
+        # Reusing consumed token fails with 410 and does not change the password.
+        reused = client.post(
+            f"/auth/setup-link/{raw_token}",
+            json={"password": f"OtherPass-{uuid.uuid4().hex}"},
+        )
+        assert reused.status_code == 410
+        assert reused.json()["code"] == "used"
+
+        # Original password still authenticates.
+        login = client.post("/auth/login", json={"username": "maya", "password": new_cred})
+        assert login.status_code == 200
+
+
+def test_reset_link_revokes_sessions_and_prior_links_and_supports_revoke_endpoint(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    with TestClient(app) as client:
+        headers = _admin_headers(client)
+
+        created = client.post(
+            "/admin/accounts",
+            json={"username": "alex", "display_name": "Alex", "role": "user"},
+            headers=headers,
+        )
+        assert created.status_code == 200
+        account_id = created.json()["id"]
+        invite_token = created.json()["setup_link"]["token"]
+
+        # Redeem invite so Alex has an active session.
+        first_cred = f"FirstPass-{uuid.uuid4().hex}"
+        redeem = client.post(f"/auth/setup-link/{invite_token}", json={"password": first_cred})
+        assert redeem.status_code == 200
+        alex_session = redeem.json()["session_token"]
+        assert client.get("/auth/me", headers={"x-bookward-session": alex_session}).status_code == 200
+
+        # Admin issues reset link -> active session is revoked.
+        reset1 = client.post(f"/admin/accounts/{account_id}/setup-link", headers=headers)
+        assert reset1.status_code == 200, reset1.text
+        token1 = reset1.json()["token"]
+        assert reset1.json()["purpose"] == "reset"
+        assert client.get("/auth/me", headers={"x-bookward-session": alex_session}).status_code == 401
+
+        # Issuing a second reset link revokes the first unused reset link.
+        reset2 = client.post(f"/admin/accounts/{account_id}/setup-link", headers=headers)
+        assert reset2.status_code == 200
+        token2 = reset2.json()["token"]
+        assert token2 != token1
+
+        stale = client.get(f"/auth/setup-link/{token1}")
+        assert stale.status_code == 410
+        assert stale.json()["code"] == "revoked"
+        assert client.get(f"/auth/setup-link/{token2}").status_code == 200
+
+        # Admin revokes pending link explicitly.
+        revoked = client.delete(f"/admin/accounts/{account_id}/setup-link", headers=headers)
+        assert revoked.status_code == 200
+        assert revoked.json()["revoked"] is True
+        assert revoked.json()["revoked_count"] == 1
+
+        after_revoke = client.post(
+            f"/auth/setup-link/{token2}",
+            json={"password": f"SecondPass-{uuid.uuid4().hex}"},
+        )
+        assert after_revoke.status_code == 410
+        assert after_revoke.json()["code"] == "revoked"
+
+        # Self-reset is forbidden.
+        me = client.get("/auth/me", headers=headers).json()
+        self_reset = client.post(f"/admin/accounts/{me['id']}/setup-link", headers=headers)
+        assert self_reset.status_code == 400
+
+
+def test_expired_token_and_concurrent_single_use_redemption(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    invited = profiles.create_account("sam", password=None, display_name="Sam", role="user")
+    raw_token = invited["setup_link"]["token"]
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+    # Expired token is rejected without modifying password.
+    past = profiles.iso(profiles.utc_now() - timedelta(minutes=5))
+    with profiles.auth_connect() as con:
+        con.execute(
+            "UPDATE password_setup_tokens SET expires_at=? WHERE token_hash=?",
+            (past, token_hash),
+        )
+    with pytest.raises(profiles.SetupTokenError) as exc_info:
+        profiles.redeem_password_setup_token(raw_token, f"ValidPass-{uuid.uuid4().hex}")
+    assert exc_info.value.code == "expired"
+
+    # Issue a fresh link and race two concurrent redemptions.
+    fresh = profiles.issue_password_setup_link(invited["id"], purpose="reset")
+    fresh_token = fresh["token"]
+    barrier = threading.Barrier(2)
+    results: list[tuple[str, str]] = []
+    lock = threading.Lock()
+
+    def worker(label: str):
+        cred = f"RacePass-{label}-{uuid.uuid4().hex}"
+        barrier.wait()
+        try:
+            profiles.redeem_password_setup_token(fresh_token, cred, remote_address="198.51.100.10")
+            with lock:
+                results.append(("ok", cred))
+        except profiles.SetupTokenError as err:
+            with lock:
+                results.append((err.code, cred))
+
+    t1 = threading.Thread(target=worker, args=("one",))
+    t2 = threading.Thread(target=worker, args=("two",))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    successes = [r for r in results if r[0] == "ok"]
+    failures = [r for r in results if r[0] != "ok"]
+    assert len(successes) == 1
+    assert len(failures) == 1
+    assert failures[0][0] == "used"
+    # Winning password works; losing password does not.
+    assert profiles.authenticate_local("sam", successes[0][1], "198.51.100.10") is not None
+    assert profiles.authenticate_local("sam", failures[0][1], "198.51.100.10") is None
+
+
+def test_setup_link_rate_limits_per_client_ip(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    svc_key = f"svc-{uuid.uuid4().hex}"
+    monkeypatch.setattr(settings, "service_secret", svc_key)
+    with TestClient(app) as client:
+        service_headers = {"x-bookward-service": svc_key}
+        for i in range(profiles.LOGIN_FAILURE_LIMIT):
+            resp = client.get(
+                f"/auth/setup-link/nonexistent-token-value-{i:04d}-abcdefghij",
+                headers={**service_headers, "x-bookward-client-ip": "203.0.113.9"},
+            )
+            assert resp.status_code == 404, (i, resp.status_code)
+
+        blocked = client.get(
+            "/auth/setup-link/nonexistent-token-value-9999-abcdefghij",
+            headers={**service_headers, "x-bookward-client-ip": "203.0.113.9"},
+        )
+        assert blocked.status_code == 429
+        assert int(blocked.headers.get("retry-after", "0")) > 0
+
+        # A different IP is not rate-limited.
+        other_ip = client.get(
+            "/auth/setup-link/nonexistent-token-value-9999-abcdefghij",
+            headers={**service_headers, "x-bookward-client-ip": "198.51.100.22"},
+        )
+        assert other_ip.status_code == 404

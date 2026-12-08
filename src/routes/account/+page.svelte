@@ -3,6 +3,7 @@
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import LogoutMenuForm from '#lib/components/LogoutMenuForm.svelte';
 	import PasswordActionAlert from '#lib/components/PasswordActionAlert.svelte';
+	import PasswordInput from '#lib/components/PasswordInput.svelte';
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import {
 		enhanceValidatedForm,
@@ -333,7 +334,13 @@
 						errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 					>
 						{#snippet children(field)}
-							<input {...field} class="input" type="password" name="current_password" autocomplete="current-password" required />
+							<PasswordInput
+								{...field}
+								name="current_password"
+								autocomplete="current-password"
+								required
+								toggleLabel="current password"
+							/>
 						{/snippet}
 					</FormField>
 				{/if}
@@ -348,7 +355,35 @@
 					errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
 				>
 					{#snippet children(field)}
-						<input {...field} class="input" type="password" name="new_password" autocomplete="new-password" minlength="12" maxlength="1024" required />
+						<PasswordInput
+							{...field}
+							name="new_password"
+							autocomplete="new-password"
+							minlength={12}
+							maxlength={1024}
+							required
+							toggleLabel="new password"
+						/>
+					{/snippet}
+				</FormField>
+				<FormField
+					id="account-confirm-password"
+					label="Confirm new password"
+					error={fieldError(form, 'changePassword', 'confirm_password')}
+					class="grid min-w-0 gap-2"
+					labelClass="text-reflow block text-sm font-medium text-surface-800-200"
+					errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
+				>
+					{#snippet children(field)}
+						<PasswordInput
+							{...field}
+							name="confirm_password"
+							autocomplete="new-password"
+							minlength={12}
+							maxlength={1024}
+							required
+							toggleLabel="confirm new password"
+						/>
 					{/snippet}
 				</FormField>
 				<PasswordActionAlert {form} formId="changePassword" />

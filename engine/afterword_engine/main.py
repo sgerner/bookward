@@ -398,12 +398,16 @@ class PasswordChangeIn(BaseModel):
 
 class AccountCreateIn(BaseModel):
     username: str = Field(min_length=1, max_length=160)
-    password: str = Field(min_length=12, max_length=1024)
+    password: str | None = Field(default=None, max_length=1024)
     display_name: str = Field(default="", max_length=160)
     role: Literal["user", "admin"] = "user"
 
 
 class AccountPasswordIn(BaseModel):
+    password: str = Field(min_length=12, max_length=1024)
+
+
+class SetupLinkRedeemIn(BaseModel):
     password: str = Field(min_length=12, max_length=1024)
 
 
@@ -2562,7 +2566,7 @@ async def authenticate_engine_request(request: Request, call_next):
         _mark_private_no_store(response)
         return response
 
-    public_auth = path in {"/auth/config", "/auth/login", "/auth/setup"}
+    public_auth = path in {"/auth/config", "/auth/login", "/auth/setup"} or path.startswith("/auth/setup-link/")
     oidc_login_start = path == "/auth/oidc/start" and request.query_params.get("intent", "login") == "login"
     oidc_callback = path == "/auth/oidc/callback"
     if oidc_callback and request.headers.get("x-bookward-session"):
@@ -2572,6 +2576,8 @@ async def authenticate_engine_request(request: Request, call_next):
     if public_auth or oidc_login_start or oidc_callback:
         response = await call_next(request)
         response.headers["cache-control"] = "no-store"
+        if path.startswith("/auth/setup-link/"):
+            response.headers["referrer-policy"] = "no-referrer"
         return response
 
     raw_session = request.headers.get("x-bookward-session") or ""
@@ -2720,6 +2726,75 @@ async def initial_admin_setup(payload: InitialAdminIn, request: Request):
         raise HTTPException(403, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+_SETUP_TOKEN_ERROR_DETAILS: dict[str, str] = {
+    "invalid": "This setup link is invalid or no longer exists.",
+    "used": "This setup link has already been used.",
+    "revoked": "This setup link was revoked by an administrator.",
+    "expired": "This setup link has expired. Ask an administrator for a new link.",
+}
+
+
+def _setup_token_error_response(exc: identity_store.SetupTokenError) -> JSONResponse:
+    detail = _SETUP_TOKEN_ERROR_DETAILS.get(
+        exc.code, "This setup link is invalid or no longer exists."
+    )
+    return JSONResponse(
+        {"detail": detail, "code": exc.code},
+        status_code=exc.status_code,
+        headers={"cache-control": "no-store", "referrer-policy": "no-referrer"},
+    )
+
+
+@app.get("/auth/setup-link/{token}")
+async def inspect_setup_link(token: str, request: Request):
+    try:
+        return await asyncio.to_thread(
+            identity_store.inspect_password_setup_token,
+            token,
+            _request_client_ip(request),
+        )
+    except identity_store.LoginRateLimitError as exc:
+        raise HTTPException(
+            429,
+            str(exc),
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+    except identity_store.SetupTokenError as exc:
+        return _setup_token_error_response(exc)
+
+
+@app.post("/auth/setup-link/{token}")
+async def redeem_setup_link(token: str, payload: SetupLinkRedeemIn, request: Request):
+    try:
+        account = await identity_store.redeem_password_setup_token_async(
+            token,
+            payload.password,
+            _request_client_ip(request),
+            is_disconnected=_request_disconnect_checker(request),
+        )
+    except identity_store.LoginRateLimitError as exc:
+        raise HTTPException(
+            429,
+            str(exc),
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+    except identity_store.SetupTokenError as exc:
+        return _setup_token_error_response(exc)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    try:
+        raw, session_account = await asyncio.to_thread(
+            _issue_session, account["id"], request, auth_method="password"
+        )
+    except LookupError as exc:
+        raise HTTPException(404, "Account is unavailable") from exc
+    return {
+        "session_token": raw,
+        "max_age": identity_store.SESSION_IDLE_HOURS * 3600,
+        "account": session_account,
+    }
 
 
 @app.get("/auth/me")
@@ -3057,10 +3132,42 @@ async def admin_create_account(payload: AccountCreateIn, request: Request):
         await asyncio.to_thread(identity_store.set_account_status, account["id"], "disabled")
         LOGGER.exception("Could not initialize profile database for account %s", account["id"])
         raise HTTPException(500, "The account was created but its profile could not be initialized") from exc
-    return {
+    result = {
         key: account[key]
         for key in ("id", "profile_id", "username", "has_local_username", "display_name", "role", "status")
     }
+    if account.get("setup_link"):
+        result["setup_link"] = account["setup_link"]
+    return result
+
+
+@app.post("/admin/accounts/{account_id}/setup-link")
+async def admin_issue_setup_link(account_id: str, request: Request):
+    admin = _require_admin(request)
+    if admin["id"] == account_id:
+        raise HTTPException(400, "Use Account settings to change your own password")
+    try:
+        return await asyncio.to_thread(
+            identity_store.issue_password_setup_link,
+            account_id,
+            purpose="reset",
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.delete("/admin/accounts/{account_id}/setup-link")
+async def admin_revoke_setup_link(account_id: str, request: Request):
+    _require_admin(request)
+    try:
+        return await asyncio.to_thread(
+            identity_store.revoke_password_setup_links,
+            account_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @app.post("/admin/accounts/{account_id}/password")

@@ -4,7 +4,20 @@ import { SESSION_COOKIE, sessionCookieOptions } from '#lib/server/cookies.js';
 import { parseEnrollError } from '#lib/oidc-account-state.js';
 import { EngineError, engine, throwEngineUnavailable } from '#lib/server/engine.js';
 import { runPasswordConfirmedAction } from '#lib/server/password-reauth.js';
+import { buildSetupLinkUrl } from '#lib/server/public-url.js';
 import { setCurrentSessionToken } from '#lib/server/request-context.js';
+
+type PendingSetupLink = {
+	purpose: 'invite' | 'reset';
+	expires_at: string;
+	created_at: string;
+};
+
+type SetupLinkPayload = {
+	token: string;
+	expires_at: string;
+	purpose: 'invite' | 'reset';
+};
 
 type Account = {
 	id: string;
@@ -19,6 +32,7 @@ type Account = {
 	lockout_retry_after_seconds?: number;
 	has_restore_journal?: boolean;
 	has_recovery_hold?: boolean;
+	pending_setup_link?: PendingSetupLink | null;
 };
 type UnattachedFencedProfile = {
 	profile_id: string;
@@ -161,10 +175,11 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 };
 
 export const actions: Actions = {
-	create: async ({ request, setHeaders }) => {
+	create: async ({ request, setHeaders, url }) => {
 		const form = await request.formData();
 		const username = String(form.get('username') || '').trim();
 		const display_name = String(form.get('display_name') || '').trim();
+		const hasPasswordField = form.has('password');
 		const password = String(form.get('password') || '');
 		const rawRole = String(form.get('role') || 'user');
 		const role = rawRole === 'admin' ? 'admin' : 'user';
@@ -178,7 +193,7 @@ export const actions: Actions = {
 		if (display_name.length > 160) {
 			fieldErrors.display_name = 'Use 160 characters or fewer.';
 		}
-		if (password.length < 12 || password.length > 1024) {
+		if (hasPasswordField && password.length > 0 && (password.length < 12 || password.length > 1024)) {
 			fieldErrors.password = 'Use a password between 12 and 1024 characters.';
 		}
 		if (rawRole !== 'user' && rawRole !== 'admin') {
@@ -194,7 +209,30 @@ export const actions: Actions = {
 			});
 		}
 		try {
-			await engine('/admin/accounts', { method: 'POST', body: JSON.stringify({ username, display_name, password, role }) });
+			const payload =
+				hasPasswordField && password.length > 0
+					? { username, display_name, password, role }
+					: { username, display_name, role };
+			const created = await engine<{
+				id?: string;
+				username?: string;
+				setup_link?: SetupLinkPayload;
+			}>('/admin/accounts', { method: 'POST', body: JSON.stringify(payload) });
+			if (created?.setup_link?.token) {
+				const built = buildSetupLinkUrl(created.setup_link.token, url);
+				return {
+					formId: 'create',
+					message: `Profile for ${username} created. Copy the single-use setup link below.`,
+					setupLink: {
+						url: built.url,
+						expiresAt: created.setup_link.expires_at,
+						purpose: created.setup_link.purpose,
+						accountId: created.id ?? '',
+						username: created.username ?? username,
+						isLocalhost: built.isLocalhost
+					}
+				};
+			}
 			return { formId: 'create', message: `Profile for ${username} created.` };
 		} catch (error) {
 			const status = error instanceof EngineError ? error.status : 503;
@@ -208,6 +246,68 @@ export const actions: Actions = {
 							? { role: msg }
 							: {};
 			return failure('create', error, setHeaders, mappedFieldErrors, values);
+		}
+	},
+	generateSetupLink: async ({ request, setHeaders, url }) => {
+		const form = await request.formData();
+		const account_id = String(form.get('account_id') || '').trim();
+		const formId = account_id ? `generateSetupLink-${account_id}` : 'generateSetupLink';
+		if (!account_id) {
+			return fail(400, {
+				formId,
+				message: 'Choose a valid account.',
+				error: true as const,
+				fieldErrors: {}
+			});
+		}
+		try {
+			const result = await engine<{
+				account_id: string;
+				username: string;
+				display_name: string;
+				purpose: 'invite' | 'reset';
+				token: string;
+				expires_at: string;
+			}>(`/admin/accounts/${encodeURIComponent(account_id)}/setup-link`, {
+				method: 'POST',
+				body: '{}'
+			});
+			const built = buildSetupLinkUrl(result.token, url);
+			return {
+				formId,
+				message: 'Reset link generated; active sessions and prior unused links were revoked.',
+				setupLink: {
+					url: built.url,
+					expiresAt: result.expires_at,
+					purpose: result.purpose,
+					accountId: result.account_id,
+					username: result.username,
+					isLocalhost: built.isLocalhost
+				}
+			};
+		} catch (error) {
+			return failure(formId, error, setHeaders);
+		}
+	},
+	revokeSetupLink: async ({ request, setHeaders }) => {
+		const form = await request.formData();
+		const account_id = String(form.get('account_id') || '').trim();
+		const formId = account_id ? `revokeSetupLink-${account_id}` : 'revokeSetupLink';
+		if (!account_id) {
+			return fail(400, {
+				formId,
+				message: 'Choose a valid account.',
+				error: true as const,
+				fieldErrors: {}
+			});
+		}
+		try {
+			await engine(`/admin/accounts/${encodeURIComponent(account_id)}/setup-link`, {
+				method: 'DELETE'
+			});
+			return { formId, message: 'Pending setup link revoked.' };
+		} catch (error) {
+			return failure(formId, error, setHeaders);
 		}
 	},
 	setStatus: async ({ request, setHeaders }) => {

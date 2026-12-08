@@ -74,9 +74,9 @@ describe('admin page SSR', () => {
 		expect(body).toContain(
 			'oidc:legacy-reader <span aria-hidden="true">·</span> user <span aria-hidden="true">·</span> active'
 		);
-		expect(body).toContain('aria-label="Reset password for Alice Local"');
-		expect(body).toContain('aria-label="Reset password for Legacy OIDC Name"');
-		expect(body).toContain('aria-label="Reset password unavailable for Casey SSO"');
+		expect(body).toContain('aria-label="Generate reset link for Alice Local"');
+		expect(body).toContain('aria-label="Generate reset link for Legacy OIDC Name"');
+		expect(body).toContain('aria-label="Generate reset link unavailable for Casey SSO"');
 		expect(body).toContain('Type Casey SSO to confirm.');
 		expect(body).toContain('Type oidc:legacy-reader to confirm.');
 	});
@@ -570,5 +570,75 @@ describe('admin page SSR', () => {
 		expect(body).toContain('aria-label="Promote Casey SSO to administrator"');
 		expect(body).toContain('id="role-password-sso-reader"');
 		expect(body).not.toContain('id="role-confirm-sso-reader"');
+	});
+
+	it('renders copyable setup link card with localhost warning, pending invite badge, and no temporary password input', () => {
+		const { body } = render(AdminPage, {
+			props: {
+				data: {
+					theme: DEFAULT_THEME,
+					mode: DEFAULT_MODE,
+					themeCss: null,
+					themeColor: getThemeColor(DEFAULT_THEME, 'dark'),
+					user: {
+						id: 'admin-1',
+						profile_id: 'legacy',
+						username: 'owner',
+						has_local_username: true,
+						display_name: 'Owner Admin',
+						role: 'admin',
+						must_change_password: false
+					},
+					current_user_id: 'admin-1',
+					accounts: [
+						{
+							id: 'admin-1',
+							profile_id: 'legacy',
+							username: 'owner',
+							has_local_username: true,
+							display_name: 'Owner Admin',
+							role: 'admin',
+							status: 'active'
+						},
+						{
+							id: 'invited-2',
+							profile_id: 'profile-invited',
+							username: 'maya',
+							has_local_username: true,
+							display_name: 'Maya Reader',
+							role: 'user',
+							status: 'active',
+							pending_setup_link: {
+								purpose: 'invite',
+								expires_at: '2026-12-08T18:00:00+00:00',
+								created_at: '2026-12-07T18:00:00+00:00'
+							}
+						}
+					],
+					identityBackup: null,
+					password_enabled: true
+				},
+				form: {
+					formId: 'create',
+					message: 'Profile for maya created. Copy the single-use setup link below.',
+					setupLink: {
+						url: 'http://localhost:5173/setup-password/test-link-value',
+						expiresAt: '2026-12-08T18:00:00+00:00',
+						purpose: 'invite',
+						accountId: 'invited-2',
+						username: 'maya',
+						isLocalhost: true
+					}
+				} as never
+			}
+		});
+
+		expect(body).not.toContain('id="create-password"');
+		expect(body).toContain('http://localhost:5173/setup-password/test-link-value');
+		expect(body).toContain('Copy link');
+		expect(body).toContain('Revoke link');
+		expect(body).toContain('AFTERWORD_PUBLIC_URL');
+		expect(body).toContain('Pending invite link');
+		expect(body).toContain('Dec 8, 2026, 6:00 PM UTC');
 	});
 });
