@@ -1283,6 +1283,300 @@ describe("page actions", () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  it("saves filter edits on an unchanged URL even when live preview fails", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Upstream feed timed out." }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 7, job_id: "job-recover-7" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // When url is omitted from the form, look up existing.url and still treat urlChanged as false
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              id: 8,
+              name: "Failing Feed",
+              url: "https://books.example/failing",
+              kind: "web",
+              enabled: 1,
+              is_default: 0,
+              is_custom: true,
+              lifecycle: "permanent",
+              filters: { include_genres: ["horror"], exclude_genres: [] },
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Upstream HTTP 502" }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 8, job_id: "job-recover-8" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const body = new FormData();
+    body.set("id", "7");
+    body.set("url", "https://books.example/failing");
+    body.set("currentUrl", "https://books.example/failing");
+    body.set("includeGenres", "Science fiction");
+    body.set("excludeGenres", "Romance");
+    body.set("intent", "save");
+    const result = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message:
+        "Source filters updated (live preview unavailable); a fresh scan is queued.",
+      job_id: "job-recover-7",
+      delta: {
+        sourcePatch: {
+          id: 7,
+          filters: {
+            include_genres: ["Science fiction"],
+            exclude_genres: ["Romance"],
+          },
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+    expect(fetchMock.mock.calls.slice(0, 2).map(([url]) => new URL(url).pathname)).toEqual([
+      "/api/sources/preview",
+      "/api/sources/7",
+    ]);
+
+    const omittedUrlBody = new FormData();
+    omittedUrlBody.set("id", "8");
+    omittedUrlBody.set("includeGenres", "Fantasy");
+    omittedUrlBody.set("intent", "save");
+    const omittedUrlResult = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: omittedUrlBody,
+      }),
+    } as never);
+
+    expect(omittedUrlResult).toEqual({
+      message:
+        "Source filters updated (live preview unavailable); a fresh scan is queued.",
+      job_id: "job-recover-8",
+      delta: {
+        sourcePatch: {
+          id: 8,
+          filters: {
+            include_genres: ["Fantasy"],
+            exclude_genres: [],
+          },
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+    expect(fetchMock.mock.calls.slice(2).map(([url]) => new URL(url).pathname)).toEqual([
+      "/api/sources",
+      "/api/sources/preview",
+      "/api/sources/8",
+    ]);
+  });
+
+  it("clears all source filters on an unchanged URL without calling preview", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: 7, job_id: "job-clear-7" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const body = new FormData();
+    body.set("id", "7");
+    body.set("url", "https://books.example/failing");
+    body.set("currentUrl", "https://books.example/failing");
+    body.set("includeGenres", "");
+    body.set("excludeGenres", "");
+    body.set("intent", "save");
+    const result = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message: "Source filters updated; a fresh scan is queued.",
+      job_id: "job-clear-7",
+      delta: {
+        sourcePatch: {
+          id: 7,
+          filters: {
+            include_genres: [],
+            exclude_genres: [],
+          },
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "http://127.0.0.1:8000/api/sources/7",
+      expect.objectContaining({
+        method: "PUT",
+        body: JSON.stringify({
+          filters: {
+            include_genres: [],
+            exclude_genres: [],
+          },
+        }),
+      }),
+    );
+  });
+
+  it("saves active filters on an empty feed (raw_count 0) without zeroMatchConfirm when URL is unchanged", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ count: 0, raw_count: 0 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 7, job_id: "job-empty-7" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const body = new FormData();
+    body.set("id", "7");
+    body.set("url", "https://books.example/empty");
+    body.set("currentUrl", "https://books.example/empty");
+    body.set("includeGenres", "mystery");
+    body.set("intent", "save");
+    const result = await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+
+    expect(result).toEqual({
+      message: "Source filters updated (0 books matched); a fresh scan is queued.",
+      job_id: "job-empty-7",
+      delta: {
+        sourcePatch: {
+          id: 7,
+          filters: {
+            include_genres: ["mystery"],
+            exclude_genres: [],
+          },
+          last_scanned_at: null,
+          last_attempted_at: null,
+        },
+      },
+    });
+    expect(fetchMock.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      "/api/sources/preview",
+      "/api/sources/7",
+    ]);
+  });
+
+  it("still fails on preview errors for explicit preview or changed URLs, and on PUT errors", async () => {
+    const fetchMock = vi
+      .fn()
+      // 1: explicit intent="preview" error
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Preview fetch failed (HTTP 502)." }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // 2: urlChanged=true save preview error
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Could not reach new URL." }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      // 3-4: unchanged URL preview fails, then PUT fails with 503
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Upstream timeout." }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: "Engine unavailable." }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const previewBody = new FormData();
+    previewBody.set("id", "7");
+    previewBody.set("url", "https://books.example/failing");
+    previewBody.set("currentUrl", "https://books.example/failing");
+    previewBody.set("includeGenres", "fantasy");
+    previewBody.set("intent", "preview");
+    const previewFailure = (await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: previewBody,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(previewFailure.status).toBe(400);
+    expect(previewFailure.data.message).toBe("Preview fetch failed (HTTP 502).");
+
+    const urlChangeBody = new FormData();
+    urlChangeBody.set("id", "7");
+    urlChangeBody.set("url", "https://books.example/new-failing");
+    urlChangeBody.set("currentUrl", "https://books.example/old");
+    urlChangeBody.set("includeGenres", "fantasy");
+    urlChangeBody.set("intent", "save");
+    const urlChangeFailure = (await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: urlChangeBody,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(urlChangeFailure.status).toBe(400);
+    expect(urlChangeFailure.data.message).toBe("Could not reach new URL.");
+
+    const putErrorBody = new FormData();
+    putErrorBody.set("id", "7");
+    putErrorBody.set("url", "https://books.example/failing");
+    putErrorBody.set("currentUrl", "https://books.example/failing");
+    putErrorBody.set("includeGenres", "fantasy");
+    putErrorBody.set("intent", "save");
+    const putFailure = (await actions.configureSourceFilters!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: putErrorBody,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(putFailure.status).toBe(503);
+    expect(putFailure.data.message).toBe(
+      "Bookward's recommendation engine is unavailable.",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
   it("previews and updates custom source URLs and switches lifecycles both ways", async () => {
     const fetchMock = vi
       .fn()
