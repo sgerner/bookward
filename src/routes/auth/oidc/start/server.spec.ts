@@ -82,6 +82,66 @@ describe('OIDC login start route', () => {
 		} as never)).rejects.toMatchObject({ status: 303, location: '/login?error=sso&next=%2Faccount' });
 	});
 
+	it('allows loopback HTTP authorization URLs including IPv6 [::1] with blank OIDC_ALLOWED_HOSTS', async () => {
+		const previous = process.env.OIDC_ALLOWED_HOSTS;
+		delete process.env.OIDC_ALLOWED_HOSTS;
+		try {
+			for (const authorizationUrl of [
+				'http://localhost:18080/authorize',
+				'http://127.0.0.1:18080/authorize',
+				'http://[::1]:18080/authorize'
+			]) {
+				engine.mockResolvedValueOnce({ authorization_url: authorizationUrl, csrf: 'csrf-value' });
+				const cookies = { set: vi.fn(), delete: vi.fn() };
+
+				await expect(GET({
+					url: new URL('https://bookward.test/auth/oidc/start?intent=login&next=%2Faccount'),
+					cookies,
+				} as never)).rejects.toMatchObject({ status: 302, location: authorizationUrl });
+				expect(cookies.set).toHaveBeenCalledWith('oidc_state', 'csrf-value', expect.any(Object));
+			}
+		} finally {
+			if (previous === undefined) delete process.env.OIDC_ALLOWED_HOSTS;
+			else process.env.OIDC_ALLOWED_HOSTS = previous;
+		}
+	});
+
+	it('allows non-loopback HTTP authorization URLs listed in OIDC_ALLOWED_HOSTS and rejects unallowlisted or malformed URLs', async () => {
+		const previous = process.env.OIDC_ALLOWED_HOSTS;
+		process.env.OIDC_ALLOWED_HOSTS = '  KEYCLOAK. , [fd00::1] ';
+		try {
+			const allowlistedUrl = 'http://keycloak:8080/realms/main/protocol/openid-connect/auth';
+			engine.mockResolvedValueOnce({ authorization_url: allowlistedUrl, csrf: 'csrf-value' });
+			const okCookies = { set: vi.fn(), delete: vi.fn() };
+
+			await expect(GET({
+				url: new URL('https://bookward.test/auth/oidc/start?intent=login&next=%2Faccount'),
+				cookies: okCookies,
+			} as never)).rejects.toMatchObject({ status: 302, location: allowlistedUrl });
+			expect(okCookies.set).toHaveBeenCalledWith('oidc_state', 'csrf-value', expect.any(Object));
+
+			const blockedUrls = [
+				'http://auth.example/authorize',
+				'ftp://localhost/authorize',
+				'javascript:alert(1)',
+				'https://user:pass@auth.example/authorize',
+				'https://auth.example/authorize#frag'
+			];
+			for (const blockedUrl of blockedUrls) {
+				engine.mockResolvedValueOnce({ authorization_url: blockedUrl, csrf: 'csrf-value' });
+				const blockedCookies = { set: vi.fn(), delete: vi.fn() };
+				await expect(GET({
+					url: new URL('https://bookward.test/auth/oidc/start?intent=login&next=%2Faccount'),
+					cookies: blockedCookies,
+				} as never)).rejects.toMatchObject({ status: 303, location: '/login?error=sso&next=%2Faccount' });
+				expect(blockedCookies.set).not.toHaveBeenCalled();
+			}
+		} finally {
+			if (previous === undefined) delete process.env.OIDC_ALLOWED_HOSTS;
+			else process.env.OIDC_ALLOWED_HOSTS = previous;
+		}
+	});
+
 	it('redirects link and enroll start failures and unsafe URLs to /account via HTTP 303 instead of HTTP 500', async () => {
 		const cookies = { set: vi.fn(), delete: vi.fn() };
 

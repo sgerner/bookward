@@ -9,6 +9,7 @@ import {
 	loginOidcStartErrorLocation,
 	persistOidcStartCookies
 } from '#lib/server/oidc-recovery.js';
+import { parseAllowedOidcAuthorizationUrl } from '#lib/server/oidc-hosts.js';
 import { safeNext } from '#lib/server/safe-next.js';
 
 export const GET: RequestHandler = async ({ url, cookies, locals }) => {
@@ -33,14 +34,7 @@ export const GET: RequestHandler = async ({ url, cookies, locals }) => {
 	}
 	let destination: URL;
 	try {
-		destination = new URL(result.authorization_url);
-		if (
-			destination.protocol !== 'https:' &&
-			destination.hostname !== 'localhost' &&
-			destination.hostname !== '127.0.0.1'
-		) {
-			throw new Error('The SSO provider returned an insecure authorization URL.');
-		}
+		destination = parseAllowedOidcAuthorizationUrl(result.authorization_url);
 	} catch {
 		if (intent === 'login') throw redirect(303, loginOidcErrorLocation('sso', next));
 		throw redirect(
