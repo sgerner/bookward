@@ -5555,8 +5555,8 @@ def test_initialize_upgrades_v25_database_to_index_goodreads_shelf_title_author(
     assert row("SELECT COUNT(*) count FROM schema_migrations")["count"] == len(MIGRATIONS)
 
     csv_count = import_goodreads_csv(
-        b"Title,Author,My Rating,Date Read,Date Added,Exclusive Shelf,ISBN13\n"
-        b"CSV Promoted,Author One,5,2026/03/01,2026/02/01,read,=\"9780593135204\"\n"
+        b"Title,Author,My Rating,Date Read,Date Added,ISBN13\n"
+        b"CSV Promoted,Author One,5,2026/03/01,2026/02/01,=\"9780593135204\"\n"
     )
     assert csv_count == 1
     assert (
