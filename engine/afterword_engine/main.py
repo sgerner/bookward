@@ -842,18 +842,20 @@ def source_sync_interval_hours(private=None):
 
 
 def _one_time_source_completed(source) -> bool:
+    last_status = str(source["last_status"] or "")
+    if last_status.startswith("deferred:"):
+        return False
     return bool(
         source["last_scanned_at"]
         or (
             source["last_attempted_at"]
-            and str(source["last_status"] or "")
-            in {"empty:0", "filtered:0", "unverified:0"}
+            and last_status in {"empty:0", "filtered:0", "unverified:0"}
         )
     )
 
 
 def source_sync_due_sources(now=None):
-    """Return enabled permanent sources and retryable failed one_time web sources due for a scheduled scan."""
+    """Return enabled permanent sources and retryable failed or deferred one_time web sources due for a scheduled scan."""
 
     interval = source_sync_interval_hours()
     if interval <= 0:
@@ -865,10 +867,10 @@ def source_sync_due_sources(now=None):
         "SELECT * FROM sources WHERE enabled=1 AND ("
         "(kind NOT IN ('builtin','association','pasted') AND lifecycle='permanent') "
         "OR ("
-        "kind='web' AND lifecycle='one_time' "
-        "AND last_scanned_at IS NULL "
-        "AND COALESCE(last_status,'') LIKE 'error:%'"
-        ")) "
+        "kind='web' AND lifecycle='one_time' AND ("
+        "(last_scanned_at IS NULL AND COALESCE(last_status,'') LIKE 'error:%') "
+        "OR COALESCE(last_status,'') LIKE 'deferred:%'"
+        "))) "
         "ORDER BY id ASC"
     )
     due = []
@@ -886,7 +888,8 @@ def source_sync_due_sources(now=None):
             continue
         if last.tzinfo is None:
             last = last.replace(tzinfo=UTC)
-        if str(source["last_status"] or "").startswith("error:"):
+        last_status = str(source["last_status"] or "")
+        if last_status.startswith("error:") or last_status.startswith("deferred:"):
             if now - last >= timedelta(seconds=SOURCE_SYNC_ERROR_RETRY_SECONDS):
                 due.append(source)
             continue
@@ -1314,7 +1317,7 @@ def _reconcile_post_audit_sources() -> list[dict[str, Any]]:
                     if eligible_count > 0:
                         next_status = f"ok:{eligible_count}"
             elif total_count > 0 and pending_count == 0:
-                if quarantine_rows and outage_quarantine_count == len(quarantine_rows):
+                if outage_quarantine_count > 0:
                     next_status = f"deferred:{outage_quarantine_count}"
                 else:
                     next_status = "unverified:0"
@@ -2055,9 +2058,12 @@ async def handle_job(kind: str):
                 "SELECT * FROM sources WHERE enabled=1 "
                 "AND kind NOT IN ('builtin','association','pasted') "
                 "AND (lifecycle='permanent' OR ("
-                "lifecycle='one_time' AND last_scanned_at IS NULL "
-                "AND NOT (last_attempted_at IS NOT NULL AND (COALESCE(last_status,'') IN ('empty:0','filtered:0','unverified:0') OR COALESCE(last_status,'') LIKE 'deferred:%'))"
-                ")) "
+                "lifecycle='one_time' AND ("
+                "COALESCE(last_status,'') LIKE 'deferred:%' "
+                "OR ("
+                "last_scanned_at IS NULL "
+                "AND NOT (last_attempted_at IS NOT NULL AND COALESCE(last_status,'') IN ('empty:0','filtered:0','unverified:0'))"
+                ")))) "
                 "ORDER BY id ASC",
             )
             sources = [
@@ -2065,12 +2071,13 @@ async def handle_job(kind: str):
                 for item in enabled_sources
                 if item["lifecycle"] == "permanent" or not _one_time_source_completed(item)
             ]
+        succeeded_source_ids: list[int] = []
         if sources:
             async with source_sync_context(len(sources)) as sync_batch:
                 async def _scan_synced_source(index: int, source: dict[str, Any]):
                     async with sync_batch.source_slot(index) as commit_gate:
                         try:
-                            return await scan_source(source), None
+                            return source["id"], await scan_source(source), None
                         except RestoreEpochError:
                             raise
                         except Exception as exc:
@@ -2079,7 +2086,7 @@ async def handle_job(kind: str):
                             await asyncio.to_thread(
                                 _record_source_scan_error, source["id"], message
                             )
-                            return 0, {
+                            return source["id"], 0, {
                                 "id": source["id"],
                                 "name": source["name"],
                                 "error": message,
@@ -2097,10 +2104,12 @@ async def handle_job(kind: str):
                             task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
                     raise
-            for collected, error in results:
+            for source_id, collected, error in results:
                 total += collected
                 if error is not None:
                     errors.append(error)
+                else:
+                    succeeded_source_ids.append(int(source_id))
         if kind == "sync_due" and len(errors) == len(sources):
             updated_sources = await asyncio.to_thread(
                 rows, "SELECT * FROM sources WHERE is_default=0 ORDER BY id ASC"
@@ -2113,6 +2122,15 @@ async def handle_job(kind: str):
             }
         metadata = await refresh_missing_candidate_metadata()
         metadata_job_id_before = await asyncio.to_thread(_enqueue_metadata_if_remaining)
+        if succeeded_source_ids:
+            def _reset_synced_outage_quarantines(source_ids: list[int]) -> int:
+                reset_count = 0
+                with transaction() as con:
+                    for sid in source_ids:
+                        reset_count += _reset_source_outage_quarantines(sid, connection=con)
+                return reset_count
+
+            await asyncio.to_thread(_reset_synced_outage_quarantines, succeeded_source_ids)
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         post_audit = await asyncio.to_thread(_enqueue_post_audit_jobs)
         scored, score_superseded = await _score_all_for_current_settings()
@@ -12154,20 +12172,6 @@ def update_nyt_settings(payload: NYTApiKeyIn):
         api_key = payload.api_key.strip()
     upsert_setting("nyt_api_key", api_key)
     return {"saved": True, "api_key_set": bool(api_key)}
-
-
-def _one_time_source_completed(source) -> bool:
-    last_status = str(source["last_status"] or "")
-    return bool(
-        source["last_scanned_at"]
-        or (
-            source["last_attempted_at"]
-            and (
-                last_status in {"empty:0", "filtered:0", "unverified:0"}
-                or last_status.startswith("deferred:")
-            )
-        )
-    )
 
 
 def _clear_google_books_metadata_lockouts(con) -> bool:

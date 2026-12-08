@@ -2063,6 +2063,8 @@ def test_empty_source_scan_preserves_existing_candidates(database, monkeypatch):
 
 @respx.mock
 def test_one_time_source_is_imported_once_and_remains_visible(database, monkeypatch):
+    from afterword_engine.quality import APPLE_BOOKS_SEARCH, GOOGLE_BOOKS_SEARCH, OPEN_LIBRARY_SEARCH
+
     url = "https://openlibrary.org/subjects/science_fiction.json?limit=1"
     monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))])
     with transaction() as con:
@@ -2074,6 +2076,23 @@ def test_one_time_source_is_imported_once_and_remains_visible(database, monkeypa
     route = respx.get("https://93.184.216.34/subjects/science_fiction.json?limit=1").mock(
         return_value=httpx.Response(200, json={"works": [{"title": "One Visit", "authors": [{"name": "A Writer"}], "cover_id": 42, "key": "/works/OL2W"}]}),
     )
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL2W",
+                        "title": "One Visit",
+                        "author_name": ["A Writer"],
+                        "isbn": ["9780000000002"],
+                    }
+                ]
+            },
+        )
+    )
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
     first = asyncio.run(handle_job("sync"))
     assert first["collected"] == 1
     source = row("SELECT * FROM sources WHERE id=?", (cursor.lastrowid,))
