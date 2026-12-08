@@ -1839,7 +1839,7 @@
                         </div>
                         {#if (pasteImport.skipReasons?.length ?? 0) > 0}
                           <details class="border-t border-warning-500/25 pt-2">
-                            <summary class="cursor-pointer font-medium select-none">
+                            <summary class="min-h-8 cursor-pointer py-1.5 font-medium select-none">
                               Skipped lines ({pasteImport.skipped ?? pasteImport.skipReasons?.length ?? 0})
                             </summary>
                             <ul class="mt-2 list-disc space-y-1 pl-4">
