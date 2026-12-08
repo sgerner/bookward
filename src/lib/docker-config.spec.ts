@@ -1,20 +1,16 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
-const rootDir = process.cwd();
-const dockerfilePath = join(rootDir, 'Dockerfile');
-const dockerignorePath = join(rootDir, '.dockerignore');
-const hasDockerConfig = existsSync(dockerfilePath) && existsSync(dockerignorePath);
-const engineDockerfilePath = join(rootDir, 'engine', 'Dockerfile');
-const engineDockerignorePath = join(rootDir, 'engine', '.dockerignore');
-const hasEngineDockerConfig =
-	existsSync(engineDockerfilePath) && existsSync(engineDockerignorePath);
-const ciWorkflowPath = join(rootDir, '.github', 'workflows', 'ci.yml');
-const hasCiWorkflow = existsSync(ciWorkflowPath);
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
+const dockerfilePath = join(REPO_ROOT, 'Dockerfile');
+const dockerignorePath = join(REPO_ROOT, '.dockerignore');
+const engineDockerfilePath = join(REPO_ROOT, 'engine', 'Dockerfile');
+const engineDockerignorePath = join(REPO_ROOT, 'engine', '.dockerignore');
+const ciWorkflowPath = join(REPO_ROOT, '.github', 'workflows', 'ci.yml');
 
 function readConfigLines(filePath: string): string[] {
-	if (!existsSync(filePath)) return [];
 	return readFileSync(filePath, 'utf8')
 		.split(/\r?\n/)
 		.map((line) => line.trim())
@@ -630,7 +626,7 @@ function validateWebDockerConfig(dockerignoreRules: string[], dockerfileLines: s
 	return errors;
 }
 
-describe.skipIf(!hasDockerConfig)('root Docker web build configuration', () => {
+describe('root Docker web build configuration', () => {
 	const dockerignoreRules = readConfigLines(dockerignorePath);
 	const dockerfileLines = readConfigLines(dockerfilePath);
 
@@ -896,7 +892,7 @@ describe.skipIf(!hasDockerConfig)('root Docker web build configuration', () => {
 	});
 });
 
-describe.skipIf(!hasEngineDockerConfig)('engine Docker build configuration (./engine)', () => {
+describe('engine Docker build configuration (./engine)', () => {
 	const engineDockerignoreRules = readConfigLines(engineDockerignorePath);
 	const engineDockerfileLines = readConfigLines(engineDockerfilePath);
 
@@ -1244,7 +1240,7 @@ describe.skipIf(!hasEngineDockerConfig)('engine Docker build configuration (./en
 		);
 	});
 
-	it.skipIf(!hasCiWorkflow)(
+	it(
 		'verifies /backups directory resolution and snapshot writes on bookward-smoke-engine in ci.yml',
 		() => {
 			const ciWorkflowSource = readFileSync(ciWorkflowPath, 'utf8');
