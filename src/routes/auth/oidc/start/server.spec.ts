@@ -142,6 +142,26 @@ describe('OIDC login start route', () => {
 		}
 	});
 
+	it('falls back to AFTERWORD_OIDC_ALLOWED_HOSTS when OIDC_ALLOWED_HOSTS is unset', async () => {
+		const previous = process.env.OIDC_ALLOWED_HOSTS;
+		const previousFallback = process.env.AFTERWORD_OIDC_ALLOWED_HOSTS;
+		delete process.env.OIDC_ALLOWED_HOSTS;
+		process.env.AFTERWORD_OIDC_ALLOWED_HOSTS = 'keycloak';
+		try {
+			const allowlistedUrl = 'http://keycloak:8080/realms/main/protocol/openid-connect/auth';
+			engine.mockResolvedValueOnce({ authorization_url: allowlistedUrl, csrf: 'csrf-value' });
+			await expect(GET({
+				url: new URL('https://bookward.test/auth/oidc/start?intent=login&next=%2Faccount'),
+				cookies: { set: vi.fn(), delete: vi.fn() },
+			} as never)).rejects.toMatchObject({ status: 302, location: allowlistedUrl });
+		} finally {
+			if (previous === undefined) delete process.env.OIDC_ALLOWED_HOSTS;
+			else process.env.OIDC_ALLOWED_HOSTS = previous;
+			if (previousFallback === undefined) delete process.env.AFTERWORD_OIDC_ALLOWED_HOSTS;
+			else process.env.AFTERWORD_OIDC_ALLOWED_HOSTS = previousFallback;
+		}
+	});
+
 	it('redirects link and enroll start failures and unsafe URLs to /account via HTTP 303 instead of HTTP 500', async () => {
 		const cookies = { set: vi.fn(), delete: vi.fn() };
 

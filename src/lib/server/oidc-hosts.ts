@@ -41,7 +41,8 @@ export function parseAllowedHosts(raw: Iterable<string> | string | null | undefi
  */
 export function parseAllowedOidcAuthorizationUrl(
 	rawUrl: string,
-	allowedHostsRaw: Iterable<string> | string | null | undefined = process.env.OIDC_ALLOWED_HOSTS
+	allowedHostsRaw: Iterable<string> | string | null | undefined =
+		process.env.OIDC_ALLOWED_HOSTS ?? process.env.AFTERWORD_OIDC_ALLOWED_HOSTS
 ): URL {
 	if (
 		typeof rawUrl !== 'string' ||
