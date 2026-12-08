@@ -585,7 +585,7 @@ def test_migration_44_repairs_rfc2822_read_dates_clears_fabricated_rss_outcomes_
 
     assert [
         item["version"] for item in rows("SELECT version FROM schema_migrations ORDER BY version")
-    ] == list(range(1, full_migrations[-1][0] + 1))
+    ] == list(range(1, GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION + 1))
 
     # Stored RFC 2822 dates converted to ISO-8601
     assert row("SELECT read_at FROM reads WHERE id=?", (r_pre_mid,))["read_at"] == "2020-01-15"

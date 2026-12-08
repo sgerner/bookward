@@ -4938,11 +4938,22 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
         if character == ";" and sqlite3.complete_statement(script[start : index + 1]):
             statement = script[start : index + 1].strip()
             if statement:
-                con.execute(statement)
+                _execute_migration_statement(con, statement)
             start = index + 1
     pending = script[start:]
     if pending.strip():
-        con.execute(pending)
+        _execute_migration_statement(con, pending)
+
+
+def _execute_migration_statement(con: sqlite3.Connection, statement: str) -> None:
+    """Run one statement; re-running an ADD COLUMN migration is a no-op."""
+
+    try:
+        con.execute(statement)
+    except sqlite3.OperationalError as exc:
+        is_add_column = re.match(r"\s*ALTER\s+TABLE\s+\S+\s+ADD\s+COLUMN\b", statement, re.I)
+        if not (is_add_column and "duplicate column name" in str(exc).lower()):
+            raise
 
 
 def _validate_migrations() -> None:
