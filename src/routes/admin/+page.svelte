@@ -14,6 +14,7 @@
 		type EnhanceValidatedFormOptions,
 		type StructuredFormState
 	} from '#lib/form-errors.js';
+	import { buildAccountOidcStartHref, resolveEnrollAlert } from '#lib/oidc-account-state.js';
 	import { createLogoutSubmit } from '#lib/reader-form-actions.js';
 	import type { ActionData, PageData } from './$types';
 	type AdminPageData = Omit<
@@ -58,81 +59,7 @@
 		}
 	});
 
-	function resolveAdminEnrollAlert(
-		reason: PageData['enrollError'] | boolean | undefined
-	): { message: string; tone: 'error' | 'warning' } | null {
-		if (!reason) return null;
-		switch (reason) {
-			case 'mismatch':
-				return {
-					tone: 'error',
-					message:
-						'That single sign-on identity is not linked to this account. Confirm using your connected SSO account.'
-				};
-			case 'no_identity':
-				return {
-					tone: 'error',
-					message:
-						'Link a single sign-on identity in Account settings before confirming with SSO.'
-				};
-			case 'stale_auth':
-				return {
-					tone: 'error',
-					message:
-						'The SSO provider did not confirm a fresh sign-in. Sign in again at your provider when prompted.'
-				};
-			case 'expired':
-				return {
-					tone: 'error',
-					message:
-						'The single sign-on confirmation expired or could not be verified. Select Confirm with SSO to try again.'
-				};
-			case 'rate_limited':
-				return {
-					tone: 'warning',
-					message:
-						'Too many single sign-on attempts are in progress. Wait a moment before confirming again.'
-				};
-			case 'callback_https':
-				return {
-					tone: 'error',
-					message:
-						'The SSO callback URL must use HTTPS. Update AFTERWORD_PUBLIC_URL or set OIDC_REDIRECT_URI to an https:// URL before confirming with SSO.'
-				};
-			case 'issuer_https':
-				return {
-					tone: 'error',
-					message:
-						'The configured SSO issuer must use HTTPS. Update OIDC_ISSUER to an https:// URL before confirming with SSO.'
-				};
-			case 'misconfigured':
-				return {
-					tone: 'error',
-					message:
-						'Single sign-on is misconfigured on this server. Check your OIDC_* settings before confirming with SSO.'
-				};
-			case 'provider_error':
-				return {
-					tone: 'error',
-					message:
-						'The SSO provider returned an invalid discovery, token, or key response. Verify your OIDC_ISSUER and client credentials before confirming again.'
-				};
-			case 'unavailable':
-				return {
-					tone: 'error',
-					message:
-						'Single sign-on confirmation is temporarily unavailable. Try again shortly.'
-				};
-			default:
-				return {
-					tone: 'error',
-					message:
-						'Single sign-on could not be confirmed. Complete a fresh sign-in with your connected SSO account and try again.'
-				};
-		}
-	}
-
-	const enrollAlert = $derived(resolveAdminEnrollAlert(data.enrollError));
+	const enrollAlert = $derived(resolveEnrollAlert(data.enrollError, 'admin'));
 
 	function formatBackupBytes(bytes: number) {
 		const safe = Math.max(0, Number(bytes ?? 0));
@@ -423,7 +350,7 @@
 										<p class="text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before changing account roles.</p>
 										<a
 											class="btn btn-sm btn-reflow preset-tonal-primary"
-											href="/auth/oidc/start?intent=enroll&amp;profile_id={encodeURIComponent(data.user?.profile_id ?? '')}&amp;next=%2Fadmin"
+											href={buildAccountOidcStartHref('enroll', data.user?.profile_id ?? '', { next: '/admin' })}
 										>Confirm with SSO</a>
 									</div>
 								{/if}
@@ -487,7 +414,7 @@
 											<p class="text-reflow text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before deleting an account.</p>
 											<a
 												class="btn btn-sm btn-reflow preset-tonal-primary"
-												href="/auth/oidc/start?intent=enroll&amp;profile_id={encodeURIComponent(data.user?.profile_id ?? '')}&amp;next=%2Fadmin"
+												href={buildAccountOidcStartHref('enroll', data.user?.profile_id ?? '', { next: '/admin' })}
 											>Confirm with SSO</a>
 										</div>
 									{/if}

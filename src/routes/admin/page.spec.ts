@@ -327,6 +327,135 @@ describe('admin page SSR', () => {
 		expect(verifiedSsoAdmin.body).not.toContain('Confirm with SSO');
 	});
 
+	it('renders all 11 admin OIDC enrollment failure alerts with exact copy, tones, and shared start links', () => {
+		const baseData = {
+			theme: DEFAULT_THEME,
+			mode: DEFAULT_MODE,
+			themeCss: null,
+			themeColor: getThemeColor(DEFAULT_THEME, 'dark'),
+			user: {
+				id: 'sso-admin',
+				profile_id: 'sso-admin-profile',
+				username: '',
+				has_local_username: false,
+				display_name: 'SSO Admin',
+				role: 'admin' as const,
+				must_change_password: false
+			},
+			current_user_id: 'sso-admin',
+			accounts: [
+				{
+					id: 'sso-admin',
+					profile_id: 'sso-admin-profile',
+					username: '',
+					has_local_username: false,
+					display_name: 'SSO Admin',
+					role: 'admin' as const,
+					status: 'active' as const
+				},
+				{
+					id: 'reader-2',
+					profile_id: 'reader-profile',
+					username: 'bob',
+					has_local_username: true,
+					display_name: 'Bob Reader',
+					role: 'user' as const,
+					status: 'active' as const
+				}
+			],
+			identityBackup: null,
+			password_enabled: false,
+			enrollment_verified: false,
+			recent_auth_verified: false,
+			enrollConfirmed: false,
+			enrollError: false as const
+		};
+
+		const noError = render(AdminPage, { props: { data: baseData, form: null } }).body;
+		expect(noError).not.toContain('role="alert"');
+		expect(
+			noError.match(
+				/href="\/auth\/oidc\/start\?intent=enroll&amp;profile_id=sso-admin-profile&amp;next=%2Fadmin"/g
+			) ?? []
+		).toHaveLength(3);
+
+		const failureCases = [
+			{
+				code: 'mismatch',
+				toneClass: 'preset-tonal-error',
+				message:
+					'That single sign-on identity is not linked to this account. Confirm using your connected SSO account.'
+			},
+			{
+				code: 'no_identity',
+				toneClass: 'preset-tonal-error',
+				message: 'Link a single sign-on identity in Account settings before confirming with SSO.'
+			},
+			{
+				code: 'stale_auth',
+				toneClass: 'preset-tonal-error',
+				message:
+					'The SSO provider did not confirm a fresh sign-in. Sign in again at your provider when prompted.'
+			},
+			{
+				code: 'expired',
+				toneClass: 'preset-tonal-error',
+				message:
+					'The single sign-on confirmation expired or could not be verified. Select Confirm with SSO to try again.'
+			},
+			{
+				code: 'rate_limited',
+				toneClass: 'preset-tonal-warning',
+				message:
+					'Too many single sign-on attempts are in progress. Wait a moment before confirming again.'
+			},
+			{
+				code: 'callback_https',
+				toneClass: 'preset-tonal-error',
+				message:
+					'The SSO callback URL must use HTTPS. Update AFTERWORD_PUBLIC_URL or set OIDC_REDIRECT_URI to an https:// URL before confirming with SSO.'
+			},
+			{
+				code: 'issuer_https',
+				toneClass: 'preset-tonal-error',
+				message:
+					'The configured SSO issuer must use HTTPS. Update OIDC_ISSUER to an https:// URL before confirming with SSO.'
+			},
+			{
+				code: 'misconfigured',
+				toneClass: 'preset-tonal-error',
+				message:
+					'Single sign-on is misconfigured on this server. Check your OIDC_* settings before confirming with SSO.'
+			},
+			{
+				code: 'provider_error',
+				toneClass: 'preset-tonal-error',
+				message:
+					'The SSO provider returned an invalid discovery, token, or key response. Verify your OIDC_ISSUER and client credentials before confirming again.'
+			},
+			{
+				code: 'unavailable',
+				toneClass: 'preset-tonal-error',
+				message: 'Single sign-on confirmation is temporarily unavailable. Try again shortly.'
+			},
+			{
+				code: '1',
+				toneClass: 'preset-tonal-error',
+				message:
+					'Single sign-on could not be confirmed. Complete a fresh sign-in with your connected SSO account and try again.'
+			}
+		] as const;
+
+		for (const { code, toneClass, message } of failureCases) {
+			const { body } = render(AdminPage, {
+				props: { data: { ...baseData, enrollError: code }, form: null }
+			});
+			expect(body).toContain(
+				`<p class="text-reflow rounded-xl p-4 text-sm ${toneClass} mt-5" role="alert">${message}</p>`
+			);
+		}
+	});
+
 	it('renders profile IDs, recovery holds, backup controls, and step-up account role controls', () => {
 		const { body } = render(AdminPage, {
 			props: {
