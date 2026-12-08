@@ -2867,4 +2867,147 @@ def test_verified_read_metadata_enforces_language_and_derivative_guards():
     )
     assert evidence_explicit_es["provider"] == "openlibrary"
     assert filtered_explicit_es["genres"] == ["Science fiction"]
+def test_covers_folded_title_and_author_matching_predicates():
+    assert covers._title_matches("Cien anos de soledad", "Cien años de soledad")
+    assert covers._title_matches("Piranesi", "Piranesi: A Novel")
+    assert covers._title_matches("Piranesi: A Novel", "Piranesi")
+    assert not covers._title_matches("Dune", "Dune: Messiah")
+    assert not covers._title_matches(
+        "The Dark Tower: The Gunslinger",
+        "The Dark Tower: The Drawing of the Three",
+    )
+
+    assert covers._author_matches("Gabriel Garcia Marquez", ["Gabriel García Márquez"])
+    assert covers._author_matches("Jose Saramago", ["José Saramago"])
+    assert covers._author_matches("Frank Herbert (Author)", ["Frank Herbert"])
+    assert covers._author_matches("F. Herbert", ["Frank Herbert"])
+    assert not covers._author_matches("Brian Herbert", ["Frank Herbert"])
+    assert not covers._author_matches("Herbert", ["Frank Herbert"])
+
+
+def test_catalog_lookups_strip_author_role_tags_and_match_folded_variants_and_share_cache():
+    ol_author_params = []
+    gb_queries = []
+
+    def handler(request):
+        if request.url.host == "openlibrary.org" and request.url.path == "/search.json":
+            ol_author_params.append(request.url.params.get("author", ""))
+            title_param = request.url.params.get("title", "")
+            if "Cien" in title_param:
+                return httpx.Response(
+                    200,
+                    json={
+                        "docs": [
+                            {
+                                "key": "/works/OLCIENW",
+                                "title": "Cien años de soledad",
+                                "author_name": ["Gabriel García Márquez"],
+                                "description": "The story of the Buendía family in Macondo.",
+                                "first_publish_year": 1967,
+                                "subject": ["Fiction", "Magical realism"],
+                                "cover_i": 12345,
+                            }
+                        ]
+                    },
+                )
+            if "Piranesi" in title_param:
+                return httpx.Response(
+                    200,
+                    json={
+                        "docs": [
+                            {
+                                "key": "/works/OLPIRANW",
+                                "title": "Piranesi: A Novel",
+                                "author_name": ["Susanna Clarke"],
+                                "description": "Piranesi lives in the House.",
+                                "first_publish_year": 2020,
+                                "subject": ["Fantasy"],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"docs": []})
+        if request.url.host == "www.googleapis.com":
+            gb_queries.append(request.url.params.get("q", ""))
+            q_param = request.url.params.get("q", "")
+            if "Cien" in q_param:
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": "gb-cien",
+                                "volumeInfo": {
+                                    "title": "Cien años de soledad",
+                                    "authors": ["Gabriel García Márquez"],
+                                    "description": "Classic Latin American novel.",
+                                    "categories": ["Fiction"],
+                                    "publishedDate": "1967-05-30",
+                                },
+                            }
+                        ]
+                    },
+                )
+            if "Piranesi" in q_param:
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "id": "gb-piranesi",
+                                "volumeInfo": {
+                                    "title": "Piranesi",
+                                    "authors": ["Susanna Clarke"],
+                                    "description": "Google Books synopsis for Piranesi.",
+                                    "categories": ["Fantasy"],
+                                    "publishedDate": "2020-09-15",
+                                },
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"items": []})
+        return httpx.Response(404)
+
+    async def run():
+        lookup_cache = {}
+        async with _provider_client(handler) as client:
+            first = await resolve_book_metadata(
+                "Cien anos de soledad",
+                "Gabriel Garcia Marquez (Author)",
+                client=client,
+                lookup_cache=lookup_cache,
+            )
+            # Second call with diacritics and no role tag must reuse lookup_cache.
+            second = await resolve_book_metadata(
+                "Cien años de soledad",
+                "Gabriel García Márquez",
+                client=client,
+                lookup_cache=lookup_cache,
+            )
+            subtitled = await resolve_book_metadata(
+                "Piranesi: A Novel",
+                "Susanna Clarke (Author)",
+                client=client,
+                lookup_cache=lookup_cache,
+            )
+        return first, second, subtitled
+
+    first, second, subtitled = asyncio.run(run())
+
+    # Outbound author queries must have stripped "(Author)".
+    assert ol_author_params == ["Gabriel Garcia Marquez", "Susanna Clarke"]
+    assert all("(Author)" not in q for q in gb_queries)
+    assert any("inauthor:Gabriel Garcia Marquez" in q for q in gb_queries)
+    assert any("inauthor:Susanna Clarke" in q for q in gb_queries)
+
+    # Folded diacritic and role-tag matching succeeded and shared cache (only 2 OL requests total).
+    assert first["provider"] == "openlibrary"
+    assert first["description"] == "The story of the Buendía family in Macondo."
+    assert first["cover_url"]
+    assert second["provider"] == "openlibrary"
+    assert second["description"] == first["description"]
+
+    # Explicit genre subtitle matched in both directions.
+    assert subtitled["description"] == "Google Books synopsis for Piranesi."
 

@@ -594,3 +594,197 @@ def test_refresh_read_work_identities_verifies_title_and_author_and_preserves_re
             == 1
         )
 
+
+@respx.mock
+def test_read_verification_preserves_work_id_and_accepts_folded_diacritics_subtitles_and_roles(
+    database, monkeypatch
+):
+    pin_openlibrary_dns(monkeypatch)
+    work_id = "/works/OL2468W"
+    piranesi_isbn = "9781635575637"
+
+    read = {
+        "title": "Cien anos de soledad",
+        "author": "Gabriel Garcia Marquez (Author)",
+        "additional_authors": "",
+        "openlibrary_work_id": work_id,
+    }
+    work_metadata = {
+        "work_id": work_id,
+        "provider": "openlibrary",
+        "provider_id": work_id,
+        "catalog_title": "Cien años de soledad",
+        "catalog_author": "Gabriel García Márquez",
+        "metadata_provenance": {
+            "source_payloads": [
+                {
+                    "provider": "openlibrary",
+                    "provider_id": work_id,
+                    "payload": {
+                        "title": "Cien años de soledad",
+                        "authors": ["Gabriel García Márquez"],
+                    },
+                }
+            ],
+            "fetch_trace": [],
+            "fields": {},
+        },
+    }
+    assert ingestion._openlibrary_work_identity_match(work_metadata, read) == (
+        True,
+        True,
+        True,
+    )
+
+    # _openlibrary_work_from_edition accepts folded diacritics, subtitles, and role tags,
+    # while rejecting distinct sequels and conflicting given names.
+    edition_payload = {
+        "title": "Cien años de soledad",
+        "isbn_13": ["9780060883287"],
+        "works": [{"key": work_id}],
+    }
+    assert (
+        ingestion._openlibrary_work_from_edition(
+            edition_payload,
+            "9780060883287",
+            read=read,
+            resolved_authors=["Gabriel García Márquez"],
+        )
+        == work_id
+    )
+    assert (
+        ingestion._openlibrary_work_from_edition(
+            {
+                "title": "Dune: Messiah",
+                "isbn_13": ["9780441172696"],
+                "works": [{"key": "/works/OLDUNE2W"}],
+            },
+            "9780441172696",
+            read={"title": "Dune", "author": "Frank Herbert"},
+            resolved_authors=["Frank Herbert"],
+        )
+        == ""
+    )
+    assert (
+        ingestion._openlibrary_work_from_edition(
+            {
+                "title": "Dune",
+                "isbn_13": ["9780441172719"],
+                "works": [{"key": "/works/OLDUNE1W"}],
+            },
+            "9780441172719",
+            read={"title": "Dune", "author": "Frank Herbert"},
+            resolved_authors=["Brian Herbert"],
+        )
+        == ""
+    )
+
+    # _verified_read_metadata ISBN branch accepts explicit genre subtitles, diacritics, and role tags.
+    isbn_read = {
+        "title": "Piranesi",
+        "author": "Susanna Clarke (Author)",
+        "additional_authors": "",
+        "isbn": piranesi_isbn,
+        "openlibrary_work_id": "",
+    }
+    isbn_metadata = {
+        "description": "Piranesi's house is no ordinary building.",
+        "description_kind": "synopsis",
+        "genres": ["Fantasy"],
+        "cover_url": "https://covers.openlibrary.org/b/id/100-L.jpg",
+        "release_date": "2020-09-15",
+        "date_kind": "day",
+        "metadata_provenance": {
+            "fetch_trace": [
+                {
+                    "provider": "openlibrary",
+                    "provider_id": "/works/OLPIRW",
+                    "query_kind": "isbn",
+                    "status": "matched",
+                }
+            ],
+            "source_payloads": [
+                {
+                    "provider": "openlibrary",
+                    "provider_id": "/works/OLPIRW",
+                    "payload": {
+                        "title": "Piranesi: A Novel",
+                        "authors": ["Susanna Clarke"],
+                        "identifiers": [piranesi_isbn],
+                    },
+                }
+            ],
+            "fields": {
+                "description": {
+                    "provider": "openlibrary",
+                    "provider_id": "/works/OLPIRW",
+                    "kind": "synopsis",
+                    "source_field": "description",
+                }
+            },
+        },
+    }
+    verified_fields, evidence, verified_work_id = ingestion._verified_read_metadata(
+        isbn_metadata, isbn_read
+    )
+    assert verified_fields["description"] == "Piranesi's house is no ordinary building."
+    assert evidence["provider"] == "openlibrary"
+    assert verified_work_id == ""
+
+    # End-to-end refresh_read_metadata preserves openlibrary_work_id without clearing it
+    # when the Open Library work author differs only by Latin diacritics / role tags.
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        read_id = con.execute(
+            "INSERT INTO reads(title,author,isbn,openlibrary_work_id,rating,read_at,source) "
+            "VALUES(?,?,?,?,?,?,'goodreads_csv')",
+            (
+                "Cien anos de soledad",
+                "Gabriel Garcia Marquez (Author)",
+                "",
+                work_id,
+                5.0,
+                "2024-06-01",
+            ),
+        ).lastrowid
+
+    clear_calls = []
+    orig_clear = ingestion._clear_contradicted_read_work_id
+
+    def spy_clear(*args, **kwargs):
+        clear_calls.append(args)
+        return orig_clear(*args, **kwargs)
+
+    monkeypatch.setattr(ingestion, "_clear_contradicted_read_work_id", spy_clear)
+
+    respx.get(f"https://{PINNED_ADDRESS}{work_id}.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "key": work_id,
+                "title": "Cien años de soledad",
+                "description": {"value": "Seven generations of the Buendía family."},
+                "authors": [{"author": {"key": "/authors/OL9999A"}}],
+                "subjects": ["Fiction", "Magical realism"],
+            },
+        )
+    )
+    respx.get(f"https://{PINNED_ADDRESS}/authors/OL9999A.json").mock(
+        return_value=httpx.Response(200, json={"name": "Gabriel García Márquez"})
+    )
+
+    stats = asyncio.run(ingestion.refresh_read_metadata(limit=5))
+    assert stats["checked"] == 1
+    assert stats["updated"] == 1
+    assert clear_calls == []
+    assert row("SELECT openlibrary_work_id FROM reads WHERE id=?", (read_id,)) == {
+        "openlibrary_work_id": work_id
+    }
+    assert row("SELECT verified_work_id,description FROM read_metadata WHERE read_id=?", (read_id,)) == {
+        "verified_work_id": work_id,
+        "description": "Seven generations of the Buendía family.",
+    }
+    # Cached read metadata should not be marked due again on diacritic/role differences.
+    assert ingestion.read_metadata_refresh_remaining() == 0
+
+

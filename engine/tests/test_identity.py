@@ -3826,6 +3826,60 @@ def test_decoupled_folded_author_dispatch_and_particle_surname_and_secondary_rol
     assert not WorkIdentityIndex.from_items([sequel_one]).matches(sequel_two)
     assert not ReadIdentityIndex.from_reads([sequel_one]).matches(sequel_two)
     assert not AsymmetricIdentityLookup.from_rows([sequel_one]).matches(sequel_two)
+def test_shared_folded_title_and_author_predicates_preserve_guardrails():
+    from afterword_engine.identity import (
+        book_catalog_title_identity_key,
+        canonical_part,
+        clean_author_query,
+        folded_author_cache_key,
+        folded_author_matches,
+        folded_title_matches,
+    )
+
+    # Folded title matching: diacritics, explicit genre/edition subtitles, and omitted-subtitle prefix.
+    assert folded_title_matches("Cien anos de soledad", "Cien años de soledad")
+    assert folded_title_matches("Piranesi", "Piranesi: A Novel")
+    assert folded_title_matches("Piranesi: A Novel", "Piranesi")
+    assert folded_title_matches("Dune", "Dune: Deluxe Edition")
+    assert folded_title_matches("The Dark Tower", "The Dark Tower: The Gunslinger")
+
+    # Strict sequel separation: never match distinct sequels or prefix-to-prefix.
+    assert not folded_title_matches("Dune", "Dune: Messiah")
+    assert not folded_title_matches(
+        "The Dark Tower: The Gunslinger",
+        "The Dark Tower: The Drawing of the Three",
+    )
+    assert not folded_title_matches("", "Dune")
+    assert not folded_title_matches("Dune", None)
+
+    # Folded author matching: diacritics, role tags, primary priority, and initial+surname fallback.
+    assert folded_author_matches("Gabriel Garcia Marquez", "Gabriel García Márquez")
+    assert folded_author_matches("Jose Saramago", ["José Saramago"])
+    assert folded_author_matches("Frank Herbert (Author)", ["Frank Herbert"])
+    assert folded_author_matches("F. Herbert", ["Frank Herbert"])
+    assert folded_author_matches("Ursula K. Le Guin", ["Ursula Le Guin"])
+    assert not folded_author_matches("Brian Herbert", ["Frank Herbert"])
+    assert not folded_author_matches("Herbert", ["Frank Herbert"])
+    assert not folded_author_matches(
+        "José Saramago (Author), Giovanni Pontiero (Translator)",
+        ["Giovanni Pontiero"],
+    )
+
+    # Query cleaning and cache-key normalization.
+    assert clean_author_query("Frank Herbert (Author)") == "Frank Herbert"
+    assert clean_author_query("Frank Herbert [Author]") == "Frank Herbert"
+    assert (
+        clean_author_query("José Saramago (Author), Giovanni Pontiero (Translator)")
+        == "José Saramago"
+    )
+    assert clean_author_query("Unknown (Author)") == ""
+    assert folded_author_cache_key("Gabriel García Márquez (Author)") == folded_author_cache_key(
+        "Gabriel Garcia Marquez"
+    )
+
+    # Backward compatibility: unfolded helpers stay unfolded.
+    assert canonical_part("Cien años de soledad") == "cien años de soledad"
+    assert book_catalog_title_identity_key("Cien años de soledad") == "cien años de soledad"
 
 
 
