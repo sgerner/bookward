@@ -11187,6 +11187,7 @@ async def scan_source(source):
                 {k: v for k, v in item.items() if k != "_scan_enrichment_id"}
                 for item in chunk_accepted
             ]
+            await _wait_for_source_commit_gate()
             await asyncio.to_thread(
                 _persist_scanned_candidate_chunk,
                 source,
