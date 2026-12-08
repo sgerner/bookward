@@ -108,6 +108,22 @@ def test_parse_pasted_book_list_detailed_respects_max_items_and_skip_cap(monkeyp
     assert parsed["truncated"] is True
 
 
+def test_parse_pasted_book_list_skips_role_word_by_clauses():
+    sample = "\n".join(
+        [
+            "The Odyssey by Homer, translated by Emily Wilson",
+            "Collected Stories by Jane Doe, edited by Bob Roe",
+            "Stand By Me by Stephen King",
+        ]
+    )
+    items = parse_pasted_book_list(sample, source_url="")
+    assert [(i["title"], i["author"]) for i in items] == [
+        ("The Odyssey", "Homer"),
+        ("Collected Stories", "Jane Doe"),
+        ("Stand By Me", "Stephen King"),
+    ]
+
+
 def test_paste_source_preview_is_stateless_and_reports_diagnostics(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
     initialize(seed_demo=False)

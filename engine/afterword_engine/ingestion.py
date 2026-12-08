@@ -11516,6 +11516,29 @@ def _paren_depth_before(text: str, pos: int) -> int:
     return depth
 
 
+_PASTED_BY_ROLE_WORDS = frozenset(
+    {
+        "translated",
+        "edited",
+        "illustrated",
+        "narrated",
+        "read",
+        "foreword",
+        "introduction",
+        "adapted",
+        "retold",
+        "compiled",
+        "selected",
+    }
+)
+
+
+_PASTED_BY_ROLE_CLAUSE_RE = re.compile(
+    r"[,;]?\s+(?:" + "|".join(sorted(_PASTED_BY_ROLE_WORDS)) + r")\s+by\s+.*$",
+    re.IGNORECASE,
+)
+
+
 def _parse_pasted_line_by(line: str) -> tuple[str, str, str] | None:
     lower = line.lower()
     for marker in (", by ", " by "):
@@ -11533,9 +11556,13 @@ def _parse_pasted_line_by(line: str) -> tuple[str, str, str] | None:
             search_start = pos + 1
         for pos in reversed(candidates):
             title = line[:pos].strip()
+            preceding = title.split()[-1].strip(".,;:()[]").lower() if title else ""
+            if preceding in _PASTED_BY_ROLE_WORDS:
+                continue
             author_part = line[pos + len(marker) :].strip()
             if title and author_part:
                 author, rest = _split_author_and_rest(author_part)
+                author = _PASTED_BY_ROLE_CLAUSE_RE.sub("", author).strip(" ,;")
                 if author:
                     return title, author, rest
     return None
