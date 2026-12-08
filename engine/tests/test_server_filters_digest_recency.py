@@ -830,9 +830,10 @@ def test_filtered_slate_maintains_stable_rank_and_diversity_with_mixed_coauthor_
     # Meridian's first two Space Opera books stay at #1 and #2 despite n1/n2 in Cyber Noir;
     # m3 and r2 at indices 6 and 7 swap out for tie_b and tie_a (recommendation_list breaks
     # tied scores by id DESC, and diversify_discovery_slate preserves that input order)
-    # without promoting r2 (saturated "cd relay") into slot 7.
+    # without promoting r2 (saturated "cd relay") into slot 7. Under discovery-slate-v4,
+    # diversification continues onto page two and promotes tail_1 ahead of evicted repeats.
     assert full_ids[:8] == [m1, m2, r1, lead_1, lead_2, lead_3, tie_b, tie_a]
-    assert full_ids[8:] == [m3, r2, tail_1]
+    assert full_ids[8:] == [tail_1, m3, r2]
 
     top_eight = first_full[:8]
     contributor_counts: dict[str, int] = {}

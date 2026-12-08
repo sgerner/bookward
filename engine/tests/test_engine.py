@@ -4381,16 +4381,18 @@ def test_tracked_recommendations_defers_provenance_hydration_until_after_paginat
     assert unhydrated[1]["genres"] == ["Fantasy", "Dark Academia"]
     assert unhydrated[1]["_raw_genres"] == ["Fantasy", "series:alex_stern", "Dark Academia"]
 
-    # First Discover page hydrates only the 8 sliced IDs out of 200 recommended candidates
+    # First Discover page hydrates the recommended pool once before v4 series-cap
+    # diversification (never re-querying post-slice) and captures series_label
+    # in decision evidence for deterministic v4 replay.
     served, run_id = main_module.tracked_recommendations(
         status="recommended", limit=8, offset=0
     )
     assert len(served) == 8
-    expected_first_page_ids = sorted(
-        [obelisk_id, hell_bent_id, expanse_id, piranesi_id, *tail_ids[:4]]
+    expected_recommended_ids = sorted(
+        [obelisk_id, hell_bent_id, expanse_id, piranesi_id, *tail_ids]
     )
-    assert provenance_batches == [expected_first_page_ids]
-    assert len(derive_calls) == 8
+    assert provenance_batches == [expected_recommended_ids]
+    assert len(derive_calls) == len(expected_recommended_ids)
     assert served[0]["series_label"] == "The Broken Earth"
     assert served[1]["series_label"] == "Alex Stern"
     assert served[1]["genres"] == ["Fantasy", "Dark Academia"]
@@ -4404,14 +4406,16 @@ def test_tracked_recommendations_defers_provenance_hydration_until_after_paginat
     assert evidence is not None and evidence["capture_status"] == "complete"
     assert len(evidence["decision"]["pools"]["base"]) == 200
     assert all("_raw_genres" not in item for item in evidence["decision"]["pools"]["base"])
-    assert all("series_label" not in item for item in evidence["decision"]["pools"]["base"])
+    assert all("series_label" in item for item in evidence["decision"]["pools"]["base"])
+    assert evidence["decision"]["pools"]["base"][0]["series_label"] == "The Broken Earth"
     assert all("_raw_genres" not in item for item in evidence["decision"]["pools"]["final"])
     for exposure in evidence["served_exposures"]:
         snap = json.loads(exposure["candidate_snapshot_json"])
         assert "_raw_genres" not in snap
-        assert "series_label" not in snap
+        assert "series_label" in snap
 
-    # Discover scroll page (offset=24, limit=8) hydrates only the 8 scrolled IDs
+    # Discover scroll page (offset=24, limit=8) hydrates recommended once before
+    # v4 diversification and never re-queries post-slice
     provenance_batches.clear()
     derive_calls.clear()
     paged_slice, paged_run_id, paged_has_more = main_module.tracked_recommendations_page(
@@ -4420,11 +4424,12 @@ def test_tracked_recommendations_defers_provenance_hydration_until_after_paginat
     assert len(paged_slice) == 8
     assert paged_run_id
     assert paged_has_more is True
-    assert provenance_batches == [sorted(int(item["id"]) for item in paged_slice)]
-    assert len(derive_calls) == 8
+    assert provenance_batches == [expected_recommended_ids]
+    assert len(derive_calls) == len(expected_recommended_ids)
     assert all("_raw_genres" not in item for item in paged_slice)
 
-    # Overview payload (view=None and view="discover") hydrates only sliced cards
+    # Overview payload (view=None) hydrates recommended before v4 diversification
+    # and still defers saved (non-recommended) cards until after pagination
     provenance_batches.clear()
     provenance_connections.clear()
     derive_calls.clear()
@@ -4432,10 +4437,12 @@ def test_tracked_recommendations_defers_provenance_hydration_until_after_paginat
     assert len(overview["recommendations"]) == 6  # 4 recommended + 2 saved
     assert len(overview["decisions"]) == 1
     assert provenance_batches == [
-        sorted([obelisk_id, hell_bent_id, expanse_id, piranesi_id, saved_first_id, saved_second_id])
+        expected_recommended_ids,
+        sorted([saved_first_id, saved_second_id]),
     ]
     assert provenance_connections[0] is not None
-    assert len(derive_calls) == 7  # 6 recommendations + 1 decision card
+    assert provenance_connections[1] is not None
+    assert len(derive_calls) == len(expected_recommended_ids) + 3  # 200 recommended + 2 saved + 1 decision card
     assert all("_raw_genres" not in item for item in overview["recommendations"])
     assert all("_raw_genres" not in item for item in overview["decisions"])
 
@@ -4445,21 +4452,21 @@ def test_tracked_recommendations_defers_provenance_hydration_until_after_paginat
         view="discover", recommendation_limit=4
     )
     assert len(discover_overview["recommendations"]) == 4
-    assert provenance_batches == [
-        sorted([obelisk_id, hell_bent_id, expanse_id, piranesi_id])
-    ]
-    assert len(derive_calls) == 4
+    assert provenance_batches == [expected_recommended_ids]
+    assert len(derive_calls) == len(expected_recommended_ids)
     assert all("_raw_genres" not in item for item in discover_overview["recommendations"])
 
-    # Genre filter with empty search defers hydration until after pagination
+    # Genre filter narrows the pool before v4 pre-diversification hydration so only
+    # Fantasy items are hydrated and never re-queried post-slice
     provenance_batches.clear()
     derive_calls.clear()
     fantasy_page, _ = main_module.tracked_recommendations(
         status="recommended", genre="Fantasy", limit=2, offset=0
     )
+    expected_fantasy_ids = sorted([obelisk_id, hell_bent_id, piranesi_id, *tail_ids[:4]])
     assert [item["id"] for item in fantasy_page] == [obelisk_id, hell_bent_id]
-    assert provenance_batches == [sorted([obelisk_id, hell_bent_id])]
-    assert len(derive_calls) == 2
+    assert provenance_batches == [expected_fantasy_ids]
+    assert len(derive_calls) == len(expected_fantasy_ids)
     assert [item["series_label"] for item in fantasy_page] == [
         "The Broken Earth",
         "Alex Stern",
@@ -4630,7 +4637,7 @@ def test_tracked_recommendations_provenance_hydration_reuses_connection_forwards
         main_module, "recommendation_list", tracking_recommendation_list
     )
 
-    # 1. Supplied connection is reused for post-pagination provenance hydration (no extra connect() calls)
+    # 1. Supplied connection is reused for pre-diversification provenance hydration (no extra connect() calls)
     with main_module.connect() as supplied_con:
         opened_connections.clear()
         seen_prov_calls.clear()
@@ -4644,14 +4651,14 @@ def test_tracked_recommendations_provenance_hydration_reuses_connection_forwards
     assert run_id == ""
     assert len(opened_connections) == 0
     assert seen_hydrate_flags == [False]
-    assert seen_prov_calls == [(sorted(inserted_ids[:2]), supplied_con)]
+    assert seen_prov_calls == [(sorted(inserted_ids), supplied_con)]
     assert [item["series_label"] for item in recs] == [
         "The Broken Earth",
         "Alex Stern",
     ]
     assert all("_raw_genres" not in item for item in recs)
 
-    # 2. Post-LLM connection=None path hydrates sliced items via rows() without holding read_con
+    # 2. Post-LLM connection=None path hydrates recommended items via rows() without holding read_con
     with original_main_connect() as prep_con:
         prepared = main_module._prepare_tracked_recommendations(
             connection=prep_con,
@@ -4667,7 +4674,7 @@ def test_tracked_recommendations_provenance_hydration_reuses_connection_forwards
         track=False,
         track_impressions=False,
     )
-    assert seen_prov_calls == [(sorted(inserted_ids[:2]), None)]
+    assert seen_prov_calls == [(sorted(inserted_ids), None)]
     assert [item["series_label"] for item in llm_released_recs] == [
         "The Broken Earth",
         "Alex Stern",
@@ -4689,7 +4696,10 @@ def test_tracked_recommendations_provenance_hydration_reuses_connection_forwards
             track_impressions=False,
         )
     assert seen_hydrate_flags == [False, False]
-    assert seen_prov_calls == [(sorted(inserted_ids[:2]), supplied_con)]
+    assert seen_prov_calls == [
+        (sorted(inserted_ids), supplied_con),
+        (sorted(inserted_ids[:2]), supplied_con),
+    ]
     assert [item["series_label"] for item in fb_recs] == [
         "The Broken Earth",
         "Alex Stern",
@@ -4711,9 +4721,10 @@ def test_tracked_recommendations_provenance_hydration_reuses_connection_forwards
         track=False,
         track_impressions=False,
     )
-    assert len(seen_prov_calls) == 1
-    assert seen_prov_calls[0][0] == sorted(inserted_ids[:2])
-    assert seen_prov_calls[0][1] is not None
+    assert len(seen_prov_calls) == 2
+    assert seen_prov_calls[0] == (sorted(inserted_ids), None)
+    assert seen_prov_calls[1][0] == sorted(inserted_ids[:2])
+    assert seen_prov_calls[1][1] is not None
     assert [item["series_label"] for item in fb_none_recs] == [
         "The Broken Earth",
         "Alex Stern",
