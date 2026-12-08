@@ -422,4 +422,57 @@ describe("public API proxy", () => {
     );
     expect(await response.text()).toBe(opmlXml);
   });
+
+  it("proxies Swagger UI HTML, OpenAPI JSON, and vendored JS/CSS assets with preserved content-type headers", async () => {
+    const cases = [
+      {
+        path: "docs",
+        contentType: "text/html; charset=utf-8",
+        body: "<!DOCTYPE html><title>Bookward API</title>",
+      },
+      {
+        path: "openapi.json",
+        contentType: "application/json",
+        body: JSON.stringify({ openapi: "3.1.0", paths: { "/api/v1/recommendations": {} } }),
+      },
+      {
+        path: "docs/assets/swagger-ui.css",
+        contentType: "text/css; charset=utf-8",
+        body: ".swagger-ui { color: inherit; }",
+      },
+      {
+        path: "docs/assets/swagger-ui-bundle.js",
+        contentType: "application/javascript; charset=utf-8",
+        body: "window.SwaggerUIBundle = {};",
+      },
+    ];
+
+    const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      const matched = cases.find((entry) => url.endsWith(`/api/v1/${entry.path}`));
+      if (!matched) return new Response("Not Found", { status: 404 });
+      return new Response(init?.method === "HEAD" ? null : matched.body, {
+        status: 200,
+        headers: {
+          "content-type": matched.contentType,
+          "cache-control": "public, max-age=300",
+        },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    for (const entry of cases) {
+      const request = new Request(`http://bookward.test/api/v1/${entry.path}`);
+      const response = await proxyApi(eventFor(request, entry.path));
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe(entry.contentType);
+      expect(response.headers.get("cache-control")).toBe("public, max-age=300");
+      expect(await response.text()).toBe(entry.body);
+
+      const headResponse = await proxyApi(
+        eventFor(new Request(`http://bookward.test/api/v1/${entry.path}`, { method: "HEAD" }), entry.path),
+      );
+      expect(headResponse.status).toBe(200);
+      expect(headResponse.headers.get("content-type")).toBe(entry.contentType);
+    }
+  });
 });

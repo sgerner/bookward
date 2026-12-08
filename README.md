@@ -104,7 +104,7 @@ The v1 API supports recommendations and feedback, source listing and management,
 - `POST /api/v1/sync` — queue a source refresh and return a job ID.
 - `GET /api/v1/jobs/{id}` — check a background job.
 
-The engine also publishes the complete interactive OpenAPI schema at `/openapi.json` and Swagger UI at `/docs` when it is run directly. The web application proxy keeps `/api/v1` available at the public Bookward URL.
+Interactive v1 API documentation (self-hosted Swagger UI with no external CDN requests) is served on the public Bookward web origin at `/api/v1/docs`, and the filtered v1 OpenAPI JSON schema is available at `/api/v1/openapi.json`. The web application proxy keeps `/api/v1` and its documentation available at the public Bookward URL without exposing the engine.
 
 Keep the engine port private; the versioned web proxy is the intended external API boundary. New personal API tokens default to read-only access (`GET` endpoints only) with a 90-day expiration, and can also be created with read-and-write access and 7-day, 30-day, 1-year, custom (1–366 days), or no-expiration lifetimes; existing legacy tokens retain read-and-write access without expiration until revoked. Revoke unused or compromised tokens promptly in Settings.
 

@@ -3163,6 +3163,22 @@
       <span class="block text-xs font-semibold uppercase tracking-wide text-surface-600-400">API base URL</span>
       <code class="url-reflow mt-1 block text-surface-950-50">{page.url.origin}/api/v1</code>
       <span class="text-reflow mt-2 block text-xs leading-5 text-surface-700-300">Send the token as <code class="code-reflow wrap-anywhere">Authorization: Bearer &lt;token&gt;</code>. Read-only tokens allow <code class="code-reflow wrap-anywhere">GET</code> requests; read and write tokens can also manage sources, record choices, and run sync jobs.</span>
+      <div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+        <a
+          class="inline-flex min-h-6 items-center gap-1 font-medium text-primary-600-400 underline underline-offset-2"
+          href="/api/v1/docs"
+          target="_blank"
+          rel="noopener noreferrer"
+          >Interactive API docs <ExternalLink size={13} aria-hidden="true" /></a
+        >
+        <a
+          class="inline-flex min-h-6 items-center gap-1 font-medium text-primary-600-400 underline underline-offset-2"
+          href="/api/v1/openapi.json"
+          target="_blank"
+          rel="noopener noreferrer"
+          >OpenAPI schema <ExternalLink size={13} aria-hidden="true" /></a
+        >
+      </div>
     </div>
 
     {#if revealedApiToken}

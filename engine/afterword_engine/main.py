@@ -17,6 +17,7 @@ import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlparse
@@ -24,7 +25,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from contextlib import asynccontextmanager, suppress
 import httpx
 from fastapi import APIRouter, Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.routing import APIRoute
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
@@ -2424,6 +2428,19 @@ def _recover_profile_for_request(profile_id: str) -> None:
         _ensure_profile_database(profile_id, queue_initial_sync=False)
 
 
+_PUBLIC_V1_DOC_PATHS: frozenset[str] = frozenset({
+    "/api/v1/openapi.json",
+    "/api/v1/docs",
+})
+_PUBLIC_V1_DOC_ASSET_PREFIX = "/api/v1/docs/assets/"
+
+
+def _is_public_v1_doc_request(method: str, path: str) -> bool:
+    if method.upper() not in {"GET", "HEAD"}:
+        return False
+    return path in _PUBLIC_V1_DOC_PATHS or path.startswith(_PUBLIC_V1_DOC_ASSET_PREFIX)
+
+
 @app.middleware("http")
 async def authenticate_engine_request(request: Request, call_next):
     """Select a profile only from a verified session or profile-owned API token."""
@@ -2440,6 +2457,8 @@ async def authenticate_engine_request(request: Request, call_next):
     )
 
     if path == "/api/v1" or path.startswith("/api/v1/"):
+        if _is_public_v1_doc_request(request.method, path):
+            return await call_next(request)
         authorization = request.headers.get("authorization", "")
         api_key_header = request.headers.get("x-api-key")
         bearer = ""
@@ -14962,28 +14981,43 @@ api_v1 = APIRouter(
 )
 
 
+_API_V1_ENDPOINT_KEY_OVERRIDES: dict[tuple[str, str], str] = {
+    ("PUT", "/api/v1/reading-history/{read_id}"): "reading_history_rating",
+    ("DELETE", "/api/v1/reading-history/{read_id}"): "reading_history_delete",
+    ("POST", "/api/v1/recommendations/{candidate_id}/feedback"): "feedback",
+    ("POST", "/api/v1/recommendations/{candidate_id}/undo"): "undo",
+    ("POST", "/api/v1/recommendations/{candidate_id}/read"): "mark_read",
+    ("GET", "/api/v1/sources/opml"): "sources_opml_export",
+    ("POST", "/api/v1/sources/opml"): "sources_opml_import",
+}
+
+
+def _public_v1_endpoints() -> dict[str, str]:
+    entries: list[tuple[str, str, str]] = []
+    for route in api_v1.routes:
+        if not isinstance(route, APIRoute):
+            continue
+        for method in sorted((route.methods or set()) - {"HEAD", "OPTIONS"}):
+            key = (
+                _API_V1_ENDPOINT_KEY_OVERRIDES.get((method, route.path))
+                or route.name.removeprefix("api_")
+            )
+            entries.append((route.path, method, key))
+    entries.sort(key=lambda item: (item[0], item[1]))
+    return {key: f"{method} {path}" for path, method, key in entries}
+
+
 @api_v1.get("")
 def api_root():
     return {
         "name": "Bookward API",
         "version": "1",
-        "authentication": "Bearer API token",
-        "documentation": "GET /openapi.json or /docs on the engine",
-        "endpoints": {
-            "overview": "GET /api/v1/overview",
-            "reading_history": "GET /api/v1/reading-history",
-            "reading_history_rating": "PUT /api/v1/reading-history/{id}",
-            "reading_history_delete": "DELETE /api/v1/reading-history/{id}",
-            "recommendations": "GET /api/v1/recommendations",
-            "feedback": "POST /api/v1/recommendations/{id}/feedback",
-            "undo": "POST /api/v1/recommendations/{id}/undo",
-            "mark_read": "POST /api/v1/recommendations/{id}/read",
-            "sources": "GET /api/v1/sources",
-            "sources_opml_export": "GET /api/v1/sources/opml",
-            "sources_opml_import": "POST /api/v1/sources/opml",
-            "sync": "POST /api/v1/sync",
-            "digest_preview": "GET /api/v1/digest/preview",
+        "authentication": "Bearer API token or X-API-Key header",
+        "documentation": {
+            "swagger_ui": "/api/v1/docs",
+            "openapi": "/api/v1/openapi.json",
         },
+        "endpoints": _public_v1_endpoints(),
     }
 
 
@@ -15220,3 +15254,96 @@ async def api_librarr_download(payload: LibrarrDownloadIn):
 
 
 app.include_router(api_v1)
+
+_SWAGGER_UI_ASSET_DIR = Path(__file__).resolve().parent / "static" / "swagger_ui"
+_SWAGGER_UI_ASSETS: dict[str, tuple[str, str]] = {
+    "swagger-ui-bundle.js": ("swagger-ui-bundle.js", "application/javascript; charset=utf-8"),
+    "swagger-ui.css": ("swagger-ui.css", "text/css; charset=utf-8"),
+}
+_OPENAPI_HTTP_METHODS: frozenset[str] = frozenset({
+    "get",
+    "put",
+    "post",
+    "delete",
+    "options",
+    "head",
+    "patch",
+    "trace",
+})
+
+
+@lru_cache(maxsize=1)
+def _public_v1_openapi_schema() -> dict[str, Any]:
+    schema = get_openapi(
+        title="Bookward API",
+        version="1",
+        description=(
+            "Public versioned HTTP API for Bookward automations and integrations. "
+            "Authenticate requests with a personal API token via "
+            "`Authorization: Bearer <token>` or `X-API-Key: <token>`."
+        ),
+        routes=api_v1.routes,
+    )
+    components = schema.setdefault("components", {})
+    security_schemes = components.setdefault("securitySchemes", {})
+    security_schemes.setdefault("HTTPBearer", {"type": "http", "scheme": "bearer"})
+    security_schemes["APIKeyHeader"] = {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key",
+    }
+    for path_item in schema.get("paths", {}).values():
+        if not isinstance(path_item, dict):
+            continue
+        for method_name, operation in path_item.items():
+            if method_name.lower() in _OPENAPI_HTTP_METHODS and isinstance(operation, dict):
+                operation["security"] = [{"HTTPBearer": []}, {"APIKeyHeader": []}]
+    return schema
+
+
+@lru_cache(maxsize=4)
+def _load_swagger_ui_asset(asset_name: str) -> tuple[bytes, str] | None:
+    asset = _SWAGGER_UI_ASSETS.get(asset_name)
+    if asset is None:
+        return None
+    filename, media_type = asset
+    return (_SWAGGER_UI_ASSET_DIR / filename).read_bytes(), media_type
+
+
+@app.api_route("/api/v1/openapi.json", methods=["GET", "HEAD"], include_in_schema=False)
+def api_v1_openapi():
+    return JSONResponse(
+        content=_public_v1_openapi_schema(),
+        headers={"Cache-Control": "public, max-age=300"},
+    )
+
+
+@app.api_route("/api/v1/docs", methods=["GET", "HEAD"], include_in_schema=False)
+def api_v1_swagger_ui():
+    response = get_swagger_ui_html(
+        openapi_url="/api/v1/openapi.json",
+        title="Bookward API — Swagger UI",
+        swagger_js_url="/api/v1/docs/assets/swagger-ui-bundle.js",
+        swagger_css_url="/api/v1/docs/assets/swagger-ui.css",
+        swagger_favicon_url="/favicon.svg",
+        swagger_ui_parameters={"persistAuthorization": True},
+    )
+    response.headers["Cache-Control"] = "public, max-age=300"
+    return response
+
+
+@app.api_route(
+    "/api/v1/docs/assets/{asset_name:path}",
+    methods=["GET", "HEAD"],
+    include_in_schema=False,
+)
+def api_v1_swagger_ui_asset(asset_name: str):
+    loaded = _load_swagger_ui_asset(asset_name)
+    if loaded is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    content, media_type = loaded
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
