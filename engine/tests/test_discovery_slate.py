@@ -788,3 +788,83 @@ def test_end_to_end_series_hydration_and_v4_decision_evidence_replay(
     assert v3_replay["matches_archived"] is True
 
 
+
+
+def test_v4_decision_record_with_hydrated_series_labels_replays_same_order(
+    tmp_path: Path, monkeypatch
+):
+    import copy
+
+    from afterword_engine.database import connect
+    from afterword_engine.decision_evidence import (
+        load_decision_evidence,
+        replay_decision_evidence,
+    )
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "slate-v4-replay.db"))
+    monkeypatch.setattr(settings, "exploration_enabled", False)
+    initialize()
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("UPDATE candidates SET status='rejected'")
+        seeded = [
+            ("Dune (Dune #1)", "Frank Herbert", 100.0),
+            ("Dune Messiah (Dune #2)", "Frank Herbert", 99.5),
+            ("Children of Dune (Dune #3)", "Brian Herbert", 99.0),
+            ("Left Hand of Darkness", "Ursula K. Le Guin", 98.5),
+            ("Parable of the Sower", "Octavia E. Butler", 98.0),
+            ("Piranesi", "Susanna Clarke", 97.5),
+        ]
+        ids = []
+        for idx, (title, author, score) in enumerate(seeded, start=1):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                "VALUES(?,?,?,'recommended',?,?)",
+                (title, author, score, source_id, f"v4-replay-{idx}"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+            ids.append(cid)
+
+    vectors = {cid: [0.0] * len(ids) for cid in ids}
+    for pos, cid in enumerate(ids):
+        vectors[cid][pos] = 1.0
+    monkeypatch.setattr(
+        "afterword_engine.main.load_cached_candidate_vectors",
+        lambda items, connection=None: vectors,
+    )
+
+    served, run_id = tracked_recommendations(status="recommended", limit=20)
+    served_ids = [item["id"] for item in served]
+
+    with connect() as con:
+        evidence = load_decision_evidence(con, run_id)
+    assert evidence is not None
+    decision = evidence["decision"]
+    assert decision["policy"]["discovery_slate"]["policy_version"] == "discovery-slate-v4"
+
+    # Every recommended item in the stored base pool carries its hydrated series label.
+    base = decision["pools"]["base"]
+    assert all("series_label" in item for item in base if item["status"] == "recommended")
+    assert {i["id"]: i["series_label"] for i in base}[ids[0]] == "Dune #1"
+
+    replay = replay_decision_evidence(evidence)
+    assert replay["verification"]["matches_archived"] is True
+    replayed_ids = [item["id"] for item in replay["pools"]["final"]]
+    assert replayed_ids[: len(served_ids)] == served_ids
+
+    # Without the stored series labels the slate would order differently, so replay
+    # depends on the hydrated labels being persisted.
+    stripped = copy.deepcopy(evidence)
+    for item in stripped["decision"]["pools"]["base"]:
+        item.pop("series_label", None)
+    stripped_ids = [
+        item["id"] for item in replay_decision_evidence(stripped)["pools"]["final"]
+    ]
+    assert stripped_ids != served_ids
