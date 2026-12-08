@@ -9,10 +9,13 @@ import shlex
 import subprocess
 import sys
 import tomllib
+from urllib.parse import unquote, urlparse
 
+from packaging.markers import InvalidMarker, Marker
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
-from packaging.utils import canonicalize_name
+from packaging.tags import Tag, compatible_tags, cpython_tags
+from packaging.utils import InvalidWheelFilename, canonicalize_name, parse_wheel_filename
 from packaging.version import InvalidVersion, Version
 import pytest
 import yaml
@@ -2416,3 +2419,389 @@ def test_git_tracked_files_match_no_gitignore_rules_and_only_env_example_for_sen
         check=True,
     ).stdout.splitlines()
     assert tracked_sensitive == [".env.example"]
+
+TARGET_LINUX_ARCHITECTURES = ("x86_64", "aarch64")
+ENGINE_CONTAINER_PYTHON_VERSION = (3, 12)
+ENGINE_CONTAINER_GLIBC_VERSION = (2, 41)  # Debian Trixie in python:3.12-slim
+WHEEL_SHA256_HASH_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
+
+
+def _linux_cp312_marker_environment(arch: str) -> dict[str, str]:
+    py_major, py_minor = ENGINE_CONTAINER_PYTHON_VERSION
+    py_ver = f"{py_major}.{py_minor}"
+    return {
+        "os_name": "posix",
+        "sys_platform": "linux",
+        "platform_machine": arch,
+        "platform_python_implementation": "CPython",
+        "platform_release": "6.6.0",
+        "platform_system": "Linux",
+        "platform_version": "#1 SMP",
+        "python_version": py_ver,
+        "python_full_version": f"{py_ver}.0",
+        "implementation_name": "cpython",
+        "implementation_version": f"{py_ver}.0",
+    }
+
+
+def _linux_cp312_compatible_tags(
+    arch: str,
+    *,
+    python_version: tuple[int, int] = ENGINE_CONTAINER_PYTHON_VERSION,
+    glibc_version: tuple[int, int] = ENGINE_CONTAINER_GLIBC_VERSION,
+) -> frozenset[Tag]:
+    glibc_major, glibc_minor = glibc_version
+    platforms = [
+        f"manylinux_{glibc_major}_{minor}_{arch}" for minor in range(glibc_minor, 4, -1)
+    ]
+    if glibc_version >= (2, 17):
+        platforms.append(f"manylinux2014_{arch}")
+    if arch == "x86_64":
+        if glibc_version >= (2, 12):
+            platforms.append("manylinux2010_x86_64")
+        if glibc_version >= (2, 5):
+            platforms.append("manylinux1_x86_64")
+    platforms.append(f"linux_{arch}")
+
+    py_major, py_minor = python_version
+    abi = f"cp{py_major}{py_minor}"
+    tags = set(cpython_tags(python_version, abis=[abi], platforms=platforms))
+    tags.update(compatible_tags(python_version, interpreter=abi, platforms=platforms))
+    return frozenset(tags)
+
+
+def _evaluate_uv_lock_marker(
+    raw_marker: object,
+    env: dict[str, str],
+    *,
+    context: str,
+    errors: list[str],
+) -> bool:
+    if raw_marker is None:
+        return True
+    if not isinstance(raw_marker, str):
+        errors.append(f"Invalid marker on {context}: expected string, got {raw_marker!r}")
+        return False
+    try:
+        return Marker(raw_marker).evaluate(env)
+    except InvalidMarker as exc:
+        errors.append(f"Invalid PEP 508 marker on {context}: {raw_marker!r} ({exc})")
+        return False
+
+
+def _collect_engine_container_closure(
+    uv_lock: dict,
+    *,
+    arch: str,
+    root_name: str = "bookward-engine",
+) -> tuple[list[dict], list[str]]:
+    errors: list[str] = []
+    packages = uv_lock.get("package")
+    if not isinstance(packages, list):
+        return [], ["engine/uv.lock must define a [[package]] list"]
+
+    by_name: dict[str, list[tuple[int, dict]]] = {}
+    for idx, pkg in enumerate(packages):
+        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
+            by_name.setdefault(canonicalize_name(pkg["name"]), []).append((idx, pkg))
+
+    canonical_root = canonicalize_name(root_name)
+    root_entries = by_name.get(canonical_root, [])
+    if not root_entries:
+        return [], [f"engine/uv.lock is missing root package {root_name!r}"]
+
+    root_idx, root_pkg = root_entries[0]
+    build_deps = root_pkg.get("dev-dependencies", {}).get("build")
+    if not isinstance(build_deps, list) or not build_deps:
+        errors.append(
+            f"engine/uv.lock root package {root_name!r} must define non-empty dev-dependencies.build"
+        )
+        build_deps = []
+
+    runtime_deps = root_pkg.get("dependencies", [])
+    if not isinstance(runtime_deps, list):
+        errors.append(f"engine/uv.lock root package {root_name!r} dependencies must be a list")
+        runtime_deps = []
+
+    env = _linux_cp312_marker_environment(arch)
+    visited_pkgs: set[int] = set()
+    visited_extras: set[tuple[int, str]] = set()
+    queue: list[tuple[str, dict]] = [
+        (f"{root_name} runtime dependency", dep) for dep in runtime_deps if isinstance(dep, dict)
+    ]
+    queue.extend(
+        (f"{root_name} build dependency", dep) for dep in build_deps if isinstance(dep, dict)
+    )
+
+    while queue:
+        origin, dep = queue.pop(0)
+        dep_raw_name = dep.get("name")
+        if not isinstance(dep_raw_name, str) or not dep_raw_name:
+            errors.append(f"Invalid dependency entry under {origin} for linux_{arch}: {dep!r}")
+            continue
+        if not _evaluate_uv_lock_marker(
+            dep.get("marker"),
+            env,
+            context=f"{origin} -> {dep_raw_name} (linux_{arch})",
+            errors=errors,
+        ):
+            continue
+
+        dep_name = canonicalize_name(dep_raw_name)
+        candidates = by_name.get(dep_name, [])
+        if not candidates:
+            errors.append(
+                f"Dependency {dep_raw_name!r} referenced by {origin} is missing from engine/uv.lock for linux_{arch}"
+            )
+            continue
+
+        raw_extras = dep.get("extra", [])
+        if isinstance(raw_extras, str):
+            extras = [raw_extras]
+        elif isinstance(raw_extras, list):
+            extras = [extra for extra in raw_extras if isinstance(extra, str)]
+        else:
+            extras = []
+
+        matched_any = False
+        for idx, pkg in candidates:
+            if "version" in dep and pkg.get("version") != dep["version"]:
+                continue
+            if "source" in dep and pkg.get("source") != dep["source"]:
+                continue
+            if not _evaluate_uv_lock_marker(
+                pkg.get("marker"),
+                env,
+                context=f"package {pkg.get('name')}=={pkg.get('version')} (linux_{arch})",
+                errors=errors,
+            ):
+                continue
+
+            matched_any = True
+            if idx == root_idx:
+                continue
+
+            if idx not in visited_pkgs:
+                visited_pkgs.add(idx)
+                for child in pkg.get("dependencies", []):
+                    if isinstance(child, dict):
+                        queue.append((f"{pkg['name']}=={pkg.get('version', '?')}", child))
+
+            opt_deps = pkg.get("optional-dependencies", {})
+            if isinstance(opt_deps, dict):
+                normalized_opt_deps = {
+                    canonicalize_name(k): v
+                    for k, v in opt_deps.items()
+                    if isinstance(k, str) and isinstance(v, list)
+                }
+                for extra in extras:
+                    norm_extra = canonicalize_name(extra)
+                    if (idx, norm_extra) not in visited_extras:
+                        visited_extras.add((idx, norm_extra))
+                        for child in normalized_opt_deps.get(norm_extra, []):
+                            if isinstance(child, dict):
+                                queue.append(
+                                    (
+                                        f"{pkg['name']}[{extra}]=={pkg.get('version', '?')}",
+                                        child,
+                                    )
+                                )
+
+        if not matched_any:
+            errors.append(
+                f"Dependency {dep_raw_name!r} referenced by {origin} matched no engine/uv.lock package for linux_{arch}"
+            )
+
+    closure = [packages[idx] for idx in sorted(visited_pkgs)]
+    return closure, errors
+
+
+def _validate_engine_uv_lock_wheels(
+    uv_lock: dict,
+    *,
+    root_name: str = "bookward-engine",
+    architectures: tuple[str, ...] = TARGET_LINUX_ARCHITECTURES,
+) -> list[str]:
+    errors: list[str] = []
+    for arch in architectures:
+        closure, closure_errors = _collect_engine_container_closure(
+            uv_lock,
+            arch=arch,
+            root_name=root_name,
+        )
+        errors.extend(closure_errors)
+        compatible_tags_set = _linux_cp312_compatible_tags(arch)
+
+        for pkg in closure:
+            pkg_name = str(pkg.get("name", "<unknown>"))
+            pkg_version = str(pkg.get("version", "<unknown>"))
+            wheels = pkg.get("wheels")
+            if not isinstance(wheels, list) or not wheels:
+                errors.append(
+                    f"{pkg_name}=={pkg_version} in engine/uv.lock has no binary wheels (sdist-only) for linux_{arch}"
+                )
+                continue
+
+            has_compatible_tag = False
+            has_hashed_compatible_wheel = False
+            for wheel in wheels:
+                if not isinstance(wheel, dict):
+                    continue
+                raw_ref = wheel.get("filename") or wheel.get("url") or ""
+                if not isinstance(raw_ref, str) or not raw_ref:
+                    continue
+                wheel_filename = unquote(urlparse(raw_ref).path.rsplit("/", 1)[-1])
+                try:
+                    _, _, _, wheel_tags = parse_wheel_filename(wheel_filename)
+                except InvalidWheelFilename:
+                    continue
+                if not (wheel_tags & compatible_tags_set):
+                    continue
+                has_compatible_tag = True
+                raw_hash = wheel.get("hash")
+                if isinstance(raw_hash, str) and WHEEL_SHA256_HASH_RE.match(raw_hash):
+                    has_hashed_compatible_wheel = True
+                    break
+
+            if not has_hashed_compatible_wheel:
+                if has_compatible_tag:
+                    errors.append(
+                        f"{pkg_name}=={pkg_version} in engine/uv.lock lacks a valid sha256 hash on its compatible CPython 3.12 linux_{arch} wheel"
+                    )
+                else:
+                    errors.append(
+                        f"{pkg_name}=={pkg_version} in engine/uv.lock lacks a compatible CPython 3.12 glibc linux_{arch} wheel"
+                    )
+
+    return errors
+
+
+def test_engine_uv_lock_provides_linux_x86_64_and_aarch64_container_wheels():
+    pyproject = _load_toml(ENGINE_PYPROJECT_PATH)
+    uv_lock = _load_toml(ENGINE_UV_LOCK_PATH)
+    root_name = pyproject["project"]["name"]
+
+    assert _validate_engine_uv_lock_wheels(uv_lock, root_name=root_name) == []
+
+    for arch in TARGET_LINUX_ARCHITECTURES:
+        closure, errors = _collect_engine_container_closure(
+            uv_lock,
+            arch=arch,
+            root_name=root_name,
+        )
+        assert errors == []
+        names = {canonicalize_name(pkg["name"]) for pkg in closure}
+        # Runtime compiled + extra-activated + build-group packages are included.
+        assert {
+            "argon2-cffi-bindings",
+            "cffi",
+            "cryptography",
+            "hatchling",
+            "hf-xet",
+            "numpy",
+            "trove-classifiers",
+            "uvloop",
+        } <= names
+        # Windows-only and non-container optional dependencies are excluded.
+        assert "colorama" not in names
+        assert "win32-setctime" not in names
+        assert "pytest" not in names
+        assert "sentence-transformers" not in names
+
+
+def test_engine_uv_lock_wheel_validator_rejects_incompatible_and_unhashed_wheels():
+    base_lock = _load_toml(ENGINE_UV_LOCK_PATH)
+
+    def _find_pkg(lock: dict, name: str) -> dict:
+        canonical = canonicalize_name(name)
+        return next(
+            pkg for pkg in lock["package"] if canonicalize_name(pkg["name"]) == canonical
+        )
+
+    # 1. Missing aarch64 wheel on a compiled runtime dependency.
+    missing_arm64 = copy.deepcopy(base_lock)
+    cffi_pkg = _find_pkg(missing_arm64, "cffi")
+    cffi_pkg["wheels"] = [
+        w for w in cffi_pkg["wheels"] if "aarch64" not in w.get("url", "")
+    ]
+    missing_arm64_errors = _validate_engine_uv_lock_wheels(missing_arm64)
+    assert any(
+        "cffi==" in err and "linux_aarch64" in err for err in missing_arm64_errors
+    ), missing_arm64_errors
+    assert not any("linux_x86_64" in err for err in missing_arm64_errors)
+
+    # 2. musllinux-only wheels for aarch64.
+    musl_only = copy.deepcopy(base_lock)
+    cffi_musl = _find_pkg(musl_only, "cffi")
+    cffi_musl["wheels"] = [
+        w
+        for w in cffi_musl["wheels"]
+        if "aarch64" not in w.get("url", "") or "musllinux" in w.get("url", "")
+    ]
+    musl_errors = _validate_engine_uv_lock_wheels(musl_only)
+    assert any(
+        "cffi==" in err and "linux_aarch64" in err for err in musl_errors
+    ), musl_errors
+
+    # 3. Incompatible Python ABI tag only (e.g. cp314t free-threaded wheel on aarch64).
+    cp314t_only = copy.deepcopy(base_lock)
+    argon2_pkg = _find_pkg(cp314t_only, "argon2-cffi-bindings")
+    argon2_pkg["wheels"] = [
+        w
+        for w in argon2_pkg["wheels"]
+        if "aarch64" not in w.get("url", "") or "cp314-cp314t" in w.get("url", "")
+    ]
+    cp314t_errors = _validate_engine_uv_lock_wheels(cp314t_only)
+    assert any(
+        "argon2-cffi-bindings==" in err and "linux_aarch64" in err
+        for err in cp314t_errors
+    ), cp314t_errors
+
+    # 4. manylinux glibc tag above python:3.12-slim ceiling.
+    future_glibc = copy.deepcopy(base_lock)
+    cffi_glibc = _find_pkg(future_glibc, "cffi")
+    cffi_glibc["wheels"] = [
+        w for w in cffi_glibc["wheels"] if "aarch64" not in w.get("url", "")
+    ] + [
+        {
+            "url": f"https://files.pythonhosted.org/packages/xx/cffi-{cffi_glibc['version']}-cp312-cp312-manylinux_2_99_aarch64.whl",
+            "hash": f"sha256:{'a' * 64}",
+        }
+    ]
+    glibc_errors = _validate_engine_uv_lock_wheels(future_glibc)
+    assert any(
+        "cffi==" in err and "linux_aarch64" in err for err in glibc_errors
+    ), glibc_errors
+
+    # 5. Sdist-only package (empty wheels list) on runtime or build-group dependency.
+    sdist_only = copy.deepcopy(base_lock)
+    hatchling_pkg = _find_pkg(sdist_only, "hatchling")
+    hatchling_pkg["wheels"] = []
+    sdist_errors = _validate_engine_uv_lock_wheels(sdist_only)
+    assert any(
+        "hatchling==" in err and "sdist-only" in err and "linux_x86_64" in err
+        for err in sdist_errors
+    ), sdist_errors
+    assert any(
+        "hatchling==" in err and "sdist-only" in err and "linux_aarch64" in err
+        for err in sdist_errors
+    ), sdist_errors
+
+    # 6. Missing or empty sha256 hash on the only compatible aarch64 wheel.
+    missing_hash = copy.deepcopy(base_lock)
+    cffi_unhashed = _find_pkg(missing_hash, "cffi")
+    for wheel in cffi_unhashed["wheels"]:
+        if "aarch64" in wheel.get("url", ""):
+            wheel["hash"] = ""
+    hash_errors = _validate_engine_uv_lock_wheels(missing_hash)
+    assert any(
+        "cffi==" in err and "sha256" in err and "linux_aarch64" in err
+        for err in hash_errors
+    ), hash_errors
+
+    # 7. Windows-only and non-container optional packages do not cause false failures.
+    non_container_mutated = copy.deepcopy(base_lock)
+    for excluded_name in ("colorama", "sentence-transformers"):
+        _find_pkg(non_container_mutated, excluded_name)["wheels"] = []
+    assert _validate_engine_uv_lock_wheels(non_container_mutated) == []
+
