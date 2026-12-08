@@ -20,6 +20,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 AGENTS_DOC_PATH = REPO_ROOT / "AGENTS.md"
+GITIGNORE_PATH = REPO_ROOT / ".gitignore"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 CODEQL_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "codeql.yml"
 PUBLISH_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "publish.yml"
@@ -2127,3 +2128,122 @@ def test_serialized_publish_orders_always_leave_latest_on_highest_release(tmp_pa
         if _run_determine_latest_release(backfill_repo, release_script, tag) == "true":
             ghcr_latest = tag
     assert ghcr_latest == "v1.0.2"
+
+
+def test_gitignore_excludes_runtime_secrets_databases_and_backups_without_hiding_tracked_routes(
+    tmp_path: Path,
+):
+    repo_dir = tmp_path / "gitignore_repo"
+    _init_git_repo(repo_dir)
+    (repo_dir / ".gitignore").write_text(
+        GITIGNORE_PATH.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    def _check_ignored(paths: list[str]) -> set[str]:
+        result = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.excludesFile=/dev/null",
+                "check-ignore",
+                "--no-index",
+                *paths,
+            ],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode in (0, 1), result.stderr
+        return set(result.stdout.splitlines())
+
+    ignored_runtime_paths = [
+        ".env",
+        ".env.local",
+        ".env.test",
+        "src/.env.test",
+        "engine/.env",
+        "data/afterword.db",
+        "data/afterword.db-wal",
+        "data/afterword.db-shm",
+        "data/afterword.db.auth.sqlite3",
+        "data/afterword.db.auth.sqlite3-wal",
+        "data/afterword.db.auth.sqlite3-shm",
+        "data/secret.key",
+        "data/auth_registry.secret.key",
+        "data/profiles/test-profile.sqlite3",
+        "data/profiles/test-profile.sqlite3-wal",
+        "data/profiles/test-profile.sqlite3-shm",
+        "data/profiles/test-profile.sqlite3.secret.key",
+        "data/.afterword.bookward-restore-in-progress.json",
+        "data/.afterword.bookward-restore-in-progress.json.key",
+        "data/.bookward-restore-in-progress.json.key",
+        "backups/bookward-20260101T000000Z-12345678.sqlite3",
+        "backups/bookward-20260101T000000Z-12345678.secret.key",
+        "backups/bookward-20260101T000000Z-12345678.manifest.json",
+        "engine/backups/bookward-20260101T000000Z-12345678.sqlite3",
+        "data/backups/bookward-20260101T000000Z-12345678.sqlite3",
+        "bookward-20260101T000000Z-12345678.manifest.json",
+        "secret.key",
+        "auth_registry.secret.key",
+        "bookward-20260101T000000Z-12345678.secret.key",
+    ]
+    ignored = _check_ignored(ignored_runtime_paths)
+    missing_ignores = [path for path in ignored_runtime_paths if path not in ignored]
+    assert missing_ignores == [], f"Expected runtime paths to be ignored: {missing_ignores}"
+
+    unignored_tracked_paths = [
+        ".env.example",
+        "src/routes/api/backups/+server.ts",
+        "src/lib/backup-status.ts",
+        "engine/afterword_engine/backups.py",
+        "engine/afterword_engine/secrets.py",
+        "engine/afterword_engine/registry_keys.py",
+        "engine/tests/test_backups.py",
+    ]
+    unexpectedly_ignored = sorted(_check_ignored(unignored_tracked_paths))
+    assert (
+        unexpectedly_ignored == []
+    ), f"Tracked paths must not be ignored by .gitignore: {unexpectedly_ignored}"
+
+
+def test_git_tracked_files_match_no_gitignore_rules_and_only_env_example_for_sensitive_globs():
+    tracked_ignored = subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.excludesFile=/dev/null",
+            "ls-files",
+            "-ci",
+            "--exclude-standard",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert (
+        tracked_ignored == []
+    ), f"Tracked files must not match .gitignore rules: {tracked_ignored}"
+
+    sensitive_globs = [
+        ":(glob)**/.env*",
+        ":(glob)**/*.db*",
+        ":(glob)**/*.sqlite*",
+        ":(glob)**/*secret.key",
+        ":(glob)**/*.bookward-restore-in-progress.json*",
+        ":(glob)**/bookward-*.manifest.json",
+        "backups/",
+        "engine/backups/",
+        "data/backups/",
+        "data/profiles/",
+    ]
+    tracked_sensitive = subprocess.run(
+        ["git", "ls-files", "--", *sensitive_globs],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert tracked_sensitive == [".env.example"]
