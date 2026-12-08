@@ -316,7 +316,17 @@ def test_compose_and_dotenv_wire_oidc_allowed_hosts(monkeypatch):
     assert dotenv_entries.get("OIDC_ALLOWED_HOSTS") == ""
 
     compose = _load_yaml(COMPOSE_PATH)
+    afterword_env = compose["services"]["afterword"]["environment"]
     engine_env = compose["services"]["engine"]["environment"]
+    assert afterword_env.get("OIDC_ALLOWED_HOSTS") == "${OIDC_ALLOWED_HOSTS:-}"
+    assert _interpolate_compose_default(afterword_env["OIDC_ALLOWED_HOSTS"], {}) == ""
+    assert (
+        _interpolate_compose_default(
+            afterword_env["OIDC_ALLOWED_HOSTS"],
+            {"OIDC_ALLOWED_HOSTS": "keycloak,authelia"},
+        )
+        == "keycloak,authelia"
+    )
     assert engine_env.get("AFTERWORD_OIDC_ALLOWED_HOSTS") == "${OIDC_ALLOWED_HOSTS:-}"
     assert (
         _interpolate_compose_default(engine_env["AFTERWORD_OIDC_ALLOWED_HOSTS"], {})

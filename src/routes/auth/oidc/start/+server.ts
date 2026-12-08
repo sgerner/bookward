@@ -11,6 +11,56 @@ import {
 } from '#lib/server/oidc-recovery.js';
 import { safeNext } from '#lib/server/safe-next.js';
 
+const env = process.env;
+const LOOPBACK_OIDC_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
+
+function normalizeAllowedHost(value: string | undefined | null): string {
+	let host = (value ?? '').trim().toLowerCase();
+	while (host.endsWith('.')) {
+		host = host.slice(0, -1);
+	}
+	let start = 0;
+	let end = host.length;
+	while (start < end && (host[start] === '[' || host[start] === ']')) {
+		start += 1;
+	}
+	while (end > start && (host[end - 1] === '[' || host[end - 1] === ']')) {
+		end -= 1;
+	}
+	return host.slice(start, end);
+}
+
+function parseAllowedHosts(raw: string | undefined | null): Set<string> {
+	const result = new Set<string>();
+	if (!raw) return result;
+	for (const item of raw.split(',')) {
+		const normalized = normalizeAllowedHost(item);
+		if (normalized) {
+			result.add(normalized);
+		}
+	}
+	return result;
+}
+
+function oidcAllowedHosts(): Set<string> {
+	const raw = env.OIDC_ALLOWED_HOSTS?.trim() || env.AFTERWORD_OIDC_ALLOWED_HOSTS?.trim() || '';
+	return parseAllowedHosts(raw);
+}
+
+function isAllowedAuthorizationUrl(destination: URL, allowedHosts: Set<string>): boolean {
+	const normalizedHost = normalizeAllowedHost(destination.hostname);
+	if (!normalizedHost || destination.username || destination.password) {
+		return false;
+	}
+	if (destination.protocol === 'https:') {
+		return true;
+	}
+	return (
+		destination.protocol === 'http:' &&
+		(LOOPBACK_OIDC_HOSTS.has(normalizedHost) || allowedHosts.has(normalizedHost))
+	);
+}
+
 export const GET: RequestHandler = async ({ url, cookies, locals }) => {
 	const rawIntent = url.searchParams.get('intent');
 	const intent = rawIntent === 'link' || rawIntent === 'enroll' ? rawIntent : 'login';
@@ -34,11 +84,7 @@ export const GET: RequestHandler = async ({ url, cookies, locals }) => {
 	let destination: URL;
 	try {
 		destination = new URL(result.authorization_url);
-		if (
-			destination.protocol !== 'https:' &&
-			destination.hostname !== 'localhost' &&
-			destination.hostname !== '127.0.0.1'
-		) {
+		if (!isAllowedAuthorizationUrl(destination, oidcAllowedHosts())) {
 			throw new Error('The SSO provider returned an insecure authorization URL.');
 		}
 	} catch {

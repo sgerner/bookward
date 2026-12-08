@@ -1152,6 +1152,107 @@ def test_oidc_client_pins_public_endpoints_off_loop_and_honors_oidc_allowed_host
     assert allow_disc.calls[0].request.url.host == "keycloak"
 
 
+@respx.mock
+def test_discovery_allows_allowlisted_http_userinfo_endpoint_and_rejects_unallowlisted_http(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private_key, jwk = _make_rsa_jwk("kid-userinfo-allow")
+    private_issuer = "http://keycloak:8080/realms/books"
+    monkeypatch.setattr(settings, "oidc_issuer", private_issuer)
+    monkeypatch.setattr(settings, "oidc_client_id", "bookward-client")
+    monkeypatch.setattr(settings, "oidc_client_secret", "super-secret")
+    monkeypatch.setattr(
+        settings,
+        "oidc_redirect_uri",
+        "https://books.example/auth/oidc/callback",
+    )
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "keycloak")
+
+    userinfo_url = f"{private_issuer}/protocol/openid-connect/userinfo"
+    respx.get(f"{private_issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": private_issuer,
+                "authorization_endpoint": f"{private_issuer}/protocol/openid-connect/auth",
+                "token_endpoint": f"{private_issuer}/protocol/openid-connect/token",
+                "jwks_uri": f"{private_issuer}/protocol/openid-connect/certs",
+                "userinfo_endpoint": userinfo_url,
+            },
+        )
+    )
+    respx.post(f"{private_issuer}/protocol/openid-connect/token").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "access_token": "allowlisted-access-token",
+                "id_token": _sign_id_token(
+                    private_key,
+                    kid="kid-userinfo-allow",
+                    issuer=private_issuer,
+                    nonce="nonce-userinfo-allow",
+                    extra_claims={"email": None, "name": None},
+                ),
+            },
+        )
+    )
+    respx.get(f"{private_issuer}/protocol/openid-connect/certs").mock(
+        return_value=httpx.Response(200, json={"keys": [jwk]})
+    )
+    userinfo_route = respx.get(userinfo_url).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "sub": "subject-1",
+                "email": "reader@keycloak.internal",
+                "name": "Keycloak Reader",
+            },
+        )
+    )
+
+    client = OidcClient()
+    _issuer, claims = asyncio.run(
+        client.exchange_code_and_verify(
+            code="code-userinfo-allow",
+            code_verifier="verifier",
+            expected_nonce="nonce-userinfo-allow",
+            purpose="login",
+        )
+    )
+    assert claims["sub"] == "subject-1"
+    assert claims["email"] == "reader@keycloak.internal"
+    assert claims["name"] == "Keycloak Reader"
+    assert userinfo_route.call_count == 1
+
+    # Unallowlisted HTTP userinfo_endpoint must still be rejected fail-closed.
+    client.clear_cache()
+    respx.routes.clear()
+    respx.get(f"{private_issuer}/.well-known/openid-configuration").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "issuer": private_issuer,
+                "authorization_endpoint": f"{private_issuer}/protocol/openid-connect/auth",
+                "token_endpoint": f"{private_issuer}/protocol/openid-connect/token",
+                "jwks_uri": f"{private_issuer}/protocol/openid-connect/certs",
+                "userinfo_endpoint": "http://unlisted.internal:8080/userinfo",
+            },
+        )
+    )
+    with pytest.raises(CodedHTTPException) as exc_info:
+        asyncio.run(
+            client.exchange_code_and_verify(
+                code="code-userinfo-deny",
+                code_verifier="verifier",
+                expected_nonce="nonce-userinfo-deny",
+                purpose="login",
+            )
+        )
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.code == "oidc_provider_error"
+
+
 def test_resolve_oidc_config_rejects_local_http_callback_when_issuer_uses_https(
     oidc_env: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1612,7 +1713,7 @@ def test_oidc_userinfo_validates_discovery_url_and_pins_public_dns_against_rebin
     issuer = settings.oidc_issuer
     private_key, jwk = _make_rsa_jwk("dns-key")
 
-    # 1. Insecure HTTP userinfo_endpoint in discovery metadata is rejected for HTTPS issuer.
+    # 1. Insecure HTTP userinfo_endpoint in discovery metadata is rejected for non-allowlisted hosts.
     respx.get(f"{issuer}/.well-known/openid-configuration").mock(
         return_value=httpx.Response(
             200,
@@ -1621,7 +1722,7 @@ def test_oidc_userinfo_validates_discovery_url_and_pins_public_dns_against_rebin
                 "authorization_endpoint": f"{issuer}/authorize",
                 "token_endpoint": f"{issuer}/token",
                 "jwks_uri": f"{issuer}/jwks",
-                "userinfo_endpoint": "http://identity.example/userinfo",
+                "userinfo_endpoint": "http://rebind.example/userinfo",
             },
         )
     )

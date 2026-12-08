@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { engine } = vi.hoisted(() => ({ engine: vi.fn() }));
 
@@ -21,7 +21,14 @@ import { EngineError } from '#lib/server/engine.js';
 import { GET } from './+server';
 
 describe('OIDC login start route', () => {
-	beforeEach(() => engine.mockReset());
+	beforeEach(() => {
+		engine.mockReset();
+		vi.unstubAllEnvs();
+	});
+
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
 
 	it('stores a safe return target in a short-lived callback-only cookie', async () => {
 		engine.mockResolvedValue({ authorization_url: 'https://auth.example/authorize', csrf: 'csrf-value' });
@@ -152,6 +159,86 @@ describe('OIDC login start route', () => {
 		} as never)).rejects.toMatchObject({ status: 303, location: '/account?enroll_error=unavailable' });
 
 		expect(cookies.set).not.toHaveBeenCalled();
+	});
+
+	it('allows HTTP redirects to loopback hosts including IPv6 [::1] without OIDC_ALLOWED_HOSTS', async () => {
+		vi.stubEnv('OIDC_ALLOWED_HOSTS', '');
+		vi.stubEnv('AFTERWORD_OIDC_ALLOWED_HOSTS', '');
+
+		for (const authorizationUrl of [
+			'http://localhost:8080/realms/books/protocol/openid-connect/auth',
+			'http://127.0.0.1:8080/realms/books/protocol/openid-connect/auth',
+			'http://[::1]:8080/realms/books/protocol/openid-connect/auth'
+		]) {
+			engine.mockResolvedValueOnce({ authorization_url: authorizationUrl, csrf: 'csrf-value' });
+			const cookies = { set: vi.fn(), delete: vi.fn() };
+
+			await expect(
+				GET({
+					url: new URL('https://bookward.test/auth/oidc/start?intent=login&next=%2F'),
+					cookies
+				} as never)
+			).rejects.toMatchObject({ status: 302, location: authorizationUrl });
+			expect(cookies.set).toHaveBeenCalledWith('oidc_state', 'csrf-value', expect.any(Object));
+		}
+	});
+
+	it('allows HTTP redirects to hosts listed in OIDC_ALLOWED_HOSTS or AFTERWORD_OIDC_ALLOWED_HOSTS and rejects others', async () => {
+		vi.stubEnv('OIDC_ALLOWED_HOSTS', ' Keycloak. , [FD00::1] ');
+		vi.stubEnv('AFTERWORD_OIDC_ALLOWED_HOSTS', '');
+
+		const keycloakUrl = 'http://keycloak:8080/realms/books/protocol/openid-connect/auth';
+		engine.mockResolvedValueOnce({ authorization_url: keycloakUrl, csrf: 'csrf-keycloak' });
+		const keycloakCookies = { set: vi.fn(), delete: vi.fn() };
+		await expect(
+			GET({
+				url: new URL('https://bookward.test/auth/oidc/start?intent=login&next=%2F'),
+				cookies: keycloakCookies
+			} as never)
+		).rejects.toMatchObject({ status: 302, location: keycloakUrl });
+		expect(keycloakCookies.set).toHaveBeenCalledWith('oidc_state', 'csrf-keycloak', expect.any(Object));
+
+		const ipv6Url = 'http://[fd00::1]:8080/authorize';
+		engine.mockResolvedValueOnce({ authorization_url: ipv6Url, csrf: 'csrf-ipv6' });
+		const ipv6Cookies = { set: vi.fn(), delete: vi.fn() };
+		await expect(
+			GET({
+				url: new URL('https://bookward.test/auth/oidc/start?intent=link'),
+				cookies: ipv6Cookies
+			} as never)
+		).rejects.toMatchObject({ status: 302, location: ipv6Url });
+		expect(ipv6Cookies.set).toHaveBeenCalledWith('oidc_state', 'csrf-ipv6', expect.any(Object));
+
+		// Unallowlisted HTTP host and non-HTTP schemes remain blocked even when allowlist is configured.
+		for (const rejectedUrl of [
+			'http://authelia:9091/api/oidc/authorization',
+			'ftp://localhost/authorize',
+			'http://user:pass@keycloak:8080/authorize'
+		]) {
+			engine.mockResolvedValueOnce({ authorization_url: rejectedUrl, csrf: 'csrf-rejected' });
+			const rejectedCookies = { set: vi.fn(), delete: vi.fn() };
+			await expect(
+				GET({
+					url: new URL('https://bookward.test/auth/oidc/start?intent=login&next=%2Faccount'),
+					cookies: rejectedCookies
+				} as never)
+			).rejects.toMatchObject({ status: 303, location: '/login?error=sso&next=%2Faccount' });
+			expect(rejectedCookies.set).not.toHaveBeenCalled();
+		}
+
+		// Falls back to AFTERWORD_OIDC_ALLOWED_HOSTS when OIDC_ALLOWED_HOSTS is blank.
+		vi.stubEnv('OIDC_ALLOWED_HOSTS', '');
+		vi.stubEnv('AFTERWORD_OIDC_ALLOWED_HOSTS', 'authelia');
+		const autheliaUrl = 'http://authelia:9091/api/oidc/authorization';
+		engine.mockResolvedValueOnce({ authorization_url: autheliaUrl, csrf: 'csrf-authelia' });
+		const autheliaCookies = { set: vi.fn(), delete: vi.fn() };
+		await expect(
+			GET({
+				url: new URL('https://bookward.test/auth/oidc/start?intent=enroll'),
+				cookies: autheliaCookies
+			} as never)
+		).rejects.toMatchObject({ status: 302, location: autheliaUrl });
+		expect(autheliaCookies.set).toHaveBeenCalledWith('oidc_state', 'csrf-authelia', expect.any(Object));
 	});
 
 	it('persists force_password_change account context in oidc_account_ctx and preserves it across link error redirects', async () => {

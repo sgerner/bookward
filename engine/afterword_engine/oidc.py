@@ -267,6 +267,7 @@ def _validate_discovery_payload(
         if not valid_oidc_url(
             userinfo_endpoint,
             allow_local_http=allow_local_http,
+            allowed_hosts=allowed,
         ):
             raise CodedHTTPException(
                 502,
