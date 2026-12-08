@@ -155,6 +155,7 @@ IMPRESSION_EFFECTIVE_TIME_INDEX_MIGRATION_VERSION = 38
 SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 39
 LLM_RERANK_SETTINGS_MIGRATION_VERSION = 40
 OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION = 43
+LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION = 47
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2390,6 +2391,19 @@ MIGRATIONS = [
         HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION,
         f"""
         {HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_MARKER}
+        """,
+    ),
+    (
+        LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION,
+        """
+        ALTER TABLE librarr_imports ADD COLUMN media_type TEXT NOT NULL DEFAULT '';
+        ALTER TABLE librarr_imports ADD COLUMN handoff_kind TEXT NOT NULL DEFAULT 'wishlist';
+        ALTER TABLE librarr_imports ADD COLUMN result_identity TEXT NOT NULL DEFAULT '';
+        ALTER TABLE librarr_imports ADD COLUMN result_title TEXT NOT NULL DEFAULT '';
+        CREATE INDEX IF NOT EXISTS idx_librarr_imports_candidate_status
+            ON librarr_imports(candidate_id, status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_librarr_imports_result_identity
+            ON librarr_imports(result_identity, status);
         """,
     ),
 ]

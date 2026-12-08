@@ -2742,6 +2742,57 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  testLibrar: async ({ request }) => {
+    const data = await request.formData();
+    const url = urlSchema.safeParse(data.get("url"));
+    const key = z
+      .string()
+      .trim()
+      .min(4)
+      .or(z.literal(""))
+      .safeParse(data.get("apiKey"));
+    const mediaType = z
+      .enum(["ebook", "audiobook"])
+      .safeParse(data.get("mediaType"));
+    if (!url.success || !key.success || !mediaType.success) {
+      return fail(400, {
+        message: "Enter a valid Librarr URL, API key, and media type.",
+      });
+    }
+    try {
+      const result = await engine<{
+        ok: boolean;
+        checked?: boolean;
+        media_type?: "ebook" | "audiobook";
+        latency_ms?: number;
+      }>(
+        "/api/settings/librarr/test",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            url: url.data,
+            api_key: key.data || null,
+            media_type: mediaType.data,
+          }),
+          ...(request.signal ? { signal: request.signal } : {}),
+        },
+        30_000,
+      );
+      const formatLabel =
+        (result.media_type ?? mediaType.data) === "ebook"
+          ? "ebook"
+          : "audiobook";
+      const metaParts = [formatLabel];
+      if (typeof result.latency_ms === "number" && result.latency_ms >= 0) {
+        metaParts.push(`${result.latency_ms} ms`);
+      }
+      return {
+        message: `Librarr connection verified (${metaParts.join(" · ")}).`,
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
   disconnectLibrar: async () => {
     try {
       await engine("/api/settings", {

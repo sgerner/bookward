@@ -185,11 +185,16 @@ from .secrets import (
 )
 from .librarr import (
     StreamingUnsupportedError,
+    canonical_librarr_url,
     download as librarr_download,
     download_idempotency_key,
+    librarr_result_identity,
+    librarr_result_title,
     normalize_media_type,
     open_search_stream as librarr_open_search_stream,
+    sanitize_librarr_error,
     search as librarr_search,
+    test_connection as librarr_test_connection,
     wishlist_idempotency_key,
 )
 from .exploration import epsilon_tail_explore
@@ -3925,6 +3930,28 @@ def _resolve_saved_embedding_api_key(
     ):
         return str(settings.embedding_api_key or "").strip()
     return ""
+
+
+def _canonical_librarr_target(value: str | None) -> str:
+    raw = str(value or "").strip()
+    if not raw or "\\" in raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return ""
+    if not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return ""
+    return canonical_librarr_url(raw)
+
+
+def _saved_librarr_target_matches(
+    stored: Mapping[str, Any],
+    *,
+    target_url: str,
+) -> bool:
+    saved_canonical = _canonical_librarr_target(stored.get("librarr_url", ""))
+    target_canonical = _canonical_librarr_target(target_url)
+    return bool(saved_canonical and target_canonical and saved_canonical == target_canonical)
 
 
 class EngineSettings(BaseModel):
@@ -11305,14 +11332,16 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
         if wishlist_target is not None:
             if attempt:
                 con.execute(
-                    "UPDATE librarr_imports SET candidate_id=?,status='pending',error=NULL,updated_at=CURRENT_TIMESTAMP "
+                    "UPDATE librarr_imports SET candidate_id=?,status='pending',media_type=?,handoff_kind='wishlist',"
+                    "result_identity='',result_title=?,error=NULL,updated_at=CURRENT_TIMESTAMP "
                     "WHERE idempotency_key=?",
-                    (candidate_id, key),
+                    (candidate_id, media_type, str(candidate.get("title") or ""), key),
                 )
             else:
                 con.execute(
-                    "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(?,?,'pending')",
-                    (candidate_id, key),
+                    "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,media_type,handoff_kind,result_identity,result_title) "
+                    "VALUES(?,?,'pending',?,'wishlist','',?)",
+                    (candidate_id, key, media_type, str(candidate.get("title") or "")),
                 )
     if wishlist_target is None:
         try:
@@ -11335,14 +11364,16 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
                 raise HTTPException(409, "This book is already being imported")
             if attempt:
                 con.execute(
-                    "UPDATE librarr_imports SET candidate_id=?,status='pending',error=NULL,updated_at=CURRENT_TIMESTAMP "
+                    "UPDATE librarr_imports SET candidate_id=?,status='pending',media_type=?,handoff_kind='wishlist',"
+                    "result_identity='',result_title=?,error=NULL,updated_at=CURRENT_TIMESTAMP "
                     "WHERE idempotency_key=?",
-                    (candidate_id, key),
+                    (candidate_id, media_type, str(candidate.get("title") or ""), key),
                 )
             else:
                 con.execute(
-                    "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(?,?,'pending')",
-                    (candidate_id, key),
+                    "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,media_type,handoff_kind,result_identity,result_title) "
+                    "VALUES(?,?,'pending',?,'wishlist','',?)",
+                    (candidate_id, key, media_type, str(candidate.get("title") or "")),
                 )
     try:
         async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
@@ -11371,12 +11402,13 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
         )
         with transaction() as con:
             con.execute(
-                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id,error) "
-                "VALUES(?,?,'complete',?,NULL) "
+                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id,media_type,handoff_kind,result_identity,result_title,error) "
+                "VALUES(?,?,'complete',?,?,'wishlist','',?,NULL) "
                 "ON CONFLICT(idempotency_key) DO UPDATE SET "
                 "candidate_id=excluded.candidate_id,status='complete',remote_id=excluded.remote_id,"
-                "error=NULL,updated_at=CURRENT_TIMESTAMP",
-                (candidate_id, key, remote_id),
+                "media_type=excluded.media_type,handoff_kind='wishlist',result_identity='',"
+                "result_title=excluded.result_title,error=NULL,updated_at=CURRENT_TIMESTAMP",
+                (candidate_id, key, remote_id, media_type, str(candidate.get("title") or "")),
             )
             current = con.execute("SELECT status FROM candidates WHERE id=?", (candidate_id,)).fetchone()
             current_status = str(current["status"]) if current else "imported"
@@ -11499,9 +11531,27 @@ async def download_librarr(payload: LibrarrDownloadIn):
             service_url=str(config.get("librarr_url") or ""),
         )
         result = await librarr_download(config, payload.result, media, key)
+        result_identity = librarr_result_identity(payload.result, media)
+        result_title = librarr_result_title(payload.result)
+        remote_id = str(result.get("id", "downloaded")) if isinstance(result, dict) else "downloaded"
         response: dict[str, Any] = {"ok": True, "media_type": media, "result": result}
         if candidate:
             with transaction() as con:
+                con.execute(
+                    "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id,media_type,handoff_kind,result_identity,result_title,error) "
+                    "VALUES(?,?,'complete',?,?,'download',?,?,NULL) "
+                    "ON CONFLICT(idempotency_key) DO UPDATE SET "
+                    "candidate_id=excluded.candidate_id,status='complete',remote_id=excluded.remote_id,"
+                    "media_type=excluded.media_type,handoff_kind='download',"
+                    "result_identity=excluded.result_identity,result_title=excluded.result_title,"
+                    "error=NULL,updated_at=CURRENT_TIMESTAMP",
+                    (int(candidate["id"]), key, remote_id, media, result_identity, result_title),
+                )
+                handoff_row = con.execute(
+                    "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at "
+                    "FROM librarr_imports WHERE idempotency_key=?",
+                    (key,),
+                ).fetchone()
                 current = con.execute(
                     "SELECT status FROM candidates WHERE id=?", (candidate["id"],)
                 ).fetchone()
@@ -11518,11 +11568,46 @@ async def download_librarr(payload: LibrarrDownloadIn):
                     )
                     reconcile_hidden_candidates(con, candidate_ids=[int(candidate["id"])])
             response["candidate"] = {"id": candidate["id"], "status": status}
+            if handoff_row:
+                response["handoff"] = dict(handoff_row)
         return response
     except (httpx.HTTPError, ResponseBoundsError) as exc:
         raise HTTPException(502, f"Librarr download failed: {safe_error_message(exc)}") from exc
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
+
+
+@app.get("/api/librarr/handoffs")
+def list_librarr_handoffs(candidate_id: int | None = Query(default=None, gt=0)):
+    with connect() as con:
+        handoffs: list[dict[str, Any]] = []
+        if candidate_id is not None:
+            candidate_rows = con.execute(
+                "SELECT id,candidate_id,media_type,handoff_kind,result_identity,result_title,remote_id,created_at,updated_at "
+                "FROM librarr_imports "
+                "WHERE candidate_id=? AND status='complete' "
+                "ORDER BY updated_at DESC, id DESC "
+                "LIMIT 50",
+                (candidate_id,),
+            ).fetchall()
+            handoffs = [dict(item) for item in candidate_rows]
+        identity_rows = con.execute(
+            "SELECT DISTINCT result_identity "
+            "FROM librarr_imports "
+            "WHERE status='complete' AND result_identity != '' "
+            "ORDER BY updated_at DESC, id DESC "
+            "LIMIT 500"
+        ).fetchall()
+        result_identities = [
+            str(item["result_identity"])
+            for item in identity_rows
+            if str(item["result_identity"] or "").strip()
+        ]
+    return {
+        "candidate_id": candidate_id,
+        "handoffs": handoffs,
+        "result_identities": result_identities,
+    }
 
 _DISCONNECTED_IMPORT_HEADERS = {"Cache-Control": "no-store"}
 
@@ -13619,6 +13704,94 @@ async def test_embedding_endpoint_alias(
     )
 
 
+class LibrarrTestIn(BaseModel):
+    url: str | None = Field(default=None, max_length=500)
+    api_key: str | None = Field(default=None, max_length=500)
+    media_type: str | None = Field(default=None, max_length=32)
+    use_saved_key: bool | None = None
+
+
+@app.post("/api/settings/librarr/test")
+async def test_librarr_settings(payload: LibrarrTestIn = LibrarrTestIn()):
+    current, _ = await asyncio.to_thread(_load_private_settings)
+    raw_url = str(
+        payload.url if payload.url is not None else current.get("librarr_url", "")
+    ).strip()
+    raw_media_type = (
+        str(
+            payload.media_type
+            if payload.media_type is not None
+            else current.get("librarr_media_type", "audiobook")
+        ).strip()
+        or "audiobook"
+    )
+    if not raw_url:
+        raise HTTPException(400, "Enter a Librarr server URL to test.")
+
+    provided_key = str(payload.api_key or "").strip()
+    same_saved_target = _saved_librarr_target_matches(current, target_url=raw_url)
+    if provided_key:
+        resolved_key = provided_key
+    elif payload.use_saved_key is False:
+        raise HTTPException(400, "Enter a Librarr API key to test this connection.")
+    elif same_saved_target:
+        resolved_key = str(current.get("librarr_api_key") or "").strip()
+        if not resolved_key:
+            raise HTTPException(400, "Enter a Librarr API key to test this connection.")
+    else:
+        if str(current.get("librarr_url") or "").strip():
+            raise HTTPException(
+                400,
+                "Enter a new Librarr API key when changing the server URL.",
+            )
+        raise HTTPException(400, "Enter a Librarr API key to test this connection.")
+
+    try:
+        await asyncio.to_thread(
+            lambda: EngineSettings(
+                librarr_url=raw_url,
+                librarr_api_key=resolved_key,
+                librarr_media_type=raw_media_type,
+            ).validate_values(
+                validate_embedding=False,
+                validate_librarr=True,
+                check_embedding_host=False,
+                check_librarr_host=True,
+            )
+        )
+        media_type = normalize_media_type(raw_media_type)
+    except ValueError as exc:
+        raise HTTPException(
+            400,
+            sanitize_librarr_error(exc, api_key=resolved_key or provided_key),
+        ) from exc
+
+    try:
+        return await librarr_test_connection(
+            {
+                "librarr_url": raw_url,
+                "librarr_api_key": resolved_key,
+                "librarr_allowed_hosts": settings.librarr_allowed_hosts,
+            },
+            media_type=media_type,
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            401,
+            sanitize_librarr_error(exc, api_key=resolved_key),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            400,
+            sanitize_librarr_error(exc, api_key=resolved_key),
+        ) from exc
+    except (httpx.HTTPError, ResponseBoundsError, RuntimeError) as exc:
+        raise HTTPException(
+            502,
+            f"Librarr connection test failed: {sanitize_librarr_error(exc, api_key=resolved_key)}",
+        ) from exc
+
+
 def _validate_source_update_guardrails(source: dict[str, Any] | sqlite3.Row, payload: SourceUpdateIn):
     if source["kind"] in {"builtin", "association"} or source["is_default"]:
         if payload.name is not None:
@@ -14536,8 +14709,21 @@ async def update_settings(payload: EngineSettings, request: Request):
             "librarr_media_type": stored.get("librarr_media_type", "audiobook"),
         }
         merged = {**base, **updates}
-        if not merged["librarr_api_key"] and not clear_flags["librarr_api_key"]:
+        if not has_librarr_fields:
             merged["librarr_api_key"] = stored.get("librarr_api_key", "")
+        else:
+            same_librarr_target = _saved_librarr_target_matches(
+                stored,
+                target_url=merged["librarr_url"],
+            )
+            if clear_flags["librarr_api_key"]:
+                merged["librarr_api_key"] = ""
+            elif updates.get("librarr_api_key"):
+                merged["librarr_api_key"] = updates["librarr_api_key"]
+            elif same_librarr_target:
+                merged["librarr_api_key"] = stored.get("librarr_api_key", "")
+            else:
+                merged["librarr_api_key"] = ""
 
         if not has_embedding_fields:
             merged["embedding_api_key"] = base_embedding_key
@@ -14584,6 +14770,15 @@ async def update_settings(payload: EngineSettings, request: Request):
         and values["librarr_url"].strip()
         and not values["librarr_api_key"].strip()
     ):
+        same_saved_librarr = _saved_librarr_target_matches(
+            current,
+            target_url=values["librarr_url"],
+        )
+        if str(current.get("librarr_url") or "").strip() and not same_saved_librarr:
+            raise HTTPException(
+                400,
+                "Enter a new Librarr API key when changing the server URL.",
+            )
         raise HTTPException(400, "Enter a Librarr API key for the first connection.")
     target_changed_initial = (
         has_embedding_fields

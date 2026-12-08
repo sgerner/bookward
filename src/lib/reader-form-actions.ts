@@ -680,8 +680,10 @@ export function createPendingActionSubmit<
 		options.key === 'llm-rerank' && pendingKey === 'llm-rerank-test';
 	const isEmbeddingsTest = (pendingKey: string): boolean =>
 		options.key === 'embeddings' && pendingKey === 'embeddings-test';
+	const isLibrarrTest = (pendingKey: string): boolean =>
+		options.key === 'librarr' && pendingKey === 'librarr-test';
 	const isStandaloneConnectionTest = (pendingKey: string): boolean =>
-		isLlmRerankTest(pendingKey) || isEmbeddingsTest(pendingKey);
+		isLlmRerankTest(pendingKey) || isEmbeddingsTest(pendingKey) || isLibrarrTest(pendingKey);
 
 	return createOptimisticSubmit<TState>({
 		key: ({ action }) =>
@@ -689,7 +691,9 @@ export function createPendingActionSubmit<
 				? 'llm-rerank-test'
 				: options.key === 'embeddings' && Boolean(action?.search.includes('testEmbeddings'))
 					? 'embeddings-test'
-					: options.key,
+					: options.key === 'librarr' && Boolean(action?.search.includes('testLibrar'))
+						? 'librarr-test'
+						: options.key,
 		isPending: options.isPending,
 		shouldCancel: ({ submitter, formElement, formData }, pendingKey) =>
 			(pendingKey !== options.key && Boolean(options.isPending?.(options.key))) ||
@@ -699,6 +703,9 @@ export function createPendingActionSubmit<
 			(options.key === 'embeddings' &&
 				pendingKey !== 'embeddings-test' &&
 				Boolean(options.isPending?.('embeddings-test'))) ||
+			(options.key === 'librarr' &&
+				pendingKey !== 'librarr-test' &&
+				Boolean(options.isPending?.('librarr-test'))) ||
 			Boolean(
 				options.shouldCancel?.({
 					key: options.key,

@@ -1558,3 +1558,181 @@ def test_import_librarr_resolves_target_off_loop_before_transaction_and_pins_wis
         assert blocked.status_code == 502
         assert events == ["dns_resolve"]
         assert row("SELECT COUNT(*) count FROM librarr_imports WHERE candidate_id=2")["count"] == 0
+
+
+@respx.mock
+def test_librarr_connection_test_probes_authenticated_endpoint_without_mutating_settings(database):
+    probe_route = respx.get("http://librarr:5050/api/search/audiobooks").mock(
+        return_value=httpx.Response(200, json={"results": []})
+    )
+    ebook_probe_route = respx.get("http://librarr:5050/api/search").mock(
+        return_value=httpx.Response(401, json={"detail": "Invalid X-Api-Key: bad-key-99"})
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # 1. Explicit URL + key succeeds without persisting settings or writing librarr_imports
+        ok = client.post(
+            "/api/settings/librarr/test",
+            json={
+                "url": "http://librarr:5050",
+                "api_key": "probe-key-1",
+                "media_type": "audiobook",
+            },
+        )
+        assert ok.status_code == 200
+        body = ok.json()
+        assert body["ok"] is True
+        assert body["checked"] is True
+        assert body["media_type"] == "audiobook"
+        assert isinstance(body["latency_ms"], int) and body["latency_ms"] >= 0
+        assert probe_route.call_count == 1
+        assert probe_route.calls[0].request.headers["x-api-key"] == "probe-key-1"
+        assert row("SELECT value FROM settings WHERE key='librarr_url'") is None
+        assert row("SELECT COUNT(*) count FROM librarr_imports")["count"] == 0
+
+        # 2. 401 auth failure returns 401 and never leaks the API key
+        rejected = client.post(
+            "/api/settings/librarr/test",
+            json={
+                "url": "http://librarr:5050",
+                "api_key": "bad-key-99",
+                "media_type": "ebook",
+            },
+        )
+        assert rejected.status_code == 401
+        assert "bad-key-99" not in rejected.text
+        assert ebook_probe_route.call_count == 1
+
+        # 3. Unallowlisted private LAN host is rejected with 400 before outbound HTTP
+        blocked = client.post(
+            "/api/settings/librarr/test",
+            json={
+                "url": "http://192.168.1.42:5050",
+                "api_key": "probe-key-1",
+                "media_type": "audiobook",
+            },
+        )
+        assert blocked.status_code == 400
+
+        # 4. Saved credentials can be reused for the same canonical origin, not a different origin
+        _configure_librarr()
+        same_origin = client.post(
+            "/api/settings/librarr/test",
+            json={
+                "url": "http://LIBRARR:5050/",
+                "api_key": "",
+                "media_type": "audiobook",
+            },
+        )
+        assert same_origin.status_code == 200
+        assert probe_route.call_count == 2
+        assert probe_route.calls[1].request.headers["x-api-key"] == "test-key"
+
+        other_origin_route = respx.get("http://librarr:5051/api/search/audiobooks").mock(
+            return_value=httpx.Response(200, json={"results": []})
+        )
+        changed_origin = client.post(
+            "/api/settings/librarr/test",
+            json={
+                "url": "http://librarr:5051",
+                "api_key": "",
+                "media_type": "audiobook",
+            },
+        )
+        assert changed_origin.status_code == 400
+        assert "new Librarr API key" in changed_origin.json()["detail"]
+        assert other_origin_route.call_count == 0
+
+
+def test_settings_merge_enforces_origin_scoped_librarr_api_key_reuse(database):
+    _configure_librarr()
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # Same canonical origin with blank key preserves the saved key
+        same = client.put(
+            "/api/settings",
+            json={
+                "librarr_url": "http://LIBRARR:5050/",
+                "librarr_api_key": "",
+                "librarr_media_type": "ebook",
+            },
+        )
+        assert same.status_code == 200
+        assert same.json()["settings"]["librarr_api_key_set"] is True
+        assert same.json()["settings"]["librarr_media_type"] == "ebook"
+
+        # Different origin with blank key is rejected (never reuses saved key across origins)
+        changed = client.put(
+            "/api/settings",
+            json={
+                "librarr_url": "http://librarr:5051",
+                "librarr_api_key": "",
+                "librarr_media_type": "ebook",
+            },
+        )
+        assert changed.status_code == 400
+        assert "new Librarr API key" in changed.json()["detail"]
+
+        # Different origin with a fresh key succeeds
+        updated = client.put(
+            "/api/settings",
+            json={
+                "librarr_url": "http://librarr:5051",
+                "librarr_api_key": "fresh-key-2",
+                "librarr_media_type": "audiobook",
+            },
+        )
+        assert updated.status_code == 200
+        assert updated.json()["settings"]["librarr_url"] == "http://librarr:5051"
+        assert updated.json()["settings"]["librarr_api_key_set"] is True
+
+
+@respx.mock
+def test_librarr_download_and_wishlist_persist_handoffs_and_expose_local_history(database):
+    _configure_librarr()
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE id=1")
+
+    respx.post("http://librarr:5050/api/download").mock(
+        return_value=httpx.Response(200, json={"id": "dl-ebook-1"})
+    )
+    respx.post("http://librarr:5050/api/wishlist").mock(
+        return_value=httpx.Response(200, json={"id": "wl-audio-1"})
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        dl = client.post(
+            "/api/librarr/download",
+            json={
+                "media_type": "ebook",
+                "candidate_id": 1,
+                "result": {
+                    "id": "ED-EPUB-1",
+                    "title": "A Book (EPUB)",
+                    "author": "A Writer",
+                    "media_type": "ebook",
+                },
+            },
+        )
+        assert dl.status_code == 200
+        dl_handoff = dl.json()["handoff"]
+        assert dl_handoff["media_type"] == "ebook"
+        assert dl_handoff["handoff_kind"] == "download"
+        assert dl_handoff["result_identity"] == "ebook:ed-epub-1"
+        assert dl_handoff["result_title"] == "A Book (EPUB)"
+
+        wl = client.post(
+            "/api/recommendations/1/import",
+            json={"media_type": "audiobook"},
+        )
+        assert wl.status_code == 200
+
+        # Query local SQLite handoffs with no extra upstream Librarr routes
+        history = client.get("/api/librarr/handoffs", params={"candidate_id": 1})
+        assert history.status_code == 200
+        payload = history.json()
+        assert payload["candidate_id"] == 1
+        assert "ebook:ed-epub-1" in payload["result_identities"]
+        kinds = {(item["media_type"], item["handoff_kind"]) for item in payload["handoffs"]}
+        assert ("ebook", "download") in kinds
+        assert ("audiobook", "wishlist") in kinds
+
