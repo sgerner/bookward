@@ -116,7 +116,6 @@
     formatUndoBannerStatus,
     type EmptyDiscoverState,
   } from "#lib/live-status.js";
-  import { isOneTimeSourceCompleted } from "#lib/source-health.js";
   import {
     motionDelay,
     motionDuration,
@@ -139,6 +138,7 @@
     computeShortlistTotalCount,
     countDistinctStatusBooks,
     createUrlNavigationController,
+    isOneTimeSourceCompleted,
     normalizeHydratedSlices,
     readUrlViewState,
     reconcilePagedBooks,
