@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import NamedTuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
 import feedparser
@@ -40,7 +40,6 @@ from .covers import (
     resolve_book_metadata,
     resolve_openlibrary_work_metadata,
     safe_cover_url,
-    wait_for_openlibrary_request_slot,
 )
 from .database import (
     DEFAULT_SOURCE_URLS,
@@ -1916,12 +1915,6 @@ def _parse_generic_single_headings(soup, source_url, feed_url="", max_items=None
     return items
 
 
-def _parse_editorial_html(content, source_url):
-    """Parse single-heading editorial book lists."""
-
-    soup = BeautifulSoup(content, "html.parser")
-    return _parse_generic_single_headings(soup, source_url)
-
 def metadata_url(value, fallback=""):
     for candidate in (value, fallback):
         try:
@@ -2509,10 +2502,6 @@ def _storygraph_authors(authors_value, contributors_value=None) -> tuple[str, st
     return primary, ", ".join(secondary)[:500]
 
 
-def _storygraph_primary_author(value) -> str:
-    return _storygraph_authors(value)[0]
-
-
 def _storygraph_isbn(value) -> str | None:
     cleaned = str(value or "").strip().strip('="').strip()
     if not cleaned or not _STORYGRAPH_ISBN_CANDIDATE_RE.fullmatch(cleaned):
@@ -2650,24 +2639,6 @@ def _is_abandoned_goodreads_shelf(shelf: str) -> bool:
         return True
     normalized = " ".join(tokens)
     return any(phrase in normalized for phrase in _GOODREADS_ABANDONED_SHELF_PHRASES)
-
-
-def _extract_csv_openlibrary_work_id(row_map: dict[str, str]) -> str:
-    for key in ("work id", "work_id", "openlibrary_key", "olid"):
-        raw = row_map.get(key, "")
-        if not raw:
-            continue
-        direct = book_openlibrary_work_id({"openlibrary_work_id": raw})
-        if direct:
-            return direct
-        for token in re.split(r"[,;|]+", raw):
-            cleaned = token.strip().strip("=\"[]'").strip()
-            if not cleaned:
-                continue
-            normalized = book_openlibrary_work_id({"openlibrary_work_id": cleaned})
-            if normalized:
-                return normalized
-    return ""
 
 
 def _csv_read_work_key(title: str, author: str) -> tuple[str, ...]:
@@ -3368,11 +3339,8 @@ def import_csv(
                     )
                 )
                 continue
-            is_custom_goodreads_shelf = False
-            if shelf and shelf != "read":
-                if shelf == "skip":
-                    continue
-                is_custom_goodreads_shelf = source == "goodreads_csv"
+            if shelf == "skip":
+                continue
             rating = (
                 pre_parsed_rating
                 if has_pre_parsed_rating
@@ -7560,11 +7528,6 @@ def _generic_metadata_from_line(value):
     return "", ""
 
 
-def _generic_author_from_line(value):
-    author, _ = _generic_metadata_from_line(value)
-    return author
-
-
 def _parse_generic_heading_pairs(soup, source_url, feed_url="", max_items=None):
     item_limit = settings.source_max_items if max_items is None else max_items
     items = []
@@ -8260,11 +8223,6 @@ def _resolve_xml_entry_title_and_author(
             if names:
                 byline = ", ".join(dict.fromkeys(names))[:300]
     return cleaned_title, (byline or "Unknown author"), None, bool(raw_book_title)
-
-
-def _xml_entry_title_and_author(entry, source_url: str) -> tuple[str, str]:
-    title, author, _, _ = _resolve_xml_entry_title_and_author(entry, source_url)
-    return title, author
 
 
 def _parse_xml_feed_items(entries, source_url: str, *, feed_link: str = ""):
@@ -9525,12 +9483,6 @@ def _normalize_stored_candidate_subject_ids() -> set[int]:
     return updated_ids
 
 
-def normalize_stored_candidate_subjects() -> int:
-    """Clean legacy source tags and keep stored subjects normalized."""
-
-    return len(_normalize_stored_candidate_subject_ids())
-
-
 def _normalize_stored_candidate_catalog_date_ids() -> set[int]:
     candidates = rows(
         "SELECT id,release_date,date_kind FROM candidates "
@@ -9562,12 +9514,6 @@ def _normalize_stored_candidate_catalog_date_ids() -> set[int]:
                 updates,
             )
     return updated_ids
-
-
-def normalize_stored_candidate_catalog_dates() -> int:
-    """Canonicalize legacy catalog dates without inventing field provenance."""
-
-    return len(_normalize_stored_candidate_catalog_date_ids())
 
 
 def _persist_metadata_field_provenance(
@@ -9648,13 +9594,6 @@ def _candidate_metadata_retry_status(item: dict) -> str:
     if has_google_credential_error:
         return "google_books_error"
     return ""
-
-
-def _candidate_metadata_failure_is_transient(item: dict) -> bool:
-    return _candidate_metadata_retry_status(item) in {
-        "transient",
-        "google_books_transient",
-    }
 
 
 def _is_apple_candidate_url(value) -> bool:
