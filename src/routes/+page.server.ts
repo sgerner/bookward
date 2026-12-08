@@ -25,6 +25,10 @@ import {
 } from "#lib/server/engine.js";
 import { formatReadingSourceProvider } from "#lib/reading-sources.js";
 import {
+  canonicalIsbn,
+  looksLikeIsbnQuery,
+} from "#lib/reading-history-metadata.js";
+import {
   RESTORE_FENCE_DETAIL,
   isRestoreFenceMessage,
 } from "#lib/restore-fence.js";
@@ -1852,6 +1856,11 @@ export const actions: Actions = {
         message: "Enter a book title, author, or ISBN to search.",
       });
     }
+    if (looksLikeIsbnQuery(q) && !canonicalIsbn(q)) {
+      return fail(400, {
+        message: "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
+      });
+    }
     try {
       const result = await engine<{
         query: string;
@@ -1928,6 +1937,13 @@ export const actions: Actions = {
         genres = [];
       }
     }
+    for (const candidateIsbn of [isbn, isbn13, isbn10]) {
+      if (candidateIsbn && !canonicalIsbn(candidateIsbn)) {
+        return fail(400, {
+          message: "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.",
+        });
+      }
+    }
     const hasIsbn = Boolean(isbn || isbn13 || isbn10);
     if (!title && !hasIsbn) {
       return fail(400, { message: "Enter a book title and author, or an ISBN." });
@@ -1951,6 +1967,7 @@ export const actions: Actions = {
     try {
       const result = await engine<{
         candidate_id: number;
+        matched_candidate_id?: number | null;
         candidate_status?: string;
         title: string;
         author: string;
@@ -1961,7 +1978,7 @@ export const actions: Actions = {
         date_kind?: string;
         isbn13?: string;
         isbn10?: string;
-        score: number;
+        score: number | null;
         verdict: string;
         explanation: string[];
         has_reads: boolean;
@@ -1980,8 +1997,14 @@ export const actions: Actions = {
         method: "POST",
         body: JSON.stringify(payload),
       });
+      const hasScore =
+        Boolean(result.has_reads) &&
+        typeof result.score === "number" &&
+        Number.isFinite(result.score);
       return {
-        message: `${result.title}: ${result.verdict} (${Math.round(result.score)}%).`,
+        message: hasScore
+          ? `${result.title}: ${result.verdict} (ranking score ${Math.round(result.score as number)}).`
+          : `${result.title}: ${result.verdict}.`,
         bookCheck: result,
       };
     } catch (error) {

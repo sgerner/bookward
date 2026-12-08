@@ -7903,6 +7903,7 @@
                 onOpenMarkRead={openMarkRead}
                 onOpenLibrarrSearch={openLibrarrSearch}
                 onBrowseSource={selectDiscoverSource}
+                onNavigateView={go}
                 {motionDuration}
                 {motionDelay}
               />

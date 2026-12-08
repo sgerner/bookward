@@ -204,6 +204,7 @@ export type CatalogSearchResult = {
 
 export type BookCheckResult = {
   candidate_id: number;
+  matched_candidate_id?: number | null;
   candidate_status?: string;
   title: string;
   author: string;
@@ -214,7 +215,7 @@ export type BookCheckResult = {
   date_kind?: string;
   isbn13?: string;
   isbn10?: string;
-  score: number;
+  score: number | null;
   verdict: string;
   explanation: string[];
   has_reads: boolean;

@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { enhance, type SubmitFunction } from "$app/forms";
   import { fade, fly, slide } from "svelte/transition";
   import {
+    ArrowUpRight,
     BookCheck,
     Bookmark,
     BookOpen,
@@ -26,7 +27,11 @@
   import SegmentedTabs from "#lib/components/SegmentedTabs.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import SwitchControl from "#lib/components/SwitchControl.svelte";
-  import type { View } from "#lib/page-state.js";
+  import type { DecisionFilter, View } from "#lib/page-state.js";
+  import {
+    canonicalIsbn,
+    looksLikeIsbnQuery,
+  } from "#lib/reading-history-metadata.js";
   import { createSourceEditSubmit } from "#lib/reader-form-actions.js";
   import {
     formatSourceFilterStatus,
@@ -81,6 +86,7 @@
     onOpenMarkRead,
     onOpenLibrarrSearch,
     onBrowseSource,
+    onNavigateView,
     motionDuration,
     motionDelay,
   }: {
@@ -113,6 +119,7 @@
       options?: { preserveOpener?: boolean },
     ) => void;
     onBrowseSource?: (sourceId: number) => void;
+    onNavigateView?: (view: View, decisionFilter?: DecisionFilter) => void;
     motionDuration: (duration: number) => number;
     motionDelay: (index: number, step?: number) => number;
   } = $props();
@@ -148,6 +155,7 @@
   );
   let pasteName = $state("");
   let pasteText = $state("");
+  let pasteTextareaEl = $state<HTMLTextAreaElement | null>(null);
   let bookSearchQuery = $state(untrack(() => formStateProp?.bookSearch?.query ?? ""));
   let bookSearchValidationError = $state("");
   let bookSearchResults = $state<CatalogSearchResult[]>(
@@ -241,7 +249,7 @@
       release_date: check.release_date ?? null,
       date_kind: check.date_kind ?? "unknown",
       genres: check.genres,
-      score: check.score,
+      score: check.score ?? 0,
       explanation: check.explanation,
       status: status ?? check.candidate_status ?? "checked",
       isbn13: check.isbn13 ?? "",
@@ -256,9 +264,55 @@
       input.cancel();
       return;
     }
+    if (looksLikeIsbnQuery(q) && !canonicalIsbn(q)) {
+      bookSearchValidationError =
+        "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.";
+      input.cancel();
+      return;
+    }
     bookSearchValidationError = "";
     return setPending("search-book")(input);
   };
+
+  async function sendCheckedBookToPasteList(check: BookCheckResult) {
+    const entry =
+      check.author && check.author !== "Unknown author"
+        ? `${check.title} by ${check.author}`
+        : check.title;
+    const existingLines = pasteText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (existingLines.length === 0) {
+      pasteText = entry;
+    } else if (!existingLines.includes(entry)) {
+      pasteText = `${pasteText.trimEnd()}\n${entry}`;
+    }
+    activePanel = "import";
+    importMode = "paste";
+    await tick();
+    pasteTextareaEl?.focus();
+  }
+
+  function handleLibraryNavigation(
+    event: MouseEvent,
+    view: View,
+    filter?: DecisionFilter,
+  ) {
+    if (
+      !onNavigateView ||
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    onNavigateView(view, filter);
+  }
 
   function handleSelectCatalogMatch(matchKey: string): SubmitFunction {
     return (input) => {
@@ -1799,6 +1853,7 @@
                         {/if}
                       </span>
                       <textarea
+                        bind:this={pasteTextareaEl}
                         class="textarea mt-1.5 min-h-48 w-full min-w-0 max-w-full font-mono text-sm leading-relaxed"
                         name="text"
                         bind:value={pasteText}
@@ -1932,7 +1987,7 @@
                     >
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <p id="check-book-guidance" class="text-xs text-surface-600-400">
-                        Search Open Library and Google Books, then select the right edition to score and act on.
+                        Search Open Library and Google Books by title, author, or a 10-digit or 13-digit ISBN with a valid checksum, then select the right edition to score and act on.
                       </p>
                       <div class="flex flex-col gap-2 sm:flex-row sm:items-end">
                         <label class="block min-w-0 flex-1 text-sm font-medium text-surface-800-200">
@@ -2119,10 +2174,10 @@
                                       </span>
                                     {/if}
                                     <span
-                                      class={`badge text-xs font-semibold ${check.score >= 75 ? "preset-filled-success-500" : check.score >= 60 ? "preset-filled-primary-500" : check.score >= 45 ? "preset-filled-warning-500" : "preset-tonal-surface"}`}
+                                      class={`badge text-xs font-semibold ${check.has_reads && check.score != null ? (check.score >= 75 ? "preset-filled-success-500" : check.score >= 60 ? "preset-filled-primary-500" : check.score >= 45 ? "preset-filled-warning-500" : "preset-tonal-surface") : "preset-tonal-surface"}`}
                                     >
-                                      {#if check.has_reads}
-                                        {Math.round(check.score)}% · {check.verdict}
+                                      {#if check.has_reads && check.score != null}
+                                        {Math.round(check.score)} · {check.verdict}
                                       {:else}
                                         {check.verdict}
                                       {/if}
@@ -2166,86 +2221,130 @@
                               </div>
                             {/if}
 
-                            {#if check.candidate_id > 0}
+                            {#if check.candidate_id > 0 || !detailStatus || isShortlisted || isRead || detailStatus === "rejected"}
                               <div class="flex flex-wrap items-center gap-2 border-t border-surface-300-700 pt-3">
-                                <form
-                                  method="POST"
-                                  action="?/decide"
-                                  use:enhance={handleCheckedBookShortlist(
-                                    check.candidate_id,
-                                    isShortlisted ? "recommended" : "saved",
-                                  )}
-                                >
-                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                                  <input type="hidden" name="id" value={check.candidate_id} />
-                                  <input
-                                    type="hidden"
-                                    name="status"
-                                    value={isShortlisted ? "recommended" : "saved"}
-                                  />
-                                  <button
-                                    type="submit"
-                                    data-check-action="shortlist"
-                                    class={`btn btn-sm btn-reflow min-h-10 ${isShortlisted ? "preset-tonal-success" : "preset-filled-primary-500"}`}
-                                    aria-disabled={isPending(`check-decide-${check.candidate_id}`)}
-                                    aria-busy={isPending(`check-decide-${check.candidate_id}`)}
-                                  >
-                                    {#if isPending(`check-decide-${check.candidate_id}`)}
-                                      <RefreshCw size={15} class="animate-spin" />
-                                    {:else if isShortlisted}
-                                      <Check size={15} />
-                                    {:else}
-                                      <Bookmark size={15} />
-                                    {/if}
-                                    {isShortlisted ? "In Shortlist" : "Shortlist"}
-                                  </button>
-                                </form>
-
-                                {#if onOpenMarkRead}
-                                  <button
-                                    type="button"
-                                    data-check-action="mark-read"
-                                    class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
-                                    onclick={() => onOpenMarkRead(bookCheckToPageBook(check))}
-                                  >
-                                    <BookCheck size={15} />
-                                    {isRead ? "Update read" : "Mark Read"}
-                                  </button>
-                                {:else}
+                                {#if check.candidate_id > 0}
                                   <form
                                     method="POST"
-                                    action="?/markRead"
-                                    use:enhance={setPending(`check-read-${check.candidate_id}`)}
+                                    action="?/decide"
+                                    use:enhance={handleCheckedBookShortlist(
+                                      check.candidate_id,
+                                      isShortlisted ? "recommended" : "saved",
+                                    )}
                                   >
                                     <ProfileField profileId={data.user?.profile_id} view={activeView} />
                                     <input type="hidden" name="id" value={check.candidate_id} />
+                                    <input
+                                      type="hidden"
+                                      name="status"
+                                      value={isShortlisted ? "recommended" : "saved"}
+                                    />
                                     <button
                                       type="submit"
+                                      data-check-action="shortlist"
+                                      class={`btn btn-sm btn-reflow min-h-10 ${isShortlisted ? "preset-tonal-success" : "preset-filled-primary-500"}`}
+                                      aria-disabled={isPending(`check-decide-${check.candidate_id}`)}
+                                      aria-busy={isPending(`check-decide-${check.candidate_id}`)}
+                                    >
+                                      {#if isPending(`check-decide-${check.candidate_id}`)}
+                                        <RefreshCw size={15} class="animate-spin" />
+                                      {:else if isShortlisted}
+                                        <Check size={15} />
+                                      {:else}
+                                        <Bookmark size={15} />
+                                      {/if}
+                                      {isShortlisted ? "In Shortlist" : "Shortlist"}
+                                    </button>
+                                  </form>
+
+                                  {#if onOpenMarkRead}
+                                    <button
+                                      type="button"
                                       data-check-action="mark-read"
                                       class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
-                                      aria-busy={isPending(`check-read-${check.candidate_id}`)}
+                                      onclick={() => onOpenMarkRead(bookCheckToPageBook(check))}
                                     >
                                       <BookCheck size={15} />
                                       {isRead ? "Update read" : "Mark Read"}
                                     </button>
-                                  </form>
+                                  {:else}
+                                    <form
+                                      method="POST"
+                                      action="?/markRead"
+                                      use:enhance={setPending(`check-read-${check.candidate_id}`)}
+                                    >
+                                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                      <input type="hidden" name="id" value={check.candidate_id} />
+                                      <button
+                                        type="submit"
+                                        data-check-action="mark-read"
+                                        class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                                        aria-busy={isPending(`check-read-${check.candidate_id}`)}
+                                      >
+                                        <BookCheck size={15} />
+                                        {isRead ? "Update read" : "Mark Read"}
+                                      </button>
+                                    </form>
+                                  {/if}
+
+                                  {#if librarrConnected && onOpenLibrarrSearch}
+                                    <button
+                                      type="button"
+                                      data-check-action="librarr"
+                                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
+                                      onclick={() =>
+                                        onOpenLibrarrSearch({
+                                          id: check.candidate_id,
+                                          title: check.title,
+                                          author: check.author,
+                                        })}
+                                    >
+                                      <Search size={15} />
+                                      Request in Librarr
+                                    </button>
+                                  {/if}
                                 {/if}
 
-                                {#if librarrConnected && onOpenLibrarrSearch}
+                                {#if isShortlisted}
+                                  <a
+                                    href="/?view=saved"
+                                    data-check-action="view-shortlist"
+                                    class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                                    onclick={(event) => handleLibraryNavigation(event, "saved")}
+                                  >
+                                    <ArrowUpRight size={15} />
+                                    View in Shortlist
+                                  </a>
+                                {:else if isRead || detailStatus === "rejected"}
+                                  <a
+                                    href={isRead ? "/?view=decisions&decision=read" : "/?view=decisions&decision=rejected"}
+                                    data-check-action="view-history"
+                                    class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                                    onclick={(event) =>
+                                      handleLibraryNavigation(
+                                        event,
+                                        "decisions",
+                                        isRead ? "read" : "rejected",
+                                      )}
+                                  >
+                                    <ArrowUpRight size={15} />
+                                    View in History
+                                  </a>
+                                {:else if !detailStatus}
                                   <button
                                     type="button"
-                                    data-check-action="librarr"
-                                    class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
-                                    onclick={() =>
-                                      onOpenLibrarrSearch({
-                                        id: check.candidate_id,
-                                        title: check.title,
-                                        author: check.author,
-                                      })}
+                                    data-check-action="paste-list"
+                                    class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                                    onclick={() => void sendCheckedBookToPasteList(check)}
                                   >
-                                    <Search size={15} />
-                                    Request in Librarr
+                                    <ClipboardList size={15} />
+                                    Send to Paste a list
                                   </button>
+                                  {#if check.matched_candidate_id == null}
+                                    <span class="ml-auto text-xs text-surface-600-400">
+                                      Not in your sources yet
+                                    </span>
+                                  {/if}
                                 {/if}
                               </div>
                             {/if}

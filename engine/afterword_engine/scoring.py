@@ -34,6 +34,7 @@ from .embeddings import (
 from .identity import (
     AsymmetricIdentityLookup,
     ReadIdentityIndex,
+    book_identity,
     book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
     normalize_key,
@@ -1562,8 +1563,8 @@ async def rebuild_all_embeddings(
     }
 
 
-def _fit_verdict(score: float, has_reads: bool) -> str:
-    if not has_reads:
+def _fit_verdict(score: float | None, has_reads: bool) -> str:
+    if not has_reads or score is None:
         return "Add read books to personalize"
     if score >= 75.0:
         return "Strong fit"
@@ -1572,6 +1573,10 @@ def _fit_verdict(score: float, has_reads: bool) -> str:
     if score >= 45.0:
         return "Mixed fit"
     return "Weak fit"
+
+
+class UnresolvedIsbnError(ValueError):
+    """Raised when an ISBN-only check cannot resolve a verified title."""
 
 
 MANUAL_CHECK_SOURCE_URL = "manual-check://"
@@ -2001,55 +2006,74 @@ async def score_single_book(
             if matched_author:
                 item["author"] = matched_author
 
-    if embedder is None:
-        embedder = await asyncio.to_thread(get_embedder)
-
-    read_vectors = (
-        await cached_vectors(embedder, "read", reads, _as_numpy=True)
-        if reads
-        else []
-    )
-    embed_input = " ".join(
-        part
-        for part in (
-            item["title"],
-            item["author"],
-            " ".join(item.get("genres") or []),
-            item.get("description") or "",
+    if not item["title"]:
+        raise UnresolvedIsbnError(
+            "No catalog record was found for that ISBN. Enter the title and author to check it instead."
         )
-        if part
-    ).strip()
-    raw_vec = await embedder.embed([embed_input])
-    candidate_vector = np.asarray(raw_vec[0], dtype=np.float32)
 
+    score_value: float | None = None
+    has_comparison_reads = False
     if reads:
+        if embedder is None:
+            embedder = await asyncio.to_thread(get_embedder)
+        read_vectors = await cached_vectors(embedder, "read", reads, _as_numpy=True)
         read_profile = await asyncio.to_thread(prepare_read_profile, reads, read_vectors)
-        ranked = await asyncio.to_thread(
-            rank_candidates_with_profile,
-            read_profile,
-            [item],
-            [candidate_vector],
-            exclude_candidate_identity=True,
-        )
-        scored = ranked[0] if ranked else item
-        score_value = round(float(scored.get("score", 0.0)), 1)
-        explanation = list(scored.get("explanation") or [])
+        if read_profile.history_matcher is not None:
+            excluded_indices = read_profile.history_matcher.matching_indices(item)
+        else:
+            single_idx = read_profile.history_index_by_identity.get(
+                book_identity(item.get("title", ""), item.get("author", ""))
+            )
+            excluded_indices = [single_idx] if single_idx is not None else []
+        comparison_read_count = max(0, read_profile.size - len(set(excluded_indices)))
+
+        if comparison_read_count > 0:
+            embed_input = " ".join(
+                part
+                for part in (
+                    item["title"],
+                    item["author"],
+                    " ".join(item.get("genres") or []),
+                    item.get("description") or "",
+                )
+                if part
+            ).strip()
+            raw_vec = await embedder.embed([embed_input])
+            candidate_vector = np.asarray(raw_vec[0], dtype=np.float32)
+            ranked = await asyncio.to_thread(
+                rank_candidates_with_profile,
+                read_profile,
+                [item],
+                [candidate_vector],
+                exclude_candidate_identity=True,
+            )
+            scored = ranked[0] if ranked else item
+            score_value = round(float(scored.get("score", 0.0)), 1)
+            explanation = list(scored.get("explanation") or [])
+            has_comparison_reads = True
+            verdict = _fit_verdict(score_value, True)
+        else:
+            verdict = "Add another read to compare"
+            explanation = [
+                "This book is already in your reading history, and there are no other read books to compare it against yet. Mark another book as read to see personalized fit scores."
+            ]
     else:
-        score_value = 0.0
+        verdict = _fit_verdict(None, False)
         explanation = ["Import or mark a few books as read to personalize match scores."]
 
     candidate_id, candidate_status = await asyncio.to_thread(
         _upsert_checked_candidate,
         item,
-        score_value=score_value,
+        score_value=score_value if score_value is not None else 0.0,
         explanation=explanation,
         matched_candidate_id=matched_candidate_id,
     )
 
     return {
         "candidate_id": candidate_id,
+        "matched_candidate_id": matched_candidate_id,
         "candidate_status": candidate_status,
-        "title": item["title"] or item.get("isbn13") or item.get("isbn10") or effective_isbn,
+        "title": item["title"],
         "author": item["author"],
         "description": item.get("description", ""),
         "cover_url": item.get("cover_url", ""),
@@ -2059,9 +2083,9 @@ async def score_single_book(
         "isbn13": item.get("isbn13", ""),
         "isbn10": item.get("isbn10", ""),
         "score": score_value,
-        "verdict": _fit_verdict(score_value, bool(reads)),
+        "verdict": verdict,
         "explanation": explanation,
-        "has_reads": bool(reads),
+        "has_reads": has_comparison_reads,
         "library_status": library_status,
         "library_rating": library_rating,
     }

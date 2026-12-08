@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   canonicalIsbn,
   formatReadContributors,
+  looksLikeIsbnQuery,
   matchesIsbnSearch,
   matchesReadingHistorySearch,
   normalizeIsbnIdentifier,
@@ -103,5 +104,19 @@ describe("reading-history-metadata", () => {
     expect(matchesReadingHistorySearch(historicalManual, "Max Gladstone")).toBe(
       true,
     );
+  });
+
+  it("identifies ISBN-like search queries without false positives on numeric titles", () => {
+    expect(looksLikeIsbnQuery("9780441172719")).toBe(true);
+    expect(looksLikeIsbnQuery("978-0-441-17271-0")).toBe(true);
+    expect(looksLikeIsbnQuery("0441172710")).toBe(true);
+    expect(looksLikeIsbnQuery("ISBN 12345")).toBe(true);
+    expect(looksLikeIsbnQuery("ISBN: 978-0-441-17271-0")).toBe(true);
+
+    expect(looksLikeIsbnQuery("1984")).toBe(false);
+    expect(looksLikeIsbnQuery("2001")).toBe(false);
+    expect(looksLikeIsbnQuery("Dune Messiah")).toBe(false);
+    expect(looksLikeIsbnQuery("ISBN Handbook")).toBe(false);
+    expect(looksLikeIsbnQuery("")).toBe(false);
   });
 });
