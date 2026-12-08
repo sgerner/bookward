@@ -14,6 +14,7 @@ import re
 import smtplib
 import sqlite3
 import ssl
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
@@ -39,12 +40,15 @@ from .ingestion import (
 from .quality import _projected_verified_identity_row, active_decision_identity_index
 from .security import (
     BLOCKED_HOSTS,
+    PINNED_MAX_CONNECT_ATTEMPTS,
     PinnedRequestTarget,
     PublicTarget,
     parse_allowed_hosts,
     resolve_pinned_target,
     resolve_public_target_address,
+    resolve_public_target_addresses,
     safe_error_message,
+    sanitize_pinned_error_message,
     send_pinned_bytes_async,
     validate_public_url,
 )
@@ -294,12 +298,12 @@ def _allowed_smtp_hosts() -> set[str]:
     return parse_allowed_hosts(settings.smtp_allowed_hosts)
 
 
-def _resolve_smtp_target(
+def _resolve_smtp_targets(
     host: str,
     *,
     port: int = 587,
     allowed_hosts: set[str] | None = None,
-) -> tuple[str, str]:
+) -> tuple[tuple[str, ...], str]:
     cleaned = str(host or "").strip()
     if not cleaned:
         raise ValueError("SMTP host is required when email is enabled")
@@ -321,7 +325,7 @@ def _resolve_smtp_target(
         else parse_allowed_hosts(allowed_hosts)
     )
     if normalized in allowed:
-        return candidate, normalized
+        return (candidate,), normalized
     if (
         normalized in BLOCKED_HOSTS
         or normalized.endswith(".localhost")
@@ -335,7 +339,7 @@ def _resolve_smtp_target(
         if ":" in candidate:
             raise ValueError("SMTP host must not include a port") from None
         try:
-            resolved_ip = resolve_public_target_address(
+            resolved_ips = resolve_public_target_addresses(
                 PublicTarget("https", normalized, int(port))
             )
         except ValueError as exc:
@@ -347,13 +351,27 @@ def _resolve_smtp_target(
             raise ValueError(
                 "SMTP host cannot target loopback, private, or local addresses"
             ) from exc
-        return resolved_ip, normalized
+        return resolved_ips, normalized
     if "%" in candidate:
         raise ValueError("SMTP host cannot target loopback, private, or local addresses")
     effective_ip = ip.ipv4_mapped if getattr(ip, "ipv4_mapped", None) is not None else ip
     if not effective_ip.is_global:
         raise ValueError("SMTP host cannot target loopback, private, or local addresses")
-    return str(ip), str(ip)
+    return (str(ip),), str(ip)
+
+
+def _resolve_smtp_target(
+    host: str,
+    *,
+    port: int = 587,
+    allowed_hosts: set[str] | None = None,
+) -> tuple[str, str]:
+    addresses, server_hostname = _resolve_smtp_targets(
+        host,
+        port=port,
+        allowed_hosts=allowed_hosts,
+    )
+    return addresses[0], server_hostname
 
 
 def validate_smtp_host(host: str, allowed_hosts: set[str] | None = None) -> str:
@@ -684,24 +702,51 @@ def _smtp_send(config: dict, subject: str, body: str) -> str:
     port = int(config["smtp_port"])
     if validate_smtp_host is not _DEFAULT_VALIDATE_SMTP_HOST:
         raw_host = validate_smtp_host(raw_host)
-    connect_host, server_hostname = _resolve_smtp_target(raw_host, port=port)
+    connect_hosts, server_hostname = _resolve_smtp_targets(raw_host, port=port)
     security_mode = config["smtp_security"]
     context = ssl.create_default_context()
-    if security_mode == "ssl":
-        if smtplib.SMTP_SSL is _STDLIB_SMTP_SSL and connect_host != server_hostname:
-            client = _PinnedSMTP_SSL(
-                connect_host,
-                port,
-                server_hostname=server_hostname,
-                timeout=20,
-                context=context,
+    attempts = connect_hosts[:PINNED_MAX_CONNECT_ATTEMPTS]
+    deadline = time.monotonic() + 20.0
+    client = None
+    for index, connect_host in enumerate(attempts):
+        try:
+            if security_mode == "ssl":
+                if smtplib.SMTP_SSL is _STDLIB_SMTP_SSL and connect_host != server_hostname:
+                    client = _PinnedSMTP_SSL(
+                        connect_host,
+                        port,
+                        server_hostname=server_hostname,
+                        timeout=20,
+                        context=context,
+                    )
+                else:
+                    client = smtplib.SMTP_SSL(connect_host, port, timeout=20, context=context)
+                    client._host = server_hostname
+            else:
+                client = smtplib.SMTP(connect_host, port, timeout=20)
+                client._host = server_hostname
+            break
+        except OSError as exc:
+            can_retry = (
+                not isinstance(exc, ssl.SSLError)
+                and index + 1 < len(attempts)
+                and time.monotonic() < deadline
             )
-        else:
-            client = smtplib.SMTP_SSL(connect_host, port, timeout=20, context=context)
-            client._host = server_hostname
-    else:
-        client = smtplib.SMTP(connect_host, port, timeout=20)
-        client._host = server_hostname
+            if can_retry:
+                continue
+            if connect_host != server_hostname:
+                sanitized = sanitize_pinned_error_message(
+                    exc,
+                    address=connect_host,
+                    hostname=server_hostname,
+                )
+                try:
+                    rewritten = type(exc)(sanitized)
+                except TypeError:
+                    rewritten = OSError(sanitized)
+                raise rewritten from None
+            raise
+    assert client is not None
     with client:
         client.ehlo()
         if security_mode == "starttls":

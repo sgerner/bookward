@@ -246,6 +246,7 @@ export const actions: Actions = {
 		const hasUsernameField = form.has('username');
 		const username = String(form.get('username') || '').trim();
 		const new_password = String(form.get('new_password') || '');
+		const confirm_password = String(form.get('confirm_password') || '');
 		const hasLocalUsername = locals?.user
 			? ownsLocalUsername(locals.user.username, locals.user.has_local_username)
 			: !hasUsernameField;
@@ -269,6 +270,11 @@ export const actions: Actions = {
 		} else if (new_password.length < 12 || new_password.length > 1024) {
 			fieldErrors.new_password = 'Use a password between 12 and 1024 characters.';
 		}
+		if (!confirm_password) {
+			fieldErrors.confirm_password = 'Confirm your new password.';
+		} else if (new_password && confirm_password !== new_password) {
+			fieldErrors.confirm_password = 'Passwords do not match.';
+		}
 		const outcome = await runPasswordConfirmedAction({
 			event,
 			form,
@@ -279,6 +285,7 @@ export const actions: Actions = {
 				errors.username ??
 				errors.current_password ??
 				errors.new_password ??
+				errors.confirm_password ??
 				'Password could not be updated.',
 			values: !hasLocalUsername ? { username } : undefined,
 			fallbackMessage: 'Password could not be updated.',

@@ -205,9 +205,9 @@ function validateServerStartParity(params: {
 describe("Node runtime and @types/node parity", () => {
   it("keeps engines.node, @types/node, workflows, launch entrypoints, and Dependabot aligned with Node 24", () => {
     const dockerfile = readRepoFile("Dockerfile");
-    const dockerfileNodeMajors = [...dockerfile.matchAll(/^FROM\s+node:(\d+)\b/gm)].map((match) =>
-      Number(match[1]),
-    );
+    const dockerfileNodeMajors = [
+      ...dockerfile.matchAll(/^FROM\s+(?:--platform=\S+\s+)?node:(\d+)\b/gm),
+    ].map((match) => Number(match[1]));
     expect(dockerfileNodeMajors).toEqual([24, 24]);
     const runtimeNodeMajor = dockerfileNodeMajors[0];
 

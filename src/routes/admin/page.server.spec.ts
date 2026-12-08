@@ -231,7 +231,81 @@ describe('admin page load and actions', () => {
 		} as never);
 		expect(loaded).toMatchObject({
 			current_user_id: 'admin-1',
-			password_enabled: true
+			password_enabled: true,
+			enrollConfirmed: false,
+			enrollError: false
+		});
+	});
+
+	it('parses enroll_error query parameters via the shared enrollment parser and detects enroll=1 confirmation', async () => {
+		const validCodes = [
+			'1',
+			'no_identity',
+			'mismatch',
+			'stale_auth',
+			'expired',
+			'rate_limited',
+			'callback_https',
+			'issuer_https',
+			'misconfigured',
+			'provider_error',
+			'unavailable'
+		] as const;
+
+		for (const code of validCodes) {
+			engine
+				.mockResolvedValueOnce({ accounts: [{ id: 'admin-1', username: 'owner' }] })
+				.mockResolvedValueOnce(null)
+				.mockResolvedValueOnce({ password_enabled: false });
+
+			const loaded = await load({
+				locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } },
+				url: new URL(`https://bookward.test/admin?enroll_error=${encodeURIComponent(code)}`)
+			} as never);
+			expect(loaded).toMatchObject({
+				enrollConfirmed: false,
+				enrollError: code
+			});
+		}
+
+		engine
+			.mockResolvedValueOnce({ accounts: [{ id: 'admin-1', username: 'owner' }] })
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce({ password_enabled: false });
+		const unknownError = await load({
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } },
+			url: new URL('https://bookward.test/admin?enroll_error=unexpected_code')
+		} as never);
+		expect(unknownError).toMatchObject({
+			enrollConfirmed: false,
+			enrollError: '1'
+		});
+
+		engine
+			.mockResolvedValueOnce({ accounts: [{ id: 'admin-1', username: 'owner' }] })
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce({ password_enabled: false });
+		const blankError = await load({
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } },
+			url: new URL('https://bookward.test/admin?enroll_error=%20%20')
+		} as never);
+		expect(blankError).toMatchObject({
+			enrollConfirmed: false,
+			enrollError: false
+		});
+
+		engine
+			.mockResolvedValueOnce({ accounts: [{ id: 'admin-1', username: 'owner' }] })
+			.mockResolvedValueOnce(null)
+			.mockResolvedValueOnce({ password_enabled: false, recent_auth_verified: true });
+		const confirmed = await load({
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } },
+			url: new URL('https://bookward.test/admin?enroll=1')
+		} as never);
+		expect(confirmed).toMatchObject({
+			enrollConfirmed: true,
+			enrollError: false,
+			recent_auth_verified: true
 		});
 	});
 
@@ -1134,5 +1208,173 @@ describe('admin page load and actions', () => {
 			'demoted-reader-session',
 			expect.objectContaining({ maxAge: 3600, path: '/' })
 		);
+	});
+
+	it('creates passwordless accounts and builds copyable setup links using AFTERWORD_PUBLIC_URL or request origin', async () => {
+		const prevPublicUrl = process.env.AFTERWORD_PUBLIC_URL;
+		try {
+			process.env.AFTERWORD_PUBLIC_URL = 'https://books.example.com/';
+			engine.mockResolvedValueOnce({
+				id: 'acct-new',
+				username: 'alice',
+				display_name: 'Alice',
+				role: 'user',
+				setup_link: {
+					token: 'invite-token-abc',
+					purpose: 'invite',
+					expires_at: '2026-12-08T12:00:00+00:00',
+					ttl_seconds: 86400
+				}
+			});
+
+			const form = new FormData();
+			form.set('username', 'alice');
+			form.set('display_name', 'Alice');
+			form.set('role', 'user');
+
+			const created = await actions.create!({
+				request: new Request('http://127.0.0.1:3000/admin?/create', { method: 'POST', body: form }),
+				url: new URL('http://127.0.0.1:3000/admin?/create')
+			} as never);
+
+			expect(engine).toHaveBeenCalledWith('/admin/accounts', {
+				method: 'POST',
+				body: JSON.stringify({
+					username: 'alice',
+					display_name: 'Alice',
+					role: 'user'
+				})
+			});
+			expect(created).toEqual({
+				formId: 'create',
+				message: 'Profile for alice created. Copy the single-use setup link below.',
+				setupLink: {
+					url: 'https://books.example.com/setup-password/invite-token-abc',
+					accountId: 'acct-new',
+					username: 'alice',
+					purpose: 'invite',
+					expiresAt: '2026-12-08T12:00:00+00:00',
+					isLocalhost: false
+				}
+			});
+
+			delete process.env.AFTERWORD_PUBLIC_URL;
+			engine.mockResolvedValueOnce({
+				id: 'acct-local',
+				username: 'bob',
+				display_name: 'Bob',
+				role: 'user',
+				setup_link: {
+					token: 'invite-token-local',
+					purpose: 'invite',
+					expires_at: '2026-12-08T12:00:00+00:00',
+					ttl_seconds: 86400
+				}
+			});
+			const localForm = new FormData();
+			localForm.set('username', 'bob');
+			localForm.set('display_name', 'Bob');
+			localForm.set('role', 'user');
+
+			const localCreated = await actions.create!({
+				request: new Request('http://localhost:3000/admin?/create', { method: 'POST', body: localForm }),
+				url: new URL('http://localhost:3000/admin?/create')
+			} as never);
+
+			expect(localCreated).toMatchObject({
+				formId: 'create',
+				setupLink: {
+					url: 'http://localhost:3000/setup-password/invite-token-local',
+					isLocalhost: true
+				}
+			});
+		} finally {
+			if (prevPublicUrl === undefined) {
+				delete process.env.AFTERWORD_PUBLIC_URL;
+			} else {
+				process.env.AFTERWORD_PUBLIC_URL = prevPublicUrl;
+			}
+		}
+	});
+
+	it('generates and revokes single-use reset links with scoped error handling', async () => {
+		const prevPublicUrl = process.env.AFTERWORD_PUBLIC_URL;
+		try {
+			delete process.env.AFTERWORD_PUBLIC_URL;
+			const blankGen = await actions.generateSetupLink!({
+				request: makeRequest({ account_id: '   ' }),
+				url: new URL('https://bookward.test/admin')
+			} as never);
+			expect(blankGen).toMatchObject({
+				status: 400,
+				data: { formId: 'generateSetupLink', error: true, message: 'Choose a valid account.' }
+			});
+
+			engine.mockResolvedValueOnce({
+				account_id: 'acct-2',
+				username: 'reader',
+				display_name: 'Reader',
+				purpose: 'reset',
+				token: 'reset-token-xyz',
+				expires_at: '2026-12-08T15:00:00+00:00',
+				ttl_seconds: 86400,
+				revoked_sessions: 2
+			});
+			const generated = await actions.generateSetupLink!({
+				request: makeRequest({ account_id: 'acct-2' }),
+				url: new URL('https://bookward.test/admin')
+			} as never);
+			expect(engine).toHaveBeenLastCalledWith('/admin/accounts/acct-2/setup-link', {
+				method: 'POST',
+				body: '{}'
+			});
+			expect(generated).toEqual({
+				formId: 'generateSetupLink-acct-2',
+				message: 'Reset link generated; active sessions and prior unused links were revoked.',
+				setupLink: {
+					url: 'https://bookward.test/setup-password/reset-token-xyz',
+					accountId: 'acct-2',
+					username: 'reader',
+					purpose: 'reset',
+					expiresAt: '2026-12-08T15:00:00+00:00',
+					isLocalhost: false
+				}
+			});
+
+			engine.mockResolvedValueOnce({
+				account_id: 'acct-2',
+				revoked_count: 1
+			});
+			const revoked = await actions.revokeSetupLink!({
+				request: makeRequest({ account_id: 'acct-2' })
+			} as never);
+			expect(engine).toHaveBeenLastCalledWith('/admin/accounts/acct-2/setup-link', {
+				method: 'DELETE'
+			});
+			expect(revoked).toEqual({
+				formId: 'revokeSetupLink-acct-2',
+				message: 'Pending setup link revoked.'
+			});
+
+			engine.mockRejectedValueOnce(new EngineError('Use Account settings to change your own password', 400));
+			const selfErr = await actions.generateSetupLink!({
+				request: makeRequest({ account_id: 'admin-1' }),
+				url: new URL('https://bookward.test/admin')
+			} as never);
+			expect(selfErr).toMatchObject({
+				status: 400,
+				data: {
+					formId: 'generateSetupLink-admin-1',
+					error: true,
+					message: 'Use Account settings to change your own password'
+				}
+			});
+		} finally {
+			if (prevPublicUrl === undefined) {
+				delete process.env.AFTERWORD_PUBLIC_URL;
+			} else {
+				process.env.AFTERWORD_PUBLIC_URL = prevPublicUrl;
+			}
+		}
 	});
 });

@@ -91,6 +91,10 @@
     isInProcessEmbeddingBackend,
     normalizedEmbeddingEndpointKey,
   } from "#lib/embeddings.js";
+  import {
+    checkLibrarrHostGuidance,
+    normalizedLibrarrEndpointKey,
+  } from "#lib/librarr.js";
   import { formatLlmCatalogStatus } from "#lib/live-status.js";
   import type { DecisionFilter, View } from "#lib/page-state.js";
   import RemoveReadModal from "./RemoveReadModal.svelte";
@@ -285,6 +289,31 @@
       historyRatingOverrides,
     ),
   );
+
+  let librarrUrlDraft = $state<string | null>(null);
+  let librarrApiKeyDraft = $state("");
+  let lastSavedLibrarrUrl = $state(untrack(() => librarrUrl));
+
+  $effect(() => {
+    if (librarrUrl !== lastSavedLibrarrUrl) {
+      lastSavedLibrarrUrl = librarrUrl;
+      librarrUrlDraft = null;
+    }
+    if (!librarrConnected) {
+      librarrApiKeyDraft = "";
+    }
+  });
+
+  const effectiveLibrarrUrl = $derived(librarrUrlDraft ?? librarrUrl);
+  const librarrHostGuidance = $derived(
+    checkLibrarrHostGuidance(effectiveLibrarrUrl),
+  );
+  const canReuseSavedLibrarrKey = $derived.by(() => {
+    if (!librarrConnected) return false;
+    const targetEndpoint = normalizedLibrarrEndpointKey(effectiveLibrarrUrl);
+    const savedEndpoint = normalizedLibrarrEndpointKey(librarrUrl);
+    return Boolean(targetEndpoint && targetEndpoint === savedEndpoint);
+  });
 
   let embeddingBackendOverride = $state<string | null>(null);
   let embeddingModelOverride = $state<string | null>(null);
@@ -1943,7 +1972,7 @@
       >
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Import completed books, ratings, and read dates from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing exports, and sync <code>to-read</code> boosts and <code>currently-reading</code> shelf priors outside Read History and Shortlist. Bookward detects the format automatically, including plain-text <code>.txt</code> TSV exports.
+      Import completed books, ratings, and read dates from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, LibraryThing, Hardcover, or Fable exports, and sync <code>to-read</code> boosts and <code>currently-reading</code> shelf priors outside Read History and Shortlist. Bookward detects the format automatically, including plain-text <code>.txt</code> TSV exports.
     </p>
     <label
       class="mt-5 block min-w-0 text-sm font-medium text-surface-800-200"
@@ -2015,18 +2044,31 @@
         class="input mt-2"
         name="url"
         type="url"
-        value={librarrUrl}
+        value={effectiveLibrarrUrl}
+        oninput={(event) => {
+          librarrUrlDraft = (event.currentTarget as HTMLInputElement).value;
+        }}
         placeholder="http://librarr:5050"
         required
       /></label
-    ><label
+    >
+    <InlineAlert
+      message={librarrHostGuidance.warningMessage}
+      tone="warning"
+      size="sm"
+      class="mt-3 break-words"
+    />
+    <label
       class="mt-4 block text-sm font-medium text-surface-800-200"
       >API key<span class="sr-only"> for Librarr</span><input
         class="input mt-2"
         name="apiKey"
         type="password"
+        bind:value={librarrApiKeyDraft}
         placeholder={librarrConnected
-          ? "Leave blank to keep current key"
+          ? canReuseSavedLibrarrKey
+            ? "Leave blank to keep current key"
+            : "Enter new API key for updated server URL"
           : "Your Librarr API key"}
       /></label
     ><label
@@ -2044,23 +2086,37 @@
           >Ebook</option
         ></select
       ></label
-    ><button
-      class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-secondary-500"
-      type="submit"
-      aria-disabled={isPending("librarr")}
-      aria-busy={isPending("librarr")}
-      >{#if isPending("librarr")}<RefreshCw
-          size={16}
-          class="animate-spin"
-        />{:else}<Library size={16} />{/if} Save Librarr connection</button
     >
+    <div class="mt-5 grid gap-2 sm:grid-cols-2">
+      <button
+        class="btn btn-reflow min-h-11 w-full preset-tonal-secondary"
+        type="submit"
+        formaction="?/testLibrar"
+        aria-disabled={isPending("librarr") || isPending("librarr-test")}
+        aria-busy={isPending("librarr-test")}
+        >{#if isPending("librarr-test")}<RefreshCw
+            size={16}
+            class="animate-spin"
+          />{:else}<Send size={16} />{/if} Test connection</button
+      >
+      <button
+        class="btn btn-reflow min-h-11 w-full preset-filled-secondary-500"
+        type="submit"
+        aria-disabled={isPending("librarr") || isPending("librarr-test")}
+        aria-busy={isPending("librarr")}
+        >{#if isPending("librarr")}<RefreshCw
+            size={16}
+            class="animate-spin"
+          />{:else}<Library size={16} />{/if} Save Librarr connection</button
+      >
+    </div>
     {#if librarrConnected || hasUnreadableSecret("librarr_api_key")}
       <button
         class="btn btn-reflow mt-2 min-h-10 w-full preset-tonal-surface"
         type="submit"
         formaction="?/disconnectLibrar"
         formnovalidate
-        aria-disabled={isPending("librarr")}
+        aria-disabled={isPending("librarr") || isPending("librarr-test")}
       >Disconnect Librarr</button>
     {/if}
   </form>
@@ -3107,6 +3163,22 @@
       <span class="block text-xs font-semibold uppercase tracking-wide text-surface-600-400">API base URL</span>
       <code class="url-reflow mt-1 block text-surface-950-50">{page.url.origin}/api/v1</code>
       <span class="text-reflow mt-2 block text-xs leading-5 text-surface-700-300">Send the token as <code class="code-reflow wrap-anywhere">Authorization: Bearer &lt;token&gt;</code>. Read-only tokens allow <code class="code-reflow wrap-anywhere">GET</code> requests; read and write tokens can also manage sources, record choices, and run sync jobs.</span>
+      <div class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+        <a
+          class="inline-flex min-h-6 items-center gap-1 font-medium text-primary-600-400 underline underline-offset-2"
+          href="/api/v1/docs"
+          target="_blank"
+          rel="noopener noreferrer"
+          >Interactive API docs <ExternalLink size={13} aria-hidden="true" /></a
+        >
+        <a
+          class="inline-flex min-h-6 items-center gap-1 font-medium text-primary-600-400 underline underline-offset-2"
+          href="/api/v1/openapi.json"
+          target="_blank"
+          rel="noopener noreferrer"
+          >OpenAPI schema <ExternalLink size={13} aria-hidden="true" /></a
+        >
+      </div>
     </div>
 
     {#if revealedApiToken}

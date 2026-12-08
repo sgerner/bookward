@@ -18,6 +18,13 @@ const MAX_LOCAL_OFFSET_MS = 14 * 60 * 60 * 1000;
 const hasOwn = (record: object, key: PropertyKey): boolean =>
   Object.prototype.hasOwnProperty.call(record, key);
 
+function hasAnyOwnKeys(record: object): boolean {
+  for (const key in record) {
+    if (hasOwn(record, key)) return true;
+  }
+  return false;
+}
+
 export function formatLocalIsoDate(now: Date = new Date()): string {
   const year = String(now.getFullYear()).padStart(4, "0");
   const month = String(now.getMonth() + 1).padStart(2, "0");
@@ -436,6 +443,64 @@ function sqliteTimestampMs(raw: string | null | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+type RecentReadSortKey = {
+  id: number;
+  undated: 0 | 1;
+  timeMs: number;
+  rawSource: string;
+  normalizedRaw: string | null;
+};
+
+function buildRecentReadSortKey(item: {
+  id: number;
+  read_at?: string | null;
+  created_at?: string | null;
+}): RecentReadSortKey {
+  const trimmedReadAt = (item.read_at ?? "").trim();
+  if (trimmedReadAt === "") {
+    const createdAt = item.created_at ?? "";
+    return {
+      id: item.id,
+      undated: 1,
+      timeMs: sqliteTimestampMs(createdAt),
+      rawSource: createdAt,
+      normalizedRaw: createdAt,
+    };
+  }
+  return {
+    id: item.id,
+    undated: 0,
+    timeMs: sqliteTimestampMs(trimmedReadAt),
+    rawSource: trimmedReadAt,
+    normalizedRaw: null,
+  };
+}
+
+function resolveRecentReadRawTieKey(key: RecentReadSortKey): string {
+  if (key.normalizedRaw === null) {
+    key.normalizedRaw = normalizeRecentReadAtKey(key.rawSource);
+  }
+  return key.normalizedRaw;
+}
+
+function compareRecentReadSortKeys(
+  left: RecentReadSortKey,
+  right: RecentReadSortKey,
+): number {
+  if (left.undated !== right.undated) {
+    return left.undated - right.undated;
+  }
+  if (right.timeMs !== left.timeMs) {
+    return right.timeMs - left.timeMs;
+  }
+  const leftRaw = resolveRecentReadRawTieKey(left);
+  const rightRaw = resolveRecentReadRawTieKey(right);
+  if (rightRaw !== leftRaw) {
+    return rightRaw < leftRaw ? -1 : 1;
+  }
+  return right.id - left.id;
+}
+
 export function compareRecentReadsOrder<
   T extends {
     id: number;
@@ -443,35 +508,148 @@ export function compareRecentReadsOrder<
     created_at?: string | null;
   },
 >(left: T, right: T): number {
-  const leftReadAt = (left.read_at ?? "").trim();
-  const rightReadAt = (right.read_at ?? "").trim();
-  const leftUndated = leftReadAt === "" ? 1 : 0;
-  const rightUndated = rightReadAt === "" ? 1 : 0;
-  if (leftUndated !== rightUndated) {
-    return leftUndated - rightUndated;
+  return compareRecentReadSortKeys(
+    buildRecentReadSortKey(left),
+    buildRecentReadSortKey(right),
+  );
+}
+
+const TOP_RECENT_BUFFER_THRESHOLD = 64;
+
+type LoadedRecentReadEntry = {
+  id: number;
+  title: string;
+  author: string;
+  additional_authors?: string;
+  isbn?: string | null;
+  rating: number | null;
+  read_at: string | null;
+  source: string;
+  created_at: string;
+};
+
+type SelectedRecentReadCandidate<T> = {
+  key: RecentReadSortKey;
+  serverItem?: T;
+  loadedItem?: LoadedRecentReadEntry;
+};
+
+function insertTopRecentCandidate<T>(
+  top: SelectedRecentReadCandidate<T>[],
+  maxItems: number,
+  key: RecentReadSortKey,
+  serverItem: T | undefined,
+  loadedItem: LoadedRecentReadEntry | undefined,
+): void {
+  if (
+    top.length === maxItems &&
+    compareRecentReadSortKeys(key, top[maxItems - 1].key) >= 0
+  ) {
+    return;
+  }
+  let low = 0;
+  let high = top.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (compareRecentReadSortKeys(key, top[mid].key) < 0) {
+      high = mid;
+    } else {
+      low = mid + 1;
+    }
+  }
+  const candidate: SelectedRecentReadCandidate<T> = {
+    key,
+    serverItem,
+    loadedItem,
+  };
+  if (top.length < maxItems) {
+    top.splice(low, 0, candidate);
+  } else {
+    for (let i = maxItems - 1; i > low; i -= 1) {
+      top[i] = top[i - 1];
+    }
+    top[low] = candidate;
+  }
+}
+
+function materializeRecentRead<
+  T extends {
+    id: number;
+    title: string;
+    author: string;
+    additional_authors?: string;
+    isbn?: string | null;
+    rating: number | null;
+    read_at?: string | null;
+    source?: string;
+    created_at?: string;
+  },
+>(
+  candidate: SelectedRecentReadCandidate<T>,
+  dateOverrides: Record<number, DateOverridePatch>,
+  ratingOverrides: Record<number, number | null>,
+): T {
+  const { serverItem, loadedItem } = candidate;
+  let base: T;
+  if (serverItem && loadedItem) {
+    base = {
+      ...serverItem,
+      ...(loadedItem.additional_authors !== undefined
+        ? {
+            additional_authors:
+              loadedItem.additional_authors ||
+              serverItem.additional_authors ||
+              "",
+          }
+        : {}),
+      ...(loadedItem.isbn !== undefined
+        ? { isbn: loadedItem.isbn ?? serverItem.isbn ?? null }
+        : {}),
+      rating: loadedItem.rating,
+      read_at: loadedItem.read_at,
+      ...("source" in serverItem || loadedItem.source !== undefined
+        ? { source: loadedItem.source }
+        : {}),
+      created_at: loadedItem.created_at || serverItem.created_at,
+    } as T;
+  } else if (loadedItem) {
+    base = {
+      id: loadedItem.id,
+      title: loadedItem.title,
+      author: loadedItem.author,
+      ...(loadedItem.additional_authors !== undefined
+        ? { additional_authors: loadedItem.additional_authors }
+        : {}),
+      ...(loadedItem.isbn !== undefined ? { isbn: loadedItem.isbn } : {}),
+      rating: loadedItem.rating,
+      read_at: loadedItem.read_at,
+      source: loadedItem.source,
+      created_at: loadedItem.created_at,
+    } as T;
+  } else {
+    base = serverItem as T;
   }
 
-  const leftTime = leftUndated
-    ? sqliteTimestampMs(left.created_at)
-    : sqliteTimestampMs(leftReadAt);
-  const rightTime = rightUndated
-    ? sqliteTimestampMs(right.created_at)
-    : sqliteTimestampMs(rightReadAt);
-  if (rightTime !== leftTime) {
-    return rightTime - leftTime;
+  const rating = effectiveBookRating(base.id, base.rating, ratingOverrides);
+  const datePatch = effectiveBookDatePatch(
+    base.id,
+    base.read_at,
+    base.source,
+    dateOverrides,
+  );
+  const sameRating = rating === base.rating;
+  const sameReadAt = datePatch.read_at === (base.read_at ?? null);
+  const sameSource =
+    base.source === undefined || datePatch.source === base.source;
+  if (sameRating && sameReadAt && sameSource) {
+    return base;
   }
-
-  const leftRaw = leftUndated
-    ? (left.created_at ?? "")
-    : normalizeRecentReadAtKey(leftReadAt);
-  const rightRaw = rightUndated
-    ? (right.created_at ?? "")
-    : normalizeRecentReadAtKey(rightReadAt);
-  if (rightRaw !== leftRaw) {
-    return rightRaw < leftRaw ? -1 : 1;
-  }
-
-  return right.id - left.id;
+  return {
+    ...base,
+    rating,
+    read_at: datePatch.read_at,
+    ...(base.source !== undefined ? { source: datePatch.source } : {}),
+  };
 }
 
 export function deriveRecentReads<
@@ -488,98 +666,86 @@ export function deriveRecentReads<
   },
 >(
   serverHistory: readonly T[],
-  loadedHistory: ReadonlyArray<{
-    id: number;
-    title: string;
-    author: string;
-    additional_authors?: string;
-    isbn?: string | null;
-    rating: number | null;
-    read_at: string | null;
-    source: string;
-    created_at: string;
-  }>,
+  loadedHistory: ReadonlyArray<LoadedRecentReadEntry>,
   dateOverrides: Record<number, DateOverridePatch>,
   ratingOverrides: Record<number, number | null>,
   limit = 12,
 ): T[] {
-  const hasDateOverrides = Object.keys(dateOverrides).length > 0;
+  const maxItems =
+    limit === Number.POSITIVE_INFINITY
+      ? Number.POSITIVE_INFINITY
+      : Math.floor(limit);
+  if (!(maxItems > 0)) return [];
+
+  const hasDateOverrides = hasAnyOwnKeys(dateOverrides);
   if (!hasDateOverrides && loadedHistory.length === 0) {
-    return serverHistory.slice(0, limit).map((item) => {
+    return serverHistory.slice(0, maxItems).map((item) => {
       const rating = effectiveBookRating(item.id, item.rating, ratingOverrides);
       return rating === item.rating ? item : { ...item, rating };
     });
   }
 
-  const loadedById = new Map(loadedHistory.map((entry) => [entry.id, entry]));
-  const mergedById = new Map<number, T>();
+  const serverById = new Map<number, T>();
   for (const item of serverHistory) {
-    const loaded = loadedById.get(item.id);
-    if (!loaded) {
-      mergedById.set(item.id, item);
-      continue;
-    }
-    mergedById.set(item.id, {
-      ...item,
-      ...(loaded.additional_authors !== undefined
-        ? {
-            additional_authors:
-              loaded.additional_authors || item.additional_authors || "",
-          }
-        : {}),
-      ...(loaded.isbn !== undefined
-        ? { isbn: loaded.isbn ?? item.isbn ?? null }
-        : {}),
-      rating: loaded.rating,
-      read_at: loaded.read_at,
-      ...("source" in item || loaded.source !== undefined
-        ? { source: loaded.source }
-        : {}),
-      created_at: loaded.created_at || item.created_at,
-    } as T);
+    serverById.set(item.id, item);
   }
+  const matchedServerIds = new Set<number>();
+  const useBoundedBuffer = maxItems <= TOP_RECENT_BUFFER_THRESHOLD;
+  const selected: SelectedRecentReadCandidate<T>[] = [];
+
+  const consider = (
+    key: RecentReadSortKey,
+    serverItem: T | undefined,
+    loadedItem: LoadedRecentReadEntry | undefined,
+  ) => {
+    if (useBoundedBuffer) {
+      insertTopRecentCandidate(selected, maxItems, key, serverItem, loadedItem);
+    } else {
+      selected.push({ key, serverItem, loadedItem });
+    }
+  };
+
   for (const entry of loadedHistory) {
-    if (!mergedById.has(entry.id)) {
-      mergedById.set(entry.id, {
-        id: entry.id,
-        title: entry.title,
-        author: entry.author,
-        ...(entry.additional_authors !== undefined
-          ? { additional_authors: entry.additional_authors }
-          : {}),
-        ...(entry.isbn !== undefined ? { isbn: entry.isbn } : {}),
-        rating: entry.rating,
-        read_at: entry.read_at,
-        source: entry.source,
-        created_at: entry.created_at,
-      } as T);
+    const serverItem = serverById.get(entry.id);
+    if (serverItem !== undefined) {
+      matchedServerIds.add(entry.id);
     }
+    const effectiveReadAt =
+      hasDateOverrides && hasOwn(dateOverrides, entry.id)
+        ? dateOverrides[entry.id].read_at
+        : entry.read_at;
+    const effectiveCreatedAt = entry.created_at || serverItem?.created_at;
+    const key = buildRecentReadSortKey({
+      id: entry.id,
+      read_at: effectiveReadAt,
+      created_at: effectiveCreatedAt,
+    });
+    consider(key, serverItem, entry);
   }
 
-  const resolved = [...mergedById.values()].map((item) => {
-    const rating = effectiveBookRating(item.id, item.rating, ratingOverrides);
-    const datePatch = effectiveBookDatePatch(
-      item.id,
-      item.read_at,
-      item.source,
-      dateOverrides,
-    );
-    const sameRating = rating === item.rating;
-    const sameReadAt = datePatch.read_at === (item.read_at ?? null);
-    const sameSource =
-      item.source === undefined || datePatch.source === item.source;
-    if (sameRating && sameReadAt && sameSource) {
-      return item;
-    }
-    return {
-      ...item,
-      rating,
-      read_at: datePatch.read_at,
-      ...(item.source !== undefined ? { source: datePatch.source } : {}),
-    };
-  });
+  for (const item of serverById.values()) {
+    if (matchedServerIds.has(item.id)) continue;
+    const effectiveReadAt =
+      hasDateOverrides && hasOwn(dateOverrides, item.id)
+        ? dateOverrides[item.id].read_at
+        : item.read_at;
+    const key = buildRecentReadSortKey({
+      id: item.id,
+      read_at: effectiveReadAt,
+      created_at: item.created_at,
+    });
+    consider(key, item, undefined);
+  }
 
-  return resolved.sort(compareRecentReadsOrder).slice(0, limit);
+  const top = useBoundedBuffer
+    ? selected
+    : selected
+        .sort((left, right) => compareRecentReadSortKeys(left.key, right.key))
+        .slice(0, maxItems);
+
+  return top.map((candidate) =>
+    materializeRecentRead(candidate, dateOverrides, ratingOverrides),
+  );
 }
 
 export type DateSaveResult = {
@@ -646,23 +812,51 @@ export function createReadingHistoryDateController(
 
   function reconcileServerHistory(): void {
     if (pendingIds.size === 0) {
-      committed = {};
-      overrides = {};
+      const hasCommitted = hasAnyOwnKeys(committed);
+      const hasOverrides = hasAnyOwnKeys(overrides);
+      if (!hasCommitted && !hasOverrides) {
+        return;
+      }
+      if (hasCommitted) committed = {};
+      if (hasOverrides) overrides = {};
       emitState();
       return;
     }
-    const nextCommitted: Record<number, DateOverridePatch> = {};
-    const nextOverrides: Record<number, DateOverridePatch> = {};
-    for (const id of pendingIds) {
-      if (hasOwn(committed, id)) {
-        nextCommitted[id] = committed[id];
-      }
-      if (hasOwn(overrides, id)) {
-        nextOverrides[id] = overrides[id];
+    let removedCommitted = false;
+    for (const key in committed) {
+      if (hasOwn(committed, key) && !pendingIds.has(Number(key))) {
+        removedCommitted = true;
+        break;
       }
     }
-    committed = nextCommitted;
-    overrides = nextOverrides;
+    let removedOverrides = false;
+    for (const key in overrides) {
+      if (hasOwn(overrides, key) && !pendingIds.has(Number(key))) {
+        removedOverrides = true;
+        break;
+      }
+    }
+    if (!removedCommitted && !removedOverrides) {
+      return;
+    }
+    if (removedCommitted) {
+      const nextCommitted: Record<number, DateOverridePatch> = {};
+      for (const id of pendingIds) {
+        if (hasOwn(committed, id)) {
+          nextCommitted[id] = committed[id];
+        }
+      }
+      committed = nextCommitted;
+    }
+    if (removedOverrides) {
+      const nextOverrides: Record<number, DateOverridePatch> = {};
+      for (const id of pendingIds) {
+        if (hasOwn(overrides, id)) {
+          nextOverrides[id] = overrides[id];
+        }
+      }
+      overrides = nextOverrides;
+    }
     emitState();
   }
 

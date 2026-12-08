@@ -205,7 +205,11 @@ def run_smoke_checks(
         assert client.get("/").status_code == 303
         blocked = client.post(
             "/login?/setup",
-            data={"username": "smoke-reader", "password": SMOKE_PASSWORD},
+            data={
+                "username": "smoke-reader",
+                "password": SMOKE_PASSWORD,
+                "confirm_password": SMOKE_PASSWORD,
+            },
             headers={"origin": "https://attacker.example", "accept": "application/json"},
         )
         assert blocked.status_code == 403, (blocked.status_code, blocked.text[:200])
@@ -216,7 +220,11 @@ def run_smoke_checks(
             setup_headers["x-forwarded-host"] = "evil.example"
         response = client.post(
             "/login?/setup",
-            data={"username": "smoke-reader", "password": SMOKE_PASSWORD},
+            data={
+                "username": "smoke-reader",
+                "password": SMOKE_PASSWORD,
+                "confirm_password": SMOKE_PASSWORD,
+            },
             headers=setup_headers,
         )
         assert response.status_code == 303, (response.status_code, response.text[:200])
@@ -519,6 +527,7 @@ def run_smoke_checks(
                     "__profile_id": reader_profile_id,
                     "current_password": TEMP_READER_PASSWORD,
                     "new_password": PERSONAL_READER_PASSWORD,
+                    "confirm_password": PERSONAL_READER_PASSWORD,
                 },
                 headers={"origin": origin},
             )

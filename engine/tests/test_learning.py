@@ -1710,7 +1710,7 @@ def test_empty_run_id_feedback_falls_back_to_latest_discovery_impression(databas
         shortlisted = next(
             item for item in shortlist_items if item["id"] == target["id"]
         )
-        assert shortlisted["recommendation_run_id"] == ""
+        assert shortlisted["recommendation_run_id"] == earlier_discovery_run
 
         explicit_outcome = row(
             "SELECT i.run_id,o.confidence "
@@ -7109,8 +7109,8 @@ def test_learning_digest_and_evaluation_share_identical_reversal_semantics(datab
             cand_b_id
         ]
 
-        # Evaluation primary outcome on Alpha's latest impression is now rating_negative (0.0 @ 1.0)!
-        eval_5 = {r["candidate_id"]: r for r in load_rows(database)}
+        # Evaluation primary outcome on Alpha's originating save run is now rating_negative (0.0 @ 1.0)!
+        eval_5 = {r["candidate_id"]: r for r in load_rows(database) if r["run_id"] == run_id}
         assert eval_5[cand_a_id]["label_kind"] == "rating_negative"
         assert eval_5[cand_a_id]["label"] == pytest.approx(0.0)
         assert eval_5[cand_b_id]["label"] is None

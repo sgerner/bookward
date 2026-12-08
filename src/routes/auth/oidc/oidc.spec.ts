@@ -634,9 +634,11 @@ describe('OIDC enrollment verification routes', () => {
 
 			// Complete forced password change and verify redirect to /admin
 			engine.mockResolvedValueOnce({ session_token: 'rotated-session', max_age: 86400 });
+			const nextPassword = randomUUID();
 			const changeForm = new FormData();
 			changeForm.set('current_password', randomUUID());
-			changeForm.set('new_password', randomUUID());
+			changeForm.set('new_password', nextPassword);
+			changeForm.set('confirm_password', nextPassword);
 			changeForm.set('next', '/admin');
 			await expect(
 				accountActions.changePassword!({

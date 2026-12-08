@@ -48,8 +48,8 @@ Served exposures, archived events, and outcomes have per-run caps of 5,000,
 candidate inputs/outputs, 15,000 vectors, 8,192 dimensions per vector, 64 MiB of
 vector bytes, and 16 MiB of serialized evidence. Both serving and scoring
 evidence share a profile-wide 2 GiB logical budget that includes payloads,
-deduplicated vector bytes, reference rows, exposure/event/outcome data, and
-scoring-batch read links. Replay-evidence watermark rotation is conservatively
+deduplicated vector bytes, reference rows, explanation-read lineage links,
+exposure/event/outcome data, and scoring-batch read links. Replay-evidence watermark rotation is conservatively
 off by default (`AFTERWORD_EVIDENCE_ROTATION_ENABLED=false`) and decoupled from
 scheduled operational/telemetry retention (`AFTERWORD_RETENTION_ENABLED=false`);
 either can be opted into globally via environment variables or per profile in

@@ -10,6 +10,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 import hashlib
 import json
+import re
+import time
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -25,15 +27,79 @@ from .security import (
     open_pinned_stream_async,
     parse_allowed_hosts,
     resolve_service_target_async,
+    safe_error_message,
     send_pinned_bytes_async,
     validate_service_url,
 )
 
 MEDIA_TYPES = frozenset({"ebook", "audiobook"})
+_BEARER_SECRET_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}")
+_API_KEY_HEADER_RE = re.compile(r"(?i)\b(?:x-api-key|api[_-]?key)\s*[:=]\s*[^\s,;\"']+")
 
 
 class StreamingUnsupportedError(ValueError):
     """Raised when the configured Librarr version has no SSE search route."""
+
+
+def sanitize_librarr_error(
+    error: object,
+    *,
+    api_key: str = "",
+    limit: int = 500,
+) -> str:
+    cleaned = safe_error_message(error, limit=max(limit * 2, 1000))
+    secret = str(api_key or "").strip()
+    if secret:
+        cleaned = cleaned.replace(secret, "[redacted]")
+    cleaned = _BEARER_SECRET_RE.sub("Bearer [redacted]", cleaned)
+    cleaned = _API_KEY_HEADER_RE.sub("X-Api-Key: [redacted]", cleaned)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned).strip()
+    return (cleaned or "Librarr request failed")[:limit]
+
+
+def _extract_result_text(
+    result: Mapping[str, Any],
+    keys: tuple[str, ...],
+    fallback: str,
+) -> str:
+    for key in keys:
+        value = result.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return str(value)
+        if isinstance(value, list):
+            parts = [
+                str(item)
+                for item in value
+                if isinstance(item, (str, int, float)) and not isinstance(item, bool) and str(item)
+            ]
+            if parts:
+                return ", ".join(parts)
+        if isinstance(value, Mapping):
+            for nested_key in ("url", "href", "name", "title"):
+                nested = value.get(nested_key)
+                if isinstance(nested, str) and nested.strip():
+                    return nested.strip()
+    return fallback
+
+
+def librarr_result_title(result: Mapping[str, Any]) -> str:
+    return _extract_result_text(result, ("title", "name"), "Untitled result")
+
+
+def librarr_result_identity(result: Mapping[str, Any], media_type: str | None) -> str:
+    """Return a deterministic normalized identity matching LibrarrModal.svelte."""
+    media = normalize_media_type(media_type)
+    title = librarr_result_title(result)
+    author = _extract_result_text(result, ("author", "authors", "artist"), "Author unavailable")
+    fmt = _extract_result_text(result, ("media_type", "format", "type"), media)
+    raw = _extract_result_text(
+        result,
+        ("id", "guid", "isbn", "asin"),
+        f"{title}-{author}-{fmt}",
+    ).strip().lower()
+    return f"{media}:{raw}"
 
 
 def normalize_media_type(value: str | None) -> str:
@@ -267,3 +333,62 @@ async def download(config: dict[str, Any], result: dict[str, Any], media_type: s
         except ValueError:
             payload = {}
     return payload if isinstance(payload, dict) else {"result": payload}
+
+
+async def test_connection(
+    config: Mapping[str, Any],
+    *,
+    media_type: str = "audiobook",
+) -> dict[str, Any]:
+    """Run a read-only authenticated probe against Librarr without writing any data."""
+
+    media = normalize_media_type(media_type)
+    base_url, headers, _allowed_hosts = _service_credentials(config)
+    api_key = headers.get("X-Api-Key", "")
+    endpoint = "/api/search/audiobooks" if media == "audiobook" else "/api/search"
+    target, resolved_headers = await _resolve_librarr_target(config, endpoint)
+    started = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
+            response, body = await send_pinned_bytes_async(
+                "GET",
+                target,
+                client=client,
+                params={"q": "bookward"},
+                headers=resolved_headers,
+                max_bytes=settings.librarr_max_bytes,
+                allowed_content_types=JSON_CONTENT_TYPES,
+                allow_missing_content_type=True,
+                content_type_error="Librarr returned an unsupported probe content type",
+                size_error="Librarr probe response is too large",
+            )
+            if body.strip():
+                try:
+                    json.loads(body)
+                except ValueError as exc:
+                    raise ValueError(
+                        "Librarr returned a non-JSON response. Check the server URL."
+                    ) from exc
+    except httpx.HTTPStatusError as exc:
+        status_code = exc.response.status_code if exc.response is not None else 0
+        if status_code in {401, 403}:
+            raise PermissionError(
+                f"Librarr rejected the API key (HTTP {status_code}). Check your Librarr API key."
+            ) from exc
+        if status_code in {404, 405}:
+            raise ValueError(
+                f"Librarr search endpoint was not found at this URL (HTTP {status_code}). Check the server URL."
+            ) from exc
+        raise RuntimeError(
+            f"Librarr returned HTTP {status_code}: {sanitize_librarr_error(exc, api_key=api_key)}"
+        ) from exc
+    latency_ms = max(0, int(round((time.monotonic() - started) * 1000)))
+    return {
+        "ok": True,
+        "checked": True,
+        "url": canonical_librarr_url(base_url),
+        "media_type": media,
+        "latency_ms": latency_ms,
+        "status_code": response.status_code,
+    }
+

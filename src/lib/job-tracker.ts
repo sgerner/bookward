@@ -429,6 +429,7 @@ function isScoreActionKey(actionKey: string): boolean {
 	return (
 		actionKey === 'csv-import' ||
 		actionKey === 'goodreads-csv' ||
+		actionKey === 'paste-source' ||
 		actionKey === 'history-rating' ||
 		actionKey === 'history-date' ||
 		actionKey === 'history-delete' ||

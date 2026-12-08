@@ -17,7 +17,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from .evidence_archive import read_zlib_json_mapping
-from .identity import _extract_openlibrary_work_token
+from .identity import (
+    CANDIDATE_QUALITY_FLAG_FIELDS,
+    _extract_openlibrary_work_token,
+    raw_isbn_disqualified,
+)
 from .isbn import normalize_isbn_identifier
 
 
@@ -28,6 +32,8 @@ CALIBRE_SHELF_PROVIDER = "calibre"
 OPENLIBRARY_SHELF_PROVIDER = "openlibrary"
 OPENREADS_SHELF_PROVIDER = "openreads"
 LIBRARYTHING_SHELF_PROVIDER = "librarything"
+HARDCOVER_SHELF_PROVIDER = "hardcover"
+FABLE_SHELF_PROVIDER = "fable"
 ANY_SHELF_PROVIDER = "any"
 
 _SHELF_PROVIDER_DISPLAY_ORDER: tuple[tuple[str, str], ...] = (
@@ -38,6 +44,8 @@ _SHELF_PROVIDER_DISPLAY_ORDER: tuple[tuple[str, str], ...] = (
     (OPENLIBRARY_SHELF_PROVIDER, "Open Library"),
     (OPENREADS_SHELF_PROVIDER, "OpenReads"),
     (LIBRARYTHING_SHELF_PROVIDER, "LibraryThing"),
+    (HARDCOVER_SHELF_PROVIDER, "Hardcover"),
+    (FABLE_SHELF_PROVIDER, "Fable"),
 )
 
 
@@ -107,6 +115,7 @@ _SNAPSHOT_IDENTITY_FIELDS = frozenset(
         "work_id",
         "quality_provider_id",
         "source_url",
+        *CANDIDATE_QUALITY_FLAG_FIELDS,
     }
 )
 
@@ -161,6 +170,10 @@ def shelf_provider_for_source(source: Any) -> str | None:
         return OPENREADS_SHELF_PROVIDER
     if raw in {"librarything_tsv", "librarything_csv", "library thing", LIBRARYTHING_SHELF_PROVIDER}:
         return LIBRARYTHING_SHELF_PROVIDER
+    if raw in {"hardcover_csv", HARDCOVER_SHELF_PROVIDER}:
+        return HARDCOVER_SHELF_PROVIDER
+    if raw in {"fable_csv", FABLE_SHELF_PROVIDER}:
+        return FABLE_SHELF_PROVIDER
     return raw
 
 
@@ -437,6 +450,7 @@ def snapshot_identity_cache_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
         _norm_trimmed_str(item.get("work_id")),
         _norm_trimmed_str(item.get("quality_provider_id")),
         _extract_openlibrary_work_token(src_url, allow_bare=False) if src_url else "",
+        bool(raw_isbn_disqualified(item)),
     )
 
 

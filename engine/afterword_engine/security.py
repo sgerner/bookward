@@ -1,8 +1,12 @@
 import asyncio
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 import ipaddress
+from itertools import zip_longest
 import re
 import socket
+import ssl
+import time
 from typing import Any, NamedTuple
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
@@ -16,6 +20,7 @@ from .http_bounds import (
 )
 
 BLOCKED_HOSTS = {"localhost", "localhost.localdomain", "metadata.google.internal"}
+PINNED_MAX_CONNECT_ATTEMPTS = 4
 _ERROR_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
 _SAFE_SERVICE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/%+:@-]*$")
 
@@ -24,8 +29,9 @@ def _redact_single_url(raw: str) -> str:
     try:
         parsed = urlsplit(raw)
         hostname = parsed.hostname or ""
+        host_display = f"[{hostname}]" if ":" in hostname else hostname
         port = f":{parsed.port}" if parsed.port is not None else ""
-        authority = hostname + port
+        authority = host_display + port
         path = "/[redacted]" if "/webhooks/" in parsed.path.casefold() else parsed.path
         query = "[redacted]" if parsed.query else ""
         return urlunsplit((parsed.scheme, authority, path, query, ""))
@@ -105,6 +111,7 @@ class PinnedRequestTarget(NamedTuple):
     hostname: str
     address: str | None
     pinned: bool
+    addresses: tuple[str, ...] = ()
 
 
 def normalize_allowed_host(value: object) -> str:
@@ -174,14 +181,17 @@ def parse_public_target(url: str, allow_http: bool = False) -> PublicTarget:
     return PublicTarget(parsed.scheme, host, port)
 
 
-def resolve_public_target_address(target: PublicTarget) -> str:
-    """Resolve a validated PublicTarget via DNS and enforce global-IP policy."""
+def resolve_public_target_addresses(target: PublicTarget) -> tuple[str, ...]:
+    """Resolve a validated PublicTarget via DNS, enforce global-IP policy on every record, and interleave families."""
 
     try:
         infos = socket.getaddrinfo(target.host, target.port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise ValueError("Host could not be resolved") from exc
-    addresses = []
+    ipv4_addresses: list[str] = []
+    ipv6_addresses: list[str] = []
+    seen: set[str] = set()
+    first_version: int | None = None
     for info in infos:
         try:
             ip = ipaddress.ip_address(info[4][0])
@@ -191,10 +201,36 @@ def resolve_public_target_address(target: PublicTarget) -> str:
             raise ValueError(
                 "Private, loopback, and link-local addresses are not allowed"
             )
-        addresses.append(str(ip))
-    if not addresses:
+        addr = str(ip)
+        if addr in seen:
+            continue
+        seen.add(addr)
+        if first_version is None:
+            first_version = ip.version
+        if ip.version == 4:
+            ipv4_addresses.append(addr)
+        else:
+            ipv6_addresses.append(addr)
+    if not seen:
         raise ValueError("Host did not resolve to an address")
-    return addresses[0]
+    primary, secondary = (
+        (ipv4_addresses, ipv6_addresses)
+        if first_version == 4
+        else (ipv6_addresses, ipv4_addresses)
+    )
+    ordered: list[str] = []
+    for primary_addr, secondary_addr in zip_longest(primary, secondary):
+        if primary_addr is not None:
+            ordered.append(primary_addr)
+        if secondary_addr is not None:
+            ordered.append(secondary_addr)
+    return tuple(ordered)
+
+
+def resolve_public_target_address(target: PublicTarget) -> str:
+    """Resolve a validated PublicTarget via DNS and return the first ordered global address."""
+
+    return resolve_public_target_addresses(target)[0]
 
 
 def resolve_public_target(url: str, allow_http=False):
@@ -203,9 +239,16 @@ def resolve_public_target(url: str, allow_http=False):
     return url, address, target.host
 
 
+_DEFAULT_RESOLVE_PUBLIC_TARGET = resolve_public_target
+
+
 def validate_public_url(url: str, allow_http=False):
     resolve_public_target(url, allow_http=allow_http)
     return url
+
+
+async def validate_public_url_async(url: str, allow_http: bool = False) -> str:
+    return await asyncio.to_thread(validate_public_url, url, allow_http=allow_http)
 
 
 def canonical_service_url(base_url: str, suffix: str = "") -> tuple[httpx.URL, str]:
@@ -297,6 +340,7 @@ def _match_allowlisted_target(
         hostname=normalized_host,
         address=None,
         pinned=False,
+        addresses=(),
     )
 
 
@@ -317,12 +361,20 @@ def resolve_pinned_target(
     if allowlisted is not None:
         return allowlisted
     raw_url = str(url).strip()
-    _, address, resolved_host = resolve_public_target(raw_url, allow_http=allow_http)
+    if resolve_public_target is not _DEFAULT_RESOLVE_PUBLIC_TARGET:
+        _, address, resolved_host = resolve_public_target(raw_url, allow_http=allow_http)
+        addresses: tuple[str, ...] = (address,) if address else ()
+    else:
+        public_target = parse_public_target(raw_url, allow_http=allow_http)
+        addresses = resolve_public_target_addresses(public_target)
+        address = addresses[0]
+        resolved_host = public_target.host
     return PinnedRequestTarget(
         original=httpx.URL(raw_url),
         hostname=resolved_host,
         address=address,
         pinned=True,
+        addresses=addresses,
     )
 
 
@@ -379,11 +431,62 @@ async def resolve_service_target_async(
     )
 
 
+def pinned_attempt_addresses(
+    target: PinnedRequestTarget,
+    *,
+    max_attempts: int = PINNED_MAX_CONNECT_ATTEMPTS,
+) -> tuple[str | None, ...]:
+    """Return the bounded sequence of addresses to attempt for a resolved target."""
+
+    if not target.pinned:
+        return (None,)
+    raw_addresses = target.addresses or ((target.address,) if target.address else ())
+    if not raw_addresses:
+        return (None,)
+    limit = max(1, int(max_attempts))
+    return tuple(raw_addresses[:limit])
+
+
+def is_retryable_connect_error(exc: BaseException) -> bool:
+    """Return True only for pre-TLS TCP connect errors/timeouts safe to retry on another IP."""
+
+    if not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return False
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLError):
+            return False
+        current = current.__cause__ if current.__cause__ is not None else current.__context__
+    return True
+
+
+def _connect_budget_seconds(
+    client: httpx.AsyncClient | None,
+    timeout: float | httpx.Timeout | None,
+) -> float | None:
+    effective = getattr(client, "timeout", None) if client is not None else timeout
+    if effective is None:
+        effective = timeout
+    if isinstance(effective, httpx.Timeout):
+        candidate = effective.connect
+        if candidate is None:
+            candidate = effective.pool
+        if candidate is None:
+            candidate = effective.read
+        return float(candidate) if candidate is not None and candidate > 0 else None
+    if isinstance(effective, (int, float)) and effective > 0:
+        return float(effective)
+    return None
+
+
 def _build_pinned_request_context(
     client: httpx.AsyncClient,
     method: str,
     target: PinnedRequestTarget,
     *,
+    address: str | None = None,
     params: Any = None,
     headers: Mapping[str, str] | None = None,
 ) -> tuple[httpx.URL, dict[str, str], dict[str, Any] | None, httpx.Request]:
@@ -393,9 +496,10 @@ def _build_pinned_request_context(
         unpinned_kwargs["params"] = params
     unpinned_url = client.build_request(method, target.original, **unpinned_kwargs).url
     public_request = client.build_request(method, redact_url(unpinned_url))
-    if not target.pinned or not target.address:
+    active_address = address if address is not None else target.address
+    if not target.pinned or not active_address:
         return target.original, request_headers, None, public_request
-    pinned_url = target.original.copy_with(host=target.address)
+    pinned_url = target.original.copy_with(host=active_address)
     default_port = 443 if target.original.scheme == "https" else 80
     host_display = f"[{target.hostname}]" if ":" in target.hostname else target.hostname
     host_header = (
@@ -412,10 +516,12 @@ def _rewrite_pinned_request_error(
     *,
     target: PinnedRequestTarget,
     public_request: httpx.Request,
+    address: str | None = None,
 ) -> httpx.RequestError:
+    active_address = address if address is not None else (target.address or "")
     sanitized = sanitize_pinned_error_message(
         exc,
-        address=target.address or "",
+        address=active_address,
         hostname=target.hostname,
     )
     try:
@@ -431,10 +537,12 @@ class _SanitizedPinnedByteStream(httpx.AsyncByteStream):
         *,
         target: PinnedRequestTarget,
         public_request: httpx.Request,
+        address: str | None = None,
     ) -> None:
         self._inner = inner
         self._target = target
         self._public_request = public_request
+        self._address = address if address is not None else target.address
 
     async def __aiter__(self):
         try:
@@ -445,6 +553,7 @@ class _SanitizedPinnedByteStream(httpx.AsyncByteStream):
                 exc,
                 target=self._target,
                 public_request=self._public_request,
+                address=self._address,
             ) from None
 
     async def aclose(self) -> None:
@@ -473,6 +582,7 @@ def _prepare_pinned_request(
     method: str,
     target: PinnedRequestTarget,
     *,
+    address: str | None = None,
     params: Any = None,
     headers: Mapping[str, str] | None = None,
     request_kwargs: Mapping[str, Any] | None = None,
@@ -481,6 +591,7 @@ def _prepare_pinned_request(
         client,
         method,
         target,
+        address=address,
         params=params,
         headers=headers,
     )
@@ -523,40 +634,55 @@ async def _send_pinned_bounded_async(
     )
 
     async def _execute(active_client: httpx.AsyncClient) -> tuple[Any, Any]:
-        req_url, call_kwargs, public_request = _prepare_pinned_request(
-            active_client,
-            method,
-            resolved,
-            params=params,
-            headers=headers,
-            request_kwargs=request_kwargs,
-        )
-        requester_kwargs: dict[str, Any] = {
-            "max_bytes": max_bytes,
-            "allowed_content_types": allowed_content_types,
-            "allow_missing_content_type": allow_missing_content_type,
-            "content_type_error": content_type_error,
-            "size_error": size_error,
-            "public_request": public_request,
-            "auth": auth,
-            "follow_redirects": False,
-        }
-        if raise_for_status is not _OMIT:
-            requester_kwargs["raise_for_status"] = raise_for_status
-        try:
-            return await requester(
+        attempts = pinned_attempt_addresses(resolved)
+        budget = _connect_budget_seconds(active_client, timeout)
+        deadline = (time.monotonic() + budget) if budget is not None else None
+        for index, attempt_address in enumerate(attempts):
+            req_url, call_kwargs, public_request = _prepare_pinned_request(
                 active_client,
                 method,
-                req_url,
-                **requester_kwargs,
-                **call_kwargs,
+                resolved,
+                address=attempt_address,
+                params=params,
+                headers=headers,
+                request_kwargs=request_kwargs,
             )
-        except httpx.RequestError as exc:
-            raise _rewrite_pinned_request_error(
-                exc,
-                target=resolved,
-                public_request=public_request,
-            ) from None
+            requester_kwargs: dict[str, Any] = {
+                "max_bytes": max_bytes,
+                "allowed_content_types": allowed_content_types,
+                "allow_missing_content_type": allow_missing_content_type,
+                "content_type_error": content_type_error,
+                "size_error": size_error,
+                "public_request": public_request,
+                "auth": auth,
+                "follow_redirects": False,
+            }
+            if raise_for_status is not _OMIT:
+                requester_kwargs["raise_for_status"] = raise_for_status
+            try:
+                return await requester(
+                    active_client,
+                    method,
+                    req_url,
+                    **requester_kwargs,
+                    **call_kwargs,
+                )
+            except httpx.RequestError as exc:
+                can_retry = (
+                    attempt_address is not None
+                    and index + 1 < len(attempts)
+                    and is_retryable_connect_error(exc)
+                    and (deadline is None or time.monotonic() < deadline)
+                )
+                if can_retry:
+                    continue
+                raise _rewrite_pinned_request_error(
+                    exc,
+                    target=resolved,
+                    public_request=public_request,
+                    address=attempt_address,
+                ) from None
+        raise RuntimeError("Pinned request did not attempt any target address")
 
     if client is not None:
         return await _execute(client)
@@ -566,6 +692,115 @@ async def _send_pinned_bounded_async(
         trust_env=False,
     ) as managed_client:
         return await _execute(managed_client)
+
+
+async def _send_pinned_stream_on_client_async(
+    client: httpx.AsyncClient,
+    method: str,
+    resolved: PinnedRequestTarget,
+    *,
+    timeout: float | httpx.Timeout | None = None,
+    params: Any = None,
+    headers: Mapping[str, str] | None = None,
+    request_kwargs: Mapping[str, Any] | None = None,
+) -> tuple[httpx.Response, httpx.Request, str | None]:
+    attempts = pinned_attempt_addresses(resolved)
+    budget = _connect_budget_seconds(client, timeout)
+    deadline = (time.monotonic() + budget) if budget is not None else None
+    for index, attempt_address in enumerate(attempts):
+        req_url, call_kwargs, public_request = _prepare_pinned_request(
+            client,
+            method,
+            resolved,
+            address=attempt_address,
+            params=params,
+            headers=headers,
+            request_kwargs=request_kwargs,
+        )
+        request = client.build_request(method, req_url, **call_kwargs)
+        try:
+            response = await client.send(request, stream=True, follow_redirects=False)
+        except httpx.RequestError as exc:
+            can_retry = (
+                attempt_address is not None
+                and index + 1 < len(attempts)
+                and is_retryable_connect_error(exc)
+                and (deadline is None or time.monotonic() < deadline)
+            )
+            if can_retry:
+                continue
+            raise _rewrite_pinned_request_error(
+                exc,
+                target=resolved,
+                public_request=public_request,
+                address=attempt_address,
+            ) from None
+        try:
+            response.request = public_request
+            if (
+                resolved.pinned
+                and attempt_address
+                and isinstance(response.stream, httpx.AsyncByteStream)
+            ):
+                response.stream = _SanitizedPinnedByteStream(
+                    response.stream,
+                    target=resolved,
+                    public_request=public_request,
+                    address=attempt_address,
+                )
+        except BaseException:
+            await response.aclose()
+            raise
+        return response, public_request, attempt_address
+    raise RuntimeError("Pinned stream did not attempt any target address")
+
+
+@asynccontextmanager
+async def pinned_stream_async(
+    client: httpx.AsyncClient,
+    method: str,
+    target: PinnedRequestTarget | httpx.URL | str,
+    *,
+    allow_http: bool = False,
+    allow_allowlisted_http: bool | None = None,
+    allowed_hosts: Iterable[str] | str | None = None,
+    params: Any = None,
+    headers: Mapping[str, str] | None = None,
+    **request_kwargs: Any,
+) -> AsyncIterator[tuple[httpx.Response, str | None]]:
+    """Open a streaming response on an existing AsyncClient with multi-address connect fallback."""
+
+    resolved = await _ensure_pinned_target_async(
+        target,
+        allow_http=allow_http,
+        allow_allowlisted_http=allow_allowlisted_http,
+        allowed_hosts=allowed_hosts,
+    )
+    response: httpx.Response | None = None
+    public_request: httpx.Request | None = None
+    active_address: str | None = None
+    try:
+        response, public_request, active_address = await _send_pinned_stream_on_client_async(
+            client,
+            method,
+            resolved,
+            params=params,
+            headers=headers,
+            request_kwargs=request_kwargs,
+        )
+        yield response, active_address
+    except httpx.RequestError as exc:
+        if public_request is None:
+            raise
+        raise _rewrite_pinned_request_error(
+            exc,
+            target=resolved,
+            public_request=public_request,
+            address=active_address,
+        ) from None
+    finally:
+        if response is not None:
+            await response.aclose()
 
 
 async def send_pinned_bytes_async(
@@ -677,30 +912,15 @@ async def open_pinned_stream_async(
     )
     response: httpx.Response | None = None
     try:
-        req_url, call_kwargs, public_request = _prepare_pinned_request(
+        response, _public_request, _attempt_address = await _send_pinned_stream_on_client_async(
             client,
             method,
             resolved,
+            timeout=timeout,
             params=params,
             headers=headers,
             request_kwargs=request_kwargs,
         )
-        request = client.build_request(method, req_url, **call_kwargs)
-        try:
-            response = await client.send(request, stream=True, follow_redirects=False)
-        except httpx.RequestError as exc:
-            raise _rewrite_pinned_request_error(
-                exc,
-                target=resolved,
-                public_request=public_request,
-            ) from None
-        response.request = public_request
-        if resolved.pinned and resolved.address and isinstance(response.stream, httpx.AsyncByteStream):
-            response.stream = _SanitizedPinnedByteStream(
-                response.stream,
-                target=resolved,
-                public_request=public_request,
-            )
         return client, response
     except BaseException:
         if response is not None:

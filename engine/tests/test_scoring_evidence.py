@@ -1815,6 +1815,13 @@ def test_goodreads_shelf_delete_and_reset_purge_evidence_while_preserving_feedba
             "SELECT COALESCE(SUM(160 + length(CAST(candidate_snapshot_json AS BLOB))), 0) "
             "FROM recommendation_evidence_exposures WHERE run_id=?",
             (second_shelf_run,),
+        ).fetchone()[0] + con.execute(
+            "SELECT COALESCE(SUM("
+            "64 + length(CAST(normalized_title AS BLOB)) + "
+            "length(CAST(polarity AS BLOB)) + "
+            "length(CAST(negative_rating_label AS BLOB))"
+            "), 0) FROM recommendation_exposure_explanation_reads WHERE run_id=?",
+            (second_shelf_run,),
         ).fetchone()[0]
         assert second_kept_exposure_bytes > 0
         assert (
@@ -3351,6 +3358,7 @@ def test_scoring_batch_byte_for_byte_archive_parity(database):
                     "q.provider_id AS quality_provider_id, q.isbn13 quality_isbn13, "
                     "q.isbn10 quality_isbn10, COALESCE(q.isbn_verified, 0) quality_isbn_verified, "
                     "q.quality_status quality_status, q.audit_version quality_audit_version, "
+                    "COALESCE(q.flags_json, '[]') AS flags_json, "
                     "CASE WHEN q.quality_score>0 THEN q.quality_score "
                     "WHEN q.quality_status='accepted' THEN 0.85 ELSE 0 END AS catalog_confidence "
                     "FROM candidates c LEFT JOIN sources s ON s.id=c.source_id "

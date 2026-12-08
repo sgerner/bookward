@@ -455,7 +455,10 @@ def test_migration_44_repairs_rfc2822_read_dates_clears_fabricated_rss_outcomes_
     monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "v42-backups"))
 
     full_migrations = list(MIGRATIONS)
-    assert full_migrations[-1][0] == GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION == 44
+    assert full_migrations[-1][0] >= GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION == 44
+    migrations_through_44 = [
+        entry for entry in full_migrations if entry[0] <= GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION
+    ]
     monkeypatch.setattr(
         db_module,
         "MIGRATIONS",
@@ -577,7 +580,7 @@ def test_migration_44_repairs_rfc2822_read_dates_clears_fabricated_rss_outcomes_
     assert row("SELECT COUNT(*) count FROM jobs WHERE kind='score'")["count"] == 0
 
     # Upgrade v42 -> v44 (the outcome evidence index is migration 43).
-    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    monkeypatch.setattr(db_module, "MIGRATIONS", migrations_through_44)
     initialize(seed_demo=False)
 
     assert [
