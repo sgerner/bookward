@@ -28,6 +28,11 @@ import xml.etree.ElementTree as ET
 import feedparser
 import httpx
 from bs4 import BeautifulSoup, Tag
+from .catalog_guards import (
+    catalog_derivative_subjects_conflict,
+    catalog_language_allowed,
+    catalog_title_allowed,
+)
 from .config import settings
 from . import covers as covers_module
 from .covers import (
@@ -4753,6 +4758,43 @@ def _openlibrary_work_identity_match(metadata, read) -> tuple[bool, bool, bool]:
     return returned_id_matches, title_matches, author_matches
 
 
+def _read_payload_passes_catalog_guards(
+    requested_title: object,
+    source_payload: dict | None,
+    *,
+    fallback_title: object = "",
+    fallback_genres: object = None,
+    fallback_languages: object = None,
+) -> bool:
+    payload = source_payload if isinstance(source_payload, dict) else {}
+    catalog_title = payload.get("title") or fallback_title or ""
+    if not catalog_title_allowed(requested_title, catalog_title):
+        return False
+    languages = (
+        payload.get("language")
+        if payload.get("language") is not None
+        else payload.get("languages")
+        if payload.get("languages") is not None
+        else fallback_languages
+    )
+    if not catalog_language_allowed(requested_title, languages):
+        return False
+    subjects = (
+        payload.get("subjects")
+        if payload.get("subjects") is not None
+        else payload.get("subject")
+        if payload.get("subject") is not None
+        else payload.get("categories")
+        if payload.get("categories") is not None
+        else payload.get("genres")
+        if payload.get("genres") is not None
+        else fallback_genres
+    )
+    if catalog_derivative_subjects_conflict(requested_title, subjects):
+        return False
+    return True
+
+
 def _verified_read_metadata(metadata, read):
     """Keep only fields from an exact ISBN result or a cached exact work key."""
 
@@ -4764,11 +4806,22 @@ def _verified_read_metadata(metadata, read):
     if not isinstance(traces, list) or not isinstance(payloads, list):
         return {}, {}, ""
 
+    read_raw_title = read.get("title", "")
     known_work_id = book_openlibrary_work_id(read)
     verified: dict[tuple[str, str], dict] = {}
     if known_work_id:
         returned_id_matches, title_matches, author_matches = (
             _openlibrary_work_identity_match(metadata, read)
+        )
+        work_source = next(
+            (
+                item for item in payloads
+                if isinstance(item, dict)
+                and item.get("provider") == "openlibrary"
+                and str(item.get("provider_id") or "") == known_work_id
+                and isinstance(item.get("payload"), dict)
+            ),
+            None,
         )
         matching_trace = any(
             isinstance(trace, dict)
@@ -4778,17 +4831,29 @@ def _verified_read_metadata(metadata, read):
             for trace in traces
         )
         has_transient_trace = any(_trace_is_transient_work_failure(trace) for trace in traces)
+        guards_ok = _read_payload_passes_catalog_guards(
+            read_raw_title,
+            work_source["payload"] if work_source else None,
+            fallback_title=metadata.get("catalog_title", ""),
+            fallback_genres=metadata.get("genres"),
+            fallback_languages=(
+                metadata.get("language")
+                if metadata.get("language") is not None
+                else metadata.get("languages")
+            ),
+        )
         if (
             returned_id_matches
             and title_matches
             and author_matches
             and matching_trace
             and not has_transient_trace
+            and guards_ok
         ):
             verified[("openlibrary", known_work_id)] = {"kind": "verified_work_id"}
     else:
         wanted13, wanted10 = isbn_parts(read.get("isbn"))
-        read_title = book_catalog_title_identity_key(read.get("title", ""))
+        read_title = book_catalog_title_identity_key(read_raw_title)
         read_authors = book_row_author_identity_keys(read)
         matched_isbn_traces = [
             trace for trace in traces
@@ -4826,7 +4891,11 @@ def _verified_read_metadata(metadata, read):
                 for author in catalog_authors
                 if author
             )
-            if identifier_matches and catalog_title == read_title and author_matches:
+            guards_ok = _read_payload_passes_catalog_guards(
+                read_raw_title,
+                source_payload,
+            )
+            if identifier_matches and catalog_title == read_title and author_matches and guards_ok:
                 verified[(provider, provider_id)] = {
                     "kind": "isbn_record",
                     "query_kind": "isbn",

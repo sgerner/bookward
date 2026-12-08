@@ -23,6 +23,12 @@ from urllib.parse import urlencode, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from .catalog_guards import (
+    catalog_derivative_subjects_conflict,
+    catalog_language_allowed,
+    catalog_language_codes,
+    catalog_title_allowed,
+)
 from .config import settings
 from .http_bounds import JSON_CONTENT_TYPES, ResponseBoundsError, stream_response_async
 from .identity import (
@@ -653,7 +659,7 @@ async def _lookup_open_library_record(
         ("isbn" if isbn else "title"): isbn or query_title[:500],
         **({} if isbn else {"author": author[:300]}),
         "limit": 5,
-        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13",
+        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13,language",
     }
     try:
         if client is None:
@@ -680,6 +686,9 @@ async def _lookup_open_library_record(
     wanted = _normalized_title(title)
     matched: list[dict[str, object]] = []
     mismatched_identifiers = 0
+    rejected_language_count = 0
+    rejected_title_guard_count = 0
+    rejected_derivative_subject_count = 0
     for doc in docs:
         if not isinstance(doc, dict):
             continue
@@ -691,6 +700,9 @@ async def _lookup_open_library_record(
         )
         if isbn and evidence == "mismatch":
             mismatched_identifiers += 1
+            continue
+        if not catalog_title_allowed(title, doc.get("title")):
+            rejected_title_guard_count += 1
             continue
         catalog_title = _clean_metadata_text(doc.get("title"), 500)
         title_ok = (
@@ -707,6 +719,12 @@ async def _lookup_open_library_record(
         )
         if not title_ok or not author_ok:
             continue
+        if not catalog_language_allowed(title, doc.get("language")):
+            rejected_language_count += 1
+            continue
+        if catalog_derivative_subjects_conflict(title, doc.get("subject")):
+            rejected_derivative_subject_count += 1
+            continue
         release_date, date_kind, release_date_source_field = _openlibrary_publication_date(doc)
         synopsis = _clean_metadata_text(doc.get("description"))
         opening_sentence = _clean_metadata_text(doc.get("first_sentence"), 1500)
@@ -716,6 +734,7 @@ async def _lookup_open_library_record(
         genres = _catalog_genres(doc.get("subject"), limit=METADATA_GENRE_LIMIT)
         series_tags = extract_series_subjects(doc.get("subject"))
         identifiers = _isbn_provenance_values(isbn, returned_isbns)
+        doc_languages = sorted(catalog_language_codes(doc.get("language")))
         raw_payload: dict[str, object] = {
             "key": provider_id,
             "title": _clean_metadata_text(doc.get("title"), 500),
@@ -728,6 +747,8 @@ async def _lookup_open_library_record(
             "publication_date_source_field": release_date_source_field if release_date else "",
             "cover_id": str(doc.get("cover_i") or "")[:40],
         }
+        if doc_languages:
+            raw_payload["languages"] = doc_languages
         if series_tags:
             raw_payload["series_tags"] = series_tags
         matched.append({
@@ -750,6 +771,9 @@ async def _lookup_open_library_record(
         })
     trace["matched_count"] = len(matched)
     trace["mismatched_identifier_count"] = mismatched_identifiers
+    trace["rejected_language_count"] = rejected_language_count
+    trace["rejected_title_guard_count"] = rejected_title_guard_count
+    trace["rejected_derivative_subject_count"] = rejected_derivative_subject_count
     if not matched:
         trace["status"] = "no_match"
         if isbn:
@@ -854,6 +878,9 @@ async def _lookup_google_books_record(
     wanted = _normalized_title(title)
     matched: list[dict[str, object]] = []
     mismatched_identifiers = 0
+    rejected_language_count = 0
+    rejected_title_guard_count = 0
+    rejected_derivative_subject_count = 0
     for item in items:
         info = item.get("volumeInfo", {}) if isinstance(item, dict) else {}
         if not isinstance(info, dict):
@@ -871,6 +898,9 @@ async def _lookup_google_books_record(
         if isbn and evidence == "mismatch":
             mismatched_identifiers += 1
             continue
+        if not catalog_title_allowed(title, info.get("title")):
+            rejected_title_guard_count += 1
+            continue
         catalog_title = _clean_metadata_text(info.get("title"), 500)
         title_ok = (
             bool(isbn and identifier_verified and catalog_title)
@@ -885,10 +915,30 @@ async def _lookup_google_books_record(
         )
         if not title_ok or not author_ok:
             continue
+        if not catalog_language_allowed(title, info.get("language")):
+            rejected_language_count += 1
+            continue
+        if catalog_derivative_subjects_conflict(title, info.get("categories")):
+            rejected_derivative_subject_count += 1
+            continue
         release_date, date_kind = _publication_date(info.get("publishedDate"))
         description = _clean_metadata_text(info.get("description"))
         genres = _catalog_genres(info.get("categories"), limit=METADATA_GENRE_LIMIT)
         provider_id = str(item.get("id") or "")
+        info_languages = sorted(catalog_language_codes(info.get("language")))
+        raw_payload: dict[str, object] = {
+            "id": provider_id,
+            "title": _clean_metadata_text(info.get("title"), 500),
+            "authors": [_clean_metadata_text(value, 300) for value in (info.get("authors") if isinstance(info.get("authors"), list) else [info.get("authors")]) if value],
+            "description": description,
+            "genres": genres,
+            "identifiers": _isbn_provenance_values(isbn, identifiers),
+            "publication_date": _clean_metadata_text(info.get("publishedDate"), 40),
+            "publication_date_source_field": "publishedDate" if release_date else "",
+            "cover_url": _google_cover_url(info.get("imageLinks")),
+        }
+        if info_languages:
+            raw_payload["languages"] = info_languages
         matched.append({
             "cover_url": _google_cover_url(info.get("imageLinks")),
             "description": description,
@@ -905,20 +955,13 @@ async def _lookup_google_books_record(
             "title_match": 1.0,
             "author_match": 1.0,
             "_fetched_at": trace["fetched_at"],
-            "_source_payload": _bounded_source_payload({
-                "id": provider_id,
-                "title": _clean_metadata_text(info.get("title"), 500),
-                "authors": [_clean_metadata_text(value, 300) for value in (info.get("authors") if isinstance(info.get("authors"), list) else [info.get("authors")]) if value],
-                "description": description,
-                "genres": genres,
-                "identifiers": _isbn_provenance_values(isbn, identifiers),
-                "publication_date": _clean_metadata_text(info.get("publishedDate"), 40),
-                "publication_date_source_field": "publishedDate" if release_date else "",
-                "cover_url": _google_cover_url(info.get("imageLinks")),
-            }),
+            "_source_payload": _bounded_source_payload(raw_payload),
         })
     trace["matched_count"] = len(matched)
     trace["mismatched_identifier_count"] = mismatched_identifiers
+    trace["rejected_language_count"] = rejected_language_count
+    trace["rejected_title_guard_count"] = rejected_title_guard_count
+    trace["rejected_derivative_subject_count"] = rejected_derivative_subject_count
     if not matched:
         trace["status"] = "no_match"
         if isbn:
@@ -1644,8 +1687,15 @@ async def resolve_openlibrary_work_metadata(
             cover_url = ""
             if isinstance(raw_covers, list):
                 cover_url = next((cover_url_from_open_library(value) for value in raw_covers if cover_url_from_open_library(value)), "")
-            genres = _catalog_genres(payload.get("subjects"), limit=METADATA_GENRE_LIMIT)
-            work_series_tags = extract_series_subjects(payload.get("subjects"))
+            raw_subjects = payload.get("subjects")
+            guard_title = title or catalog_title
+            if catalog_derivative_subjects_conflict(guard_title, raw_subjects):
+                genres = []
+                trace["rejected_derivative_subject_count"] = 1
+            else:
+                genres = _catalog_genres(raw_subjects, limit=METADATA_GENRE_LIMIT)
+                trace["rejected_derivative_subject_count"] = 0
+            work_series_tags = extract_series_subjects(raw_subjects)
             result.update({
                 "catalog_title": catalog_title,
                 "catalog_author": catalog_author,
