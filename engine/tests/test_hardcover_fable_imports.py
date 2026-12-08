@@ -312,10 +312,10 @@ def test_http_upload_accepts_hardcover_and_fable_csv(database):
         assert fb_body["shelves"] == {"to-read": 1, "currently-reading": 0, "did-not-finish": 0}
 
 
-def test_migration_45_upgrades_existing_v44_profile_database_for_hardcover_and_fable_shelves(
+def test_migration_46_upgrades_existing_v45_profile_database_for_hardcover_and_fable_shelves(
     tmp_path: Path, monkeypatch
 ):
-    db_path = tmp_path / "legacy_v44.db"
+    db_path = tmp_path / "legacy_v45.db"
     monkeypatch.setattr(settings, "db", str(db_path))
 
     con = sqlite3.connect(db_path)
@@ -331,7 +331,7 @@ def test_migration_45_upgrades_existing_v44_profile_database_for_hardcover_and_f
             _execute_migration_script(con, script)
             con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
 
-        # Simulate a real pre-v45 goodreads_shelf_items table with only the 9 old sources.
+        # Simulate a real pre-v46 goodreads_shelf_items table with only the 9 old sources.
         con.execute("DROP TABLE goodreads_shelf_items")
         con.execute(
             """
@@ -355,7 +355,7 @@ def test_migration_45_upgrades_existing_v44_profile_database_for_hardcover_and_f
             """
         )
         con.execute(
-            "CREATE INDEX idx_custom_tag_pre_v45 ON goodreads_shelf_items(custom_tag)"
+            "CREATE INDEX idx_custom_tag_pre_v46 ON goodreads_shelf_items(custom_tag)"
         )
         con.execute(
             "INSERT INTO goodreads_shelf_items(shelf, source, title, author, custom_tag) "
@@ -380,7 +380,7 @@ def test_migration_45_upgrades_existing_v44_profile_database_for_hardcover_and_f
 
     with connect() as con:
         max_version = con.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-        assert max_version == MIGRATIONS[-1][0] == HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION
+        assert max_version == MIGRATIONS[-1][0] >= HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION
 
         preserved = con.execute(
             "SELECT shelf, source, title, author, custom_tag FROM goodreads_shelf_items"
@@ -395,7 +395,7 @@ def test_migration_45_upgrades_existing_v44_profile_database_for_hardcover_and_f
                 "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='goodreads_shelf_items'"
             ).fetchall()
         }
-        assert "idx_custom_tag_pre_v45" in idx_names
+        assert "idx_custom_tag_pre_v46" in idx_names
 
         for src in ("hardcover_csv", "fable_csv"):
             for shelf_name in GOODREADS_SHELF_NAMES:

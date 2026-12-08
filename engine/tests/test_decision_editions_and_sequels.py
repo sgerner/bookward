@@ -1214,7 +1214,9 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
     assert GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION <= len(MIGRATIONS)
     assert (
         GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION
-        <= MIGRATIONS[-1][0]
+        < HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION
+        < LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION
+        == MIGRATIONS[-1][0]
         == len(MIGRATIONS)
     )
 
