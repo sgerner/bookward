@@ -6,20 +6,15 @@ import httpx
 import pytest
 import respx
 
-from afterword_engine import backups, ingestion, jobs, main, profiles
+from afterword_engine import ingestion, main, profiles
 from afterword_engine.config import settings
 from afterword_engine.database import (
     RestoreEpochError,
-    bind_restore_epoch,
     connect,
-    current_restore_epoch,
-    database_lock,
     initialize,
-    row,
     transaction,
 )
-from afterword_engine.jobs import enqueue_job, worker_loop
-from afterword_engine.tenancy import current_profile_id, profile_scope
+from afterword_engine.tenancy import profile_scope
 
 
 def _fresh_cred() -> str:
@@ -114,14 +109,6 @@ def test_bounded_sliding_window_caps_tasks_and_buffered_payloads_to_concurrency(
         finally:
             active_payloads -= 1
 
-    async def fake_scan_source(source):
-        # Hold source 0 before commit until we verify no source >= concurrency started.
-        if source["url"].endswith("win-0.example.test/books.xml"):
-            result = await original_scan_source(source)
-            return result
-        return await original_scan_source(source)
-
-    original_scan_source = ingestion.scan_source
     original_wait_gate = ingestion._wait_for_source_commit_gate
 
     async def gated_wait_for_commit():
@@ -291,7 +278,7 @@ def test_enrichment_runs_before_commit_gate_with_bounded_semaphore_and_persists_
             # Source 1 MUST finish remote enrichment while Source 0 is still enriching,
             # proving enrichment runs ahead of commit_gate!
             await asyncio.wait_for(source1_enrichment_finished.wait(), timeout=2.0)
-            # And neither Source 0 nor Source 1 has committed yet because Source 0 hasn't
+            # Neither Source 0 nor Source 1 has finalized yet because Source 0 hasn't
             # finished enriching to release commit_gate[1].
             assert commit_order == []
             release_source0_enrichment.set()
@@ -308,188 +295,91 @@ def test_enrichment_runs_before_commit_gate_with_bounded_semaphore_and_persists_
     }
 
 
-def test_worker_loop_runs_multiple_profiles_concurrently_with_per_profile_serialization(
+def test_batched_scan_source_persists_completed_chunks_before_mid_scan_cancellation(
     isolated_env, monkeypatch
 ):
-    """Profile B completes its queued jobs without waiting for Profile A's long sync,
-    while Profile A's own two queued jobs still execute strictly sequentially and
-    overall concurrency respects max_concurrent_profiles.
+    """Cancelling a batched sync mid-scan preserves enriched chunks that completed
+    before cancellation instead of losing them by deferring writes to the commit gate.
     """
-    alice = profiles.create_account("conc-alice", _fresh_cred())
-    bob = profiles.create_account("conc-bob", _fresh_cred())
-    carol = profiles.create_account("conc-carol", _fresh_cred())
-
-    for acct in (alice, bob, carol):
-        with profile_scope(acct["profile_id"]):
-            initialize(seed_demo=False)
-
-    with profile_scope(alice["profile_id"]):
-        alice_sync_id = enqueue_job("sync")
-        alice_score_id = enqueue_job("score")
-    with profile_scope(bob["profile_id"]):
-        bob_digest_id = enqueue_job("digest")
-    with profile_scope(carol["profile_id"]):
-        carol_score_id = enqueue_job("score")
-
-    monkeypatch.setattr(
-        profiles,
-        "profile_ids",
-        lambda: [alice["profile_id"], bob["profile_id"], carol["profile_id"]],
-    )
-
-    alice_sync_started = asyncio.Event()
-    alice_sync_release = asyncio.Event()
-    bob_digest_done = asyncio.Event()
-    carol_score_done = asyncio.Event()
-    alice_score_done = asyncio.Event()
-
-    active_by_profile: dict[str, int] = {}
-    max_per_profile: dict[str, int] = {}
-    total_active = 0
-    peak_total_active = 0
-    events: list[str] = []
-
-    async def handler(kind: str):
-        nonlocal total_active, peak_total_active
-        pid = current_profile_id()
-        assert pid is not None
-        active_by_profile[pid] = active_by_profile.get(pid, 0) + 1
-        max_per_profile[pid] = max(max_per_profile.get(pid, 0), active_by_profile[pid])
-        total_active += 1
-        peak_total_active = max(peak_total_active, total_active)
-        try:
-            events.append(f"start:{pid}:{kind}")
-            if pid == alice["profile_id"] and kind == "sync":
-                alice_sync_started.set()
-                await alice_sync_release.wait()
-            elif pid == bob["profile_id"] and kind == "digest":
-                await asyncio.sleep(0.02)
-                bob_digest_done.set()
-            elif pid == carol["profile_id"] and kind == "score":
-                await asyncio.sleep(0.02)
-                carol_score_done.set()
-            elif pid == alice["profile_id"] and kind == "score":
-                alice_score_done.set()
-            events.append(f"done:{pid}:{kind}")
-            return {"profile": pid, "kind": kind}
-        finally:
-            active_by_profile[pid] -= 1
-            total_active -= 1
-
-    async def run():
-        stop = asyncio.Event()
-        worker = asyncio.create_task(
-            worker_loop(handler, stop, max_concurrent_profiles=2)
-        )
-        try:
-            await asyncio.wait_for(alice_sync_started.wait(), timeout=2.0)
-            # Bob and Carol MUST both finish while Alice's long sync is still blocked!
-            await asyncio.wait_for(bob_digest_done.wait(), timeout=2.0)
-            await asyncio.wait_for(carol_score_done.wait(), timeout=2.0)
-            # Alice's second job (score) must NOT have started while Alice's sync is still active.
-            assert not alice_score_done.is_set()
-            assert f"start:{alice['profile_id']}:score" not in events
-
-            alice_sync_release.set()
-            await asyncio.wait_for(alice_score_done.wait(), timeout=2.0)
-        finally:
-            stop.set()
-            await asyncio.wait_for(worker, timeout=3.0)
-
-    asyncio.run(run())
-
-    assert peak_total_active == 2
-    assert all(count == 1 for count in max_per_profile.values())
-    with profile_scope(alice["profile_id"]):
-        assert row("SELECT status FROM jobs WHERE id=?", (alice_sync_id,))["status"] == "complete"
-        assert row("SELECT status FROM jobs WHERE id=?", (alice_score_id,))["status"] == "complete"
-    with profile_scope(bob["profile_id"]):
-        assert row("SELECT status FROM jobs WHERE id=?", (bob_digest_id,))["status"] == "complete"
-    with profile_scope(carol["profile_id"]):
-        assert row("SELECT status FROM jobs WHERE id=?", (carol_score_id,))["status"] == "complete"
-
-
-def test_single_worker_loop_restore_epoch_aborts_only_target_profile(
-    isolated_env, monkeypatch
-):
-    """Inside a single concurrent worker_loop, quiescing/restoring Profile A aborts
-    only Profile A's active task and releases its database_lock() and heartbeat thread
-    without disrupting Profile B's active job.
-    """
-    alice = profiles.create_account("iso-alice", _fresh_cred())
-    bob = profiles.create_account("iso-bob", _fresh_cred())
-    with profile_scope(alice["profile_id"]):
+    acct = profiles.create_account("cancel-chunks", _fresh_cred())
+    with profile_scope(acct["profile_id"]):
         initialize(seed_demo=False)
-        alice_backup = backups.create_backup()
-        alice_job_id = enqueue_job("sync")
-    with profile_scope(bob["profile_id"]):
-        initialize(seed_demo=False)
-        bob_job_id = enqueue_job("digest")
-
-    monkeypatch.setattr(
-        profiles,
-        "profile_ids",
-        lambda: [alice["profile_id"], bob["profile_id"]],
-    )
-
-    alice_started = asyncio.Event()
-    alice_cancelled = asyncio.Event()
-    alice_hold = asyncio.Event()
-    bob_started = asyncio.Event()
-    bob_release = asyncio.Event()
-    bob_finished = asyncio.Event()
-
-    async def handler(kind: str):
-        pid = current_profile_id()
-        if pid == alice["profile_id"]:
-            alice_started.set()
-            try:
-                await alice_hold.wait()
-            except asyncio.CancelledError:
-                alice_cancelled.set()
-                raise
-            return {"owner": "alice"}
-        assert pid == bob["profile_id"]
-        bob_started.set()
-        await bob_release.wait()
         with transaction() as con:
+            con.execute("UPDATE sources SET enabled=0")
             con.execute(
-                "INSERT INTO reads(title,author,source) VALUES('Bob Intact','Bob','test')"
+                "INSERT INTO sources(name,url,enabled,lifecycle) VALUES(?,?,1,'permanent')",
+                ("Chunked Feed", "https://chunked.example.test/books.xml"),
             )
-        bob_finished.set()
-        return {"owner": "bob"}
+
+    monkeypatch.setattr(ingestion, "SOURCE_METADATA_ENRICHMENT_BATCH_SIZE", 2)
+    monkeypatch.setattr(ingestion, "SOURCE_METADATA_ENRICHMENT_MAX_BATCHES", 4)
+
+    async def fake_fetch_and_parse(
+        url: str, *, include_resolved_url: bool = False, **_kwargs
+    ):
+        items = [
+            {
+                "title": f"Chunked Book {idx}",
+                "author": f"Chunk Author {idx}",
+                "description": "",
+                "source_url": f"https://chunked.example.test/book-{idx}",
+            }
+            for idx in range(4)
+        ]
+        if include_resolved_url:
+            return ("application/rss+xml", items, url)
+        return ("application/rss+xml", items)
+
+    second_chunk_started = asyncio.Event()
+    batch_calls = 0
+
+    async def fake_prh(items):
+        return items
+
+    async def fake_enrich(items, **_kwargs):
+        nonlocal batch_calls
+        batch_calls += 1
+        if batch_calls == 2:
+            second_chunk_started.set()
+            await asyncio.sleep(10.0)
+        return [
+            {
+                **item,
+                "description": f"Persisted chunk synopsis for {item['title']}",
+                "genres": ["Literary Fiction"],
+            }
+            for item in items
+        ]
+
+    monkeypatch.setattr(ingestion, "_fetch_and_parse_source", fake_fetch_and_parse)
+    monkeypatch.setattr(ingestion, "enrich_penguin_random_house_items", fake_prh)
+    monkeypatch.setattr(ingestion, "enrich_book_metadata", fake_enrich)
 
     async def run():
-        stop = asyncio.Event()
-        worker = asyncio.create_task(
-            worker_loop(handler, stop, max_concurrent_profiles=2)
-        )
-        try:
-            await asyncio.wait_for(alice_started.wait(), timeout=2.0)
-            await asyncio.wait_for(bob_started.wait(), timeout=2.0)
-
-            with profile_scope(alice["profile_id"]):
-                pre_epoch = current_restore_epoch()
-                await asyncio.to_thread(backups.restore_backup, alice_backup["id"])
-                assert current_restore_epoch() > pre_epoch
-
-            await asyncio.wait_for(alice_cancelled.wait(), timeout=2.0)
-            # Bob's task is completely unaffected and completes cleanly after Alice restores.
-            bob_release.set()
-            await asyncio.wait_for(bob_finished.wait(), timeout=2.0)
-        finally:
-            stop.set()
-            alice_hold.set()
-            bob_release.set()
-            await asyncio.wait_for(worker, timeout=3.0)
+        with profile_scope(acct["profile_id"]):
+            sync_task = asyncio.create_task(main.handle_job("sync"))
+            await asyncio.wait_for(second_chunk_started.wait(), timeout=2.0)
+            sync_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await sync_task
 
     asyncio.run(run())
 
-    with profile_scope(bob["profile_id"]):
-        assert row("SELECT status FROM jobs WHERE id=?", (bob_job_id,))["status"] == "complete"
-        assert row("SELECT title FROM reads WHERE title='Bob Intact'") is not None
-    with profile_scope(alice["profile_id"]):
-        assert not database_lock().is_locked()
+    with profile_scope(acct["profile_id"]):
+        with connect() as con:
+            saved = {
+                rec["title"]: (rec["description"], rec["metadata_checked_at"])
+                for rec in con.execute(
+                    "SELECT c.title, c.description, q.metadata_checked_at "
+                    "FROM candidates c JOIN candidate_quality q ON q.candidate_id=c.id "
+                    "ORDER BY c.title"
+                ).fetchall()
+            }
+
+    assert len(saved) == 2
+    for title, (description, checked_at) in saved.items():
+        assert description == f"Persisted chunk synopsis for {title}"
+        assert checked_at
 
 
 def test_sync_cancels_in_flight_source_tasks_cleanly_on_restore_epoch_error(

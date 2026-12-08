@@ -2566,7 +2566,7 @@ def test_live_profile_restore_fences_and_quiesces_without_blocking_other_tenants
         # Run dedicated profile-filtered workers concurrently so Alice's active job
         # and Bob's active job are both in flight when Alice restores.
         orig_profile_ids = profiles.profile_ids
-        profiles.profile_ids = lambda: [alice["profile_id"]]
+        profiles.profile_ids = lambda: [alice["profile_id"], bob["profile_id"]]
         try:
             alice_worker = asyncio.create_task(worker_loop(alice_handler, alice_stop))
             await asyncio.wait_for(alice_started.wait(), timeout=2)

@@ -28,7 +28,6 @@ TYPED_FIELD_PADDED_SAMPLES: dict[str, tuple[str, int | float | bool]] = {
     "oidc_jwks_refresh_cooldown_seconds": ("  15.5  ", 15.5),
     "source_max_items": ("  300  ", 300),
     "source_sync_interval_hours": ("  12  ", 12),
-    "worker_max_concurrent_profiles": ("  6  ", 6),
     "enable_background_loops": ("  false  ", False),
     "exploration_enabled": ("  true  ", True),
     "exploration_epsilon": ("  0.25  ", 0.25),
@@ -66,7 +65,7 @@ def test_all_typed_and_string_settings_fields_use_defaults_when_blank_or_whitesp
     blank_value: str,
 ) -> None:
     typed_names = _typed_field_names()
-    assert len(typed_names) == 32
+    assert len(typed_names) == 31
     assert set(TYPED_FIELD_PADDED_SAMPLES) == typed_names
 
     _clean_afterword_env(monkeypatch)

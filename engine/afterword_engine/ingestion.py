@@ -11161,8 +11161,6 @@ async def scan_source(source):
     )[:max_enrichment_items]
     enriched_by_id = {}
     persisted_enrichment_ids = set()
-    chunks_to_persist: list[tuple[list[dict], str]] = []
-    defer_chunk_persistence = _ACTIVE_SOURCE_SYNC_SLOT.get() is not None
     enrichment_semaphore = _source_enrichment_semaphore()
     for start in range(0, len(enrichment_pool), batch_size):
         batch = enrichment_pool[start : start + batch_size]
@@ -11189,15 +11187,12 @@ async def scan_source(source):
                 {k: v for k, v in item.items() if k != "_scan_enrichment_id"}
                 for item in chunk_accepted
             ]
-            if defer_chunk_persistence:
-                chunks_to_persist.append((chunk_to_persist, chunk_checked_at))
-            else:
-                await asyncio.to_thread(
-                    _persist_scanned_candidate_chunk,
-                    source,
-                    chunk_to_persist,
-                    chunk_checked_at,
-                )
+            await asyncio.to_thread(
+                _persist_scanned_candidate_chunk,
+                source,
+                chunk_to_persist,
+                chunk_checked_at,
+            )
 
     merged_items = [
         enriched_by_id.get(item.get("_scan_enrichment_id"), item)
@@ -11221,13 +11216,6 @@ async def scan_source(source):
         allow_untagged=True,
     )
     await _wait_for_source_commit_gate()
-    for chunk_to_persist, chunk_checked_at in chunks_to_persist:
-        await asyncio.to_thread(
-            _persist_scanned_candidate_chunk,
-            source,
-            chunk_to_persist,
-            chunk_checked_at,
-        )
     finalize_params = inspect.signature(_finalize_scanned_source_items).parameters
     accepts_resolved_url = "resolved_url" in finalize_params or any(
         param.kind in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}
