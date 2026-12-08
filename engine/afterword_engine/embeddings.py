@@ -27,10 +27,12 @@ from .http_bounds import (
 )
 from .security import (
     parse_allowed_hosts,
+    pinned_stream_async,
     redact_url,
     resolve_pinned_target_async,
     safe_error_message,
     sanitize_pinned_error_message,
+    send_pinned_json_async,
 )
 
 _SAFE_EMBEDDING_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/%+:@-]*$")
@@ -393,6 +395,54 @@ async def _stream_embedding_json(
         await response.aclose()
 
 
+async def _consume_embedding_response(
+    response: httpx.Response,
+    *,
+    max_bytes: int,
+    size_error: str,
+    api_key: str = "",
+    pinned_address: str = "",
+    logical_host: str = "",
+) -> Any:
+    effective_request = response.request
+    status_code = int(getattr(response, "status_code", 200))
+    if 300 <= status_code < 400 or getattr(response, "is_redirect", False):
+        raise ValueError("Redirects are not allowed for the embedding endpoint")
+    if status_code >= 400:
+        detail = ""
+        error_cap = min(max_bytes, ERROR_BODY_MAX_BYTES)
+        if error_cap > 0:
+            try:
+                err_raw = await read_bounded_bytes_async(
+                    response,
+                    max_bytes=error_cap,
+                    allowed_content_types=JSON_CONTENT_TYPES,
+                    allow_missing_content_type=True,
+                )
+                detail = _extract_error_detail_from_bytes(
+                    err_raw,
+                    api_key=api_key,
+                    pinned_address=pinned_address,
+                    logical_host=logical_host,
+                )
+            except Exception:
+                detail = ""
+        msg = f"HTTP {status_code}: {detail}" if detail else f"HTTP {status_code}"
+        sanitized_response = httpx.Response(status_code, request=effective_request)
+        raise httpx.HTTPStatusError(
+            msg,
+            request=effective_request,
+            response=sanitized_response,
+        )
+    return await read_bounded_json_async(
+        response,
+        max_bytes=max_bytes,
+        allowed_content_types=JSON_CONTENT_TYPES,
+        allow_missing_content_type=True,
+        size_error=size_error,
+    )
+
+
 async def _request_embedding_json(
     method: str,
     base_url: str,
@@ -411,53 +461,42 @@ async def _request_embedding_json(
         allow_http=original.scheme == "http",
         allowed_hosts=embedding_allowed_hosts(),
     )
-    request_headers = dict(headers or {})
-    request_url = original
-    extensions: dict[str, Any] | None = None
-    if target.pinned and target.address:
-        request_url = original.copy_with(host=target.address)
-        default_port = 443 if original.scheme == "https" else 80
-        display_host = f"[{target.hostname}]" if ":" in target.hostname else target.hostname
-        host_header = (
-            display_host
-            if original.port in (None, default_port)
-            else f"{display_host}:{original.port}"
-        )
-        request_headers["Host"] = host_header
-        extensions = {"sni_hostname": target.hostname}
+    extra_kwargs: dict[str, Any] = {}
+    if json_body is not None:
+        extra_kwargs["json"] = json_body
 
     async with httpx.AsyncClient(
         timeout=timeout_seconds,
         follow_redirects=False,
         trust_env=False,
     ) as client:
-        public_request = client.build_request(verb, redact_url(str(original)))
-        try:
-            return await _stream_embedding_json(
-                client,
+        if stream_json_async is not _DEFAULT_STREAM_JSON_ASYNC:
+            _response, payload = await send_pinned_json_async(
                 verb,
-                request_url,
-                headers=request_headers,
-                extensions=extensions,
-                json_body=json_body,
+                target,
+                client=client,
                 max_bytes=settings.embedding_max_bytes,
                 size_error=size_error,
-                public_request=public_request,
+                headers=headers,
+                json_requester=stream_json_async,
+                **extra_kwargs,
+            )
+            return payload
+        async with pinned_stream_async(
+            client,
+            verb,
+            target,
+            headers=headers,
+            **extra_kwargs,
+        ) as (response, active_address):
+            return await _consume_embedding_response(
+                response,
+                max_bytes=settings.embedding_max_bytes,
+                size_error=size_error,
                 api_key=api_key,
-                pinned_address=target.address or "",
+                pinned_address=active_address or "",
                 logical_host=target.hostname or hostname,
             )
-        except httpx.RequestError as exc:
-            sanitized = sanitize_pinned_error_message(
-                exc,
-                address=target.address or "",
-                hostname=target.hostname or hostname,
-            )
-            try:
-                rewritten = type(exc)(sanitized, request=public_request)
-            except TypeError:
-                rewritten = httpx.RequestError(sanitized, request=public_request)
-            raise rewritten from None
 
 
 
