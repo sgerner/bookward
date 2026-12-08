@@ -184,6 +184,39 @@ def test_parse_pasted_book_list_preserves_initials_and_abbreviations():
     assert all(i["source_url"] == "" for i in items)
 
 
+def test_parse_pasted_book_list_handles_titles_containing_by_and_blurbs():
+    sample = "\n".join(
+        [
+            "Stand by Me by Stephen King",
+            "Stand by Me, by Stephen King",
+            "St. Lucy's Home for Girls Raised by Wolves by Karen Russell",
+            "Stand by Me by Stephen King. A coming-of-age novella inspired by childhood.",
+            "Stand by Me (1982) by Stephen King",
+            "A Book by Someone (Published by Penguin)",
+            "The Hobbit by J. R. R. Tolkien. Later adapted, by Peter Jackson, into films.",
+        ]
+    )
+    items = parse_pasted_book_list(sample, source_url="")
+    assert [(i["title"], i["author"]) for i in items] == [
+        ("Stand by Me", "Stephen King"),
+        ("St. Lucy's Home for Girls Raised by Wolves", "Karen Russell"),
+        ("Stand by Me (1982)", "Stephen King"),
+        ("A Book", "Someone"),
+        ("The Hobbit", "J. R. R. Tolkien"),
+    ]
+    assert items[3]["description"] == "(Published by Penguin)"
+    assert items[4]["description"] == "Later adapted, by Peter Jackson, into films."
+
+    # Verify the blurb-bearing Stand by Me line preserves its blurb when not deduplicated.
+    blurb_items = parse_pasted_book_list(
+        "Stand by Me by Stephen King. A coming-of-age novella inspired by childhood.",
+        source_url="",
+    )
+    assert [(i["title"], i["author"], i["description"]) for i in blurb_items] == [
+        ("Stand by Me", "Stephen King", "A coming-of-age novella inspired by childhood.")
+    ]
+
+
 def test_paste_source_endpoint_creates_pasted_source_and_enqueues_quality_audit(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
     initialize(seed_demo=False)
@@ -248,6 +281,23 @@ def test_paste_source_endpoint_creates_pasted_source_and_enqueues_quality_audit(
             json={"name": "Empty", "text": "just some random words without a book"},
         )
         assert empty_resp.status_code == 400
+
+        long_unmatched = "Unmatched heading " + ("x" * 200)
+        many_skips_text = "\n".join(
+            ["Stand by Me by Stephen King"]
+            + [f"{long_unmatched} {idx}" for idx in range(25)]
+        )
+        capped_resp = client.post(
+            "/api/sources/paste",
+            json={"name": "Many Skips", "text": many_skips_text},
+        )
+        assert capped_resp.status_code == 200, capped_resp.text
+        capped_data = capped_resp.json()
+        assert capped_data["imported"] == 1
+        assert capped_data["skipped"] == 25
+        assert len(capped_data["skip_reasons"]) == 20
+        assert all(len(entry["text"]) <= 140 for entry in capped_data["skip_reasons"])
+        assert capped_data["skip_reasons"][0]["line"] == 2
 
 
 def test_pasted_source_reconcile_post_audit_updates_status(tmp_path, monkeypatch):

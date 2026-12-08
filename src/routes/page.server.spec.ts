@@ -10818,6 +10818,50 @@ describe("page actions", () => {
     expect(pasteRes.delta?.sourceUpsert?.id).toBe(42);
     expect(pasteRes.job_id).toBe("job-paste-1");
 
+    // 2b. pasteSource caps skipReasons at 20 entries and 140-char snippets
+    const prevFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 43,
+            imported: 1,
+            skipped: 25,
+            skip_reasons: Array.from({ length: 25 }, (_, i) => ({
+              line: i + 2,
+              text: "x".repeat(200),
+              reason: "Unrecognized format",
+            })),
+            job_id: "job-paste-2",
+            source: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    );
+    try {
+      const cappedBody = new FormData();
+      cappedBody.set("name", "Capped List");
+      cappedBody.set("text", "Stand by Me by Stephen King\nUnmatched");
+      const cappedRes = (await actions.pasteSource!({
+        request: new Request("http://localhost/?/pasteSource", {
+          method: "POST",
+          body: cappedBody,
+        }),
+      } as never)) as {
+        pastedSourceImport: {
+          skipped: number;
+          skipReasons: Array<{ line: number; text: string; reason: string }>;
+        };
+      };
+      expect(cappedRes.pastedSourceImport.skipped).toBe(25);
+      expect(cappedRes.pastedSourceImport.skipReasons).toHaveLength(20);
+      expect(cappedRes.pastedSourceImport.skipReasons[0]?.text).toHaveLength(140);
+    } finally {
+      vi.stubGlobal("fetch", prevFetch);
+    }
+
     // 3. appendPastedSource
     const appendBody = new FormData();
     appendBody.set("id", "42");

@@ -2106,9 +2106,9 @@ export const actions: Actions = {
       const label = result.source?.name || name || "Pasted list";
       const skipped = Math.max(0, Number(result.skipped ?? 0));
       const skipReasons = Array.isArray(result.skip_reasons)
-        ? result.skip_reasons.slice(0, 25).map((entry) => ({
+        ? result.skip_reasons.slice(0, 20).map((entry) => ({
             line: Math.max(1, Number(entry?.line ?? 1)),
-            text: String(entry?.text ?? "").slice(0, 160),
+            text: String(entry?.text ?? "").slice(0, 140),
             reason: String(entry?.reason ?? "").slice(0, 240),
           }))
         : [];
