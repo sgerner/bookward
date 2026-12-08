@@ -1890,17 +1890,19 @@ export const actions: Actions = {
       const result = await engine<{
         id: number;
         imported: number;
-        job_id?: number | null;
+        job_id?: string | number | null;
         source?: Overview["sources"][number] | null;
       }>("/api/sources/paste", {
         method: "POST",
         body: JSON.stringify({ name, text }),
       });
       const label = result.source?.name || name || "Pasted list";
+      const jobId = normalizeQueuedJobId(result.job_id);
+      const sourceUpsert = result.source ? toPageSource(result.source) : null;
       return {
         message: `Imported ${result.imported} book${result.imported === 1 ? "" : "s"} from ${label}.`,
-        ...(result.job_id ? { jobId: result.job_id } : {}),
-        ...(result.source ? { source: toPageSource(result.source) } : {}),
+        ...(jobId ? { job_id: jobId } : {}),
+        ...(sourceUpsert ? { delta: { sourceUpsert } } : {}),
         pastedSourceImport: {
           id: result.id,
           name: label,
