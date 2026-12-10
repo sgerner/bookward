@@ -339,6 +339,36 @@ def test_parse_pasted_book_list_strips_inline_isbns_and_preserves_years():
     assert [r["line"] for r in parsed["skip_reasons"]] == [6, 7, 8]
 
 
+def test_strip_pasted_isbn_linear_time_on_adversarial_inputs():
+    from afterword_engine.ingestion import _strip_pasted_isbn
+
+    # Adversarial inputs that previously caused quadratic regex backtracking.
+    isbn_tabs = "ISBN" + "\t" * 5000 + "!"
+    assert _strip_pasted_isbn(isbn_tabs) == (isbn_tabs, "")
+
+    open_paren_tabs = "Book (" + "\t" * 5000 + "ISBN: 978-0-385-55036-9"
+    cleaned_paren, isbn_paren = _strip_pasted_isbn(open_paren_tabs)
+    assert isbn_paren == "978-0-385-55036-9"
+    assert cleaned_paren == "Book ("
+
+    open_bracket_tabs = "Book [" + "\t" * 5000 + "ISBN: 978-0-385-55036-9"
+    cleaned_bracket, isbn_bracket = _strip_pasted_isbn(open_bracket_tabs)
+    assert isbn_bracket == "978-0-385-55036-9"
+    assert cleaned_bracket == "Book ["
+
+    many_commas = "Book " + "," * 5000 + " ISBN: 978-0-385-55036-9"
+    cleaned_commas, isbn_commas = _strip_pasted_isbn(many_commas)
+    assert isbn_commas == "978-0-385-55036-9"
+    assert cleaned_commas == "Book"
+
+    # Also verify punctuation before closers is still stripped cleanly.
+    cleaned_closer, isbn_closer = _strip_pasted_isbn(
+        "Dune by Frank Herbert (Ace Books, ISBN-13: 978-0-441-17271-9)"
+    )
+    assert isbn_closer == "978-0-441-17271-9"
+    assert cleaned_closer == "Dune by Frank Herbert (Ace Books)"
+
+
 def test_paste_source_endpoint_creates_pasted_source_and_enqueues_quality_audit(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
     initialize(seed_demo=False)

@@ -11359,11 +11359,6 @@ async def scan_source(source):
 
 
 _PASTED_ISBN_RE = re.compile(r"\b(?:97[89][-\s]?)?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,7}[-\s]?[\dXx]\b")
-_PASTED_ISBN_WITH_LABEL_RE = re.compile(
-    r"(?:\bISBN(?:[-\s]?(?:10|13))?\s*[:#]?\s*)?"
-    r"(?P<isbn>\b(?:97[89][-\s]?)?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,7}[-\s]?[\dXx]\b)",
-    re.IGNORECASE,
-)
 _PASTED_HTML_TAG_RE = re.compile(
     r"</?(?:a|abbr|address|article|aside|b|blockquote|body|br|caption|cite|code|dd|del|details|dfn|div|dl|dt|em|fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hr|html|i|img|ins|kbd|li|main|mark|nav|noscript|ol|p|pre|q|s|script|section|small|span|strong|style|sub|summary|sup|table|tbody|td|tfoot|th|thead|time|title|tr|u|ul)\b[^>]*>",
     re.IGNORECASE,
@@ -11669,25 +11664,75 @@ def _is_valid_pasted_isbn_token(token: str) -> bool:
     return False
 
 
+def _find_pasted_isbn_label_start(text: str, isbn_start: int, min_pos: int) -> int:
+    pos = isbn_start
+    while pos > min_pos and text[pos - 1].isspace():
+        pos -= 1
+    if pos > min_pos and text[pos - 1] in ":#":
+        pos -= 1
+        while pos > min_pos and text[pos - 1].isspace():
+            pos -= 1
+    if pos - 2 >= min_pos and text[pos - 2 : pos] in ("10", "13"):
+        suffix_start = pos - 2
+        if suffix_start > min_pos and (
+            text[suffix_start - 1] == "-" or text[suffix_start - 1].isspace()
+        ):
+            suffix_start -= 1
+        if (
+            suffix_start - 4 >= min_pos
+            and text[suffix_start - 4 : suffix_start].lower() == "isbn"
+        ):
+            label_start = suffix_start - 4
+            if label_start == 0 or not (
+                text[label_start - 1].isalnum() or text[label_start - 1] == "_"
+            ):
+                return label_start
+    if pos - 4 >= min_pos and text[pos - 4 : pos].lower() == "isbn":
+        label_start = pos - 4
+        if label_start == 0 or not (
+            text[label_start - 1].isalnum() or text[label_start - 1] == "_"
+        ):
+            return label_start
+    return isbn_start
+
+
+def _strip_pasted_punct_before_closers(text: str) -> str:
+    out: list[str] = []
+    for ch in text:
+        if ch in ".)]":
+            idx = len(out)
+            while idx > 0 and out[idx - 1].isspace():
+                idx -= 1
+            punct_idx = idx
+            while punct_idx > 0 and out[punct_idx - 1] in ",;:":
+                punct_idx -= 1
+            if punct_idx < idx:
+                del out[punct_idx:]
+        out.append(ch)
+    return "".join(out)
+
+
 def _strip_pasted_isbn(text: str) -> tuple[str, str]:
     isbn_val = ""
-
-    def _replace(match: re.Match[str]) -> str:
-        nonlocal isbn_val
-        token = match.group("isbn")
+    parts: list[str] = []
+    last_pos = 0
+    for match in _PASTED_ISBN_RE.finditer(text):
+        token = match.group(0)
         if not _is_valid_pasted_isbn_token(token):
-            return match.group(0)
+            continue
         if not isbn_val:
             isbn_val = token
-        return ""
-
-    cleaned = _PASTED_ISBN_WITH_LABEL_RE.sub(_replace, text)
+        span_start = _find_pasted_isbn_label_start(text, match.start(), last_pos)
+        parts.append(text[last_pos:span_start])
+        last_pos = match.end()
     if not isbn_val:
         return text, ""
-    cleaned = re.sub(r"\(\s*[,;:\-–—|.]*\s*\)", "", cleaned)
-    cleaned = re.sub(r"\[\s*[,;:\-–—|.]*\s*\]", "", cleaned)
+    parts.append(text[last_pos:])
+    cleaned = "".join(parts)
+    cleaned = re.sub(r"\([\s,;:\-–—|.]*\)", "", cleaned)
+    cleaned = re.sub(r"\[[\s,;:\-–—|.]*\]", "", cleaned)
     cleaned = re.sub(r"([(\[])\s*[,;:]+\s*", r"\1", cleaned)
-    cleaned = re.sub(r"[,;:]+\s*([.)\]])", r"\1", cleaned)
+    cleaned = _strip_pasted_punct_before_closers(cleaned)
     cleaned = " ".join(cleaned.split()).strip(" ,;:|–—-")
     if not cleaned.strip(" .,:;|–—-"):
         return "", isbn_val
