@@ -110,6 +110,7 @@
     subscribeCachedReadingHistoryItems,
   } from "./shared-rating-session.js";
   import type {
+    FormState,
     MediaType,
     OptimisticFactory,
     PageHistoryItem,
@@ -137,6 +138,7 @@
     data,
     profile,
     history,
+    formState = null,
     backupStatus = $bindable<BackupStatus | null>(null),
     catalogQuality = $bindable<CatalogQuality>(EMPTY_CATALOG_QUALITY),
     hasLoadedCatalogQuality = $bindable<boolean>(false),
@@ -175,6 +177,7 @@
     data: ReaderPageData;
     profile: PageProfile;
     history: PageHistoryItem[];
+    formState?: FormState;
     backupStatus?: BackupStatus | null;
     catalogQuality?: CatalogQuality;
     hasLoadedCatalogQuality?: boolean;
@@ -239,6 +242,122 @@
   let cachedReadingHistoryItems = $state<ReadingHistoryItem[]>(
     untrack(() => getOrCreateReadingHistoryCacheEntry(readingHistoryCacheKey).items),
   );
+
+  type CsvPreviewPayload = NonNullable<NonNullable<FormState>["csvPreview"]>;
+  type CsvImportPayload = NonNullable<NonNullable<FormState>["csvImport"]>;
+  type CsvDiagnosticItem = CsvPreviewPayload["skipReasons"][number];
+
+  let dismissedCsvPreview = $state.raw<CsvPreviewPayload | null>(null);
+  let dismissedCsvImport = $state.raw<CsvImportPayload | null>(null);
+  let lastCsvPreviewRef: CsvPreviewPayload | null = null;
+  let csvInvalidRatingMode = $state<"import_unrated" | "skip_row">("import_unrated");
+
+  $effect(() => {
+    const current = formState?.csvPreview ?? null;
+    if (current && current !== lastCsvPreviewRef) {
+      lastCsvPreviewRef = current;
+      csvInvalidRatingMode = "import_unrated";
+    }
+  });
+
+  const activeCsvPreview = $derived(
+    formState?.csvPreview && formState.csvPreview !== dismissedCsvPreview
+      ? formState.csvPreview
+      : null,
+  );
+  const activeCsvImport = $derived(
+    formState?.csvImport && formState.csvImport !== dismissedCsvImport
+      ? formState.csvImport
+      : null,
+  );
+
+  function handleCsvFileChange() {
+    dismissedCsvPreview = formState?.csvPreview ?? null;
+    dismissedCsvImport = formState?.csvImport ?? null;
+    csvInvalidRatingMode = "import_unrated";
+  }
+
+  function formatCsvPreviewSummary(preview: CsvPreviewPayload): string {
+    const parts = [
+      `Detected format: ${preview.provider}`,
+      `${preview.readyToImport} book${preview.readyToImport === 1 ? "" : "s"} ready`,
+    ];
+    if (preview.shelfItems > 0) {
+      parts.push(
+        `${preview.shelfItems} shelf item${preview.shelfItems === 1 ? "" : "s"}`,
+      );
+    }
+    if (preview.duplicatesMerged > 0) {
+      parts.push(
+        `${preview.duplicatesMerged} duplicate${preview.duplicatesMerged === 1 ? "" : "s"} merged`,
+      );
+    }
+    if (preview.skipped > 0) {
+      parts.push(`${preview.skipped} skipped`);
+    }
+    if (preview.invalidRatings > 0) {
+      parts.push(
+        `${preview.invalidRatings} invalid rating${preview.invalidRatings === 1 ? "" : "s"}`,
+      );
+    }
+    return parts.join(" · ");
+  }
+
+  function formatCsvImportSummary(imp: CsvImportPayload): string {
+    const parts = [
+      `Imported ${imp.imported} book${imp.imported === 1 ? "" : "s"} from ${imp.provider}`,
+    ];
+    if (imp.shelfItems > 0) {
+      parts.push(
+        `${imp.shelfItems} shelf item${imp.shelfItems === 1 ? "" : "s"}`,
+      );
+    }
+    if (imp.duplicatesMerged > 0) {
+      parts.push(
+        `${imp.duplicatesMerged} duplicate${imp.duplicatesMerged === 1 ? "" : "s"} merged`,
+      );
+    }
+    if (imp.skipped > 0) {
+      parts.push(`${imp.skipped} skipped`);
+    }
+    if (imp.invalidRatings > 0) {
+      parts.push(
+        `${imp.invalidRatings} invalid rating${imp.invalidRatings === 1 ? "" : "s"}`,
+      );
+    }
+    return parts.join(" · ");
+  }
+
+  function combineCsvIssueRows(
+    skipReasons: CsvDiagnosticItem[],
+    invalidRatingRows: CsvDiagnosticItem[],
+  ): CsvDiagnosticItem[] {
+    const seen = new Set<string>();
+    const combined: CsvDiagnosticItem[] = [];
+    for (const item of [...invalidRatingRows, ...skipReasons]) {
+      const key = `${item.rowNumber}:${item.reason}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      combined.push(item);
+    }
+    combined.sort((a, b) => a.rowNumber - b.rowNumber);
+    return combined;
+  }
+
+  const csvImportButtonLabel = $derived.by(() => {
+    if (!activeCsvPreview) return "Import CSV or TSV";
+    const plannedBooks =
+      csvInvalidRatingMode === "import_unrated"
+        ? activeCsvPreview.readyToImport + activeCsvPreview.importableInvalidRatings
+        : activeCsvPreview.readyToImport;
+    if (plannedBooks > 0) {
+      return `Import ${plannedBooks} book${plannedBooks === 1 ? "" : "s"}`;
+    }
+    if (activeCsvPreview.shelfItems > 0) {
+      return `Sync ${activeCsvPreview.shelfItems} shelf item${activeCsvPreview.shelfItems === 1 ? "" : "s"}`;
+    }
+    return "Import CSV or TSV";
+  });
 
   $effect(() => {
     ratingSession.setHandlers({
@@ -1981,18 +2100,225 @@
         name="file"
         type="file"
         accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
+        onchange={handleCsvFileChange}
         required
       /></label
-    ><button
-      class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-tertiary-500"
-      type="submit"
-      aria-disabled={isPending("csv-import")}
-      aria-busy={isPending("csv-import")}
-      >{#if isPending("csv-import")}<RefreshCw
-          size={16}
-          class="animate-spin"
-        />{:else}<Upload size={16} />{/if} Import CSV or TSV</button
     >
+    {#if activeCsvPreview}
+      {@const previewIssues = combineCsvIssueRows(
+        activeCsvPreview.skipReasons,
+        activeCsvPreview.invalidRatingRows,
+      )}
+      {@const previewIssueCount =
+        activeCsvPreview.skipped + activeCsvPreview.invalidRatings}
+      <div
+        transition:slide={{ duration: motionDuration(180) }}
+        class="mt-4 space-y-3 text-xs leading-5"
+        data-csv-preview-panel
+      >
+        <div
+          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${activeCsvPreview.readyToImport === 0 && activeCsvPreview.shelfItems === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+        >
+          <p class="text-reflow font-medium">
+            {formatCsvPreviewSummary(activeCsvPreview)}
+          </p>
+        </div>
+
+        {#if activeCsvPreview.invalidRatings > 0}
+          <fieldset
+            class="rounded-r-lg border-l-4 border-warning-500 preset-tonal-warning px-3.5 py-2.5"
+          >
+            <legend class="sr-only">Invalid rating handling</legend>
+            <p class="mb-2 font-semibold">
+              {activeCsvPreview.invalidRatings} invalid rating {activeCsvPreview.invalidRatings === 1 ? "cell" : "cells"}
+            </p>
+            <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
+              <label class="inline-flex cursor-pointer items-center gap-2">
+                <input
+                  type="radio"
+                  name="invalid_rating_mode"
+                  value="import_unrated"
+                  bind:group={csvInvalidRatingMode}
+                />
+                <span>
+                  Import {activeCsvPreview.invalidRatings === 1 ? "that 1 row" : `those ${activeCsvPreview.invalidRatings} rows`} as unrated
+                </span>
+              </label>
+              <label class="inline-flex cursor-pointer items-center gap-2">
+                <input
+                  type="radio"
+                  name="invalid_rating_mode"
+                  value="skip_row"
+                  bind:group={csvInvalidRatingMode}
+                />
+                <span>
+                  Skip {activeCsvPreview.invalidRatings === 1 ? "that 1 row" : `those ${activeCsvPreview.invalidRatings} rows`}
+                </span>
+              </label>
+            </div>
+          </fieldset>
+        {/if}
+
+        {#if previewIssueCount > 0}
+          <details
+            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+            open={activeCsvPreview.invalidRatings > 0}
+          >
+            <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
+              Skipped &amp; invalid rows ({previewIssueCount})
+            </summary>
+            {#if previewIssues.length > 0}
+              <ul class="mt-2 max-h-48 space-y-1.5 overflow-y-auto border-t border-surface-300-700/50 pt-2 font-mono">
+                {#each previewIssues as item, idx (idx)}
+                  <li class="text-reflow">
+                    Row {item.rowNumber} · {item.title} · {item.reason}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            {#if activeCsvPreview.truncatedSkips || activeCsvPreview.truncatedInvalidRatings}
+              <p class="mt-2 text-surface-600-400">
+                Showing the first {previewIssues.length} diagnostic rows.
+              </p>
+            {/if}
+          </details>
+        {/if}
+
+        {#if activeCsvPreview.duplicatesMerged > 0}
+          <details
+            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+          >
+            <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
+              Merged duplicates ({activeCsvPreview.duplicatesMerged})
+            </summary>
+            {#if activeCsvPreview.duplicateRows.length > 0}
+              <ul class="mt-2 max-h-48 space-y-1.5 overflow-y-auto border-t border-surface-300-700/50 pt-2 font-mono">
+                {#each activeCsvPreview.duplicateRows as item, idx (idx)}
+                  <li class="text-reflow">
+                    Row {item.rowNumber} · {item.title} · {item.reason}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            {#if activeCsvPreview.truncatedDuplicates}
+              <p class="mt-2 text-surface-600-400">
+                Showing the first {activeCsvPreview.duplicateRows.length} merged duplicates.
+              </p>
+            {/if}
+          </details>
+        {/if}
+
+        {#if activeCsvPreview.items.length > 0}
+          <details
+            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+          >
+            <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
+              Sample parsed books ({activeCsvPreview.items.length}{#if activeCsvPreview.truncatedItems} of {activeCsvPreview.readyToImport}{/if})
+            </summary>
+            <ul class="mt-2 max-h-48 space-y-1 overflow-y-auto border-t border-surface-300-700/50 pt-2">
+              {#each activeCsvPreview.items as item, idx (idx)}
+                <li class="text-reflow">
+                  <span class="font-medium">{item.title}</span>{#if item.author}{" — "}{item.author}{/if}{#if item.rating != null}{" · "}{item.rating}★{/if}
+                </li>
+              {/each}
+            </ul>
+          </details>
+        {/if}
+      </div>
+    {:else if activeCsvImport}
+      {@const importIssues = combineCsvIssueRows(
+        activeCsvImport.skipReasons,
+        activeCsvImport.invalidRatingRows,
+      )}
+      {@const importIssueCount =
+        importIssues.length > 0
+          ? Math.max(activeCsvImport.skipped, importIssues.length)
+          : activeCsvImport.skipped + activeCsvImport.invalidRatings}
+      <div
+        transition:slide={{ duration: motionDuration(180) }}
+        class="mt-4 space-y-3 text-xs leading-5"
+        data-csv-import-summary
+      >
+        <div
+          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${activeCsvImport.skipped > 0 || activeCsvImport.invalidRatings > 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+        >
+          <p class="text-reflow font-medium">
+            {formatCsvImportSummary(activeCsvImport)}
+          </p>
+        </div>
+
+        {#if importIssueCount > 0}
+          <details
+            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+          >
+            <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
+              Skipped &amp; invalid rows ({importIssueCount})
+            </summary>
+            {#if importIssues.length > 0}
+              <ul class="mt-2 max-h-48 space-y-1.5 overflow-y-auto border-t border-surface-300-700/50 pt-2 font-mono">
+                {#each importIssues as item, idx (idx)}
+                  <li class="text-reflow">
+                    Row {item.rowNumber} · {item.title} · {item.reason}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            {#if activeCsvImport.truncatedSkips || activeCsvImport.truncatedInvalidRatings}
+              <p class="mt-2 text-surface-600-400">
+                Showing the first {importIssues.length} diagnostic rows.
+              </p>
+            {/if}
+          </details>
+        {/if}
+
+        {#if activeCsvImport.duplicatesMerged > 0}
+          <details
+            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+          >
+            <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
+              Merged duplicates ({activeCsvImport.duplicatesMerged})
+            </summary>
+            {#if activeCsvImport.duplicateRows.length > 0}
+              <ul class="mt-2 max-h-48 space-y-1.5 overflow-y-auto border-t border-surface-300-700/50 pt-2 font-mono">
+                {#each activeCsvImport.duplicateRows as item, idx (idx)}
+                  <li class="text-reflow">
+                    Row {item.rowNumber} · {item.title} · {item.reason}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            {#if activeCsvImport.truncatedDuplicates}
+              <p class="mt-2 text-surface-600-400">
+                Showing the first {activeCsvImport.duplicateRows.length} merged duplicates.
+              </p>
+            {/if}
+          </details>
+        {/if}
+      </div>
+    {/if}
+    <div class="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <button
+        class="btn btn-reflow min-h-11 w-full preset-tonal-surface"
+        type="submit"
+        formaction="?/previewCsv"
+        aria-disabled={isPending("csv-import") || isPending("csv-import-preview")}
+        aria-busy={isPending("csv-import-preview")}
+        >{#if isPending("csv-import-preview")}<RefreshCw
+            size={16}
+            class="animate-spin"
+          />{:else}<Search size={16} />{/if} Preview import</button
+      >
+      <button
+        class="btn btn-reflow min-h-11 w-full preset-filled-tertiary-500"
+        type="submit"
+        aria-disabled={isPending("csv-import") || isPending("csv-import-preview")}
+        aria-busy={isPending("csv-import")}
+        >{#if isPending("csv-import")}<RefreshCw
+            size={16}
+            class="animate-spin"
+          />{:else}<Upload size={16} />{/if} {csvImportButtonLabel}</button
+      >
+    </div>
   </form>
   <form
     id="librarr-settings"

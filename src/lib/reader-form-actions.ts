@@ -706,6 +706,8 @@ export function createPendingActionSubmit<
 					? 'embeddings-test'
 					: options.key === 'librarr' && Boolean(action?.search.includes('testLibrar'))
 						? 'librarr-test'
+					: options.key === 'csv-import' && Boolean(action?.search.includes('previewCsv'))
+						? 'csv-import-preview'
 					: isPasteSourcePreviewKey(options.key) &&
 						  Boolean(action?.search.includes('previewPasteSource'))
 						? `${options.key}-preview`
@@ -722,6 +724,9 @@ export function createPendingActionSubmit<
 			(options.key === 'librarr' &&
 				pendingKey !== 'librarr-test' &&
 				Boolean(options.isPending?.('librarr-test'))) ||
+			(options.key === 'csv-import' &&
+				pendingKey !== 'csv-import-preview' &&
+				Boolean(options.isPending?.('csv-import-preview'))) ||
 			(isPasteSourcePreviewKey(options.key) &&
 				pendingKey !== `${options.key}-preview` &&
 				Boolean(options.isPending?.(`${options.key}-preview`))) ||

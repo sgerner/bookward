@@ -7932,6 +7932,138 @@ describe("page actions", () => {
     });
   });
 
+  it("previews CSV exports via previewCsv and forwards invalid_rating_mode with structured diagnostics on importCsv", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            source: "goodreads_csv",
+            total_rows: 463,
+            ready_to_import: 412,
+            shelves: { "to-read": 30, "currently-reading": 8, "did-not-finish": 0 },
+            shelf_items: 38,
+            duplicates_merged: 6,
+            skipped: 5,
+            invalid_ratings: 2,
+            importable_invalid_ratings: 2,
+            items: [{ title: "Dune", author: "Frank Herbert", rating: 5, read_at: "2024-01-10" }],
+            truncated_items: true,
+            skip_reasons: [
+              { row_number: 119, title: "The Left Hand of Darkness", reason: "Missing author", raw_value: "" },
+            ],
+            truncated_skips: false,
+            invalid_rating_rows: [
+              { row_number: 48, title: "Dune", reason: "Invalid rating 'six'", raw_value: "six" },
+            ],
+            truncated_invalid_ratings: false,
+            duplicate_rows: [
+              { row_number: 12, title: "Hyperion", reason: "Merged duplicate book", raw_value: "Dan Simmons" },
+            ],
+            truncated_duplicates: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            imported: 414,
+            source: "goodreads_csv",
+            shelves: { "to-read": 30, "currently-reading": 8, "did-not-finish": 0 },
+            shelf_items: 38,
+            job_id: null,
+            total_rows: 463,
+            duplicates_merged: 6,
+            skipped: 5,
+            invalid_ratings: 2,
+            skip_reasons: [
+              { row_number: 119, title: "The Left Hand of Darkness", reason: "Missing author", raw_value: "" },
+            ],
+            truncated_skips: false,
+            invalid_rating_rows: [
+              { row_number: 48, title: "Dune", reason: "Invalid rating 'six'", raw_value: "six" },
+            ],
+            truncated_invalid_ratings: false,
+            duplicate_rows: [],
+            truncated_duplicates: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const previewBody = new FormData();
+    previewBody.set(
+      "file",
+      new File(["Title,Author\nDune,Frank Herbert\n"], "goodreads_library_export.csv", {
+        type: "text/csv",
+      }),
+    );
+    const previewRes = (await actions.previewCsv!({
+      request: new Request("http://afterword.test", { method: "POST", body: previewBody }),
+    } as never)) as {
+      message: string;
+      csvPreview: {
+        provider: string;
+        readyToImport: number;
+        shelfItems: number;
+        duplicatesMerged: number;
+        skipped: number;
+        invalidRatings: number;
+        importableInvalidRatings: number;
+        truncatedItems?: boolean;
+        invalidRatingRows: Array<{ rowNumber: number; title: string; reason: string }>;
+      };
+    };
+
+    expect(fetchMock.mock.calls[0][0]).toBe("http://127.0.0.1:8000/api/import/csv/preview");
+    expect(previewRes.csvPreview.provider).toBe("Goodreads");
+    expect(previewRes.csvPreview.readyToImport).toBe(412);
+    expect(previewRes.csvPreview.shelfItems).toBe(38);
+    expect(previewRes.csvPreview.duplicatesMerged).toBe(6);
+    expect(previewRes.csvPreview.skipped).toBe(5);
+    expect(previewRes.csvPreview.invalidRatings).toBe(2);
+    expect(previewRes.csvPreview.importableInvalidRatings).toBe(2);
+    expect(previewRes.csvPreview.truncatedItems).toBe(true);
+    expect(previewRes.csvPreview.invalidRatingRows[0]).toMatchObject({
+      rowNumber: 48,
+      title: "Dune",
+      reason: "Invalid rating 'six'",
+    });
+
+    const importBody = new FormData();
+    importBody.set(
+      "file",
+      new File(["Title,Author\nDune,Frank Herbert\n"], "goodreads_library_export.csv", {
+        type: "text/csv",
+      }),
+    );
+    importBody.set("invalid_rating_mode", "import_unrated");
+    const importRes = (await actions.importCsv!({
+      request: new Request("http://afterword.test", { method: "POST", body: importBody }),
+    } as never)) as {
+      message: string;
+      reloadWorkspace: boolean;
+      csvImport: {
+        imported: number;
+        duplicatesMerged: number;
+        skipped: number;
+        invalidRatings: number;
+      };
+    };
+
+    const forwardedForm = fetchMock.mock.calls[1][1]?.body as FormData;
+    expect(forwardedForm.get("invalid_rating_mode")).toBe("import_unrated");
+    expect(importRes.reloadWorkspace).toBe(true);
+    expect(importRes.csvImport).toMatchObject({
+      imported: 414,
+      duplicatesMerged: 6,
+      skipped: 5,
+      invalidRatings: 2,
+    });
+  });
+
   it("includes synced shelf counts in connectGoodreads RSS notices when imported is 0 or mixed", async () => {
     const fetchMock = vi
       .fn()
