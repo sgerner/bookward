@@ -40,11 +40,13 @@ from .auth_retention import (
     AUTH_SESSION_RETENTION as AUTH_SESSION_RETENTION,
     LOGIN_ATTEMPT_RETENTION,
     LOGIN_ATTEMPTS_MAX_ROWS,
+    PASSWORD_SETUP_TOKEN_RETENTION as PASSWORD_SETUP_TOKEN_RETENTION,
     REVOKED_API_TOKEN_RETENTION as REVOKED_API_TOKEN_RETENTION,
     cap_login_attempts,
     prune_expired_auth_transactions,
     prune_expired_lockout_notices,
     prune_expired_login_attempts,
+    prune_expired_password_setup_tokens,
 )
 from .auth_unlock import (
     LOCKOUT_NOTICE_PREFIX,
@@ -1599,7 +1601,9 @@ def accounts_list():
         setup_token_rows = con.execute(
             "SELECT account_id,purpose,expires_at,created_at FROM password_setup_tokens "
             "WHERE used_at IS NULL AND revoked_at IS NULL "
-            "ORDER BY COALESCE(julianday(created_at), 0.0) DESC,rowid DESC"
+            "AND COALESCE(julianday(expires_at) > julianday(?), 0) "
+            "ORDER BY COALESCE(julianday(created_at), 0.0) DESC,rowid DESC",
+            (iso(now_dt),),
         ).fetchall()
     pending_setup_by_account: dict[str, dict] = {}
     for token_row in setup_token_rows:

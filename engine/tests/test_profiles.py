@@ -3488,6 +3488,7 @@ def test_identity_registry_restore_revokes_restored_sessions_and_tokens(identity
         "restored": True,
         "sessions_revoked": True,
         "api_tokens_revoked": True,
+        "setup_links_revoked": True,
     }
     assert profiles.resolve_session(session_before_backup) is None
     assert profiles.resolve_session(session_after_backup) is None
@@ -3562,7 +3563,7 @@ def test_auth_admin_cli_lists_snapshots_requires_confirm_and_restores_registry(
     auth_admin.main(["restore", snapshot["id"], "--confirm"])
     assert (
         capsys.readouterr().out.strip()
-        == "Identity registry restored. All sessions and API tokens were revoked."
+        == "Identity registry restored. All sessions, API tokens, and setup links were revoked."
     )
     assert profiles.account_by_id(admin["id"]) is not None
     assert profiles.account_by_id(reader["id"]) is not None

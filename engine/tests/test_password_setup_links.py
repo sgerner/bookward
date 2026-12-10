@@ -1,12 +1,13 @@
 import hashlib
+import sqlite3
 import threading
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
-from afterword_engine import database, profiles
+from afterword_engine import backups, database, profiles
 from afterword_engine.config import settings
 from afterword_engine.main import app
 
@@ -323,3 +324,186 @@ def test_uvicorn_access_log_redacts_setup_link_tokens(caplog):
     assert "secret-token_123" not in "\n".join(messages)
     assert "/auth/setup-link/[redacted]?next=%2F" in messages[0]
     assert "/api/health" in messages[1]
+
+
+def test_auth_restore_revokes_unredeemed_setup_links_and_blocks_resurrection(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    with TestClient(app) as client:
+        headers = _admin_headers(client)
+
+        def _create_invited(uname: str):
+            resp = client.post(
+                "/admin/accounts",
+                json={"username": uname, "display_name": uname.title(), "role": "user"},
+                headers=headers,
+            )
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        pre_redeemed = _create_invited("pre-redeemed")
+        pre_revoked = _create_invited("pre-revoked")
+        post_redeemed = _create_invited("post-redeemed")
+        post_revoked = _create_invited("post-revoked")
+        still_pending = _create_invited("still-pending")
+
+        pre_redeemed_token = pre_redeemed["setup_link"]["token"]
+        pre_revoked_token = pre_revoked["setup_link"]["token"]
+        post_redeemed_token = post_redeemed["setup_link"]["token"]
+        post_revoked_token = post_revoked["setup_link"]["token"]
+        still_pending_token = still_pending["setup_link"]["token"]
+
+        # Redeem one link and revoke another BEFORE taking the snapshot.
+        assert (
+            client.post(
+                f"/auth/setup-link/{pre_redeemed_token}",
+                json={"password": f"PreCred-{uuid.uuid4().hex}"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.delete(
+                f"/admin/accounts/{pre_revoked['id']}/setup-link", headers=headers
+            ).status_code
+            == 200
+        )
+
+        with profiles.auth_connect() as con:
+            pre_redeemed_before = con.execute(
+                "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+                (hashlib.sha256(pre_redeemed_token.encode("utf-8")).hexdigest(),),
+            ).fetchone()
+            pre_revoked_before = con.execute(
+                "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+                (hashlib.sha256(pre_revoked_token.encode("utf-8")).hexdigest(),),
+            ).fetchone()
+        assert pre_redeemed_before["used_at"] is not None
+        assert pre_redeemed_before["revoked_at"] is None
+        assert pre_revoked_before["revoked_at"] is not None
+
+        snapshot = backups.create_auth_backup()
+
+        # After the snapshot: redeem one link and revoke another.
+        assert (
+            client.post(
+                f"/auth/setup-link/{post_redeemed_token}",
+                json={"password": f"PostCred-{uuid.uuid4().hex}"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.delete(
+                f"/admin/accounts/{post_revoked['id']}/setup-link", headers=headers
+            ).status_code
+            == 200
+        )
+
+    # Offline restore runs with the engine stopped.
+    restored = backups.restore_auth_backup(snapshot["id"])
+    assert restored == {
+        "restored": True,
+        "sessions_revoked": True,
+        "api_tokens_revoked": True,
+        "setup_links_revoked": True,
+    }
+
+    # Pre-snapshot redeemed link keeps its used_at timestamp and stays unusable ("used").
+    with profiles.auth_connect() as con:
+        pre_redeemed_after = con.execute(
+            "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+            (hashlib.sha256(pre_redeemed_token.encode("utf-8")).hexdigest(),),
+        ).fetchone()
+        pre_revoked_after = con.execute(
+            "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+            (hashlib.sha256(pre_revoked_token.encode("utf-8")).hexdigest(),),
+        ).fetchone()
+        for tok in (post_redeemed_token, post_revoked_token, still_pending_token):
+            row = con.execute(
+                "SELECT used_at, revoked_at FROM password_setup_tokens WHERE token_hash=?",
+                (hashlib.sha256(tok.encode("utf-8")).hexdigest(),),
+            ).fetchone()
+            assert row is not None
+            assert row["used_at"] is None
+            assert row["revoked_at"] is not None
+
+    assert pre_redeemed_after["used_at"] == pre_redeemed_before["used_at"]
+    assert pre_redeemed_after["revoked_at"] is None
+    assert pre_revoked_after["revoked_at"] == pre_revoked_before["revoked_at"]
+
+    # None of the links can be redeemed via POST /auth/setup-link/{token} after restart.
+    with TestClient(app) as client:
+        resp_used = client.post(
+            f"/auth/setup-link/{pre_redeemed_token}",
+            json={"password": f"Attempt-{uuid.uuid4().hex}"},
+        )
+        assert resp_used.status_code == 410
+        assert resp_used.json()["code"] == "used"
+
+        for tok in (pre_revoked_token, post_redeemed_token, post_revoked_token, still_pending_token):
+            resp = client.post(
+                f"/auth/setup-link/{tok}",
+                json={"password": f"Attempt-{uuid.uuid4().hex}"},
+            )
+            assert resp.status_code == 410
+            assert resp.json()["code"] == "revoked"
+            assert "session_token" not in resp.json()
+
+
+def test_auth_restore_handles_legacy_snapshot_without_password_setup_tokens(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    admin = profiles.create_first_admin("legacy-owner", f"AdminCred-{uuid.uuid4().hex}")
+    snapshot = backups.create_auth_backup()
+
+    snapshot_path = backups.auth_backup_directory() / f"{snapshot['id']}.sqlite3"
+    with sqlite3.connect(snapshot_path) as con:
+        con.execute("DROP TABLE password_setup_tokens")
+        con.commit()
+
+    restored = backups.restore_auth_backup(snapshot["id"])
+    assert restored == {
+        "restored": True,
+        "sessions_revoked": True,
+        "api_tokens_revoked": True,
+        "setup_links_revoked": True,
+    }
+    assert profiles.account_by_id(admin["id"]) is not None
+
+
+def test_accounts_list_filters_expired_setup_tokens_in_sql(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    now_dt = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(profiles, "utc_now", lambda: now_dt)
+
+    active_iso = profiles.create_account("active-iso", password=None, display_name="Active ISO")
+    active_space = profiles.create_account("active-space", password=None, display_name="Active Space")
+    expired_iso = profiles.create_account("expired-iso", password=None, display_name="Expired ISO")
+    expired_space = profiles.create_account("expired-space", password=None, display_name="Expired Space")
+
+    with profiles.auth_connect() as con:
+        con.execute(
+            "UPDATE password_setup_tokens SET expires_at=? WHERE account_id=?",
+            (profiles.iso(now_dt + timedelta(hours=2)), active_iso["id"]),
+        )
+        con.execute(
+            "UPDATE password_setup_tokens SET expires_at=? WHERE account_id=?",
+            ((now_dt + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S"), active_space["id"]),
+        )
+        con.execute(
+            "UPDATE password_setup_tokens SET expires_at=? WHERE account_id=?",
+            (profiles.iso(now_dt - timedelta(seconds=1)), expired_iso["id"]),
+        )
+        con.execute(
+            "UPDATE password_setup_tokens SET expires_at=? WHERE account_id=?",
+            ((now_dt - timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S"), expired_space["id"]),
+        )
+
+    # Bypass Python-side check to verify SQL WHERE clause filters expired tokens directly.
+    monkeypatch.setattr(profiles, "_session_timestamp_active", lambda _raw, _now: True)
+
+    by_id = {acct["id"]: acct for acct in profiles.accounts_list()}
+    assert by_id[active_iso["id"]]["pending_setup_link"] is not None
+    assert by_id[active_space["id"]]["pending_setup_link"] is not None
+    assert by_id[expired_iso["id"]]["pending_setup_link"] is None
+    assert by_id[expired_space["id"]]["pending_setup_link"] is None
+

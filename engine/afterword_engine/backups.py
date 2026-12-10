@@ -2520,6 +2520,17 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
             elif live_hold is True:
                 hold_to_keep = staged_hold or now_iso
             con.execute("UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,?)", (now_iso,))
+            has_setup_tokens = (
+                con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='password_setup_tokens'"
+                ).fetchone()
+                is not None
+            )
+            if has_setup_tokens:
+                con.execute(
+                    "UPDATE password_setup_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE used_at IS NULL",
+                    (now_iso,),
+                )
             con.execute("DELETE FROM auth_transactions")
             con.execute("DELETE FROM login_attempts")
             con.execute(
@@ -2602,7 +2613,12 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
                 )
         _replace_auth_registry(staged, live, on_replace=mark_replaced)
         _record_auth_backup_state(restore_at=datetime.now(UTC).isoformat(timespec="seconds"))
-        return {"restored": True, "sessions_revoked": True, "api_tokens_revoked": True}
+        return {
+            "restored": True,
+            "sessions_revoked": True,
+            "api_tokens_revoked": True,
+            "setup_links_revoked": True,
+        }
     except Exception as exc:
         if replaced and safety_backup:
             safety_path = directory / f"{safety_backup['id']}.sqlite3"

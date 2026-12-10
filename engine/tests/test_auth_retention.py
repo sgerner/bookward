@@ -475,3 +475,136 @@ def test_prune_auth_registry_deletes_expired_api_tokens_after_30_days(
     assert recent_expired["id"] in remaining_ids
     assert old_expired_iso["id"] not in remaining_ids
     assert old_expired_space["id"] not in remaining_ids
+
+
+def test_prune_auth_registry_deletes_aged_password_setup_tokens_after_7_days(
+    identity_store, monkeypatch, tmp_path
+):
+    now_dt = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(profiles, "utc_now", lambda: now_dt)
+
+    reader = profiles.create_account("setup-retention-reader", _synthetic_input("setup-ret"))
+    account_id = reader["id"]
+
+    rows = [
+        # Preserved: active (unexpired, unused, unrevoked)
+        ("tok-active-iso", "invite", profiles.iso(now_dt + timedelta(hours=12)), None, None),
+        (
+            "tok-active-space",
+            "invite",
+            (now_dt + timedelta(hours=12)).strftime("%Y-%m-%d %H:%M:%S"),
+            None,
+            None,
+        ),
+        # Preserved: <7d used, revoked, expired
+        (
+            "tok-recent-used",
+            "invite",
+            profiles.iso(now_dt - timedelta(days=2)),
+            profiles.iso(now_dt - timedelta(days=3)),
+            None,
+        ),
+        (
+            "tok-recent-revoked-space",
+            "reset",
+            profiles.iso(now_dt - timedelta(days=2)),
+            None,
+            (now_dt - timedelta(days=6)).strftime("%Y-%m-%d %H:%M:%S"),
+        ),
+        (
+            "tok-recent-expired",
+            "reset",
+            profiles.iso(now_dt - timedelta(days=6)),
+            None,
+            None,
+        ),
+        # Pruned: >7d used, revoked, or expired in both ISO and SQLite space-delimited formats
+        (
+            "tok-old-used-iso",
+            "invite",
+            profiles.iso(now_dt + timedelta(days=1)),
+            profiles.iso(now_dt - timedelta(days=8)),
+            None,
+        ),
+        (
+            "tok-old-used-space",
+            "invite",
+            profiles.iso(now_dt + timedelta(days=1)),
+            (now_dt - timedelta(days=8)).strftime("%Y-%m-%d %H:%M:%S"),
+            None,
+        ),
+        (
+            "tok-old-revoked-iso",
+            "reset",
+            profiles.iso(now_dt + timedelta(days=1)),
+            None,
+            profiles.iso(now_dt - timedelta(days=8)),
+        ),
+        (
+            "tok-old-revoked-space",
+            "reset",
+            profiles.iso(now_dt + timedelta(days=1)),
+            None,
+            (now_dt - timedelta(days=9)).strftime("%Y-%m-%d %H:%M:%S"),
+        ),
+        (
+            "tok-old-expired-iso",
+            "reset",
+            profiles.iso(now_dt - timedelta(days=8)),
+            None,
+            None,
+        ),
+        (
+            "tok-old-expired-space",
+            "reset",
+            (now_dt - timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S"),
+            None,
+            None,
+        ),
+    ]
+
+    with profiles.auth_connect() as con:
+        con.executemany(
+            "INSERT INTO password_setup_tokens(token_hash, account_id, purpose, expires_at, used_at, revoked_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [(tok_hash, account_id, purpose, exp, used, rev) for tok_hash, purpose, exp, used, rev in rows],
+        )
+
+    assert auth_retention.PASSWORD_SETUP_TOKEN_RETENTION == timedelta(days=7)
+    assert profiles.PASSWORD_SETUP_TOKEN_RETENTION == timedelta(days=7)
+
+    missing_summary = auth_retention.prune_auth_registry(
+        now=now_dt, db_path=tmp_path / "does-not-exist.sqlite3"
+    )
+    assert missing_summary["pruned_password_setup_tokens"] == 0
+
+    summary = auth_retention.prune_auth_registry(now=now_dt)
+    assert summary["pruned_password_setup_tokens"] == 6
+
+    with profiles.auth_connect() as con:
+        remaining = {
+            row["token_hash"]
+            for row in con.execute("SELECT token_hash FROM password_setup_tokens").fetchall()
+        }
+
+    assert remaining == {
+        "tok-active-iso",
+        "tok-active-space",
+        "tok-recent-used",
+        "tok-recent-revoked-space",
+        "tok-recent-expired",
+    }
+
+
+def test_prune_auth_registry_handles_legacy_db_without_password_setup_tokens(
+    identity_store, monkeypatch
+):
+    now_dt = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(profiles, "utc_now", lambda: now_dt)
+
+    with profiles.auth_connect() as con:
+        con.execute("DROP TABLE password_setup_tokens")
+
+    summary = auth_retention.prune_auth_registry(now=now_dt)
+    assert summary["pruned_password_setup_tokens"] == 0
+

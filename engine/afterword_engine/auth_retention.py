@@ -9,6 +9,7 @@ import sqlite3
 LOGIN_ATTEMPT_RETENTION = timedelta(days=1)
 LOGIN_ATTEMPTS_MAX_ROWS = 10_000
 AUTH_SESSION_RETENTION = timedelta(days=7)
+PASSWORD_SETUP_TOKEN_RETENTION = timedelta(days=7)
 REVOKED_API_TOKEN_RETENTION = timedelta(days=30)
 
 
@@ -66,6 +67,33 @@ def prune_expired_auth_transactions(con: sqlite3.Connection, now_iso: str) -> in
             "DELETE FROM auth_transactions "
             "WHERE COALESCE(julianday(expires_at) <= julianday(?), 0)",
             (now_iso,),
+        ).rowcount
+    )
+
+
+def prune_expired_password_setup_tokens(
+    con: sqlite3.Connection,
+    now_dt: datetime,
+    *,
+    retention: timedelta = PASSWORD_SETUP_TOKEN_RETENTION,
+) -> int:
+    """Delete password_setup_tokens whose used_at, revoked_at, or expires_at is older than ``now_dt - retention``."""
+    has_table = (
+        con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='password_setup_tokens'"
+        ).fetchone()
+        is not None
+    )
+    if not has_table:
+        return 0
+    cutoff_iso = _iso_utc(_as_utc(now_dt) - retention)
+    return int(
+        con.execute(
+            "DELETE FROM password_setup_tokens WHERE "
+            "(used_at IS NOT NULL AND COALESCE(julianday(used_at) < julianday(?), 0)) "
+            "OR (revoked_at IS NOT NULL AND COALESCE(julianday(revoked_at) < julianday(?), 0)) "
+            "OR COALESCE(julianday(expires_at) < julianday(?), 0)",
+            (cutoff_iso, cutoff_iso, cutoff_iso),
         ).rowcount
     )
 
@@ -142,6 +170,7 @@ def prune_auth_registry(
                 "pruned_login_attempts": 0,
                 "pruned_sessions": 0,
                 "pruned_api_tokens": 0,
+                "pruned_password_setup_tokens": 0,
                 "pruned_transactions": 0,
                 "pruned_lockout_notices": 0,
             }
@@ -164,6 +193,11 @@ def prune_auth_registry(
                 )
                 pruned_transactions = prune_expired_auth_transactions(con, now_iso)
                 pruned_notices = prune_expired_lockout_notices(con, now_iso)
+                pruned_setup_tokens = prune_expired_password_setup_tokens(
+                    con,
+                    now_dt,
+                    retention=profiles.PASSWORD_SETUP_TOKEN_RETENTION,
+                )
                 if purge_all_sessions:
                     pruned_sessions = int(
                         con.execute("DELETE FROM auth_sessions").rowcount
@@ -235,6 +269,7 @@ def prune_auth_registry(
             "pruned_login_attempts": pruned_attempts,
             "pruned_sessions": pruned_sessions,
             "pruned_api_tokens": pruned_tokens,
+            "pruned_password_setup_tokens": pruned_setup_tokens,
             "pruned_transactions": pruned_transactions,
             "pruned_lockout_notices": pruned_notices,
         }
