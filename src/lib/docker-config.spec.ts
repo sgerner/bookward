@@ -45,16 +45,34 @@ function isIgnoredByDockerignore(relativePath: string, rules: string[]): boolean
 	return ignored;
 }
 
-const FROM_STAGE_REGEX = /^FROM(?:\s+--platform=(\S+))?\s+(?!--)\S+(?:\s+AS\s+(\S+))?$/i;
+const FROM_STAGE_REGEX = /^FROM(?:\s+--platform=(\S+))?\s+(?!--)(\S+)(?:\s+AS\s+(\S+))?$/i;
+const PINNED_IMAGE_REGEX = /^([^\s@]+)@sha256:([0-9a-f]{64})$/;
 
-function parseStagePlatforms(dockerfileLines: string[]): Map<string, string | null> {
-	const platforms = new Map<string, string | null>();
+interface DockerStageHeader {
+	stageName: string;
+	platform: string | null;
+	image: string;
+}
+
+function parseStageHeaders(dockerfileLines: string[]): DockerStageHeader[] {
+	const headers: DockerStageHeader[] = [];
 	for (const line of dockerfileLines) {
 		const fromMatch = FROM_STAGE_REGEX.exec(line);
 		if (fromMatch) {
-			const stageName = fromMatch[2] ?? '';
-			platforms.set(stageName, fromMatch[1] ?? null);
+			headers.push({
+				platform: fromMatch[1] ?? null,
+				image: fromMatch[2],
+				stageName: fromMatch[3] ?? '',
+			});
 		}
+	}
+	return headers;
+}
+
+function parseStagePlatforms(dockerfileLines: string[]): Map<string, string | null> {
+	const platforms = new Map<string, string | null>();
+	for (const header of parseStageHeaders(dockerfileLines)) {
+		platforms.set(header.stageName, header.platform);
 	}
 	return platforms;
 }
@@ -66,7 +84,7 @@ function parseStageInstructions(dockerfileLines: string[], stageName: string): s
 	for (const line of dockerfileLines) {
 		const fromMatch = FROM_STAGE_REGEX.exec(line);
 		if (fromMatch) {
-			currentStage = fromMatch[2] ?? '';
+			currentStage = fromMatch[3] ?? '';
 			stages.set(currentStage, []);
 			continue;
 		}
@@ -76,6 +94,61 @@ function parseStageInstructions(dockerfileLines: string[], stageName: string): s
 	}
 
 	return stages.get(stageName) ?? [];
+}
+
+function validateStageImagePinsAndParity(
+	fileLabel: string,
+	stageHeaders: DockerStageHeader[],
+	parityStages: { first: string; second: string; expectedRepo: string },
+	errors: string[],
+): void {
+	const priorStages = new Set<string>();
+	const pinnedByStage = new Map<string, { repo: string; digest: string }>();
+
+	for (const header of stageHeaders) {
+		const stageLabel = header.stageName || '<unnamed>';
+		const isInternalStageRef = priorStages.has(header.image.toLowerCase());
+		if (!isInternalStageRef) {
+			const pinnedMatch = PINNED_IMAGE_REGEX.exec(header.image);
+			if (!pinnedMatch) {
+				errors.push(
+					`${fileLabel} ${stageLabel} stage base image must be pinned with a 64-character lowercase @sha256: digest`,
+				);
+			} else if (header.stageName) {
+				pinnedByStage.set(header.stageName, {
+					repo: pinnedMatch[1],
+					digest: pinnedMatch[2],
+				});
+			}
+		}
+		if (header.stageName) {
+			priorStages.add(header.stageName.toLowerCase());
+		}
+	}
+
+	const firstPinned = pinnedByStage.get(parityStages.first);
+	const secondPinned = pinnedByStage.get(parityStages.second);
+	if (firstPinned && firstPinned.repo !== parityStages.expectedRepo) {
+		errors.push(
+			`${fileLabel} ${parityStages.first} stage must use ${parityStages.expectedRepo}`,
+		);
+	}
+	if (secondPinned && secondPinned.repo !== parityStages.expectedRepo) {
+		errors.push(
+			`${fileLabel} ${parityStages.second} stage must use ${parityStages.expectedRepo}`,
+		);
+	}
+	if (
+		firstPinned &&
+		secondPinned &&
+		firstPinned.repo === parityStages.expectedRepo &&
+		secondPinned.repo === parityStages.expectedRepo &&
+		firstPinned.digest !== secondPinned.digest
+	) {
+		errors.push(
+			`${fileLabel} ${parityStages.first} and ${parityStages.second} stages must share the same ${parityStages.expectedRepo} @sha256: digest`,
+		);
+	}
 }
 
 function joinContinuedLines(dockerfileLines: string[]): string[] {
@@ -124,6 +197,19 @@ function isPipWheelsInstall(tokens: string[]): boolean {
 	return false;
 }
 
+function isPipWheelDirTarget(tokens: string[], targetDir: string): boolean {
+	for (let i = 0; i < tokens.length; i += 1) {
+		const token = tokens[i];
+		if ((token === '--wheel-dir' || token === '-w') && tokens[i + 1] === targetDir) {
+			return true;
+		}
+		if (token === `--wheel-dir=${targetDir}` || token === `-w=${targetDir}`) {
+			return true;
+		}
+	}
+	return false;
+}
+
 function hasStrictOnlyBinaryAll(tokens: string[]): boolean {
 	if (!tokens.includes('--only-binary=:all:')) {
 		return false;
@@ -141,15 +227,13 @@ function hasStrictOnlyBinaryAll(tokens: string[]): boolean {
 function validateEngineDockerConfig(dockerfileLines: string[]): string[] {
 	const errors: string[] = [];
 	const joinedLines = joinContinuedLines(dockerfileLines);
+	const stageHeaders = parseStageHeaders(joinedLines);
 
 	const stageNames: string[] = [];
 	const seenStages = new Set<string>();
 	const stagePlatforms = new Map<string, string | null>();
-	for (const line of joinedLines) {
-		const fromMatch = FROM_STAGE_REGEX.exec(line);
-		if (!fromMatch) continue;
-		const platform = fromMatch[1] ?? null;
-		const stageName = fromMatch[2] ?? '';
+	for (const header of stageHeaders) {
+		const { platform, stageName } = header;
 		if (!stageName) {
 			errors.push('engine/Dockerfile must name every FROM stage');
 		} else if (seenStages.has(stageName)) {
@@ -161,6 +245,13 @@ function validateEngineDockerConfig(dockerfileLines: string[]): string[] {
 			stagePlatforms.set(stageName, platform);
 		}
 	}
+
+	validateStageImagePinsAndParity(
+		'engine/Dockerfile',
+		stageHeaders,
+		{ first: 'build', second: 'runtime', expectedRepo: 'python:3.12-slim' },
+		errors,
+	);
 
 	for (const requiredStage of ['export', 'build', 'runtime']) {
 		if (parseStageInstructions(joinedLines, requiredStage).length === 0) {
@@ -180,10 +271,14 @@ function validateEngineDockerConfig(dockerfileLines: string[]): string[] {
 	let sawBuildRequirementsInstall = false;
 	let sawRuntimeRequirementsInstall = false;
 	let sawWheelsInstall = false;
+	let buildWheelCount = 0;
 
 	for (const stageName of stageNames) {
 		const stageLabel = stageName || '<unnamed>';
 		const instructions = parseStageInstructions(joinedLines, stageName);
+		if (instructions.some(isRootContextCopyInstruction)) {
+			errors.push(`engine/Dockerfile ${stageLabel} stage must not copy the root build context`);
+		}
 		for (const instruction of instructions) {
 			if (!/^RUN\s+/i.test(instruction)) continue;
 			const subcommands = instruction
@@ -193,6 +288,33 @@ function validateEngineDockerConfig(dockerfileLines: string[]): string[] {
 				.filter(Boolean);
 
 			for (const subcommand of subcommands) {
+				if (/\bpip3?\s+wheel(?:\s|$)/.test(subcommand)) {
+					const tokens = subcommand.split(/\s+/).filter(Boolean);
+					if (
+						stageName === 'build' &&
+						isPipWheelDirTarget(tokens, '/wheels') &&
+						buildWheelCount === 0
+					) {
+						buildWheelCount += 1;
+						for (const requiredFlag of [
+							'--no-cache-dir',
+							'--no-deps',
+							'--no-build-isolation',
+							'--no-index',
+						]) {
+							if (!tokens.includes(requiredFlag)) {
+								errors.push(
+									`engine/Dockerfile build stage pip wheel for /wheels must pass ${requiredFlag}`,
+								);
+							}
+						}
+					} else {
+						errors.push(
+							`engine/Dockerfile ${stageLabel} stage contains unexpected pip wheel command: ${subcommand}`,
+						);
+					}
+					continue;
+				}
 				if (!/\bpip3?\s+install(?:\s|$)/.test(subcommand)) continue;
 				const tokens = subcommand.split(/\s+/).filter(Boolean);
 				const requirementTarget = extractPipRequirementTarget(tokens);
@@ -276,6 +398,9 @@ function validateEngineDockerConfig(dockerfileLines: string[]): string[] {
 
 	if (seenStages.has('build') && !sawBuildRequirementsInstall) {
 		errors.push('engine/Dockerfile build stage must install build-requirements.txt with pip install');
+	}
+	if (seenStages.has('build') && buildWheelCount === 0) {
+		errors.push('engine/Dockerfile build stage must build /wheels with pip wheel');
 	}
 	if (seenStages.has('runtime') && !sawRuntimeRequirementsInstall) {
 		errors.push('engine/Dockerfile runtime stage must install requirements.txt with pip install');
@@ -486,22 +611,42 @@ const RUNTIME_SERVER_COPY = 'COPY --chown=node:node --from=build /app/server.js 
 const RUNTIME_CMD = 'CMD ["node", "server.js"]';
 
 function extractContextCopySources(instruction: string): string[] {
-	if (!instruction.startsWith('COPY ')) return [];
-	const tokens = instruction.slice(5).trim().split(/\s+/).filter(Boolean);
-	const pathTokens: string[] = [];
-	for (const token of tokens) {
-		if (token.startsWith('--from=')) {
+	const copyMatch = /^COPY\s+([\s\S]+)$/i.exec(instruction.trim());
+	if (!copyMatch) return [];
+
+	let rest = copyMatch[1].trim();
+	while (rest.startsWith('--')) {
+		const flagMatch = /^(--\S+)(?:\s+([\s\S]*))?$/.exec(rest);
+		if (!flagMatch) break;
+		if (/^--from=/i.test(flagMatch[1])) {
 			return [];
 		}
-		if (token.startsWith('--')) {
-			continue;
-		}
-		pathTokens.push(token);
+		rest = (flagMatch[2] ?? '').trim();
 	}
+
+	let pathTokens: string[];
+	if (rest.startsWith('[')) {
+		try {
+			const parsed = JSON.parse(rest);
+			if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) {
+				return [];
+			}
+			pathTokens = parsed;
+		} catch {
+			return [];
+		}
+	} else {
+		pathTokens = rest.split(/\s+/).filter(Boolean);
+	}
+
 	if (pathTokens.length < 2) return [];
 	return pathTokens
 		.slice(0, -1)
-		.map((source) => source.replace(/^\.\//, '').replace(/\/+$/, ''));
+		.map((source) => source.replace(/^(?:\.\/)+/, '').replace(/\/+$/, ''));
+}
+
+function isRootContextCopyInstruction(instruction: string): boolean {
+	return extractContextCopySources(instruction).some((source) => source === '.' || source === '');
 }
 
 function copyInstructionIncludesInput(instruction: string, requiredInput: string): boolean {
@@ -510,6 +655,7 @@ function copyInstructionIncludesInput(instruction: string, requiredInput: string
 
 function validateWebDockerConfig(dockerignoreRules: string[], dockerfileLines: string[]): string[] {
 	const errors: string[] = [];
+	const joinedLines = joinContinuedLines(dockerfileLines);
 
 	for (const rule of REQUIRED_DOCKERIGNORE_RULES) {
 		if (!dockerignoreRules.includes(rule)) {
@@ -529,16 +675,24 @@ function validateWebDockerConfig(dockerignoreRules: string[], dockerfileLines: s
 		}
 	}
 
-	const stagePlatforms = parseStagePlatforms(dockerfileLines);
-	const buildStage = parseStageInstructions(dockerfileLines, 'build');
+	const stageHeaders = parseStageHeaders(joinedLines);
+	validateStageImagePinsAndParity(
+		'Dockerfile',
+		stageHeaders,
+		{ first: 'build', second: 'runtime', expectedRepo: 'node:24-bookworm-slim' },
+		errors,
+	);
+
+	const stagePlatforms = parseStagePlatforms(joinedLines);
+	const buildStage = parseStageInstructions(joinedLines, 'build');
 	if (buildStage.length === 0) {
 		errors.push('Dockerfile missing build stage');
 	} else {
 		if (stagePlatforms.get('build') !== '$BUILDPLATFORM') {
 			errors.push('Dockerfile build stage must set --platform=$BUILDPLATFORM');
 		}
-		if (buildStage.includes('COPY . .')) {
-			errors.push('build stage must not use COPY . .');
+		if (buildStage.some(isRootContextCopyInstruction)) {
+			errors.push('build stage must not copy the root build context');
 		}
 
 		const manifestCopyIndex = buildStage.findIndex(
@@ -569,12 +723,15 @@ function validateWebDockerConfig(dockerignoreRules: string[], dockerfileLines: s
 		}
 	}
 
-	const runtimeStage = parseStageInstructions(dockerfileLines, 'runtime');
+	const runtimeStage = parseStageInstructions(joinedLines, 'runtime');
 	if (runtimeStage.length === 0) {
 		errors.push('Dockerfile missing runtime stage');
 	} else {
 		if (stagePlatforms.get('runtime') !== null) {
 			errors.push('Dockerfile runtime stage must omit --platform');
+		}
+		if (runtimeStage.some(isRootContextCopyInstruction)) {
+			errors.push('runtime stage must not copy the root build context');
 		}
 		const manifestCopyIndex = runtimeStage.findIndex(
 			(line) =>
@@ -654,7 +811,7 @@ describe('root Docker web build configuration', () => {
 		const buildStage = parseStageInstructions(dockerfileLines, 'build');
 		expect(buildStage.length).toBeGreaterThan(0);
 
-		expect(buildStage).not.toContain('COPY . .');
+		expect(buildStage.some(isRootContextCopyInstruction)).toBe(false);
 
 		const manifestCopyIndex = buildStage.findIndex(
 			(line) =>
@@ -890,6 +1047,79 @@ describe('root Docker web build configuration', () => {
 			'Dockerfile runtime stage must omit --platform',
 		);
 	});
+
+	it('enforces @sha256: image pins, stage digest parity, and rejects root-context COPY variants', () => {
+		expect(validateWebDockerConfig(dockerignoreRules, dockerfileLines)).toEqual([]);
+
+		const unpinnedBuild = dockerfileLines.map((line) =>
+			/\bAS\s+build$/i.test(line) ? line.replace(/@sha256:[0-9a-f]{64}/, '') : line,
+		);
+		expect(validateWebDockerConfig(dockerignoreRules, unpinnedBuild)).toContain(
+			'Dockerfile build stage base image must be pinned with a 64-character lowercase @sha256: digest',
+		);
+
+		const truncatedRuntimeDigest = dockerfileLines.map((line) =>
+			/\bAS\s+runtime$/i.test(line) ? line.replace(/@sha256:[0-9a-f]{64}/, '@sha256:deadbeef') : line,
+		);
+		expect(validateWebDockerConfig(dockerignoreRules, truncatedRuntimeDigest)).toContain(
+			'Dockerfile runtime stage base image must be pinned with a 64-character lowercase @sha256: digest',
+		);
+
+		const uppercaseDigest = dockerfileLines.map((line) =>
+			/\bAS\s+runtime$/i.test(line)
+				? line.replace(/@sha256:[0-9a-f]{64}/, `@sha256:${'A'.repeat(64)}`)
+				: line,
+		);
+		expect(validateWebDockerConfig(dockerignoreRules, uppercaseDigest)).toContain(
+			'Dockerfile runtime stage base image must be pinned with a 64-character lowercase @sha256: digest',
+		);
+
+		const mismatchedRuntimeDigest = dockerfileLines.map((line) =>
+			/\bAS\s+runtime$/i.test(line)
+				? line.replace(/@sha256:[0-9a-f]{64}/, `@sha256:${'0'.repeat(64)}`)
+				: line,
+		);
+		expect(validateWebDockerConfig(dockerignoreRules, mismatchedRuntimeDigest)).toContain(
+			'Dockerfile build and runtime stages must share the same node:24-bookworm-slim @sha256: digest',
+		);
+
+		const withInternalStageRef = [...dockerfileLines, 'FROM build AS verify', 'RUN true'];
+		expect(validateWebDockerConfig(dockerignoreRules, withInternalStageRef)).toEqual([]);
+
+		for (const rootCopyVariant of [
+			'COPY . .',
+			'COPY . ./',
+			'COPY ./ .',
+			'COPY --chown=node:node . .',
+			'copy --chown=node:node ./ /app',
+			'COPY [".", "."]',
+			'COPY --chown=node:node ["./", "/app"]',
+		]) {
+			const withBuildRootCopy = (() => {
+				const mutated = dockerfileLines.slice();
+				const buildRunIdx = mutated.indexOf('RUN npm run check && npm run build');
+				mutated.splice(buildRunIdx, 0, rootCopyVariant);
+				return mutated;
+			})();
+			expect(
+				validateWebDockerConfig(dockerignoreRules, withBuildRootCopy),
+				`expected build root-copy rejection for ${rootCopyVariant}`,
+			).toContain('build stage must not copy the root build context');
+		}
+
+		const withRuntimeRootCopy = (() => {
+			const mutated = dockerfileLines.slice();
+			const userIdx = mutated.indexOf('USER node');
+			mutated.splice(userIdx, 0, 'COPY --chown=node:node . ./');
+			return mutated;
+		})();
+		expect(validateWebDockerConfig(dockerignoreRules, withRuntimeRootCopy)).toContain(
+			'runtime stage must not copy the root build context',
+		);
+
+		expect(isRootContextCopyInstruction('COPY --from=build . .')).toBe(false);
+		expect(isRootContextCopyInstruction('COPY --from=build [".", "."]')).toBe(false);
+	});
 });
 
 describe('engine Docker build configuration (./engine)', () => {
@@ -1011,7 +1241,7 @@ describe('engine Docker build configuration (./engine)', () => {
 	it('exports locked hashes in the export stage without COPY . .', () => {
 		const exportStage = parseStageInstructions(engineDockerfileLines, 'export');
 		expect(exportStage.length).toBeGreaterThan(0);
-		expect(exportStage).not.toContain('COPY . .');
+		expect(exportStage.some(isRootContextCopyInstruction)).toBe(false);
 
 		const manifestCopyIndex = exportStage.findIndex(
 			(line) =>
@@ -1028,7 +1258,7 @@ describe('engine Docker build configuration (./engine)', () => {
 	it('copies build-requirements.txt before pyproject.toml and afterword_engine in the build stage', () => {
 		const buildStage = parseStageInstructions(engineDockerfileLines, 'build');
 		expect(buildStage.length).toBeGreaterThan(0);
-		expect(buildStage).not.toContain('COPY . .');
+		expect(buildStage.some(isRootContextCopyInstruction)).toBe(false);
 
 		const buildRequirementsCopyIndex = buildStage.findIndex(
 			(line) =>
@@ -1054,7 +1284,7 @@ describe('engine Docker build configuration (./engine)', () => {
 			'runtime',
 		);
 		expect(runtimeStage.length).toBeGreaterThan(0);
-		expect(runtimeStage).not.toContain('COPY . .');
+		expect(runtimeStage.some(isRootContextCopyInstruction)).toBe(false);
 
 		const envLine = runtimeStage.find((line) => line.startsWith('ENV '));
 		expect(envLine).toBeDefined();
@@ -1208,6 +1438,95 @@ describe('engine Docker build configuration (./engine)', () => {
 		expect(exportStageErrors).toContain(
 			'engine/Dockerfile export stage pip install must pass --only-binary=:all:',
 		);
+	});
+
+	it('enforces @sha256: pins, stage digest parity, offline pip wheel flags, and rejects root-context COPY variants', () => {
+		expect(validateEngineDockerConfig(engineDockerfileLines)).toEqual([]);
+
+		const unpinnedExport = engineDockerfileLines.map((line) =>
+			/\bAS\s+export$/i.test(line) ? line.replace(/@sha256:[0-9a-f]{64}/, '') : line,
+		);
+		expect(validateEngineDockerConfig(unpinnedExport)).toContain(
+			'engine/Dockerfile export stage base image must be pinned with a 64-character lowercase @sha256: digest',
+		);
+
+		const unpinnedBuild = engineDockerfileLines.map((line) =>
+			/\bAS\s+build$/i.test(line) ? line.replace(/@sha256:[0-9a-f]{64}/, '') : line,
+		);
+		expect(validateEngineDockerConfig(unpinnedBuild)).toContain(
+			'engine/Dockerfile build stage base image must be pinned with a 64-character lowercase @sha256: digest',
+		);
+
+		const mismatchedPythonDigest = engineDockerfileLines.map((line) =>
+			/\bAS\s+runtime$/i.test(line)
+				? line.replace(/@sha256:[0-9a-f]{64}/, `@sha256:${'0'.repeat(64)}`)
+				: line,
+		);
+		expect(validateEngineDockerConfig(mismatchedPythonDigest)).toContain(
+			'engine/Dockerfile build and runtime stages must share the same python:3.12-slim @sha256: digest',
+		);
+
+		const withInternalStageRef = [...engineDockerfileLines, 'FROM build AS verify', 'RUN true'];
+		expect(validateEngineDockerConfig(withInternalStageRef)).toEqual([]);
+
+		for (const requiredFlag of [
+			'--no-cache-dir',
+			'--no-deps',
+			'--no-build-isolation',
+			'--no-index',
+		]) {
+			const withoutFlag = engineDockerfileLines.map((line) =>
+				line.includes('pip wheel') ? line.replace(new RegExp(`\\s+${requiredFlag}`), '') : line,
+			);
+			expect(validateEngineDockerConfig(withoutFlag)).toContain(
+				`engine/Dockerfile build stage pip wheel for /wheels must pass ${requiredFlag}`,
+			);
+		}
+
+		const withoutPipWheel = engineDockerfileLines.filter((line) => !line.includes('pip wheel'));
+		expect(validateEngineDockerConfig(withoutPipWheel)).toContain(
+			'engine/Dockerfile build stage must build /wheels with pip wheel',
+		);
+
+		const wrongWheelDir = engineDockerfileLines.map((line) =>
+			line.includes('pip wheel') ? line.replace('--wheel-dir /wheels', '--wheel-dir /tmp/wheels') : line,
+		);
+		const wrongWheelDirErrors = validateEngineDockerConfig(wrongWheelDir);
+		expect(wrongWheelDirErrors).toContain(
+			'engine/Dockerfile build stage must build /wheels with pip wheel',
+		);
+		expect(
+			wrongWheelDirErrors.some((err) =>
+				err.startsWith('engine/Dockerfile build stage contains unexpected pip wheel command:'),
+			),
+		).toBe(true);
+
+		const unexpectedRuntimePipWheel = [
+			...engineDockerfileLines,
+			'RUN pip3 wheel --no-cache-dir --no-deps --no-build-isolation --no-index --wheel-dir /wheels .',
+		];
+		expect(
+			validateEngineDockerConfig(unexpectedRuntimePipWheel).some((err) =>
+				err.startsWith('engine/Dockerfile runtime stage contains unexpected pip wheel command:'),
+			),
+		).toBe(true);
+
+		for (const rootCopyVariant of [
+			'COPY . ./',
+			'COPY --chown=afterword:afterword . .',
+			'COPY [".", "."]',
+		]) {
+			const withBuildRootCopy = (() => {
+				const mutated = engineDockerfileLines.slice();
+				const wheelIdx = mutated.findIndex((line) => line.includes('pip wheel'));
+				mutated.splice(wheelIdx, 0, rootCopyVariant);
+				return mutated;
+			})();
+			expect(
+				validateEngineDockerConfig(withBuildRootCopy),
+				`expected engine build root-copy rejection for ${rootCopyVariant}`,
+			).toContain('engine/Dockerfile build stage must not copy the root build context');
+		}
 	});
 
 	it('targets $BUILDPLATFORM in export and build stages while omitting --platform in runtime', () => {

@@ -18,6 +18,38 @@ WEB_DOCKERFILE_PATH = REPO_ROOT / "Dockerfile"
 ENGINE_DOCKERFILE_PATH = REPO_ROOT / "engine" / "Dockerfile"
 
 
+_COMPOSE_IMAGE_PIN_RE = re.compile(
+    r"^(?P<repo>(?:[a-z0-9.-]+(?::\d+)?/)?[a-z0-9._/-]+):"
+    r"(?P<tag>[A-Za-z0-9][A-Za-z0-9._-]*)@sha256:(?P<digest>[0-9a-f]{64})$"
+)
+
+
+def _validate_compose_image_pins(compose: dict) -> list[str]:
+    errors: list[str] = []
+    services = compose.get("services")
+    if not isinstance(services, dict):
+        return ["Compose config must define a services mapping"]
+
+    for service_name, service_config in services.items():
+        if not isinstance(service_config, dict) or "image" not in service_config:
+            continue
+        image = service_config["image"]
+        if not isinstance(image, str) or not image.strip():
+            errors.append(f"services.{service_name}.image must be a non-empty string")
+            continue
+        match = _COMPOSE_IMAGE_PIN_RE.fullmatch(image)
+        if match is None:
+            errors.append(
+                f"services.{service_name}.image must pin a version tag and 64-character lowercase @sha256: digest, got: {image!r}"
+            )
+            continue
+        if match.group("tag").lower() == "latest":
+            errors.append(
+                f"services.{service_name}.image must not use the mutable :latest tag, got: {image!r}"
+            )
+    return errors
+
+
 def _load_yaml(path: Path) -> dict:
     loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert isinstance(loaded, dict)
@@ -345,3 +377,59 @@ def test_compose_and_dotenv_wire_oidc_allowed_hosts(monkeypatch):
     assert Settings().oidc_allowed_hosts == ""
     monkeypatch.setenv("AFTERWORD_OIDC_ALLOWED_HOSTS", "keycloak, authelia")
     assert Settings().oidc_allowed_hosts == "keycloak, authelia"
+
+
+def test_compose_pins_service_images_with_version_tags_and_digests():
+    compose = _load_yaml(COMPOSE_PATH)
+    assert "image" in compose["services"]["ollama"]
+    assert _validate_compose_image_pins(compose) == []
+
+    compose_gpu = _load_yaml(COMPOSE_GPU_PATH)
+    assert _validate_compose_image_pins(compose_gpu) == []
+
+
+@pytest.mark.parametrize(
+    ("bad_image", "expected_fragment"),
+    [
+        (
+            "ollama/ollama@sha256:" + "a" * 64,
+            "must pin a version tag and 64-character lowercase @sha256: digest",
+        ),
+        (
+            "ollama/ollama:0.40.19",
+            "must pin a version tag and 64-character lowercase @sha256: digest",
+        ),
+        (
+            "ollama/ollama:latest@sha256:" + "a" * 64,
+            "must not use the mutable :latest tag",
+        ),
+        (
+            "ollama/ollama:latest",
+            "must pin a version tag and 64-character lowercase @sha256: digest",
+        ),
+        (
+            "ollama/ollama:0.40.19@sha256:7e8c7ba3",
+            "must pin a version tag and 64-character lowercase @sha256: digest",
+        ),
+        (
+            "ollama/ollama:0.40.19@sha256:" + "A" * 64,
+            "must pin a version tag and 64-character lowercase @sha256: digest",
+        ),
+    ],
+    ids=[
+        "untagged-with-digest",
+        "unpinned-no-digest",
+        "latest-with-digest",
+        "latest-without-digest",
+        "truncated-digest",
+        "uppercase-digest",
+    ],
+)
+def test_validate_compose_image_pins_rejects_unpinned_or_malformed_images(
+    bad_image: str, expected_fragment: str
+):
+    errors = _validate_compose_image_pins({"services": {"ollama": {"image": bad_image}}})
+    assert len(errors) == 1
+    assert "services.ollama.image" in errors[0]
+    assert expected_fragment in errors[0]
+
