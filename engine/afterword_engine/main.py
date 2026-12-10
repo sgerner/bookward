@@ -472,19 +472,40 @@ class CandidateAuditIn(BaseModel):
     limit: int | None = Field(default=None, ge=1, le=500)
 
 
+NON_WEB_SCANNABLE_SOURCE_KINDS = frozenset({"builtin", "association", "pasted"})
+
+
+def _is_web_scannable_source(source) -> bool:
+    if not source:
+        return False
+    kind = str(source["kind"] or "").strip().lower()
+    return bool(kind) and kind not in NON_WEB_SCANNABLE_SOURCE_KINDS
+
+
+def _source_needs_pasted_recovery(source) -> bool:
+    if not source or str(source["kind"] or "").strip().lower() != "pasted":
+        return False
+    last_status = str(source["last_status"] or "")
+    return last_status.startswith("deferred:") or last_status.startswith("error:")
+
+
 def _profile_needs_initial_sync() -> bool:
     if source_sync_interval_hours() <= 0:
         return False
     with connect() as con:
+        source_rows = con.execute(
+            "SELECT kind, enabled, last_scanned_at, last_attempted_at FROM sources"
+        ).fetchall()
+        scannable_sources = [s for s in source_rows if _is_web_scannable_source(s)]
+        if any(
+            s["last_scanned_at"] is not None or s["last_attempted_at"] is not None
+            for s in scannable_sources
+        ):
+            return False
         already_initialized = con.execute(
             """
             SELECT
-                EXISTS(
-                    SELECT 1 FROM sources
-                    WHERE kind NOT IN ('builtin', 'association')
-                      AND (last_scanned_at IS NOT NULL OR last_attempted_at IS NOT NULL)
-                )
-                OR EXISTS(SELECT 1 FROM candidates)
+                EXISTS(SELECT 1 FROM candidates)
                 OR EXISTS(
                     SELECT 1 FROM jobs
                     WHERE (kind IN ('sync', 'sync_due') OR kind LIKE 'source:%')
@@ -494,15 +515,7 @@ def _profile_needs_initial_sync() -> bool:
         ).fetchone()[0]
         if already_initialized:
             return False
-        has_enabled_source = con.execute(
-            """
-            SELECT EXISTS(
-                SELECT 1 FROM sources
-                WHERE enabled = 1 AND kind NOT IN ('builtin', 'association')
-            )
-            """
-        ).fetchone()[0]
-        return bool(has_enabled_source)
+        return any(bool(s["enabled"]) for s in scannable_sources)
 
 
 def _ensure_profile_database(profile_id: str, *, queue_initial_sync: bool = True):
@@ -1301,9 +1314,12 @@ def _reconcile_post_audit_sources() -> list[dict[str, Any]]:
     changed_sources: list[dict[str, Any]] = []
     with transaction() as con:
         target_sources = con.execute(
-            "SELECT * FROM sources WHERE kind IN ('web', 'pasted') "
+            "SELECT * FROM sources WHERE "
+            "(kind IN ('web', 'pasted') "
             "AND (last_status LIKE 'ok:%' OR last_status IN ('unverified:0','filtered:0') "
-            "OR last_status LIKE 'deferred:%') ORDER BY id ASC"
+            "OR last_status LIKE 'deferred:%')) "
+            "OR (kind = 'pasted' AND last_status LIKE 'error:%') "
+            "ORDER BY id ASC"
         ).fetchall()
         if not target_sources:
             return []
@@ -1367,7 +1383,11 @@ def _reconcile_post_audit_sources() -> list[dict[str, Any]]:
                 elif current_status == "filtered:0":
                     if eligible_count > 0 and not zero_match_attempt_after_scan:
                         next_status = f"ok:{eligible_count}"
-                elif current_status == "unverified:0" or current_status.startswith("deferred:"):
+                elif (
+                    current_status == "unverified:0"
+                    or current_status.startswith("deferred:")
+                    or (entry["kind"] == "pasted" and current_status.startswith("error:"))
+                ):
                     if eligible_count > 0:
                         next_status = f"ok:{eligible_count}"
             elif total_count > 0 and pending_count == 0:
@@ -1961,6 +1981,8 @@ async def handle_job(kind: str):
             raise ValueError("Source not found")
         if source["kind"] == "association":
             return {"skipped": "managed_by_association_provider", "source_id": source_id}
+        if source["kind"] == "pasted":
+            return {"skipped": "pasted_source_not_scannable", "source_id": source_id}
         if not source["enabled"]:
             return {"skipped": "disabled", "source_id": source_id}
         if source["lifecycle"] == "one_time" and _one_time_source_completed(source):
@@ -2041,7 +2063,7 @@ async def handle_job(kind: str):
                 needs_rescan
                 and current
                 and current["enabled"]
-                and current["kind"] not in {"builtin", "association"}
+                and _is_web_scannable_source(current)
             ):
                 enqueue_followup_job(kind)
 
@@ -2059,7 +2081,7 @@ async def handle_job(kind: str):
                             "UPDATE sources SET last_scanned_at=NULL, last_attempted_at=NULL WHERE id=?",
                             (source_id,),
                         )
-                if current["enabled"] and current["kind"] not in {"builtin", "association"}:
+                if current["enabled"] and _is_web_scannable_source(current):
                     return enqueue_followup_job(kind)
             return None
 
@@ -12847,6 +12869,7 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int
         )
     reset_attempt = int(
         became_enabled
+        and _is_web_scannable_source(source)
         and source["lifecycle"] == "one_time"
         and not _one_time_source_completed(source)
     )
@@ -12874,10 +12897,15 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int
 def _source_toggle_job_id(
     source_id: int, source, became_enabled: bool, purged_demo: int
 ) -> str | None:
-    if became_enabled and source["kind"] not in {"builtin", "association"}:
+    if became_enabled and _is_web_scannable_source(source):
         if _completed_one_time_snapshot(source):
             return enqueue_followup_job("score")
         return enqueue_followup_job(f"source:{source_id}")
+    if became_enabled and source["kind"] == "pasted":
+        if _source_needs_pasted_recovery(source):
+            _reset_source_outage_quarantines(source_id)
+            enqueue_followup_job("candidate_quality")
+        return enqueue_followup_job("score")
     if _is_builtin_demo_source(source) and (purged_demo > 0 or became_enabled):
         return enqueue_followup_job("score")
     return None
@@ -12978,7 +13006,8 @@ def bulk_toggle_sources(payload: SourceBulkToggleIn):
                 for source in changed_sources:
                     sid = int(source["id"])
                     reset_attempt = int(
-                        source["lifecycle"] == "one_time"
+                        _is_web_scannable_source(source)
+                        and source["lifecycle"] == "one_time"
                         and not _one_time_source_completed(source)
                     )
                     con.execute(
@@ -13000,9 +13029,18 @@ def bulk_toggle_sources(payload: SourceBulkToggleIn):
         needs_scan_ids = [
             int(source["id"])
             for source in changed_sources
-            if source["kind"] not in {"builtin", "association"}
+            if _is_web_scannable_source(source)
             and not _completed_one_time_snapshot(source)
         ]
+        pasted_recovery_ids = [
+            int(source["id"])
+            for source in changed_sources
+            if _source_needs_pasted_recovery(source)
+        ]
+        if pasted_recovery_ids:
+            for sid in pasted_recovery_ids:
+                _reset_source_outage_quarantines(sid)
+            enqueue_followup_job("candidate_quality")
         if needs_scan_ids:
             for sid in needs_scan_ids:
                 _bump_source_scan_generation(sid)
@@ -13042,12 +13080,17 @@ def toggle_source(source_id:int):
         updated_source = con.execute(
             "SELECT * FROM sources WHERE id=?", (source_id,)
         ).fetchone()
-    if became_enabled and source["kind"] not in {"builtin", "association"}:
+    if became_enabled and _is_web_scannable_source(source):
         if _completed_one_time_snapshot(source):
             job_id = enqueue_followup_job("score")
         else:
             _bump_source_scan_generation(source_id)
             job_id = enqueue_followup_job(f"source:{source_id}")
+    elif became_enabled and source["kind"] == "pasted":
+        if _source_needs_pasted_recovery(source):
+            _reset_source_outage_quarantines(source_id)
+            enqueue_followup_job("candidate_quality")
+        job_id = enqueue_followup_job("score")
     elif _is_builtin_demo_source(source) and (purged_demo > 0 or became_enabled):
         job_id = enqueue_followup_job("score")
     else:

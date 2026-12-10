@@ -1,3 +1,6 @@
+import asyncio
+import json
+
 from fastapi.testclient import TestClient
 
 from afterword_engine.config import settings
@@ -15,7 +18,14 @@ from afterword_engine.ingestion import (
     parse_pasted_book_list,
     parse_pasted_book_list_detailed,
 )
-from afterword_engine.main import _reconcile_post_audit_sources, app
+from afterword_engine.main import (
+    _is_web_scannable_source,
+    _profile_needs_initial_sync,
+    _reconcile_post_audit_sources,
+    _source_toggle_job_id,
+    app,
+    handle_job,
+)
 from auth_helpers import authenticated_headers
 
 
@@ -668,3 +678,416 @@ def test_append_rename_and_filter_pasted_source(tmp_path, monkeypatch):
         piranesi = row("SELECT status FROM candidates WHERE title='Piranesi'")
         assert piranesi is not None
         assert piranesi["status"] == "hidden"
+
+
+def test_is_web_scannable_source_and_profile_initial_sync_exclude_pasted(tmp_path, monkeypatch):
+    assert _is_web_scannable_source({"kind": "web"}) is True
+    assert _is_web_scannable_source({"kind": "pasted"}) is False
+    assert _is_web_scannable_source({"kind": "builtin"}) is False
+    assert _is_web_scannable_source({"kind": "association"}) is False
+    assert _is_web_scannable_source({"kind": ""}) is False
+    assert _is_web_scannable_source(None) is False
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    monkeypatch.setattr(settings, "source_sync_interval_hours", 12)
+    initialize(seed_demo=False)
+    with transaction() as con:
+        con.execute("DELETE FROM sources")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM jobs")
+        con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle) VALUES(?,?,?,?,?,?)",
+            ("Pasted Only", "pasted://only-one", "pasted", 1, 1.0, "one_time"),
+        )
+    assert _profile_needs_initial_sync() is False
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle) VALUES(?,?,?,?,?,?)",
+            ("Web Feed", "https://books.example/feed.xml", "web", 1, 1.0, "permanent"),
+        )
+    assert _profile_needs_initial_sync() is True
+
+
+def test_single_toggle_paused_pasted_source_recovers_without_web_scan(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+    attempt_ts = "2026-04-10T12:00:00+00:00"
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        resp = client.post(
+            "/api/sources/paste",
+            json={
+                "name": "Deferred Pasted List",
+                "text": "1. James — Percival Everett\n2. Piranesi (Susanna Clarke)\n",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        source_id = resp.json()["id"]
+
+        cand_ids = [
+            int(item["id"])
+            for item in rows("SELECT id FROM candidates WHERE source_id=? ORDER BY id", (source_id,))
+        ]
+        assert len(cand_ids) == 2
+
+        with transaction() as con:
+            con.execute("DELETE FROM jobs")
+            con.execute(
+                "UPDATE sources SET enabled=0, last_status='deferred:3', last_attempted_at=? WHERE id=?",
+                (attempt_ts, source_id),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='quarantine', "
+                "flags_json='[\"catalog_provider_unavailable\"]' WHERE candidate_id=?",
+                (cand_ids[0],),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', flags_json='[]' "
+                "WHERE candidate_id=?",
+                (cand_ids[1],),
+            )
+
+        toggle_resp = client.put(f"/api/sources/{source_id}/toggle")
+        assert toggle_resp.status_code == 200, toggle_resp.text
+        payload = toggle_resp.json()
+        assert payload["enabled"] == 1
+        assert payload["job_id"] is not None
+        assert payload["source"]["last_attempted_at"] == attempt_ts
+        assert payload["source"]["last_status"] == "deferred:3"
+
+        returned_job = row("SELECT kind FROM jobs WHERE id=?", (payload["job_id"],))
+        assert returned_job is not None and returned_job["kind"] == "score"
+
+        queued_kinds = {j["kind"] for j in rows("SELECT kind FROM jobs")}
+        assert queued_kinds == {"score", "candidate_quality"}
+        assert f"source:{source_id}" not in queued_kinds
+
+        reset_quality = row(
+            "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
+            (cand_ids[0],),
+        )
+        assert reset_quality is not None and reset_quality["quality_status"] == "pending"
+
+        # Error-state pasted source also triggers outage quarantine reset + candidate_quality + score.
+        with transaction() as con:
+            con.execute("DELETE FROM jobs")
+            con.execute(
+                "UPDATE sources SET enabled=0, last_status='error:Sources must use HTTPS', "
+                "last_attempted_at=? WHERE id=?",
+                (attempt_ts, source_id),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='quarantine', "
+                "flags_json='[\"catalog_provider_unavailable\"]' WHERE candidate_id=?",
+                (cand_ids[0],),
+            )
+
+        err_toggle_resp = client.put(f"/api/sources/{source_id}/toggle")
+        assert err_toggle_resp.status_code == 200, err_toggle_resp.text
+        err_payload = err_toggle_resp.json()
+        assert err_payload["enabled"] == 1
+        assert err_payload["source"]["last_attempted_at"] == attempt_ts
+        err_returned_job = row("SELECT kind FROM jobs WHERE id=?", (err_payload["job_id"],))
+        assert err_returned_job is not None and err_returned_job["kind"] == "score"
+        assert {j["kind"] for j in rows("SELECT kind FROM jobs")} == {"score", "candidate_quality"}
+        assert (
+            row(
+                "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
+                (cand_ids[0],),
+            )["quality_status"]
+            == "pending"
+        )
+
+        # Healthy ok:2 pasted source queues only score (no candidate_quality or source:{id}).
+        with transaction() as con:
+            con.execute("DELETE FROM jobs")
+            con.execute(
+                "UPDATE sources SET enabled=0, last_status='ok:2', last_attempted_at=? WHERE id=?",
+                (attempt_ts, source_id),
+            )
+        ok_toggle_resp = client.put(f"/api/sources/{source_id}/toggle")
+        assert ok_toggle_resp.status_code == 200, ok_toggle_resp.text
+        assert {j["kind"] for j in rows("SELECT kind FROM jobs")} == {"score"}
+
+        # Verify _source_toggle_job_id helper directly for a deferred pasted source.
+        with transaction() as con:
+            con.execute("DELETE FROM jobs")
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='quarantine', "
+                "flags_json='[\"catalog_provider_unavailable\"]' WHERE candidate_id=?",
+                (cand_ids[0],),
+            )
+        helper_job_id = _source_toggle_job_id(
+            source_id,
+            {
+                "id": source_id,
+                "url": "pasted://helper",
+                "kind": "pasted",
+                "lifecycle": "one_time",
+                "last_status": "deferred:1",
+                "last_scanned_at": None,
+                "last_attempted_at": attempt_ts,
+            },
+            became_enabled=True,
+            purged_demo=0,
+        )
+        assert helper_job_id is not None
+        assert row("SELECT kind FROM jobs WHERE id=?", (helper_job_id,))["kind"] == "score"
+        assert {j["kind"] for j in rows("SELECT kind FROM jobs")} == {"score", "candidate_quality"}
+        assert (
+            row(
+                "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
+                (cand_ids[0],),
+            )["quality_status"]
+            == "pending"
+        )
+
+
+def test_bulk_toggle_paused_pasted_source_queues_score_and_only_syncs_for_web(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+    attempt_ts = "2026-04-10T14:30:00+00:00"
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        resp = client.post(
+            "/api/sources/paste",
+            json={
+                "name": "Bulk Deferred Pasted",
+                "text": "1. Kindred (Octavia E. Butler)\n",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        pasted_id = resp.json()["id"]
+        cand = row("SELECT id FROM candidates WHERE source_id=?", (pasted_id,))
+        assert cand is not None
+
+        with transaction() as con:
+            con.execute("DELETE FROM jobs")
+            con.execute(
+                "UPDATE sources SET enabled=0, last_status='deferred:3', last_attempted_at=? WHERE id=?",
+                (attempt_ts, pasted_id),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='quarantine', "
+                "flags_json='[\"catalog_provider_unavailable\"]' WHERE candidate_id=?",
+                (cand["id"],),
+            )
+            web_id = con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,is_default,weight,lifecycle,last_attempted_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "Paused Web Feed",
+                    "https://books.example/paused-list",
+                    "web",
+                    0,
+                    0,
+                    1.0,
+                    "one_time",
+                    attempt_ts,
+                ),
+            ).lastrowid
+
+        # Bulk-enabling only the deferred pasted source must queue score + candidate_quality, never sync.
+        only_pasted_resp = client.put(
+            "/api/sources/bulk-toggle",
+            json={"source_ids": [pasted_id], "enabled": True},
+        )
+        assert only_pasted_resp.status_code == 200, only_pasted_resp.text
+        only_pasted = only_pasted_resp.json()
+        assert only_pasted["updated_ids"] == [pasted_id]
+        assert only_pasted["sources"][0]["last_attempted_at"] == attempt_ts
+        returned_job = row("SELECT kind FROM jobs WHERE id=?", (only_pasted["job_id"],))
+        assert returned_job is not None and returned_job["kind"] == "score"
+        queued_kinds = {j["kind"] for j in rows("SELECT kind FROM jobs")}
+        assert queued_kinds == {"score", "candidate_quality"}
+        assert "sync" not in queued_kinds
+        assert (
+            row(
+                "SELECT quality_status FROM candidate_quality WHERE candidate_id=?",
+                (cand["id"],),
+            )["quality_status"]
+            == "pending"
+        )
+
+        # Pause pasted again and bulk-enable together with an unscanned web source: must queue sync + candidate_quality.
+        with transaction() as con:
+            con.execute("DELETE FROM jobs")
+            con.execute(
+                "UPDATE sources SET enabled=0, last_status='deferred:3', last_attempted_at=? WHERE id=?",
+                (attempt_ts, pasted_id),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='quarantine', "
+                "flags_json='[\"catalog_provider_unavailable\"]' WHERE candidate_id=?",
+                (cand["id"],),
+            )
+
+        mixed_resp = client.put(
+            "/api/sources/bulk-toggle",
+            json={"source_ids": [pasted_id, web_id], "enabled": True},
+        )
+        assert mixed_resp.status_code == 200, mixed_resp.text
+        mixed = mixed_resp.json()
+        assert set(mixed["updated_ids"]) == {pasted_id, web_id}
+        mixed_job = row("SELECT kind FROM jobs WHERE id=?", (mixed["job_id"],))
+        assert mixed_job is not None and mixed_job["kind"] == "sync"
+        assert {j["kind"] for j in rows("SELECT kind FROM jobs")} == {"sync", "candidate_quality"}
+        assert (
+            row("SELECT last_attempted_at FROM sources WHERE id=?", (pasted_id,))[
+                "last_attempted_at"
+            ]
+            == attempt_ts
+        )
+        assert (
+            row("SELECT last_attempted_at FROM sources WHERE id=?", (web_id,))["last_attempted_at"]
+            is None
+        )
+
+
+def test_handle_job_source_skips_pasted_without_scanning_or_mutating_status(
+    tmp_path, monkeypatch
+):
+    from afterword_engine import main as main_module
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        pasted_id = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle,last_status) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("Direct Job Pasted", "pasted://direct-job", "pasted", 1, 1.0, "one_time", "deferred:2"),
+        ).lastrowid
+
+    async def fail_if_called(_source):
+        raise AssertionError("scan_source must not be called for pasted sources")
+
+    monkeypatch.setattr(main_module, "scan_source", fail_if_called)
+
+    result = asyncio.run(handle_job(f"source:{pasted_id}"))
+    assert result == {"skipped": "pasted_source_not_scannable", "source_id": pasted_id}
+    stored = row("SELECT last_status FROM sources WHERE id=?", (pasted_id,))
+    assert stored is not None and stored["last_status"] == "deferred:2"
+
+
+def test_reconcile_post_audit_heals_pasted_error_statuses_and_preserves_web_errors(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        ok_pasted_id = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle,last_status) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (
+                "Error -> OK",
+                "pasted://heal-ok",
+                "pasted",
+                1,
+                1.0,
+                "one_time",
+                "error:Sources must use HTTPS",
+            ),
+        ).lastrowid
+        deferred_pasted_id = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle,last_status) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (
+                "Error -> Deferred",
+                "pasted://heal-deferred",
+                "pasted",
+                1,
+                1.0,
+                "one_time",
+                "error:Sources must use HTTPS",
+            ),
+        ).lastrowid
+        filtered_pasted_id = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle,filters,last_status) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                "Error -> Filtered",
+                "pasted://heal-filtered",
+                "pasted",
+                1,
+                1.0,
+                "one_time",
+                json.dumps({"include_genres": ["science fiction"]}),
+                "error:Sources must use HTTPS",
+            ),
+        ).lastrowid
+        unverified_pasted_id = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle,last_status) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (
+                "Error -> Unverified",
+                "pasted://heal-unverified",
+                "pasted",
+                1,
+                1.0,
+                "one_time",
+                "error:Sources must use HTTPS",
+            ),
+        ).lastrowid
+        web_error_id = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,weight,lifecycle,last_status) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (
+                "Web Error Kept",
+                "https://books.example/broken",
+                "web",
+                1,
+                1.0,
+                "permanent",
+                "error:HTTP 503 Service Unavailable",
+            ),
+        ).lastrowid
+
+        def _add_candidate(source_id: int, title: str, genres: str, q_status: str, flags: str):
+            cid = con.execute(
+                "INSERT INTO candidates(title,author,source_id,genres,normalized_key) "
+                "VALUES(?,?,?,?,?)",
+                (title, "Test Author", source_id, genres, f"{title.lower()}|test author"),
+            ).lastrowid
+            con.execute(
+                "UPDATE candidate_quality SET quality_status=?, flags_json=?, "
+                "metadata_checked_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
+                (q_status, flags, cid),
+            )
+
+        _add_candidate(ok_pasted_id, "Book Ok One", '["fiction"]', "accepted", "[]")
+        _add_candidate(ok_pasted_id, "Book Ok Two", '["fiction"]', "accepted", "[]")
+        _add_candidate(
+            deferred_pasted_id,
+            "Book Deferred One",
+            "[]",
+            "quarantine",
+            '["catalog_provider_unavailable"]',
+        )
+        _add_candidate(
+            deferred_pasted_id,
+            "Book Deferred Two",
+            "[]",
+            "quarantine",
+            '["catalog_provider_unavailable"]',
+        )
+        _add_candidate(filtered_pasted_id, "Book Filtered", '["romance"]', "accepted", "[]")
+        _add_candidate(unverified_pasted_id, "Book Unverified", "[]", "quarantine", '["unverified"]')
+        _add_candidate(web_error_id, "Book Web Error", '["fiction"]', "accepted", "[]")
+
+    changed = _reconcile_post_audit_sources()
+    changed_by_id = {int(s["id"]): s["last_status"] for s in changed}
+    assert changed_by_id == {
+        ok_pasted_id: "ok:2",
+        deferred_pasted_id: "deferred:2",
+        filtered_pasted_id: "filtered:0",
+        unverified_pasted_id: "unverified:0",
+    }
+    assert (
+        row("SELECT last_status FROM sources WHERE id=?", (web_error_id,))["last_status"]
+        == "error:HTTP 503 Service Unavailable"
+    )
