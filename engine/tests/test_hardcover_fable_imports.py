@@ -442,3 +442,180 @@ def test_detect_csv_source_distinguishes_hardcover_fable_and_existing_trackers()
     assert _detect_csv_source(["Title", "Author", "My Rating", "Date Read", "Exclusive Shelf", "Bookshelves"]) == "goodreads_csv"
     assert _detect_csv_source(["title", "author", "isbn", "olid", "status", "rating", "finish_date"]) == "openreads_csv"
     assert _detect_csv_source(["title", "authors", "rating", "tags", "isbn"]) == "calibre_csv"
+
+
+def test_detect_csv_source_precedence_prevents_hardcover_hijacking():
+    # Standard and minimal OpenReads headers with date_added and status
+    assert (
+        _detect_csv_source(
+            ["title", "author", "isbn", "olid", "status", "rating", "finish_date", "date_added"]
+        )
+        == "openreads_csv"
+    )
+    assert (
+        _detect_csv_source(["title", "author", "status", "finish_date", "date_added"])
+        == "openreads_csv"
+    )
+    assert (
+        _detect_csv_source(["title", "author", "olid", "status", "date_added"])
+        == "openreads_csv"
+    )
+
+    # Custom Calibre headers with structural / # columns + status + date_added (no exclusive headers)
+    assert (
+        _detect_csv_source(
+            ["title", "authors", "rating", "formats", "identifiers", "#date_read", "status", "date_added"]
+        )
+        == "calibre_csv"
+    )
+    assert (
+        _detect_csv_source(["title", "authors", "rating", "pubdate", "status", "date_added"])
+        == "calibre_csv"
+    )
+    assert (
+        _detect_csv_source(["title", "authors", "rating", "#custom_shelf", "status", "date_added"])
+        == "calibre_csv"
+    )
+
+    # Goodreads export with Date Added and an extra Status column
+    assert (
+        _detect_csv_source(
+            ["Book Id", "Title", "Author", "My Rating", "Date Read", "Date Added", "Exclusive Shelf", "Status"]
+        )
+        == "goodreads_csv"
+    )
+
+    # Minimal Hardcover exports still fall back to hardcover_csv
+    assert _detect_csv_source(["Title", "Author", "Status", "Date Added"]) == "hardcover_csv"
+    assert _detect_csv_source(["Title", "Authors", "Status", "Date Added"]) == "hardcover_csv"
+
+    # Hardcover exclusions prevent singular-author Calibre-shaped exports from falling back to hardcover_csv
+    for excluded_headers in (
+        ["Title", "Author", "Formats", "Status", "Date Added"],
+        ["Title", "Author", "Identifiers", "Status", "Date Added"],
+        ["Title", "Author", "Pubdate", "Status", "Date Added"],
+        ["Title", "Author", "#date_read", "Status", "Date Added"],
+    ):
+        with pytest.raises(ValueError, match="Hardcover, or Fable"):
+            _detect_csv_source(excluded_headers)
+
+
+def test_openreads_csv_with_date_added_preserves_reads_dates_and_all_shelves(database):
+    openreads_csv = (
+        "title,author,isbn,olid,status,rating,finish_date,date_added\n"
+        '"The Left Hand of Darkness",Ursula K. Le Guin,9780441478125,OL45804W,0,5,2025-01-15,2025-01-01\n'
+        '"Piranesi",Susanna Clarke,9781635575637,OL20990517W,0,,2025-02-10,2025-02-01\n'
+        '"Dune Messiah",Frank Herbert,9780593098233,OL893415W,1,,,2025-03-01\n'
+        '"The Dispossessed",Ursula K. Le Guin,9780061054884,OL45812W,2,,,2025-03-05\n'
+        '"Dropped OpenReads Book",Some Writer,,,3,2.5,,2025-03-10\n'
+    ).encode("utf-8")
+
+    result = import_csv(openreads_csv, include_shelves=True)
+    assert result == {
+        "imported": 2,
+        "source": "openreads_csv",
+        "shelves": {"to-read": 1, "currently-reading": 1, "did-not-finish": 1},
+    }
+
+    assert rows(
+        "SELECT title, author, rating, read_at, isbn, source FROM reads "
+        "WHERE source='openreads_csv' ORDER BY title"
+    ) == [
+        {
+            "title": "Piranesi",
+            "author": "Susanna Clarke",
+            "rating": None,
+            "read_at": "2025-02-10",
+            "isbn": "9781635575637",
+            "source": "openreads_csv",
+        },
+        {
+            "title": "The Left Hand of Darkness",
+            "author": "Ursula K. Le Guin",
+            "rating": 5.0,
+            "read_at": "2025-01-15",
+            "isbn": "9780441478125",
+            "source": "openreads_csv",
+        },
+    ]
+    assert row("SELECT COUNT(*) count FROM reads WHERE title='Dropped OpenReads Book'")["count"] == 0
+    assert rows(
+        "SELECT shelf, title, author, added_at, source FROM goodreads_shelf_items "
+        "WHERE source='openreads_csv' ORDER BY shelf, title"
+    ) == [
+        {
+            "shelf": "currently-reading",
+            "title": "Dune Messiah",
+            "author": "Frank Herbert",
+            "added_at": "2025-03-01",
+            "source": "openreads_csv",
+        },
+        {
+            "shelf": "did-not-finish",
+            "title": "Dropped OpenReads Book",
+            "author": "Some Writer",
+            "added_at": "2025-03-10",
+            "source": "openreads_csv",
+        },
+        {
+            "shelf": "to-read",
+            "title": "The Dispossessed",
+            "author": "Ursula K. Le Guin",
+            "added_at": "2025-03-05",
+            "source": "openreads_csv",
+        },
+    ]
+
+
+def test_custom_calibre_csv_with_status_and_date_added_scales_ratings_and_preserves_date_read(
+    database,
+):
+    custom_calibre_csv = (
+        "title,authors,rating,formats,identifiers,#date_read,status,date_added\n"
+        '"Hyperion",Dan Simmons,8,epub,isbn:9780553283686,2025-01-20,read,2025-01-01\n'
+        '"Solaris",Stanislaw Lem,4,epub,isbn:9780156027601,2025-02-14,read,2025-02-01\n'
+        '"A Memory Called Empire",Arkady Martine,10,epub,isbn:9781250186430,,to-read,2025-02-20\n'
+    ).encode("utf-8")
+
+    result = import_csv(custom_calibre_csv, include_shelves=True)
+    assert result == {
+        "imported": 2,
+        "source": "calibre_csv",
+        "shelves": {"to-read": 1, "currently-reading": 0, "did-not-finish": 0},
+    }
+
+    assert rows(
+        "SELECT title, author, rating, read_at, isbn, source FROM reads "
+        "WHERE source='calibre_csv' ORDER BY title"
+    ) == [
+        {
+            "title": "Hyperion",
+            "author": "Dan Simmons",
+            "rating": 4.0,
+            "read_at": "2025-01-20",
+            "isbn": "9780553283686",
+            "source": "calibre_csv",
+        },
+        {
+            "title": "Solaris",
+            "author": "Stanislaw Lem",
+            "rating": 2.0,
+            "read_at": "2025-02-14",
+            "isbn": "9780156027601",
+            "source": "calibre_csv",
+        },
+    ]
+    assert rows(
+        "SELECT shelf, title, author, isbn, added_at, source FROM goodreads_shelf_items "
+        "WHERE source='calibre_csv'"
+    ) == [
+        {
+            "shelf": "to-read",
+            "title": "A Memory Called Empire",
+            "author": "Arkady Martine",
+            "isbn": "9781250186430",
+            "added_at": "2025-02-20",
+            "source": "calibre_csv",
+        }
+    ]
+

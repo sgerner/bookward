@@ -858,3 +858,77 @@ def test_openlibrary_work_ids_persist_across_csv_imports_reconcile_variants_and_
         "openlibrary_work_id": "/works/OL45804W",
     }
     assert row("SELECT COUNT(*) count FROM read_metadata WHERE read_id=?", (left_hand_id,))["count"] == 0
+
+
+def test_openreads_calibre_and_goodreads_exports_with_status_and_date_added_avoid_hardcover_hijack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _auth_headers(tmp_path, monkeypatch, "csv-precedence-regression.db")
+
+    # 1. OpenReads export with date_added and numeric status values (0..3)
+    openreads_csv = (
+        "title,author,olid,status,rating,finish_date,date_added\n"
+        '"The Lathe of Heaven",Ursula K. Le Guin,OL59863W,0,4.5,2025-01-12,2025-01-01\n'
+        '"Unrated OpenReads",Octavia E. Butler,OL100001W,0,,2025-01-18,2025-01-05\n'
+        '"Reading OpenReads",Ann Leckie,OL100002W,1,,,2025-01-20\n'
+        '"Queued OpenReads",Becky Chambers,OL100003W,2,,,2025-01-21\n'
+        '"Abandoned OpenReads",Other Author,OL100004W,3,2.0,,2025-01-22\n'
+    ).encode("utf-8")
+    assert import_csv(openreads_csv, include_shelves=True) == {
+        "imported": 2,
+        "source": "openreads_csv",
+        "shelves": {"to-read": 1, "currently-reading": 1, "did-not-finish": 1},
+    }
+    assert row("SELECT COUNT(*) count FROM reads WHERE title='Abandoned OpenReads'")["count"] == 0
+    assert row("SELECT rating, read_at, source FROM reads WHERE title='Unrated OpenReads'") == {
+        "rating": None,
+        "read_at": "2025-01-18",
+        "source": "openreads_csv",
+    }
+
+    # 2. Custom Calibre export without CALIBRE_EXCLUSIVE_HEADERS, with status and date_added
+    calibre_csv = (
+        "title,authors,rating,formats,identifiers,#date_read,status,date_added\n"
+        '"Embassytown",China Mieville,8,epub,isbn:9780345524492,2025-02-05,read,2025-02-01\n'
+        '"Perdido Street Station",China Mieville,4,epub,isbn:9780345443021,2025-02-12,read,2025-02-02\n'
+    ).encode("utf-8")
+    assert import_csv(calibre_csv, include_shelves=True) == {
+        "imported": 2,
+        "source": "calibre_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
+    }
+    assert row("SELECT rating, read_at, source FROM reads WHERE title='Embassytown'") == {
+        "rating": 4.0,
+        "read_at": "2025-02-05",
+        "source": "calibre_csv",
+    }
+    assert row("SELECT rating, read_at, source FROM reads WHERE title='Perdido Street Station'") == {
+        "rating": 2.0,
+        "read_at": "2025-02-12",
+        "source": "calibre_csv",
+    }
+
+    # 3. Goodreads export with Date Added and an extra Status column
+    goodreads_csv = (
+        "Book Id,Title,Author,ISBN13,My Rating,Date Read,Date Added,Exclusive Shelf,Status\n"
+        '101,"Ancillary Justice",Ann Leckie,="9780316246620",5,2025/03/01,2025/02/15,read,owned\n'
+        '102,"Ancillary Sword",Ann Leckie,="9780316246651",0,,2025/03/02,to-read,wishlist\n'
+    ).encode("utf-8")
+    assert import_csv(goodreads_csv, include_shelves=True) == {
+        "imported": 1,
+        "source": "goodreads_csv",
+        "shelves": {"to-read": 1, "currently-reading": 0, "did-not-finish": 0},
+    }
+    assert row("SELECT rating, read_at, source FROM reads WHERE title='Ancillary Justice'") == {
+        "rating": 5.0,
+        "read_at": "2025/03/01",
+        "source": "goodreads_csv",
+    }
+    assert row(
+        "SELECT shelf, added_at, source FROM goodreads_shelf_items WHERE title='Ancillary Sword'"
+    ) == {
+        "shelf": "to-read",
+        "added_at": "2025/03/02",
+        "source": "goodreads_csv",
+    }
+

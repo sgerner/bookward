@@ -2300,30 +2300,42 @@ def _detect_csv_source(fieldnames) -> str:
         )
     ):
         return "fable_csv"
-    if (
-        has_author_col
-        and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
-        and (
-            (headers & HARDCOVER_IDENTIFYING_HEADERS)
-            or ("status" in headers and ("date added" in headers or "date_added" in headers))
-        )
-    ):
-        return "hardcover_csv"
     if has_author_col and (headers & OPENREADS_IDENTIFYING_HEADERS):
         return "openreads_csv"
-    if "authors" in headers and (
+    has_calibre_strong_signal = bool(
         (headers & CALIBRE_EXCLUSIVE_HEADERS)
         or (headers & {"pubdate", "identifiers", "formats"})
         or any(header.startswith("#") for header in headers)
-        or (
-            "rating" in headers
-            and "isbn" in headers
-            and headers <= ({"title", "authors", "id"} | CALIBRE_IDENTIFYING_HEADERS)
-        )
+    )
+    if "authors" in headers and has_calibre_strong_signal:
+        return "calibre_csv"
+    has_hardcover_exclusion = bool(
+        (headers & OPENREADS_IDENTIFYING_HEADERS)
+        or (headers & GOODREADS_EXCLUSIVE_HEADERS)
+        or has_calibre_strong_signal
+    )
+    if (
+        has_author_col
+        and not has_hardcover_exclusion
+        and (headers & HARDCOVER_IDENTIFYING_HEADERS)
+    ):
+        return "hardcover_csv"
+    if (
+        "authors" in headers
+        and "rating" in headers
+        and "isbn" in headers
+        and headers <= ({"title", "authors", "id"} | CALIBRE_IDENTIFYING_HEADERS)
     ):
         return "calibre_csv"
     if "author" in headers and (headers & GOODREADS_EXCLUSIVE_HEADERS):
         return "goodreads_csv"
+    if (
+        has_author_col
+        and not has_hardcover_exclusion
+        and "status" in headers
+        and ("date added" in headers or "date_added" in headers)
+    ):
+        return "hardcover_csv"
     raise ValueError(SUPPORTED_IMPORT_FORMATS_ERROR)
 
 
