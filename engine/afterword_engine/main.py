@@ -2278,7 +2278,17 @@ async def _engine_lifespan(app):
             shutdown_opml_resolver()
         return
     stop = asyncio.Event()
-    worker = asyncio.create_task(worker_loop(handle_job, stop))
+    worker_params = inspect.signature(worker_loop).parameters
+    worker_kwargs = (
+        {"max_concurrency": settings.worker_max_concurrency}
+        if "max_concurrency" in worker_params
+        or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD
+            for param in worker_params.values()
+        )
+        else {}
+    )
+    worker = asyncio.create_task(worker_loop(handle_job, stop, **worker_kwargs))
     scheduler = asyncio.create_task(source_scheduler_loop(stop))
     digest_scheduler = asyncio.create_task(digest_scheduler_loop(stop))
     goodreads_scheduler = asyncio.create_task(goodreads_rss_scheduler_loop(stop))
