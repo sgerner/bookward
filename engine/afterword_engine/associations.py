@@ -18,9 +18,19 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .database import normalize_key, row, rows, transaction, upsert_candidate_source
+from .database import (
+    JobClaimError,
+    RestoreEpochError,
+    normalize_key,
+    row,
+    rows,
+    transaction,
+    upsert_candidate_source,
+)
 from .identity import book_identity
 from .isbn import isbn_parts
+from .jobs import run_fenced_write_stage
+from .tenancy import ProfileDeletedError
 
 
 OPEN_LIBRARY_LISTS_PROVIDER = "openlibrary_lists"
@@ -401,16 +411,33 @@ async def run_association_provider(
     """Run, optionally persist, and audit a provider without scoring results."""
 
     seeds = select_seed_reads(reads)
-    run_id = begin_association_run(provider.provider, seed_count=len(seeds))
+    run_id = await run_fenced_write_stage(
+        begin_association_run, provider.provider, seed_count=len(seeds)
+    )
     try:
         # Providers bound and select their own discovery seeds. They also need
         # the complete library to exclude low-rated, unrated, and non-seed reads.
         associations = await provider.collect(reads)
-        persisted = persist_associations(associations, run_id=run_id) if persist else 0
-    except Exception as exc:
-        finish_association_run(run_id, status="failed", error=str(exc))
+        persisted = (
+            await run_fenced_write_stage(
+                persist_associations, associations, run_id=run_id
+            )
+            if persist
+            else 0
+        )
+    except (RestoreEpochError, JobClaimError, ProfileDeletedError):
         raise
-    finish_association_run(run_id, status="complete", edge_count=len(associations))
+    except Exception as exc:
+        await run_fenced_write_stage(
+            finish_association_run, run_id, status="failed", error=str(exc)
+        )
+        raise
+    await run_fenced_write_stage(
+        finish_association_run,
+        run_id,
+        status="complete",
+        edge_count=len(associations),
+    )
     return AssociationRunResult(
         id=run_id,
         provider=provider.provider,

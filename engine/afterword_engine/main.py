@@ -15092,14 +15092,18 @@ def run_associations(provider: str):
     return {"job_id": enqueue_job(f"association:{normalized}")}
 
 
+def _load_google_books_preview_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    return private_settings(), rows("SELECT * FROM reads ORDER BY id")
+
+
 @app.post("/api/associations/google_books/preview")
 async def preview_google_book_associations():
     """Return ephemeral Google associations without writing provider content."""
 
-    config = private_settings()
+    config, reads = await asyncio.to_thread(_load_google_books_preview_inputs)
     provider = GoogleBooksAssociatedProvider(config.get("association_google_books_api_key", ""))
     try:
-        associations = await provider.collect(rows("SELECT * FROM reads ORDER BY id"))
+        associations = await provider.collect(reads)
     except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(502, f"Google Books preview failed: {safe_error_message(exc)}") from exc
     return {
