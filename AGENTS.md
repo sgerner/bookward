@@ -201,15 +201,17 @@ When modifying `engine/pyproject.toml`, `uv` tooling, or updating Python depende
 
 ### Default fixtures in `engine/tests/conftest.py`
 
-Every engine test runs with four autouse fixtures applied before test bodies:
+Every engine test runs with five autouse fixtures applied before test bodies:
 
-1. `disable_background_loops`: sets `settings.enable_background_loops = False` so `TestClient(app)` initializes schemas without spawning background catalog workers.
-2. `fast_kdf_defaults`: replaces `profiles.PASSWORD_HASHER` (`time_cost=1, memory_cost=1024, parallelism=1`), `profiles.DUMMY_PASSWORD_HASH` (precomputed once per worker process), and `api_tokens.TOKEN_HASH_ITERATIONS` (`1_000`) with lightweight test work factors while flushing `profiles._VERIFIED_TOKEN_DIGESTS` before and after each test.
-3. `no_real_rate_limit_wait`: stubs `covers._openlibrary_rate_sleep` as a no-op so catalog tests never sleep on the 1-request/sec Open Library rate budget.
-4. `block_non_loopback_sockets`: blocks non-loopback TCP/UDP socket connections (`socket`, `asyncio`, `anyio`, `httpcore`) and raises `ExternalSocketBlockedError` immediately on unmocked external traffic. Loopback addresses (`127.0.0.1`, `::1`, `localhost`), Unix domain sockets (`AF_UNIX`), FastAPI `TestClient` ASGI transports, `httpx.MockTransport`, and `respx` mocks are allowed.
+1. `isolate_database_paths`: removes `AFTERWORD_DB` and `AFTERWORD_BACKUP_DIR` from `os.environ` and points `settings.db` to `str(tmp_path / "afterword.db")` and `settings.backup_dir` to `""` inside `pytest.MonkeyPatch.context()`, so every test starts with a unique writable SQLite path, default backups resolve under `tmp_path / "backups"`, `Settings()` defaults remain unchanged, and direct `settings.db` / `settings.backup_dir` mutations revert on teardown.
+2. `disable_background_loops`: sets `settings.enable_background_loops = False` so `TestClient(app)` initializes schemas without spawning background catalog workers.
+3. `fast_kdf_defaults`: replaces `profiles.PASSWORD_HASHER` (`time_cost=1, memory_cost=1024, parallelism=1`), `profiles.DUMMY_PASSWORD_HASH` (precomputed once per worker process), and `api_tokens.TOKEN_HASH_ITERATIONS` (`1_000`) with lightweight test work factors while flushing `profiles._VERIFIED_TOKEN_DIGESTS` before and after each test.
+4. `no_real_rate_limit_wait`: stubs `covers._openlibrary_rate_sleep` as a no-op so catalog tests never sleep on the 1-request/sec Open Library rate budget.
+5. `block_non_loopback_sockets`: blocks non-loopback TCP/UDP socket connections (`socket`, `asyncio`, `anyio`, `httpcore`) and raises `ExternalSocketBlockedError` immediately on unmocked external traffic. Loopback addresses (`127.0.0.1`, `::1`, `localhost`), Unix domain sockets (`AF_UNIX`), FastAPI `TestClient` ASGI transports, `httpx.MockTransport`, and `respx` mocks are allowed.
 
 ### Per-test overrides
 
+- **Override database or backup paths**: use `monkeypatch.setattr(settings, "db", ...)` or `monkeypatch.setattr(settings, "backup_dir", ...)` when a test needs custom paths or multiple SQLite files; `monkeypatch.undo()` reverts overrides back to the autouse `tmp_path` baseline, and `Settings()` still reads production defaults unless overridden via `monkeypatch.setenv`.
 - **Enable background loops**: set `monkeypatch.setattr(settings, "enable_background_loops", True)` before entering `TestClient(app)`, and mock any outbound HTTP calls or worker handlers.
 - **Verify production KDF parameters**: decorate tests with `@pytest.mark.production_kdf` to keep unpatched `Argon2id` (`time_cost=3, memory_cost=65536, parallelism=2`) and `PBKDF2` (`600,000` iterations) defaults active, or request the `restore_production_kdf` fixture and call `restore_production_kdf()` mid-test to restore production work factors and flush `profiles._VERIFIED_TOKEN_DIGESTS`.
 - **Test rate-limit timing**: override `monkeypatch.setattr(covers, "_openlibrary_rate_sleep", fake_sleep)` and `covers._openlibrary_rate_clock` inside the test body.
