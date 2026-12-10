@@ -57,6 +57,11 @@ from .database import (
     rows,
     scheduler_fenced,
     transaction,
+    is_book_author_muted,
+    mute_author,
+    muted_author_keys,
+    muted_authors_list,
+    unmute_author,
     upsert_setting,
     upsert_settings,
     verify_restore_fence,
@@ -9862,6 +9867,11 @@ def _recommendation_rows(
         if not is_decision_archive and decision_index is None:
             decision_index = active_decision_identity_index(connection)
     visible_shortlist_ids = getattr(shortlisted_index, "visible_shortlist_ids", None)
+    muted_keys = (
+        frozenset()
+        if is_decision_archive or is_shortlist_only
+        else muted_author_keys(connection=connection)
+    )
     has_filters = bool(
         (search and search.strip()) or (genre and genre.strip()) or source_id is not None
     )
@@ -9890,6 +9900,12 @@ def _recommendation_rows(
                     visible.append(item)
             continue
         if not is_decision_archive:
+            if (
+                muted_keys
+                and item.get("status") in {"recommended", "new"}
+                and is_book_author_muted(item, muted_keys)
+            ):
+                continue
             eligible_source = eligible_sources.get(int(item["id"]))
             if eligible_source is None:
                 continue
@@ -15250,6 +15266,7 @@ def safe_settings(
         "digest": digest,
         "associations": safe_association_settings(connection, private),
         "llm_rerank": safe_llm_rerank_settings(connection, private),
+        "muted_authors": muted_authors_list(connection=connection, private=private),
         "unreadable_secrets": list(unreadable_secrets),
     }
     if include_api_tokens:
@@ -15305,6 +15322,32 @@ def delete_api_token(token_id: int):
 @app.post("/api/tokens/{token_id}/revoke")
 def revoke_api_token(token_id: int):
     return _revoke_api_token(token_id)
+
+class MutedAuthorIn(BaseModel):
+    author: str = Field(min_length=1, max_length=256)
+
+
+class MutedAuthorUnmuteIn(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+
+
+@app.post("/api/settings/muted-authors")
+def add_muted_author(payload: MutedAuthorIn):
+    try:
+        entry, updated, added = mute_author(payload.author)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"muted": entry, "added": added, "muted_authors": updated}
+
+
+@app.post("/api/settings/muted-authors/unmute")
+def remove_muted_author(payload: MutedAuthorUnmuteIn):
+    try:
+        removed_entry, updated, removed = unmute_author(payload.key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"removed": removed, "unmuted": removed_entry, "muted_authors": updated}
+
 
 @app.get("/api/settings")
 def get_settings():

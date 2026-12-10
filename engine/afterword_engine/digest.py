@@ -25,7 +25,16 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 
 from .config import settings
-from .database import RestoreEpochError, fenced_async, row, rows, transaction, upsert_setting
+from .database import (
+    RestoreEpochError,
+    fenced_async,
+    is_book_author_muted,
+    muted_author_keys,
+    row,
+    rows,
+    transaction,
+    upsert_setting,
+)
 from .http_bounds import stream_bytes_async
 from .identity import (
     ReadIdentityIndex,
@@ -558,9 +567,12 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
         if not read_index.matches(projected_srow, candidate_keys=s_keys):
             shortlist_index.add_keys(*s_keys)
     decision_index = active_decision_identity_index()
+    muted_keys = muted_author_keys()
     selected = []
     seen_candidates = WorkIdentityIndex()
     for item in result:
+        if muted_keys and is_book_author_muted(item, muted_keys):
+            continue
         projected_item = _projected_verified_identity_row(item)
         exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
         if (
