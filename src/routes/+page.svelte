@@ -2757,6 +2757,7 @@
     focusSnapshot?: CardFocusSnapshot | null;
     recordBufferedDelta?: boolean;
     sliceRunIds?: ReadonlyMap<number, SliceRecommendationRunIds>;
+    reconcileUnknownShortlist?: boolean;
   };
 
   function countCommittedDiscoverSliceBooks(): number {
@@ -2884,6 +2885,35 @@
         if (!snapshots.has(id)) snapshots.set(id, book);
       }
     }
+    const existingBookIds = new Set<number>();
+    for (const list of [
+      workspaceDiscoverBooks,
+      workspaceShortlistBooks,
+      workspaceDecisions,
+      workspaceDigestBooks ?? [],
+      additionalDiscoverBooks,
+      additionalDecisionBooks,
+      filteredDiscoverBooks,
+      queriedDecisionBooks,
+    ]) {
+      for (const book of list) {
+        existingBookIds.add(book.id);
+      }
+    }
+    for (const id of detachedBooks.keys()) {
+      existingBookIds.add(id);
+    }
+    const unknownShortlistWithoutSnapshotIds = new Set<number>();
+    for (const update of updates) {
+      if (
+        (update.status === "saved" || update.status === "imported") &&
+        !existingBookIds.has(update.id) &&
+        !snapshots.has(update.id)
+      ) {
+        unknownShortlistWithoutSnapshotIds.add(update.id);
+      }
+    }
+    const currentShortlistTotalBeforeDelta = shortlistTotalCount;
     const beforeUnfilteredRecommended = countDistinctStatusBooks(
       [workspaceDiscoverBooks, additionalDiscoverBooks],
       (status) => status === "recommended",
@@ -2957,6 +2987,20 @@
       queriedDecisionOffset = applied.queriedDecisionOffset;
     }
     discoverSession.recordCommittedDeltas(updates, snapshots, sliceRunIds);
+    if (
+      commitOptions?.reconcileUnknownShortlist !== false &&
+      unknownShortlistWithoutSnapshotIds.size > 0
+    ) {
+      if (hydratedSlices.saved) {
+        hydratedSlices = { ...hydratedSlices, saved: false };
+        workspaceShortlistCount =
+          currentShortlistTotalBeforeDelta +
+          unknownShortlistWithoutSnapshotIds.size;
+        baselineShortlistIds = collectCommittedShortlistIds();
+      } else {
+        workspaceShortlistCount += unknownShortlistWithoutSnapshotIds.size;
+      }
+    }
     const cleanedOverrides = { ...bookStatusOverrides };
     let overridesChanged = false;
     for (const item of updates) {
@@ -3727,6 +3771,9 @@
   function setPending(
     key: string,
     optimistic?: OptimisticFactory,
+    options?: {
+      fallbackSnapshots?: ReadonlyMap<number, PageBook>;
+    },
   ): SubmitFunction {
     let capturedEpoch = discoverSession.getEpoch();
     let currentSubmissionState: PendingFocusState | null = null;
@@ -3896,7 +3943,7 @@
           },
         );
         if (!reloadedWorkspace) {
-          applyActionDelta(responseData?.delta);
+          applyActionDelta(responseData?.delta, options?.fallbackSnapshots);
           clearResolvedUnreadableSecrets(actionKey, formData, responseData);
           if (
             !trackedUuidJob &&
@@ -5510,7 +5557,9 @@
         );
         const currentShortlistTotal = shortlistTotalCount;
 
-        commitBookStatusDeltas(restoredCandidates);
+        commitBookStatusDeltas(restoredCandidates, undefined, {
+          reconcileUnknownShortlist: false,
+        });
         let detachedChanged = false;
         const cleanedDetached = new Map(detachedBooks);
         for (const rc of restoredCandidates) {

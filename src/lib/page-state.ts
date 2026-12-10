@@ -1895,9 +1895,9 @@ export function applyBookStatusDeltas<
     (!options.queriedDecisionMatcher || options.queriedDecisionMatcher(book));
 
   for (const [id, nextStatus] of statusById.entries()) {
-    const known = knownById.get(id);
+    const known = knownById.get(id) ?? options.fallbackSnapshots?.get(id);
     if (!known) continue;
-    if (nextStatus === "read" || nextStatus === "new") {
+    if (nextStatus === "read" || nextStatus === "new" || nextStatus === "checked") {
       nextDetachedBooks.delete(id);
       continue;
     }
