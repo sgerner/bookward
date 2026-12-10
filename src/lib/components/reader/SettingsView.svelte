@@ -1974,7 +1974,7 @@
       >
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Import completed books, ratings, read dates, and shelf priors from 9 built-in trackers or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns. Bookward detects built-in formats and common spreadsheet headers automatically, including plain-text <code>.txt</code> TSV exports.
+      Import completed books, ratings, and read dates from 9 built-in trackers or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns, and sync <code>to-read</code> boosts and <code>currently-reading</code> shelf priors outside Read History and Shortlist. Bookward detects built-in formats and common spreadsheet headers automatically, including plain-text <code>.txt</code> TSV exports.
     </p>
     <div
       class="mt-3.5 flex flex-wrap items-center gap-1.5 rounded-lg border border-surface-200-800 bg-surface-100-900/60 px-3 py-2"
