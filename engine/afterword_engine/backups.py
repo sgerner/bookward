@@ -15,7 +15,6 @@ import tempfile
 import threading
 import uuid
 import weakref
-from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
@@ -51,6 +50,13 @@ from .decision_evidence import (
     evidence_budget_summary,
     is_evidence_rotation_enabled,
     is_storage_retention_enabled,
+)
+from .file_permissions import (
+    chmod_private_file,
+    clear_chmod_warning_inode,
+    fchmod_private_fd,
+    is_tolerated_chmod_error,
+    record_chmod_warning_inode,
 )
 from .maintenance import (
     MAINTENANCE_INTERVAL_HOURS,
@@ -143,98 +149,27 @@ _SAFE_DIRECTORY_LIST_ERRORS: frozenset[str] = frozenset(
         "The backup directory permissions could not be secured.",
     }
 )
-_MAX_CHMOD_WARNED_INODES = 4096
-_CHMOD_WARN_LOCK = threading.Lock()
-_CHMOD_WARNED_INODES: OrderedDict[tuple[int, int], None] = OrderedDict()
-_TOLERATED_CHMOD_ERRNOS: frozenset[int] = frozenset(
-    {
-        errno.EPERM,
-        errno.EACCES,
-        errno.ENOTSUP,
-        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
-        errno.EROFS,
-    }
-)
-
-
-def _is_tolerated_chmod_error(exc: OSError) -> bool:
-    return isinstance(exc, PermissionError) or exc.errno in _TOLERATED_CHMOD_ERRNOS
-
-
-def _clear_chmod_warning_inode(identity: tuple[int, int]) -> None:
-    if not _CHMOD_WARNED_INODES:
-        return
-    with _CHMOD_WARN_LOCK:
-        _CHMOD_WARNED_INODES.pop(identity, None)
-
-
-def _record_chmod_warning_inode(identity: tuple[int, int]) -> bool:
-    with _CHMOD_WARN_LOCK:
-        if identity in _CHMOD_WARNED_INODES:
-            _CHMOD_WARNED_INODES.move_to_end(identity)
-            return False
-        if len(_CHMOD_WARNED_INODES) >= _MAX_CHMOD_WARNED_INODES:
-            _CHMOD_WARNED_INODES.popitem(last=False)
-        _CHMOD_WARNED_INODES[identity] = None
-        return True
-
-
 def _fchmod_private_fd(descriptor: int, *, label: str = "backup temporary file") -> None:
-    try:
-        os.fchmod(descriptor, 0o600)
-        if _CHMOD_WARNED_INODES:
-            fd_stat = os.fstat(descriptor)
-            _clear_chmod_warning_inode((fd_stat.st_dev, fd_stat.st_ino))
-    except OSError as exc:
-        if not _is_tolerated_chmod_error(exc):
-            raise
-        fd_stat = os.fstat(descriptor)
-        if not stat.S_ISREG(fd_stat.st_mode):
-            raise BackupError("The backup file path is invalid.") from exc
-        if _record_chmod_warning_inode((fd_stat.st_dev, fd_stat.st_ino)):
-            LOGGER.warning(
-                "Could not restrict permissions on %s: %s",
-                label,
-                exc,
-            )
+    fchmod_private_fd(
+        descriptor,
+        label=label,
+        logger=LOGGER,
+        error_cls=BackupError,
+        invalid_file_message="The backup file path is invalid.",
+    )
 
 
 def _chmod_private_file(target: Path, *, require_write: bool = False) -> None:
-    try:
-        file_stat = os.lstat(target)
-    except OSError as exc:
-        raise BackupError("The backup file could not be verified.") from exc
-    if stat.S_ISLNK(file_stat.st_mode) or not stat.S_ISREG(file_stat.st_mode):
-        raise BackupError("The backup file path cannot be a symlink.")
-    identity = (file_stat.st_dev, file_stat.st_ino)
-    try:
-        target.chmod(0o600)
-        _clear_chmod_warning_inode(identity)
-    except OSError as exc:
-        if not _is_tolerated_chmod_error(exc):
-            raise
-        post_stat = os.lstat(target)
-        if stat.S_ISLNK(post_stat.st_mode) or not stat.S_ISREG(post_stat.st_mode):
-            raise BackupError("The backup file path cannot be a symlink.") from exc
-        required_mode = os.R_OK | (os.W_OK if require_write else 0)
-        if not os.access(target, required_mode):
-            raise BackupError(
-                "The backup file permissions do not allow required access."
-            ) from exc
-        try:
-            with target.open("r+b" if require_write else "rb"):
-                pass
-        except OSError as access_exc:
-            raise BackupError(
-                "The backup file permissions do not allow required access."
-            ) from access_exc
-        warn_identity = (post_stat.st_dev, post_stat.st_ino)
-        if _record_chmod_warning_inode(warn_identity):
-            LOGGER.warning(
-                "Could not restrict permissions on backup file %s: %s",
-                target.name,
-                exc,
-            )
+    chmod_private_file(
+        target,
+        label=f"backup file {target.name}",
+        logger=LOGGER,
+        access_flags=os.R_OK | (os.W_OK if require_write else 0),
+        error_cls=BackupError,
+        stat_error_message="The backup file could not be verified.",
+        symlink_error_message="The backup file path cannot be a symlink.",
+        access_error_message="The backup file permissions do not allow required access.",
+    )
 
 
 def _backup_stop_requested(stop: Any = None) -> bool:
@@ -689,9 +624,9 @@ def _ensure_private_directory(
     chmod_error: OSError | None = None
     try:
         directory.chmod(0o700)
-        _clear_chmod_warning_inode(identity)
+        clear_chmod_warning_inode(identity)
     except OSError as exc:
-        if not _is_tolerated_chmod_error(exc):
+        if not is_tolerated_chmod_error(exc):
             raise BackupError(
                 "The backup directory permissions could not be secured."
             ) from exc
@@ -718,7 +653,7 @@ def _ensure_private_directory(
 
     if chmod_error is not None:
         warn_identity = (post_stat.st_dev, post_stat.st_ino)
-        if _record_chmod_warning_inode(warn_identity):
+        if record_chmod_warning_inode(warn_identity):
             LOGGER.warning(
                 "Could not restrict permissions on backup directory %s: %s",
                 directory,

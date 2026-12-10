@@ -1,0 +1,327 @@
+"""Unit tests for shared private file permission helpers and LRU warning cache."""
+
+from __future__ import annotations
+
+import ast
+import errno
+import logging
+import os
+from pathlib import Path
+
+from cryptography.fernet import Fernet
+import pytest
+
+from afterword_engine import (
+    backups,
+    database as db_module,
+    file_permissions,
+    secret_migration,
+    snapshot_manifests,
+)
+from afterword_engine.config import settings
+
+
+@pytest.fixture(autouse=True)
+def _reset_chmod_warning_cache():
+    file_permissions.clear_chmod_warning_cache()
+    yield
+    file_permissions.clear_chmod_warning_cache()
+
+
+def test_file_permissions_is_stdlib_only_leaf_module():
+    source_path = Path(file_permissions.__file__)
+    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "file_permissions.py must not have relative imports"
+            assert not (node.module or "").startswith("afterword_engine")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("afterword_engine")
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        PermissionError(errno.EPERM, "Operation not permitted"),
+        OSError(errno.EPERM, "Operation not permitted"),
+        OSError(errno.EACCES, "Permission denied"),
+        OSError(errno.ENOTSUP, "Operation not supported"),
+        OSError(getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), "Operation not supported"),
+        OSError(errno.EROFS, "Read-only file system"),
+    ],
+)
+def test_is_tolerated_chmod_error_accepts_tolerated_errors(err: OSError):
+    assert file_permissions.is_tolerated_chmod_error(err) is True
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        OSError(errno.EIO, "I/O error"),
+        FileNotFoundError(errno.ENOENT, "No such file or directory"),
+        OSError(errno.EBADF, "Bad file descriptor"),
+    ],
+)
+def test_is_tolerated_chmod_error_rejects_untolerated_errors(err: OSError):
+    assert file_permissions.is_tolerated_chmod_error(err) is False
+
+
+def test_record_chmod_warning_inode_lru_refresh_and_4096_eviction():
+    limit = file_permissions.MAX_CHMOD_WARNED_INODES
+    assert limit == 4096
+
+    # Fill cache to capacity: (1, 0) .. (1, 4095)
+    for idx in range(limit):
+        assert file_permissions.record_chmod_warning_inode((1, idx)) is True
+
+    # Refresh (1, 0) via cache hit so (1, 1) becomes the least-recently used entry.
+    assert file_permissions.record_chmod_warning_inode((1, 0)) is False
+
+    # Inserting one new entry evicts (1, 1), NOT (1, 0).
+    assert file_permissions.record_chmod_warning_inode((1, limit)) is True
+    assert len(file_permissions._CHMOD_WARNED_INODES) == limit
+
+    # (1, 0) is still present (cache hit -> False).
+    assert file_permissions.record_chmod_warning_inode((1, 0)) is False
+    # (1, 1) was evicted (cache miss -> True).
+    assert file_permissions.record_chmod_warning_inode((1, 1)) is True
+
+    # Clearing a single inode allows it to warn again.
+    file_permissions.clear_chmod_warning_inode((1, 0))
+    assert file_permissions.record_chmod_warning_inode((1, 0)) is True
+
+    # Clearing the entire cache resets all entries.
+    file_permissions.clear_chmod_warning_cache()
+    assert len(file_permissions._CHMOD_WARNED_INODES) == 0
+
+
+def test_chmod_private_file_rejects_symlinks_and_directories(tmp_path: Path):
+    logger = logging.getLogger("test.file_permissions")
+    real_file = tmp_path / "real.dat"
+    real_file.write_bytes(b"hello")
+    symlink = tmp_path / "link.dat"
+    symlink.symlink_to(real_file)
+
+    with pytest.raises(PermissionError, match="cannot be a symlink"):
+        file_permissions.chmod_private_file(
+            symlink,
+            label="test file",
+            logger=logger,
+            error_cls=PermissionError,
+            symlink_error_message="Test file cannot be a symlink",
+        )
+
+    subdir = tmp_path / "dir"
+    subdir.mkdir()
+    with pytest.raises(PermissionError, match="must be a regular file"):
+        file_permissions.chmod_private_file(
+            subdir,
+            label="test dir",
+            logger=logger,
+            error_cls=PermissionError,
+            symlink_error_message="Test file cannot be a symlink",
+            non_regular_error_message="Test path must be a regular file",
+        )
+
+
+def test_chmod_private_file_tolerated_fallback_deduplicates_and_clears_on_success(
+    tmp_path: Path, monkeypatch, caplog
+):
+    logger = logging.getLogger("test.file_permissions.fallback")
+    target = tmp_path / "private.dat"
+    target.write_bytes(b"secret")
+
+    real_chmod = Path.chmod
+    fail_chmod = True
+
+    def fake_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+        if self == target and fail_chmod:
+            raise OSError(errno.ENOTSUP, "Operation not supported")
+        return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "chmod", fake_chmod)
+    caplog.set_level(logging.WARNING, logger=logger.name)
+
+    file_permissions.chmod_private_file(target, label=f"file {target.name}", logger=logger)
+    file_permissions.chmod_private_file(target, label=f"file {target.name}", logger=logger)
+    assert len(caplog.records) == 1
+    assert f"Could not restrict permissions on file {target.name}:" in caplog.records[0].getMessage()
+
+    # Once chmod succeeds, the inode is cleared so a later failure warns again.
+    fail_chmod = False
+    file_permissions.chmod_private_file(target, label=f"file {target.name}", logger=logger)
+    fail_chmod = True
+    file_permissions.chmod_private_file(target, label=f"file {target.name}", logger=logger)
+    assert len(caplog.records) == 2
+
+
+def test_chmod_private_file_reraises_untolerated_errno(tmp_path: Path, monkeypatch):
+    logger = logging.getLogger("test.file_permissions.untolerated")
+    target = tmp_path / "ioerr.dat"
+    target.write_bytes(b"data")
+
+    def fail_eio(self: Path, mode: int, *, follow_symlinks: bool = True):
+        if self == target:
+            raise OSError(errno.EIO, "Input/output error")
+        return None
+
+    monkeypatch.setattr(Path, "chmod", fail_eio)
+    with pytest.raises(OSError) as exc_info:
+        file_permissions.chmod_private_file(target, label="ioerr", logger=logger)
+    assert exc_info.value.errno == errno.EIO
+
+
+def test_fchmod_private_fd_tolerates_eperm_and_deduplicates(
+    tmp_path: Path, monkeypatch, caplog
+):
+    logger = logging.getLogger("test.file_permissions.fchmod")
+    target = tmp_path / "fd.dat"
+    target.write_bytes(b"payload")
+
+    real_fchmod = os.fchmod
+    fail_fchmod = True
+
+    def fake_fchmod(fd: int, mode: int):
+        if fail_fchmod:
+            raise OSError(errno.EPERM, "Operation not permitted")
+        return real_fchmod(fd, mode)
+
+    monkeypatch.setattr(os, "fchmod", fake_fchmod)
+    caplog.set_level(logging.WARNING, logger=logger.name)
+
+    with target.open("r+b") as handle:
+        fd = handle.fileno()
+        file_permissions.fchmod_private_fd(fd, label="temp file", logger=logger)
+        file_permissions.fchmod_private_fd(fd, label="temp file", logger=logger)
+        assert len(caplog.records) == 1
+        assert "Could not restrict permissions on temp file:" in caplog.records[0].getMessage()
+
+        fail_fchmod = False
+        file_permissions.fchmod_private_fd(fd, label="temp file", logger=logger)
+        fail_fchmod = True
+        file_permissions.fchmod_private_fd(fd, label="temp file", logger=logger)
+        assert len(caplog.records) == 2
+
+
+def test_secret_migration_refreshes_lru_on_cache_hit(tmp_path: Path, monkeypatch, caplog):
+    backup_path = tmp_path / "20260101T000000Z.sqlite3"
+    backup_path.write_bytes(b"sqlite")
+    sidecar = backup_path.with_name("20260101T000000Z.secret.key")
+    sidecar.write_bytes(Fernet.generate_key())
+    sidecar_stat = os.lstat(sidecar)
+    sidecar_id = (sidecar_stat.st_dev, sidecar_stat.st_ino)
+
+    # Pre-populate cache with sidecar_id as oldest, then fill remaining slots.
+    assert file_permissions.record_chmod_warning_inode(sidecar_id) is True
+    for idx in range(file_permissions.MAX_CHMOD_WARNED_INODES - 1):
+        assert file_permissions.record_chmod_warning_inode((999_999, idx)) is True
+
+    real_chmod = Path.chmod
+
+    def fake_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+        if self == sidecar:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "chmod", fake_chmod)
+    caplog.set_level(logging.WARNING)
+
+    # Cache hit via secret_migration must call move_to_end so sidecar_id survives eviction.
+    resolved = secret_migration.resolve_snapshot_key_sidecar(backup_path)
+    assert resolved == sidecar
+    assert not any(
+        "Could not restrict permissions on snapshot key file" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # Evict one entry; (999_999, 0) should be evicted, while sidecar_id remains cached.
+    assert file_permissions.record_chmod_warning_inode((999_999, 999_999)) is True
+    assert sidecar_id in file_permissions._CHMOD_WARNED_INODES
+    assert (999_999, 0) not in file_permissions._CHMOD_WARNED_INODES
+
+
+def test_warning_deduplication_shared_across_all_four_callers(
+    tmp_path: Path, monkeypatch, caplog
+):
+    shared_file = tmp_path / "shared.sqlite3"
+    shared_file.write_bytes(b"sqlite")
+    key_sidecar = tmp_path / "shared.secret.key"
+    key_sidecar.write_bytes(Fernet.generate_key())
+
+    monkeypatch.setattr(settings, "db", str(shared_file))
+
+    real_chmod = Path.chmod
+    real_fchmod = os.fchmod
+
+    def fake_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+        if self.parent == tmp_path:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    def fake_fchmod(fd: int, mode: int):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(Path, "chmod", fake_chmod)
+    monkeypatch.setattr(os, "fchmod", fake_fchmod)
+    caplog.set_level(logging.WARNING)
+
+    # 1. backups warns on shared_file
+    backups._chmod_private_file(shared_file)
+    # 2. database sees the exact same inode -> suppressed by shared cache
+    db_module._restrict_database_files()
+    assert len([r for r in caplog.records if "Could not restrict permissions" in r.getMessage()]) == 1
+
+    # 3. snapshot_manifests writes manifest -> warns once despite both fchmod and chmod failing
+    snapshot_manifests.write_snapshot_manifest(
+        shared_file,
+        trigger="manual",
+        created_at="2026-01-01T00:00:00Z",
+        counts={"reads_count": 1, "shortlist_count": 0, "sources_count": 0},
+    )
+    manifest_warnings = [
+        r for r in caplog.records if "Could not restrict permissions on snapshot manifest" in r.getMessage()
+    ]
+    assert len(manifest_warnings) == 1
+
+    # 4. secret_migration warns once on key_sidecar and deduplicates repeat calls
+    secret_migration.resolve_snapshot_key_sidecar(shared_file)
+    secret_migration.resolve_snapshot_key_sidecar(shared_file)
+    key_warnings = [
+        r for r in caplog.records if "Could not restrict permissions on snapshot key file" in r.getMessage()
+    ]
+    assert len(key_warnings) == 1
+
+
+def test_restrict_database_files_skips_vanishing_sidecar_but_raises_on_vanishing_primary(
+    tmp_path: Path, monkeypatch
+):
+    db_path = tmp_path / "profile.db"
+    wal_path = Path(f"{db_path}-wal")
+    db_path.write_bytes(b"db")
+    wal_path.write_bytes(b"wal")
+    monkeypatch.setattr(settings, "db", str(db_path))
+
+    real_chmod = Path.chmod
+
+    # Sidecar vanishes between chmod(EPERM) and post_stat -> skipped without error.
+    def vanish_wal_on_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+        if self == wal_path:
+            wal_path.unlink()
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "chmod", vanish_wal_on_chmod)
+    db_module._restrict_database_files()
+    assert not wal_path.exists()
+
+    # Primary DB vanishes between chmod(EPERM) and post_stat -> must raise FileNotFoundError.
+    def vanish_primary_on_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+        if self == db_path:
+            db_path.unlink()
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "chmod", vanish_primary_on_chmod)
+    with pytest.raises(FileNotFoundError):
+        db_module._restrict_database_files()
