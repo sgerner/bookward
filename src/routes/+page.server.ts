@@ -43,6 +43,7 @@ import {
   isQuarterStarRating,
   parseStarRating,
 } from "#lib/reading-history-ratings.js";
+import { parseReadReviewFormValue } from "#lib/reading-history-reviews.js";
 import {
   normalizeIanaTimeZone,
   parseOptionalReadAtInput,
@@ -1573,6 +1574,7 @@ export const actions: Actions = {
       formText(data, "read_at"),
       callerTimezone,
     );
+    const parsedReview = parseReadReviewFormValue(data.get("review"));
     if (
       !id.success ||
       !parsedRating.ok ||
@@ -1589,6 +1591,12 @@ export const actions: Actions = {
         fieldErrors: { read_at: parsedReadAt.message },
       });
     }
+    if (!parsedReview.ok) {
+      return fail(400, {
+        message: parsedReview.message,
+        fieldErrors: { review: parsedReview.message },
+      });
+    }
     try {
       const result = await engine<{
         id?: number;
@@ -1601,6 +1609,7 @@ export const actions: Actions = {
         read_at?: string | null;
         source?: string;
         created_at?: string;
+        review?: string;
         already_present?: boolean;
         transitioned_shortlist_ids?: number[];
         job_id?: string | number | null;
@@ -1613,6 +1622,7 @@ export const actions: Actions = {
           ...(historical ? { historical: true } : {}),
           ...(parsedReadAt.value === undefined ? {} : { read_at: parsedReadAt.value }),
           ...(callerTimezone ? { timezone: callerTimezone } : {}),
+          ...(parsedReview.value === undefined ? {} : { review: parsedReview.value }),
           ...(runId ? { run_id: runId } : {}),
         }),
       });
@@ -1662,6 +1672,11 @@ export const actions: Actions = {
                 ...(typeof result.created_at === "string"
                   ? { created_at: result.created_at }
                   : {}),
+                ...(typeof result.review === "string"
+                  ? { review: result.review }
+                  : parsedReview.value !== undefined
+                    ? { review: parsedReview.value }
+                    : {}),
                 already_present: Boolean(result.already_present),
               },
             }

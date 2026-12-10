@@ -2736,6 +2736,33 @@ def _csv_read_work_key(title: str, author: str) -> tuple[str, ...]:
     return ("literal", title, author)
 
 
+MAX_READ_REVIEW_LENGTH = 10_000
+
+
+def normalize_read_review(value: object, *, truncate: bool = False) -> str:
+    if value is None:
+        return ""
+    cleaned = str(value).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if truncate and len(cleaned) > MAX_READ_REVIEW_LENGTH:
+        return cleaned[:MAX_READ_REVIEW_LENGTH].rstrip()
+    return cleaned
+
+
+def _combine_csv_review_and_notes(review_raw: str, private_notes_raw: str) -> str:
+    review = normalize_read_review(review_raw)
+    notes = normalize_read_review(private_notes_raw)
+    if review and notes:
+        if notes in review:
+            combined = review
+        elif review in notes:
+            combined = notes
+        else:
+            combined = f"{review}\n\n{notes}"
+    else:
+        combined = review or notes
+    return normalize_read_review(combined, truncate=True)
+
+
 def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
     existing_day = read_day(existing.get("read_at"))
     incoming_day = read_day(incoming.get("read_at"))
@@ -2768,8 +2795,24 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
     else:
         merged_read_at = incoming.get("read_at") or existing.get("read_at")
 
+    existing_review = normalize_read_review(existing.get("review"), truncate=True)
+    incoming_review = normalize_read_review(incoming.get("review"), truncate=True)
+    if not existing_review:
+        merged_review = incoming_review
+    elif not incoming_review:
+        merged_review = existing_review
+    elif existing_day is not None and incoming_day is not None and existing_day != incoming_day:
+        merged_review = incoming_review if incoming_day > existing_day else existing_review
+    elif incoming_day is not None and existing_day is None:
+        merged_review = incoming_review
+    elif existing_day is not None and incoming_day is None:
+        merged_review = existing_review
+    else:
+        merged_review = incoming_review
+
     existing["rating"] = merged_rating
     existing["read_at"] = merged_read_at
+    existing["review"] = merged_review
     if incoming.get("additional_authors"):
         existing["additional_authors"] = incoming["additional_authors"]
     if incoming.get("allow_isbn_update") and incoming.get("isbn"):
@@ -3069,6 +3112,8 @@ def import_csv(
             )
             pre_parsed_rating: float | None = None
             has_pre_parsed_rating = False
+            review_raw = ""
+            private_notes_raw = ""
             if source == "storygraph_csv":
                 author, additional_authors = _storygraph_authors(
                     row_map.get("authors"), row_map.get("contributors")
@@ -3081,6 +3126,10 @@ def import_csv(
                     row_map.get("dates read"),
                 )
                 added_at = _read_date_value(row_map.get("date added"))
+                review_raw = _first_present(row_map, "review", "my review", "my_review")
+                private_notes_raw = _first_present(
+                    row_map, "private notes", "private_notes", "notes"
+                )
             elif source == "bookwyrm_csv":
                 author, additional_authors = _split_author_contributors(
                     _first_present(row_map, "author_text", "author text", "authors", "author")
@@ -3111,6 +3160,17 @@ def import_csv(
                     row_map.get("added_date"),
                     row_map.get("start_dates"),
                     row_map.get("started_reading"),
+                )
+                review_raw = _first_present(
+                    row_map,
+                    "review_text",
+                    "review text",
+                    "review",
+                    "my_review",
+                    "my review",
+                )
+                private_notes_raw = _first_present(
+                    row_map, "private_notes", "private notes", "notes"
                 )
                 shelf_raw = _first_present(
                     row_map, "shelf_name", "shelf", "shelves", "read_status", "status"
@@ -3158,6 +3218,10 @@ def import_csv(
                 )
                 added_at = _read_date_value(
                     _first_present(row_map, "date added", "date_added", "timestamp")
+                )
+                review_raw = _first_present(row_map, "#review", "review", "my review", "my_review")
+                private_notes_raw = _first_present(
+                    row_map, "#notes", "notes", "private notes", "private_notes"
                 )
                 explicit_status = _first_present(
                     row_map,
@@ -3261,6 +3325,10 @@ def import_csv(
                         row_map, "bookshelf", "shelf", "reading log", "reading_log", "status"
                     )
                 )
+                review_raw = _first_present(row_map, "my review", "my_review", "review")
+                private_notes_raw = _first_present(
+                    row_map, "private notes", "private_notes", "notes"
+                )
             elif source == "openreads_csv":
                 author, additional_authors = _split_author_contributors(
                     _first_present(row_map, "author", "authors")
@@ -3291,6 +3359,10 @@ def import_csv(
                     row_map.get("date added"),
                     row_map.get("start_date"),
                     row_map.get("start date"),
+                )
+                review_raw = _first_present(row_map, "my_review", "my review", "review")
+                private_notes_raw = _first_present(
+                    row_map, "notes", "private_notes", "private notes"
                 )
                 status_raw = row_map.get("status", "").strip().casefold()
                 if status_raw == "0":
@@ -3334,6 +3406,15 @@ def import_csv(
                         "date acquired",
                         "date added",
                     )
+                )
+                review_raw = _first_present(row_map, "review", "my review", "my_review")
+                private_notes_raw = _first_present(
+                    row_map,
+                    "private comments",
+                    "private_comments",
+                    "comment",
+                    "comments",
+                    "notes",
                 )
                 collections_tokens = _split_tokens(
                     _first_present(row_map, "collections", "collection")
@@ -3414,6 +3495,10 @@ def import_csv(
                 shelf = _classify_exclusive_shelf(
                     _first_present(row_map, "status", "read status", "shelf")
                 )
+                review_raw = _first_present(row_map, "review", "my review", "my_review")
+                private_notes_raw = _first_present(
+                    row_map, "private notes", "private_notes", "notes"
+                )
             elif source == "fable_csv":
                 author, additional_authors = _split_author_contributors(
                     _first_present(row_map, "author", "authors")
@@ -3437,6 +3522,10 @@ def import_csv(
                     row_map.get("date added"),
                 )
                 shelf = _classify_exclusive_shelf(row_map.get("bookshelves", ""))
+                review_raw = _first_present(row_map, "review", "my_review", "my review")
+                private_notes_raw = _first_present(
+                    row_map, "private_notes", "private notes", "notes"
+                )
             else:
                 author = row_map.get("author", "")[:300]
                 additional_authors = _first_present(
@@ -3463,6 +3552,10 @@ def import_csv(
                 rating_raw = _first_present(row_map, "my rating", "rating")
                 read_at = _read_date_value(_first_present(row_map, "date read", "date_read"))
                 added_at = _read_date_value(_first_present(row_map, "date added", "date_added"))
+                review_raw = _first_present(row_map, "my review", "my_review", "review")
+                private_notes_raw = _first_present(
+                    row_map, "private notes", "private_notes", "notes"
+                )
             if not title or not author: continue
             if shelf in GOODREADS_SHELF_NAMES:
                 shelf_rows.append(
@@ -3490,6 +3583,7 @@ def import_csv(
                 continue
             raw_read_keys.append((title, author))
             work_key = _csv_read_work_key(title, author)
+            review = _combine_csv_review_and_notes(review_raw, private_notes_raw)
             entry = {
                 "title": title,
                 "author": author,
@@ -3499,6 +3593,7 @@ def import_csv(
                 "isbn": isbn,
                 "openlibrary_work_id": openlibrary_work_id,
                 "source": source,
+                "review": review,
             }
             if work_key in parsed_reads:
                 _merge_csv_read_entry(parsed_reads[work_key], entry)
@@ -4309,7 +4404,22 @@ class ExistingReadReconciler:
         shelf_delete_keys: list[tuple[str, str]] = []
         for raw_row in values:
             raw_openlibrary_work_id: object = ""
-            if len(raw_row) == 9:
+            raw_review: object = ""
+            if len(raw_row) == 10:
+                (
+                    title,
+                    author,
+                    additional_authors,
+                    raw_rating,
+                    raw_read_at,
+                    raw_isbn,
+                    source,
+                    raw_allow_isbn_update,
+                    raw_openlibrary_work_id,
+                    raw_review,
+                ) = raw_row
+                allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
+            elif len(raw_row) == 9:
                 (
                     title,
                     author,
@@ -4321,7 +4431,7 @@ class ExistingReadReconciler:
                     raw_allow_isbn_update,
                     raw_openlibrary_work_id,
                 ) = raw_row
-                allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
+                allow_isbn_update = bool(raw_allow_isbn_update)
             elif len(raw_row) == 8:
                 (
                     title,
@@ -4370,6 +4480,7 @@ class ExistingReadReconciler:
             openlibrary_work_id = book_openlibrary_work_id(
                 {"openlibrary_work_id": raw_openlibrary_work_id}
             )
+            review = normalize_read_review(raw_review, truncate=True)
             incoming = {
                 "title": title,
                 "author": author,
@@ -4379,6 +4490,7 @@ class ExistingReadReconciler:
                 "isbn": isbn,
                 "openlibrary_work_id": openlibrary_work_id,
                 "source": source,
+                "review": review,
             }
             shelf_delete_keys.append((str(title), str(author)))
             self._touched_items.append(incoming)
@@ -4390,9 +4502,9 @@ class ExistingReadReconciler:
                 cursor = self.con.execute(
                     "INSERT INTO reads("
                     "title,author,additional_authors,rating,read_at,isbn,source,"
-                    "openlibrary_work_id,openlibrary_lookup_attempted_at"
+                    "openlibrary_work_id,openlibrary_lookup_attempted_at,review"
                     ") VALUES(?,?,?,?,?,?,?,?,"
-                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END)",
+                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?)",
                     (
                         title,
                         author,
@@ -4403,6 +4515,7 @@ class ExistingReadReconciler:
                         source,
                         openlibrary_work_id,
                         openlibrary_work_id,
+                        review,
                     ),
                 )
                 inserted = {
@@ -4419,6 +4532,7 @@ class ExistingReadReconciler:
                     "openlibrary_lookup_attempted_at": (
                         self._default_created_at if openlibrary_work_id else None
                     ),
+                    "review": review,
                 }
                 projected = self._project_row(inserted)
                 idx = self._matcher.add(projected)
@@ -4518,9 +4632,19 @@ class ExistingReadReconciler:
             )
             incoming["openlibrary_work_id"] = target_work_id
 
+            existing_review = str(matched.get("review") or "")
+            if not review:
+                target_review = existing_review
+            elif not existing_review:
+                target_review = review
+            elif older_than_prior_batch or older_dated_variant:
+                target_review = existing_review
+            else:
+                target_review = review
+
             self.con.execute(
                 "UPDATE reads SET additional_authors=?,rating=?,read_at=?,"
-                "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=? "
+                "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=?,review=? "
                 "WHERE id=?",
                 (
                     target_additional,
@@ -4529,6 +4653,7 @@ class ExistingReadReconciler:
                     target_work_id,
                     target_lookup_at,
                     target_isbn,
+                    target_review,
                     read_id,
                 ),
             )
@@ -4552,6 +4677,7 @@ class ExistingReadReconciler:
                 openlibrary_work_id=target_work_id,
                 openlibrary_lookup_attempted_at=target_lookup_at,
                 isbn=target_isbn,
+                review=target_review,
             )
             projected = self._project_row(updated)
             self.items[match_idx] = projected
@@ -6209,6 +6335,7 @@ ImportedReadRow = (
     tuple[str, str, str, float | None, str | None, str | None, str]
     | tuple[str, str, str, float | None, str | None, str | None, str, bool]
     | tuple[str, str, str, float | None, str | None, str | None, str, bool, str | None]
+    | tuple[str, str, str, float | None, str | None, str | None, str, bool, str | None, str]
 )
 _GOODREADS_SHELF_SNAPSHOT_COLUMNS: tuple[str, ...] = (
     "shelf",
@@ -6482,7 +6609,34 @@ def _upsert_imported_reads(
 
     normalized_rows: list[tuple] = []
     for raw_item in read_rows:
-        if len(raw_item) == 9:
+        if len(raw_item) == 10:
+            (
+                title,
+                author,
+                additional_authors,
+                rating,
+                read_at,
+                isbn,
+                source,
+                allow_isbn_update,
+                openlibrary_work_id,
+                review,
+            ) = raw_item
+            normalized_rows.append(
+                (
+                    title,
+                    author,
+                    additional_authors or "",
+                    rating,
+                    read_at or None,
+                    isbn or None,
+                    source,
+                    bool(allow_isbn_update),
+                    book_openlibrary_work_id({"openlibrary_work_id": openlibrary_work_id}),
+                    normalize_read_review(review, truncate=True),
+                )
+            )
+        elif len(raw_item) == 9:
             (
                 title,
                 author,
@@ -6804,6 +6958,7 @@ def _persist_imported_history(
                         entry["source"],
                         bool(entry.get("allow_isbn_update")),
                         entry.get("openlibrary_work_id") or "",
+                        entry.get("review") or "",
                     )
                     for entry in parsed_read_entries
                 ],

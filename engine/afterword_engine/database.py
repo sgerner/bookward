@@ -156,6 +156,7 @@ SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 39
 LLM_RERANK_SETTINGS_MIGRATION_VERSION = 40
 OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION = 43
 LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION = 47
+READS_REVIEW_MIGRATION_VERSION = 48
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2414,6 +2415,12 @@ MIGRATIONS = [
             ON librarr_imports(candidate_id, status, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_librarr_imports_result_identity
             ON librarr_imports(result_identity, status);
+        """,
+    ),
+    (
+        READS_REVIEW_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN review TEXT NOT NULL DEFAULT '';
         """,
     ),
 ]
