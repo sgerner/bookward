@@ -6660,3 +6660,314 @@ def test_requeue_falsely_rejected_local_derivatives_preserves_user_dismissals_an
     assert qual["quality_status"] == "accepted"
     assert qual["provider"] == "openlibrary"
 
+
+def test_title_similarity_strips_explicit_genre_and_edition_subtitles_while_preserving_guards():
+    from afterword_engine.quality import _title_similarity
+
+    assert _title_similarity("Piranesi: A Novel", "Piranesi") >= 0.82
+    assert _title_similarity("Dune: A Novel", "Dune") >= 0.82
+    assert _title_similarity("Educated: A Memoir", "Educated") >= 0.82
+    assert _title_similarity("Dune: Deluxe Edition", "Dune") >= 0.82
+    assert (
+        _title_similarity(
+            "The Left Hand of Darkness: 50th Anniversary Edition",
+            "The Left Hand of Darkness",
+        )
+        >= 0.82
+    )
+    assert _title_similarity("Piranesi (A Novel)", "Piranesi") >= 0.82
+    assert _title_similarity("Piranesi: A Novel (Deluxe Edition)", "Piranesi") >= 0.82
+
+    # Distinct subtitled sequels, numbered volumes, foreign editions, and derivatives stay blocked.
+    assert (
+        _title_similarity(
+            "The Dark Tower: The Gunslinger",
+            "The Dark Tower: The Drawing of the Three",
+        )
+        < 0.82
+    )
+    assert _title_similarity("Heartstopper: Volume 1", "Heartstopper: Volume 2") < 0.82
+    assert _title_similarity("Dune: Book 2", "Dune") < 0.82
+    assert _title_similarity("Piranesi", "Piranesi (Spanish Edition)") < 0.82
+    assert _title_similarity("Piranesi", "Piranesi: Study Guide") < 0.82
+    assert _title_similarity("Dune: Three Novels", "Dune") < 0.82
+
+
+def test_author_similarity_strips_role_notes_and_credit_phrases_while_preserving_homonym_guards():
+    from afterword_engine.quality import (
+        _author_has_homonym_conflict,
+        _author_tokens,
+        _single_author_similarity,
+    )
+
+    assert _author_tokens("Gabriel García Márquez (Translated by Edith Grossman)") == [
+        "gabriel",
+        "garcia",
+        "marquez",
+    ]
+    assert _author_tokens("Ursula K. Le Guin (Introduction by David Mitchell)") == [
+        "ursula",
+        "k",
+        "le",
+        "guin",
+    ]
+    assert (
+        _single_author_similarity(
+            "Gabriel García Márquez (Translated by Edith Grossman)",
+            "Gabriel García Márquez",
+        )
+        >= 0.65
+    )
+    assert (
+        _author_similarity(
+            "Gabriel García Márquez (Translated by Edith Grossman)",
+            "Gabriel García Márquez",
+        )
+        >= 0.65
+    )
+    assert (
+        _author_similarity(
+            "Ursula K. Le Guin (Introduction by David Mitchell)",
+            "Ursula K. Le Guin",
+        )
+        >= 0.65
+    )
+    assert _author_similarity("Susanna Clarke (Goodreads Author)", "Susanna Clarke") >= 0.65
+    assert _author_similarity("Edited by Ursula K. Le Guin", "Ursula K. Le Guin") >= 0.65
+    assert _author_similarity("Ursula K. Le Guin - Editor", "Ursula K. Le Guin") >= 0.65
+    assert (
+        _author_similarity(
+            "Gabriel García Márquez, Translated by Edith Grossman",
+            "Gabriel García Márquez",
+        )
+        >= 0.65
+    )
+    assert (
+        _author_similarity(
+            "Gabriel García Márquez, Edith Grossman (Translator)",
+            "Gabriel García Márquez",
+        )
+        >= 0.65
+    )
+    assert (
+        _author_similarity(
+            "Ursula K. Le Guin with an introduction by David Mitchell",
+            "Ursula K. Le Guin",
+        )
+        >= 0.65
+    )
+
+    # Homonym and translator-only guardrails remain intact.
+    assert _author_similarity("Marilynne Robinson (Author)", "Michael Robinson") < 0.65
+    assert _author_has_homonym_conflict("Marilynne Robinson (Author)", "Michael Robinson") is True
+    assert (
+        _author_similarity(
+            "Gabriel García Márquez, Translated by Edith Grossman",
+            "Edith Grossman",
+        )
+        < 0.65
+    )
+    assert _author_similarity("A Writer", "B Writer") < 0.65
+
+
+def test_outbound_catalog_queries_strip_contributor_role_tags():
+    ol_authors: list[str] = []
+    gb_queries: list[str] = []
+    apple_terms: list[str] = []
+
+    def ol_handler(request: httpx.Request) -> httpx.Response:
+        ol_authors.append(request.url.params.get("author", ""))
+        return httpx.Response(200, json={"docs": []})
+
+    def gb_handler(request: httpx.Request) -> httpx.Response:
+        gb_queries.append(request.url.params.get("q", ""))
+        return httpx.Response(200, json={"items": []})
+
+    def apple_handler(request: httpx.Request) -> httpx.Response:
+        apple_terms.append(request.url.params.get("term", ""))
+        return httpx.Response(200, json={"results": []})
+
+    samples = [
+        (
+            "One Hundred Years of Solitude",
+            "Gabriel García Márquez (Translated by Edith Grossman)",
+            "Gabriel García Márquez",
+        ),
+        (
+            "The Left Hand of Darkness",
+            "Ursula K. Le Guin (Introduction by David Mitchell)",
+            "Ursula K. Le Guin",
+        ),
+        (
+            "The Anthology",
+            "Edited by Ursula K. Le Guin",
+            "Ursula K. Le Guin",
+        ),
+        (
+            "Love in the Time of Cholera",
+            "Gabriel García Márquez, Edith Grossman (Translator)",
+            "Gabriel García Márquez",
+        ),
+    ]
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(ol_handler)) as ol_client:
+            for title, raw_author, _expected in samples:
+                await _open_library_match(title, raw_author, ol_client)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(gb_handler)) as gb_client:
+            for title, raw_author, _expected in samples:
+                await _google_books_match(title, raw_author, gb_client)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(apple_handler)) as apple_client:
+            for title, raw_author, _expected in samples:
+                await _apple_books_match(title, raw_author, apple_client)
+
+    asyncio.run(run())
+
+    expected_authors = [expected for _title, _raw, expected in samples]
+    assert ol_authors == expected_authors
+    assert gb_queries == [
+        f"intitle:{title} inauthor:{expected}" for title, _raw, expected in samples
+    ]
+    assert apple_terms == [
+        f"{title} {expected}" for title, _raw, expected in samples
+    ]
+
+
+def test_resolve_catalog_match_shares_cache_entry_across_subtitle_and_role_variants():
+    from afterword_engine.quality import resolve_catalog_match
+
+    ol_calls: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "openlibrary.org" in str(request.url):
+            ol_calls.append(dict(request.url.params))
+            title_param = request.url.params.get("title", "")
+            if "Spanish" in title_param:
+                return httpx.Response(200, json={"docs": []})
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OLPIRANESI1W",
+                            "title": "Piranesi",
+                            "author_name": ["Susanna Clarke"],
+                            "isbn": ["9781635575637"],
+                            "first_publish_year": 2020,
+                            "description": "A house of infinite halls.",
+                            "subject": ["Fantasy"],
+                            "cover_i": 12345,
+                            "language": ["eng"],
+                        }
+                    ]
+                },
+            )
+        if "googleapis.com" in str(request.url):
+            return httpx.Response(200, json={"items": []})
+        return httpx.Response(200, json={"results": []})
+
+    async def run():
+        cache: dict = {}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            first = await resolve_catalog_match(
+                "Piranesi",
+                "Susanna Clarke",
+                client=client,
+                cache=cache,
+            )
+            second = await resolve_catalog_match(
+                "Piranesi: A Novel",
+                "Susanna Clarke (Goodreads Author)",
+                client=client,
+                cache=cache,
+            )
+            third = await resolve_catalog_match(
+                "Piranesi (Spanish Edition)",
+                "Susanna Clarke",
+                client=client,
+                cache=cache,
+            )
+            return first, second, third
+
+    first, second, third = asyncio.run(run())
+    assert first is not None and first["provider"] == "openlibrary"
+    assert second is first
+    assert third is None or third is not first
+    # First and second shared one lookup; third (foreign edition) did not collide with them.
+    assert len(ol_calls) == 2
+
+
+@respx.mock
+def test_audit_accepts_subtitled_and_role_tagged_candidates_against_bare_catalog_records(database):
+    assert QUALITY_VERSION == "candidate-quality-v7"
+    piranesi_id = add_candidate("Piranesi: A Novel", "Susanna Clarke (Goodreads Author)")
+    solitude_id = add_candidate(
+        "One Hundred Years of Solitude: A Novel",
+        "Gabriel García Márquez (Translated by Edith Grossman)",
+    )
+    with transaction() as con:
+        con.executemany(
+            "UPDATE candidate_quality SET quality_status='pending',audit_version=? WHERE candidate_id=?",
+            [(QUALITY_VERSION, piranesi_id), (QUALITY_VERSION, solitude_id)],
+        )
+
+    def ol_side_effect(request: httpx.Request) -> httpx.Response:
+        author_param = request.url.params.get("author", "")
+        if "Susanna Clarke" in author_param:
+            assert "Goodreads" not in author_param
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OLPIRANESI2W",
+                            "title": "Piranesi",
+                            "author_name": ["Susanna Clarke"],
+                            "isbn": ["9781635575637"],
+                            "first_publish_year": 2020,
+                            "description": "A labyrinthine house.",
+                            "subject": ["Fantasy"],
+                            "language": ["eng"],
+                        }
+                    ]
+                },
+            )
+        if "Gabriel García Márquez" in author_param:
+            assert "Translated" not in author_param
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OLSOLITUDE1W",
+                            "title": "One Hundred Years of Solitude",
+                            "author_name": ["Gabriel García Márquez"],
+                            "isbn": ["9780060883287"],
+                            "first_publish_year": 1967,
+                            "description": "The Buendia family in Macondo.",
+                            "subject": ["Fiction"],
+                            "language": ["eng"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"docs": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=ol_side_effect)
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    result = asyncio.run(audit_candidates(only_pending=True, limit=50))
+    assert result["audited"] == 2
+    assert result["accepted"] == 2
+    for cid in (piranesi_id, solitude_id):
+        qual = row(
+            "SELECT quality_status,provider,title_match,author_match FROM candidate_quality WHERE candidate_id=?",
+            (cid,),
+        )
+        assert qual["quality_status"] == "accepted"
+        assert qual["provider"] == "openlibrary"
+        assert qual["title_match"] >= 0.82
+        assert qual["author_match"] >= 0.65
+
+

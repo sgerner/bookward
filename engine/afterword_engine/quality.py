@@ -204,7 +204,108 @@ def _utc_audit_timestamp() -> str:
     return resolved.isoformat(sep=" ", timespec="microseconds")
 
 _TRAILING_PAREN = re.compile(r"\s*\([^()]{2,80}\)\s*$")
+_TRAILING_SUBTITLE_PAREN = re.compile(r"^(.*?)\s*\(([^()]+)\)\s*$")
+_TITLE_SUBTITLE_SEPARATOR = re.compile(r"\s+(?:-|–|—)\s+|\s*:\s*")
+_RIGHT_SUBTITLE_SEPARATOR = re.compile(r"^(.*)(?:\s+(?:-|–|—)\s+|\s*:\s*)(.+?)\s*$")
+_NUMBERED_SERIES_SUBTITLE = re.compile(
+    r"^(?:(?:a|an|the)\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\b"
+    r"|(?:book|part|vol(?:ume)?\.?|act|episode|chapter)\s+"
+    r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|"
+    r"i{1,3}|iv|vi{0,3}|ix|x)\b)",
+    re.IGNORECASE,
+)
+_PLURAL_COLLECTION_SUBTITLE = re.compile(
+    r"^(?:\d+|two|three|four|five|six|seven|eight|nine|ten)\s+",
+    re.IGNORECASE,
+)
+_EXPLICIT_GENRE_SUBTITLE = re.compile(
+    r"^(?:"
+    r"(?!the\b)(?:(?:a|an)\s+)?(?:[a-z0-9]+\s+){0,3}"
+    r"(?:novel|novella|thriller|suspense|mystery|romance|whodunit|memoir|memoirs|biography|autobiography|fable)"
+    r"(?:\s+(?:of|in|from|about|for)\b.*)?"
+    r"|(?:a|an)\s+(?:[a-z0-9]+\s+){0,3}history(?:\s+(?:of|in|from)\b.*)?"
+    r"|(?:(?:a|an)\s+(?:collection\s+of\s+)?|(?:short|selected|new\s+and\s+selected|personal|collected)\s+)?"
+    r"(?:stories|essays|poems|poetry)(?:\s+(?:of|in|from|on|about)\b.*)?"
+    r"|(?:a|an)\s+(?:[a-z0-9]+\s+){0,2}guide\s+to\b.*"
+    r")$",
+    re.IGNORECASE,
+)
+_EXPLICIT_EDITION_SUBTITLE = re.compile(
+    r"^(?:"
+    r"(?:[a-z0-9]+\s+){0,6}edition"
+    r"|unabridged|abridged|audiobook|audio|large\s+print"
+    r"|(?:trade\s+|mass\s+market\s+)?paperback|hardcover|ebook|kindle"
+    r"|(?:movie|tv|television|film|media|netflix)\s+tie\s+in"
+    r"|tie\s+in"
+    r"|illustrated|annotated|revised|expanded|revised\s+and\s+expanded"
+    r"|(?:the\s+)?complete\s+and\s+uncut|author\s+s\s+preferred\s+text"
+    r"|\d+(?:st|nd|rd|th)\s+anniversary"
+    r")$",
+    re.IGNORECASE,
+)
 _AUTHOR_SPLIT = re.compile(r"\s*(?:,|;|&|\band\b)\s*", re.IGNORECASE)
+_BRACKETED_ROLE_GROUP_RE = re.compile(r"\(([^()]+)\)|\[([^\[\]]+)\]")
+_ROLE_CLAUSE_SPLIT_RE = re.compile(r"\s*(?:,|;|&|/|\band\b)\s*", re.IGNORECASE)
+_PRIMARY_ROLE_CLAUSE_RE = re.compile(
+    r"^(?:goodreads\s+|primary\s+|original\s+|lead\s+)?(?:authors?|co-?authors?|writers?|creators?)$",
+    re.IGNORECASE,
+)
+_ATTRIBUTION_ROLE_CLAUSE_RE = re.compile(
+    r"^(?:with\s+)?(?:(?:an?|the)\s+)?"
+    r"(?:translat(?:ed|ion)|narrat(?:ed|ion)|read|perform(?:ed|ance)|"
+    r"edit(?:ed|ion)|compil(?:ed|ation)|illustrat(?:ed|ions?)|"
+    r"introduction|foreword|afterword|preface|commentary|notes|"
+    r"annotat(?:ed|ions?)|adapt(?:ed|ation))\s+by\b.*",
+    re.IGNORECASE,
+)
+_SECONDARY_ROLE_CLAUSE_RE = re.compile(
+    r"^(?:(?:series|general|volume|contributing|consulting|associate|managing|guest|anthology)\s+)?"
+    r"(?:"
+    r"translators?|translations?|trans\.?|tr\.?"
+    r"|narrators?|narrations?|readers?|performers?"
+    r"|editors?|eds?\.?|compilers?"
+    r"|illustrators?|illustrations?|illus\.?"
+    r"|artists?|cover\s+(?:artists?|illustrators?|design(?:ers?)?)|photographers?"
+    r"|introduction|introducers?|forewords?|afterwords?"
+    r"|prefaces?|commentary|commentators?|notes|annotations?"
+    r"|adapters?|adaptations?|contributors?"
+    r")$",
+    re.IGNORECASE,
+)
+_LEADING_PRIMARY_CREDIT_RE = re.compile(
+    r"^(?:written\s+by\s+|by\s+(?=\S+\s+\S)|authors?\s*:\s*)",
+    re.IGNORECASE,
+)
+_LEADING_SECONDARY_CREDIT_RE = re.compile(
+    r"^(?:"
+    r"(?:with\s+)?(?:(?:an?|the)\s+)?"
+    r"(?:translat(?:ed|ion|ors?)|narrat(?:ed|ion|ors?)|read|perform(?:ed|ers?)|"
+    r"edit(?:ed|ors?)|compil(?:ed|ers?)|illustrat(?:ed|ions?|ors?)|"
+    r"introduction|foreword|afterword|preface|commentary|notes|"
+    r"annotat(?:ed|ors?)|adapt(?:ed|ers?))\s+(?:by\b|:)"
+    r"|(?:translat(?:ors?|ed)|narrat(?:ors?|ed)|edit(?:ors?|ed)|compil(?:ers?|ed)|"
+    r"illustrat(?:ors?|ed)|introduction|foreword|afterword|preface|"
+    r"trans\.?|tr\.?|eds?\.?|illus\.?)\s*:"
+    r")\s*",
+    re.IGNORECASE,
+)
+_TRAILING_INLINE_ATTRIBUTION_RE = re.compile(
+    r"\s+with\s+(?:(?:an?|the)\s+)?(?:introduction|foreword|afterword|preface|illustrations?|notes|commentary|translation)\s+by\b.*$",
+    re.IGNORECASE,
+)
+_TRAILING_PRIMARY_CREDIT_RE = re.compile(
+    r"(?:\s+[-–—]\s+|\s*:\s*)(?:goodreads\s+)?(?:co-?)?(?:authors?|writers?)\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_SECONDARY_CREDIT_RE = re.compile(
+    r"(?:\s+[-–—]\s+|\s*:\s*)"
+    r"(?:(?:series|general|volume|contributing|associate|managing|guest)\s+)?"
+    r"(?:translators?|narrators?|editors?|compilers?|illustrators?|"
+    r"introduction|foreword|afterword|preface|contributors?|trans\.?|eds?\.?|illus\.?)\s*$",
+    re.IGNORECASE,
+)
 _LOCAL_DERIVATIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "omnibus",
@@ -285,8 +386,170 @@ def _tokens(value: object) -> set[str]:
     return set(canonical_part(value).split())
 
 
+def _split_outside_brackets(text: str, sep_re: re.Pattern[str]) -> list[str]:
+    if "(" not in text and "[" not in text:
+        return [part.strip() for part in sep_re.split(text) if part.strip()]
+    masked_chars: list[str] = []
+    paren_depth = 0
+    bracket_depth = 0
+    for ch in text:
+        if ch == "(":
+            paren_depth += 1
+            masked_chars.append("\x00")
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            masked_chars.append("\x00")
+        elif ch == "[":
+            bracket_depth += 1
+            masked_chars.append("\x00")
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+            masked_chars.append("\x00")
+        elif paren_depth > 0 or bracket_depth > 0:
+            masked_chars.append("\x00")
+        else:
+            masked_chars.append(ch)
+    masked = "".join(masked_chars)
+    parts: list[str] = []
+    start = 0
+    for match in sep_re.finditer(masked):
+        piece = text[start : match.start()].strip()
+        if piece:
+            parts.append(piece)
+        start = match.end()
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _classify_role_bracket_inner(inner: str) -> str | None:
+    raw = inner.strip()
+    if not raw:
+        return None
+    if _ATTRIBUTION_ROLE_CLAUSE_RE.match(raw):
+        return "attribution"
+    clauses = [part.strip() for part in _ROLE_CLAUSE_SPLIT_RE.split(raw) if part.strip()]
+    if not clauses:
+        return None
+    saw_primary = False
+    saw_secondary = False
+    saw_attribution = False
+    for clause in clauses:
+        if _PRIMARY_ROLE_CLAUSE_RE.match(clause):
+            saw_primary = True
+        elif _ATTRIBUTION_ROLE_CLAUSE_RE.match(clause):
+            saw_attribution = True
+        elif _SECONDARY_ROLE_CLAUSE_RE.match(clause):
+            saw_secondary = True
+        else:
+            return None
+    if saw_primary:
+        return "primary"
+    if saw_secondary:
+        return "secondary"
+    if saw_attribution:
+        return "attribution"
+    return None
+
+
+def _strip_contributor_segment(segment: str) -> tuple[str, bool, bool]:
+    """Return ``(cleaned_name, is_secondary, stripped_any)`` for an author segment."""
+
+    text = unicodedata.normalize("NFKC", segment).strip()
+    if not text:
+        return "", False, False
+    saw_primary = False
+    saw_secondary = False
+    stripped_any = False
+
+    if "(" in text or "[" in text:
+        def _replace(match: re.Match[str]) -> str:
+            nonlocal saw_primary, saw_secondary, stripped_any
+            inner = match.group(1) if match.group(1) is not None else (match.group(2) or "")
+            kind = _classify_role_bracket_inner(inner)
+            if kind == "primary":
+                saw_primary = True
+                stripped_any = True
+                return " "
+            if kind == "secondary":
+                saw_secondary = True
+                stripped_any = True
+                return " "
+            if kind == "attribution":
+                stripped_any = True
+                return " "
+            return match.group(0)
+
+        text = _BRACKETED_ROLE_GROUP_RE.sub(_replace, text).strip()
+
+    updated = _TRAILING_INLINE_ATTRIBUTION_RE.sub("", text).strip()
+    if updated != text:
+        stripped_any = True
+        text = updated
+
+    updated = _LEADING_PRIMARY_CREDIT_RE.sub("", text).strip()
+    if updated != text:
+        saw_primary = True
+        stripped_any = True
+        text = updated
+
+    updated = _LEADING_SECONDARY_CREDIT_RE.sub("", text).strip()
+    if updated != text:
+        saw_secondary = True
+        stripped_any = True
+        text = updated
+
+    updated = _TRAILING_PRIMARY_CREDIT_RE.sub("", text).strip()
+    if updated != text:
+        saw_primary = True
+        stripped_any = True
+        text = updated
+
+    updated = _TRAILING_SECONDARY_CREDIT_RE.sub("", text).strip()
+    if updated != text:
+        saw_secondary = True
+        stripped_any = True
+        text = updated
+
+    cleaned = " ".join(text.split()).strip(" ,;-–—:")
+    is_secondary = saw_secondary and not saw_primary
+    return cleaned, is_secondary, stripped_any
+
+
+def _sanitize_author_query(value: object) -> str:
+    """Strip contributor role notes and credit phrases for local matching and outbound queries."""
+
+    if isinstance(value, (list, tuple, set)):
+        raw_items = [unicodedata.normalize("NFKC", str(item or "")).strip() for item in value if item]
+    else:
+        raw_text = unicodedata.normalize("NFKC", str(value or "")).strip()
+        raw_items = [raw_text] if raw_text else []
+    if not raw_items:
+        return ""
+    primary: list[str] = []
+    secondary: list[str] = []
+    any_stripped = False
+    for raw in raw_items:
+        for piece in _split_outside_brackets(raw, _AUTHOR_SPLIT):
+            cleaned, is_secondary, stripped_any = _strip_contributor_segment(piece)
+            if stripped_any:
+                any_stripped = True
+            if not cleaned:
+                continue
+            if is_secondary:
+                secondary.append(cleaned)
+            else:
+                primary.append(cleaned)
+    if not any_stripped and not secondary:
+        return " ".join(", ".join(raw_items).split())
+    selected = primary if primary else secondary
+    return ", ".join(selected)
+
+
 def _author_tokens(value: object) -> list[str]:
-    tokens = fold_latin_part(value).split()
+    cleaned = _sanitize_author_query(value)
+    tokens = fold_latin_part(cleaned).split()
     while len(tokens) > 1 and tokens[-1] in _AUTHOR_SUFFIXES:
         tokens.pop()
     return tokens
@@ -297,26 +560,33 @@ def _split_author_values(value: object) -> list[str]:
         raw_items = [str(item) for item in value if item]
     else:
         raw_items = [str(value or "")]
-    parts: list[str] = []
+    primary: list[str] = []
+    secondary: list[str] = []
     for raw in raw_items:
-        for piece in _AUTHOR_SPLIT.split(raw):
-            cleaned = piece.strip()
-            if cleaned:
-                parts.append(cleaned)
-    return parts
+        for piece in _split_outside_brackets(raw, _AUTHOR_SPLIT):
+            cleaned, is_secondary, _stripped_any = _strip_contributor_segment(piece)
+            if not cleaned:
+                continue
+            if is_secondary:
+                secondary.append(cleaned)
+            else:
+                primary.append(cleaned)
+    return primary if primary else secondary
 
 
 def _single_author_matches(left: object, right: object) -> bool:
-    key_a = _folded_author_match_key(left)
-    key_b = _folded_author_match_key(right)
+    clean_left = _sanitize_author_query(left)
+    clean_right = _sanitize_author_query(right)
+    key_a = _folded_author_match_key(clean_left)
+    key_b = _folded_author_match_key(clean_right)
     if not key_a or not key_b:
         return False
-    norm_a = fold_latin_part(left)
-    norm_b = fold_latin_part(right)
+    norm_a = fold_latin_part(clean_left)
+    norm_b = fold_latin_part(clean_right)
     if key_a == key_b or (norm_a and norm_a == norm_b):
         return True
-    parts_a = _author_tokens(left)
-    parts_b = _author_tokens(right)
+    parts_a = _author_tokens(clean_left)
+    parts_b = _author_tokens(clean_right)
     return bool(
         len(parts_a) >= 2
         and len(parts_b) >= 2
@@ -331,22 +601,24 @@ def _single_author_matches(left: object, right: object) -> bool:
 
 
 def _single_author_similarity(left: object, right: object) -> float:
-    key_a = _folded_author_match_key(left)
-    key_b = _folded_author_match_key(right)
+    clean_left = _sanitize_author_query(left)
+    clean_right = _sanitize_author_query(right)
+    key_a = _folded_author_match_key(clean_left)
+    key_b = _folded_author_match_key(clean_right)
     if not key_a or not key_b:
         return 0.0
-    norm_a = fold_latin_part(left)
-    norm_b = fold_latin_part(right)
+    norm_a = fold_latin_part(clean_left)
+    norm_b = fold_latin_part(clean_right)
     if key_a == key_b or (norm_a and norm_a == norm_b):
         return 1.0
-    parts_a = _author_tokens(left)
-    parts_b = _author_tokens(right)
+    parts_a = _author_tokens(clean_left)
+    parts_b = _author_tokens(clean_right)
     if not parts_a or not parts_b:
         return 0.0
     token_a, token_b = set(parts_a), set(parts_b)
     shared = token_a & token_b
     overlap = len(shared) / max(1, len(token_a | token_b))
-    if _single_author_matches(left, right):
+    if _single_author_matches(clean_left, clean_right):
         return max(overlap, 0.85)
     surname_match = len(parts_a) >= 2 and len(parts_b) >= 2 and parts_a[-1] == parts_b[-1]
     conflicting_given_names = (
@@ -393,6 +665,44 @@ def _author_has_homonym_conflict(left: object, right: object) -> bool:
             ):
                 return True
     return False
+
+
+def _is_explicit_genre_or_edition_subtitle(subtitle: str) -> bool:
+    raw = subtitle.strip()
+    if not raw or _TITLE_SUBTITLE_SEPARATOR.search(raw):
+        return False
+    if _NUMBERED_SERIES_SUBTITLE.match(raw):
+        return False
+    deriv, langs = catalog_edition_markers(raw)
+    if deriv or langs:
+        return False
+    sub = canonical_part(raw)
+    if not sub:
+        return False
+    if _EXPLICIT_EDITION_SUBTITLE.match(sub):
+        return True
+    if _PLURAL_COLLECTION_SUBTITLE.match(sub):
+        return False
+    return bool(_EXPLICIT_GENRE_SUBTITLE.match(sub))
+
+
+def _strip_genre_edition_subtitle(title: object) -> str:
+    current = _title_without_format_suffix(title)
+    while current:
+        paren_match = _TRAILING_SUBTITLE_PAREN.match(current)
+        if paren_match and _is_explicit_genre_or_edition_subtitle(paren_match.group(2)):
+            stripped = _title_without_format_suffix(paren_match.group(1))
+            if stripped and stripped != current:
+                current = stripped
+                continue
+        right_match = _RIGHT_SUBTITLE_SEPARATOR.match(current)
+        if right_match and _is_explicit_genre_or_edition_subtitle(right_match.group(2)):
+            stripped = _title_without_format_suffix(right_match.group(1))
+            if stripped and stripped != current:
+                current = stripped
+                continue
+        break
+    return current
 
 
 def _strip_foreign_edition_suffix(title: object) -> str:
@@ -448,6 +758,12 @@ def _title_similarity(left: object, right: object) -> float:
     stripped_b = fold_latin_part(_title_without_format_suffix(right))
     if stripped_a != a or stripped_b != b:
         score = max(score, _string_title_similarity(stripped_a, stripped_b))
+    subtitle_stripped_a = fold_latin_part(_strip_genre_edition_subtitle(left))
+    subtitle_stripped_b = fold_latin_part(_strip_genre_edition_subtitle(right))
+    if subtitle_stripped_a and subtitle_stripped_b and (
+        subtitle_stripped_a != stripped_a or subtitle_stripped_b != stripped_b
+    ):
+        score = max(score, _string_title_similarity(subtitle_stripped_a, subtitle_stripped_b))
     if info_left.volume and info_left.volume == info_right.volume:
         base_left = fold_latin_part(_title_without_format_suffix(info_left.base_title))
         base_right = fold_latin_part(_title_without_format_suffix(info_right.base_title))
@@ -855,9 +1171,10 @@ async def _open_library_match(
     pollution_flags: set[str] | None = None,
 ) -> dict[str, Any] | None:
     query_title = _title_for_catalog_query(title) or title
+    query_author = _sanitize_author_query(author) or author
     params = {
         ("isbn" if isbn else "title"): isbn or query_title[:500],
-        **({} if isbn else {"author": author[:300]}),
+        **({} if isbn else {"author": query_author[:300]}),
         "limit": CATALOG_LIMIT,
         "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13,edition_key,language",
     }
@@ -994,8 +1311,9 @@ async def _google_books_match(
     pollution_flags: set[str] | None = None,
 ) -> dict[str, Any] | None:
     query_title = _title_for_catalog_query(title) or title
+    query_author = _sanitize_author_query(author) or author
     params = {
-        "q": f"isbn:{isbn}" if isbn else f"intitle:{query_title[:300]} inauthor:{author[:200]}",
+        "q": f"isbn:{isbn}" if isbn else f"intitle:{query_title[:300]} inauthor:{query_author[:200]}",
         "maxResults": CATALOG_LIMIT,
     }
     if google_books_api_key:
@@ -1134,7 +1452,8 @@ async def _apple_books_match(
     if isbn:
         return None
     query_title = _title_for_catalog_query(title) or title
-    term = " ".join(part for part in (query_title[:200], author[:150]) if part).strip()
+    query_author = _sanitize_author_query(author) or author
+    term = " ".join(part for part in (query_title[:200], query_author[:150]) if part).strip()
     if not term:
         return None
     fetched = await _fetch_catalog_json(
@@ -1286,9 +1605,11 @@ async def resolve_catalog_match(
     """Resolve identity first, then choose metadata independently per field."""
 
     source_isbn13, source_isbn10 = isbn_parts(isbn13, isbn10, isbn)
+    cache_title = fold_latin_part(_strip_genre_edition_subtitle(title)) or canonical_part(title)
+    cache_author = fold_latin_part(_sanitize_author_query(author)) or canonical_part(author)
     key = (
-        canonical_part(title),
-        canonical_part(author),
+        cache_title,
+        cache_author,
         source_isbn13,
         source_isbn10,
         bool(google_books_api_key),
