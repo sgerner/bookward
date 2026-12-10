@@ -883,7 +883,12 @@ def test_quality_quarantines_rate_limited_lookup_as_provider_unavailable():
     async def run():
         async with _provider_client(handler) as client:
             return await _audit_one(
-                {"id": 9, "title": "Rate Limited Book", "author": "A Writer"},
+                {
+                    "id": 9,
+                    "title": "Rate Limited Book",
+                    "author": "A Writer",
+                    "_enabled_source_urls": (),
+                },
                 client,
                 {},
             )
