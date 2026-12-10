@@ -167,6 +167,17 @@ describe('private engine client', () => {
 		expect(sanitizeEngineMessage('Librarr search failed: HTTP 401 Unauthorized', 502)).toBe(
 			'Librarr search failed: HTTP 401 Unauthorized'
 		);
+		expect(
+			sanitizeEngineMessage(
+				'Librarr connection test failed: Librarr rejected the API key (HTTP 401). Check your Librarr API key.',
+				502
+			)
+		).toBe(
+			'Librarr connection test failed: Librarr rejected the API key (HTTP 401). Check your Librarr API key.'
+		);
+		expect(
+			sanitizeEngineMessage('Librarr connection test failed: Librarr returned HTTP 500: upstream error', 502)
+		).toBe('Librarr connection test failed: Librarr returned HTTP 500: upstream error');
 		expect(sanitizeEngineMessage('Unable to fetch models.dev catalog: timed out', 502)).toBe(
 			'Unable to fetch models.dev catalog: timed out'
 		);
@@ -205,6 +216,12 @@ describe('private engine client', () => {
 		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
 		expect(
 			sanitizeEngineMessage('Librarr request failed: FileNotFoundError /var/run/librarr.sock', 502)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
+		expect(
+			sanitizeEngineMessage('Librarr connection test failed: failed reading /etc/bookward/librarr.key', 502)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
+		expect(
+			sanitizeEngineMessage('Librarr connection test failed: PermissionError: denied', 502)
 		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
 	});
 
@@ -731,6 +748,34 @@ describe('private engine client', () => {
 			}
 		);
 		expect(fenceTracker.outcome).toBe('authenticated');
+
+		fetchMock.mockReset();
+		fetchMock.mockResolvedValueOnce(
+			new Response(
+				JSON.stringify({
+					detail:
+						'Librarr connection test failed: Librarr rejected the API key (HTTP 401). Check your Librarr API key.'
+				}),
+				{
+					status: 502,
+					headers: { 'content-type': 'application/json' }
+				}
+			)
+		);
+		const librarrTestTracker: EngineVerificationTracker = { outcome: 'not_called' };
+		await withRequestContext(
+			{ sessionToken: 'session-1', verification: librarrTestTracker },
+			async () => {
+				await expect(
+					engine('/api/settings/librarr/test', { method: 'POST', body: '{}' })
+				).rejects.toMatchObject({
+					status: 502,
+					message:
+						'Librarr connection test failed: Librarr rejected the API key (HTTP 401). Check your Librarr API key.'
+				});
+			}
+		);
+		expect(librarrTestTracker.outcome).toBe('authenticated');
 
 		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 		fetchMock.mockReset();

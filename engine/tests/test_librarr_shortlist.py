@@ -1590,7 +1590,7 @@ def test_librarr_connection_test_probes_authenticated_endpoint_without_mutating_
         assert row("SELECT value FROM settings WHERE key='librarr_url'") is None
         assert row("SELECT COUNT(*) count FROM librarr_imports")["count"] == 0
 
-        # 2. 401 auth failure returns 401 and never leaks the API key
+        # 2. 401/403 auth failures return 502 with the allowlisted prefix and never leak the API key
         rejected = client.post(
             "/api/settings/librarr/test",
             json={
@@ -1599,9 +1599,57 @@ def test_librarr_connection_test_probes_authenticated_endpoint_without_mutating_
                 "media_type": "ebook",
             },
         )
-        assert rejected.status_code == 401
+        assert rejected.status_code == 502
+        assert rejected.json()["detail"].startswith("Librarr connection test failed:")
+        assert "HTTP 401" in rejected.json()["detail"]
         assert "bad-key-99" not in rejected.text
         assert ebook_probe_route.call_count == 1
+
+        ebook_probe_route.mock(
+            return_value=httpx.Response(403, json={"detail": "Forbidden for key bad-key-403"})
+        )
+        forbidden = client.post(
+            "/api/settings/librarr/test",
+            json={
+                "url": "http://librarr:5050",
+                "api_key": "bad-key-403",
+                "media_type": "ebook",
+            },
+        )
+        assert forbidden.status_code == 502
+        assert forbidden.json()["detail"].startswith("Librarr connection test failed:")
+        assert "HTTP 403" in forbidden.json()["detail"]
+        assert "bad-key-403" not in forbidden.text
+        assert ebook_probe_route.call_count == 2
+
+        ebook_probe_route.mock(
+            return_value=httpx.Response(500, text="Internal error with key secret-500-key")
+        )
+        upstream_500 = client.post(
+            "/api/settings/librarr/test",
+            json={
+                "url": "http://librarr:5050",
+                "api_key": "secret-500-key",
+                "media_type": "ebook",
+            },
+        )
+        assert upstream_500.status_code == 502
+        assert upstream_500.json()["detail"].startswith("Librarr connection test failed:")
+        assert "HTTP 500" in upstream_500.json()["detail"]
+        assert "secret-500-key" not in upstream_500.text
+        assert ebook_probe_route.call_count == 3
+
+        # Invalid Bookward session still returns 401 from auth middleware
+        unauth = client.post(
+            "/api/settings/librarr/test",
+            headers={"x-bookward-session": "expired-session"},
+            json={
+                "url": "http://librarr:5050",
+                "api_key": "probe-key-1",
+                "media_type": "audiobook",
+            },
+        )
+        assert unauth.status_code == 401
 
         # 3. Unallowlisted private LAN host is rejected with 400 before outbound HTTP
         blocked = client.post(

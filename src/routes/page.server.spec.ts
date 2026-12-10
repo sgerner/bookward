@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isHttpError, isRedirect } from "@sveltejs/kit";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ENGINE_UNAVAILABLE_MESSAGE } from "#lib/server/engine.js";
 import { actions, load } from "./+page.server";
 
 afterEach(() => {
@@ -9634,9 +9635,28 @@ describe("page actions", () => {
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
-            detail: "Librarr rejected the API key (HTTP 401).",
+            detail:
+              "Librarr connection test failed: Librarr rejected the API key (HTTP 401). Check your Librarr API key.",
           }),
-          { status: 401, headers: { "content-type": "application/json" } },
+          { status: 502, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail:
+              "Librarr connection test failed: Librarr returned HTTP 500: upstream timeout",
+          }),
+          { status: 502, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail:
+              "Librarr connection test failed: unable to read /etc/bookward/librarr.key",
+          }),
+          { status: 502, headers: { "content-type": "application/json" } },
         ),
       );
     vi.stubGlobal("fetch", fetchMock);
@@ -9675,8 +9695,30 @@ describe("page actions", () => {
         body: badForm,
       }),
     } as never)) as { status: number; data: { message: string } };
-    expect(failed.status).toBe(401);
-    expect(failed.data.message).toContain("HTTP 401");
+    expect(failed.status).toBe(502);
+    expect(failed.data.message).toBe(
+      "Librarr connection test failed: Librarr rejected the API key (HTTP 401). Check your Librarr API key.",
+    );
+
+    const unreachable = (await actions.testLibrar!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: badForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(unreachable.status).toBe(502);
+    expect(unreachable.data.message).toBe(
+      "Librarr connection test failed: Librarr returned HTTP 500: upstream timeout",
+    );
+
+    const leaked = (await actions.testLibrar!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: badForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(leaked.status).toBe(502);
+    expect(leaked.data.message).toBe(ENGINE_UNAVAILABLE_MESSAGE);
   });
 
   it("reports singular and plural source error counts when a sync completes with errors", async () => {

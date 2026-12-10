@@ -3000,4 +3000,120 @@ describe('authentication boundary', () => {
 		expect(sameOriginPost.headers.get('cache-control')).toBe('no-store');
 		expect(sameOriginPost.headers.get('referrer-policy')).toBe('no-referrer');
 	});
+
+	it('preserves bookward_session on Librarr connection test 502 errors, scrubs leaked paths, and still evicts expired sessions on 401', async () => {
+		const dispatchTestLibrar = async (
+			engineResponse: Response,
+			session = 'valid-session'
+		) => {
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(engineResponse));
+			const request = new Request('https://books.test/?/testLibrar', {
+				method: 'POST',
+				headers: {
+					origin: 'https://books.test',
+					accept: 'application/json',
+					'x-sveltekit-action': 'true',
+					'content-type': 'application/x-www-form-urlencoded'
+				},
+				body: new URLSearchParams({
+					__profile_id: 'alice-profile',
+					url: 'http://librarr:5050',
+					apiKey: 'wrong-key-99',
+					mediaType: 'audiobook'
+				})
+			});
+			const event = eventFor(request, session) as {
+				cookies: { set: ReturnType<typeof vi.fn>; delete: ReturnType<typeof vi.fn> };
+			};
+			const response = await handle({
+				event: event as never,
+				resolve: async () => {
+					const actionResult = await homeActions.testLibrar!(event as never);
+					if (isActionFailure(actionResult)) {
+						return Response.json(
+							{
+								type: 'failure',
+								status: actionResult.status,
+								data: actionResult.data
+							},
+							{ status: actionResult.status }
+						);
+					}
+					return Response.json({ type: 'success', status: 200, data: actionResult });
+				}
+			} as never);
+			return { response, event };
+		};
+
+		// 1. Rejected Librarr API key (HTTP 502) keeps bookward_session intact and returns the sanitized Librarr message
+		const rejectedMsg =
+			'Librarr connection test failed: Librarr rejected the API key (HTTP 401). Check your Librarr API key.';
+		const rejected = await dispatchTestLibrar(
+			new Response(JSON.stringify({ detail: rejectedMsg }), {
+				status: 502,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		expect(rejected.response.status).toBe(502);
+		await expect(rejected.response.json()).resolves.toMatchObject({
+			type: 'failure',
+			status: 502,
+			data: { message: rejectedMsg }
+		});
+		expect(rejected.event.cookies.delete).not.toHaveBeenCalled();
+		expect(rejected.event.cookies.set).toHaveBeenCalledWith(
+			'bookward_session',
+			'valid-session',
+			expect.objectContaining({ httpOnly: true, path: '/' })
+		);
+
+		// 2. Unreachable / upstream HTTP 500 Librarr failure (HTTP 502) keeps session and surfaces Librarr reason instead of ENGINE_UNAVAILABLE_MESSAGE
+		const upstreamMsg =
+			'Librarr connection test failed: Librarr returned HTTP 500: upstream unavailable';
+		const upstream = await dispatchTestLibrar(
+			new Response(JSON.stringify({ detail: upstreamMsg }), {
+				status: 502,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		expect(upstream.response.status).toBe(502);
+		await expect(upstream.response.json()).resolves.toMatchObject({
+			type: 'failure',
+			status: 502,
+			data: { message: upstreamMsg }
+		});
+		expect(upstream.event.cookies.delete).not.toHaveBeenCalled();
+
+		// 3. Scrubbed internal leak string (local file path) still fails closed to ENGINE_UNAVAILABLE_MESSAGE without deleting the session
+		const leaked = await dispatchTestLibrar(
+			new Response(
+				JSON.stringify({
+					detail: 'Librarr connection test failed: unable to read /etc/bookward/librarr.key'
+				}),
+				{
+					status: 502,
+					headers: { 'content-type': 'application/json' }
+				}
+			)
+		);
+		expect(leaked.response.status).toBe(503);
+		await expect(leaked.response.json()).resolves.toMatchObject({
+			message: ENGINE_UNAVAILABLE_MESSAGE
+		});
+		expect(leaked.event.cookies.delete).not.toHaveBeenCalled();
+
+		// 4. Expired Bookward session (HTTP 401 from engine auth middleware) still clears bookward_session
+		const expired = await dispatchTestLibrar(
+			new Response(JSON.stringify({ detail: 'Authentication required' }), {
+				status: 401,
+				headers: { 'content-type': 'application/json' }
+			}),
+			'expired-session'
+		);
+		expect(expired.response.status).toBe(401);
+		expect(expired.event.cookies.delete).toHaveBeenCalledWith(
+			'bookward_session',
+			expect.objectContaining({ path: '/' })
+		);
+	});
 });

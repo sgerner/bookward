@@ -14428,8 +14428,8 @@ async def test_librarr_settings(payload: LibrarrTestIn = LibrarrTestIn()):
         )
     except PermissionError as exc:
         raise HTTPException(
-            401,
-            sanitize_librarr_error(exc, api_key=resolved_key),
+            502,
+            f"Librarr connection test failed: {sanitize_librarr_error(exc, api_key=resolved_key)}",
         ) from exc
     except ValueError as exc:
         raise HTTPException(
