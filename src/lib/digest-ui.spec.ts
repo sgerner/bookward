@@ -250,4 +250,66 @@ describe("digest settings dirty guard and action controls", () => {
       },
     ]);
   });
+
+  it("tracks generic webhook edits, test/run availability, and delivery history", () => {
+    const saved: SavedDigestSettings = {
+      ...baseSaved(),
+      channels: ["webhook"],
+      webhook_url_set: true,
+      webhook_format: "json",
+      webhook_auth_header_set: true,
+      webhook_secret_set: true,
+      channel_deliveries: {
+        discord: null,
+        email: null,
+        webhook: {
+          id: "wh-1",
+          period_key: "2026-W49",
+          channel: "webhook",
+          status: "sent",
+          error: null,
+          sent_at: "2026-12-07 09:00:00",
+        },
+      },
+    };
+    const draft: DigestFormDraft = {
+      ...draftFromSaved(saved),
+      webhook: true,
+      webhookUrl: "",
+      webhookFormat: "json",
+      webhookAuthHeader: "",
+      webhookSecret: "",
+      clearWebhook: false,
+      clearWebhookAuthHeader: false,
+      clearWebhookSecret: false,
+    };
+
+    expect(hasSavedDigestChannelCredentials(saved, "webhook")).toBe(true);
+    expect(hasUnsavedDigestChanges(saved, draft)).toBe(false);
+    expect(shouldShowDigestTestButton(saved, draft, "webhook")).toBe(true);
+    expect(canTestDigestChannel(saved, draft, "webhook")).toBe(true);
+    expect(canRunDigestNow(saved, draft)).toBe(true);
+
+    // Changing format or typing a signing secret marks form dirty and disables test/run.
+    draft.webhookFormat = "text";
+    expect(hasUnsavedDigestChanges(saved, draft)).toBe(true);
+    expect(canTestDigestChannel(saved, draft, "webhook")).toBe(false);
+    expect(canRunDigestNow(saved, draft)).toBe(false);
+
+    draft.webhookFormat = "json";
+    draft.clearWebhookSecret = true;
+    expect(hasUnsavedDigestChanges(saved, draft)).toBe(true);
+
+    expect(visibleDigestDeliveries(saved).map((d) => `${d.channel}:${d.status}`)).toEqual([
+      "webhook:sent",
+    ]);
+    expect(sentDigestEditions(null, saved)).toEqual([
+      {
+        period_key: "2026-W49",
+        href: "/?view=discover&digest=1&digest_period=2026-W49",
+        channels: ["webhook"],
+        sent_at: "2026-12-07 09:00:00",
+      },
+    ]);
+  });
 });

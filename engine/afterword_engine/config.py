@@ -95,6 +95,7 @@ class Settings(BaseSettings):
     embedding_max_bytes: int = 16_000_000
     llm_rerank_max_bytes: int = 2_000_000
     discord_max_bytes: int = 1_000_000
+    webhook_max_bytes: int = 1_000_000
     oidc_max_bytes: int = 1_000_000
     oidc_cache_ttl_seconds: float = 300.0
     oidc_jwks_refresh_cooldown_seconds: float = 10.0
@@ -112,6 +113,7 @@ class Settings(BaseSettings):
     embedding_allowed_hosts: str = "ollama"
     librarr_allowed_hosts: str = "librarr"
     smtp_allowed_hosts: str = ""
+    webhook_allowed_hosts: str = ""
     # Exploration is deliberately opt-in.  The ranking path and response
     # order remain deterministic until an operator enables this flag.
     exploration_enabled: bool = False

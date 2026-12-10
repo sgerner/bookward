@@ -16,6 +16,7 @@
     ExternalLink,
     KeyRound,
     Library,
+    Link2,
     Mail,
     MessageCircle,
     RefreshCw,
@@ -979,11 +980,19 @@
   let digestSmtpSecurityOverride = $state<"none" | "starttls" | "ssl" | null>(
     null,
   );
+  let digestWebhookOverride = $state<boolean | null>(null);
+  let digestWebhookFormatOverride = $state<"json" | "text" | null>(null);
   let digestDiscordWebhook = $state("");
   let digestClearDiscord = $state(false);
   let digestSmtpUsername = $state("");
   let digestSmtpPassword = $state("");
   let digestClearSmtpCredentials = $state(false);
+  let digestWebhookUrl = $state("");
+  let digestWebhookAuthHeader = $state("");
+  let digestWebhookSecret = $state("");
+  let digestClearWebhook = $state(false);
+  let digestClearWebhookAuthHeader = $state(false);
+  let digestClearWebhookSecret = $state(false);
   type DigestPreviewBook = {
     id: number;
     title: string;
@@ -1000,6 +1009,7 @@
   };
   let digestDiscordExpanded = $state(false);
   let digestEmailExpanded = $state(false);
+  let digestWebhookExpanded = $state(false);
   let digestPreview = $state<DigestPreviewData | null>(null);
   let digestPreviewLoading = $state(false);
   let digestPreviewError = $state("");
@@ -1019,6 +1029,7 @@
     digestPreviewLoading = false;
     digestDiscordExpanded = false;
     digestEmailExpanded = false;
+    digestWebhookExpanded = false;
     revokedApiTokenIds = new Set();
     apiTokenScope = DEFAULT_API_TOKEN_SCOPE;
     apiTokenExpiration = DEFAULT_API_TOKEN_EXPIRATION;
@@ -1073,8 +1084,24 @@
     unreadableSecretSet.has("digest_smtp_username") ||
       unreadableSecretSet.has("digest_smtp_password"),
   );
+  const hasUnreadableDigestWebhookUrl = $derived(
+    unreadableSecretSet.has("digest_webhook_url"),
+  );
+  const hasUnreadableDigestWebhookAuthHeader = $derived(
+    unreadableSecretSet.has("digest_webhook_auth_header"),
+  );
+  const hasUnreadableDigestWebhookSecret = $derived(
+    unreadableSecretSet.has("digest_webhook_secret"),
+  );
+  const hasUnreadableDigestWebhook = $derived(
+    hasUnreadableDigestWebhookUrl ||
+      hasUnreadableDigestWebhookAuthHeader ||
+      hasUnreadableDigestWebhookSecret,
+  );
   const hasUnreadableDigestSecret = $derived(
-    hasUnreadableDigestDiscord || hasUnreadableDigestSmtp,
+    hasUnreadableDigestDiscord ||
+      hasUnreadableDigestSmtp ||
+      hasUnreadableDigestWebhook,
   );
   const digestSettings = $derived(profile.digest);
   const digestEnabled = $derived(
@@ -1088,6 +1115,9 @@
   );
   const digestEmail = $derived(
     digestEmailOverride ?? digestSettings.channels.includes("email"),
+  );
+  const digestWebhook = $derived(
+    digestWebhookOverride ?? digestSettings.channels.includes("webhook"),
   );
   const digestDay = $derived(digestDayOverride ?? digestSettings.day);
   const digestTime = $derived(digestTimeOverride ?? digestSettings.time);
@@ -1116,10 +1146,14 @@
   const digestSmtpSecurity = $derived(
     digestSmtpSecurityOverride ?? digestSettings.smtp_security,
   );
+  const digestWebhookFormat = $derived(
+    digestWebhookFormatOverride ?? digestSettings.webhook_format ?? "json",
+  );
   const digestDraft = $derived({
     enabled: digestEnabled,
     discord: digestDiscord,
     email: digestEmail,
+    webhook: digestWebhook,
     day: digestDay,
     time: digestTime,
     timezone: digestTimezone,
@@ -1137,17 +1171,30 @@
     smtpUsername: digestSmtpUsername,
     smtpPassword: digestSmtpPassword,
     clearSmtpCredentials: digestClearSmtpCredentials,
+    webhookUrl: digestWebhookUrl,
+    webhookFormat: digestWebhookFormat,
+    webhookAuthHeader: digestWebhookAuthHeader,
+    webhookSecret: digestWebhookSecret,
+    clearWebhook: digestClearWebhook,
+    clearWebhookAuthHeader: digestClearWebhookAuthHeader,
+    clearWebhookSecret: digestClearWebhookSecret,
   });
   const digestDirty = $derived(
     hasUnsavedDigestChanges(digestSettings, digestDraft) ||
       (hasUnreadableDigestDiscord && digestClearDiscord) ||
-      (hasUnreadableDigestSmtp && digestClearSmtpCredentials),
+      (hasUnreadableDigestSmtp && digestClearSmtpCredentials) ||
+      (hasUnreadableDigestWebhookUrl && digestClearWebhook) ||
+      (hasUnreadableDigestWebhookAuthHeader && digestClearWebhookAuthHeader) ||
+      (hasUnreadableDigestWebhookSecret && digestClearWebhookSecret),
   );
   const showDiscordFields = $derived(
     digestDiscord || digestDiscordExpanded || hasUnreadableDigestDiscord,
   );
   const showEmailFields = $derived(
     digestEmail || digestEmailExpanded || hasUnreadableDigestSmtp,
+  );
+  const showWebhookFields = $derived(
+    digestWebhook || digestWebhookExpanded || hasUnreadableDigestWebhook,
   );
   const channelDigestDeliveries = $derived(visibleDigestDeliveries(digestSettings));
   const sentDigestEditionList = $derived(
@@ -1297,6 +1344,7 @@
       onlyNew: digestOnlyNewOverride,
       discord: digestDiscordOverride,
       email: digestEmailOverride,
+      webhook: digestWebhookOverride,
       day: digestDayOverride,
       time: digestTimeOverride,
       timezone: digestTimezoneOverride,
@@ -1308,22 +1356,26 @@
       smtpHost: digestSmtpHostOverride,
       smtpPort: digestSmtpPortOverride,
       smtpSecurity: digestSmtpSecurityOverride,
+      webhookFormat: digestWebhookFormatOverride,
     };
     const nextEnabled = formData.get("enabled") === "on";
     const nextOnlyNew = formData.get("onlyNew") === "on";
     const channels = formData.getAll("channels");
     const nextDiscord = channels.includes("discord");
     const nextEmail = channels.includes("email");
+    const nextWebhook = channels.includes("webhook");
     digestEnabledOverride = nextEnabled;
     digestOnlyNewOverride = nextOnlyNew;
     digestDiscordOverride = nextDiscord;
     digestEmailOverride = nextEmail;
+    digestWebhookOverride = nextWebhook;
     return {
       commit: () => {
         digestEnabledOverride = null;
         digestOnlyNewOverride = null;
         digestDiscordOverride = null;
         digestEmailOverride = null;
+        digestWebhookOverride = null;
         digestDayOverride = null;
         digestTimeOverride = null;
         digestTimezoneOverride = null;
@@ -1335,11 +1387,18 @@
         digestSmtpHostOverride = null;
         digestSmtpPortOverride = null;
         digestSmtpSecurityOverride = null;
+        digestWebhookFormatOverride = null;
         digestDiscordWebhook = "";
         digestClearDiscord = false;
         digestSmtpUsername = "";
         digestSmtpPassword = "";
         digestClearSmtpCredentials = false;
+        digestWebhookUrl = "";
+        digestWebhookAuthHeader = "";
+        digestWebhookSecret = "";
+        digestClearWebhook = false;
+        digestClearWebhookAuthHeader = false;
+        digestClearWebhookSecret = false;
         digestPreview = null;
         digestPreviewError = "";
       },
@@ -1348,6 +1407,7 @@
         digestOnlyNewOverride = previousOverrides.onlyNew;
         digestDiscordOverride = previousOverrides.discord;
         digestEmailOverride = previousOverrides.email;
+        digestWebhookOverride = previousOverrides.webhook;
         digestDayOverride = previousOverrides.day;
         digestTimeOverride = previousOverrides.time;
         digestTimezoneOverride = previousOverrides.timezone;
@@ -1359,6 +1419,7 @@
         digestSmtpHostOverride = previousOverrides.smtpHost;
         digestSmtpPortOverride = previousOverrides.smtpPort;
         digestSmtpSecurityOverride = previousOverrides.smtpSecurity;
+        digestWebhookFormatOverride = previousOverrides.webhookFormat;
       },
     };
   }
@@ -3375,7 +3436,7 @@
           <section aria-labelledby="settings-digest-delivery-heading" class="min-w-0 preset-tonal-surface p-4 sm:p-5">
             <div class="mb-4 min-w-0">
               <h3 id="settings-digest-delivery-heading" class="font-semibold text-surface-950-50">Delivery</h3>
-              <p class="mt-1 text-sm text-surface-700-300">Configure and test one or both channels before turning on the schedule.</p>
+              <p class="mt-1 text-sm text-surface-700-300">Configure and test one or more channels before turning on the schedule.</p>
             </div>
             <div class="grid min-w-0 gap-3">
               <div role="group" aria-labelledby="digest-discord-label" class="relative min-w-0 border border-surface-300-700/50 p-4">
@@ -3458,6 +3519,49 @@
                   {#if digestSettings.smtp_username_set || digestSettings.smtp_password_set || hasUnreadableDigestSmtp}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearSmtpCredentials" checked={digestClearSmtpCredentials} onchange={(event) => (digestClearSmtpCredentials = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved credentials</label>{/if}
                 </div>{:else}<input type="hidden" name="emailTo" value={digestEmailTo} /><input type="hidden" name="emailFrom" value={digestEmailFrom} /><input type="hidden" name="smtpHost" value={digestSmtpHost} /><input type="hidden" name="smtpPort" value={digestSmtpPort} /><input type="hidden" name="smtpSecurity" value={digestSmtpSecurity} /><input type="hidden" name="smtpUsername" value={digestSmtpUsername} /><input type="hidden" name="smtpPassword" value={digestSmtpPassword} />{#if digestClearSmtpCredentials}<input type="hidden" name="clearSmtpCredentials" value="on" />{/if}{/if}
               </div>
+
+              <div role="group" aria-labelledby="digest-webhook-label" class="relative min-w-0 border border-surface-300-700/50 p-4">
+                <div class="relative flex min-w-0 items-center gap-3">
+                  <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary" aria-hidden="true"><Link2 size={17} /></span>
+                  <div class="min-w-0 flex-1">
+                    <label id="digest-webhook-label" for="digest-webhook" class="block cursor-pointer font-medium text-surface-950-50 after:absolute after:inset-0 after:z-10 after:content-['']">Webhook</label>
+                    <p id="digest-webhook-description" class="mt-0.5 text-xs text-surface-700-300">POST JSON or plain text to any endpoint</p>
+                  </div>
+                  <SwitchControl
+                    id="digest-webhook"
+                    name="channels"
+                    value="webhook"
+                    ariaLabelledBy="digest-webhook-label"
+                    ariaDescribedBy="digest-webhook-description"
+                    class="z-20"
+                    bind:checked={() => digestWebhook, (next) => (digestWebhookOverride = next)}
+                  />
+                </div>
+                {#if !digestWebhook}
+                  <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+                    {#if digestSettings.webhook_url_set}<span class="badge preset-tonal-surface">Webhook saved · off schedule</span>{/if}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                      aria-expanded={showWebhookFields}
+                      onclick={() => (digestWebhookExpanded = !digestWebhookExpanded)}
+                    >
+                      {showWebhookFields ? "Hide webhook settings" : digestSettings.webhook_url_set ? "Edit webhook" : "Configure webhook"}
+                    </button>
+                  </div>
+                {/if}
+                {#if showWebhookFields}<div in:slide={{ duration: motionDuration(200) }} out:fade={{ duration: motionDuration(140) }} class="mt-4 min-w-0 space-y-3 border-t border-surface-300-700/40 pt-4">
+                  <label class="block min-w-0 text-sm font-medium text-surface-800-200">Webhook URL<input class="input mt-2" name="webhookUrl" type="url" value={digestWebhookUrl} oninput={(event) => (digestWebhookUrl = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.webhook_url_set ? "Already configured · leave blank to keep" : "https://ntfy.example.com/bookward"} /></label>
+                  <label class="block min-w-0 text-sm font-medium text-surface-800-200">Payload format<select class="select mt-2" name="webhookFormat" value={digestWebhookFormat} onchange={(event) => (digestWebhookFormatOverride = (event.currentTarget as HTMLSelectElement).value as "json" | "text")}><option value="json" selected={digestWebhookFormat === "json"}>Structured JSON</option><option value="text" selected={digestWebhookFormat === "text"}>Plain text</option></select></label>
+                  <div class="grid min-w-0 gap-3 sm:grid-cols-2">
+                    <label class="block min-w-0 text-sm font-medium text-surface-800-200">Authorization header<input class="input mt-2" name="webhookAuthHeader" type="text" autocomplete="off" value={digestWebhookAuthHeader} oninput={(event) => (digestWebhookAuthHeader = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.webhook_auth_header_set ? "Already configured · leave blank" : "Bearer token · optional"} /></label>
+                    <label class="block min-w-0 text-sm font-medium text-surface-800-200">Signing secret<input class="input mt-2" name="webhookSecret" type="password" value={digestWebhookSecret} oninput={(event) => (digestWebhookSecret = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.webhook_secret_set ? "Already configured · leave blank" : "HMAC-SHA256 · optional"} /></label>
+                  </div>
+                  {#if digestSettings.webhook_url_set || hasUnreadableDigestWebhookUrl}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearWebhook" checked={digestClearWebhook} onchange={(event) => (digestClearWebhook = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved webhook URL</label>{/if}
+                  {#if digestSettings.webhook_auth_header_set || hasUnreadableDigestWebhookAuthHeader}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearWebhookAuthHeader" checked={digestClearWebhookAuthHeader} onchange={(event) => (digestClearWebhookAuthHeader = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved authorization header</label>{/if}
+                  {#if digestSettings.webhook_secret_set || hasUnreadableDigestWebhookSecret}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearWebhookSecret" checked={digestClearWebhookSecret} onchange={(event) => (digestClearWebhookSecret = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved signing secret</label>{/if}
+                </div>{:else}<input type="hidden" name="webhookUrl" value={digestWebhookUrl} /><input type="hidden" name="webhookFormat" value={digestWebhookFormat} /><input type="hidden" name="webhookAuthHeader" value={digestWebhookAuthHeader} /><input type="hidden" name="webhookSecret" value={digestWebhookSecret} />{#if digestClearWebhook}<input type="hidden" name="clearWebhook" value="on" />{/if}{#if digestClearWebhookAuthHeader}<input type="hidden" name="clearWebhookAuthHeader" value="on" />{/if}{#if digestClearWebhookSecret}<input type="hidden" name="clearWebhookSecret" value="on" />{/if}{/if}
+              </div>
             </div>
           </section>
         </div>
@@ -3489,11 +3593,11 @@
         {#if digestPreviewLoading}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if}
         Preview matching books
       </button>
-      {#each ["discord", "email"] as const as channel}
+      {#each ["discord", "email", "webhook"] as const as channel}
         {#if shouldShowDigestTestButton(digestSettings, digestDraft, channel)}<form method="POST" action="?/sendDigestTest" aria-labelledby={`settings-digest-test-${channel}-button`} use:enhance={setPending(`digest-test-${channel}`)}>
           <ProfileField profileId={data.user?.profile_id} view={activeView} />
           <input type="hidden" name="channel" value={channel} />
-          <button id={`settings-digest-test-${channel}-button`} class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else if channel === "discord"}<MessageCircle size={15} />{:else}<Mail size={15} />{/if} Send {channel} test</button>
+          <button id={`settings-digest-test-${channel}-button`} class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else if channel === "discord"}<MessageCircle size={15} />{:else if channel === "webhook"}<Link2 size={15} />{:else}<Mail size={15} />{/if} Send {channel} test</button>
         </form>{/if}
       {/each}
       <form method="POST" action="?/runDigest" aria-labelledby="settings-run-digest-button" use:enhance={setPending("digest-run")} class="sm:ml-auto">
@@ -3560,7 +3664,7 @@
     {#if channelDigestDeliveries.length > 0}
       <div class="mt-4 space-y-2">
         {#each channelDigestDeliveries as delivery (delivery.channel)}
-          {@const channelLabel = delivery.channel === "discord" ? "Discord" : "Email"}
+          {@const channelLabel = delivery.channel === "discord" ? "Discord" : delivery.channel === "webhook" ? "Webhook" : "Email"}
           <div class={`flex min-w-0 flex-wrap items-center gap-3 border-l-2 p-3 text-sm ${delivery.status === "failed" ? "border-error-500 preset-tonal-error" : delivery.status === "sent" ? "border-success-500 preset-tonal-success" : "border-secondary-500 preset-tonal-secondary"}`}>
             {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<Clock size={16} class="shrink-0" aria-hidden="true" />{/if}
             <span class="min-w-0 flex-1 break-words">{channelLabel} weekly delivery{#if delivery.period_key}{` (${delivery.period_key})`}{/if}: <strong>{delivery.status}</strong>{#if delivery.sent_at}{` · ${formatDeliveryDate(delivery.sent_at)}`}{:else if delivery.updated_at}{` · ${formatDeliveryDate(delivery.updated_at)}`}{/if}{#if delivery.error}<span class="mt-1 block text-xs">{delivery.error}</span>{/if}</span>
@@ -3577,7 +3681,7 @@
           {#each sentDigestEditionList as edition (edition.period_key)}
             <li class="flex min-w-0 flex-wrap items-center justify-between gap-2 text-surface-800-200">
               <span class="min-w-0 flex-1 break-words">
-                <strong class="font-medium text-surface-950-50">{edition.period_key}</strong>{#if edition.channels.length > 0}{` · ${edition.channels.map((channel) => (channel === "discord" ? "Discord" : "Email")).join(", ")}`}{/if}{#if edition.sent_at}{` · ${formatDeliveryDate(edition.sent_at)}`}{/if}
+                <strong class="font-medium text-surface-950-50">{edition.period_key}</strong>{#if edition.channels.length > 0}{` · ${edition.channels.map((channel) => (channel === "discord" ? "Discord" : channel === "webhook" ? "Webhook" : "Email")).join(", ")}`}{/if}{#if edition.sent_at}{` · ${formatDeliveryDate(edition.sent_at)}`}{/if}
               </span>
               <a
                 href={edition.href}

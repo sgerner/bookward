@@ -1189,3 +1189,229 @@ def test_send_discord_offloads_dns_and_pins_transport_with_error_sanitization(mo
     assert hook_token not in str(err_info.value)
     assert public_ip not in str(err_info.value.__cause__)
     assert hook_token not in str(err_info.value.__cause__)
+
+
+@respx.mock
+def test_generic_webhook_ssrf_allowlist_and_secret_persistence(tmp_path, monkeypatch):
+    import socket
+    from fastapi.testclient import TestClient
+    from afterword_engine import database, main
+
+    db_path = tmp_path / "webhook.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "webhook_allowed_hosts", "")
+    database.initialize(seed_demo=False)
+
+    public_ip = "93.184.216.34"
+
+    def fake_getaddrinfo(host, port, *_args, **_kwargs):
+        if host == "hooks.example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, port))]
+        if host == "ntfy.internal":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.42", port))]
+        raise socket.gaierror(f"unknown host {host}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    with TestClient(main.app) as client:
+        headers = _auth_headers(client)
+        # 1. Reject loopback, private IP, and non-HTTPS public URLs when not allowlisted.
+        for bad_url in (
+            "http://127.0.0.1:8080/topic",
+            "http://10.0.0.42/topic",
+            "https://10.0.0.42/topic",
+            "http://hooks.example.com/bookward",
+            "https://ntfy.internal/bookward",
+        ):
+            res = client.put(
+                "/api/digest/settings",
+                headers=headers,
+                json={
+                    "enabled": False,
+                    "channels": ["webhook"],
+                    "webhook_url": bad_url,
+                },
+            )
+            assert res.status_code == 400, (bad_url, res.status_code, res.text)
+
+        # 2. Save a valid public HTTPS webhook with auth header and signing secret.
+        secret_url = "https://hooks.example.com/secret-topic-xyz?token=abc"
+        auth_value = "Bearer super-secret-token"
+        signing_secret = "hmac-signing-secret-123"
+        res = client.put(
+            "/api/digest/settings",
+            headers=headers,
+            json={
+                "enabled": False,
+                "channels": ["webhook"],
+                "webhook_url": secret_url,
+                "webhook_format": "json",
+                "webhook_auth_header": auth_value,
+                "webhook_secret": signing_secret,
+            },
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()["digest"]
+        assert body["channels"] == ["webhook"]
+        assert body["webhook_url_set"] is True
+        assert body["webhook_auth_header_set"] is True
+        assert body["webhook_secret_set"] is True
+        assert body["webhook_format"] == "json"
+        # Decrypted secrets must never be returned to the frontend.
+        serialized = json.dumps(body)
+        assert secret_url not in serialized
+        assert auth_value not in serialized
+        assert signing_secret not in serialized
+
+        # Values stored in SQLite must be Fernet-encrypted (not plaintext).
+        with database.connect() as con:
+            for key, raw in (
+                ("digest_webhook_url", secret_url),
+                ("digest_webhook_auth_header", auth_value),
+                ("digest_webhook_secret", signing_secret),
+            ):
+                row_data = con.execute(
+                    "SELECT value, secret FROM settings WHERE key=?", (key,)
+                ).fetchone()
+                assert row_data is not None
+                assert row_data["secret"] == 1
+                assert row_data["value"] != raw
+                assert raw not in row_data["value"]
+
+        # 3. Allow an internal HTTP host only when explicitly listed in AFTERWORD_WEBHOOK_ALLOWED_HOSTS.
+        monkeypatch.setattr(settings, "webhook_allowed_hosts", "ntfy.internal")
+        res = client.put(
+            "/api/digest/settings",
+            headers=headers,
+            json={
+                "enabled": False,
+                "channels": ["webhook"],
+                "webhook_url": "http://ntfy.internal:8080/bookward",
+                "webhook_format": "text",
+            },
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["digest"]["webhook_format"] == "text"
+        assert res.json()["digest"]["webhook_url_set"] is True
+
+
+@respx.mock
+def test_generic_webhook_json_text_hmac_and_independent_retry(tmp_path, monkeypatch):
+    import hashlib
+    import hmac
+    import socket
+    from afterword_engine import database
+
+    db_path = tmp_path / "webhook_dispatch.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "webhook_allowed_hosts", "ntfy.local")
+    database.initialize(seed_demo=False)
+
+    public_ip = "93.184.216.34"
+
+    def fake_getaddrinfo(host, port, *_args, **_kwargs):
+        if host == "hooks.example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, port))]
+        raise socket.gaierror(f"unknown host {host}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    # Seed one accepted recommended candidate.
+    with database.connect() as con:
+        cur = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,is_default) VALUES('Test Feed','https://feed.example.com','web',1,0)"
+        )
+        source_id = cur.lastrowid
+        con.execute(
+            "INSERT INTO candidates(id,title,author,description,source_id,score,explanation,status,normalized_key) "
+            "VALUES(101,'Piranesi','Susanna Clarke','Labyrinth',?,92.5,'[\"Matches literary fantasy\"]','recommended','piranesi|susanna clarke')",
+            (source_id,),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,audit_version) VALUES(101,'accepted',1)"
+        )
+        con.commit()
+
+    signing_secret = "top-secret-hmac-key"
+    auth_header = "Bearer ntfy-token-42"
+
+    # 1. JSON format with HMAC-SHA256 signature and Authorization header on pinned public HTTPS host.
+    json_route = respx.post(f"https://{public_ip}/digest-hook").mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    json_values = {
+        "digest_enabled": "1",
+        "digest_channels": "webhook",
+        "digest_minimum_score": "80",
+        "digest_maximum_books": "5",
+        "digest_app_url": "https://bookward.example.com",
+        "digest_webhook_url": "https://hooks.example.com/digest-hook",
+        "digest_webhook_format": "json",
+        "digest_webhook_auth_header": auth_header,
+        "digest_webhook_secret": signing_secret,
+    }
+    test_result = asyncio.run(digest.send_digest(json_values, test_channel="webhook"))
+    assert test_result["status"] == "sent"
+    assert json_route.call_count == 1
+    req = json_route.calls[0].request
+    assert req.url.host == public_ip
+    assert req.headers["host"] == "hooks.example.com"
+    assert req.headers["authorization"] == auth_header
+    expected_sig = (
+        "sha256="
+        + hmac.new(signing_secret.encode("utf-8"), req.content, hashlib.sha256).hexdigest()
+    )
+    assert req.headers["x-bookward-signature-256"] == expected_sig
+    parsed_json = json.loads(req.content.decode("utf-8"))
+    assert parsed_json["event"] == "digest.test"
+    assert parsed_json["count"] == 0
+    assert parsed_json["books"] == []
+
+    # 2. Plain-text format with Title header on allowlisted HTTP ntfy host, failing first then retrying independently.
+    respx.routes.clear()
+    fail_route = respx.post("http://ntfy.local:8080/bookward-topic").mock(
+        return_value=httpx.Response(503, text="temporarily unavailable")
+    )
+    text_values = {
+        **json_values,
+        "digest_webhook_url": "http://ntfy.local:8080/bookward-topic",
+        "digest_webhook_format": "text",
+    }
+    run_result = asyncio.run(digest.send_digest(text_values))
+    assert run_result["status"] == "failed"
+    assert fail_route.call_count == 1
+    delivery_id = run_result["deliveries"][0]["id"]
+    delivery_row = database.row(
+        "SELECT channel,status,recipient,error FROM notification_deliveries WHERE id=?",
+        (delivery_id,),
+    )
+    assert delivery_row["channel"] == "webhook"
+    assert delivery_row["status"] == "failed"
+    assert delivery_row["recipient"] == "Webhook"
+    assert "bookward-topic" not in (delivery_row["error"] or "")
+    assert "HTTP 503" in (delivery_row["error"] or "")
+
+    # Now endpoint recovers -> retry_delivery succeeds and sends Title + text/plain + HMAC.
+    respx.routes.clear()
+    ok_route = respx.post("http://ntfy.local:8080/bookward-topic").mock(
+        return_value=httpx.Response(200, text="accepted")
+    )
+    retry_result = asyncio.run(digest.retry_delivery(delivery_id, text_values))
+    assert retry_result["status"] == "sent"
+    assert ok_route.call_count == 1
+    retry_req = ok_route.calls[0].request
+    assert retry_req.headers["content-type"].startswith("text/plain")
+    assert retry_req.headers["title"] == "Bookward: 1 new book recommendation"
+    assert retry_req.headers["authorization"] == auth_header
+    retry_sig = (
+        "sha256="
+        + hmac.new(
+            signing_secret.encode("utf-8"), retry_req.content, hashlib.sha256
+        ).hexdigest()
+    )
+    assert retry_req.headers["x-bookward-signature-256"] == retry_sig
+    assert "Piranesi" in retry_req.content.decode("utf-8")
+
+    safe = digest.safe_digest_settings(text_values)
+    assert safe["channel_deliveries"]["webhook"]["status"] == "sent"
+

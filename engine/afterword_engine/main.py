@@ -3746,7 +3746,7 @@ class SourceBulkToggleIn(BaseModel):
 
 class DigestSettingsIn(BaseModel):
     enabled: bool = False
-    channels: list[Literal["discord", "email"]] = Field(default_factory=list)
+    channels: list[Literal["discord", "email", "webhook"]] = Field(default_factory=list)
     day: int = Field(default=1, ge=1, le=7)
     time: str = "09:00"
     timezone: str = "UTC"
@@ -3764,10 +3764,14 @@ class DigestSettingsIn(BaseModel):
     smtp_security: Literal["none", "starttls", "ssl"] = "starttls"
     smtp_username: str | None = None
     smtp_password: str | None = None
+    webhook_url: str | None = None
+    webhook_format: Literal["json", "text"] = "json"
+    webhook_auth_header: str | None = None
+    webhook_secret: str | None = None
 
 
 class DigestTestIn(BaseModel):
-    channel: Literal["discord", "email"] | None = None
+    channel: Literal["discord", "email", "webhook"] | None = None
 
 class UrlIn(BaseModel): url: HttpUrl
 
@@ -14657,6 +14661,15 @@ def _save_digest_settings(updates: dict):
         merged["channels"] = [ch for ch in merged["channels"] if ch != "discord"]
         if not merged["channels"]:
             merged["enabled"] = False
+    if (
+        "channels" not in updates
+        and "webhook_url" in updates
+        and not str(updates.get("webhook_url") or "").strip()
+        and "webhook" in merged["channels"]
+    ):
+        merged["channels"] = [ch for ch in merged["channels"] if ch != "webhook"]
+        if not merged["channels"]:
+            merged["enabled"] = False
     try:
         validate_digest_config(merged, previous=existing)
     except ValueError as exc:
@@ -14691,6 +14704,10 @@ def _save_digest_settings(updates: dict):
         "digest_smtp_security": merged["smtp_security"],
         "digest_smtp_username": merged["smtp_username"],
         "digest_smtp_password": merged["smtp_password"],
+        "digest_webhook_url": merged["webhook_url"],
+        "digest_webhook_format": merged["webhook_format"],
+        "digest_webhook_auth_header": merged["webhook_auth_header"],
+        "digest_webhook_secret": merged["webhook_secret"],
     }
     untouched_digest_secrets = [
         setting_key
@@ -14698,6 +14715,9 @@ def _save_digest_settings(updates: dict):
             "digest_discord_webhook_url": "discord_webhook_url",
             "digest_smtp_username": "smtp_username",
             "digest_smtp_password": "smtp_password",
+            "digest_webhook_url": "webhook_url",
+            "digest_webhook_auth_header": "webhook_auth_header",
+            "digest_webhook_secret": "webhook_secret",
         }.items()
         if update_key not in updates
     ]
@@ -14814,7 +14834,7 @@ def test_digest(payload: DigestTestIn = DigestTestIn()):
         else:
             configured = [
                 candidate
-                for candidate in ("discord", "email")
+                for candidate in ("discord", "email", "webhook")
                 if has_digest_channel_credentials(config, candidate)
             ]
             if len(configured) != 1:
