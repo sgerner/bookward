@@ -18,6 +18,7 @@ NON_DISCOVERY_ITEM_STATUSES = frozenset(
         "decisions",
         "excluded",
         "read",
+        "checked",
     }
 )
 

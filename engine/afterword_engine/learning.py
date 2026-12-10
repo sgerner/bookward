@@ -92,7 +92,7 @@ HISTORICAL_READ_SOURCES = frozenset(
         "fable_csv",
     }
 )
-INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "maybe_later", "hidden"})
+INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "maybe_later", "hidden", "checked"})
 READ_OUTCOME_LABEL_KINDS = (
     "completed_unrated",
     "rating_positive",

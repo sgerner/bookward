@@ -66,7 +66,7 @@ HISTORICAL_READ_SOURCES = frozenset(
         "fable_csv",
     }
 )
-INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "hidden"})
+INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "hidden", "checked"})
 
 CARD_INSPECTION_KINDS = frozenset({"detail_open", "source_open", "librarr_search"})
 EXPLICIT_REJECTION_KINDS = frozenset({"reject", "explicit_feedback"})

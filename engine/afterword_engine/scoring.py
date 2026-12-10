@@ -1655,7 +1655,7 @@ def _load_library_status_context(reads: list[dict]) -> dict[str, object]:
                 "COALESCE(q.isbn10, '') AS quality_isbn10 "
                 "FROM candidates c "
                 "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
-                f"WHERE c.status IN ('saved', 'imported', 'maybe_later') "
+                f"WHERE c.status IN ('saved', 'imported', 'maybe_later', 'recommended', 'new', '{DORMANT_CHECK_STATUS}') "
                 f"OR {active_rejected_candidate_sql('c', 'f')} "
                 "OR ("
                 "c.status = 'rejected' "
@@ -1710,7 +1710,15 @@ def _resolve_library_status_from_context(
             cand_by_status.setdefault(str(crow.get("status") or ""), crow)
 
     matched_candidate_id: int | None = None
-    for status_name in ("imported", "saved", "maybe_later", "rejected"):
+    for status_name in (
+        "imported",
+        "saved",
+        "maybe_later",
+        "rejected",
+        "recommended",
+        "new",
+        DORMANT_CHECK_STATUS,
+    ):
         if status_name in cand_by_status:
             matched_candidate_id = int(cand_by_status[status_name]["id"])
             break
