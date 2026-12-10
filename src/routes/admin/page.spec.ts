@@ -641,4 +641,89 @@ describe('admin page SSR', () => {
 		expect(body).toContain('Pending invite link');
 		expect(body).toContain('Dec 8, 2026, 6:00 PM UTC');
 	});
+
+	it('renders active session counts, UTC last-active or Never signed in, Sessions (N) toggle with Label-in-Name, and self Account settings link', () => {
+		const { body } = render(AdminPage, {
+			props: {
+				data: {
+					theme: DEFAULT_THEME,
+					mode: DEFAULT_MODE,
+					themeCss: null,
+					themeColor: getThemeColor(DEFAULT_THEME, 'dark'),
+					user: {
+						id: 'admin-1',
+						profile_id: 'legacy',
+						username: 'owner',
+						has_local_username: true,
+						display_name: 'Owner Admin',
+						role: 'admin',
+						must_change_password: false
+					},
+					current_user_id: 'admin-1',
+					accounts: [
+						{
+							id: 'admin-1',
+							profile_id: 'legacy',
+							username: 'owner',
+							has_local_username: true,
+							display_name: 'Owner Admin',
+							role: 'admin',
+							status: 'active',
+							active_session_count: 1,
+							last_active_at: '2026-12-09T08:45:00+00:00'
+						},
+						{
+							id: 'reader-maya',
+							profile_id: 'profile-maya',
+							username: 'maya',
+							has_local_username: true,
+							display_name: 'Maya Chen',
+							role: 'user',
+							status: 'active',
+							active_session_count: 3,
+							last_active_at: '2026-12-09T08:30:00+00:00'
+						},
+						{
+							id: 'reader-new',
+							profile_id: 'profile-new',
+							username: 'newbie',
+							has_local_username: true,
+							display_name: 'New Reader',
+							role: 'user',
+							status: 'active',
+							active_session_count: 0,
+							last_active_at: null
+						}
+					],
+					identityBackup: null,
+					password_enabled: true,
+					recent_auth_verified: false
+				},
+				form: {
+					formId: 'confirmReauth-reader-maya',
+					error: true,
+					message: 'Current password is incorrect',
+					fieldErrors: { current_password: 'Current password is incorrect' }
+				} as never
+			}
+		});
+
+		expect(body).toContain('1 active session');
+		expect(body).toContain('Last active Dec 9, 2026, 8:45 AM UTC');
+		expect(body).toContain('3 active sessions');
+		expect(body).toContain('Last active Dec 9, 2026, 8:30 AM UTC');
+		expect(body).toContain('0 active sessions');
+		expect(body).toContain('Never signed in');
+		// Managed accounts get Sessions (N) toggle with WCAG 2.5.3 Label in Name
+		expect(body).toContain('aria-label="Sessions (3) for Maya Chen"');
+		expect(body).toContain('aria-label="Sessions (0) for New Reader"');
+		// Admin's own card does NOT get a Sessions toggle; keeps Account settings link
+		expect(body).not.toContain('aria-label="Sessions (1) for Owner Admin"');
+		expect(body).toContain('href="/account">Account settings</a>');
+		// Expanded drawer on confirmReauth error shows inline step-up confirmation form
+		expect(body).toContain('id="sessions-panel-reader-maya"');
+		expect(body).toContain('action="?/confirmReauth"');
+		expect(body).toContain('aria-label="Confirm password to sign out sessions for Maya Chen"');
+		expect(body).toContain('Current password is incorrect');
+	});
 });
