@@ -4143,6 +4143,96 @@ describe("page actions", () => {
     });
   });
 
+  it("signals reloadWorkspace when decide promotes a dormant checked candidate and omits it for known candidates", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 55,
+            status: "saved",
+            previous_status: "checked",
+            decision_id: 101,
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 56,
+            status: "saved",
+            previous_status: "recommended",
+            decision_id: 102,
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const dormantBody = new FormData();
+    dormantBody.set("id", "55");
+    dormantBody.set("status", "saved");
+    const dormantResult = await actions.decide!({
+      request: new Request("http://afterword.test", { method: "POST", body: dormantBody }),
+    } as never);
+    expect(dormantResult).toEqual({
+      message: "Saved to your shortlist.",
+      reloadWorkspace: true,
+      undo_id: 101,
+      id: 55,
+      undo_label: "shortlisting this book",
+      delta: {
+        books: [{ id: 55, status: "saved" }],
+      },
+    });
+
+    const knownBody = new FormData();
+    knownBody.set("id", "56");
+    knownBody.set("status", "saved");
+    const knownResult = await actions.decide!({
+      request: new Request("http://afterword.test", { method: "POST", body: knownBody }),
+    } as never);
+    expect(knownResult).toEqual({
+      message: "Saved to your shortlist.",
+      undo_id: 102,
+      id: 56,
+      undo_label: "shortlisting this book",
+      delta: {
+        books: [{ id: 56, status: "saved" }],
+      },
+    });
+  });
+
+  it("signals reloadWorkspace when undoDecision restores a dormant checked candidate", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: 55, status: "checked" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const body = new FormData();
+    body.append("id", "55");
+    body.append("decision_id", "101");
+    const result = await actions.undoDecision!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toEqual({
+      message: "Decision undone.",
+      reloadWorkspace: true,
+      delta: { books: [{ id: 55, status: "checked" }] },
+      undone_items: [{ id: 55, status: "checked" }],
+    });
+  });
+
   it("announces when a shortlisted book is already on the Librarr wishlist for the configured format", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(

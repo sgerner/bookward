@@ -3257,6 +3257,9 @@
           if (snapshot) sliceRunIds.set(id, snapshot.sliceRunIds);
         }
         applyActionDelta(responseData?.delta, undefined, { sliceRunIds });
+        if (responseData?.reloadWorkspace) {
+          void runCoordinatedWorkspaceRefresh();
+        }
       },
       onFinally: async ({ failed, submitter, state }) => {
         await tick();
@@ -3896,7 +3899,19 @@
           },
         );
         if (!reloadedWorkspace) {
+          const hasUnknownCheckedDelta =
+            actionKey.startsWith("check-decide-") &&
+            Boolean(
+              responseData?.delta?.books?.some(
+                (entry) =>
+                  typeof entry.id === "number" &&
+                  !allBooks.some((book) => book.id === entry.id),
+              ),
+            );
           applyActionDelta(responseData?.delta);
+          if (hasUnknownCheckedDelta) {
+            void runCoordinatedWorkspaceRefresh();
+          }
           clearResolvedUnreadableSecrets(actionKey, formData, responseData);
           if (
             !trackedUuidJob &&
@@ -3909,6 +3924,18 @@
           }
         } else {
           localScanningQueued = false;
+          if (responseData?.delta?.books?.length) {
+            const nextCheckedOverrides = { ...checkedBookStatusOverrides };
+            for (const update of responseData.delta.books) {
+              if (
+                typeof update.id === "number" &&
+                typeof update.status === "string"
+              ) {
+                nextCheckedOverrides[update.id] = update.status;
+              }
+            }
+            checkedBookStatusOverrides = nextCheckedOverrides;
+          }
           if (responseData?.delta?.catalogQuality) {
             workspaceCatalogQuality = responseData.delta.catalogQuality;
             hasLoadedCatalogQuality = true;
@@ -3944,6 +3971,7 @@
           if (actionKey === "restore-backup") {
             discoverSession.resetForProfile();
             bookStatusOverrides = {};
+            checkedBookStatusOverrides = {};
           }
           resetClientPagination({
             retainFilteredDiscover: actionKey !== "restore-backup",

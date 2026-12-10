@@ -273,12 +273,14 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
     expect(body).toContain('data-book-check-detail="42"');
     expect(body).toContain("Set on the desert planet Arrakis.");
     expect(body).toContain("space opera");
-    expect(body).toContain('action="?/decide"');
-    expect(body).toContain('data-check-action="shortlist"');
+    expect(body).not.toContain('data-check-action="shortlist"');
     expect(body).toContain('data-check-action="mark-read"');
+    expect(body).toContain("Update read");
     expect(body).toContain('data-check-action="librarr"');
     expect(body).toContain('data-check-action="view-history"');
+    expect(body).toContain('href="/?view=decisions&amp;filter=read"');
     expect(body).toContain("View in History");
+    expect(body).toContain("In reading history.");
     expect(body).toContain("Request in Librarr");
     expect(body).toContain("48 · Mixed fit");
     expect(body).not.toContain("48%");
@@ -323,9 +325,76 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
       }
       if (status === "rejected") {
         expect(body).toContain('data-check-action="view-history"');
+        expect(body).toContain('href="/?view=decisions&amp;filter=rejected"');
         expect(body).toContain("View in History");
+        expect(body).not.toContain("In reading history.");
       }
     }
+  });
+
+  it("derives Check a book detail actions from candidateStatusOverrides without local overrides", () => {
+    const baseBookCheck = {
+      candidate_id: 77,
+      matched_candidate_id: null,
+      candidate_status: "checked",
+      title: "Children of Dune",
+      author: "Frank Herbert",
+      description: "The twin heirs of Paul Atreides face a shifting empire.",
+      cover_url: "",
+      genres: ["science fiction"],
+      score: 81.0,
+      verdict: "Strong fit",
+      explanation: ["Matches your science fiction reads."],
+      has_reads: true,
+      library_status: null,
+      library_rating: null,
+    };
+
+    const renderWithOverrides = (candidateStatusOverrides: Record<number, string>) =>
+      render(SourcesView, {
+        props: {
+          data: createReaderData([sampleSource]),
+          sources: [sampleSource],
+          profile: baseProfile,
+          formState: { bookCheck: baseBookCheck },
+          activeView: "sources",
+          defaultSourceEnabled: true,
+          activeSourceCount: 1,
+          sourceEnabled: (source) => Boolean(source.enabled),
+          optimisticDefaultToggle: () => ({ commit: () => {}, rollback: () => {} }),
+          optimisticSourceToggle: () => ({ commit: () => {}, rollback: () => {} }),
+          setPending: () => () => {},
+          withPending: () => {},
+          isPending: () => false,
+          announceActionError: () => {},
+          onSourceEditSuccess: () => {},
+          candidateStatusOverrides,
+          motionDuration: () => 0,
+          motionDelay: () => 0,
+        },
+      }).body;
+
+    const initialBody = renderWithOverrides({});
+    expect(initialBody).toContain('action="?/decide"');
+    expect(initialBody).toContain('data-check-action="shortlist"');
+    expect(initialBody).toContain("Shortlist");
+    expect(initialBody).not.toContain("In Shortlist");
+
+    const savedBody = renderWithOverrides({ 77: "saved" });
+    expect(savedBody).toContain('data-check-action="shortlist"');
+    expect(savedBody).toContain("In Shortlist");
+    expect(savedBody).toContain('data-check-action="view-shortlist"');
+
+    const undoneBody = renderWithOverrides({ 77: "checked" });
+    expect(undoneBody).toContain('data-check-action="shortlist"');
+    expect(undoneBody).toContain("Shortlist");
+    expect(undoneBody).not.toContain("In Shortlist");
+
+    const readBody = renderWithOverrides({ 77: "read" });
+    expect(readBody).not.toContain('data-check-action="shortlist"');
+    expect(readBody).toContain("Update read");
+    expect(readBody).toContain('href="/?view=decisions&amp;filter=read"');
+    expect(readBody).toContain("In reading history.");
   });
 
   it("omits numeric score and % on unscored checks and shows Send to Paste a list for unmatched books", () => {

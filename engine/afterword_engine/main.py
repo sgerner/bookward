@@ -10744,6 +10744,11 @@ def _apply_feedback(
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
         previous_status = str(candidate["status"])
+        if payload.action == "save" and previous_status == "read":
+            raise HTTPException(
+                409,
+                "This book is already in your reading history and cannot be shortlisted.",
+            )
         if payload.action == "restore":
             status = _resolve_restore_target_status(
                 candidate,
@@ -10822,6 +10827,7 @@ def _apply_feedback(
     result = {
         "id": candidate_id,
         "status": status,
+        "previous_status": previous_status,
     }
     if (
         payload.action in {"save", "reject", "maybe_later", "restore"}

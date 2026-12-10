@@ -1420,7 +1420,11 @@ export const actions: Actions = {
       recommended: "restore",
     }[status.data];
     try {
-      const result = await engine<{ decision_id?: number; status?: string }>(
+      const result = await engine<{
+        decision_id?: number;
+        status?: string;
+        previous_status?: string;
+      }>(
         `/api/recommendations/${id.data}/feedback`, {
         method: "POST",
         body: JSON.stringify({ action, ...(runId ? { run_id: runId } : {}) }),
@@ -1429,6 +1433,8 @@ export const actions: Actions = {
         typeof result?.status === "string" && result.status
           ? result.status
           : status.data;
+      const promotedDormantChecked =
+        result?.previous_status === "checked" && effectiveStatus !== "checked";
       const movedToDormantNew =
         status.data === "recommended" && effectiveStatus === "new";
       const messages = {
@@ -1442,6 +1448,7 @@ export const actions: Actions = {
       return {
         message: messages[status.data],
         ...(movedToDormantNew ? { status: "new" as const } : {}),
+        ...(promotedDormantChecked ? { reloadWorkspace: true } : {}),
         ...(result.decision_id
           ? {
               undo_id: result.decision_id,
@@ -1502,6 +1509,7 @@ export const actions: Actions = {
             : "recommended";
         return {
           message: "Decision undone.",
+          ...(effectiveStatus === "checked" ? { reloadWorkspace: true } : {}),
           delta: {
             books: [{ id: resolvedId, status: effectiveStatus }],
           },
@@ -1533,6 +1541,9 @@ export const actions: Actions = {
           : decisions.map((item) => ({ id: item.id, status: "recommended" }));
       return {
         message: "Decisions undone.",
+        ...(books.some((item) => item.status === "checked")
+          ? { reloadWorkspace: true }
+          : {}),
         delta: { books },
         ...(parsedItems.some((item) => item.status !== "recommended")
           ? { undone_items: parsedItems }

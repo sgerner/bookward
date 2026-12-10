@@ -79,6 +79,17 @@ describe("URL view state helpers", () => {
 
     expect(
       readUrlViewState(
+        new URL("http://bookward.test/?view=decisions&filter=rejected"),
+      ),
+    ).toEqual({
+      view: "decisions",
+      decisionFilter: "rejected",
+      digestMode: false,
+      discoverSourceId: null,
+    });
+
+    expect(
+      readUrlViewState(
         new URL("http://bookward.test/?view=decisions&filter=maybe_later"),
       ),
     ).toEqual({

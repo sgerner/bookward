@@ -166,7 +166,6 @@
     untrack(() => formStateProp?.bookCheck ?? null),
   );
   let selectedMatchKey = $state("");
-  let localCandidateStatusOverrides = $state<Record<number, LibraryStatus | null>>({});
   let sourceSearch = $state("");
   let statusFilter = $state<SourceStatusFilter>("all");
   let filterStatusImmediate = $state(false);
@@ -205,9 +204,6 @@
     fallback: LibraryStatus | null | undefined,
   ): LibraryStatus | null {
     if (typeof candidateId === "number" && candidateId > 0) {
-      if (candidateId in localCandidateStatusOverrides) {
-        return localCandidateStatusOverrides[candidateId] ?? null;
-      }
       const external = candidateStatusOverrides[candidateId];
       if (
         external === "read" ||
@@ -319,31 +315,6 @@
       selectedMatchKey = matchKey;
       return setPending(`check-book-${matchKey}`)(input);
     };
-  }
-
-  function handleCheckedBookShortlist(candidateId: number, targetStatus: "saved" | "recommended"): SubmitFunction {
-    return setPending(`check-decide-${candidateId}`, () => {
-      const prev =
-        candidateId in localCandidateStatusOverrides
-          ? localCandidateStatusOverrides[candidateId]
-          : undefined;
-      localCandidateStatusOverrides = {
-        ...localCandidateStatusOverrides,
-        [candidateId]: targetStatus === "saved" ? "saved" : null,
-      };
-      return {
-        commit: () => {},
-        rollback: () => {
-          const next = { ...localCandidateStatusOverrides };
-          if (prev === undefined) {
-            delete next[candidateId];
-          } else {
-            next[candidateId] = prev;
-          }
-          localCandidateStatusOverrides = next;
-        },
-      };
-    });
   }
 
   function libraryStatusLabel(
@@ -814,15 +785,6 @@
       activePanel = "import";
       importMode = "check";
       activeBookCheck = formState.bookCheck;
-      const checkedCandidateId = formState.bookCheck.candidate_id;
-      if (checkedCandidateId > 0) {
-        const currentLocal = untrack(() => localCandidateStatusOverrides);
-        if (checkedCandidateId in currentLocal) {
-          const nextLocal = { ...currentLocal };
-          delete nextLocal[checkedCandidateId];
-          localCandidateStatusOverrides = nextLocal;
-        }
-      }
     } else if (formState?.pastedSourcePreview) {
       if (formState.pastedSourcePreview.sourceId == null) {
         activePanel = "import";
@@ -2238,38 +2200,37 @@
                             {#if check.candidate_id > 0 || !detailStatus || isShortlisted || isRead || detailStatus === "rejected"}
                               <div class="flex flex-wrap items-center gap-2 border-t border-surface-300-700 pt-3">
                                 {#if check.candidate_id > 0}
-                                  <form
-                                    method="POST"
-                                    action="?/decide"
-                                    use:enhance={handleCheckedBookShortlist(
-                                      check.candidate_id,
-                                      isShortlisted ? "recommended" : "saved",
-                                    )}
-                                  >
-                                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                                    <input type="hidden" name="id" value={check.candidate_id} />
-                                    <input
-                                      type="hidden"
-                                      name="status"
-                                      value={isShortlisted ? "recommended" : "saved"}
-                                    />
-                                    <button
-                                      type="submit"
-                                      data-check-action="shortlist"
-                                      class={`btn btn-sm btn-reflow min-h-10 ${isShortlisted ? "preset-tonal-success" : "preset-filled-primary-500"}`}
-                                      aria-disabled={isPending(`check-decide-${check.candidate_id}`)}
-                                      aria-busy={isPending(`check-decide-${check.candidate_id}`)}
+                                  {#if !isRead}
+                                    <form
+                                      method="POST"
+                                      action="?/decide"
+                                      use:enhance={setPending(`check-decide-${check.candidate_id}`)}
                                     >
-                                      {#if isPending(`check-decide-${check.candidate_id}`)}
-                                        <RefreshCw size={15} class="animate-spin" />
-                                      {:else if isShortlisted}
-                                        <Check size={15} />
-                                      {:else}
-                                        <Bookmark size={15} />
-                                      {/if}
-                                      {isShortlisted ? "In Shortlist" : "Shortlist"}
-                                    </button>
-                                  </form>
+                                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                      <input type="hidden" name="id" value={check.candidate_id} />
+                                      <input
+                                        type="hidden"
+                                        name="status"
+                                        value={isShortlisted ? "recommended" : "saved"}
+                                      />
+                                      <button
+                                        type="submit"
+                                        data-check-action="shortlist"
+                                        class={`btn btn-sm btn-reflow min-h-10 ${isShortlisted ? "preset-tonal-success" : "preset-filled-primary-500"}`}
+                                        aria-disabled={isPending(`check-decide-${check.candidate_id}`)}
+                                        aria-busy={isPending(`check-decide-${check.candidate_id}`)}
+                                      >
+                                        {#if isPending(`check-decide-${check.candidate_id}`)}
+                                          <RefreshCw size={15} class="animate-spin" />
+                                        {:else if isShortlisted}
+                                          <Check size={15} />
+                                        {:else}
+                                          <Bookmark size={15} />
+                                        {/if}
+                                        {isShortlisted ? "In Shortlist" : "Shortlist"}
+                                      </button>
+                                    </form>
+                                  {/if}
 
                                   {#if onOpenMarkRead}
                                     <button
@@ -2331,7 +2292,7 @@
                                   </a>
                                 {:else if isRead || detailStatus === "rejected"}
                                   <a
-                                    href={isRead ? "/?view=decisions&decision=read" : "/?view=decisions&decision=rejected"}
+                                    href={isRead ? "/?view=decisions&filter=read" : "/?view=decisions&filter=rejected"}
                                     data-check-action="view-history"
                                     class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
                                     onclick={(event) =>
@@ -2344,6 +2305,11 @@
                                     <ArrowUpRight size={15} />
                                     View in History
                                   </a>
+                                  {#if isRead}
+                                    <span class="ml-auto text-xs text-surface-600-400">
+                                      In reading history.
+                                    </span>
+                                  {/if}
                                 {:else if !detailStatus}
                                   <button
                                     type="button"

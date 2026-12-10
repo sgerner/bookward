@@ -566,6 +566,7 @@ def test_check_book_upsert_idempotency_and_discover_exclusion(tmp_path, monkeypa
         )
         assert save_resp.status_code == 200, save_resp.text
         assert save_resp.json()["status"] == "saved"
+        assert save_resp.json()["previous_status"] == "checked"
         assert row("SELECT status FROM candidates WHERE id=?", (cid,))["status"] == "saved"
 
         # Marking it read via existing read endpoint transitions it cleanly to read
@@ -574,6 +575,14 @@ def test_check_book_upsert_idempotency_and_discover_exclusion(tmp_path, monkeypa
             json={"rating": 4.5},
         )
         assert read_resp.status_code == 200, read_resp.text
+        assert row("SELECT status FROM candidates WHERE id=?", (cid,))["status"] == "read"
+
+        # Shortlisting an already-read candidate must be rejected without overwriting status
+        resave_read_resp = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save"},
+        )
+        assert resave_read_resp.status_code == 409, resave_read_resp.text
         assert row("SELECT status FROM candidates WHERE id=?", (cid,))["status"] == "read"
 
 
