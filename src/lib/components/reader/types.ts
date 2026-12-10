@@ -168,6 +168,10 @@ export type FormState =
         query: string;
         results: CatalogSearchResult[];
       };
+      bookSearchError?: {
+        query: string;
+        message: string;
+      };
       bookCheck?: BookCheckResult;
     }
   | null

@@ -8,6 +8,11 @@ from datetime import UTC, datetime
 
 import numpy as np
 
+from .catalog_guards import (
+    catalog_derivative_subjects_conflict,
+    catalog_language_allowed,
+    catalog_title_allowed,
+)
 from .database import (
     JobClaimError,
     RestoreEpochError,
@@ -1579,6 +1584,34 @@ class UnresolvedIsbnError(ValueError):
     """Raised when an ISBN-only check cannot resolve a verified title."""
 
 
+class CatalogEditionNotAllowedError(ValueError):
+    """Raised when a checked book has unrequested foreign or derivative metadata."""
+
+
+def _ensure_checked_book_allowed(
+    guard_query: str,
+    title: object,
+    genres: object,
+    languages: object = None,
+) -> None:
+    cleaned_title = str(title or "").strip()
+    if cleaned_title and not catalog_title_allowed(guard_query, cleaned_title):
+        raise CatalogEditionNotAllowedError(
+            "This edition looks like a foreign-language translation or study guide. "
+            "Search for the standard edition instead."
+        )
+    if languages and not catalog_language_allowed(guard_query, languages):
+        raise CatalogEditionNotAllowedError(
+            "This edition is in a non-requested language. "
+            "Search for the standard edition instead."
+        )
+    if genres and catalog_derivative_subjects_conflict(guard_query, genres):
+        raise CatalogEditionNotAllowedError(
+            "This record looks like a study guide, summary, or companion edition. "
+            "Search for the standard edition instead."
+        )
+
+
 MANUAL_CHECK_SOURCE_URL = "manual-check://"
 MANUAL_CHECK_SOURCE_KIND = "manual_check"
 MANUAL_CHECK_SOURCE_NAME = "Manual check"
@@ -1939,12 +1972,16 @@ async def score_single_book(
     date_kind: str = "unknown",
     genres: list[str] | None = None,
     openlibrary_work_id: str = "",
+    search_query: str = "",
+    language: str = "",
     enrich: bool = True,
     embedder=None,
 ) -> dict:
     """Enrich, embed, score, and persist a dormant candidate for a single book check."""
     from .ingestion import enrich_book_metadata
 
+    guard_query = " ".join(str(search_query or "").split()).strip()
+    item_languages: list[object] = [language.strip()] if str(language or "").strip() else []
     norm_isbn13, norm_isbn10 = isbn_parts(isbn13, isbn10, isbn)
     effective_isbn = norm_isbn13 or norm_isbn10 or isbn.strip()
 
@@ -1964,6 +2001,8 @@ async def score_single_book(
         "source_url": "",
         "status": DORMANT_CHECK_STATUS,
     }
+
+    _ensure_checked_book_allowed(guard_query, item["title"], item["genres"], item_languages)
 
     needs_enrichment = bool(
         enrich
@@ -1991,6 +2030,10 @@ async def score_single_book(
                     item["genres"] = list(enriched["genres"])
                 if enriched.get("_metadata_work_id") and not item.get("openlibrary_work_id"):
                     item["openlibrary_work_id"] = enriched["_metadata_work_id"]
+                for lang_key in ("_metadata_languages", "languages", "language"):
+                    raw_lang = enriched.get(lang_key)
+                    if raw_lang:
+                        item_languages.append(raw_lang)
         except Exception:
             pass
 
@@ -2010,6 +2053,8 @@ async def score_single_book(
         raise UnresolvedIsbnError(
             "No catalog record was found for that ISBN. Enter the title and author to check it instead."
         )
+
+    _ensure_checked_book_allowed(guard_query, item["title"], item.get("genres"), item_languages)
 
     score_value: float | None = None
     has_comparison_reads = False

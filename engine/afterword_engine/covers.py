@@ -15,6 +15,7 @@ from collections.abc import Iterable
 import hashlib
 import ipaddress
 import json
+import logging
 import re
 import weakref
 from datetime import UTC, date, datetime
@@ -86,6 +87,30 @@ _CATALOG_PROVIDER_FAILURE_STATUSES = frozenset({
     "invalid_response",
 })
 _OPEN_LIBRARY_RATE_LIMITERS = weakref.WeakKeyDictionary()
+LOGGER = logging.getLogger(__name__)
+CATALOG_SEARCH_UNAVAILABLE_MESSAGE = (
+    "Catalog search is temporarily unavailable. Open Library and Google Books did not respond. "
+    "Try searching again in a moment."
+)
+CATALOG_SEARCH_RATE_LIMITED_MESSAGE = (
+    "Catalog search is temporarily rate-limited by Open Library and Google Books. "
+    "Try searching again in a moment."
+)
+
+
+class CatalogSearchUnavailableError(RuntimeError):
+    """Raised when both Open Library and Google Books fail during catalog search."""
+
+    def __init__(
+        self,
+        message: str = CATALOG_SEARCH_UNAVAILABLE_MESSAGE,
+        *,
+        status_code: int = 503,
+        provider_errors: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.provider_errors = dict(provider_errors or {})
 
 
 def _classify_catalog_http_error(response: httpx.Response) -> str:
@@ -1870,28 +1895,44 @@ async def _search_open_library_matches(
     isbn_query: str,
     limit: int,
     client: httpx.AsyncClient,
-) -> list[dict[str, object]]:
+) -> tuple[list[dict[str, object]], str | None]:
     params: dict[str, object] = {
         ("isbn" if isbn_query else "q"): isbn_query or query[:300],
         "limit": max(limit, 8),
-        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13",
+        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,language,isbn,isbn13",
     }
     try:
         response = await _openlibrary_request(client, OPEN_LIBRARY_SEARCH, params=params)
         if response.is_error:
-            return []
-        payload = response.json()
+            return [], _classify_catalog_http_error(response)
+        try:
+            payload = response.json()
+        except ValueError:
+            return [], "invalid_json"
+    except httpx.TimeoutException:
+        return [], "timeout"
+    except ResponseBoundsError:
+        return [], "invalid_response"
     except Exception:
-        return []
-    docs = payload.get("docs", []) if isinstance(payload, dict) else []
+        return [], "request_error"
+    if not isinstance(payload, dict):
+        return [], "invalid_response"
+    raw_docs = payload.get("docs", [])
+    docs = [] if raw_docs is None else raw_docs
     if not isinstance(docs, list):
-        return []
+        return [], "invalid_response"
     results: list[dict[str, object]] = []
     for doc in docs:
         if not isinstance(doc, dict):
             continue
         catalog_title = _clean_metadata_text(doc.get("title"), 300)
         if not catalog_title:
+            continue
+        if not catalog_title_allowed(query, catalog_title):
+            continue
+        if not catalog_language_allowed(query, doc.get("language")):
+            continue
+        if catalog_derivative_subjects_conflict(query, doc.get("subject")):
             continue
         returned_isbns = [doc.get("isbn13"), doc.get("isbn")]
         if isbn_query:
@@ -1922,7 +1963,7 @@ async def _search_open_library_matches(
             "provider_id": provider_id,
             "openlibrary_work_id": _normalized_openlibrary_work_id(provider_id),
         })
-    return results
+    return results, None
 
 
 async def _search_google_books_matches(
@@ -1932,7 +1973,7 @@ async def _search_google_books_matches(
     limit: int,
     client: httpx.AsyncClient,
     google_books_api_key: str = "",
-) -> list[dict[str, object]]:
+) -> tuple[list[dict[str, object]], str | None]:
     params: dict[str, object] = {
         "q": f"isbn:{isbn_query}" if isbn_query else query[:300],
         "maxResults": max(limit, 8),
@@ -1953,13 +1994,23 @@ async def _search_google_books_matches(
             size_error="Google Books response is too large",
         )
         if response.is_error:
-            return []
-        payload = response.json()
+            return [], _classify_catalog_http_error(response)
+        try:
+            payload = response.json()
+        except ValueError:
+            return [], "invalid_json"
+    except httpx.TimeoutException:
+        return [], "timeout"
+    except ResponseBoundsError:
+        return [], "invalid_response"
     except Exception:
-        return []
-    items = payload.get("items", []) if isinstance(payload, dict) else []
+        return [], "request_error"
+    if not isinstance(payload, dict):
+        return [], "invalid_response"
+    raw_items = payload.get("items", [])
+    items = [] if raw_items is None else raw_items
     if not isinstance(items, list):
-        return []
+        return [], "invalid_response"
     results: list[dict[str, object]] = []
     for item in items:
         info = item.get("volumeInfo", {}) if isinstance(item, dict) else {}
@@ -1967,6 +2018,12 @@ async def _search_google_books_matches(
             continue
         catalog_title = _clean_metadata_text(info.get("title"), 300)
         if not catalog_title:
+            continue
+        if not catalog_title_allowed(query, catalog_title):
+            continue
+        if not catalog_language_allowed(query, info.get("language")):
+            continue
+        if catalog_derivative_subjects_conflict(query, info.get("categories")):
             continue
         identifiers = [
             value.get("identifier")
@@ -1997,7 +2054,7 @@ async def _search_google_books_matches(
             "provider_id": str(item.get("id") or "").strip(),
             "openlibrary_work_id": "",
         })
-    return results
+    return results, None
 
 
 def _merge_catalog_match(target: dict[str, object], incoming: dict[str, object]) -> None:
@@ -2037,8 +2094,10 @@ async def search_catalog_books(
     isbn13_q, isbn10_q = isbn_parts(cleaned_query)
     isbn_query = isbn13_q or isbn10_q
 
-    async def _run(active_client: httpx.AsyncClient) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-        ol_matches, gb_matches = await asyncio.gather(
+    async def _run(
+        active_client: httpx.AsyncClient,
+    ) -> tuple[tuple[list[dict[str, object]], str | None], tuple[list[dict[str, object]], str | None]]:
+        ol_result, gb_result = await asyncio.gather(
             _search_open_library_matches(
                 cleaned_query,
                 isbn_query=isbn_query,
@@ -2053,13 +2112,35 @@ async def search_catalog_books(
                 google_books_api_key=google_books_api_key,
             ),
         )
-        return ol_matches, gb_matches
+        return ol_result, gb_result
 
     if client is None:
         async with metadata_client() as owned_client:
-            ol_matches, gb_matches = await _run(owned_client)
+            (ol_matches, ol_error), (gb_matches, gb_error) = await _run(owned_client)
     else:
-        ol_matches, gb_matches = await _run(client)
+        (ol_matches, ol_error), (gb_matches, gb_error) = await _run(client)
+
+    if ol_error and gb_error:
+        LOGGER.warning(
+            "Catalog search failed across both providers (openlibrary=%s, google_books=%s)",
+            ol_error,
+            gb_error,
+        )
+        if ol_error == "rate_limited" and gb_error == "rate_limited":
+            raise CatalogSearchUnavailableError(
+                CATALOG_SEARCH_RATE_LIMITED_MESSAGE,
+                status_code=429,
+                provider_errors={"openlibrary": ol_error, "google_books": gb_error},
+            )
+        raise CatalogSearchUnavailableError(
+            CATALOG_SEARCH_UNAVAILABLE_MESSAGE,
+            status_code=503,
+            provider_errors={"openlibrary": ol_error, "google_books": gb_error},
+        )
+    if ol_error:
+        LOGGER.warning("Catalog search single-provider failure (provider=openlibrary, error=%s)", ol_error)
+    elif gb_error:
+        LOGGER.warning("Catalog search single-provider failure (provider=google_books, error=%s)", gb_error)
 
     deduped: list[dict[str, object]] = []
     by_isbn: dict[str, dict[str, object]] = {}

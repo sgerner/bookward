@@ -1904,7 +1904,15 @@ export const actions: Actions = {
         },
       };
     } catch (error) {
-      return fail(engineStatus(error), { message: message(error) });
+      const errorMessage = message(error);
+      return fail(engineStatus(error), {
+        message: errorMessage,
+        error: true,
+        bookSearchError: {
+          query: q,
+          message: errorMessage,
+        },
+      });
     }
   },
   checkBook: async ({ request }) => {
@@ -1923,6 +1931,9 @@ export const actions: Actions = {
     const openlibrary_work_id = String(data.get("openlibrary_work_id") ?? "")
       .trim()
       .slice(0, 100);
+    const search_query = String(data.get("search_query") ?? "")
+      .trim()
+      .slice(0, 300);
     const rawGenres = String(data.get("genres") ?? "").trim();
     let genres: string[] = [];
     if (rawGenres) {
@@ -1964,6 +1975,7 @@ export const actions: Actions = {
     if (provider) payload.provider = provider;
     if (provider_id) payload.provider_id = provider_id;
     if (openlibrary_work_id) payload.openlibrary_work_id = openlibrary_work_id;
+    if (search_query) payload.search_query = search_query;
     try {
       const result = await engine<{
         candidate_id: number;

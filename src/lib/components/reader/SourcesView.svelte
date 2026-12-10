@@ -8,6 +8,7 @@
     Bookmark,
     BookOpen,
     Check,
+    CircleAlert,
     ClipboardList,
     Compass,
     Download,
@@ -131,6 +132,7 @@
       formStateProp?.opmlImport ||
       formStateProp?.sourceZeroMatchConfirm ||
       formStateProp?.bookSearch ||
+      formStateProp?.bookSearchError ||
       formStateProp?.bookCheck ||
       formStateProp?.pastedSourceImport ||
       (formStateProp?.pastedSourcePreview &&
@@ -148,7 +150,9 @@
         ? "opml"
         : formStateProp?.sourceZeroMatchConfirm
           ? "url"
-          : formStateProp?.bookSearch || formStateProp?.bookCheck
+          : formStateProp?.bookSearch ||
+              formStateProp?.bookSearchError ||
+              formStateProp?.bookCheck
             ? "check"
             : "paste",
     ),
@@ -156,12 +160,19 @@
   let pasteName = $state("");
   let pasteText = $state("");
   let pasteTextareaEl = $state<HTMLTextAreaElement | null>(null);
-  let bookSearchQuery = $state(untrack(() => formStateProp?.bookSearch?.query ?? ""));
+  let bookSearchQuery = $state(
+    untrack(() => formStateProp?.bookSearch?.query ?? formStateProp?.bookSearchError?.query ?? ""),
+  );
   let bookSearchValidationError = $state("");
+  let bookSearchError = $state(
+    untrack(() => formStateProp?.bookSearchError?.message ?? ""),
+  );
   let bookSearchResults = $state<CatalogSearchResult[]>(
     untrack(() => formStateProp?.bookSearch?.results ?? []),
   );
-  let bookSearchAttempted = $state(untrack(() => Boolean(formStateProp?.bookSearch)));
+  let bookSearchAttempted = $state(
+    untrack(() => Boolean(formStateProp?.bookSearch && !formStateProp?.bookSearchError)),
+  );
   let activeBookCheck = $state<BookCheckResult | null>(
     untrack(() => formStateProp?.bookCheck ?? null),
   );
@@ -257,21 +268,85 @@
     } as unknown as PageBook;
   }
 
+  function splitBookSearchError(errorMessage: string): {
+    heading: string;
+    detail: string;
+  } {
+    const trimmed = errorMessage.trim();
+    const unavailablePrefix = "Catalog search is temporarily unavailable.";
+    if (trimmed.startsWith(unavailablePrefix)) {
+      const detail = trimmed.slice(unavailablePrefix.length).trim();
+      return {
+        heading: "Catalog search is temporarily unavailable",
+        detail:
+          detail ||
+          "Open Library and Google Books did not respond. Try searching again in a moment.",
+      };
+    }
+    const rateLimitedPrefix = "Catalog search is temporarily rate-limited";
+    if (trimmed.startsWith(rateLimitedPrefix)) {
+      const firstSentenceEnd = trimmed.indexOf(".");
+      const detail =
+        firstSentenceEnd >= 0 ? trimmed.slice(firstSentenceEnd + 1).trim() : "";
+      return {
+        heading: "Catalog search is temporarily rate-limited",
+        detail:
+          detail ||
+          "Open Library and Google Books rate-limited requests. Try searching again in a moment.",
+      };
+    }
+    return {
+      heading: "Catalog search is temporarily unavailable",
+      detail: trimmed,
+    };
+  }
+
   const handleBookSearchSubmit: SubmitFunction = (input) => {
     const q = String(input.formData.get("q") ?? "").trim();
     if (!q) {
       bookSearchValidationError = "Enter a book title, author, or ISBN to search.";
+      bookSearchError = "";
       input.cancel();
       return;
     }
     if (looksLikeIsbnQuery(q) && !canonicalIsbn(q)) {
       bookSearchValidationError =
         "Enter a valid 10-digit or 13-digit ISBN with a valid checksum.";
+      bookSearchError = "";
       input.cancel();
       return;
     }
     bookSearchValidationError = "";
-    return setPending("search-book")(input);
+    bookSearchError = "";
+    const inner = setPending("search-book")(input);
+    return async (result) => {
+      if (typeof inner === "function") {
+        await inner(result);
+      }
+      if (result.result.type === "failure" || result.result.type === "error") {
+        const failureData =
+          result.result.type === "failure"
+            ? (result.result.data as
+                | {
+                    message?: unknown;
+                    bookSearchError?: { message?: unknown };
+                  }
+                | undefined)
+            : undefined;
+        const rawMessage =
+          (typeof failureData?.bookSearchError?.message === "string" &&
+            failureData.bookSearchError.message.trim()) ||
+          (typeof failureData?.message === "string" &&
+            failureData.message.trim()) ||
+          "Catalog search is temporarily unavailable. Open Library and Google Books did not respond. Try searching again in a moment.";
+        bookSearchResults = [];
+        activeBookCheck = null;
+        bookSearchAttempted = false;
+        bookSearchError = rawMessage;
+      } else if (result.result.type === "success") {
+        bookSearchError = "";
+      }
+    };
   };
 
   async function sendCheckedBookToPasteList(check: BookCheckResult) {
@@ -809,7 +884,21 @@
       importMode = "check";
       bookSearchQuery = formState.bookSearch.query;
       bookSearchResults = formState.bookSearch.results;
+      bookSearchError = "";
       bookSearchAttempted = true;
+    } else if (formState?.bookSearchError) {
+      activePanel = "import";
+      importMode = "check";
+      if (formState.bookSearchError.query) {
+        bookSearchQuery = formState.bookSearchError.query;
+      }
+      bookSearchResults = [];
+      activeBookCheck = null;
+      bookSearchAttempted = false;
+      bookSearchError =
+        formState.bookSearchError.message ||
+        formState.message ||
+        "Catalog search is temporarily unavailable. Open Library and Google Books did not respond. Try searching again in a moment.";
     } else if (formState?.bookCheck) {
       activePanel = "import";
       importMode = "check";
@@ -2045,7 +2134,31 @@
                       {/if}
                     </form>
 
-                    {#if bookSearchResults.length > 0 || activeBookCheck}
+                    {#if bookSearchError}
+                      {@const errorDisplay = splitBookSearchError(bookSearchError)}
+                      <InlineAlert
+                        tone="error"
+                        class="border border-error-500/30"
+                      >
+                        <div class="flex items-start gap-3" data-book-search-error="true">
+                          <CircleAlert
+                            size={16}
+                            class="mt-0.5 shrink-0"
+                            aria-hidden="true"
+                          />
+                          <div class="min-w-0">
+                            <p class="text-sm font-semibold">
+                              {errorDisplay.heading}
+                            </p>
+                            {#if errorDisplay.detail}
+                              <p class="mt-0.5 text-xs opacity-90">
+                                {errorDisplay.detail}
+                              </p>
+                            {/if}
+                          </div>
+                        </div>
+                      </InlineAlert>
+                    {:else if bookSearchResults.length > 0 || activeBookCheck}
                       {@const check = activeBookCheck}
                       <div
                         class={`grid min-w-0 gap-4 ${bookSearchResults.length > 0 && check ? "lg:grid-cols-[minmax(0,20rem)_minmax(0,1fr)] lg:items-start" : ""}`}
@@ -2087,6 +2200,7 @@
                                     <input type="hidden" name="provider" value={match.provider} />
                                     <input type="hidden" name="provider_id" value={match.provider_id} />
                                     <input type="hidden" name="openlibrary_work_id" value={match.openlibrary_work_id ?? ""} />
+                                    <input type="hidden" name="search_query" value={bookSearchQuery} />
                                     <button
                                       type="submit"
                                       data-catalog-match={matchKey}

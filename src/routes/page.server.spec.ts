@@ -10094,6 +10094,76 @@ describe("page actions", () => {
     expect(okRes.bookSearch.results[0].candidate_id).toBe(42);
   });
 
+  it("propagates HTTP 503 and 429 catalog outages from searchBook with bookSearchError", async () => {
+    const outageDetail =
+      "Catalog search is temporarily unavailable. Open Library and Google Books did not respond. Try searching again in a moment.";
+    const rateLimitDetail =
+      "Catalog search is temporarily rate-limited by Open Library and Google Books. Try searching again in a moment.";
+    let callCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Response(JSON.stringify({ detail: outageDetail }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ detail: rateLimitDetail }), {
+          status: 429,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+
+    const form503 = new FormData();
+    form503.set("q", "Dune");
+    const res503 = (await actions.searchBook!({
+      request: new Request("http://localhost/?/searchBook", {
+        method: "POST",
+        body: form503,
+      }),
+    } as never)) as {
+      status: number;
+      data: {
+        message: string;
+        error?: boolean;
+        bookSearchError?: { query: string; message: string };
+      };
+    };
+    expect(res503.status).toBe(503);
+    expect(res503.data.error).toBe(true);
+    expect(res503.data.message).toBe(outageDetail);
+    expect(res503.data.bookSearchError).toEqual({
+      query: "Dune",
+      message: outageDetail,
+    });
+
+    const form429 = new FormData();
+    form429.set("q", "Dune");
+    const res429 = (await actions.searchBook!({
+      request: new Request("http://localhost/?/searchBook", {
+        method: "POST",
+        body: form429,
+      }),
+    } as never)) as {
+      status: number;
+      data: {
+        message: string;
+        error?: boolean;
+        bookSearchError?: { query: string; message: string };
+      };
+    };
+    expect(res429.status).toBe(429);
+    expect(res429.data.error).toBe(true);
+    expect(res429.data.message).toBe(rateLimitDetail);
+    expect(res429.data.bookSearchError).toEqual({
+      query: "Dune",
+      message: rateLimitDetail,
+    });
+  });
+
   it("validates checkBook title-without-author with HTTP 400 and forwards ISBN-only, candidate_id, and metadata", async () => {
     const requests: Array<{ url: string; method: string; body: unknown }> = [];
     vi.stubGlobal(

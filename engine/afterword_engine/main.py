@@ -108,7 +108,13 @@ from .embeddings import (
     sanitize_embedding_error,
     verify_embedding_target_fence,
 )
-from .covers import canonical_book_source_url, fallback_cover_url, search_catalog_books, validate_google_books_api_key
+from .covers import (
+    CatalogSearchUnavailableError,
+    canonical_book_source_url,
+    fallback_cover_url,
+    search_catalog_books,
+    validate_google_books_api_key,
+)
 from . import ingestion
 from .ingestion import (
     ExistingReadReconciler,
@@ -174,6 +180,7 @@ from .jobs import (
 )
 from .password_hasher import is_disconnect_signaled
 from .scoring import (
+    CatalogEditionNotAllowedError,
     MANUAL_CHECK_SOURCE_KIND,
     UnresolvedIsbnError,
     annotate_catalog_matches_with_library_status,
@@ -12294,6 +12301,8 @@ class CheckBookIn(BaseModel):
     provider: str = Field(default="", max_length=40)
     provider_id: str = Field(default="", max_length=200)
     openlibrary_work_id: str = Field(default="", max_length=100)
+    search_query: str = Field(default="", max_length=300)
+    language: str = Field(default="", max_length=40)
 
     @field_validator("cover_url")
     @classmethod
@@ -12321,11 +12330,14 @@ async def search_check_book(
         )
     private = await asyncio.to_thread(private_settings)
     google_books_api_key = str(private.get("association_google_books_api_key") or "").strip()
-    matches = await search_catalog_books(
-        cleaned_query,
-        limit=limit,
-        google_books_api_key=google_books_api_key,
-    )
+    try:
+        matches = await search_catalog_books(
+            cleaned_query,
+            limit=limit,
+            google_books_api_key=google_books_api_key,
+        )
+    except CatalogSearchUnavailableError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
     annotated = await asyncio.to_thread(annotate_catalog_matches_with_library_status, matches)
     return {
         "query": cleaned_query,
@@ -12367,9 +12379,13 @@ async def check_book(payload: CheckBookIn):
             date_kind=payload.date_kind,
             genres=payload.genres,
             openlibrary_work_id=payload.openlibrary_work_id,
+            search_query=payload.search_query,
+            language=payload.language,
         )
     except UnresolvedIsbnError as exc:
         raise HTTPException(404, str(exc)) from exc
+    except CatalogEditionNotAllowedError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 class PastedSourceIn(BaseModel):

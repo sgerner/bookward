@@ -355,6 +355,40 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
     expect(body).toContain("Send to Paste a list");
     expect(body).toContain("Not in your sources yet");
   });
+
+  it("renders inline catalog outage alert banner without empty match message when searchBook fails", () => {
+    const { body } = renderSourcesView({
+      error: true,
+      message:
+        "Catalog search is temporarily unavailable. Open Library and Google Books did not respond. Try searching again in a moment.",
+      bookSearchError: {
+        query: "Dune",
+        message:
+          "Catalog search is temporarily unavailable. Open Library and Google Books did not respond. Try searching again in a moment.",
+      },
+    });
+
+    expect(body).toContain('role="alert"');
+    expect(body).toContain('data-book-search-error="true"');
+    expect(body).toContain("Catalog search is temporarily unavailable");
+    expect(body).toContain(
+      "Open Library and Google Books did not respond. Try searching again in a moment.",
+    );
+    expect(body).not.toContain("No catalog matches found");
+  });
+
+  it("renders standard empty match message when searchBook succeeds with empty results", () => {
+    const { body } = renderSourcesView({
+      message: "No catalog matches found. Try another title, author, or ISBN.",
+      bookSearch: {
+        query: "Dune",
+        results: [],
+      },
+    });
+
+    expect(body).toContain("No catalog matches found");
+    expect(body).not.toContain('data-book-search-error="true"');
+  });
 });
 
 describe("SourcesView OPML export scope & filtered bulk pause/resume controls", () => {

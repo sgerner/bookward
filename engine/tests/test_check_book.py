@@ -779,3 +779,238 @@ def test_check_book_zero_read_and_single_read_self_check_omit_numeric_score(
         assert other_data["matched_candidate_id"] == saved_id
         assert other_data["candidate_id"] == saved_id
 
+
+@respx.mock
+def test_check_book_search_filters_foreign_and_derivative_editions_and_requests_language(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    ol_route = respx.get(covers.OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL893415W",
+                        "title": "Dune",
+                        "author_name": ["Frank Herbert"],
+                        "language": ["eng"],
+                        "subject": ["Science Fiction"],
+                        "isbn": ["9780441172719"],
+                    },
+                    {
+                        "key": "/works/OL111111W",
+                        "title": "Dune (Spanish Edition)",
+                        "author_name": ["Frank Herbert"],
+                        "language": ["spa"],
+                        "subject": ["Science Fiction"],
+                    },
+                    {
+                        "key": "/works/OL222222W",
+                        "title": "Дюна",
+                        "author_name": ["Frank Herbert"],
+                        "language": ["rus"],
+                        "subject": ["Science Fiction"],
+                    },
+                    {
+                        "key": "/works/OL333333W",
+                        "title": "Dune: Study Guide",
+                        "author_name": ["SparkNotes"],
+                        "language": ["eng"],
+                        "subject": ["Study Aids / Book Notes"],
+                    },
+                    {
+                        "key": "/works/OL444444W",
+                        "title": "Dune",
+                        "author_name": ["BookCaps"],
+                        "language": ["eng"],
+                        "subject": ["Study Aids / Book Notes"],
+                    },
+                ]
+            },
+        )
+    )
+    respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": "gb-fr",
+                        "volumeInfo": {
+                            "title": "Dune",
+                            "authors": ["Frank Herbert"],
+                            "language": "fr",
+                            "categories": ["Fiction"],
+                        },
+                    },
+                    {
+                        "id": "gb-guide",
+                        "volumeInfo": {
+                            "title": "Summary and Analysis of Dune",
+                            "authors": ["Instaread"],
+                            "language": "en",
+                            "categories": ["Study Aids / Book Notes"],
+                        },
+                    },
+                    {
+                        "id": "gb-messiah",
+                        "volumeInfo": {
+                            "title": "Dune Messiah",
+                            "authors": ["Frank Herbert"],
+                            "language": "en",
+                            "categories": ["Science Fiction"],
+                        },
+                    },
+                ]
+            },
+        )
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        resp = client.get("/api/check-book/search", params={"q": "Dune"})
+        assert resp.status_code == 200, resp.text
+        assert ol_route.called
+        requested_fields = ol_route.calls.last.request.url.params.get("fields", "")
+        assert "language" in requested_fields.split(",")
+        titles = [item["title"] for item in resp.json()["results"]]
+        assert titles == ["Dune", "Dune Messiah"]
+
+        # Explicit reader intent for Spanish edition or study guide is preserved
+        es_resp = client.get("/api/check-book/search", params={"q": "Dune Spanish edition"})
+        assert es_resp.status_code == 200, es_resp.text
+        assert [item["title"] for item in es_resp.json()["results"]] == ["Dune (Spanish Edition)"]
+
+        guide_resp = client.get("/api/check-book/search", params={"q": "Dune study guide"})
+        assert guide_resp.status_code == 200, guide_resp.text
+        assert [item["title"] for item in guide_resp.json()["results"]] == ["Dune: Study Guide"]
+
+
+def test_check_book_post_rejects_unguarded_foreign_or_derivative_without_persisting(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return items
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        before_count = row("SELECT COUNT(*) AS count FROM candidates")["count"]
+        rejected_payloads = [
+            {
+                "title": "Dune (Spanish Edition)",
+                "author": "Frank Herbert",
+                "description": "Edicion en espanol.",
+                "genres": ["Science Fiction"],
+            },
+            {
+                "title": "Dune: Study Guide",
+                "author": "SparkNotes",
+                "description": "Chapter-by-chapter analysis.",
+                "genres": ["Study Aids / Book Notes"],
+            },
+            {
+                "title": "Dune",
+                "author": "BookCaps",
+                "description": "Study guide notes.",
+                "genres": ["Study Aids / Book Notes"],
+            },
+            {
+                "title": "Dune",
+                "author": "Frank Herbert",
+                "description": "French edition.",
+                "genres": ["Science Fiction"],
+                "language": "fr",
+            },
+        ]
+        for payload in rejected_payloads:
+            resp = client.post("/api/check-book", json=payload)
+            assert resp.status_code == 400, (payload, resp.text)
+        assert row("SELECT COUNT(*) AS count FROM candidates")["count"] == before_count
+
+        # Explicit search_query intent allows checking the requested edition
+        allowed = client.post(
+            "/api/check-book",
+            json={
+                "title": "Dune (Spanish Edition)",
+                "author": "Frank Herbert",
+                "description": "Edicion en espanol.",
+                "genres": ["Science Fiction"],
+                "search_query": "Dune Spanish edition",
+            },
+        )
+        assert allowed.status_code == 200, allowed.text
+        assert row("SELECT COUNT(*) AS count FROM candidates")["count"] == before_count + 1
+
+
+@respx.mock
+def test_check_book_search_dual_outage_returns_503_or_429_and_healthy_empty_returns_200(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # 1. Dual 503 outage -> HTTP 503
+        respx.get(covers.OPEN_LIBRARY_SEARCH).mock(return_value=httpx.Response(503))
+        respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(503))
+        outage_503 = client.get("/api/check-book/search", params={"q": "Dune"})
+        assert outage_503.status_code == 503, outage_503.text
+        assert "temporarily unavailable" in outage_503.json()["detail"].lower()
+
+        # 2. Dual 429 rate-limiting -> HTTP 429
+        respx.get(covers.OPEN_LIBRARY_SEARCH).mock(return_value=httpx.Response(429))
+        respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(429))
+        outage_429 = client.get("/api/check-book/search", params={"q": "Dune"})
+        assert outage_429.status_code == 429, outage_429.text
+        assert "rate-limited" in outage_429.json()["detail"].lower()
+
+        # 3. Dual timeouts -> HTTP 503
+        respx.get(covers.OPEN_LIBRARY_SEARCH).mock(side_effect=httpx.ReadTimeout("ol timeout"))
+        respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(side_effect=httpx.ReadTimeout("gb timeout"))
+        outage_timeout = client.get("/api/check-book/search", params={"q": "Dune"})
+        assert outage_timeout.status_code == 503, outage_timeout.text
+
+        # 4. Single-provider failure logs a warning and returns healthy provider's results (HTTP 200)
+        respx.get(covers.OPEN_LIBRARY_SEARCH).mock(return_value=httpx.Response(503))
+        respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "gb-dune",
+                            "volumeInfo": {
+                                "title": "Dune",
+                                "authors": ["Frank Herbert"],
+                                "language": "en",
+                                "categories": ["Science Fiction"],
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+        with caplog.at_level("WARNING", logger=covers.LOGGER.name):
+            partial = client.get("/api/check-book/search", params={"q": "Dune"})
+        assert partial.status_code == 200, partial.text
+        assert [item["title"] for item in partial.json()["results"]] == ["Dune"]
+        assert any("single-provider failure" in rec.message for rec in caplog.records)
+
+        # 5. Healthy empty responses from both providers -> HTTP 200 with results: []
+        respx.get(covers.OPEN_LIBRARY_SEARCH).mock(
+            return_value=httpx.Response(200, json={"docs": []})
+        )
+        respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(
+            return_value=httpx.Response(200, json={"totalItems": 0})
+        )
+        empty = client.get("/api/check-book/search", params={"q": "Dune"})
+        assert empty.status_code == 200, empty.text
+        assert empty.json() == {"query": "Dune", "results": []}
+
+
