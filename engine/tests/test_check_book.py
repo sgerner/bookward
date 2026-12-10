@@ -482,6 +482,368 @@ def test_check_book_search_disambiguates_and_annotates_library_status(tmp_path, 
         assert by_title["God Emperor of Dune"]["library_status"] is None
 
 
+@respx.mock
+def test_check_book_search_applies_catalog_guards_and_respects_explicit_and_isbn_queries(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    ol_route = respx.get(covers.OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL1W",
+                        "title": "Dune",
+                        "author_name": ["Frank Herbert"],
+                        "language": ["eng"],
+                        "subject": ["Science Fiction"],
+                        "isbn": ["9780441172719"],
+                    },
+                    {
+                        "key": "/works/OL2W",
+                        "title": "Dune",
+                        "author_name": ["Frank Herbert"],
+                        "language": ["spa"],
+                        "subject": ["Science Fiction"],
+                    },
+                    {
+                        "key": "/works/OL3W",
+                        "title": "Dune (Spanish Edition)",
+                        "author_name": ["Frank Herbert"],
+                        "language": ["eng", "spa"],
+                    },
+                    {
+                        "key": "/works/OL4W",
+                        "title": "Dune: Study Guide",
+                        "author_name": ["BookCaps"],
+                        "language": ["eng"],
+                        "subject": ["Study Aids"],
+                    },
+                    {
+                        "key": "/works/OL5W",
+                        "title": "Dune Notes",
+                        "author_name": ["Study Press"],
+                        "language": ["eng"],
+                        "subject": ["Study Aids / Book Notes"],
+                    },
+                ]
+            },
+        )
+    )
+    respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": "gb-fr",
+                        "volumeInfo": {
+                            "title": "Dune",
+                            "authors": ["Frank Herbert"],
+                            "language": "fr",
+                            "categories": ["Science Fiction"],
+                        },
+                    },
+                    {
+                        "id": "gb-de-title",
+                        "volumeInfo": {
+                            "title": "Dune (German Edition)",
+                            "authors": ["Frank Herbert"],
+                            "language": "en",
+                        },
+                    },
+                    {
+                        "id": "gb-summary",
+                        "volumeInfo": {
+                            "title": "Summary and Analysis of Dune",
+                            "authors": ["QuickRead"],
+                            "language": "en",
+                        },
+                    },
+                    {
+                        "id": "gb-cat-study",
+                        "volumeInfo": {
+                            "title": "Dune Companion Notes",
+                            "authors": ["Exam Press"],
+                            "language": "en",
+                            "categories": ["Study Aids / Book Notes"],
+                        },
+                    },
+                    {
+                        "id": "gb-clean",
+                        "volumeInfo": {
+                            "title": "Dune Messiah",
+                            "authors": ["Frank Herbert"],
+                            "language": "en",
+                            "categories": ["Science Fiction"],
+                        },
+                    },
+                ]
+            },
+        )
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        resp = client.get("/api/check-book/search", params={"q": "Dune"})
+        assert resp.status_code == 200, resp.text
+        results = resp.json()["results"]
+        assert [r["title"] for r in results] == ["Dune", "Dune Messiah"]
+        assert ol_route.called
+        fields_param = str(ol_route.calls.last.request.url.params.get("fields") or "")
+        assert "language" in fields_param.split(",")
+
+    # Explicit foreign-edition query should allow matching foreign editions
+    respx.get(covers.OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL10W",
+                        "title": "Dune (Spanish Edition)",
+                        "author_name": ["Frank Herbert"],
+                        "language": ["spa"],
+                    },
+                    {
+                        "key": "/works/OL11W",
+                        "title": "Dune",
+                        "author_name": ["Frank Herbert"],
+                        "language": ["eng"],
+                    },
+                ]
+            },
+        )
+    )
+    respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": "gb-es",
+                        "volumeInfo": {
+                            "title": "Dune (Spanish Edition)",
+                            "authors": ["Frank Herbert"],
+                            "language": "es",
+                        },
+                    },
+                ]
+            },
+        )
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        resp = client.get("/api/check-book/search", params={"q": "Dune Spanish edition"})
+        assert resp.status_code == 200, resp.text
+        results = resp.json()["results"]
+        assert [r["title"] for r in results] == ["Dune (Spanish Edition)"]
+
+    # Explicit study-guide query should allow matching study guides
+    respx.get(covers.OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL12W",
+                        "title": "Dune: Study Guide",
+                        "author_name": ["BookCaps"],
+                        "language": ["eng"],
+                        "subject": ["Study Aids"],
+                    },
+                ]
+            },
+        )
+    )
+    respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(200, json={"items": []})
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        resp = client.get("/api/check-book/search", params={"q": "Dune study guide"})
+        assert resp.status_code == 200, resp.text
+        results = resp.json()["results"]
+        assert [r["title"] for r in results] == ["Dune: Study Guide"]
+
+    # Exact ISBN lookup should bypass title, language, and derivative subject guards
+    respx.get(covers.OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL20W",
+                        "title": "Dune (Spanish Edition)",
+                        "author_name": ["Frank Herbert"],
+                        "language": ["spa"],
+                        "subject": ["Study Aids"],
+                        "isbn": ["9788466353779"],
+                    },
+                ]
+            },
+        )
+    )
+    respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": "gb-isbn-es",
+                        "volumeInfo": {
+                            "title": "Dune (Spanish Edition)",
+                            "authors": ["Frank Herbert"],
+                            "description": "Edicion en espanol de Dune.",
+                            "language": "es",
+                            "categories": ["Study Aids"],
+                            "industryIdentifiers": [
+                                {"type": "ISBN_13", "identifier": "9788466353779"}
+                            ],
+                        },
+                    },
+                ]
+            },
+        )
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        resp = client.get("/api/check-book/search", params={"q": "9788466353779"})
+        assert resp.status_code == 200, resp.text
+        results = resp.json()["results"]
+        assert len(results) == 1
+        assert results[0]["title"] == "Dune (Spanish Edition)"
+        assert results[0]["isbn13"] == "9788466353779"
+        assert "Edicion en espanol" in results[0]["description"]
+
+
+@respx.mock
+def test_check_book_search_deduplicates_folded_variants_and_unknown_authors(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    respx.get(covers.OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL101W",
+                        "title": "Les Misérables",
+                        "author_name": ["Gabriel García Márquez"],
+                        "cover_i": 101,
+                        "description": "Short OL description.",
+                    },
+                    {
+                        "key": "/works/OL102W",
+                        "title": "The Left Hand of Darkness",
+                        "author_name": ["Ursula Le Guin"],
+                        "cover_i": 102,
+                    },
+                    {
+                        "key": "/works/OL103W",
+                        "title": "Sapiens",
+                        "author_name": ["Yuval Noah Harari"],
+                        "cover_i": 103,
+                    },
+                    {
+                        "key": "/works/OL104W",
+                        "title": "Mysterious Almanac",
+                        "author_name": [],
+                        "description": "Short unknown-author description.",
+                    },
+                ]
+            },
+        )
+    )
+    respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        # Diacritic variant in both title and author (no shared ISBN)
+                        "id": "gb-diacritics",
+                        "volumeInfo": {
+                            "title": "Les Miserables",
+                            "authors": ["Gabriel Garcia Marquez"],
+                            "description": "Much richer Google Books description for diacritic variant.",
+                        },
+                    },
+                    {
+                        # Author initial variant (no shared ISBN)
+                        "id": "gb-initials",
+                        "volumeInfo": {
+                            "title": "The Left Hand of Darkness",
+                            "authors": ["U. Le Guin"],
+                            "description": "A Hainish Cycle classic merged via initials.",
+                        },
+                    },
+                    {
+                        # Subtitle variant (no shared ISBN)
+                        "id": "gb-subtitle",
+                        "volumeInfo": {
+                            "title": "Sapiens: A Brief History of Humankind",
+                            "authors": ["Yuval Noah Harari"],
+                            "description": "History of humankind merged via subtitle folding.",
+                        },
+                    },
+                    {
+                        # Second Unknown author entry for same title — should merge
+                        "id": "gb-unknown-merge",
+                        "volumeInfo": {
+                            "title": "Mysterious Almanac",
+                            "authors": [],
+                            "description": "Richer unknown-author description merged when both lack authors.",
+                        },
+                    },
+                    {
+                        # Known author for same title — must NOT merge with Unknown author
+                        "id": "gb-known-distinct",
+                        "volumeInfo": {
+                            "title": "Mysterious Almanac",
+                            "authors": ["Jane Doe"],
+                            "description": "Known-author edition stays separate.",
+                        },
+                    },
+                ]
+            },
+        )
+    )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        resp = client.get("/api/check-book/search", params={"q": "Classic books", "limit": 5})
+        assert resp.status_code == 200, resp.text
+        results = resp.json()["results"]
+        assert len(results) == 5
+
+        by_title_author = {(r["title"], r["author"]): r for r in results}
+        assert (
+            "Much richer Google Books description"
+            in by_title_author[("Les Misérables", "Gabriel García Márquez")]["description"]
+        )
+        assert (
+            "merged via initials"
+            in by_title_author[("The Left Hand of Darkness", "Ursula Le Guin")]["description"]
+        )
+        assert (
+            "merged via subtitle folding"
+            in by_title_author[("Sapiens", "Yuval Noah Harari")]["description"]
+        )
+        assert (
+            "Richer unknown-author description"
+            in by_title_author[("Mysterious Almanac", "Unknown author")]["description"]
+        )
+        assert (
+            "Known-author edition stays separate."
+            in by_title_author[("Mysterious Almanac", "Jane Doe")]["description"]
+        )
+
+
 def test_check_book_upsert_idempotency_and_discover_exclusion(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
     initialize(seed_demo=False)

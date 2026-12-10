@@ -1874,7 +1874,7 @@ async def _search_open_library_matches(
     params: dict[str, object] = {
         ("isbn" if isbn_query else "q"): isbn_query or query[:300],
         "limit": max(limit, 8),
-        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13",
+        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13,language",
     }
     try:
         response = await _openlibrary_request(client, OPEN_LIBRARY_SEARCH, params=params)
@@ -1897,6 +1897,13 @@ async def _search_open_library_matches(
         if isbn_query:
             evidence, _verified = _isbn_identifier_evidence(isbn_query, returned_isbns)
             if evidence == "mismatch":
+                continue
+        else:
+            if not catalog_title_allowed(query, doc.get("title")):
+                continue
+            if not catalog_language_allowed(query, doc.get("language")):
+                continue
+            if catalog_derivative_subjects_conflict(query, doc.get("subject")):
                 continue
         isbn13, isbn10 = isbn_parts(doc.get("isbn13"), doc.get("isbn"))
         if isbn_query and not isbn13 and not isbn10:
@@ -1976,6 +1983,13 @@ async def _search_google_books_matches(
         if isbn_query:
             evidence, _verified = _isbn_identifier_evidence(isbn_query, identifiers)
             if evidence == "mismatch":
+                continue
+        else:
+            if not catalog_title_allowed(query, info.get("title")):
+                continue
+            if not catalog_language_allowed(query, info.get("language")):
+                continue
+            if catalog_derivative_subjects_conflict(query, info.get("categories")):
                 continue
         isbn13, isbn10 = isbn_parts(*identifiers)
         if isbn_query and not isbn13 and not isbn10:
@@ -2063,21 +2077,32 @@ async def search_catalog_books(
 
     deduped: list[dict[str, object]] = []
     by_isbn: dict[str, dict[str, object]] = {}
-    by_title_author: dict[tuple[str, str], dict[str, object]] = {}
 
     for match in [*ol_matches, *gb_matches]:
         m_isbn13 = str(match.get("isbn13") or "")
         m_isbn10 = str(match.get("isbn10") or "")
-        title_key = _normalized_title(str(match.get("title") or ""))
-        author_raw = str(match.get("author") or "")
-        author_key = "" if _is_unknown_cover_author(author_raw) else " ".join(author_raw.casefold().split())
-        ta_key = (title_key, author_key)
+        match_title = str(match.get("title") or "")
+        match_author = str(match.get("author") or "")
+        match_unknown_author = _is_unknown_cover_author(match_author)
 
         existing = (
             (by_isbn.get(m_isbn13) if m_isbn13 else None)
             or (by_isbn.get(m_isbn10) if m_isbn10 else None)
-            or (by_title_author.get(ta_key) if title_key else None)
         )
+        if existing is None and match_title:
+            for candidate in deduped:
+                if not folded_title_matches(candidate.get("title"), match_title):
+                    continue
+                candidate_author = str(candidate.get("author") or "")
+                candidate_unknown_author = _is_unknown_cover_author(candidate_author)
+                if match_unknown_author or candidate_unknown_author:
+                    if not (match_unknown_author and candidate_unknown_author):
+                        continue
+                elif not folded_author_matches(candidate_author, match_author):
+                    continue
+                existing = candidate
+                break
+
         if existing is not None:
             _merge_catalog_match(existing, match)
             if m_isbn13:
@@ -2092,8 +2117,6 @@ async def search_catalog_books(
             by_isbn[m_isbn13] = entry
         if m_isbn10:
             by_isbn[m_isbn10] = entry
-        if title_key:
-            by_title_author[ta_key] = entry
 
     return deduped[:bounded_limit]
 
