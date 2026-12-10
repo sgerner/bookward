@@ -29,6 +29,7 @@ updates:
           - "*"
         exclude-patterns:
           - hatchling
+          - mypy
           - pytest
           - pytest-xdist
           - respx
@@ -36,6 +37,7 @@ updates:
       engine-tooling:
         patterns:
           - hatchling
+          - mypy
           - pytest
           - pytest-xdist
           - respx

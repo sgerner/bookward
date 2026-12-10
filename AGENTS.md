@@ -29,6 +29,7 @@ uv sync --project engine --extra dev --locked
 uv run --project engine python -c 'import pathlib, tomllib; d = tomllib.loads(pathlib.Path("engine/pyproject.toml").read_text(encoding="utf-8")); req, grp = d["build-system"]["requires"], d["dependency-groups"]["build"]; assert req == grp, f"build-system.requires ({req}) != dependency-groups.build ({grp})"'
 uv run --project engine pytest -q -n auto --dist worksteal engine/tests
 uv run --project engine python -m compileall -q engine/afterword_engine engine/scripts engine/tests scripts
+uv run --project engine mypy --config-file engine/pyproject.toml engine/afterword_engine
 uv run --project engine python -m afterword_engine.auth_admin --help >/dev/null
 uv run --project engine python - <<'PY'
 import os, subprocess, sys, tempfile, uuid
