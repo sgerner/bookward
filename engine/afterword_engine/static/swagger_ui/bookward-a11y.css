@@ -1,0 +1,144 @@
+/*
+ * Bookward WCAG 2.2 AA overrides for Swagger UI (/api/v1/docs).
+ * Loaded after vendored swagger-ui.css so upstream assets remain unmodified.
+ */
+
+:root,
+.swagger-ui {
+  --sui-color-json-schema-expand-deep: #4a4a4a;
+}
+
+/* JSON Schema 2020-12 expand-deep controls: #4a4a4a on #efefef = 7.71:1 */
+.swagger-ui .json-schema-2020-12-expand-deep-button,
+.swagger-ui .model-box .json-schema-2020-12-expand-deep-button {
+  color: #4a4a4a;
+  background-color: #efefef;
+  border-radius: 3px;
+  padding: 2px 6px;
+  min-height: 24px;
+  min-width: 24px;
+}
+
+/* POST badges and Authorize button: #147a4c with #ffffff = 5.36:1 */
+.swagger-ui .opblock.opblock-post {
+  border-color: #147a4c;
+}
+
+.swagger-ui .opblock.opblock-post .opblock-summary {
+  border-color: #147a4c;
+}
+
+.swagger-ui .opblock.opblock-post .opblock-summary-method,
+.swagger-ui .opblock.opblock-post .tab-header .tab-item.active h4 span:after {
+  background: #147a4c;
+  color: #ffffff;
+}
+
+.swagger-ui .btn.authorize {
+  border-color: #147a4c;
+  color: #147a4c;
+}
+
+.swagger-ui .btn.authorize svg {
+  color: #147a4c;
+  fill: #147a4c;
+}
+
+/* GET badges, links, and Execute button: #1d63b8 with #ffffff = 5.95:1 */
+.swagger-ui .opblock.opblock-get {
+  border-color: #1d63b8;
+}
+
+.swagger-ui .opblock.opblock-get .opblock-summary {
+  border-color: #1d63b8;
+}
+
+.swagger-ui .opblock.opblock-get .opblock-summary-method,
+.swagger-ui .opblock.opblock-get .tab-header .tab-item.active h4 span:after {
+  background: #1d63b8;
+  color: #ffffff;
+}
+
+.swagger-ui .info a,
+.swagger-ui .scopes h2 a {
+  color: #1d63b8;
+}
+
+.swagger-ui .info a:hover,
+.swagger-ui .scopes h2 a:hover {
+  color: #154a8a;
+}
+
+.swagger-ui .btn.execute {
+  background-color: #1d63b8;
+  border-color: #1d63b8;
+  color: #ffffff;
+}
+
+/* PUT badges: #a35200 with #ffffff = 5.58:1 */
+.swagger-ui .opblock.opblock-put {
+  border-color: #a35200;
+}
+
+.swagger-ui .opblock.opblock-put .opblock-summary {
+  border-color: #a35200;
+}
+
+.swagger-ui .opblock.opblock-put .opblock-summary-method,
+.swagger-ui .opblock.opblock-put .tab-header .tab-item.active h4 span:after {
+  background: #a35200;
+  color: #ffffff;
+}
+
+/* DELETE badges: #c41e1e with #ffffff = 5.91:1 */
+.swagger-ui .opblock.opblock-delete {
+  border-color: #c41e1e;
+}
+
+.swagger-ui .opblock.opblock-delete .opblock-summary {
+  border-color: #c41e1e;
+}
+
+.swagger-ui .opblock.opblock-delete .opblock-summary-method,
+.swagger-ui .opblock.opblock-delete .tab-header .tab-item.active h4 span:after {
+  background: #c41e1e;
+  color: #ffffff;
+}
+
+/* PATCH badges: #0f766e with #ffffff = 5.47:1 */
+.swagger-ui .opblock.opblock-patch {
+  border-color: #0f766e;
+}
+
+.swagger-ui .opblock.opblock-patch .opblock-summary {
+  border-color: #0f766e;
+}
+
+.swagger-ui .opblock.opblock-patch .opblock-summary-method,
+.swagger-ui .opblock.opblock-patch .tab-header .tab-item.active h4 span:after {
+  background: #0f766e;
+  color: #ffffff;
+}
+
+/* Version stamp badge: #4b7300 with #ffffff = 5.60:1 */
+.swagger-ui .info .title small.version-stamp {
+  background-color: #4b7300;
+}
+
+/* Parameter location metadata inside expanded operations: #4a4a4a on #eff7ff >= 8.0:1 */
+.swagger-ui .parameter__in {
+  color: #4a4a4a;
+}
+
+/* WCAG 2.2 SC 2.5.8 minimum 24x24 CSS pixel pointer targets */
+.swagger-ui .opblock-summary-control {
+  min-height: 24px;
+  min-width: 24px;
+}
+
+.swagger-ui .info a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  min-width: 24px;
+}

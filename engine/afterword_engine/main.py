@@ -1,4 +1,5 @@
 import hashlib
+import html
 import inspect
 import json
 import asyncio
@@ -25,9 +26,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from contextlib import asynccontextmanager, suppress
 import httpx
 from fastapi import APIRouter, Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile
-from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -15909,6 +15909,8 @@ _SWAGGER_UI_ASSET_DIR = Path(__file__).resolve().parent / "static" / "swagger_ui
 _SWAGGER_UI_ASSETS: dict[str, tuple[str, str]] = {
     "swagger-ui-bundle.js": ("swagger-ui-bundle.js", "application/javascript; charset=utf-8"),
     "swagger-ui.css": ("swagger-ui.css", "text/css; charset=utf-8"),
+    "bookward-a11y.css": ("bookward-a11y.css", "text/css; charset=utf-8"),
+    "bookward-a11y.js": ("bookward-a11y.js", "application/javascript; charset=utf-8"),
 }
 _OPENAPI_HTTP_METHODS: frozenset[str] = frozenset({
     "get",
@@ -15951,13 +15953,68 @@ def _public_v1_openapi_schema() -> dict[str, Any]:
     return schema
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=8)
 def _load_swagger_ui_asset(asset_name: str) -> tuple[bytes, str] | None:
     asset = _SWAGGER_UI_ASSETS.get(asset_name)
     if asset is None:
         return None
     filename, media_type = asset
     return (_SWAGGER_UI_ASSET_DIR / filename).read_bytes(), media_type
+
+
+def _render_swagger_ui_html(
+    *,
+    openapi_url: str,
+    title: str,
+    swagger_js_url: str,
+    swagger_css_url: str,
+    a11y_css_url: str,
+    a11y_js_url: str,
+    swagger_favicon_url: str,
+) -> str:
+    escaped_title = html.escape(title)
+    escaped_css_url = html.escape(swagger_css_url, quote=True)
+    escaped_a11y_css_url = html.escape(a11y_css_url, quote=True)
+    escaped_favicon_url = html.escape(swagger_favicon_url, quote=True)
+    escaped_js_url = html.escape(swagger_js_url, quote=True)
+    escaped_a11y_js_url = html.escape(a11y_js_url, quote=True)
+    js_openapi_url = json.dumps(openapi_url)
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
+        f'<link type="text/css" rel="stylesheet" href="{escaped_css_url}">\n'
+        f'<link type="text/css" rel="stylesheet" href="{escaped_a11y_css_url}">\n'
+        f'<link rel="shortcut icon" href="{escaped_favicon_url}">\n'
+        f"<title>{escaped_title}</title>\n"
+        "</head>\n"
+        "<body>\n"
+        '<div id="swagger-ui"></div>\n'
+        f'<script src="{escaped_js_url}"></script>\n'
+        f'<script src="{escaped_a11y_js_url}"></script>\n'
+        "<script>\n"
+        "const ui = SwaggerUIBundle({\n"
+        f"    url: {js_openapi_url},\n"
+        "    dom_id: '#swagger-ui',\n"
+        "    layout: 'BaseLayout',\n"
+        "    deepLinking: true,\n"
+        "    showExtensions: true,\n"
+        "    showCommonExtensions: true,\n"
+        "    persistAuthorization: true,\n"
+        "    presets: [\n"
+        "        SwaggerUIBundle.presets.apis,\n"
+        "        SwaggerUIBundle.SwaggerUIStandalonePreset,\n"
+        "    ],\n"
+        "    plugins: [\n"
+        "        window.BookwardSwaggerA11yPlugin,\n"
+        "    ].filter(Boolean),\n"
+        "});\n"
+        "</script>\n"
+        "</body>\n"
+        "</html>\n"
+    )
 
 
 @app.api_route("/api/v1/openapi.json", methods=["GET", "HEAD"], include_in_schema=False)
@@ -15970,16 +16027,18 @@ def api_v1_openapi():
 
 @app.api_route("/api/v1/docs", methods=["GET", "HEAD"], include_in_schema=False)
 def api_v1_swagger_ui():
-    response = get_swagger_ui_html(
-        openapi_url="/api/v1/openapi.json",
-        title="Bookward API — Swagger UI",
-        swagger_js_url="/api/v1/docs/assets/swagger-ui-bundle.js",
-        swagger_css_url="/api/v1/docs/assets/swagger-ui.css",
-        swagger_favicon_url="/favicon.svg",
-        swagger_ui_parameters={"persistAuthorization": True},
+    return HTMLResponse(
+        content=_render_swagger_ui_html(
+            openapi_url="/api/v1/openapi.json",
+            title="Bookward API — Swagger UI",
+            swagger_js_url="/api/v1/docs/assets/swagger-ui-bundle.js",
+            swagger_css_url="/api/v1/docs/assets/swagger-ui.css",
+            a11y_css_url="/api/v1/docs/assets/bookward-a11y.css",
+            a11y_js_url="/api/v1/docs/assets/bookward-a11y.js",
+            swagger_favicon_url="/favicon.svg",
+        ),
+        headers={"Cache-Control": "public, max-age=300"},
     )
-    response.headers["Cache-Control"] = "public, max-age=300"
-    return response
 
 
 @app.api_route(

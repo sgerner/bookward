@@ -1,3 +1,5 @@
+import hashlib
+from pathlib import Path
 import re
 import uuid
 from fastapi.routing import APIRoute
@@ -88,9 +90,19 @@ def test_public_v1_swagger_ui_and_vendored_assets_are_same_origin(tmp_path, monk
             assert docs_resp.headers["content-type"].startswith("text/html")
 
         html = client.get("/api/v1/docs").text
+        assert '<html lang="en">' in html
         assert "/api/v1/openapi.json" in html
         assert "/api/v1/docs/assets/swagger-ui-bundle.js" in html
         assert "/api/v1/docs/assets/swagger-ui.css" in html
+        assert "/api/v1/docs/assets/bookward-a11y.css" in html
+        assert "/api/v1/docs/assets/bookward-a11y.js" in html
+        assert html.index("/api/v1/docs/assets/swagger-ui.css") < html.index(
+            "/api/v1/docs/assets/bookward-a11y.css"
+        )
+        assert html.index("/api/v1/docs/assets/swagger-ui-bundle.js") < html.index(
+            "/api/v1/docs/assets/bookward-a11y.js"
+        )
+        assert "BookwardSwaggerA11yPlugin" in html
         assert "/favicon.svg" in html
         assert not re.search(r"https?://", html), f"External URL found in Swagger UI HTML: {html}"
 
@@ -106,10 +118,41 @@ def test_public_v1_swagger_ui_and_vendored_assets_are_same_origin(tmp_path, monk
         assert len(css_resp.content) > 1_000
         assert client.head("/api/v1/docs/assets/swagger-ui.css").status_code == 200
 
+        a11y_css_resp = client.get("/api/v1/docs/assets/bookward-a11y.css")
+        assert a11y_css_resp.status_code == 200
+        assert a11y_css_resp.headers["content-type"].startswith("text/css")
+        assert len(a11y_css_resp.content) > 100
+        assert client.head("/api/v1/docs/assets/bookward-a11y.css").status_code == 200
+
+        a11y_js_resp = client.get("/api/v1/docs/assets/bookward-a11y.js")
+        assert a11y_js_resp.status_code == 200
+        assert a11y_js_resp.headers["content-type"].startswith("application/javascript")
+        assert b"BookwardSwaggerA11yPlugin" in a11y_js_resp.content
+        assert client.head("/api/v1/docs/assets/bookward-a11y.js").status_code == 200
+
         # Unknown or traversal asset paths are rejected with 404.
         assert client.get("/api/v1/docs/assets/unknown.js").status_code == 404
         assert client.get("/api/v1/docs/assets/LICENSE").status_code == 404
         assert client.get("/api/v1/docs/assets/..%2F..%2Fmain.py").status_code == 404
+
+
+def test_vendored_swagger_ui_assets_match_version_checksums():
+    swagger_dir = Path(main.__file__).resolve().parent / "static" / "swagger_ui"
+    version_lines = (swagger_dir / "VERSION").read_text(encoding="utf-8").splitlines()
+    expected_digests: dict[str, str] = {}
+    for line in version_lines:
+        match = re.match(r"^([0-9a-f]{64})\s+(\S+)$", line.strip())
+        if match:
+            digest, filename = match.groups()
+            expected_digests[filename] = digest
+
+    assert set(expected_digests) == {"LICENSE", "swagger-ui-bundle.js", "swagger-ui.css"}
+    for filename, expected_digest in expected_digests.items():
+        actual_digest = hashlib.sha256((swagger_dir / filename).read_bytes()).hexdigest()
+        assert actual_digest == expected_digest, (
+            f"Vendored Swagger UI asset {filename} checksum mismatch: "
+            f"{actual_digest} != {expected_digest}"
+        )
 
 
 def test_public_v1_docs_enforce_service_auth_and_preserve_operational_token_gate(tmp_path, monkeypatch):
