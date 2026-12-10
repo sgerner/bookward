@@ -9911,7 +9911,7 @@ def candidate_metadata_refresh_remaining(
     result = row(
         f"""SELECT COUNT(*) AS count FROM candidates c
         JOIN candidate_quality q ON q.candidate_id=c.id
-        WHERE c.status!='rejected' AND q.quality_status='accepted'
+        WHERE c.status NOT IN ('rejected','checked') AND q.quality_status='accepted'
           AND (
             q.metadata_version!=?
             OR c.cover_url='' OR c.cover_url LIKE '%/b/isbn/%'
@@ -9949,7 +9949,7 @@ def candidate_untagged_and_awaiting_metadata_refresh(
 ) -> bool:
     """Return True when an accepted candidate has no stored genres and is due for ``refresh_missing_candidate_metadata``."""
 
-    if str(candidate_row.get("status") or "") == "rejected":
+    if str(candidate_row.get("status") or "") in {"rejected", "checked"}:
         return False
     if str(candidate_row.get("quality_status") or "") != "accepted":
         return False
@@ -10006,7 +10006,7 @@ def _prepare_missing_candidate_metadata_inputs(
         "FROM candidates c "
         "LEFT JOIN sources s ON s.id=c.source_id "
         "JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status!='rejected' AND q.quality_status='accepted' AND ("
+        "WHERE c.status NOT IN ('rejected','checked') AND q.quality_status='accepted' AND ("
         "q.metadata_version!=? OR cover_url='' OR cover_url LIKE '%/b/isbn/%' "
         "OR cover_url LIKE 'https://placehold.co/%' OR description='' OR release_date IS NULL "
         "OR CASE WHEN json_valid(genres) THEN json_array_length(genres) ELSE 0 END=0) "

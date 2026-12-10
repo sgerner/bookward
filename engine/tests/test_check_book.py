@@ -779,3 +779,394 @@ def test_check_book_zero_read_and_single_read_self_check_omit_numeric_score(
         assert other_data["matched_candidate_id"] == saved_id
         assert other_data["candidate_id"] == saved_id
 
+
+def test_checked_candidate_promoted_by_rss_ingestion_and_surfaces_in_discover(tmp_path, monkeypatch):
+    from afterword_engine.ingestion import _persist_scanned_candidate_items
+    from afterword_engine.scoring import score_all
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return [
+            {
+                **item,
+                "description": item.get("description") or "A sweeping orbital mystery.",
+                "genres": item.get("genres") or ["science fiction"],
+            }
+            for item in items
+        ]
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        with transaction() as con:
+            con.execute("DELETE FROM candidates")
+            con.execute("DELETE FROM reads")
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("The Left Hand of Darkness", "Ursula K. Le Guin", 5),
+            )
+            rss_sid = int(
+                con.execute(
+                    "INSERT INTO sources(name, url, kind, enabled) VALUES(?, ?, 'web', 1)",
+                    ("Speculative RSS", "https://example.com/rss.xml"),
+                ).lastrowid
+            )
+
+        checked = client.post(
+            "/api/check-book",
+            json={
+                "title": "The Dispossessed",
+                "author": "Ursula K. Le Guin",
+                "description": "An ambiguous utopia across twin worlds.",
+                "genres": ["science fiction", "space opera"],
+            },
+        )
+        assert checked.status_code == 200, checked.text
+        cid = checked.json()["candidate_id"]
+        before = row("SELECT status, score, explanation FROM candidates WHERE id=?", (cid,))
+        assert before["status"] == "checked"
+        assert float(before["score"]) > 0.0
+        assert before["explanation"] != "[]"
+
+        # Still excluded from Discover while dormant
+        discover_before = client.get("/api/recommendations").json()
+        items_before = discover_before if isinstance(discover_before, list) else discover_before.get("items", [])
+        assert cid not in {item["id"] for item in items_before}
+
+        # RSS ingestion links the enabled source and promotes checked -> new with cleared preview score
+        with transaction() as con:
+            source_row = dict(con.execute("SELECT * FROM sources WHERE id=?", (rss_sid,)).fetchone())
+            _persist_scanned_candidate_items(
+                con,
+                source_row,
+                [
+                    {
+                        "title": "The Dispossessed",
+                        "author": "Ursula K. Le Guin",
+                        "description": "An ambiguous utopia across twin worlds.",
+                        "source_url": "https://example.com/books/the-dispossessed",
+                        "genres": ["science fiction", "space opera"],
+                    }
+                ],
+            )
+
+        promoted = row("SELECT status, score, explanation, source_id FROM candidates WHERE id=?", (cid,))
+        assert promoted["status"] == "new"
+        assert float(promoted["score"]) == 0.0
+        assert promoted["explanation"] == "[]"
+        assert int(promoted["source_id"]) == rss_sid
+
+        # Accept quality and run score_all -> book is scored and surfaces in Discover
+        with transaction() as con:
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', quality_score=0.95 WHERE candidate_id=?",
+                (cid,),
+            )
+
+        asyncio.run(score_all())
+        scored = row("SELECT status, score FROM candidates WHERE id=?", (cid,))
+        assert scored["status"] == "recommended"
+        assert float(scored["score"]) > 0.0
+
+        discover_after = client.get("/api/recommendations").json()
+        items_after = discover_after if isinstance(discover_after, list) else discover_after.get("items", [])
+        assert cid in {item["id"] for item in items_after}
+
+
+def test_checked_candidate_promoted_by_association_ingestion(tmp_path, monkeypatch):
+    from afterword_engine.associations import Association, persist_associations
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return [
+            {
+                **item,
+                "description": item.get("description") or "A quiet island fantasy.",
+                "genres": item.get("genres") or ["fantasy"],
+            }
+            for item in items
+        ]
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        with transaction() as con:
+            con.execute("DELETE FROM candidates")
+            con.execute("DELETE FROM reads")
+            seed_read_id = int(
+                con.execute(
+                    "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                    ("Earthsea", "Ursula K. Le Guin", 5),
+                ).lastrowid
+            )
+            con.execute(
+                "INSERT OR IGNORE INTO sources(name, url, kind, enabled) VALUES(?, ?, 'association', 1)",
+                ("Association · openlibrary_lists", "association://openlibrary_lists"),
+            )
+            con.execute(
+                "UPDATE sources SET enabled=1 WHERE url=?",
+                ("association://openlibrary_lists",),
+            )
+
+        checked = client.post(
+            "/api/check-book",
+            json={
+                "title": "The Tombs of Atuan",
+                "author": "Ursula K. Le Guin",
+                "description": "A labyrinth beneath a desert temple.",
+                "genres": ["fantasy"],
+            },
+        )
+        assert checked.status_code == 200, checked.text
+        cid = checked.json()["candidate_id"]
+        before = row("SELECT status, score, explanation FROM candidates WHERE id=?", (cid,))
+        assert before["status"] == "checked"
+        assert float(before["score"]) > 0.0
+        assert before["explanation"] != "[]"
+
+        persist_associations(
+            [
+                Association(
+                    provider="openlibrary_lists",
+                    seed_read_id=seed_read_id,
+                    title="The Tombs of Atuan",
+                    author="Ursula K. Le Guin",
+                    source_url="https://openlibrary.org/works/OL59863W",
+                    external_id="/works/OL59863W",
+                )
+            ]
+        )
+
+        promoted = row("SELECT status, score, explanation, source_id FROM candidates WHERE id=?", (cid,))
+        assert promoted["status"] == "new"
+        assert float(promoted["score"]) == 0.0
+        assert promoted["explanation"] == "[]"
+        src = row("SELECT kind FROM sources WHERE id=?", (promoted["source_id"],))
+        assert src["kind"] == "association"
+
+
+def test_upsert_candidate_source_respects_manual_check_and_user_statuses(tmp_path, monkeypatch):
+    from afterword_engine.database import upsert_candidate_source
+    from afterword_engine.scoring import _ensure_manual_check_source
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        manual_sid = _ensure_manual_check_source(con)
+        web_sid = int(
+            con.execute(
+                "INSERT INTO sources(name, url, kind, enabled) VALUES(?, ?, 'web', 1)",
+                ("Books Feed", "https://example.com/books"),
+            ).lastrowid
+        )
+        checked_cid = int(
+            con.execute(
+                """INSERT INTO candidates(title, author, source_id, score, explanation, status, normalized_key)
+                VALUES(?, ?, ?, 74.5, '["preview"]', 'checked', 'checked-manual-only')""",
+                ("Checked Only", "Author One", manual_sid),
+            ).lastrowid
+        )
+
+        # Linking manual_check again must NOT promote the dormant checked row
+        upsert_candidate_source(con, checked_cid, manual_sid, "")
+        still_checked = con.execute(
+            "SELECT status, score, explanation FROM candidates WHERE id=?",
+            (checked_cid,),
+        ).fetchone()
+        assert still_checked["status"] == "checked"
+        assert float(still_checked["score"]) == 74.5
+        assert still_checked["explanation"] == '["preview"]'
+
+        # Linking a real source must preserve all non-checked statuses and their scores
+        preserved_statuses = ("saved", "imported", "maybe_later", "rejected", "read", "recommended", "hidden")
+        for idx, status_value in enumerate(preserved_statuses):
+            cid = int(
+                con.execute(
+                    """INSERT INTO candidates(title, author, source_id, score, explanation, status, normalized_key)
+                    VALUES(?, ?, ?, 61.0, '["kept"]', ?, ?)""",
+                    (f"Book {idx}", "Author Two", manual_sid, status_value, f"preserved-{status_value}"),
+                ).lastrowid
+            )
+            upsert_candidate_source(con, cid, web_sid, f"https://example.com/books/{idx}")
+            after = con.execute(
+                "SELECT status, score, explanation FROM candidates WHERE id=?",
+                (cid,),
+            ).fetchone()
+            assert after["status"] == status_value
+            assert float(after["score"]) == 61.0
+            assert after["explanation"] == '["kept"]'
+
+
+def test_initialize_repairs_stranded_checked_candidates_idempotently(tmp_path, monkeypatch):
+    from afterword_engine.database import _repair_stranded_checked_candidates
+    from afterword_engine.scoring import _ensure_manual_check_source
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        manual_sid = _ensure_manual_check_source(con)
+        rss_sid = int(
+            con.execute(
+                "INSERT INTO sources(name, url, kind, enabled) VALUES(?, ?, 'web', 1)",
+                ("RSS Feed", "https://example.com/feed.xml"),
+            ).lastrowid
+        )
+        assoc_sid = int(
+            con.execute(
+                "INSERT INTO sources(name, url, kind, enabled) VALUES(?, ?, 'association', 1)",
+                ("Association · openlibrary_lists", "association://openlibrary_lists-repair"),
+            ).lastrowid
+        )
+
+        # Stranded via candidate_sources -> RSS
+        stranded_rss_id = int(
+            con.execute(
+                """INSERT INTO candidates(title, author, source_id, score, explanation, status, normalized_key)
+                VALUES(?, ?, ?, 81.2, '["stale rss preview"]', 'checked', 'stranded-rss')""",
+                ("Stranded RSS Book", "Author A", manual_sid),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO candidate_sources(candidate_id, source_id, source_url) VALUES(?, ?, ?)",
+            (stranded_rss_id, rss_sid, "https://example.com/feed/book"),
+        )
+
+        # Stranded via candidate_sources -> association
+        stranded_assoc_id = int(
+            con.execute(
+                """INSERT INTO candidates(title, author, source_id, score, explanation, status, normalized_key)
+                VALUES(?, ?, ?, 77.0, '["stale assoc preview"]', 'checked', 'stranded-assoc')""",
+                ("Stranded Assoc Book", "Author B", manual_sid),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO candidate_sources(candidate_id, source_id, source_url) VALUES(?, ?, ?)",
+            (stranded_assoc_id, assoc_sid, "https://openlibrary.org/works/OL99999W"),
+        )
+
+        # Untouched manual_check-only dormant row
+        untouched_id = int(
+            con.execute(
+                """INSERT INTO candidates(title, author, source_id, score, explanation, status, normalized_key)
+                VALUES(?, ?, ?, 66.5, '["dormant preview"]', 'checked', 'untouched-checked')""",
+                ("Untouched Checked Book", "Author C", manual_sid),
+            ).lastrowid
+        )
+
+        # Already saved row linked to RSS
+        saved_id = int(
+            con.execute(
+                """INSERT INTO candidates(title, author, source_id, score, explanation, status, normalized_key)
+                VALUES(?, ?, ?, 90.0, '["saved"]', 'saved', 'saved-rss')""",
+                ("Saved Book", "Author D", rss_sid),
+            ).lastrowid
+        )
+
+    # First initialize() repairs both stranded checked rows
+    initialize(seed_demo=False)
+
+    repaired_rss = row("SELECT status, score, explanation, source_id FROM candidates WHERE id=?", (stranded_rss_id,))
+    assert repaired_rss["status"] == "new"
+    assert float(repaired_rss["score"]) == 0.0
+    assert repaired_rss["explanation"] == "[]"
+    assert int(repaired_rss["source_id"]) == rss_sid
+
+    repaired_assoc = row("SELECT status, score, explanation, source_id FROM candidates WHERE id=?", (stranded_assoc_id,))
+    assert repaired_assoc["status"] == "new"
+    assert float(repaired_assoc["score"]) == 0.0
+    assert repaired_assoc["explanation"] == "[]"
+    assert int(repaired_assoc["source_id"]) == assoc_sid
+
+    untouched = row("SELECT status, score, explanation FROM candidates WHERE id=?", (untouched_id,))
+    assert untouched["status"] == "checked"
+    assert float(untouched["score"]) == 66.5
+    assert untouched["explanation"] == '["dormant preview"]'
+
+    saved = row("SELECT status, score, explanation FROM candidates WHERE id=?", (saved_id,))
+    assert saved["status"] == "saved"
+    assert float(saved["score"]) == 90.0
+    assert saved["explanation"] == '["saved"]'
+
+    # Re-running initialize() and repair helper is idempotent
+    initialize(seed_demo=False)
+    with transaction() as con:
+        assert _repair_stranded_checked_candidates(con) == 0
+
+
+def test_checked_candidates_excluded_from_quality_audits_and_metadata_backfill(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from afterword_engine.ingestion import (
+        _prepare_missing_candidate_metadata_inputs,
+        candidate_metadata_refresh_remaining,
+        candidate_untagged_and_awaiting_metadata_refresh,
+    )
+    from afterword_engine.quality import (
+        _count_eligible_quarantined,
+        _due_candidate_quality_breakdown,
+        candidate_quality_audit_candidates,
+        candidate_quality_audit_remaining,
+        full_quality_audit_candidates,
+    )
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        enabled_sid = int(
+            con.execute(
+                "INSERT INTO sources(name, url, kind, enabled) VALUES(?, ?, 'web', 1)",
+                ("Enabled Feed", "https://example.com/enabled"),
+            ).lastrowid
+        )
+        # Even if a checked row were somehow attached to an enabled source,
+        # quality audits and metadata backfill must explicitly exclude status='checked'.
+        cid = int(
+            con.execute(
+                """INSERT INTO candidates(title, author, description, cover_url, source_id, genres, status, normalized_key)
+                VALUES(?, ?, '', '', ?, '[]', 'checked', 'checked-exclusion-test')""",
+                ("Dormant Checked", "Author X", enabled_sid),
+            ).lastrowid
+        )
+
+        # Pending quality state: excluded from incremental and full audits
+        assert _due_candidate_quality_breakdown(con=con)[0] == 0
+        assert candidate_quality_audit_candidates(con=con) == []
+        assert full_quality_audit_candidates(con=con) == []
+        assert candidate_quality_audit_remaining(mode="full", con=con) == 0
+
+        # Quarantined quality state: excluded from quarantine count
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='quarantine' WHERE candidate_id=?",
+            (cid,),
+        )
+        assert _count_eligible_quarantined(con) == 0
+
+        # Accepted quality state with missing metadata: excluded from metadata backfill
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', metadata_version='' WHERE candidate_id=?",
+            (cid,),
+        )
+
+    assert candidate_metadata_refresh_remaining() == 0
+    assert (
+        candidate_untagged_and_awaiting_metadata_refresh(
+            {
+                "status": "checked",
+                "quality_status": "accepted",
+                "genres": "[]",
+                "metadata_version": "",
+            }
+        )
+        is False
+    )
+    _, candidates_due, _ = _prepare_missing_candidate_metadata_inputs(datetime.now(UTC))
+    assert candidates_due == []
+
+

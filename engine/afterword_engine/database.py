@@ -5175,6 +5175,7 @@ def initialize(*, seed_demo: bool = True):
                 con.execute("UPDATE candidates SET cover_url=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (fallback_cover_url(item["title"], item["author"], item.get("cover_url", ""), item.get("source_url", "")), current["id"]))
         _backfill_source_isbns(con)
         _repair_legacy_pasted_source_urls(con)
+        _repair_stranded_checked_candidates(con)
     _restrict_database_files()
 
 
@@ -5340,6 +5341,55 @@ def _repair_legacy_pasted_source_urls(con: sqlite3.Connection) -> int:
     )
     recompute_candidate_sources(con, affected_ids)
     return len(affected_ids)
+
+
+def _repair_stranded_checked_candidates(con: sqlite3.Connection) -> int:
+    """Promote dormant checked rows that already link to any non-manual source."""
+
+    stranded_rows = con.execute(
+        """
+        SELECT c.id AS candidate_id
+        FROM candidates c
+        WHERE c.status = 'checked'
+          AND (
+              EXISTS (
+                  SELECT 1
+                  FROM candidate_sources cs
+                  JOIN sources s ON s.id = cs.source_id
+                  WHERE cs.candidate_id = c.id
+                    AND COALESCE(s.kind, '') != 'manual_check'
+              )
+              OR EXISTS (
+                  SELECT 1
+                  FROM sources s
+                  WHERE s.id = c.source_id
+                    AND COALESCE(s.kind, '') != 'manual_check'
+              )
+          )
+        """
+    ).fetchall()
+    affected_ids = [int(item["candidate_id"]) for item in stranded_rows]
+    if not affected_ids:
+        return 0
+    promoted = 0
+    for start in range(0, len(affected_ids), 400):
+        batch = affected_ids[start : start + 400]
+        marks = ",".join("?" for _ in batch)
+        promoted += max(
+            0,
+            con.execute(
+                f"""UPDATE candidates
+                SET status = 'new',
+                    score = 0,
+                    explanation = '[]',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id IN ({marks})
+                  AND status = 'checked'""",
+                batch,
+            ).rowcount,
+        )
+    recompute_candidate_sources(con, affected_ids)
+    return promoted
 
 
 def recompute_candidate_sources(
@@ -5523,6 +5573,20 @@ def upsert_candidate_source(
         (cid, sid, url),
     )
     recompute_candidate_sources(con, (cid,))
+    con.execute(
+        """UPDATE candidates
+        SET status = 'new',
+            score = 0,
+            explanation = '[]',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+          AND status = 'checked'
+          AND EXISTS (
+              SELECT 1 FROM sources s
+              WHERE s.id = ? AND COALESCE(s.kind, '') != 'manual_check'
+          )""",
+        (cid, sid),
+    )
     found = con.execute(
         "SELECT source_id FROM candidates WHERE id=?", (cid,)
     ).fetchone()

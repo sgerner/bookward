@@ -2669,7 +2669,7 @@ def _due_candidate_quality_page_rows(
 
     where_clauses = [
         "c.id>?",
-        "c.status!='rejected'",
+        "c.status NOT IN ('rejected','checked')",
         "COALESCE(q.quality_status,'')!='rejected'",
         "(s.enabled=1 OR c.status IN ('saved','imported'))",
     ]
@@ -2744,7 +2744,7 @@ def _scan_due_candidate_quality(
         "AND q.audit_version='legacy-pending-audit-v1'"
     )
     direct_where = (
-        "c.status!='rejected' "
+        "c.status NOT IN ('rejected','checked') "
         "AND (s.enabled=1 OR c.status IN ('saved','imported')) "
         "AND COALESCE(q.audit_version,'')!='builtin-curated-v1' "
         "AND (COALESCE(q.quality_status,'pending')='pending' "
@@ -2957,7 +2957,7 @@ def full_quality_audit_candidates(
             )
 
     where = (
-        "c.status!='rejected' "
+        "c.status NOT IN ('rejected','checked') "
         "AND COALESCE(q.quality_status,'')!='rejected' "
         "AND (s.enabled=1 OR c.status IN ('saved','imported')) "
         "AND COALESCE(q.audit_version,'')!='builtin-curated-v1'"
@@ -2989,7 +2989,7 @@ def candidate_quality_audit_remaining(
 
     if mode == "full":
         base_where = (
-            "c.status!='rejected' "
+            "c.status NOT IN ('rejected','checked') "
             "AND COALESCE(q.quality_status,'')!='rejected' "
             "AND (s.enabled=1 OR c.status IN ('saved','imported')) "
             "AND COALESCE(q.audit_version,'')!='builtin-curated-v1'"
@@ -5744,7 +5744,7 @@ def _count_eligible_quarantined(con) -> int:
             "JOIN candidates c ON c.id=q.candidate_id "
             "LEFT JOIN sources s ON s.id=c.source_id "
             "WHERE q.quality_status='quarantine' "
-            "AND c.status!='rejected' "
+            "AND c.status NOT IN ('rejected','checked') "
             "AND (s.enabled=1 OR c.status IN ('saved','imported')) "
             "AND COALESCE(q.audit_version,'')!='builtin-curated-v1'",
         )
