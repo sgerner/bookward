@@ -18,8 +18,8 @@ server against temporary SQLite storage, then verifies in headless Chromium:
    backdrop fallback for ModalDialog.
 
 Run after `npm run build`:
-    python3 scripts/reflow_overlay_audit.py
-    python3 scripts/reflow_overlay_audit.py --screenshots-dir /tmp
+    uv run --project scripts/reflow-audit --locked python scripts/reflow_overlay_audit.py
+    uv run --project scripts/reflow-audit --locked python scripts/reflow_overlay_audit.py --screenshots-dir /tmp
 """
 
 from __future__ import annotations
@@ -94,22 +94,44 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+HEADLESS_CHROME_ISOLATION_ENV = {
+    "DBUS_SESSION_BUS_ADDRESS": "/dev/null",
+    "DBUS_SYSTEM_BUS_ADDRESS": "/dev/null",
+}
+
+
 def _launch_chromium(playwright, playwright_error: type[Exception]):
     launch_args = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+    launch_env = {**os.environ, **HEADLESS_CHROME_ISOLATION_ENV}
+    configured_bin = os.environ.get("CHROME_BIN", "").strip()
+    if configured_bin:
+        if not Path(configured_bin).is_file():
+            raise FileNotFoundError(
+                f"CHROME_BIN points to a missing Chrome/Chromium binary: {configured_bin}"
+            )
+        return playwright.chromium.launch(
+            headless=True,
+            executable_path=configured_bin,
+            args=launch_args,
+            env=launch_env,
+        )
     try:
-        return playwright.chromium.launch(headless=True, args=launch_args)
+        return playwright.chromium.launch(headless=True, args=launch_args, env=launch_env)
     except playwright_error:
         pass
-    for candidate in ("google-chrome", "chromium", "chromium-browser"):
+    for candidate in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
         found = shutil.which(candidate)
         if found:
             try:
                 return playwright.chromium.launch(
-                    headless=True, executable_path=found, args=launch_args
+                    headless=True,
+                    executable_path=found,
+                    args=launch_args,
+                    env=launch_env,
                 )
             except playwright_error:
                 continue
-    return playwright.chromium.launch(headless=True, args=launch_args)
+    return playwright.chromium.launch(headless=True, args=launch_args, env=launch_env)
 
 
 AUDIT_JS = """
@@ -295,6 +317,7 @@ def main(argv: list[str] | None = None) -> None:
                     {
                         "username": "reflow-reader",
                         "password": "Disposable-reflow-password-17",
+                        "confirm_password": "Disposable-reflow-password-17",
                     }
                 ).encode("utf-8")
                 setup_req = urllib.request.Request(

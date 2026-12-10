@@ -41,6 +41,16 @@ updates:
           - respx
           - sentence-transformers
 
+  - package-ecosystem: uv
+    directory: /scripts/reflow-audit
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      reflow-audit-tooling:
+        patterns:
+          - "*"
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
