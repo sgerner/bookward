@@ -230,6 +230,7 @@ from .digest import (
 from .decision_evidence import (
     POLICY_VERSION as DECISION_POLICY_VERSION,
     archive_recommendation_event,
+    build_decision_evidence,
     load_decision_evidence,
     purge_recommendation_evidence,
     retract_recommendation_outcome_evidence,
@@ -248,7 +249,6 @@ from .learning import (
     active_save_run_id_in_connection,
     active_save_run_ids_in_connection,
     create_recommendation_run,
-    build_decision_evidence,
     is_discovery_run_metadata,
     load_read_events_for_read_in_connection,
     reconcile_read_outcomes_in_connection,

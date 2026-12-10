@@ -40,8 +40,6 @@ from .decision_evidence import (
     archive_recommendation_outcome,
     archive_served_exposures,
     persist_run_evidence,
-    purge_recommendation_evidence,
-    build_decision_evidence,
 )
 from .identity import (
     CANDIDATE_QUALITY_IDENTITY_FIELDS,
@@ -55,7 +53,6 @@ from .identity import (
 from .read_dates import normalized_date_sql
 from .run_metadata import (
     DISCOVERY_RUN_STATUSES,
-    NON_DISCOVERY_ITEM_STATUSES,
     is_discovery_exposure_item,
     is_discovery_exposure_snapshot,
     is_discovery_run_metadata,
@@ -162,9 +159,6 @@ def _validate_value(value: float | None) -> float | None:
     if not math.isfinite(number):
         raise ValueError("Event value must be finite")
     return number
-
-
-NON_DISCOVERY_CANDIDATE_STATUSES = NON_DISCOVERY_ITEM_STATUSES
 
 
 def _discover_impression_sql(alias: str = "recommendation_impressions") -> str:
