@@ -13,7 +13,7 @@ import json
 import sqlite3
 import unicodedata
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 from .evidence_archive import read_zlib_json_mapping
@@ -883,6 +883,53 @@ def exposure_shelf_match_rows_with_status(
     return rows, True
 
 
+_SHELF_MATCH_SELECT_SQL: dict[str, str] = {
+    "scoring_batch": "SELECT batch_id, candidate_id FROM scoring_batch_shelf_matches",
+    "recommendation_run_shelf_matches": (
+        "SELECT DISTINCT run_id FROM recommendation_run_shelf_matches"
+    ),
+    "recommendation_exposure_shelf_matches": (
+        "SELECT DISTINCT run_id FROM recommendation_exposure_shelf_matches"
+    ),
+    "exposure": "SELECT run_id, candidate_id FROM recommendation_exposure_shelf_matches",
+}
+
+
+def _iter_shelf_match_rows(
+    connection,
+    query_kind: str,
+    *,
+    key_kind: str,
+    encoded_keys: Sequence[str],
+    providers: Sequence[str] | None = None,
+    chunk_size: int = SHELF_MATCH_QUERY_CHUNK_SIZE,
+) -> Iterator[Any]:
+    """Yield rows from an allowlisted shelf-match index table in bounded key chunks."""
+
+    select_sql = _SHELF_MATCH_SELECT_SQL.get(query_kind)
+    if select_sql is None:
+        raise ValueError(f"Unsupported shelf match query kind: {query_kind}")
+    prov_tuple = tuple(dict.fromkeys(providers)) if providers is not None else None
+    if prov_tuple is not None and not prov_tuple:
+        return
+    for start in range(0, len(encoded_keys), chunk_size):
+        chunk = encoded_keys[start : start + chunk_size]
+        if not chunk:
+            continue
+        marks = ",".join("?" for _ in chunk)
+        if prov_tuple is None:
+            sql = f"{select_sql} WHERE key_kind=? AND match_key IN ({marks})"
+            params: tuple[Any, ...] = (key_kind, *chunk)
+        else:
+            pmarks = ",".join("?" for _ in prov_tuple)
+            sql = (
+                f"{select_sql} WHERE key_kind=? AND match_key IN ({marks}) "
+                f"AND shelf_provider IN ({pmarks})"
+            )
+            params = (key_kind, *chunk, *prov_tuple)
+        yield from connection.execute(sql, params)
+
+
 def query_scoring_batch_shelf_matches(
     connection,
     *,
@@ -895,35 +942,20 @@ def query_scoring_batch_shelf_matches(
 
     matched_batches: set[str] = set()
     matched_cids: set[int] = set()
-    prov_tuple = tuple(dict.fromkeys(providers)) if providers is not None else None
-    if prov_tuple is not None and not prov_tuple:
-        return matched_batches, matched_cids
-    for start in range(0, len(encoded_keys), chunk_size):
-        chunk = encoded_keys[start : start + chunk_size]
-        if not chunk:
-            continue
-        marks = ",".join("?" for _ in chunk)
-        if prov_tuple is None:
-            sql = (
-                "SELECT batch_id, candidate_id FROM scoring_batch_shelf_matches "
-                f"WHERE key_kind=? AND match_key IN ({marks})"
-            )
-            params: tuple[Any, ...] = (key_kind, *chunk)
-        else:
-            pmarks = ",".join("?" for _ in prov_tuple)
-            sql = (
-                "SELECT batch_id, candidate_id FROM scoring_batch_shelf_matches "
-                f"WHERE key_kind=? AND match_key IN ({marks}) "
-                f"AND shelf_provider IN ({pmarks})"
-            )
-            params = (key_kind, *chunk, *prov_tuple)
-        for row in connection.execute(sql, params):
-            bid = row[0]
-            if bid:
-                matched_batches.add(str(bid))
-            cid = _positive_int(row[1])
-            if cid is not None:
-                matched_cids.add(cid)
+    for row in _iter_shelf_match_rows(
+        connection,
+        "scoring_batch",
+        key_kind=key_kind,
+        encoded_keys=encoded_keys,
+        providers=providers,
+        chunk_size=chunk_size,
+    ):
+        bid = row[0]
+        if bid:
+            matched_batches.add(str(bid))
+        cid = _positive_int(row[1])
+        if cid is not None:
+            matched_cids.add(cid)
     return matched_batches, matched_cids
 
 
@@ -944,32 +976,17 @@ def query_run_shelf_matches_table(
     }:
         raise ValueError(f"Unsupported run shelf match table: {table_name}")
     matched_runs: set[str] = set()
-    prov_tuple = tuple(dict.fromkeys(providers)) if providers is not None else None
-    if prov_tuple is not None and not prov_tuple:
-        return matched_runs
-    for start in range(0, len(encoded_keys), chunk_size):
-        chunk = encoded_keys[start : start + chunk_size]
-        if not chunk:
-            continue
-        marks = ",".join("?" for _ in chunk)
-        if prov_tuple is None:
-            sql = (
-                f"SELECT DISTINCT run_id FROM {table_name} "
-                f"WHERE key_kind=? AND match_key IN ({marks})"
-            )
-            params: tuple[Any, ...] = (key_kind, *chunk)
-        else:
-            pmarks = ",".join("?" for _ in prov_tuple)
-            sql = (
-                f"SELECT DISTINCT run_id FROM {table_name} "
-                f"WHERE key_kind=? AND match_key IN ({marks}) "
-                f"AND shelf_provider IN ({pmarks})"
-            )
-            params = (key_kind, *chunk, *prov_tuple)
-        for row in connection.execute(sql, params):
-            rid = row[0]
-            if rid:
-                matched_runs.add(str(rid))
+    for row in _iter_shelf_match_rows(
+        connection,
+        table_name,
+        key_kind=key_kind,
+        encoded_keys=encoded_keys,
+        providers=providers,
+        chunk_size=chunk_size,
+    ):
+        rid = row[0]
+        if rid:
+            matched_runs.add(str(rid))
     return matched_runs
 
 
@@ -986,55 +1003,24 @@ def query_exposure_shelf_matches(
     matched_runs: set[str] = set()
     matched_exposures: set[tuple[str, int]] = set()
     matched_cids: set[int] = set()
-    prov_tuple = tuple(dict.fromkeys(providers)) if providers is not None else None
-    if prov_tuple is not None and not prov_tuple:
-        return matched_runs, matched_exposures, matched_cids
-    for start in range(0, len(encoded_keys), chunk_size):
-        chunk = encoded_keys[start : start + chunk_size]
-        if not chunk:
-            continue
-        marks = ",".join("?" for _ in chunk)
-        if prov_tuple is None:
-            sql = (
-                "SELECT run_id, candidate_id FROM recommendation_exposure_shelf_matches "
-                f"WHERE key_kind=? AND match_key IN ({marks})"
-            )
-            params: tuple[Any, ...] = (key_kind, *chunk)
-        else:
-            pmarks = ",".join("?" for _ in prov_tuple)
-            sql = (
-                "SELECT run_id, candidate_id FROM recommendation_exposure_shelf_matches "
-                f"WHERE key_kind=? AND match_key IN ({marks}) "
-                f"AND shelf_provider IN ({pmarks})"
-            )
-            params = (key_kind, *chunk, *prov_tuple)
-        for row in connection.execute(sql, params):
-            rid = row[0]
-            cid = _positive_int(row[1])
-            if rid:
-                rid_str = str(rid)
-                matched_runs.add(rid_str)
-                if cid is not None:
-                    matched_exposures.add((rid_str, cid))
+    for row in _iter_shelf_match_rows(
+        connection,
+        "exposure",
+        key_kind=key_kind,
+        encoded_keys=encoded_keys,
+        providers=providers,
+        chunk_size=chunk_size,
+    ):
+        rid = row[0]
+        cid = _positive_int(row[1])
+        if rid:
+            rid_str = str(rid)
+            matched_runs.add(rid_str)
             if cid is not None:
-                matched_cids.add(cid)
+                matched_exposures.add((rid_str, cid))
+        if cid is not None:
+            matched_cids.add(cid)
     return matched_runs, matched_exposures, matched_cids
-
-
-def _mark_ids_indexed(
-    con: sqlite3.Connection,
-    table_name: str,
-    id_column: str,
-    ids: list[str],
-) -> None:
-    for start in range(0, len(ids), 400):
-        batch = ids[start : start + 400]
-        marks = ",".join("?" for _ in batch)
-        con.execute(
-            f"UPDATE {table_name} SET shelf_evidence_indexed = 1 "
-            f"WHERE {id_column} IN ({marks}) AND shelf_evidence_indexed = 0",
-            batch,
-        )
 
 
 def _estimate_match_rows_bytes(rows: Sequence[tuple[Any, ...]]) -> int:
@@ -1057,104 +1043,66 @@ def _should_flush_backfill_buffer(
     )
 
 
-def _backfill_scoring_batches(
+def _backfill_table_shelf_matches(
     con: sqlite3.Connection,
     *,
-    identity_cache: ShelfIdentityKeyCache,
+    first_page_sql: str,
+    next_page_sql: str,
+    insert_matches_sql: str,
+    mark_parent_sql: str,
+    process_row: Callable[
+        [sqlite3.Row],
+        tuple[
+            tuple[Any, ...],
+            list[tuple[Any, ...]] | None,
+            tuple[Any, ...] | None,
+            int,
+        ],
+    ],
     page_size: int,
     flush_match_rows: int,
     flush_parent_rows: int,
     flush_match_bytes: int,
 ) -> None:
-    indexed_batch_ids: list[str] = []
-    pending_batch_rows: list[tuple[str, str, str, str, int]] = []
+    indexed_parents: list[tuple[Any, ...]] = []
+    pending_match_rows: list[tuple[Any, ...]] = []
     pending_bytes = 0
 
     def _flush() -> None:
         nonlocal pending_bytes
-        if pending_batch_rows:
-            pending_batch_rows.sort()
-            con.executemany(
-                "INSERT OR IGNORE INTO scoring_batch_shelf_matches("
-                "key_kind, match_key, shelf_provider, batch_id, candidate_id) "
-                "VALUES(?, ?, ?, ?, ?)",
-                pending_batch_rows,
-            )
-            pending_batch_rows.clear()
-        if indexed_batch_ids:
-            _mark_ids_indexed(con, "scoring_batches", "id", indexed_batch_ids)
-            indexed_batch_ids.clear()
+        if pending_match_rows:
+            pending_match_rows.sort()
+            con.executemany(insert_matches_sql, pending_match_rows)
+            pending_match_rows.clear()
+        if indexed_parents:
+            con.executemany(mark_parent_sql, indexed_parents)
+            indexed_parents.clear()
         pending_bytes = 0
 
-    cursor_id: Any = None
+    cursor_params: tuple[Any, ...] | None = None
     while True:
-        if cursor_id is None:
-            rows: list[sqlite3.Row | None] = list(
-                con.execute(
-                    "SELECT id, capture_status, payload_encoding, payload "
-                    "FROM scoring_batches "
-                    "WHERE shelf_evidence_indexed = 0 AND id IS NOT NULL "
-                    "ORDER BY id ASC LIMIT ?",
-                    (page_size,),
-                ).fetchall()
-            )
+        if cursor_params is None:
+            rows = con.execute(first_page_sql, (page_size,)).fetchall()
         else:
-            rows = list(
-                con.execute(
-                    "SELECT id, capture_status, payload_encoding, payload "
-                    "FROM scoring_batches "
-                    "WHERE shelf_evidence_indexed = 0 AND id > ? "
-                    "ORDER BY id ASC LIMIT ?",
-                    (cursor_id, page_size),
-                ).fetchall()
-            )
+            rows = con.execute(next_page_sql, (*cursor_params, page_size)).fetchall()
         if not rows:
             break
         page_len = len(rows)
-        for idx in range(page_len):
-            brow = rows[idx]
-            rows[idx] = None
-            if brow is None:
-                continue
-            raw_id = brow["id"]
-            cursor_id = raw_id
-            bid = str(raw_id or "")
-            if not bid:
-                continue
-            if brow["capture_status"] != "complete":
-                del brow
-                indexed_batch_ids.append(bid)
-                pending_bytes += 48 + len(bid)
-                if _should_flush_backfill_buffer(
-                    pending_match_count=len(pending_batch_rows),
-                    pending_parent_count=len(indexed_batch_ids),
-                    pending_bytes=pending_bytes,
-                    flush_match_rows=flush_match_rows,
-                    flush_parent_rows=flush_parent_rows,
-                    flush_match_bytes=flush_match_bytes,
-                ):
-                    _flush()
-                continue
-            bpayload = read_zlib_json_mapping(
-                brow["payload_encoding"], brow["payload"]
+        rows.reverse()
+        while rows:
+            cursor_params, match_rows, parent_key, parent_bytes = process_row(
+                rows.pop()
             )
-            del brow
-            if bpayload is None:
-                continue
-            match_rows, fully_indexed = batch_payload_shelf_match_rows_with_status(
-                bid, bpayload, identity_cache=identity_cache
-            )
-            del bpayload
             if match_rows:
-                pending_batch_rows.extend(match_rows)
+                pending_match_rows.extend(match_rows)
                 pending_bytes += _estimate_match_rows_bytes(match_rows)
-            if fully_indexed:
-                indexed_batch_ids.append(bid)
-                pending_bytes += 48 + len(bid)
+            if parent_key is not None:
+                indexed_parents.append(parent_key)
+                pending_bytes += parent_bytes
             del match_rows
             if _should_flush_backfill_buffer(
-                pending_match_count=len(pending_batch_rows),
-                pending_parent_count=len(indexed_batch_ids),
+                pending_match_count=len(pending_match_rows),
+                pending_parent_count=len(indexed_parents),
                 pending_bytes=pending_bytes,
                 flush_match_rows=flush_match_rows,
                 flush_parent_rows=flush_parent_rows,
@@ -1165,6 +1113,79 @@ def _backfill_scoring_batches(
         if page_len < page_size:
             break
     _flush()
+
+
+def _backfill_scoring_batches(
+    con: sqlite3.Connection,
+    *,
+    identity_cache: ShelfIdentityKeyCache,
+    page_size: int,
+    flush_match_rows: int,
+    flush_parent_rows: int,
+    flush_match_bytes: int,
+) -> None:
+    def _process_row(
+        brow: sqlite3.Row,
+    ) -> tuple[
+        tuple[Any, ...],
+        list[tuple[Any, ...]] | None,
+        tuple[Any, ...] | None,
+        int,
+    ]:
+        raw_id = brow["id"]
+        cursor_params = (raw_id,)
+        bid = str(raw_id or "")
+        if not bid:
+            del brow
+            return cursor_params, None, None, 0
+        if brow["capture_status"] != "complete":
+            del brow
+            return cursor_params, None, (bid,), 48 + len(bid)
+        bpayload = read_zlib_json_mapping(brow["payload_encoding"], brow["payload"])
+        del brow
+        if bpayload is None:
+            return cursor_params, None, None, 0
+        match_rows, fully_indexed = batch_payload_shelf_match_rows_with_status(
+            bid, bpayload, identity_cache=identity_cache
+        )
+        del bpayload
+        return (
+            cursor_params,
+            match_rows or None,
+            (bid,) if fully_indexed else None,
+            48 + len(bid) if fully_indexed else 0,
+        )
+
+    _backfill_table_shelf_matches(
+        con,
+        first_page_sql=(
+            "SELECT id, capture_status, payload_encoding, payload "
+            "FROM scoring_batches "
+            "WHERE shelf_evidence_indexed = 0 AND id IS NOT NULL "
+            "ORDER BY id ASC LIMIT ?"
+        ),
+        next_page_sql=(
+            "SELECT id, capture_status, payload_encoding, payload "
+            "FROM scoring_batches "
+            "WHERE shelf_evidence_indexed = 0 AND id > ? "
+            "ORDER BY id ASC LIMIT ?"
+        ),
+        insert_matches_sql=(
+            "INSERT OR IGNORE INTO scoring_batch_shelf_matches("
+            "key_kind, match_key, shelf_provider, batch_id, candidate_id) "
+            "VALUES(?, ?, ?, ?, ?)"
+        ),
+        mark_parent_sql=(
+            "UPDATE scoring_batches "
+            "SET shelf_evidence_indexed = 1 "
+            "WHERE id = ? AND shelf_evidence_indexed = 0"
+        ),
+        process_row=_process_row,
+        page_size=page_size,
+        flush_match_rows=flush_match_rows,
+        flush_parent_rows=flush_parent_rows,
+        flush_match_bytes=flush_match_bytes,
+    )
 
 
 def _backfill_run_evidence(
@@ -1176,110 +1197,71 @@ def _backfill_run_evidence(
     flush_parent_rows: int,
     flush_match_bytes: int,
 ) -> None:
-    indexed_run_ids: list[str] = []
-    pending_run_rows: list[tuple[str, str, str, str]] = []
-    pending_bytes = 0
-
-    def _flush() -> None:
-        nonlocal pending_bytes
-        if pending_run_rows:
-            pending_run_rows.sort()
-            con.executemany(
-                "INSERT OR IGNORE INTO recommendation_run_shelf_matches("
-                "key_kind, match_key, shelf_provider, run_id) VALUES(?, ?, ?, ?)",
-                pending_run_rows,
-            )
-            pending_run_rows.clear()
-        if indexed_run_ids:
-            _mark_ids_indexed(
-                con, "recommendation_run_evidence", "run_id", indexed_run_ids
-            )
-            indexed_run_ids.clear()
-        pending_bytes = 0
-
-    cursor_run_id: Any = None
-    while True:
-        if cursor_run_id is None:
-            rows: list[sqlite3.Row | None] = list(
-                con.execute(
-                    "SELECT run_id, capture_status, payload_encoding, payload "
-                    "FROM recommendation_run_evidence "
-                    "WHERE shelf_evidence_indexed = 0 AND run_id IS NOT NULL "
-                    "ORDER BY run_id ASC LIMIT ?",
-                    (page_size,),
-                ).fetchall()
-            )
-        else:
-            rows = list(
-                con.execute(
-                    "SELECT run_id, capture_status, payload_encoding, payload "
-                    "FROM recommendation_run_evidence "
-                    "WHERE shelf_evidence_indexed = 0 AND run_id > ? "
-                    "ORDER BY run_id ASC LIMIT ?",
-                    (cursor_run_id, page_size),
-                ).fetchall()
-            )
-        if not rows:
-            break
-        page_len = len(rows)
-        for idx in range(page_len):
-            rrow = rows[idx]
-            rows[idx] = None
-            if rrow is None:
-                continue
-            raw_rid = rrow["run_id"]
-            cursor_run_id = raw_rid
-            rid = str(raw_rid or "")
-            if not rid:
-                continue
-            if rrow["capture_status"] != "complete":
-                del rrow
-                indexed_run_ids.append(rid)
-                pending_bytes += 48 + len(rid)
-                if _should_flush_backfill_buffer(
-                    pending_match_count=len(pending_run_rows),
-                    pending_parent_count=len(indexed_run_ids),
-                    pending_bytes=pending_bytes,
-                    flush_match_rows=flush_match_rows,
-                    flush_parent_rows=flush_parent_rows,
-                    flush_match_bytes=flush_match_bytes,
-                ):
-                    _flush()
-                continue
-            rpayload = read_zlib_json_mapping(
-                rrow["payload_encoding"], rrow["payload"]
-            )
+    def _process_row(
+        rrow: sqlite3.Row,
+    ) -> tuple[
+        tuple[Any, ...],
+        list[tuple[Any, ...]] | None,
+        tuple[Any, ...] | None,
+        int,
+    ]:
+        raw_rid = rrow["run_id"]
+        cursor_params = (raw_rid,)
+        rid = str(raw_rid or "")
+        if not rid:
             del rrow
-            if rpayload is None:
-                continue
-            pools = rpayload.get("pools")
-            if not isinstance(pools, Mapping):
-                del rpayload
-                continue
-            match_rows, fully_indexed = run_pools_shelf_match_rows_with_status(
-                rid, pools, identity_cache=identity_cache
-            )
-            del pools, rpayload
-            if match_rows:
-                pending_run_rows.extend(match_rows)
-                pending_bytes += _estimate_match_rows_bytes(match_rows)
-            if fully_indexed:
-                indexed_run_ids.append(rid)
-                pending_bytes += 48 + len(rid)
-            del match_rows
-            if _should_flush_backfill_buffer(
-                pending_match_count=len(pending_run_rows),
-                pending_parent_count=len(indexed_run_ids),
-                pending_bytes=pending_bytes,
-                flush_match_rows=flush_match_rows,
-                flush_parent_rows=flush_parent_rows,
-                flush_match_bytes=flush_match_bytes,
-            ):
-                _flush()
-        del rows
-        if page_len < page_size:
-            break
-    _flush()
+            return cursor_params, None, None, 0
+        if rrow["capture_status"] != "complete":
+            del rrow
+            return cursor_params, None, (rid,), 48 + len(rid)
+        rpayload = read_zlib_json_mapping(rrow["payload_encoding"], rrow["payload"])
+        del rrow
+        if rpayload is None:
+            return cursor_params, None, None, 0
+        pools = rpayload.get("pools")
+        if not isinstance(pools, Mapping):
+            del rpayload
+            return cursor_params, None, None, 0
+        match_rows, fully_indexed = run_pools_shelf_match_rows_with_status(
+            rid, pools, identity_cache=identity_cache
+        )
+        del pools, rpayload
+        return (
+            cursor_params,
+            match_rows or None,
+            (rid,) if fully_indexed else None,
+            48 + len(rid) if fully_indexed else 0,
+        )
+
+    _backfill_table_shelf_matches(
+        con,
+        first_page_sql=(
+            "SELECT run_id, capture_status, payload_encoding, payload "
+            "FROM recommendation_run_evidence "
+            "WHERE shelf_evidence_indexed = 0 AND run_id IS NOT NULL "
+            "ORDER BY run_id ASC LIMIT ?"
+        ),
+        next_page_sql=(
+            "SELECT run_id, capture_status, payload_encoding, payload "
+            "FROM recommendation_run_evidence "
+            "WHERE shelf_evidence_indexed = 0 AND run_id > ? "
+            "ORDER BY run_id ASC LIMIT ?"
+        ),
+        insert_matches_sql=(
+            "INSERT OR IGNORE INTO recommendation_run_shelf_matches("
+            "key_kind, match_key, shelf_provider, run_id) VALUES(?, ?, ?, ?)"
+        ),
+        mark_parent_sql=(
+            "UPDATE recommendation_run_evidence "
+            "SET shelf_evidence_indexed = 1 "
+            "WHERE run_id = ? AND shelf_evidence_indexed = 0"
+        ),
+        process_row=_process_row,
+        page_size=page_size,
+        flush_match_rows=flush_match_rows,
+        flush_parent_rows=flush_parent_rows,
+        flush_match_bytes=flush_match_bytes,
+    )
 
 
 def _backfill_exposures(
@@ -1291,106 +1273,76 @@ def _backfill_exposures(
     flush_parent_rows: int,
     flush_match_bytes: int,
 ) -> None:
-    indexed_exposure_keys: list[tuple[str, int]] = []
-    pending_exposure_rows: list[tuple[str, str, str, str, int]] = []
-    pending_bytes = 0
-
-    def _flush() -> None:
-        nonlocal pending_bytes
-        if pending_exposure_rows:
-            pending_exposure_rows.sort()
-            con.executemany(
-                "INSERT OR IGNORE INTO recommendation_exposure_shelf_matches("
-                "key_kind, match_key, shelf_provider, run_id, candidate_id) "
-                "VALUES(?, ?, ?, ?, ?)",
-                pending_exposure_rows,
-            )
-            pending_exposure_rows.clear()
-        if indexed_exposure_keys:
-            con.executemany(
-                "UPDATE recommendation_evidence_exposures "
-                "SET shelf_evidence_indexed = 1 "
-                "WHERE run_id = ? AND candidate_id = ? AND shelf_evidence_indexed = 0",
-                indexed_exposure_keys,
-            )
-            indexed_exposure_keys.clear()
-        pending_bytes = 0
-
-    cursor_key: tuple[Any, Any] | None = None
-    while True:
-        if cursor_key is None:
-            rows: list[sqlite3.Row | None] = list(
-                con.execute(
-                    "SELECT run_id, candidate_id, candidate_snapshot_json "
-                    "FROM recommendation_evidence_exposures "
-                    "WHERE shelf_evidence_indexed = 0 "
-                    "AND run_id IS NOT NULL AND candidate_id IS NOT NULL "
-                    "ORDER BY run_id ASC, candidate_id ASC LIMIT ?",
-                    (page_size,),
-                ).fetchall()
-            )
-        else:
-            rows = list(
-                con.execute(
-                    "SELECT run_id, candidate_id, candidate_snapshot_json "
-                    "FROM recommendation_evidence_exposures "
-                    "WHERE shelf_evidence_indexed = 0 "
-                    "AND (run_id, candidate_id) > (?, ?) "
-                    "ORDER BY run_id ASC, candidate_id ASC LIMIT ?",
-                    (cursor_key[0], cursor_key[1], page_size),
-                ).fetchall()
-            )
-        if not rows:
-            break
-        page_len = len(rows)
-        for idx in range(page_len):
-            erow = rows[idx]
-            rows[idx] = None
-            if erow is None:
-                continue
-            raw_rid = erow["run_id"]
-            raw_cid = erow["candidate_id"]
-            cursor_key = (raw_rid, raw_cid)
-            rid = str(raw_rid or "")
-            cid = _positive_int(raw_cid)
-            if not rid or cid is None:
-                del erow
-                continue
-            raw_snap_json = erow["candidate_snapshot_json"]
+    def _process_row(
+        erow: sqlite3.Row,
+    ) -> tuple[
+        tuple[Any, ...],
+        list[tuple[Any, ...]] | None,
+        tuple[Any, ...] | None,
+        int,
+    ]:
+        raw_rid = erow["run_id"]
+        raw_cid = erow["candidate_id"]
+        cursor_params = (raw_rid, raw_cid)
+        rid = str(raw_rid or "")
+        cid = _positive_int(raw_cid)
+        if not rid or cid is None:
             del erow
-            try:
-                esnap = json.loads(raw_snap_json or "{}")
-            except Exception:
-                continue
-            finally:
-                del raw_snap_json
-            if not isinstance(esnap, Mapping):
-                del esnap
-                continue
-            exp_rows, fully_indexed = exposure_shelf_match_rows_with_status(
-                rid, cid, esnap, identity_cache=identity_cache
-            )
+            return cursor_params, None, None, 0
+        raw_snap_json = erow["candidate_snapshot_json"]
+        del erow
+        try:
+            esnap = json.loads(raw_snap_json or "{}")
+        except Exception:
+            return cursor_params, None, None, 0
+        finally:
+            del raw_snap_json
+        if not isinstance(esnap, Mapping):
             del esnap
-            if exp_rows:
-                pending_exposure_rows.extend(exp_rows)
-                pending_bytes += _estimate_match_rows_bytes(exp_rows)
-            if fully_indexed:
-                indexed_exposure_keys.append((rid, cid))
-                pending_bytes += 64 + len(rid)
-            del exp_rows
-            if _should_flush_backfill_buffer(
-                pending_match_count=len(pending_exposure_rows),
-                pending_parent_count=len(indexed_exposure_keys),
-                pending_bytes=pending_bytes,
-                flush_match_rows=flush_match_rows,
-                flush_parent_rows=flush_parent_rows,
-                flush_match_bytes=flush_match_bytes,
-            ):
-                _flush()
-        del rows
-        if page_len < page_size:
-            break
-    _flush()
+            return cursor_params, None, None, 0
+        exp_rows, fully_indexed = exposure_shelf_match_rows_with_status(
+            rid, cid, esnap, identity_cache=identity_cache
+        )
+        del esnap
+        return (
+            cursor_params,
+            exp_rows or None,
+            (rid, cid) if fully_indexed else None,
+            64 + len(rid) if fully_indexed else 0,
+        )
+
+    _backfill_table_shelf_matches(
+        con,
+        first_page_sql=(
+            "SELECT run_id, candidate_id, candidate_snapshot_json "
+            "FROM recommendation_evidence_exposures "
+            "WHERE shelf_evidence_indexed = 0 "
+            "AND run_id IS NOT NULL AND candidate_id IS NOT NULL "
+            "ORDER BY run_id ASC, candidate_id ASC LIMIT ?"
+        ),
+        next_page_sql=(
+            "SELECT run_id, candidate_id, candidate_snapshot_json "
+            "FROM recommendation_evidence_exposures "
+            "WHERE shelf_evidence_indexed = 0 "
+            "AND (run_id, candidate_id) > (?, ?) "
+            "ORDER BY run_id ASC, candidate_id ASC LIMIT ?"
+        ),
+        insert_matches_sql=(
+            "INSERT OR IGNORE INTO recommendation_exposure_shelf_matches("
+            "key_kind, match_key, shelf_provider, run_id, candidate_id) "
+            "VALUES(?, ?, ?, ?, ?)"
+        ),
+        mark_parent_sql=(
+            "UPDATE recommendation_evidence_exposures "
+            "SET shelf_evidence_indexed = 1 "
+            "WHERE run_id = ? AND candidate_id = ? AND shelf_evidence_indexed = 0"
+        ),
+        process_row=_process_row,
+        page_size=page_size,
+        flush_match_rows=flush_match_rows,
+        flush_parent_rows=flush_parent_rows,
+        flush_match_bytes=flush_match_bytes,
+    )
 
 
 def backfill_shelf_evidence_matches(

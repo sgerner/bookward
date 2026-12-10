@@ -26,6 +26,9 @@ from afterword_engine.shelf_evidence_index import (
     encode_shelf_match_key,
     exposure_shelf_match_rows_with_status,
     providers_match_filter,
+    query_exposure_shelf_matches,
+    query_run_shelf_matches_table,
+    query_scoring_batch_shelf_matches,
     run_pools_shelf_match_rows_with_status,
     shelf_provider_for_source,
     snapshot_shelf_providers,
@@ -2291,3 +2294,71 @@ def test_backfill_finally_preserves_primary_operational_error_on_page_exhaustion
         ):
             backfill_shelf_evidence_matches(proxy_trigger_only, flush_match_rows=16)
         con.rollback()
+
+
+def test_query_run_shelf_matches_table_rejects_unsupported_table_names() -> None:
+    import pytest
+
+    class _NoExecuteConnection:
+        def execute(self, *args, **kwargs):
+            raise AssertionError("SQL should not execute for unsupported table names")
+
+    conn = _NoExecuteConnection()
+    for bad_table in (
+        "",
+        "scoring_batches",
+        "scoring_batch_shelf_matches",
+        "scoring_batch",
+        "exposure",
+        "recommendation_run_shelf_matches; DROP TABLE scoring_batches",
+    ):
+        with pytest.raises(ValueError, match="Unsupported run shelf match table"):
+            query_run_shelf_matches_table(
+                conn,
+                bad_table,
+                key_kind="exact",
+                encoded_keys=["k1"],
+                providers=[],
+            )
+
+
+def test_shelf_match_queries_return_empty_without_executing_sql_for_empty_providers() -> None:
+    class _NoExecuteConnection:
+        def execute(self, *args, **kwargs):
+            raise AssertionError("SQL should not execute when providers is empty")
+
+    conn = _NoExecuteConnection()
+    for empty_providers in ([], ()):
+        assert query_scoring_batch_shelf_matches(
+            conn,
+            key_kind="exact",
+            encoded_keys=["k1", "k2"],
+            providers=empty_providers,
+        ) == (set(), set())
+        assert (
+            query_run_shelf_matches_table(
+                conn,
+                "recommendation_run_shelf_matches",
+                key_kind="exact",
+                encoded_keys=["k1", "k2"],
+                providers=empty_providers,
+            )
+            == set()
+        )
+        assert (
+            query_run_shelf_matches_table(
+                conn,
+                "recommendation_exposure_shelf_matches",
+                key_kind="exact",
+                encoded_keys=["k1", "k2"],
+                providers=empty_providers,
+            )
+            == set()
+        )
+        assert query_exposure_shelf_matches(
+            conn,
+            key_kind="exact",
+            encoded_keys=["k1", "k2"],
+            providers=empty_providers,
+        ) == (set(), set(), set())
+
