@@ -45,8 +45,11 @@
 	function handleClick() {
 		if (disabled || ariaDisabled) return;
 		const next = nextChipPressed(pressed);
+		if (onToggle) {
+			onToggle(next);
+			return;
+		}
 		pressed = next;
-		onToggle?.(next);
 	}
 </script>
 

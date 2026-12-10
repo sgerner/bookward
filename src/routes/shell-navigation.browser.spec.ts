@@ -393,11 +393,58 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
     expect(historyGroupAx.role).toBe("group");
     expect(historyGroupAx.name).toBe("Filter history");
 
-    const allChipSelector = '[aria-label="Filter history"] button[aria-pressed="true"]';
+    const allChipSelector = '[aria-label="Filter history"] button:nth-of-type(1)';
+    const readToggleState = async (selector: string) =>
+      session.evaluate<{
+        ariaPressed: string | null;
+        dataPressed: string | null;
+        hasActiveClass: boolean;
+        hasCheckSvg: boolean;
+      }>(`(() => {
+        const btn = document.querySelector(${JSON.stringify(selector)});
+        return {
+          ariaPressed: btn?.getAttribute("aria-pressed") ?? null,
+          dataPressed: btn?.getAttribute("data-pressed") ?? null,
+          hasActiveClass: Boolean(btn?.classList.contains("preset-filled-primary-500")),
+          hasCheckSvg: Boolean(btn?.querySelector("svg")),
+        };
+      })()`);
+
     expect((await session.getAxSummary(allChipSelector)).pressed).toBe("true");
+    // Re-activating the active "All" History filter via click, Space, and Enter keeps pressed state and styling
     await session.evaluate(
-      `document.querySelector('[aria-label="Filter history"] button').focus()`,
+      `document.querySelector(${JSON.stringify(allChipSelector)}).click(); window.__flush();`,
     );
+    expect(await readToggleState(allChipSelector)).toEqual({
+      ariaPressed: "true",
+      dataPressed: "true",
+      hasActiveClass: true,
+      hasCheckSvg: true,
+    });
+    expect((await session.getAxSummary(allChipSelector)).pressed).toBe("true");
+
+    await session.evaluate(
+      `document.querySelector(${JSON.stringify(allChipSelector)}).focus()`,
+    );
+    await session.pressKey(" ");
+    await session.evaluate(`window.__flush()`);
+    expect(await readToggleState(allChipSelector)).toEqual({
+      ariaPressed: "true",
+      dataPressed: "true",
+      hasActiveClass: true,
+      hasCheckSvg: true,
+    });
+
+    await session.pressKey("Enter");
+    await session.evaluate(`window.__flush()`);
+    expect(await readToggleState(allChipSelector)).toEqual({
+      ariaPressed: "true",
+      dataPressed: "true",
+      hasActiveClass: true,
+      hasCheckSvg: true,
+    });
+    expect((await session.getAxSummary(allChipSelector)).pressed).toBe("true");
+
     await session.pressKey("ArrowRight");
     await session.pressKey("Enter");
     await session.evaluate(`window.__flush()`);
@@ -406,6 +453,18 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
         `document.querySelector('[aria-label="Filter history"] button[aria-pressed="true"]')?.textContent?.trim() ?? ""`,
       ),
     ).toBe("Maybe later");
+
+    // Re-activating the newly active "Maybe later" filter keeps pressed state intact
+    const maybeLaterChipSelector = '[aria-label="Filter history"] button:nth-of-type(2)';
+    await session.evaluate(
+      `document.querySelector(${JSON.stringify(maybeLaterChipSelector)}).click(); window.__flush();`,
+    );
+    expect(await readToggleState(maybeLaterChipSelector)).toEqual({
+      ariaPressed: "true",
+      dataPressed: "true",
+      hasActiveClass: true,
+      hasCheckSvg: true,
+    });
 
     // Open MarkReadModal from Shortlist (?view=saved) and verify its ToggleButtonGroup AX role/name/pressed state
     await session.evaluate(`(async () => {
@@ -427,6 +486,49 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
     expect((await session.getAxSummary(pastOptionSelector)).pressed).toBe("false");
     await session.evaluate(`document.querySelector(${JSON.stringify(pastOptionSelector)}).click(); window.__flush();`);
     expect((await session.getAxSummary(pastOptionSelector)).pressed).toBe("true");
+
+    // Re-activating the already-selected "Read in the past" button via click, Space, and Enter keeps aria-pressed aligned with hidden input[name="historical"]
+    await session.evaluate(
+      `document.querySelector(${JSON.stringify(pastOptionSelector)}).click(); window.__flush();`,
+    );
+    expect(await readToggleState(pastOptionSelector)).toEqual({
+      ariaPressed: "true",
+      dataPressed: "true",
+      hasActiveClass: true,
+      hasCheckSvg: true,
+    });
+    expect(
+      await session.evaluate<string>(
+        `document.querySelector('dialog[open][aria-labelledby="mark-read-title"] input[name="historical"]')?.value ?? ""`,
+      ),
+    ).toBe("1");
+
+    await session.evaluate(
+      `document.querySelector(${JSON.stringify(pastOptionSelector)}).focus()`,
+    );
+    await session.pressKey(" ");
+    await session.evaluate(`window.__flush()`);
+    expect(await readToggleState(pastOptionSelector)).toEqual({
+      ariaPressed: "true",
+      dataPressed: "true",
+      hasActiveClass: true,
+      hasCheckSvg: true,
+    });
+
+    await session.pressKey("Enter");
+    await session.evaluate(`window.__flush()`);
+    expect(await readToggleState(pastOptionSelector)).toEqual({
+      ariaPressed: "true",
+      dataPressed: "true",
+      hasActiveClass: true,
+      hasCheckSvg: true,
+    });
+    expect((await session.getAxSummary(pastOptionSelector)).pressed).toBe("true");
+    expect(
+      await session.evaluate<string>(
+        `document.querySelector('dialog[open][aria-labelledby="mark-read-title"] input[name="historical"]')?.value ?? ""`,
+      ),
+    ).toBe("1");
   });
 
   it("supports forceReducedMotion: false in CdpBrowserSession without forcing prefers-reduced-motion", async () => {

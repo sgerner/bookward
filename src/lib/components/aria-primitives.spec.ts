@@ -259,10 +259,17 @@ describe('Selector primitives accessible names, forced colors, and keyboard navi
 							import ChipToggle from './ChipToggle.svelte';
 							import RadioGroup from './RadioGroup.svelte';
 							import ThemePicker from './ThemePicker.svelte';
+							import ToggleButtonGroup from './ToggleButtonGroup.svelte';
 
 							let genrePressed = $state(false);
 							let labelledChipPressed = $state(true);
 							let historical = $state<boolean | null>(false);
+							let controlledChipPressed = $state(false);
+							let controlledChipAllowToggle = $state(true);
+							let controlledChipEvents = $state<boolean[]>([]);
+							let historyFilter = $state<'all' | 'maybe_later' | 'read'>('all');
+							let clearableFilter = $state<'all' | 'recent' | ''>('all');
+							let clearableClearCount = $state(0);
 						</script>
 
 						<button id="before-selectors" type="button">Before</button>
@@ -312,6 +319,57 @@ describe('Selector primitives accessible names, forced colors, and keyboard navi
 						</div>
 
 						<button id="after-selectors" type="button">After</button>
+
+						<div id="controlled-chip-wrap">
+							<ChipToggle
+								pressed={controlledChipPressed}
+								label="Controlled genre"
+								ariaLabel="Controlled genre filter"
+								onToggle={(next) => {
+									controlledChipEvents.push(next);
+									if (controlledChipAllowToggle) controlledChipPressed = next;
+								}}
+							/>
+							<button
+								id="controlled-chip-lock"
+								type="button"
+								onclick={() => (controlledChipAllowToggle = !controlledChipAllowToggle)}
+							>
+								Lock
+							</button>
+							<output id="controlled-chip-log">{String(controlledChipPressed)}:{controlledChipEvents.join(',')}</output>
+						</div>
+
+						<div id="non-clearable-toggle-group-wrap">
+							<ToggleButtonGroup
+								ariaLabel="History status"
+								value={historyFilter}
+								options={[
+									{ value: 'all', label: 'All' },
+									{ value: 'maybe_later', label: 'Maybe later' },
+									{ value: 'read', label: 'Read' },
+								]}
+								onSelect={(next) => (historyFilter = next)}
+							/>
+						</div>
+
+						<div id="clearable-toggle-group-wrap">
+							<ToggleButtonGroup
+								ariaLabel="Clearable status"
+								clearable={true}
+								value={clearableFilter}
+								options={[
+									{ value: 'all', label: 'All' },
+									{ value: 'recent', label: 'Recent' },
+								]}
+								onSelect={(next) => (clearableFilter = next)}
+								onClear={() => {
+									clearableClearCount += 1;
+									clearableFilter = '';
+								}}
+							/>
+							<output id="clearable-toggle-log">{clearableFilter || 'none'}:{clearableClearCount}</output>
+						</div>
 					`,
 					'src/lib/components/__virtual_selectors_entry.ts': `
 						import { flushSync, mount } from 'svelte';
@@ -651,6 +709,150 @@ describe('Selector primitives accessible names, forced colors, and keyboard navi
 				features: [{ name: 'forced-colors', value: 'none' }],
 			});
 		}
+	});
+
+	it('keeps ChipToggle parent-controlled when onToggle is provided across non-clearable and clearable ToggleButtonGroup instances', async () => {
+		const pressKey = async (key: string, code = key, windowsVirtualKeyCode = 0) => {
+			await selectorSession.send('Input.dispatchKeyEvent', {
+				type: 'keyDown',
+				key,
+				code,
+				windowsVirtualKeyCode,
+				...(key === 'Enter' ? { text: '\r', unmodifiedText: '\r' } : {}),
+			});
+			await selectorSession.send('Input.dispatchKeyEvent', {
+				type: 'keyUp',
+				key,
+				code,
+				windowsVirtualKeyCode,
+			});
+			await selectorSession.evaluate('window.__flush()');
+		};
+
+		const readButtonState = async (selector: string) =>
+			selectorSession.evaluate<{
+				ariaPressed: string | null;
+				dataPressed: string | null;
+				hasActiveClass: boolean;
+				hasFontSemibold: boolean;
+				hasCheckSvg: boolean;
+			}>(`
+				(() => {
+					const btn = document.querySelector(${JSON.stringify(selector)});
+					return {
+						ariaPressed: btn.getAttribute('aria-pressed'),
+						dataPressed: btn.getAttribute('data-pressed'),
+						hasActiveClass: btn.classList.contains('preset-filled-primary-500'),
+						hasFontSemibold: btn.classList.contains('font-semibold'),
+						hasCheckSvg: Boolean(btn.querySelector('svg')),
+					};
+				})()
+			`);
+
+		const allBtnSelector = '#non-clearable-toggle-group-wrap button:nth-of-type(1)';
+		const maybeBtnSelector = '#non-clearable-toggle-group-wrap button:nth-of-type(2)';
+
+		// 1. Non-clearable ToggleButtonGroup: clicking, pressing Space, or pressing Enter on active "All" keeps pressed state and styling
+		await selectorSession.evaluate(`
+			document.querySelector(${JSON.stringify(allBtnSelector)}).click();
+			window.__flush();
+		`);
+		expect(await readButtonState(allBtnSelector)).toEqual({
+			ariaPressed: 'true',
+			dataPressed: 'true',
+			hasActiveClass: true,
+			hasFontSemibold: true,
+			hasCheckSvg: true,
+		});
+		expect((await selectorSession.getAxSummary(allBtnSelector)).pressed).toBe('true');
+
+		await selectorSession.evaluate(`document.querySelector(${JSON.stringify(allBtnSelector)}).focus()`);
+		await pressKey(' ', 'Space', 32);
+		expect(await readButtonState(allBtnSelector)).toEqual({
+			ariaPressed: 'true',
+			dataPressed: 'true',
+			hasActiveClass: true,
+			hasFontSemibold: true,
+			hasCheckSvg: true,
+		});
+
+		await pressKey('Enter', 'Enter', 13);
+		expect(await readButtonState(allBtnSelector)).toEqual({
+			ariaPressed: 'true',
+			dataPressed: 'true',
+			hasActiveClass: true,
+			hasFontSemibold: true,
+			hasCheckSvg: true,
+		});
+		expect((await selectorSession.getAxSummary(allBtnSelector)).pressed).toBe('true');
+
+		// Switching to "Maybe later" updates pressed state, and re-activating "Maybe later" keeps it pressed
+		await selectorSession.evaluate(`
+			document.querySelector(${JSON.stringify(maybeBtnSelector)}).click();
+			window.__flush();
+		`);
+		expect((await readButtonState(allBtnSelector)).ariaPressed).toBe('false');
+		expect((await readButtonState(maybeBtnSelector)).ariaPressed).toBe('true');
+
+		await selectorSession.evaluate(`
+			document.querySelector(${JSON.stringify(maybeBtnSelector)}).click();
+			window.__flush();
+		`);
+		expect(await readButtonState(maybeBtnSelector)).toEqual({
+			ariaPressed: 'true',
+			dataPressed: 'true',
+			hasActiveClass: true,
+			hasFontSemibold: true,
+			hasCheckSvg: true,
+		});
+
+		// 2. Clearable ToggleButtonGroup: clicking selected option calls onClear and clears aria-pressed once parent clears value
+		const clearableAllSelector = '#clearable-toggle-group-wrap button:nth-of-type(1)';
+		expect((await selectorSession.getAxSummary(clearableAllSelector)).pressed).toBe('true');
+		await selectorSession.evaluate(`
+			document.querySelector(${JSON.stringify(clearableAllSelector)}).click();
+			window.__flush();
+		`);
+		expect(await readButtonState(clearableAllSelector)).toEqual({
+			ariaPressed: 'false',
+			dataPressed: 'false',
+			hasActiveClass: false,
+			hasFontSemibold: false,
+			hasCheckSvg: false,
+		});
+		expect((await selectorSession.getAxSummary(clearableAllSelector)).pressed).toBe('false');
+		expect(
+			await selectorSession.evaluate<string>(
+				`document.getElementById('clearable-toggle-log').textContent ?? ''`,
+			),
+		).toBe('none:1');
+
+		// 3. Standalone controlled ChipToggle with onToggle follows parent pressed state
+		const controlledChipSelector = '#controlled-chip-wrap button.chip-toggle';
+		await selectorSession.evaluate(`
+			document.querySelector(${JSON.stringify(controlledChipSelector)}).click();
+			window.__flush();
+		`);
+		expect((await selectorSession.getAxSummary(controlledChipSelector)).pressed).toBe('true');
+		await selectorSession.evaluate(`
+			document.querySelector(${JSON.stringify(controlledChipSelector)}).click();
+			window.__flush();
+		`);
+		expect((await selectorSession.getAxSummary(controlledChipSelector)).pressed).toBe('false');
+
+		// When parent declines to change pressed, ChipToggle does not locally drift
+		await selectorSession.evaluate(`
+			document.getElementById('controlled-chip-lock').click();
+			window.__flush();
+			document.querySelector(${JSON.stringify(controlledChipSelector)}).click();
+			window.__flush();
+		`);
+		expect((await selectorSession.getAxSummary(controlledChipSelector)).pressed).toBe('false');
+		expect(
+			await selectorSession.evaluate<string>(
+				`document.getElementById('controlled-chip-log').textContent ?? ''`,
+			),
+		).toBe('false:true,false,true');
 	});
 });
 
