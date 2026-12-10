@@ -2271,6 +2271,21 @@ async def _engine_lifespan(app):
                 # A broken profile must not prevent the rest of the installation
                 # from serving. Its worker retries initialization with backoff.
                 LOGGER.exception("Could not initialize profile %s during startup", profile_id)
+    for profile_id in sorted(ready_profiles):
+        try:
+            with profile_scope(profile_id):
+                recovered = _recover_orphaned_librarr_imports()
+                if recovered:
+                    LOGGER.info(
+                        "Reset %d orphaned pending Librarr wishlist import(s) for profile %s during startup",
+                        recovered,
+                        profile_id,
+                    )
+        except Exception:
+            LOGGER.warning(
+                "Could not reset orphaned pending Librarr wishlist imports for profile %s during startup",
+                profile_id,
+            )
     if not settings.enable_background_loops:
         try:
             yield
@@ -11498,6 +11513,30 @@ def telemetry_events(payload: TelemetryBatchIn):
 def post_telemetry_events(payload: TelemetryBatchIn):
     return telemetry_events(payload)
 
+LIBRARR_WISHLIST_PENDING_TTL_SECONDS = 60
+
+
+def _librarr_pending_window_modifier() -> str:
+    return f"-{max(1, int(LIBRARR_WISHLIST_PENDING_TTL_SECONDS))} seconds"
+
+
+def _recover_orphaned_librarr_imports() -> int:
+    with connect() as con:
+        has_pending = con.execute(
+            "SELECT 1 FROM librarr_imports WHERE status='pending' LIMIT 1"
+        ).fetchone()
+    if not has_pending:
+        return 0
+    with transaction() as con:
+        cursor = con.execute(
+            "UPDATE librarr_imports "
+            "SET status='failed', error=?, updated_at=CURRENT_TIMESTAMP "
+            "WHERE status='pending'",
+            ("Librarr wishlist import was interrupted by an engine restart",),
+        )
+        return int(cursor.rowcount or 0)
+
+
 class LibrarrImportIn(BaseModel):
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     media_type: str | None = None
@@ -11685,8 +11724,10 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
         if claimed_status not in {"recommended", "saved", "imported", "read"}:
             raise HTTPException(409, "Shortlist this book before importing it")
         attempt = con.execute(
-            "SELECT status,remote_id FROM librarr_imports WHERE idempotency_key=?",
-            (key,),
+            "SELECT status, remote_id, "
+            "CASE WHEN status='pending' AND datetime(updated_at) > datetime('now', ?) THEN 1 ELSE 0 END AS pending_active "
+            "FROM librarr_imports WHERE idempotency_key=?",
+            (_librarr_pending_window_modifier(), key),
         ).fetchone()
         if attempt and attempt["status"] == "complete":
             current_status = claimed_status
@@ -11713,7 +11754,7 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
             }
         if claimed_status not in {"recommended", "saved", "imported"}:
             raise HTTPException(409, "Shortlist this book before importing it")
-        if attempt and attempt["status"] == "pending":
+        if attempt and attempt["status"] == "pending" and attempt["pending_active"]:
             raise HTTPException(409, "This book is already being imported")
         if wishlist_target is not None:
             if attempt:
@@ -11743,10 +11784,12 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
             ) from exc
         with transaction() as con:
             attempt = con.execute(
-                "SELECT status FROM librarr_imports WHERE idempotency_key=?",
-                (key,),
+                "SELECT status, "
+                "CASE WHEN status='pending' AND datetime(updated_at) > datetime('now', ?) THEN 1 ELSE 0 END AS pending_active "
+                "FROM librarr_imports WHERE idempotency_key=?",
+                (_librarr_pending_window_modifier(), key),
             ).fetchone()
-            if attempt and attempt["status"] == "pending":
+            if attempt and attempt["status"] == "pending" and attempt["pending_active"]:
                 raise HTTPException(409, "This book is already being imported")
             if attempt:
                 con.execute(
@@ -11812,8 +11855,33 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
         return {"id": candidate_id, "status": current_status, "remote_id": remote_id}
     except (httpx.HTTPError, ValueError) as exc:
         message = safe_error_message(exc, limit=1000)
-        with transaction() as con: con.execute("UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=?",(message,key))
+        with transaction() as con:
+            con.execute(
+                "UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP "
+                "WHERE idempotency_key=? AND status='pending'",
+                (message, key),
+            )
         raise HTTPException(502, f"Librarr request failed: {message}")
+    except BaseException as exc:
+        message = (
+            "Librarr wishlist import was interrupted before completion"
+            if isinstance(exc, asyncio.CancelledError)
+            else safe_error_message(exc, limit=1000) or "Librarr wishlist import failed unexpectedly"
+        )
+        try:
+            with transaction() as con:
+                con.execute(
+                    "UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP "
+                    "WHERE idempotency_key=? AND status='pending'",
+                    (message, key),
+                )
+        except Exception:
+            LOGGER.warning(
+                "Could not mark interrupted Librarr wishlist import %s as failed",
+                key,
+                exc_info=True,
+            )
+        raise
 
 
 @app.get("/api/librarr/search")

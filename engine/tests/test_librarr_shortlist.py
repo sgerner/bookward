@@ -1736,3 +1736,262 @@ def test_librarr_download_and_wishlist_persist_handoffs_and_expose_local_history
         assert ("ebook", "download") in kinds
         assert ("audiobook", "wishlist") in kinds
 
+
+def test_wishlist_import_recovers_after_cancelled_outbound_call(database, monkeypatch):
+    import asyncio
+    import afterword_engine.main as main_mod
+    from afterword_engine.identity import book_identity
+    from afterword_engine.librarr import wishlist_idempotency_key
+
+    _configure_librarr()
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE id=1")
+    cand = row("SELECT title,author FROM candidates WHERE id=1")
+    expected_key = wishlist_idempotency_key(
+        book_key=book_identity(cand["title"], cand["author"]),
+        media_type="audiobook",
+        service_url="http://librarr:5050",
+    )
+
+    seen_keys: list[str] = []
+
+    async def fake_send_pinned_bytes_async(method, target, **kwargs):
+        seen_keys.append(kwargs["headers"]["Idempotency-Key"])
+        if len(seen_keys) == 1:
+            raise asyncio.CancelledError()
+        return httpx.Response(200), b'{"id": "wl-recovered-cancel"}'
+
+    monkeypatch.setattr(main_mod, "send_pinned_bytes_async", fake_send_pinned_bytes_async)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            main_mod.import_librarr(
+                1,
+                main_mod.LibrarrImportIn(media_type="audiobook"),
+            )
+        )
+
+    failed_row = row(
+        "SELECT status,error FROM librarr_imports WHERE idempotency_key=?",
+        (expected_key,),
+    )
+    assert failed_row is not None
+    assert failed_row["status"] == "failed"
+    assert "interrupted" in (failed_row["error"] or "").lower()
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        retried = client.post(
+            "/api/recommendations/1/import",
+            json={"media_type": "audiobook"},
+        )
+    assert retried.status_code == 200
+    assert retried.json() == {"id": 1, "status": "imported", "remote_id": "wl-recovered-cancel"}
+    assert seen_keys == [expected_key, expected_key]
+    completed_row = row(
+        "SELECT status,remote_id,error FROM librarr_imports WHERE idempotency_key=?",
+        (expected_key,),
+    )
+    assert completed_row["status"] == "complete"
+    assert completed_row["remote_id"] == "wl-recovered-cancel"
+    assert completed_row["error"] is None
+
+
+def test_wishlist_import_recovers_after_unexpected_error_and_guards_completed_row(database, monkeypatch):
+    import asyncio
+    import afterword_engine.main as main_mod
+    from afterword_engine.identity import book_identity
+    from afterword_engine.librarr import wishlist_idempotency_key
+
+    _configure_librarr()
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE id IN (1, 2)")
+    cand_one = row("SELECT title,author FROM candidates WHERE id=1")
+    cand_two = row("SELECT title,author FROM candidates WHERE id=2")
+    key_one = wishlist_idempotency_key(
+        book_key=book_identity(cand_one["title"], cand_one["author"]),
+        media_type="audiobook",
+        service_url="http://librarr:5050",
+    )
+    key_two = wishlist_idempotency_key(
+        book_key=book_identity(cand_two["title"], cand_two["author"]),
+        media_type="ebook",
+        service_url="http://librarr:5050",
+    )
+
+    seen_keys: list[str] = []
+
+    async def fake_send_pinned_bytes_async(method, target, **kwargs):
+        key = kwargs["headers"]["Idempotency-Key"]
+        seen_keys.append(key)
+        if key == key_one and len(seen_keys) == 1:
+            raise RuntimeError("unexpected transport crash")
+        if key == key_two:
+            # Simulate a concurrent completion committing before cancellation unwinds.
+            with transaction() as con:
+                con.execute(
+                    "UPDATE librarr_imports SET status='complete', remote_id='wl-done-concurrent' "
+                    "WHERE idempotency_key=?",
+                    (key_two,),
+                )
+            raise asyncio.CancelledError()
+        return httpx.Response(200), b'{"id": "wl-recovered-runtime"}'
+
+    monkeypatch.setattr(main_mod, "send_pinned_bytes_async", fake_send_pinned_bytes_async)
+
+    with pytest.raises(RuntimeError, match="unexpected transport crash"):
+        asyncio.run(
+            main_mod.import_librarr(
+                1,
+                main_mod.LibrarrImportIn(media_type="audiobook"),
+            )
+        )
+
+    failed_row = row("SELECT status,error FROM librarr_imports WHERE idempotency_key=?", (key_one,))
+    assert failed_row["status"] == "failed"
+    assert "unexpected transport crash" in (failed_row["error"] or "")
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        retried = client.post(
+            "/api/recommendations/1/import",
+            json={"media_type": "audiobook"},
+        )
+    assert retried.status_code == 200
+    assert retried.json() == {"id": 1, "status": "imported", "remote_id": "wl-recovered-runtime"}
+    assert seen_keys == [key_one, key_one]
+
+    # Late cancellation after row transitioned to complete must not revert status back to failed.
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            main_mod.import_librarr(
+                2,
+                main_mod.LibrarrImportIn(media_type="ebook"),
+            )
+        )
+    preserved = row("SELECT status,remote_id FROM librarr_imports WHERE idempotency_key=?", (key_two,))
+    assert preserved["status"] == "complete"
+    assert preserved["remote_id"] == "wl-done-concurrent"
+
+
+@respx.mock
+def test_wishlist_import_reclaims_stale_pending_row_and_rejects_fresh_pending_row(database):
+    from afterword_engine.identity import book_identity
+    from afterword_engine.librarr import wishlist_idempotency_key
+    from afterword_engine.main import LIBRARR_WISHLIST_PENDING_TTL_SECONDS
+
+    _configure_librarr()
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE id IN (1, 2)")
+    cand_one = row("SELECT title,author FROM candidates WHERE id=1")
+    cand_two = row("SELECT title,author FROM candidates WHERE id=2")
+    stale_key = wishlist_idempotency_key(
+        book_key=book_identity(cand_one["title"], cand_one["author"]),
+        media_type="audiobook",
+        service_url="http://librarr:5050",
+    )
+    fresh_key = wishlist_idempotency_key(
+        book_key=book_identity(cand_two["title"], cand_two["author"]),
+        media_type="ebook",
+        service_url="http://librarr:5050",
+    )
+
+    sent_keys: list[str] = []
+
+    def handle_wishlist(request: httpx.Request) -> httpx.Response:
+        sent_keys.append(request.headers.get("idempotency-key", ""))
+        return httpx.Response(200, json={"id": "wl-reclaimed-1"})
+
+    respx.post("http://librarr:5050/api/wishlist").mock(side_effect=handle_wishlist)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,updated_at) "
+                "VALUES(1,?,'pending',datetime('now', ?))",
+                (stale_key, f"-{LIBRARR_WISHLIST_PENDING_TTL_SECONDS + 30} seconds"),
+            )
+            con.execute(
+                "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(2,?,'pending')",
+                (fresh_key,),
+            )
+
+        # Fresh pending row still returns HTTP 409 without dispatching upstream.
+        fresh_resp = client.post(
+            "/api/recommendations/2/import",
+            json={"media_type": "ebook"},
+        )
+        assert fresh_resp.status_code == 409
+        assert "already being imported" in fresh_resp.json()["detail"].lower()
+        assert sent_keys == []
+
+        # Stale pending row is reclaimed in place with the same Idempotency-Key.
+        stale_resp = client.post(
+            "/api/recommendations/1/import",
+            json={"media_type": "audiobook"},
+        )
+        assert stale_resp.status_code == 200
+        assert stale_resp.json() == {"id": 1, "status": "imported", "remote_id": "wl-reclaimed-1"}
+        assert sent_keys == [stale_key]
+        reclaimed = row("SELECT status,remote_id,error FROM librarr_imports WHERE idempotency_key=?", (stale_key,))
+        assert reclaimed["status"] == "complete"
+        assert reclaimed["remote_id"] == "wl-reclaimed-1"
+        assert reclaimed["error"] is None
+
+
+@respx.mock
+def test_engine_lifespan_resets_orphaned_pending_librarr_imports_on_startup(database):
+    from afterword_engine.identity import book_identity
+    from afterword_engine.librarr import wishlist_idempotency_key
+
+    _configure_librarr()
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='saved' WHERE id IN (1, 2)")
+    cand_one = row("SELECT title,author FROM candidates WHERE id=1")
+    cand_two = row("SELECT title,author FROM candidates WHERE id=2")
+    orphan_key = wishlist_idempotency_key(
+        book_key=book_identity(cand_one["title"], cand_one["author"]),
+        media_type="audiobook",
+        service_url="http://librarr:5050",
+    )
+    complete_key = wishlist_idempotency_key(
+        book_key=book_identity(cand_two["title"], cand_two["author"]),
+        media_type="ebook",
+        service_url="http://librarr:5050",
+    )
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(1,?,'pending')",
+            (orphan_key,),
+        )
+        con.execute(
+            "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id) VALUES(2,?,'complete','already-done')",
+            (complete_key,),
+        )
+
+    sent_keys: list[str] = []
+
+    def handle_wishlist(request: httpx.Request) -> httpx.Response:
+        sent_keys.append(request.headers.get("idempotency-key", ""))
+        return httpx.Response(200, json={"id": "wl-after-restart"})
+
+    respx.post("http://librarr:5050/api/wishlist").mock(side_effect=handle_wishlist)
+
+    # Entering TestClient triggers _engine_lifespan startup recovery before serving traffic.
+    with TestClient(app, headers=authenticated_headers()) as client:
+        recovered = row("SELECT status,error FROM librarr_imports WHERE idempotency_key=?", (orphan_key,))
+        assert recovered["status"] == "failed"
+        assert "restart" in (recovered["error"] or "").lower()
+
+        untouched = row("SELECT status,remote_id FROM librarr_imports WHERE idempotency_key=?", (complete_key,))
+        assert untouched["status"] == "complete"
+        assert untouched["remote_id"] == "already-done"
+
+        retried = client.post(
+            "/api/recommendations/1/import",
+            json={"media_type": "audiobook"},
+        )
+        assert retried.status_code == 200
+        assert retried.json() == {"id": 1, "status": "imported", "remote_id": "wl-after-restart"}
+        assert sent_keys == [orphan_key]
+
+
