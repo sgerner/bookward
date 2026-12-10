@@ -615,6 +615,7 @@ def _provider_match(
     release_date_source_field: str = "",
     cover_url: str = "",
     genres: list[str] | None = None,
+    series_tags: list[str] | None = None,
     source_payload: object = None,
     identifier_evidence: str = "not_applicable",
     identifier_verified: bool = False,
@@ -634,6 +635,9 @@ def _provider_match(
         confidence = 1.0
     cleaned_description = _clean_metadata_text(description, 4000)
     normalized_genres = _catalog_genres(genres, limit=METADATA_GENRE_LIMIT)
+    normalized_series_tags = list(
+        dict.fromkeys(str(tag).strip() for tag in (series_tags or []) if str(tag).strip())
+    )
     description_content_quality_heuristic = 0.0
     if cleaned_description:
         length_quality = min(1.0, len(cleaned_description) / 600.0)
@@ -663,7 +667,7 @@ def _provider_match(
         fields["description"]["identity_quality_score"] = round(confidence, 4)
         fields["description"]["content_quality_heuristic"] = description_content_quality_heuristic
         fields["description"]["content_quality_note"] = "Heuristic from field type and normalized character length; not a calibrated probability."
-    if normalized_genres:
+    if normalized_genres or normalized_series_tags:
         fields["genres"] = _field_provenance(
             provider, provider_id, normalized_genres, kind="subjects",
             source_field="subject" if provider == "openlibrary" else "categories",
@@ -705,8 +709,9 @@ def _provider_match(
         "release_date_source_field": release_date_source_field if release_date else "",
         "cover_url": cover_url,
         "genres": normalized_genres,
-        "genres_provider": provider if normalized_genres else "",
-        "genres_provider_id": provider_id if normalized_genres else "",
+        "series_tags": normalized_series_tags,
+        "genres_provider": provider if (normalized_genres or normalized_series_tags) else "",
+        "genres_provider_id": provider_id if (normalized_genres or normalized_series_tags) else "",
         "cover_provider": provider if cover_url else "",
         "cover_provider_id": provider_id if cover_url else "",
         "release_date_provider": provider if release_date else "",
@@ -968,6 +973,7 @@ async def _open_library_match(
             release_date_source_field=release_date_source_field if release_date else "",
             cover_url=safe_cover_url(cover),
             genres=genres,
+            series_tags=series_tags,
             source_payload=source_payload,
             identifier_evidence=doc_evidence,
             identifier_verified=doc_verified,
@@ -1765,11 +1771,24 @@ async def resolve_catalog_match(
         )
         genres: list[str] = []
         genre_sources: list[dict[str, str]] = []
+        series_tags: list[str] = []
         for record in eligible_genre_records:
             before = len(genres)
             genres = _catalog_genres(genres + list(record.get("genres") or []), limit=METADATA_GENRE_LIMIT)
-            if len(genres) > before:
-                provider = str(record.get("provider") or "")
+            provider = str(record.get("provider") or "")
+            record_series_tags = (
+                [
+                    str(tag).strip()
+                    for tag in (record.get("series_tags") or [])
+                    if str(tag).strip()
+                ]
+                if provider == "openlibrary"
+                else []
+            )
+            for tag in record_series_tags:
+                if tag not in series_tags:
+                    series_tags.append(tag)
+            if len(genres) > before or record_series_tags:
                 genre_sources.append({
                     "provider": provider,
                     "provider_id": str(record.get("provider_id") or ""),
@@ -1857,6 +1876,7 @@ async def resolve_catalog_match(
                 "content_quality_note": "Heuristic from field type and normalized character length; not a calibrated probability.",
             } if description_record else {},
             "genres": genres,
+            "series_tags": series_tags,
             "genres_provider": genre_sources[0]["provider"] if genre_sources else "",
             "genres_provider_id": genre_sources[0]["provider_id"] if genre_sources else "",
             "cover_url": cover_record.get("cover_url", "") if cover_record else "",
@@ -3055,6 +3075,42 @@ def _provenance_payload_genres(raw_payload: object) -> list[str]:
     return []
 
 
+def _result_has_openlibrary_series_tags(result: Mapping[str, Any]) -> bool:
+    raw_tags = result.get("series_tags")
+    if isinstance(raw_tags, (list, tuple)) and any(str(tag).strip() for tag in raw_tags):
+        return True
+    provenance = result.get("_metadata_provenance") or result.get("metadata_provenance")
+    if not isinstance(provenance, Mapping):
+        return False
+    fields = provenance.get("fields")
+    genre_field = fields.get("genres") if isinstance(fields, Mapping) else None
+    if not isinstance(genre_field, Mapping):
+        return False
+    raw_sources = genre_field.get("sources")
+    sources = raw_sources if isinstance(raw_sources, list) else [genre_field]
+    ol_provider_ids = {
+        str(source.get("provider_id") or "")
+        for source in sources
+        if isinstance(source, Mapping) and str(source.get("provider") or "") == "openlibrary"
+    }
+    if not ol_provider_ids:
+        return False
+    payloads = provenance.get("source_payloads")
+    if not isinstance(payloads, list):
+        return False
+    for entry in payloads:
+        if (
+            isinstance(entry, Mapping)
+            and str(entry.get("provider") or "") == "openlibrary"
+            and str(entry.get("provider_id") or "") in ol_provider_ids
+        ):
+            payload = entry.get("payload")
+            tags = payload.get("series_tags") if isinstance(payload, Mapping) else None
+            if isinstance(tags, (list, tuple)) and any(str(tag).strip() for tag in tags):
+                return True
+    return False
+
+
 def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
     candidate_id = int(candidate["id"])
     status = str(result.get("quality_status", "quarantine") or "quarantine")
@@ -3161,19 +3217,14 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
     is_catalog_date = "release_date" not in source_provenance_fields and (
         "release_date" in catalog_provenance_fields or existing_date_kind == "catalog"
     )
-    if "genres" in catalog_provenance_fields:
-        if catalog_recorded_genres:
-            catalog_genre_keys = {genre.casefold() for genre in catalog_recorded_genres}
-            source_genre_keys = {genre.casefold() for genre in source_recorded_genres}
-            preserved_source_genres = [
-                genre
-                for genre in normalized_existing_genres
-                if genre.casefold() not in catalog_genre_keys or genre.casefold() in source_genre_keys
-            ]
-        elif "genres" in source_provenance_fields:
-            preserved_source_genres = normalized_existing_genres
-        else:
-            preserved_source_genres = []
+    if "genres" in catalog_provenance_fields and catalog_recorded_genres:
+        catalog_genre_keys = {genre.casefold() for genre in catalog_recorded_genres}
+        source_genre_keys = {genre.casefold() for genre in source_recorded_genres}
+        preserved_source_genres = [
+            genre
+            for genre in normalized_existing_genres
+            if genre.casefold() not in catalog_genre_keys or genre.casefold() in source_genre_keys
+        ]
     else:
         preserved_source_genres = normalized_existing_genres
 
@@ -3337,6 +3388,7 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
         next_release_date_kind = str(result.get("release_date_kind") or "catalog")
 
     result_genres = _catalog_genres(result.get("genres", []), limit=METADATA_GENRE_LIMIT)
+    has_genre_series_tags = _result_has_openlibrary_series_tags(result)
     if transient_outage:
         merged_genres = (
             _catalog_genres(normalized_existing_genres + result_genres, limit=METADATA_GENRE_LIMIT)
@@ -3406,6 +3458,7 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
         "result_genres": result_genres,
         "merged_genres": merged_genres,
         "store_genres": store_genres,
+        "has_genre_series_tags": has_genre_series_tags,
         "store_author": store_author,
         "next_author": next_author,
         "next_normalized_key": next_normalized_key,
@@ -3612,6 +3665,7 @@ def _store_result(
     result_genres = plan["result_genres"]
     merged_genres = plan["merged_genres"]
     store_genres = plan["store_genres"]
+    has_genre_series_tags = bool(plan.get("has_genre_series_tags"))
     is_catalog_description = plan["is_catalog_description"]
     is_catalog_cover = plan["is_catalog_cover"]
     is_catalog_date = plan["is_catalog_date"]
@@ -3625,7 +3679,7 @@ def _store_result(
     selected_fields = []
     if store_description and next_description:
         selected_fields.append(("description", result.get("description_provider"), result.get("description_provider_id")))
-    if store_genres and result_genres:
+    if (store_genres and result_genres) or has_genre_series_tags:
         selected_fields.append(("genres", result.get("genres_provider"), result.get("genres_provider_id")))
     if store_cover and next_cover:
         selected_fields.append(("cover_url", result.get("cover_provider"), result.get("cover_provider_id")))
@@ -3775,7 +3829,11 @@ def _store_result(
     provenance_refresh_fields = set()
     if store_description or (is_catalog_description and can_reconcile_catalog_fields):
         provenance_refresh_fields.add("description")
-    if store_genres or ("genres" in catalog_provenance_fields and can_reconcile_catalog_fields):
+    if (
+        store_genres
+        or (has_genre_series_tags and not plan["transient_outage"])
+        or ("genres" in catalog_provenance_fields and can_reconcile_catalog_fields)
+    ):
         provenance_refresh_fields.add("genres")
     if store_cover or (is_catalog_cover and can_reconcile_catalog_fields):
         provenance_refresh_fields.add("cover_url")
@@ -3824,7 +3882,7 @@ def _store_result(
         existing_selected = {field for field, _, _ in provenance_fields_to_write}
         if "description" in provenance_refresh_fields and next_description and is_catalog_description and "description" not in existing_selected:
             provenance_fields_to_write.append(("description", result.get("description_provider"), result.get("description_provider_id")))
-        if "genres" in provenance_refresh_fields and result_genres and "genres" not in existing_selected:
+        if "genres" in provenance_refresh_fields and (result_genres or has_genre_series_tags) and "genres" not in existing_selected:
             provenance_fields_to_write.append(("genres", result.get("genres_provider"), result.get("genres_provider_id")))
         if "cover_url" in provenance_refresh_fields and next_cover and is_catalog_cover and "cover_url" not in existing_selected:
             provenance_fields_to_write.append(("cover_url", result.get("cover_provider"), result.get("cover_provider_id")))
