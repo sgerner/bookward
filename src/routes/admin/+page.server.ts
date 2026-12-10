@@ -24,6 +24,7 @@ type Account = {
 	profile_id: string;
 	username: string;
 	has_local_username?: boolean;
+	has_password?: boolean;
 	display_name: string;
 	role: 'admin' | 'user';
 	status: 'active' | 'disabled';
@@ -248,7 +249,8 @@ export const actions: Actions = {
 			return failure('create', error, setHeaders, mappedFieldErrors, values);
 		}
 	},
-	generateSetupLink: async ({ request, setHeaders, url }) => {
+	generateSetupLink: async (event) => {
+		const { request, url } = event;
 		const form = await request.formData();
 		const account_id = String(form.get('account_id') || '').trim();
 		const formId = account_id ? `generateSetupLink-${account_id}` : 'generateSetupLink';
@@ -260,34 +262,43 @@ export const actions: Actions = {
 				fieldErrors: {}
 			});
 		}
-		try {
-			const result = await engine<{
-				account_id: string;
-				username: string;
-				display_name: string;
-				purpose: 'invite' | 'reset';
-				token: string;
-				expires_at: string;
-			}>(`/admin/accounts/${encodeURIComponent(account_id)}/setup-link`, {
-				method: 'POST',
-				body: '{}'
-			});
-			const built = buildSetupLinkUrl(result.token, url);
-			return {
-				formId,
-				message: 'Reset link generated; active sessions and prior unused links were revoked.',
-				setupLink: {
-					url: built.url,
-					expiresAt: result.expires_at,
-					purpose: result.purpose,
-					accountId: result.account_id,
-					username: result.username,
-					isLocalhost: built.isLocalhost
-				}
-			};
-		} catch (error) {
-			return failure(formId, error, setHeaders);
-		}
+		const outcome = await runPasswordConfirmedAction({
+			event,
+			form,
+			formId,
+			requireCurrentPassword: true,
+			fallbackMessage: 'Account operation failed.',
+			execute: (current_password) =>
+				engine<{
+					account_id: string;
+					username: string;
+					display_name: string;
+					purpose: 'invite' | 'reset';
+					token: string;
+					expires_at: string;
+				}>(`/admin/accounts/${encodeURIComponent(account_id)}/setup-link`, {
+					method: 'POST',
+					body: JSON.stringify(current_password ? { current_password } : {})
+				})
+		});
+		if (!outcome.ok) return outcome.failure;
+		const result = outcome.data;
+		const built = buildSetupLinkUrl(result.token, url);
+		return {
+			formId,
+			message:
+				result.purpose === 'invite'
+					? 'Invite link generated; any prior unused link was revoked.'
+					: 'Reset link generated; active sessions and prior unused links were revoked.',
+			setupLink: {
+				url: built.url,
+				expiresAt: result.expires_at,
+				purpose: result.purpose,
+				accountId: result.account_id,
+				username: result.username,
+				isLocalhost: built.isLocalhost
+			}
+		};
 	},
 	revokeSetupLink: async ({ request, setHeaders }) => {
 		const form = await request.formData();

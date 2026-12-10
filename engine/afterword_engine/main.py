@@ -458,6 +458,10 @@ class AdminAccountRoleIn(BaseModel):
     confirm_username: str | None = Field(default=None, max_length=160)
 
 
+class AdminSetupLinkIn(BaseModel):
+    current_password: str = Field(default="", max_length=1024)
+
+
 class SessionReauthIn(BaseModel):
     current_password: str = Field(default="", max_length=1024)
 
@@ -3172,15 +3176,40 @@ async def admin_create_account(payload: AccountCreateIn, request: Request):
 
 
 @app.post("/admin/accounts/{account_id}/setup-link")
-async def admin_issue_setup_link(account_id: str, request: Request):
+async def admin_issue_setup_link(
+    account_id: str,
+    request: Request,
+    payload: AdminSetupLinkIn | None = Body(default=None),
+):
     admin = _require_admin(request)
     if admin["id"] == account_id:
         raise HTTPException(400, "Use Account settings to change your own password")
+    target = await asyncio.to_thread(identity_store.account_by_id, account_id)
+    if not target or target["status"] != "active":
+        raise HTTPException(404, "Account not found.")
+    target_has_local = (
+        bool(target["has_local_username"])
+        if "has_local_username" in target
+        else identity_store.has_local_username(target.get("username"))
+    )
+    if not target_has_local:
+        raise HTTPException(
+            400,
+            "SSO-only accounts must choose a local username before a password link can be created.",
+        )
+    target_has_password = await asyncio.to_thread(
+        identity_store.account_has_password, account_id
+    )
+    if target_has_password:
+        await _verify_account_confirmation(
+            admin,
+            payload.current_password if payload is not None else "",
+            request,
+        )
     try:
         return await asyncio.to_thread(
             identity_store.issue_password_setup_link,
             account_id,
-            purpose="reset",
         )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc

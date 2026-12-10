@@ -1447,6 +1447,17 @@ def account_by_id(account_id: str):
         return _account(found) if found else None
 
 
+def account_has_password(account_id: str) -> bool | None:
+    with auth_connect() as con:
+        found = con.execute(
+            "SELECT password_hash FROM accounts WHERE id=?",
+            (account_id,),
+        ).fetchone()
+        if not found:
+            return None
+        return found["password_hash"] is not None
+
+
 def _login_bucket(remote_address: str, scope: Literal["login", "session"] = "login") -> str:
     if scope == "session":
         session_digest = (remote_address or "").removeprefix("session:").strip()[:64] or "unknown"
@@ -1651,6 +1662,7 @@ def accounts_list():
                 max_retry_after = max(max_retry_after, retry_after)
                 if not any(rem_key in locked_remote_keys for _, rem_key in sess_entries):
                     locked_count += 1
+        item["has_password"] = row["password_hash"] is not None
         item["recent_failed_attempts"] = total_by_user.get(uname, 0)
         item["locked_bucket_count"] = locked_count
         item["lockout_retry_after_seconds"] = max_retry_after
@@ -2311,9 +2323,9 @@ def _classify_setup_token_row(row, now_dt: datetime) -> tuple[Literal["invalid",
 def issue_password_setup_link(
     account_id: str,
     *,
-    purpose: Literal["invite", "reset"] = "reset",
+    purpose: Literal["invite", "reset"] | None = None,
 ) -> dict:
-    if purpose not in {"invite", "reset"}:
+    if purpose is not None and purpose not in {"invite", "reset"}:
         raise ValueError("Invalid setup link purpose.")
     now_dt = utc_now()
     now_iso = iso(now_dt)
@@ -2324,7 +2336,7 @@ def issue_password_setup_link(
         con.execute("BEGIN IMMEDIATE")
         try:
             current = con.execute(
-                "SELECT id,profile_id,username,has_local_username,display_name,status "
+                "SELECT id,profile_id,username,has_local_username,display_name,status,password_hash "
                 "FROM accounts WHERE id=?",
                 (account_id,),
             ).fetchone()
@@ -2334,12 +2346,17 @@ def issue_password_setup_link(
                 raise ValueError(
                     "SSO-only accounts must choose a local username before a password link can be created."
                 )
+            effective_purpose: Literal["invite", "reset"] = (
+                purpose
+                if purpose is not None
+                else ("reset" if current["password_hash"] is not None else "invite")
+            )
             con.execute(
                 "UPDATE password_setup_tokens SET revoked_at=? "
                 "WHERE account_id=? AND used_at IS NULL AND revoked_at IS NULL",
                 (now_iso, account_id),
             )
-            if purpose == "reset":
+            if effective_purpose == "reset":
                 con.execute(
                     "UPDATE accounts SET auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
                     "WHERE id=? AND status='active'",
@@ -2353,7 +2370,7 @@ def issue_password_setup_link(
             con.execute(
                 "INSERT INTO password_setup_tokens(token_hash,account_id,purpose,expires_at,created_at) "
                 "VALUES(?,?,?,?,?)",
-                (token_hash, account_id, purpose, expires_at, now_iso),
+                (token_hash, account_id, effective_purpose, expires_at, now_iso),
             )
             con.commit()
         except Exception:
@@ -2364,13 +2381,13 @@ def issue_password_setup_link(
     LOGGER.info(
         "audit action=issue_setup_link account_id=%s purpose=%s",
         _sanitize_log_field(account_id),
-        _sanitize_log_field(purpose),
+        _sanitize_log_field(effective_purpose),
     )
     return {
         "account_id": str(current["id"]),
         "username": str(current["username"]),
         "display_name": str(current["display_name"]),
-        "purpose": purpose,
+        "purpose": effective_purpose,
         "token": raw_token,
         "expires_at": expires_at,
     }

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { ActionData, PageData } from './$types';
-	import { ArrowRight, KeyRound, RefreshCw, ShieldAlert } from '@lucide/svelte';
+	import type { SetupLinkErrorStatus } from './+page.server';
+	import { ArrowRight, KeyRound, RefreshCw, ShieldAlert, TriangleAlert } from '@lucide/svelte';
 	import FormField from '#lib/components/FormField.svelte';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import PasswordInput from '#lib/components/PasswordInput.svelte';
@@ -45,9 +46,58 @@
 		return `${expiresFormatter.format(parsed)} UTC`;
 	}
 
-	const isReset = $derived(data.status === 'valid' && data.purpose === 'reset');
+	const formTokenStatus = $derived.by((): SetupLinkErrorStatus | null => {
+		if (!form || form.formId !== 'setupPassword') return null;
+		if ('rateLimited' in form && form.rateLimited) return 'rate_limited';
+		if ('tokenStatus' in form && typeof form.tokenStatus === 'string') {
+			return form.tokenStatus as SetupLinkErrorStatus;
+		}
+		return null;
+	});
+	const effectiveStatus = $derived(formTokenStatus ?? data.status);
+	const effectiveMessage = $derived.by(() => {
+		if (formTokenStatus && form && typeof form.message === 'string' && form.message.trim()) {
+			return form.message;
+		}
+		return 'message' in data && typeof data.message === 'string' ? data.message : '';
+	});
+
+	const activeSessionUser = $derived(
+		'activeSessionUser' in data ? (data.activeSessionUser ?? null) : null
+	);
+	const activeSessionHasLocal = $derived(
+		activeSessionUser
+			? (activeSessionUser.has_local_username ??
+					!activeSessionUser.username.trim().toLowerCase().startsWith('oidc:'))
+			: false
+	);
+	const activeSessionLabel = $derived(
+		activeSessionUser
+			? activeSessionHasLocal
+				? activeSessionUser.username
+				: activeSessionUser.display_name?.trim() || 'another account'
+			: ''
+	);
+	const activeSessionDisplayName = $derived(
+		activeSessionUser &&
+			activeSessionHasLocal &&
+			activeSessionUser.display_name &&
+			activeSessionUser.display_name !== activeSessionUser.username
+			? activeSessionUser.display_name
+			: ''
+	);
+	const hasDifferentActiveSession = $derived(
+		effectiveStatus === 'valid' &&
+			data.status === 'valid' &&
+			Boolean(activeSessionUser) &&
+			activeSessionUser!.username.trim().toLowerCase() !== data.username.trim().toLowerCase()
+	);
+
+	const isReset = $derived(
+		effectiveStatus === 'valid' && data.status === 'valid' && data.purpose === 'reset'
+	);
 	const pageHeading = $derived(
-		data.status !== 'valid'
+		effectiveStatus !== 'valid'
 			? 'Setup link unavailable'
 			: isReset
 				? 'Reset your password'
@@ -57,8 +107,8 @@
 		Boolean(form && form.formId === 'setupPassword' && 'rateLimited' in form && form.rateLimited)
 	);
 	const errorTitle = $derived.by(() => {
-		if (data.status === 'valid') return '';
-		switch (data.status) {
+		if (effectiveStatus === 'valid') return '';
+		switch (effectiveStatus) {
 			case 'expired':
 				return 'This setup link has expired';
 			case 'used':
@@ -97,7 +147,7 @@
 				</span>
 			</a>
 
-			{#if data.status === 'valid'}
+			{#if effectiveStatus === 'valid' && data.status === 'valid'}
 				<div class="mb-5 flex items-center gap-3">
 					<span class="grid size-11 shrink-0 place-items-center rounded-2xl preset-tonal-primary">
 						<KeyRound size={20} />
@@ -119,12 +169,24 @@
 					</p>
 				{/if}
 
+				{#if hasDifferentActiveSession}
+					<InlineAlert tone="warning" class="mt-6 border border-warning-500/35">
+						<div class="flex items-start gap-3">
+							<TriangleAlert size={18} class="mt-0.5 shrink-0" aria-hidden="true" />
+							<p class="min-w-0 leading-relaxed">
+								You are currently signed in as <strong class="font-semibold">{activeSessionLabel}</strong>{#if activeSessionDisplayName}{' '}({activeSessionDisplayName}){/if} on this browser. Setting a password for <strong class="font-semibold">{data.username}</strong> will sign out <strong class="font-semibold">{activeSessionLabel}</strong>.
+							</p>
+						</div>
+					</InlineAlert>
+				{/if}
+
 				<form
-					class="mt-7 grid gap-5"
+					class="mt-6 grid gap-5"
 					method="POST"
 					use:enhanceValidatedForm={setupEnhanceOptions}
 					aria-describedby="setup-link-description"
 				>
+					<input type="hidden" name="target_username" value={data.username} />
 					<FormField
 						id="setup-link-password"
 						label="New password"
@@ -167,6 +229,39 @@
 						{/snippet}
 					</FormField>
 
+					{#if hasDifferentActiveSession}
+						{@const switchError = fieldError(form, 'setupPassword', 'confirm_session_switch')}
+						<div class="grid gap-1.5">
+							<label
+								for="setup-link-confirm-session-switch"
+								class="flex cursor-pointer items-center gap-3 rounded-xl border border-surface-300-700 bg-surface-100-900/60 px-3.5 py-3 text-sm font-medium text-surface-900-100 transition hover:bg-surface-100-900"
+							>
+								<input
+									id="setup-link-confirm-session-switch"
+									class="checkbox shrink-0"
+									type="checkbox"
+									name="confirm_session_switch"
+									value="1"
+									required
+									aria-invalid={switchError ? 'true' : undefined}
+									aria-describedby={switchError ? 'setup-link-confirm-session-switch-error' : undefined}
+								/>
+								<span class="text-reflow min-w-0">
+									Sign out {activeSessionLabel} and sign in as {data.username}
+								</span>
+							</label>
+							{#if switchError}
+								<p
+									id="setup-link-confirm-session-switch-error"
+									class="text-reflow text-xs font-medium leading-5 text-error-600-400"
+									role="alert"
+								>
+									{switchError}
+								</p>
+							{/if}
+						</div>
+					{/if}
+
 					{#if formErrorBanner(form, 'setupPassword')}
 						<InlineAlert
 							tone={formRateLimited ? 'warning' : 'error'}
@@ -190,11 +285,11 @@
 				</form>
 			{:else}
 				<div class="mb-5 flex items-center gap-3">
-					<span class="grid size-11 shrink-0 place-items-center rounded-2xl {data.status === 'rate_limited' ? 'preset-tonal-warning' : 'preset-tonal-error'}">
+					<span class="grid size-11 shrink-0 place-items-center rounded-2xl {effectiveStatus === 'rate_limited' ? 'preset-tonal-warning' : 'preset-tonal-error'}">
 						<ShieldAlert size={20} />
 					</span>
 					<span class="text-xs font-bold uppercase tracking-[0.18em] text-surface-600-400">
-						{data.status === 'rate_limited' ? 'Rate limited' : 'Link unavailable'}
+						{effectiveStatus === 'rate_limited' ? 'Rate limited' : 'Link unavailable'}
 					</span>
 				</div>
 
@@ -202,14 +297,14 @@
 					{errorTitle}
 				</h1>
 				<InlineAlert
-					tone={data.status === 'rate_limited' ? 'warning' : 'error'}
+					tone={effectiveStatus === 'rate_limited' ? 'warning' : 'error'}
 					class="mt-5"
-					message={data.message}
+					message={effectiveMessage}
 				/>
 				<p class="text-reflow mt-4 text-sm leading-6 text-surface-700-300">
-					{#if data.status === 'used'}
+					{#if effectiveStatus === 'used'}
 						If you already set your password, sign in below. Otherwise, ask your Bookward administrator to generate a fresh link.
-					{:else if data.status === 'rate_limited'}
+					{:else if effectiveStatus === 'rate_limited'}
 						Wait for the cooldown window to pass before retrying this link.
 					{:else}
 						Ask your Bookward administrator to issue a new single-use setup or reset link from Manage accounts.

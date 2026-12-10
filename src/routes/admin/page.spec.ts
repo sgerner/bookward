@@ -377,7 +377,7 @@ describe('admin page SSR', () => {
 			noError.match(
 				/href="\/auth\/oidc\/start\?intent=enroll&amp;profile_id=sso-admin-profile&amp;next=%2Fadmin"/g
 			) ?? []
-		).toHaveLength(3);
+		).toHaveLength(4);
 
 		const failureCases = [
 			{
@@ -640,5 +640,76 @@ describe('admin page SSR', () => {
 		expect(body).toContain('AFTERWORD_PUBLIC_URL');
 		expect(body).toContain('Pending invite link');
 		expect(body).toContain('Dec 8, 2026, 6:00 PM UTC');
+	});
+
+	it('renders details confirmation disclosure with password re-auth for reset links and invite-only copy without re-auth for uninitialized accounts', () => {
+		const { body } = render(AdminPage, {
+			props: {
+				data: {
+					theme: DEFAULT_THEME,
+					mode: DEFAULT_MODE,
+					themeCss: null,
+					themeColor: getThemeColor(DEFAULT_THEME, 'dark'),
+					user: {
+						id: 'admin-1',
+						profile_id: 'legacy',
+						username: 'owner',
+						has_local_username: true,
+						display_name: 'Owner Admin',
+						role: 'admin',
+						must_change_password: false
+					},
+					current_user_id: 'admin-1',
+					accounts: [
+						{
+							id: 'active-2',
+							profile_id: 'profile-2',
+							username: 'alex',
+							has_local_username: true,
+							has_password: true,
+							display_name: 'Alex Reader',
+							role: 'user',
+							status: 'active'
+						},
+						{
+							id: 'invited-3',
+							profile_id: 'profile-3',
+							username: 'maya',
+							has_local_username: true,
+							has_password: false,
+							display_name: 'Maya Invited',
+							role: 'user',
+							status: 'active'
+						}
+					],
+					identityBackup: null,
+					password_enabled: true
+				},
+				form: {
+					formId: 'generateSetupLink-invited-3',
+					message: 'Invite link generated; any prior unused link was revoked.',
+					setupLink: {
+						url: 'https://bookward.test/setup-password/reissued-invite-tok',
+						expiresAt: '2026-12-10T18:00:00+00:00',
+						purpose: 'invite',
+						accountId: 'invited-3',
+						username: 'maya',
+						isLocalhost: false
+					}
+				} as never
+			}
+		});
+
+		// Reset link for initialized account has password re-auth inside a <details> disclosure.
+		expect(body).toContain('aria-label="Generate reset link for Alex Reader"');
+		expect(body).toContain('id="setup-link-password-active-2"');
+		expect(body).toContain('signs out active sessions for this account');
+
+		// Uninitialized account offers Reissue invite link without password input or session-revocation warning.
+		expect(body).toContain('aria-label="Reissue invite link for Maya Invited"');
+		expect(body).toContain('Reissue invite link');
+		expect(body).not.toContain('id="setup-link-password-invited-3"');
+		expect(body).toContain('Single-use invite link');
+		expect(body).toContain('aria-label="Invite link for Maya Invited"');
 	});
 });

@@ -27,7 +27,7 @@ def _admin_headers(client: TestClient):
     )
     assert setup.status_code == 200, setup.text
     token = setup.json()["session_token"]
-    return {"x-bookward-session": token}
+    return {"x-bookward-session": token}, cred
 
 
 def test_initialize_auth_migrates_existing_db_without_losing_accounts_or_sessions(tmp_path, monkeypatch):
@@ -66,7 +66,7 @@ def test_initialize_auth_migrates_existing_db_without_losing_accounts_or_session
 def test_passwordless_invite_creation_lookup_and_redemption(tmp_path, monkeypatch):
     _setup_env(tmp_path, monkeypatch)
     with TestClient(app) as client:
-        headers = _admin_headers(client)
+        headers, _ = _admin_headers(client)
 
         created = client.post(
             "/admin/accounts",
@@ -107,10 +107,11 @@ def test_passwordless_invite_creation_lookup_and_redemption(tmp_path, monkeypatc
             assert acct_row["password_hash"] is None
             assert acct_row["must_change_password"] == 0
 
-        # Accounts list exposes pending link metadata without leaking token or hash.
+        # Accounts list exposes pending link metadata and has_password without leaking token or hash.
         listed = client.get("/admin/accounts", headers=headers)
         assert listed.status_code == 200
         maya = next(a for a in listed.json()["accounts"] if a["id"] == body["id"])
+        assert maya["has_password"] is False
         assert maya["pending_setup_link"]["purpose"] == "invite"
         assert maya["pending_setup_link"]["expires_at"] == setup_link["expires_at"]
         assert raw_token not in listed.text
@@ -154,15 +155,53 @@ def test_passwordless_invite_creation_lookup_and_redemption(tmp_path, monkeypatc
         assert reused.status_code == 410
         assert reused.json()["code"] == "used"
 
-        # Original password still authenticates.
+        # Original password still authenticates, and accounts list now reports has_password=True.
         login = client.post("/auth/login", json={"username": "maya", "password": new_cred})
         assert login.status_code == 200
+        listed_after = client.get("/admin/accounts", headers=headers)
+        assert listed_after.status_code == 200
+        maya_after = next(a for a in listed_after.json()["accounts"] if a["id"] == body["id"])
+        assert maya_after["has_password"] is True
+
+
+def test_reissue_invite_for_uninitialized_account_preserves_invite_purpose_without_reauth(
+    tmp_path, monkeypatch
+):
+    _setup_env(tmp_path, monkeypatch)
+    with TestClient(app) as client:
+        headers, _ = _admin_headers(client)
+
+        created = client.post(
+            "/admin/accounts",
+            json={"username": "nora", "display_name": "Nora", "role": "user"},
+            headers=headers,
+        )
+        assert created.status_code == 200
+        account_id = created.json()["id"]
+        first_token = created.json()["setup_link"]["token"]
+
+        # Reissuing a link for an uninitialized account does NOT require current_password
+        # and infers purpose="invite".
+        reissued = client.post(f"/admin/accounts/{account_id}/setup-link", headers=headers)
+        assert reissued.status_code == 200, reissued.text
+        reissue_body = reissued.json()
+        assert reissue_body["purpose"] == "invite"
+        assert reissue_body["token"] != first_token
+
+        # Prior unused invite link is revoked; new invite link is valid with purpose="invite".
+        stale = client.get(f"/auth/setup-link/{first_token}")
+        assert stale.status_code == 410
+        assert stale.json()["code"] == "revoked"
+
+        inspected = client.get(f"/auth/setup-link/{reissue_body['token']}")
+        assert inspected.status_code == 200
+        assert inspected.json()["purpose"] == "invite"
 
 
 def test_reset_link_revokes_sessions_and_prior_links_and_supports_revoke_endpoint(tmp_path, monkeypatch):
     _setup_env(tmp_path, monkeypatch)
     with TestClient(app) as client:
-        headers = _admin_headers(client)
+        headers, admin_cred = _admin_headers(client)
 
         created = client.post(
             "/admin/accounts",
@@ -180,15 +219,34 @@ def test_reset_link_revokes_sessions_and_prior_links_and_supports_revoke_endpoin
         alex_session = redeem.json()["session_token"]
         assert client.get("/auth/me", headers={"x-bookward-session": alex_session}).status_code == 200
 
-        # Admin issues reset link -> active session is revoked.
-        reset1 = client.post(f"/admin/accounts/{account_id}/setup-link", headers=headers)
+        # Missing or wrong admin password is rejected without revoking Alex's session.
+        missing_pw = client.post(f"/admin/accounts/{account_id}/setup-link", headers=headers)
+        assert missing_pw.status_code in (400, 401)
+        wrong_pw = client.post(
+            f"/admin/accounts/{account_id}/setup-link",
+            json={"current_password": f"WrongPass-{uuid.uuid4().hex}"},
+            headers=headers,
+        )
+        assert wrong_pw.status_code in (400, 401)
+        assert client.get("/auth/me", headers={"x-bookward-session": alex_session}).status_code == 200
+
+        # Admin issues reset link with current_password -> active session is revoked.
+        reset1 = client.post(
+            f"/admin/accounts/{account_id}/setup-link",
+            json={"current_password": admin_cred},
+            headers=headers,
+        )
         assert reset1.status_code == 200, reset1.text
         token1 = reset1.json()["token"]
         assert reset1.json()["purpose"] == "reset"
         assert client.get("/auth/me", headers={"x-bookward-session": alex_session}).status_code == 401
 
         # Issuing a second reset link revokes the first unused reset link.
-        reset2 = client.post(f"/admin/accounts/{account_id}/setup-link", headers=headers)
+        reset2 = client.post(
+            f"/admin/accounts/{account_id}/setup-link",
+            json={"current_password": admin_cred},
+            headers=headers,
+        )
         assert reset2.status_code == 200
         token2 = reset2.json()["token"]
         assert token2 != token1
