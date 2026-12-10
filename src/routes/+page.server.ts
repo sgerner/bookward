@@ -34,6 +34,7 @@ import {
 } from "#lib/restore-fence.js";
 import {
   readDecisionFilter,
+  readDiscoverSourceId,
   readView,
   type CandidateEligibilityPatch,
   type HydratedOverviewSlices,
@@ -388,8 +389,21 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     activeView === "discover" &&
     url.searchParams.get("digest") === "1" &&
     !url.searchParams.has("digest_period");
+  const requestedDiscoverSourceId =
+    activeView === "discover" &&
+    !hasDigestReviewOnDiscover &&
+    !isDigestThresholdPreview
+      ? readDiscoverSourceId(url.searchParams.get("source"))
+      : null;
+  const discoverSourceSliceRequest =
+    requestedDiscoverSourceId !== null
+      ? engineWithHeaders<UpstreamRecommendationsPage>(
+          `/api/recommendations?status=recommended&source_id=${requestedDiscoverSourceId}&limit=24&offset=0`,
+        ).catch(() => null)
+      : Promise.resolve(null);
   const shouldTrackDiscoverRun =
     activeView === "discover" &&
+    requestedDiscoverSourceId === null &&
     !hasDigestReviewOnDiscover &&
     !isDigestThresholdPreview &&
     !isDataRequest &&
@@ -448,6 +462,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         digestDeliveriesRequest,
         digestPreviewRequest,
         decisionSliceRequest,
+        discoverSourceSliceRequest,
       ]);
       const backupStatus = initialBackupStatus ?? (await fetchBackupStatus());
       const defaultDigest: DigestSettings = {
@@ -483,6 +498,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         decisions_has_more: false,
         decision_genres: [],
         decision_slice: null,
+        discover_source_slice: null,
+        discover_source_notice: null,
         history: [],
         readCount: 0,
         shortlistCount: 0,
@@ -542,12 +559,14 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     rawDigestDeliveries,
     rawDigestPreview,
     rawDecisionSlice,
+    rawDiscoverSourceSlice,
   ] = await Promise.all([
     backupStatusRequest,
     catalogQualityRequest,
     digestDeliveriesRequest,
     digestPreviewRequest,
     decisionSliceRequest,
+    discoverSourceSliceRequest,
   ]);
   const backupStatus: BackupStatus | null = rawBackupStatus
     ? {
@@ -582,6 +601,78 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         has_more: mappedDecisionSlice.has_more,
       }
     : null;
+  type DiscoverSourceNotice = {
+    reason: "paused" | "missing";
+    source_id: number;
+    label: string | null;
+  };
+  let discoverSourceSlice: {
+    source_id: number;
+    items: typeof books;
+    has_more: boolean;
+    recommendation_run_id: string;
+  } | null = null;
+  let discoverSourceNotice: DiscoverSourceNotice | null = null;
+  if (requestedDiscoverSourceId !== null) {
+    const matchedBuiltIn =
+      builtIn && builtIn.id === requestedDiscoverSourceId ? builtIn : null;
+    const matchedSource = matchedBuiltIn
+      ? null
+      : (overview.sources.find(
+          (source) => !source.is_default && source.id === requestedDiscoverSourceId,
+        ) ?? null);
+    if (matchedBuiltIn) {
+      if (Boolean(matchedBuiltIn.enabled)) {
+        if (rawDiscoverSourceSlice) {
+          const mappedSourceSlice = toRecommendationsPage({
+            data: rawDiscoverSourceSlice.data,
+            headers: rawDiscoverSourceSlice.headers,
+            limit: 24,
+          });
+          discoverSourceSlice = {
+            source_id: requestedDiscoverSourceId,
+            items: mappedSourceSlice.items,
+            has_more: mappedSourceSlice.has_more,
+            recommendation_run_id: mappedSourceSlice.recommendation_run_id,
+          };
+        }
+      } else {
+        discoverSourceNotice = {
+          reason: "paused",
+          source_id: requestedDiscoverSourceId,
+          label: matchedBuiltIn.name?.trim() || "Bookward demo books",
+        };
+      }
+    } else if (matchedSource) {
+      if (Boolean(matchedSource.enabled)) {
+        if (rawDiscoverSourceSlice) {
+          const mappedSourceSlice = toRecommendationsPage({
+            data: rawDiscoverSourceSlice.data,
+            headers: rawDiscoverSourceSlice.headers,
+            limit: 24,
+          });
+          discoverSourceSlice = {
+            source_id: requestedDiscoverSourceId,
+            items: mappedSourceSlice.items,
+            has_more: mappedSourceSlice.has_more,
+            recommendation_run_id: mappedSourceSlice.recommendation_run_id,
+          };
+        }
+      } else {
+        discoverSourceNotice = {
+          reason: "paused",
+          source_id: requestedDiscoverSourceId,
+          label: matchedSource.name?.trim() || null,
+        };
+      }
+    } else {
+      discoverSourceNotice = {
+        reason: "missing",
+        source_id: requestedDiscoverSourceId,
+        label: null,
+      };
+    }
+  }
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
   let digestReviewIds: number[] = [];
   let digestReviewBooks: typeof books = [];
@@ -645,6 +736,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     decisions_has_more: mappedOverview.decisions_has_more,
     decision_genres: mappedOverview.decision_genres,
     decision_slice: decisionSlice,
+    discover_source_slice: discoverSourceSlice,
+    discover_source_notice: discoverSourceNotice,
     history: mappedOverview.history,
     readCount: mappedOverview.readCount,
     shortlistCount: mappedOverview.shortlistCount,

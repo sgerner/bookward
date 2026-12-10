@@ -500,11 +500,28 @@
   const activeRunId = $derived(
     activeRunIdOverride ?? (data.recommendation_run_id ?? ""),
   );
+  type DiscoverSourceNotice = {
+    reason: "paused" | "missing";
+    source_id: number;
+    label: string | null;
+  };
+  const initialDiscoverSourceId = initialUrlState.discoverSourceId;
+  const initialHydratedDiscoverSourceSlice = untrack(() =>
+    initialDiscoverSourceId !== null &&
+    data.discover_source_slice?.source_id === initialDiscoverSourceId
+      ? data.discover_source_slice
+      : null,
+  );
+  let discoverSourceNotice = $state<DiscoverSourceNotice | null>(
+    untrack(() => data.discover_source_notice ?? null),
+  );
   let discoverSessionInitializedOverride = $state(
     untrack(
       () =>
         Boolean(data.recommendation_run_id) ||
         (initialHydrated.discover &&
+          !initialHydratedDiscoverSourceSlice &&
+          !data.discover_source_notice &&
           !initialSplitBooks.discoverBooks.some(
             (book) => book.status === "recommended",
           ) &&
@@ -532,13 +549,24 @@
   let discoverSeedRunId = $state(
     untrack(() => (data.recommendation_run_id ?? "").trim()),
   );
-  let filteredDiscoverBooks = $state<PageBook[]>([]);
-  let filteredDiscoverOffset = $state(0);
-  let filteredDiscoverHasMore = $state(false);
-  let filteredDiscoverLoadedKey = $state("");
-  let filteredDiscoverCommitted = $state(false);
+  let filteredDiscoverBooks = $state<PageBook[]>(
+    initialHydratedDiscoverSourceSlice ? initialHydratedDiscoverSourceSlice.items : [],
+  );
+  let filteredDiscoverOffset = $state(
+    initialHydratedDiscoverSourceSlice ? initialHydratedDiscoverSourceSlice.items.length : 0,
+  );
+  let filteredDiscoverHasMore = $state(
+    Boolean(initialHydratedDiscoverSourceSlice?.has_more),
+  );
+  let filteredDiscoverLoadedKey = $state(
+    initialHydratedDiscoverSourceSlice
+      ? `\u0000\u0000${initialHydratedDiscoverSourceSlice.source_id}`
+      : "",
+  );
+  let filteredDiscoverCommitted = $state(Boolean(initialHydratedDiscoverSourceSlice));
   let filteredDiscoverPending = $state(false);
   let discoverFilterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let previousDiscoverFilterSourceId: number | null = initialDiscoverSourceId;
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   const initialDecisionApiStatus =
@@ -609,6 +637,12 @@
   );
   let previousDataDecisionSlice: (typeof data.decision_slice) | null = untrack(
     () => data.decision_slice ?? null,
+  );
+  let previousDataDiscoverSourceSlice: (typeof data.discover_source_slice) | null = untrack(
+    () => data.discover_source_slice ?? null,
+  );
+  let previousDataDiscoverSourceNotice: (typeof data.discover_source_notice) | null = untrack(
+    () => data.discover_source_notice ?? null,
   );
   let previousDataDigestBooks: PageBook[] | undefined = untrack(
     () => resolveServerDigestBooks(data),
@@ -1130,6 +1164,12 @@
       }
       return items;
     }
+    const loadedSourcePart = filteredDiscoverLoadedKey.split("\u0000")[2] ?? "";
+    const activeSourcePart =
+      effectiveDiscoverSourceId !== null ? String(effectiveDiscoverSourceId) : "";
+    if (loadedSourcePart !== activeSourcePart) {
+      return [];
+    }
     if (filteredDiscoverLoadedKey !== "" || filteredDiscoverCommitted) {
       return filteredDiscoverBooks
         .map(withStatusOverride)
@@ -1488,6 +1528,28 @@
       discoverRunRetryMode = "none";
     }
     discoverVisibleCount = DISCOVER_PAGE_SIZE;
+  }
+
+  function clearFiltersForView(view: FilterableView) {
+    if (view === "saved") {
+      savedSearch = "";
+      savedGenre = "";
+      return;
+    }
+    if (view === "decisions") {
+      decisionsSearch = "";
+      decisionsGenre = "";
+      if (decisionFilter !== "read") {
+        decisionsLoadError = "";
+      }
+      return;
+    }
+    discoverSearch = "";
+    discoverGenre = "";
+    discoverLoadError = "";
+    if (discoverSourceId !== null) {
+      selectDiscoverSource(null);
+    }
   }
 
   function collectCommittedShortlistIds() {
@@ -2248,6 +2310,7 @@
       nextSourceId > 0
         ? nextSourceId
         : null;
+    discoverSourceNotice = null;
     recommendationsImmediate = activeView === "discover";
     urlNavigation.selectDiscoverSource(normalized);
     ensureDiscoverRunLoaded();
@@ -5810,6 +5873,9 @@
     previousDataDecisions = data.decisions;
     previousDataDecisionsHasMore = Boolean(data.decisions_has_more);
     previousDataDecisionSlice = data.decision_slice ?? null;
+    previousDataDiscoverSourceSlice = data.discover_source_slice ?? null;
+    previousDataDiscoverSourceNotice = data.discover_source_notice ?? null;
+    discoverSourceNotice = data.discover_source_notice ?? null;
     workspaceDiscoverBooks = nextHydrated.discover ? split.discoverBooks : [];
     workspaceShortlistBooks = nextHydrated.saved ? split.shortlistBooks : [];
     workspaceDecisions = nextHydrated.decisions ? data.decisions : [];
@@ -5853,6 +5919,7 @@
     if (
       activeView === "discover" &&
       !digestVisible &&
+      !hasActiveDiscoverFilter &&
       hydratedSlices.discover &&
       !activeRunId &&
       !discoverSessionInitialized &&
@@ -5954,6 +6021,8 @@
     const nextDecisionsHasMore = Boolean(data.decisions_has_more);
     const nextRecommendationRunId = (data.recommendation_run_id ?? "").trim();
     const nextDecisionSlice = data.decision_slice ?? null;
+    const nextDiscoverSourceSlice = data.discover_source_slice ?? null;
+    const nextDiscoverSourceNotice = data.discover_source_notice ?? null;
     if (
       previousServerData === nextData &&
       previousDataBooks === nextBooks &&
@@ -5962,7 +6031,9 @@
       previousDataDecisions === nextDecisions &&
       previousDataDecisionsHasMore === nextDecisionsHasMore &&
       previousDataRecommendationRunId === nextRecommendationRunId &&
-      previousDataDecisionSlice === nextDecisionSlice
+      previousDataDecisionSlice === nextDecisionSlice &&
+      previousDataDiscoverSourceSlice === nextDiscoverSourceSlice &&
+      previousDataDiscoverSourceNotice === nextDiscoverSourceNotice
     ) {
       return;
     }
@@ -5972,6 +6043,10 @@
     const prevDecisions = untrack(() => additionalDecisionBooks);
     const prevDecisionsOverride = untrack(() => decisionsHasMoreOverride);
     const sliceChanged = previousDataDecisionSlice !== nextDecisionSlice;
+    const discoverSourceSliceChanged =
+      previousDataDiscoverSourceSlice !== nextDiscoverSourceSlice;
+    const discoverSourceNoticeChanged =
+      previousDataDiscoverSourceNotice !== nextDiscoverSourceNotice;
     const reloadSeq = activeReloadSeq;
     activeReloadSeq = null;
     previousServerData = nextData;
@@ -5982,6 +6057,11 @@
     previousDataDecisionsHasMore = nextDecisionsHasMore;
     previousDataRecommendationRunId = nextRecommendationRunId;
     previousDataDecisionSlice = nextDecisionSlice;
+    previousDataDiscoverSourceSlice = nextDiscoverSourceSlice;
+    previousDataDiscoverSourceNotice = nextDiscoverSourceNotice;
+    if (discoverSourceNoticeChanged) {
+      discoverSourceNotice = nextDiscoverSourceNotice;
+    }
 
     const nextHydrated = normalizeHydratedSlices(data.hydrated);
     const split = splitOverviewBooks(nextBooks);
@@ -6060,7 +6140,25 @@
         ).length;
         unfilteredDiscoverHasMore = nextRecommendationsHasMore;
       }
-      filteredDiscoverLoadedKey = "";
+      const discoverSliceKey = nextDiscoverSourceSlice
+        ? `\u0000\u0000${nextDiscoverSourceSlice.source_id}`
+        : "";
+      const currentDiscoverFilterKey = untrack(() => activeDiscoverFilterKey);
+      const currentFilteredOffset = untrack(() => filteredDiscoverOffset);
+      if (
+        nextDiscoverSourceSlice &&
+        currentDiscoverFilterKey === discoverSliceKey &&
+        (discoverSourceSliceChanged || currentFilteredOffset <= 24)
+      ) {
+        filteredDiscoverBooks = nextDiscoverSourceSlice.items;
+        filteredDiscoverOffset = nextDiscoverSourceSlice.items.length;
+        filteredDiscoverHasMore = Boolean(nextDiscoverSourceSlice.has_more);
+        filteredDiscoverLoadedKey = discoverSliceKey;
+        filteredDiscoverCommitted = true;
+        filteredDiscoverPending = false;
+      } else {
+        filteredDiscoverLoadedKey = "";
+      }
     } else {
       untrack(() => discoverSession.notifyFreshServerRun());
       activeRunIdOverride = null;
@@ -6271,6 +6369,7 @@
       filteredDiscoverHasMore = false;
       filteredDiscoverLoadedKey = "";
       filteredDiscoverCommitted = false;
+      previousDiscoverFilterSourceId = selectedSourceId;
       if (!inDiscover && untrack(() => discoverRunRetryMode) === "pagination") {
         discoverLoading = false;
         discoverLoadError = "";
@@ -6299,7 +6398,6 @@
       }
       return;
     }
-    if (loadedKey === key) return;
     if (
       !hydratedSlices.discover ||
       discoverRunRetryMode === "initial" ||
@@ -6312,9 +6410,26 @@
       filteredDiscoverPending = true;
       return;
     }
+    const sourceChanged = previousDiscoverFilterSourceId !== selectedSourceId;
+    previousDiscoverFilterSourceId = selectedSourceId;
+    if (loadedKey === key) return;
     if (discoverSession.getInFlightFilterKey() === key) return;
     filteredDiscoverPending = true;
     discoverLoadError = "";
+    const delay =
+      sourceChanged ||
+      (loadedKey === "" && !searchQuery && !selectedGenre && selectedSourceId !== null)
+        ? 0
+        : FILTER_DEBOUNCE_MS;
+    if (delay === 0) {
+      void fetchInitialFilteredDiscover(
+        key,
+        searchQuery,
+        selectedGenre,
+        selectedSourceId,
+      );
+      return;
+    }
     discoverFilterDebounceTimer = setTimeout(() => {
       discoverFilterDebounceTimer = null;
       void fetchInitialFilteredDiscover(
@@ -6323,7 +6438,7 @@
         selectedGenre,
         selectedSourceId,
       );
-    }, FILTER_DEBOUNCE_MS);
+    }, delay);
     return () => {
       if (discoverFilterDebounceTimer) {
         clearTimeout(discoverFilterDebounceTimer);
@@ -6400,7 +6515,39 @@
   $effect(() => {
     const selectedId = discoverSourceId;
     if (selectedId === null) return;
-    if (discoverSources.some((source) => source.id === selectedId)) return;
+    if (discoverSources.some((source) => source.id === selectedId)) {
+      if (untrack(() => discoverSourceNotice !== null)) {
+        discoverSourceNotice = null;
+      }
+      return;
+    }
+    const matchedWorkspaceSource = workspaceSources.find(
+      (source) => source.id === selectedId,
+    );
+    const defaultId = workspaceProfile.default_source_id ?? null;
+    if (matchedWorkspaceSource && !sourceEnabled(matchedWorkspaceSource)) {
+      discoverSourceNotice = {
+        reason: "paused",
+        source_id: selectedId,
+        label: matchedWorkspaceSource.label,
+      };
+    } else if (
+      typeof defaultId === "number" &&
+      defaultId === selectedId &&
+      !defaultSourceEnabled
+    ) {
+      discoverSourceNotice = {
+        reason: "paused",
+        source_id: selectedId,
+        label: "Bookward demo books",
+      };
+    } else {
+      discoverSourceNotice = {
+        reason: "missing",
+        source_id: selectedId,
+        label: null,
+      };
+    }
     discoverSourceId = null;
     if (typeof window !== "undefined" && activeView === "discover") {
       const currentLocation = new URL(window.location.href);
@@ -6705,7 +6852,11 @@
     }
     const viewSearch = searchForView(view);
     const viewGenre = genreForView(view);
-    const viewHasFilter = Boolean(viewSearch.trim() || viewGenre.trim());
+    const viewHasFilter = Boolean(
+      viewSearch.trim() ||
+        viewGenre.trim() ||
+        (view === "discover" && effectiveDiscoverSourceId !== null),
+    );
     const viewSliceHydrated =
       view === "discover"
         ? digestRequested || hydratedSlices.discover
@@ -6757,7 +6908,9 @@
         hasActiveDiscoverFilter &&
         (filteredDiscoverPending ||
           (discoverLoading &&
-            filteredDiscoverLoadedKey !== activeDiscoverFilterKey))) ||
+            filteredDiscoverLoadedKey !== activeDiscoverFilterKey) ||
+          (filteredDiscoverLoadedKey !== activeDiscoverFilterKey &&
+            !discoverLoadError))) ||
         (view === "decisions" &&
           isQueriedDecisionMode &&
           (queriedDecisionPending ||
@@ -7159,7 +7312,9 @@
             hasActiveDiscoverFilter &&
             (filteredDiscoverPending ||
               (discoverLoading &&
-                filteredDiscoverLoadedKey !== activeDiscoverFilterKey))) ||
+                filteredDiscoverLoadedKey !== activeDiscoverFilterKey) ||
+              (filteredDiscoverLoadedKey !== activeDiscoverFilterKey &&
+                !discoverLoadError))) ||
             (view === "decisions" &&
               isQueriedDecisionMode &&
               (queriedDecisionPending ||
@@ -7255,6 +7410,46 @@
               {/if}
           </div>
         </section>
+        {#if view === "discover" && !digestVisible && discoverSourceNotice}
+          <InlineAlert
+            tone="warning"
+            class="mb-6 flex flex-wrap items-center justify-between gap-3"
+          >
+            <p class="min-w-0 flex-1 leading-6">
+              {#if discoverSourceNotice.reason === "paused"}
+                <strong>{discoverSourceNotice.label || "That source"}</strong> is currently paused, so Bookward is showing books from all active sources instead.
+              {:else}
+                That source is no longer available, so Bookward is showing books from all active sources instead.
+              {/if}
+            </p>
+            <div class="flex shrink-0 flex-wrap items-center gap-2">
+              {#if discoverSourceNotice.reason === "paused"}
+                <button
+                  type="button"
+                  data-source-notice-manage
+                  class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                  onclick={() => {
+                    discoverSourceNotice = null;
+                    go("sources");
+                  }}
+                >
+                  <Compass size={14} aria-hidden="true" /> Manage sources
+                </button>
+              {/if}
+              <button
+                type="button"
+                data-source-notice-dismiss
+                class="btn btn-icon btn-sm min-h-9 min-w-9 preset-tonal-surface"
+                aria-label="Dismiss source notice"
+                onclick={() => {
+                  discoverSourceNotice = null;
+                }}
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
+            </div>
+          </InlineAlert>
+        {/if}
         {#if view === "discover" && !digestVisible && activeDiscoverSource}
           <div
             data-active-source-strip
@@ -7700,6 +7895,28 @@
                   <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : viewHasFilter ? (view === "discover" && activeDiscoverSource ? "Change the search, genre, or source filter to see more books." : "Change the search or genre filter to see more books.") : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" ? "Books you pass on or set aside for later will appear here." : digestPeriodRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
                 </div>
                 {#if view === "saved" && shortlistTotalCount === 0}<button in:fly={{ y: 8, duration: motionDuration(220) }} type="button" class="btn btn-reflow preset-filled-primary-500" onclick={() => go("discover")}>Browse recommendations <ArrowRight size={16} /></button>{/if}
+                {#if viewHasFilter && !(view === "saved" && shortlistTotalCount === 0)}
+                  <div class="flex min-w-0 max-w-full flex-wrap items-center justify-center gap-3">
+                    <button
+                      type="button"
+                      data-clear-filters
+                      class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                      onclick={() => clearFiltersForView(view)}
+                    >
+                      Clear filters
+                    </button>
+                    {#if view === "discover" && !digestVisible && activeDiscoverSource && (Boolean(viewSearch.trim()) || Boolean(viewGenre.trim()))}
+                      <button
+                        type="button"
+                        data-show-all-sources
+                        class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface"
+                        onclick={() => selectDiscoverSource(null)}
+                      >
+                        Show all sources
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
                 {#if view === "discover" && !viewHasFilter && !digestVisible && !effectiveDiscoverHasMore && !discoverLoadError}
                   {#if !hasPriorDiscoverActivity}
                     <div class="flex min-w-0 max-w-full flex-wrap items-center justify-center gap-3">

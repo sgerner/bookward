@@ -990,6 +990,53 @@ describe("batched reading-history score buffering and sorting", () => {
     expect(currentUrl.pathname + currentUrl.search).toBe("/");
     expect(state.discoverSourceId).toBeNull();
   });
+
+  it("resets stale Discover filters only when selectDiscoverSource navigates from another view", () => {
+    let currentUrl = new URL("http://bookward.test/?view=sources");
+    let state: UrlViewState = readUrlViewState(currentUrl);
+    let discoverSearch = "orbital";
+    let discoverGenre = "Space Opera";
+    let resetCalls = 0;
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => currentUrl,
+      pushUrl: (nextUrl) => {
+        currentUrl = nextUrl;
+      },
+      onResetDiscoverFilters: () => {
+        resetCalls += 1;
+        discoverSearch = "";
+        discoverGenre = "";
+        state = { ...state, discoverSourceId: null };
+      },
+    });
+
+    // Navigating from Sources into Discover clears stale search/genre while keeping the chosen source.
+    controller.selectDiscoverSource(14);
+    expect(resetCalls).toBe(1);
+    expect(discoverSearch).toBe("");
+    expect(discoverGenre).toBe("");
+    expect(state).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: 14,
+    });
+
+    // Changing Source while already on Discover preserves active search and genre filters.
+    discoverSearch = "cosmos";
+    discoverGenre = "Science Fiction";
+    controller.selectDiscoverSource(22);
+    expect(resetCalls).toBe(1);
+    expect(discoverSearch).toBe("cosmos");
+    expect(discoverGenre).toBe("Science Fiction");
+    expect(state.discoverSourceId).toBe(22);
+  });
 });
 
 describe("action state deltas across initial, paginated, and filtered slices", () => {

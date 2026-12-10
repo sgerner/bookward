@@ -256,6 +256,8 @@ export function readSourceId(value: string | null): number | null {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
+export const readDiscoverSourceId = readSourceId;
+
 export function readUrlViewState(
   url: UrlLike,
   digestReviewRequested = false,
@@ -495,6 +497,9 @@ export function createUrlNavigationController(
         viewChanged,
         source: "navigate",
       });
+      if (viewChanged) {
+        options.onResetDiscoverFilters?.();
+      }
       options.setState({
         view: "discover",
         decisionFilter: "all",
