@@ -264,8 +264,8 @@ from .learning import (
     _impression_precedes,
     _impression_sort_key,
     _latest_preceding_impression,
-    _latest_preceding_impression_before_cutoff,
     _normalized_read_rating,
+    _prefetch_preceding_impressions,
     _read_label,
     _read_time,
     _run_impression,
@@ -7383,12 +7383,12 @@ def reading_history():
                 if ev_tz:
                     read_timezone_by_read_id[linked_read_id] = ev_tz
 
-        preceding_impression_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
-        items = []
+        eligible_candidate_ids: set[int] = set()
+        read_cutoffs: list[tuple[dict[str, Any], tuple[dict[str, Any], ...], int | None]] = []
         for raw in raw_reads:
             read_id = int(raw["id"])
             matched_candidates = matches_by_read_id.get(read_id, ())
-            best_score: float | None = None
+            cutoff_us: int | None = None
             if matched_candidates and read_id not in historical_triage_read_ids:
                 read_time, day_precision = _read_time(raw.get("read_at"))
                 source = str(raw.get("source") or "").strip().casefold()
@@ -7400,29 +7400,32 @@ def reading_history():
                         day_precision,
                         read_timezone=read_timezone_by_read_id.get(read_id),
                     )
-                    best_exposure_key: tuple[datetime, int] | None = None
                     for candidate in matched_candidates:
-                        candidate_id = int(candidate["id"])
-                        cache_key = (candidate_id, cutoff_us)
-                        if cache_key not in preceding_impression_cache:
-                            found = _latest_preceding_impression_before_cutoff(
-                                connection,
-                                candidate_id,
-                                cutoff_us,
-                            )
-                            preceding_impression_cache[cache_key] = (
-                                dict(found) if found is not None else None
-                            )
-                        impression = preceding_impression_cache[cache_key]
-                        if impression is None or impression.get("score") is None:
-                            continue
-                        exposure_key = _impression_sort_key(impression)
-                        if (
-                            best_exposure_key is None
-                            or exposure_key > best_exposure_key
-                        ):
-                            best_exposure_key = exposure_key
-                            best_score = float(impression["score"])
+                        eligible_candidate_ids.add(int(candidate["id"]))
+            read_cutoffs.append((raw, matched_candidates, cutoff_us))
+
+        impression_lookup = _prefetch_preceding_impressions(
+            connection, eligible_candidate_ids
+        )
+        items = []
+        for raw, matched_candidates, cutoff_us in read_cutoffs:
+            best_score: float | None = None
+            if cutoff_us is not None:
+                best_exposure_key: tuple[int, datetime, int] | None = None
+                for candidate in matched_candidates:
+                    impression = impression_lookup.latest_before(
+                        int(candidate["id"]),
+                        cutoff_us,
+                    )
+                    if impression is None or impression["score"] is None:
+                        continue
+                    exposure_key = _impression_sort_key(impression)
+                    if (
+                        best_exposure_key is None
+                        or exposure_key > best_exposure_key
+                    ):
+                        best_exposure_key = exposure_key
+                        best_score = float(impression["score"])
             items.append(
                 {
                     "id": raw["id"],

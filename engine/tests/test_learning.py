@@ -2286,10 +2286,11 @@ def test_read_attribution_preserves_exposed_dune_with_duplicate_and_credits_late
 
     monkeypatch.setattr(learning_mod, "transaction", traced_transaction)
 
-    # Impressions are fetched via bounded LIMIT 1 indexed lookups, exact-identity 'Dune'
-    # beats subtitle variants while remaining unaffected by unexposed 'Dune (Unabridged)',
-    # equal-tier subtitle variants ('Piranesi') tie-break by latest prior exposure,
-    # and 'The Dark Tower: The Gunslinger' does not falsely attribute to 'The Drawing of the Three'.
+    # Impressions are fetched via chunked batch prefetch for normal-volume candidates,
+    # exact-identity 'Dune' beats subtitle variants while remaining unaffected by unexposed
+    # 'Dune (Unabridged)', equal-tier subtitle variants ('Piranesi') tie-break by latest
+    # prior exposure, and 'The Dark Tower: The Gunslinger' does not falsely attribute to
+    # 'The Drawing of the Three'.
     first = attribute_read_outcomes()
     assert first["outcomes_created"] == 2
     assert first["reads_attributed"] == 2
@@ -2303,9 +2304,8 @@ def test_read_attribution_preserves_exposed_dune_with_duplicate_and_credits_late
         for stmt in sql_statements
         if "FROM recommendation_impressions WHERE candidate_id=" in stmt
     ]
-    assert batch_impression_queries == []
-    assert len(per_candidate_queries) == 6
-    assert all("LIMIT 1" in stmt for stmt in per_candidate_queries)
+    assert len(batch_impression_queries) == 1
+    assert per_candidate_queries == []
 
     dune_event = row(
         "SELECT id,run_id,candidate_id,value FROM recommendation_events WHERE event_key=?",
@@ -7208,3 +7208,274 @@ def test_decision_v4_and_v3_archive_replay_and_scoring_v4_invariance(database):
     ]
     v3_record = {**v4_evidence, "decision": v3_decision}
     assert verify_decision_evidence_replay(v3_record)["matches_archived"] is True
+
+
+def test_prefetch_preceding_impressions_matches_single_lookup_across_edge_cases(
+    database,
+):
+    from datetime import UTC, datetime
+    import afterword_engine.learning as learning_mod
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        cid_edge = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Prefetch Edge','Author Edge',90,'recommended',?,'prefetch-edge')",
+            (source_id,),
+        ).lastrowid
+        cid_non_discover = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Prefetch NonDiscover','Author ND',88,'recommended',?,'prefetch-nd')",
+            (source_id,),
+        ).lastrowid
+        cid_empty = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Prefetch Empty','Author Empty',85,'recommended',?,'prefetch-empty')",
+            (source_id,),
+        ).lastrowid
+        cid_heavy = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Prefetch Heavy','Author Heavy',91,'recommended',?,'prefetch-heavy')",
+            (source_id,),
+        ).lastrowid
+
+        for run_id, meta in (
+            ("pf-run-1", json.dumps({"status": "recommended"})),
+            ("pf-run-2", json.dumps({"status": "recommended"})),
+            ("pf-run-3", json.dumps({"status": "recommended"})),
+            ("pf-run-4", json.dumps({"status": "recommended"})),
+            ("pf-run-5", json.dumps({"status": "recommended"})),
+            ("pf-run-6", json.dumps({"status": "recommended"})),
+            ("pf-run-saved", json.dumps({"status": "saved"})),
+            ("pf-run-heavy-1", json.dumps({"status": "recommended"})),
+            ("pf-run-heavy-2", json.dumps({"status": "recommended"})),
+            ("pf-run-heavy-3", json.dumps({"status": "recommended"})),
+        ):
+            con.execute(
+                "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,metadata,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (run_id, "ranked_diverse_slate", "1", 1, meta, "2026-01-01T00:00:00Z"),
+            )
+
+        # cid_edge impressions covering:
+        # 1. Early baseline impression with blank visible_at
+        # 2. Straddling visible_at (presented < cutoff <= visible_at)
+        # 3. Same presented_at & same effective_us tie-break (higher id wins)
+        # 4. Malformed visible_at (falls back to presented_at)
+        # 5. Clock-skewed visible_at < cutoff while presented_at >= cutoff (must be excluded)
+        # 6. Non-discover run (status='saved', must be excluded)
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("pf-run-1", cid_edge, 1, 71.0, 1.0, "2026-03-10T02:00:00Z", "   "),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("pf-run-2", cid_edge, 1, 72.0, 1.0, "2026-03-10T04:00:00Z", "2026-03-10T10:00:00Z"),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("pf-run-3", cid_edge, 1, 73.0, 1.0, "2026-03-10T04:00:00Z", "2026-03-10T10:00:00Z"),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("pf-run-4", cid_edge, 1, 74.0, 1.0, "2026-03-10T06:30:00Z", "not-a-timestamp"),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("pf-run-5", cid_edge, 1, 75.0, 1.0, "2026-03-10T08:00:00Z", "2026-03-10T01:00:00Z"),
+        )
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("pf-run-saved", cid_edge, 1, 99.0, 1.0, "2026-03-10T05:00:00Z", "2026-03-10T23:00:00Z"),
+        )
+
+        # cid_non_discover has only a non-discover impression
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("pf-run-saved", cid_non_discover, 1, 88.0, 1.0, "2026-03-09T12:00:00Z", None),
+        )
+
+        # cid_heavy has 3 impressions so max_rows_per_candidate=2 forces fallback
+        for idx, ts in enumerate(
+            ("2026-03-08T10:00:00Z", "2026-03-09T10:00:00Z", "2026-03-10T10:00:00Z"),
+            start=1,
+        ):
+            con.execute(
+                "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (f"pf-run-heavy-{idx}", cid_heavy, 1, 80.0 + idx, 1.0, ts, None),
+            )
+
+        day_dt = datetime(2026, 3, 10, tzinfo=UTC)
+        cutoffs = [
+            learning_mod._impression_cutoff_us(day_dt, True, read_timezone="Asia/Tokyo"),
+            learning_mod._impression_cutoff_us(day_dt, True, read_timezone=None),
+            learning_mod._impression_cutoff_us(day_dt, True, read_timezone="America/Los_Angeles"),
+            learning_mod._impression_cutoff_us(datetime(2026, 3, 10, 2, 0, 0, tzinfo=UTC), False),
+            learning_mod._impression_cutoff_us(datetime(2026, 3, 10, 3, 0, 0, tzinfo=UTC), False),
+            learning_mod._impression_cutoff_us(datetime(2026, 3, 10, 4, 0, 0, tzinfo=UTC), False),
+            learning_mod._impression_cutoff_us(datetime(2026, 3, 10, 5, 0, 0, tzinfo=UTC), False),
+            learning_mod._impression_cutoff_us(datetime(2026, 3, 10, 7, 0, 0, tzinfo=UTC), False),
+            learning_mod._impression_cutoff_us(datetime(2026, 3, 10, 8, 0, 0, tzinfo=UTC), False),
+            learning_mod._impression_cutoff_us(datetime(2026, 3, 10, 12, 0, 0, tzinfo=UTC), False),
+        ]
+
+        # Test both full prefetch and heavy-hitter fallback (max_rows_per_candidate=2)
+        full_lookup = learning_mod._prefetch_preceding_impressions(
+            con, [cid_edge, cid_non_discover, cid_empty, cid_heavy]
+        )
+        capped_lookup = learning_mod._prefetch_preceding_impressions(
+            con,
+            [cid_edge, cid_non_discover, cid_empty, cid_heavy],
+            max_rows_per_candidate=2,
+        )
+
+        # Verify zero SQL queries for prefetched / empty / non-discover candidates
+        traced_prefetch_lookups: list[str] = []
+        con.set_trace_callback(traced_prefetch_lookups.append)
+        try:
+            for cid in (cid_edge, cid_non_discover, cid_empty, cid_heavy):
+                for cutoff_us in cutoffs:
+                    full_lookup.latest_before(cid, cutoff_us)
+        finally:
+            con.set_trace_callback(None)
+        assert traced_prefetch_lookups == []
+
+        # Verify exact parity with _latest_preceding_impression_before_cutoff
+        compare_cols = ("id", "run_id", "rank", "score", "propensity", "presented_at", "visible_at", "is_discover")
+        for cid in (cid_edge, cid_non_discover, cid_empty, cid_heavy):
+            for cutoff_us in cutoffs:
+                expected = learning_mod._latest_preceding_impression_before_cutoff(
+                    con, cid, cutoff_us
+                )
+                actual_full = full_lookup.latest_before(cid, cutoff_us)
+                actual_capped = capped_lookup.latest_before(cid, cutoff_us)
+                if expected is None:
+                    assert actual_full is None
+                    assert actual_capped is None
+                else:
+                    expected_tuple = tuple(expected[col] for col in compare_cols)
+                    assert actual_full is not None
+                    assert actual_capped is not None
+                    assert tuple(actual_full[col] for col in compare_cols) == expected_tuple
+                    assert tuple(actual_capped[col] for col in compare_cols) == expected_tuple
+
+
+def test_attribute_read_outcomes_batch_prefetch_scales_in_o_chunks(
+    database, monkeypatch
+):
+    from contextlib import contextmanager
+    import afterword_engine.learning as learning_mod
+
+    total_reads = 1_100
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM recommendation_events")
+        con.execute("DELETE FROM recommendation_outcomes")
+        con.execute("DELETE FROM recommendation_impressions")
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,metadata,created_at) "
+            "VALUES('scale-attr-run','ranked_diverse_slate','1',?,?,?)",
+            (total_reads, json.dumps({"status": "recommended"}), "2026-01-01T00:00:00Z"),
+        )
+        con.execute(
+            """
+            WITH RECURSIVE seq(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM seq WHERE n < ?1
+            )
+            INSERT INTO candidates(title,author,score,status,source_id,normalized_key)
+            SELECT
+                printf('Batch Attr Book %04d', n),
+                printf('Batch Author %04d', n),
+                85.0,
+                'recommended',
+                ?2,
+                printf('batch-attr-book-%04d', n)
+            FROM seq
+            """,
+            (total_reads, source_id),
+        )
+        con.execute(
+            """
+            INSERT INTO recommendation_impressions(
+                run_id,candidate_id,rank,score,propensity,presented_at,visible_at
+            )
+            SELECT
+                'scale-attr-run',
+                id,
+                1,
+                85.0,
+                1.0,
+                '2026-02-01T10:00:00Z',
+                '2026-02-01T10:01:00Z'
+            FROM candidates
+            WHERE normalized_key LIKE 'batch-attr-book-%'
+            """
+        )
+        con.execute(
+            """
+            WITH RECURSIVE seq(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM seq WHERE n < ?1
+            )
+            INSERT INTO reads(title,author,rating,read_at,source)
+            SELECT
+                printf('Batch Attr Book %04d', n),
+                printf('Batch Author %04d', n),
+                4.5,
+                '2026-03-01',
+                'goodreads_csv'
+            FROM seq
+            """,
+            (total_reads,),
+        )
+
+    sql_statements: list[str] = []
+    real_transaction = learning_mod.transaction
+
+    @contextmanager
+    def traced_transaction():
+        with real_transaction() as con:
+            con.set_trace_callback(sql_statements.append)
+            try:
+                yield con
+            finally:
+                con.set_trace_callback(None)
+
+    monkeypatch.setattr(learning_mod, "transaction", traced_transaction)
+
+    summary = attribute_read_outcomes()
+    assert summary["reads_scanned"] == total_reads
+    assert summary["reads_attributed"] == total_reads
+    assert summary["outcomes_created"] == total_reads
+
+    preceding_impression_queries = [
+        stmt
+        for stmt in sql_statements
+        if "FROM recommendation_impressions" in stmt
+        and "WHERE run_id=" not in stmt
+    ]
+    per_candidate_queries = [
+        stmt
+        for stmt in preceding_impression_queries
+        if "WHERE candidate_id=" in stmt or "WHERE candidate_id =" in stmt
+    ]
+    assert per_candidate_queries == []
+    # 1,100 reads span 3 500-read batches => 3 count queries + 3 batch fetch queries = 6 statements.
+    assert len(preceding_impression_queries) == 6
+

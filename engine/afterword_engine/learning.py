@@ -16,6 +16,7 @@ import re
 import sqlite3
 import threading
 import uuid
+from bisect import bisect_left
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
@@ -1014,6 +1015,145 @@ def _latest_preceding_impression_before_cutoff(
     ).fetchone()
 
 
+_PREFETCH_IMPRESSION_CHUNK_SIZE = 500
+_PREFETCH_IMPRESSION_MAX_ROWS_PER_CANDIDATE = 256
+_PREFETCH_IMPRESSION_MAX_TOTAL_ROWS = 10_000
+
+
+class _PrecedingImpressionLookup:
+    """Batch-prefetched preceding discover-impression lookup with O(log k) bisect."""
+
+    __slots__ = (
+        "_con",
+        "_by_candidate",
+        "_empty_candidates",
+        "_fallback_cache",
+    )
+
+    def __init__(
+        self,
+        con,
+        by_candidate: dict[int, tuple[list[int], list[sqlite3.Row]]],
+        empty_candidates: set[int],
+    ) -> None:
+        self._con = con
+        self._by_candidate = by_candidate
+        self._empty_candidates = empty_candidates
+        self._fallback_cache: dict[tuple[int, int], sqlite3.Row | None] = {}
+
+    def latest_before(self, candidate_id: int, cutoff_us: int) -> sqlite3.Row | None:
+        cid = int(candidate_id)
+        entry = self._by_candidate.get(cid)
+        if entry is not None:
+            presented_times, prefix_winners = entry
+            idx = bisect_left(presented_times, cutoff_us)
+            if idx == 0:
+                return None
+            return prefix_winners[idx - 1]
+        if cid in self._empty_candidates:
+            return None
+        cache_key = (cid, cutoff_us)
+        if cache_key not in self._fallback_cache:
+            self._fallback_cache[cache_key] = _latest_preceding_impression_before_cutoff(
+                self._con,
+                cid,
+                cutoff_us,
+            )
+        return self._fallback_cache[cache_key]
+
+
+def _prefetch_preceding_impressions(
+    con,
+    candidate_ids: Iterable[int],
+    *,
+    max_rows_per_candidate: int = _PREFETCH_IMPRESSION_MAX_ROWS_PER_CANDIDATE,
+    max_total_rows: int = _PREFETCH_IMPRESSION_MAX_TOTAL_ROWS,
+) -> _PrecedingImpressionLookup:
+    ids = sorted({int(cid) for cid in candidate_ids if int(cid) > 0})
+    by_candidate: dict[int, tuple[list[int], list[sqlite3.Row]]] = {}
+    empty_candidates: set[int] = set()
+    if not ids:
+        return _PrecedingImpressionLookup(con, by_candidate, empty_candidates)
+
+    row_cap_per_candidate = max(0, int(max_rows_per_candidate))
+    row_budget_remaining = max(0, int(max_total_rows))
+
+    for start in range(0, len(ids), _PREFETCH_IMPRESSION_CHUNK_SIZE):
+        chunk = ids[start : start + _PREFETCH_IMPRESSION_CHUNK_SIZE]
+        placeholders = ",".join("?" for _ in chunk)
+        count_rows = con.execute(
+            "SELECT ri.candidate_id, COUNT(*) AS impression_count "
+            "FROM recommendation_impressions ri "
+            f"WHERE ri.candidate_id IN ({placeholders}) "
+            "GROUP BY ri.candidate_id",
+            chunk,
+        ).fetchall()
+        counts_by_candidate = {
+            int(row["candidate_id"]): int(row["impression_count"])
+            for row in count_rows
+        }
+
+        prefetch_ids: list[int] = []
+        for cid in chunk:
+            count = counts_by_candidate.get(cid, 0)
+            if count <= 0:
+                empty_candidates.add(cid)
+                continue
+            if count > row_cap_per_candidate or count > row_budget_remaining:
+                continue
+            prefetch_ids.append(cid)
+            row_budget_remaining -= count
+
+        if not prefetch_ids:
+            continue
+
+        fetch_placeholders = ",".join("?" for _ in prefetch_ids)
+        rows = con.execute(
+            "SELECT candidate_id,id,run_id,rank,score,propensity,presented_at,visible_at,"
+            "1 AS is_discover,"
+            f"{IMPRESSION_PRESENTED_US_SQL} AS presented_us,"
+            f"{IMPRESSION_EFFECTIVE_US_SQL} AS effective_us "
+            "FROM recommendation_impressions "
+            f"WHERE candidate_id IN ({fetch_placeholders}) "
+            f"AND {IMPRESSION_PRESENTED_US_SQL} IS NOT NULL "
+            f"AND {_DISCOVER_IMPRESSION_SQL} = 1",
+            prefetch_ids,
+        ).fetchall()
+
+        grouped: dict[int, list[tuple[int, int, int, sqlite3.Row]]] = defaultdict(list)
+        for row in rows:
+            presented_us = row["presented_us"]
+            effective_us = row["effective_us"]
+            if presented_us is None or effective_us is None:
+                continue
+            cid = int(row["candidate_id"])
+            grouped[cid].append(
+                (int(presented_us), int(effective_us), int(row["id"]), row)
+            )
+
+        for cid in prefetch_ids:
+            entries = grouped.get(cid)
+            if not entries:
+                empty_candidates.add(cid)
+                continue
+            entries.sort(key=lambda item: (item[0], item[1], item[2]))
+            presented_times: list[int] = []
+            prefix_winners: list[sqlite3.Row] = []
+            best_key: tuple[int, int] | None = None
+            best_row: sqlite3.Row | None = None
+            for presented_us, effective_us, row_id, row in entries:
+                rank_key = (effective_us, row_id)
+                if best_key is None or rank_key > best_key:
+                    best_key = rank_key
+                    best_row = row
+                presented_times.append(presented_us)
+                assert best_row is not None
+                prefix_winners.append(best_row)
+            by_candidate[cid] = (presented_times, prefix_winners)
+
+    return _PrecedingImpressionLookup(con, by_candidate, empty_candidates)
+
+
 def _latest_preceding_impression(
     con,
     candidate_id: int,
@@ -1142,19 +1282,42 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
                 for row in raw_batch
                 if (meta := metadata_by_read_id.get(int(row["id"]))) is not None
             ]
-            yield from read_identity_rows_with_current_verified_work_ids(
-                raw_batch, batch_meta
+            projected_batch = list(
+                read_identity_rows_with_current_verified_work_ids(
+                    raw_batch, batch_meta
+                )
             )
+            prepared_batch: list[tuple[dict[str, Any], dict[int, dict[str, Any]]]] = []
+            batch_candidate_ids: set[int] = set()
+            for read in projected_batch:
+                read_id = int(read["id"])
+                matched_by_id: dict[int, dict[str, Any]] = {
+                    int(item["id"]): item for item in candidate_lookup.matching_rows(read)
+                }
+                if matched_by_id:
+                    existing_events = existing_read_events_by_read_id.get(read_id, [])
+                    is_historical_triage = any(
+                        str(ev.get("event_key") or "").startswith("manual-read:")
+                        and _event_marked_historical(ev.get("metadata"))
+                        for ev in existing_events
+                    )
+                    if not is_historical_triage:
+                        read_time, _ = _read_time(read.get("read_at"))
+                        source = str(read.get("source") or "").strip().casefold()
+                        if read_time is None and source not in HISTORICAL_READ_SOURCES:
+                            read_time, _ = _read_time(read.get("created_at"))
+                        if read_time is not None:
+                            batch_candidate_ids.update(matched_by_id)
+                prepared_batch.append((read, matched_by_id))
+            impression_lookup = _prefetch_preceding_impressions(
+                con, batch_candidate_ids
+            )
+            for read, matched_by_id in prepared_batch:
+                yield read, matched_by_id, impression_lookup
 
-    latest_impression_by_candidate_cutoff: dict[
-        tuple[int, int], sqlite3.Row | None
-    ] = {}
-    for read in _iter_projected_reads():
+    for read, matched_by_id, impression_lookup in _iter_projected_reads():
         scanned += 1
         read_id = int(read["id"])
-        matched_by_id: dict[int, dict[str, Any]] = {
-            int(item["id"]): item for item in candidate_lookup.matching_rows(read)
-        }
 
         read_time, day_precision = _read_time(read.get("read_at"))
         source = str(read.get("source") or "").strip().casefold()
@@ -1209,20 +1372,10 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
         exact_identity = book_identity(read["title"], read["author"])
         read_isbn_keys = _isbn_match_keys(read)
         cutoff_us = _impression_cutoff_us(read_time, day_precision)
-        impressions_by_candidate: dict[int, Any] = {}
-        for cand_id in matched_by_id:
-            cache_key = (cand_id, cutoff_us)
-            if cache_key not in latest_impression_by_candidate_cutoff:
-                latest_impression_by_candidate_cutoff[cache_key] = (
-                    _latest_preceding_impression_before_cutoff(
-                        con,
-                        cand_id,
-                        cutoff_us,
-                    )
-                )
-            impressions_by_candidate[cand_id] = (
-                latest_impression_by_candidate_cutoff[cache_key]
-            )
+        impressions_by_candidate: dict[int, Any] = {
+            cand_id: impression_lookup.latest_before(cand_id, cutoff_us)
+            for cand_id in matched_by_id
+        }
 
         def _candidate_rank_key(item: dict[str, Any]):
             cand_id = int(item["id"])

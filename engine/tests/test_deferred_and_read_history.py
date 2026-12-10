@@ -5915,3 +5915,168 @@ def test_delete_reading_history_discover_keeps_active_passed_and_deferred_decisi
     assert hidden_overlap_cid not in discover_ids
     assert read_overlap_cid not in discover_ids
 
+
+def test_reading_history_batch_prefetches_preceding_impressions_with_parity_and_o_chunks_queries(
+    database, monkeypatch
+):
+    from contextlib import contextmanager
+    import afterword_engine.main as main_mod
+    from afterword_engine.database import connect as real_connect
+
+    client = TestClient(app, headers=authenticated_headers())
+
+    total_reads = 1_100
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM recommendation_events")
+        con.execute("DELETE FROM recommendation_outcomes")
+        con.execute("DELETE FROM recommendation_impressions")
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,metadata,created_at) "
+            "VALUES('rh-scale-run','ranked_diverse_slate','1',?,?,?)",
+            (total_reads + 2, json.dumps({"status": "recommended"}), "2026-01-01T00:00:00Z"),
+        )
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count,metadata,created_at) "
+            "VALUES('rh-saved-run','ranked_diverse_slate','1',?,?,?)",
+            (1, json.dumps({"status": "saved"}), "2026-01-01T00:00:00Z"),
+        )
+        con.execute(
+            """
+            WITH RECURSIVE seq(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM seq WHERE n < ?1
+            )
+            INSERT INTO candidates(title,author,score,status,source_id,normalized_key)
+            SELECT
+                printf('RH Batch Book %04d', n),
+                printf('RH Author %04d', n),
+                70.0 + (n % 25),
+                'recommended',
+                ?2,
+                printf('rh-batch-book-%04d', n)
+            FROM seq
+            """,
+            (total_reads, source_id),
+        )
+        con.execute(
+            """
+            INSERT INTO recommendation_impressions(
+                run_id,candidate_id,rank,score,propensity,presented_at,visible_at
+            )
+            SELECT
+                'rh-scale-run',
+                id,
+                1,
+                score,
+                1.0,
+                '2026-02-01T10:00:00Z',
+                '2026-02-01T10:05:00Z'
+            FROM candidates
+            WHERE normalized_key LIKE 'rh-batch-book-%'
+            """
+        )
+        con.execute(
+            """
+            WITH RECURSIVE seq(n) AS (
+                SELECT 1
+                UNION ALL
+                SELECT n + 1 FROM seq WHERE n < ?1
+            )
+            INSERT INTO reads(title,author,rating,read_at,source)
+            SELECT
+                printf('RH Batch Book %04d', n),
+                printf('RH Author %04d', n),
+                4.0,
+                '2026-03-01',
+                'goodreads_csv'
+            FROM seq
+            """,
+            (total_reads,),
+        )
+
+        # Edge-case candidate with read_timezone cutoff + straddling visible_at + non-discover impression
+        tz_cid = con.execute(
+            "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+            "VALUES('Timezone Edge Book','TZ Author',93.5,'recommended',?,'rh-tz-edge')",
+            (source_id,),
+        ).lastrowid
+        # 2026-03-10T04:00:00Z is before 2026-03-10T00:00:00 America/Los_Angeles (07:00Z),
+        # with visible_at straddling past 07:00Z.
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES('rh-scale-run',?,1,93.5,1.0,'2026-03-10T04:00:00Z','2026-03-10T09:00:00Z')",
+            (tz_cid,),
+        )
+        # Non-discover impression with higher score must be ignored.
+        con.execute(
+            "INSERT INTO recommendation_impressions(run_id,candidate_id,rank,score,propensity,presented_at,visible_at) "
+            "VALUES('rh-saved-run',?,1,99.9,1.0,'2026-03-10T05:00:00Z','2026-03-10T10:00:00Z')",
+            (tz_cid,),
+        )
+        tz_read_id = con.execute(
+            "INSERT INTO reads(title,author,rating,read_at,source) VALUES(?,?,?,?,?)",
+            ("Timezone Edge Book", "TZ Author", 5.0, "2026-03-10", "manual_history"),
+        ).lastrowid
+        con.execute(
+            "INSERT INTO recommendation_events(event_key,run_id,candidate_id,event_type,value,source,metadata,occurred_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (
+                f"read:{tz_read_id:08d}",
+                "rh-scale-run",
+                tz_cid,
+                "read",
+                5.0,
+                "ui",
+                json.dumps({"read_timezone": "America/Los_Angeles"}),
+                "2026-03-10",
+            ),
+        )
+
+    sql_statements: list[str] = []
+
+    @contextmanager
+    def traced_connect(*args, **kwargs):
+        with real_connect(*args, **kwargs) as con:
+            con.set_trace_callback(sql_statements.append)
+            try:
+                yield con
+            finally:
+                con.set_trace_callback(None)
+
+    monkeypatch.setattr(main_mod, "connect", traced_connect)
+
+    response = client.get("/api/reading-history")
+    assert response.status_code == 200
+    payload = response.json()
+    assert len(payload) == total_reads + 1
+
+    by_title = {item["title"]: item for item in payload}
+    assert by_title["Timezone Edge Book"]["rank_score"] == 93.5
+    assert by_title["RH Batch Book 0001"]["rank_score"] == 71.0
+    assert by_title["RH Batch Book 1100"]["rank_score"] == 70.0
+    assert all(
+        by_title[f"RH Batch Book {n:04d}"]["rank_score"] == float(70 + (n % 25))
+        for n in range(1, total_reads + 1)
+    )
+
+    impression_queries = [
+        stmt
+        for stmt in sql_statements
+        if "FROM recommendation_impressions" in stmt
+        and "WHERE EXISTS" not in stmt
+    ]
+    per_candidate_queries = [
+        stmt
+        for stmt in impression_queries
+        if "WHERE candidate_id=" in stmt or "WHERE candidate_id =" in stmt
+    ]
+    assert per_candidate_queries == []
+    # 1,101 eligible candidate IDs span 3 500-ID chunks => 3 count + 3 fetch = 6 statements.
+    assert len(impression_queries) == 6
+
+
