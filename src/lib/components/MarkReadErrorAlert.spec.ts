@@ -3,7 +3,7 @@ import { render } from 'svelte/server';
 import MarkReadErrorAlert from './MarkReadErrorAlert.svelte';
 import MarkReadModal from './reader/MarkReadModal.svelte';
 import type { PageBook } from './reader/types.js';
-import { createMarkReadSubmit } from '#lib/reader-form-actions.js';
+import { createMarkReadSubmit } from '#lib/mark-read-form-action.js';
 import {
 	FUTURE_READ_DATE_MESSAGE,
 	READ_DATE_INPUT_VALIDATION_MESSAGE

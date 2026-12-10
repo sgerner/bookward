@@ -8,13 +8,19 @@
   import MarkReadErrorAlert from "#lib/components/MarkReadErrorAlert.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import StarRating from "#lib/components/StarRating.svelte";
+  import type { ScoreMutationFence } from "#lib/job-tracker.js";
+  import { createMarkReadSubmit } from "#lib/mark-read-form-action.js";
   import {
     FUTURE_READ_DATE_MESSAGE,
     READ_DATE_INPUT_VALIDATION_MESSAGE,
     READ_DATE_UPDATE_VALIDATION_MESSAGE,
   } from "#lib/reading-history-dates.js";
   import ToggleButtonGroup from "#lib/components/ToggleButtonGroup.svelte";
-  import type { PageBook } from "./types.js";
+  import type {
+    ActionResponseData,
+    OptimisticChange,
+    PageBook,
+  } from "./types.js";
 
   let {
     book,
@@ -28,7 +34,15 @@
     runId = undefined,
     onRefreshToday,
     isPending,
-    submitMarkRead,
+    submitMarkRead: submitMarkReadOverride = undefined,
+    getEpoch = undefined,
+    isModalOpen = undefined,
+    setPending = undefined,
+    beginScoreMutation = undefined,
+    startOptimistic = undefined,
+    announceActionError = undefined,
+    onMarkReadSuccess = undefined,
+    flushTelemetry = undefined,
     motionDuration,
     onClose,
   }: {
@@ -43,10 +57,79 @@
     runId?: string;
     onRefreshToday?: () => string;
     isPending: (key: string) => boolean;
-    submitMarkRead: (bookId: number) => SubmitFunction;
+    submitMarkRead?: (bookId: number) => SubmitFunction;
+    getEpoch?: () => number;
+    isModalOpen?: () => boolean;
+    setPending?: (key: string, pending: boolean) => void;
+    beginScoreMutation?: (actionKey: string) => ScoreMutationFence;
+    startOptimistic?: (formData: FormData) => OptimisticChange | void;
+    announceActionError?: (message: string) => void;
+    onMarkReadSuccess?: (params: {
+      bookId: number;
+      bookSnapshot: PageBook | null;
+      responseData?: ActionResponseData;
+      trackedSeq?: number;
+    }) => void;
+    flushTelemetry?: () => Promise<void> | void;
     motionDuration: (duration: number) => number;
     onClose: () => void;
   } = $props();
+
+  function submitMarkRead(bookId: number): SubmitFunction {
+    if (submitMarkReadOverride) {
+      return submitMarkReadOverride(bookId);
+    }
+    const expectedEpoch = getEpoch?.();
+    const bookSnapshot = book?.id === bookId ? { ...book } : null;
+    const actionKey = `shortlist-read-${bookId}`;
+    let scoreMutationFence: ScoreMutationFence | null = null;
+    return createMarkReadSubmit<ActionResponseData>({
+      bookId,
+      isPending,
+      getView: () => view ?? "",
+      setError: (message) => {
+        if (expectedEpoch !== undefined && getEpoch && getEpoch() !== expectedEpoch) {
+          return;
+        }
+        const openNow = isModalOpen ? isModalOpen() : book !== null;
+        if (!openNow && message) {
+          announceActionError?.(message);
+          return;
+        }
+        error = message;
+      },
+      setFieldErrors: (nextFieldErrors) => {
+        if (expectedEpoch !== undefined && getEpoch && getEpoch() !== expectedEpoch) {
+          return;
+        }
+        fieldErrors = nextFieldErrors;
+      },
+      setPending: (key, nextPending) => {
+        if (nextPending) {
+          scoreMutationFence?.finish();
+          scoreMutationFence = beginScoreMutation?.(actionKey) ?? null;
+        } else {
+          scoreMutationFence?.finish();
+          scoreMutationFence = null;
+        }
+        setPending?.(key, nextPending);
+      },
+      startOptimistic: (formData) => startOptimistic?.(formData),
+      closeModal: onClose,
+      onSuccess: (responseData) => {
+        if (expectedEpoch !== undefined && getEpoch && getEpoch() !== expectedEpoch) {
+          return;
+        }
+        onMarkReadSuccess?.({
+          bookId,
+          bookSnapshot,
+          responseData,
+          trackedSeq: scoreMutationFence?.seq,
+        });
+      },
+      flushTelemetry,
+    });
+  }
 
   let markReadRating = $state<number | null>(0);
   let markReadHistorical = $state(untrack(() => Boolean(initialHistorical)));

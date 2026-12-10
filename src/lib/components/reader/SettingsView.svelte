@@ -97,7 +97,7 @@
   } from "#lib/librarr.js";
   import { formatLlmCatalogStatus } from "#lib/live-status.js";
   import type { DecisionFilter, View } from "#lib/page-state.js";
-  import RemoveReadModal from "./RemoveReadModal.svelte";
+  import type RemoveReadModalType from "./RemoveReadModal.svelte";
   import {
     deriveRecentReads,
     type DateOverridePatch,
@@ -203,7 +203,7 @@
       surface: "recent";
       listIds: number[];
       opener: HTMLElement;
-      modalComponent: typeof RemoveReadModal;
+      modalComponent: typeof RemoveReadModalType;
     }) => void;
     beginScoreMutation?: (actionKey: string) => {
       seq: number;
@@ -227,6 +227,117 @@
   } = $props();
 
   const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
+  let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
+  let removeReadModalPromise: Promise<typeof RemoveReadModalType> | null = null;
+  let removeReadChunkLoadingId = $state<number | null>(null);
+  let removeReadChunkError = $state("");
+  let removeReadChunkErrorRequest = $state<{
+    item: RemoveReadBookItem;
+    listIds: number[];
+    opener: HTMLElement;
+  } | null>(null);
+  let removeReadOpenRequestId = 0;
+
+  onDestroy(() => {
+    removeReadOpenRequestId += 1;
+  });
+
+  function loadRemoveReadModal() {
+    if (RemoveReadModalComponent) {
+      return Promise.resolve(RemoveReadModalComponent);
+    }
+    removeReadModalPromise ??= import("./RemoveReadModal.svelte")
+      .then((mod) => {
+        RemoveReadModalComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        removeReadModalPromise = null;
+        throw error;
+      });
+    return removeReadModalPromise;
+  }
+
+  function restoreRemoveReadTriggerFocus(
+    itemId: number,
+    opener: HTMLElement | null,
+  ) {
+    if (typeof document === "undefined") return;
+    const target =
+      (opener &&
+      opener.isConnected &&
+      opener.getAttribute("aria-disabled") !== "true"
+        ? opener
+        : null) ??
+      document.querySelector<HTMLElement>(
+        `[data-remove-read-trigger="recent-${itemId}"]`,
+      ) ??
+      document.getElementById("recent-reads-view-history");
+    target?.focus({ preventScroll: true });
+  }
+
+  function requestRemoveRead(request: {
+    item: RemoveReadBookItem;
+    listIds: number[];
+    opener: HTMLElement;
+  }) {
+    if (!onRequestRemoveRead) return;
+    removeReadChunkError = "";
+    removeReadChunkErrorRequest = null;
+    const requestId = ++removeReadOpenRequestId;
+    if (RemoveReadModalComponent) {
+      removeReadChunkLoadingId = null;
+      onRequestRemoveRead({
+        item: request.item,
+        surface: "recent",
+        listIds: request.listIds,
+        opener: request.opener,
+        modalComponent: RemoveReadModalComponent,
+      });
+      return;
+    }
+    removeReadChunkLoadingId = request.item.id;
+    void loadRemoveReadModal()
+      .then((modalComponent) => {
+        if (requestId !== removeReadOpenRequestId) return;
+        removeReadChunkLoadingId = null;
+        removeReadChunkError = "";
+        removeReadChunkErrorRequest = null;
+        onRequestRemoveRead({
+          item: request.item,
+          surface: "recent",
+          listIds: request.listIds,
+          opener: request.opener,
+          modalComponent,
+        });
+      })
+      .catch(async () => {
+        if (requestId !== removeReadOpenRequestId) return;
+        removeReadChunkLoadingId = null;
+        removeReadChunkErrorRequest = request;
+        removeReadChunkError = "Remove from read dialog could not be loaded.";
+        await tick();
+        restoreRemoveReadTriggerFocus(request.item.id, request.opener);
+      });
+  }
+
+  function retryRemoveRead() {
+    if (!removeReadChunkErrorRequest) return;
+    const retryRequest = removeReadChunkErrorRequest;
+    const freshListIds = recentReads.map((entry) => entry.id);
+    const opener = retryRequest.opener.isConnected
+      ? retryRequest.opener
+      : ((typeof document !== "undefined"
+          ? document.querySelector<HTMLElement>(
+              `[data-remove-read-trigger="recent-${retryRequest.item.id}"]`,
+            )
+          : null) ?? retryRequest.opener);
+    requestRemoveRead({
+      item: retryRequest.item,
+      listIds: freshListIds.length > 0 ? freshListIds : retryRequest.listIds,
+      opener,
+    });
+  }
   let historyRatingOverrides = $state<Record<number, number | null>>(
     ratingSession.getOverrides(),
   );
@@ -3628,7 +3739,32 @@
           <RefreshCw size={17} class="animate-spin" />Loading recent reads…
         </div>
       {/if}
-    {:else if recentReads.length}<div
+    {:else if recentReads.length}
+      {#if removeReadChunkError}
+        <div
+          data-remove-read-chunk-error
+          class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-error-500/30 preset-tonal-surface p-3"
+        >
+          <InlineAlert message={removeReadChunkError} size="sm" class="flex-1" />
+          <button
+            type="button"
+            data-remove-read-chunk-retry
+            class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-filled-primary-500"
+            aria-disabled={removeReadChunkLoadingId !== null}
+            aria-busy={removeReadChunkLoadingId !== null}
+            onclick={() => {
+              if (removeReadChunkLoadingId !== null) return;
+              retryRemoveRead();
+            }}
+          >
+            <RefreshCw
+              size={14}
+              class={removeReadChunkLoadingId !== null ? "animate-spin" : ""}
+            /> Try again
+          </button>
+        </div>
+      {/if}
+      <div
         class="grid min-w-0 gap-2 sm:grid-cols-2 lg:grid-cols-3"
       >
         {#each recentReads as item (item.id)}{@const contributors = formatReadContributors(item.author, item.additional_authors)}<div
@@ -3669,21 +3805,27 @@
                   data-remove-read-trigger={`recent-${item.id}`}
                   class="btn btn-xs btn-reflow min-h-9 preset-tonal-error"
                   aria-label={`Remove from read: ${item.title} by ${contributors}`}
-                  onclick={(event) =>
-                    onRequestRemoveRead({
+                  aria-disabled={removeReadChunkLoadingId === item.id}
+                  aria-busy={removeReadChunkLoadingId === item.id}
+                  onclick={(event) => {
+                    if (removeReadChunkLoadingId === item.id) return;
+                    requestRemoveRead({
                       item: {
                         id: item.id,
                         title: item.title,
                         author: contributors,
                         source: "source" in item && typeof item.source === "string" ? item.source : undefined,
                       },
-                      surface: "recent",
                       listIds: recentReads.map((entry) => entry.id),
                       opener: event.currentTarget,
-                      modalComponent: RemoveReadModal,
-                    })}
+                    });
+                  }}
                 >
-                  <Trash size={13} /> Remove from read
+                  {#if removeReadChunkLoadingId === item.id}
+                    <RefreshCw size={13} class="animate-spin" /> Loading…
+                  {:else}
+                    <Trash size={13} /> Remove from read
+                  {/if}
                 </button>
               {/if}
             </div>

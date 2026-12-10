@@ -50,9 +50,7 @@
     type CatalogQuality,
   } from "#lib/catalog-quality.js";
   import {
-    createLibrarrWaitlistSubmit,
     createLogoutSubmit,
-    createMarkReadSubmit,
     createPendingActionSubmit,
     createUndoDecisionSubmit,
     type ActionResultLike,
@@ -161,13 +159,9 @@
   import type { MappedOverviewSlicePayload } from "#lib/server/overview.js";
   import type { DigestDeliverySummary } from "#lib/digest-ui.js";
   import bookwardMark from "#lib/assets/bookward-mark.svg";
-  import {
-    buildReadDeletionFocusTargets,
-    formatReadRemovalConfirmation,
-    preserveFocusAfterReadDeletion,
-    shouldWarnGoodreadsFeedSync,
-    type ReadingHistoryDeleteTarget,
-    type RestoredCandidateSummary,
+  import type {
+    ReadingHistoryDeleteTarget,
+    RestoredCandidateSummary,
   } from "#lib/reading-history-delete.js";
   import {
     getSharedRatingSession,
@@ -3486,149 +3480,78 @@
     });
   }
 
-  function submitMarkRead(bookId: number): SubmitFunction {
-    const expectedEpoch = discoverSession.getEpoch();
+  function handleMarkReadSuccess(params: {
+    bookId: number;
+    bookSnapshot: PageBook | null;
+    responseData?: ActionResponseData;
+    trackedSeq?: number;
+  }) {
+    const { bookId, bookSnapshot, responseData, trackedSeq } = params;
     const fallbackBook =
-      markReadBook?.id === bookId
-        ? { ...markReadBook }
-        : allBooks.find((item) => item.id === bookId);
+      bookSnapshot ?? allBooks.find((item) => item.id === bookId);
     const fallbackMap = fallbackBook
       ? new Map<number, PageBook>([[bookId, fallbackBook]])
       : undefined;
     const actionKey = `shortlist-read-${bookId}`;
-    let scoreMutationFence: ScoreMutationFence | null = null;
-    return createMarkReadSubmit<ActionResponseData>({
-      bookId,
-      isPending,
-      getView: () => activeView,
-      setError: (message) => {
-        if (discoverSession.getEpoch() !== expectedEpoch) return;
-        if (markReadBook === null && message) {
-          announceActionError(message);
-          return;
+    const markReadRefillFocus: CardFocusSnapshot | null = markReadFocusSnapshot
+      ? {
+          ...markReadFocusSnapshot,
+          action:
+            markReadFocusSnapshot.action === "read-menu"
+              ? null
+              : markReadFocusSnapshot.action,
         }
-        markReadError = message;
-      },
-      setFieldErrors: (nextFieldErrors) => {
-        if (discoverSession.getEpoch() !== expectedEpoch) return;
-        markReadFieldErrors = nextFieldErrors;
-      },
-      setPending: (key, pending) => {
-        if (pending) {
-          scoreMutationFence?.finish();
-          scoreMutationFence =
-            actionJobCoordinator.beginScoreMutation(actionKey);
-        } else {
-          scoreMutationFence?.finish();
-          scoreMutationFence = null;
-        }
-        withPending(key, pending);
-      },
-      startOptimistic: optimisticShortlistRead,
-      closeModal: closeMarkRead,
-      onSuccess: (responseData) => {
-        if (discoverSession.getEpoch() !== expectedEpoch) return;
-        const markReadRefillFocus: CardFocusSnapshot | null = markReadFocusSnapshot
-          ? {
-              ...markReadFocusSnapshot,
-              action:
-                markReadFocusSnapshot.action === "read-menu"
-                  ? null
-                  : markReadFocusSnapshot.action,
-            }
-          : null;
-        lastCardActionFocusSnapshot = markReadRefillFocus;
-        applyActionDelta(responseData?.delta, fallbackMap, {
-          focusSnapshot: markReadRefillFocus,
-        });
-        trackActionJobs(actionKey, responseData, null, {
-          trackedSeq: scoreMutationFence?.seq,
-          recordMutation: false,
-        });
-        resetReadingHistory();
-        const completedIds = new Set<number>([bookId]);
-        if (Array.isArray(responseData?.delta?.books)) {
-          for (const entry of responseData.delta.books) {
-            if (typeof entry?.id === "number" && Number.isInteger(entry.id) && entry.id > 0) {
-              completedIds.add(entry.id);
-            }
-          }
-        }
-        for (const id of completedIds) {
-          notifications.clearUndoForBook(id);
-          undoBookSnapshots.delete(id);
-        }
-      },
-      flushTelemetry: () => telemetry.flush(),
+      : null;
+    lastCardActionFocusSnapshot = markReadRefillFocus;
+    applyActionDelta(responseData?.delta, fallbackMap, {
+      focusSnapshot: markReadRefillFocus,
     });
+    trackActionJobs(actionKey, responseData, null, {
+      trackedSeq,
+      recordMutation: false,
+    });
+    resetReadingHistory();
+    const completedIds = new Set<number>([bookId]);
+    if (Array.isArray(responseData?.delta?.books)) {
+      for (const entry of responseData.delta.books) {
+        if (typeof entry?.id === "number" && Number.isInteger(entry.id) && entry.id > 0) {
+          completedIds.add(entry.id);
+        }
+      }
+    }
+    for (const id of completedIds) {
+      notifications.clearUndoForBook(id);
+      undoBookSnapshots.delete(id);
+    }
   }
 
-  function submitLibrarrWaitlist(
+  function handleBeforeLibrarrWaitlistReload() {
+    if (activeReloadSeq === null) {
+      activeReloadSeq = discoverSession.beginReload();
+    }
+  }
+
+  function handleLibrarrWaitlistSuccess(
     bookId: number,
-    callbacks: {
-      setError: (message: string) => void;
-      setMessage?: (message: string) => void;
-      onClose?: () => void;
-    },
-  ): SubmitFunction {
-    const expectedEpoch = discoverSession.getEpoch();
-    return createLibrarrWaitlistSubmit<ActionResponseData>({
-      bookId,
-      isPending,
-      setError: (message) => {
-        if (discoverSession.getEpoch() !== expectedEpoch) return;
-        callbacks.setError(message);
-      },
-      setMessage: callbacks.setMessage
-        ? (message) => {
-            if (discoverSession.getEpoch() !== expectedEpoch) return;
-            callbacks.setMessage?.(message);
-          }
-        : undefined,
-      announceToast: (message, { appliedByFormUpdate }) => {
-        if (discoverSession.getEpoch() !== expectedEpoch) return;
-        if (!appliedByFormUpdate) {
-          announceActionSuccess(message);
-        }
-      },
-      onClose: () => {
-        if (discoverSession.getEpoch() !== expectedEpoch) return;
-        if (callbacks.onClose) {
-          callbacks.onClose();
-        } else {
-          closeLibrarrSearch();
-        }
-      },
-      setPending: withPending,
-      startOptimistic: optimisticImport,
-      flushTelemetry: () => telemetry.flush(),
-      onBeforeReload: () => {
-        if (activeReloadSeq === null) {
-          activeReloadSeq = discoverSession.beginReload();
-        }
-      },
-      reloadWorkspace: runCoordinatedWorkspaceRefresh,
-      onSuccess: (responseData) => {
-        if (discoverSession.getEpoch() !== expectedEpoch) return;
-        const fallbackBook = allBooks.find((item) => item.id === bookId);
-        const fallbackMap = fallbackBook
-          ? new Map<number, PageBook>([[bookId, fallbackBook]])
-          : undefined;
-        applyActionDelta(responseData?.delta, fallbackMap, {
-          focusSnapshot: librarrFocusSnapshot,
-        });
-        const updatedStatus = responseData?.delta?.books?.find(
-          (entry) => entry.id === bookId,
-        )?.status;
-        if (
-          updatedStatus === "imported" ||
-          (!updatedStatus && fallbackBook?.status !== "read")
-        ) {
-          notifications.clearUndoForBook(bookId);
-          undoBookSnapshots.delete(bookId);
-        }
-      },
+    responseData?: ActionResponseData,
+  ) {
+    const fallbackBook = allBooks.find((item) => item.id === bookId);
+    const fallbackMap = fallbackBook
+      ? new Map<number, PageBook>([[bookId, fallbackBook]])
+      : undefined;
+    applyActionDelta(responseData?.delta, fallbackMap, {
+      focusSnapshot: librarrFocusSnapshot,
     });
+    const updatedStatus = responseData?.delta?.books?.find(
+      (entry) => entry.id === bookId,
+    )?.status;
+    if (
+      updatedStatus === "imported" ||
+      (!updatedStatus && fallbackBook?.status !== "read")
+    ) {
+      notifications.clearUndoForBook(bookId);
+      undoBookSnapshots.delete(bookId);
+    }
   }
 
   function submitLogout(
@@ -5381,14 +5304,6 @@
     flushLibrarrInvalidate();
   }
 
-  const removeReadFallbackTargets = $derived(
-    buildReadDeletionFocusTargets({
-      surface: removeReadSurface,
-      nextFocusId: removeReadNextFocusId,
-      deletedId: removeReadItem?.id ?? null,
-    }),
-  );
-
   function openRemoveRead(request: {
     item: RemoveReadBookItem;
     surface: "history" | "recent";
@@ -5418,190 +5333,78 @@
     removeReadError = "";
   }
 
-  async function confirmRemoveRead() {
-    if (!removeReadItem || removeReadPending) return;
-    const expectedEpoch = discoverSession.getEpoch();
-    const item = removeReadItem;
-    const surface = removeReadSurface;
-    const targetStatus = removeReadTargetStatus;
-    const nextFocusId = removeReadNextFocusId;
-    removeReadPending = true;
-    removeReadError = "";
-    const mutationFence = beginReaderScoreMutation("history-delete");
-    try {
-      const response = await fetch(`/api/reading-history/${item.id}`, {
-        method: "DELETE",
-        headers: {
-          "content-type": "application/json",
-          ...profileHeaders,
-        },
-        body: JSON.stringify({ target_status: targetStatus }),
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        deleted_id?: number;
-        target_status?: string;
-        updated_candidate_ids?: number[];
-        restored_candidates?: RestoredCandidateSummary[];
-        still_suppressed_by_other_read?: boolean;
-        job_id?: string | number | null;
-        message?: string;
-        detail?: string;
-      };
-      if (discoverSession.getEpoch() !== expectedEpoch) {
-        removeReadPending = false;
-        return;
-      }
-      if (!response.ok) {
-        throw new Error(
-          payloadErrorMessage(
-            payload,
-            "Could not remove this book from read history.",
-          ),
-        );
-      }
-      handleReaderScoreJobQueued("history-delete", payload, mutationFence.seq);
-      mutationFence.finish();
-      const deletedId =
-        typeof payload.deleted_id === "number" ? payload.deleted_id : item.id;
-      const updatedCandidateIds = new Set(
-        Array.isArray(payload.updated_candidate_ids)
-          ? payload.updated_candidate_ids.filter(
-              (cid): cid is number => Number.isInteger(cid) && cid > 0,
-            )
-          : [],
+  function handleRemoveReadDeleted(result: {
+    deletedId: number;
+    updatedCandidateIds: Set<number>;
+    restoredCandidates: RestoredCandidateSummary[];
+  }) {
+    const { deletedId, updatedCandidateIds, restoredCandidates } = result;
+    removeReadItem = null;
+
+    workspaceHistory = workspaceHistory.filter(
+      (entry) => entry.id !== deletedId,
+    );
+    workspaceReadCount = Math.max(0, workspaceReadCount - 1);
+    removeCachedReadingHistoryItem(readingHistoryCacheKey, deletedId);
+    getSharedRatingSession(sessionKey).notifyItemRemoved(deletedId);
+
+    const knownBookIds = new Set<number>();
+    for (const book of allBooks) knownBookIds.add(book.id);
+    for (const id of undoBookSnapshots.keys()) knownBookIds.add(id);
+
+    for (const rc of restoredCandidates) {
+      undoBookSnapshots.delete(rc.id);
+      notifications.clearUndoForBook(rc.id);
+    }
+    if (restoredCandidates.length > 0) {
+      const unknownShortlistRestored = restoredCandidates.filter(
+        (rc) =>
+          !knownBookIds.has(rc.id) &&
+          (rc.status === "saved" || rc.status === "imported"),
       );
-      const restoredCandidates = Array.isArray(payload.restored_candidates)
-        ? payload.restored_candidates
-        : [];
-      const stillSuppressed = Boolean(payload.still_suppressed_by_other_read);
-
-      removeReadRestoreFocus = false;
-      await tick();
-      removeReadPending = false;
-      removeReadItem = null;
-      removeReadError = "";
-
-      workspaceHistory = workspaceHistory.filter(
-        (entry) => entry.id !== deletedId,
+      const newlyShortlistedUnknownCount = unknownShortlistRestored.filter(
+        (rc) => updatedCandidateIds.has(rc.id),
+      ).length;
+      const hasUnknownDiscoverRestored = restoredCandidates.some(
+        (rc) => !knownBookIds.has(rc.id) && rc.status === "recommended",
       );
-      workspaceReadCount = Math.max(0, workspaceReadCount - 1);
-      removeCachedReadingHistoryItem(readingHistoryCacheKey, deletedId);
-      getSharedRatingSession(sessionKey).notifyItemRemoved(deletedId);
+      const currentShortlistTotal = shortlistTotalCount;
 
-      const knownBookIds = new Set<number>();
-      for (const book of allBooks) knownBookIds.add(book.id);
-      for (const id of undoBookSnapshots.keys()) knownBookIds.add(id);
-
+      commitBookStatusDeltas(restoredCandidates);
+      let detachedChanged = false;
+      const cleanedDetached = new Map(detachedBooks);
       for (const rc of restoredCandidates) {
-        undoBookSnapshots.delete(rc.id);
-        notifications.clearUndoForBook(rc.id);
+        if (rc.status === "new" && cleanedDetached.delete(rc.id)) {
+          detachedChanged = true;
+        }
       }
-      if (restoredCandidates.length > 0) {
-        const unknownShortlistRestored = restoredCandidates.filter(
-          (rc) =>
-            !knownBookIds.has(rc.id) &&
-            (rc.status === "saved" || rc.status === "imported"),
-        );
-        const newlyShortlistedUnknownCount = unknownShortlistRestored.filter(
-          (rc) => updatedCandidateIds.has(rc.id),
-        ).length;
-        const hasUnknownDiscoverRestored = restoredCandidates.some(
-          (rc) => !knownBookIds.has(rc.id) && rc.status === "recommended",
-        );
-        const currentShortlistTotal = shortlistTotalCount;
-
-        commitBookStatusDeltas(restoredCandidates);
-        let detachedChanged = false;
-        const cleanedDetached = new Map(detachedBooks);
-        for (const rc of restoredCandidates) {
-          if (rc.status === "new" && cleanedDetached.delete(rc.id)) {
-            detachedChanged = true;
-          }
-        }
-        if (detachedChanged) {
-          detachedBooks = cleanedDetached;
-        }
-
-        if (unknownShortlistRestored.length > 0) {
-          if (hydratedSlices.saved) {
-            hydratedSlices = { ...hydratedSlices, saved: false };
-            workspaceShortlistCount =
-              currentShortlistTotal + newlyShortlistedUnknownCount;
-            baselineShortlistIds = collectCommittedShortlistIds();
-          } else if (newlyShortlistedUnknownCount > 0) {
-            workspaceShortlistCount += newlyShortlistedUnknownCount;
-          }
-        }
-        if (hasUnknownDiscoverRestored && hydratedSlices.discover) {
-          hydratedSlices = { ...hydratedSlices, discover: false };
-        }
+      if (detachedChanged) {
+        detachedBooks = cleanedDetached;
       }
 
-      await tick();
-      preserveFocusAfterReadDeletion({
-        surface,
-        nextFocusId,
-        deletedId,
-      });
-      announceActionSuccess(
-        formatReadRemovalConfirmation({
-          title: item.title,
-          targetStatus,
-          restoredCandidates,
-          stillSuppressedByOtherRead: stillSuppressed,
-        }),
-      );
+      if (unknownShortlistRestored.length > 0) {
+        if (hydratedSlices.saved) {
+          hydratedSlices = { ...hydratedSlices, saved: false };
+          workspaceShortlistCount =
+            currentShortlistTotal + newlyShortlistedUnknownCount;
+          baselineShortlistIds = collectCommittedShortlistIds();
+        } else if (newlyShortlistedUnknownCount > 0) {
+          workspaceShortlistCount += newlyShortlistedUnknownCount;
+        }
+      }
+      if (hasUnknownDiscoverRestored && hydratedSlices.discover) {
+        hydratedSlices = { ...hydratedSlices, discover: false };
+      }
+    }
+  }
 
-      try {
-        await runCoordinatedWorkspaceRefresh({ preserveReadingHistory: true });
-        if (activeView === "discover" && hasActiveDiscoverFilter) {
-          reloadFilteredDiscover();
-        }
-        if (activeView === "decisions" && isQueriedDecisionMode) {
-          reloadQueriedDecisions();
-        }
-      } catch {
-        // Post-delete background slice refresh failure should not surface as a modal delete failure.
-      }
-      await tick();
-      if (isFocusLost()) {
-        preserveFocusAfterReadDeletion({
-          surface,
-          nextFocusId,
-          deletedId,
-        });
-      }
-    } catch (error) {
-      if (discoverSession.getEpoch() !== expectedEpoch) {
-        removeReadPending = false;
-        return;
-      }
-      removeReadError = clientFetchErrorMessage(
-        error,
-        "Could not remove this book from read history.",
-      );
-      removeReadPending = false;
-      await tick();
-      if (typeof document !== "undefined") {
-        const dialogEl = document.getElementById("remove-read-dialog");
-        if (
-          dialogEl &&
-          (!document.activeElement ||
-            document.activeElement === dialogEl ||
-            !dialogEl.contains(document.activeElement))
-        ) {
-          resolveFocusTarget(
-            [
-              "[data-remove-read-submit]",
-              '[role="radio"][tabindex="0"]',
-              '[role="radio"]',
-            ],
-            dialogEl,
-          )?.focus({ preventScroll: true });
-        }
-      }
-    } finally {
-      mutationFence.finish();
+  async function refreshAfterRemoveRead() {
+    await runCoordinatedWorkspaceRefresh({ preserveReadingHistory: true });
+    if (activeView === "discover" && hasActiveDiscoverFilter) {
+      reloadFilteredDiscover();
+    }
+    if (activeView === "decisions" && isQueriedDecisionMode) {
+      reloadQueriedDecisions();
     }
   }
 
@@ -8065,7 +7868,14 @@
       runId={markReadBook ? getBookAttributionRunId(markReadBook.id) : ""}
       onRefreshToday={refreshLocalToday}
       {isPending}
-      {submitMarkRead}
+      getEpoch={() => discoverSession.getEpoch()}
+      isModalOpen={() => markReadBook !== null}
+      setPending={withPending}
+      beginScoreMutation={beginReaderScoreMutation}
+      startOptimistic={optimisticShortlistRead}
+      {announceActionError}
+      onMarkReadSuccess={handleMarkReadSuccess}
+      flushTelemetry={() => telemetry.flush()}
       {motionDuration}
       onClose={closeMarkRead}
     />
@@ -8084,7 +7894,13 @@
       {profileHeaders}
       getRunId={getBookAttributionRunId}
       {isPending}
-      {submitLibrarrWaitlist}
+      getEpoch={() => discoverSession.getEpoch()}
+      setPending={withPending}
+      startOptimisticWaitlist={optimisticImport}
+      flushTelemetry={() => telemetry.flush()}
+      onBeforeWaitlistReload={handleBeforeLibrarrWaitlistReload}
+      reloadWorkspace={runCoordinatedWorkspaceRefresh}
+      onWaitlistSuccess={handleLibrarrWaitlistSuccess}
       {recordBookEvent}
       {announceActionSuccess}
       onBookImported={handleLibrarrBookImported}
@@ -8098,17 +7914,23 @@
     {@const RemoveReadModal = RemoveReadModalComponent}
     <RemoveReadModal
       item={removeReadItem}
+      surface={removeReadSurface}
+      nextFocusId={removeReadNextFocusId}
       bind:targetStatus={removeReadTargetStatus}
-      pending={removeReadPending}
-      error={removeReadError}
-      warnGoodreadsFeedSync={shouldWarnGoodreadsFeedSync(
-        workspaceProfile.goodreads_url,
-      )}
-      restoreFocus={removeReadRestoreFocus}
+      bind:pending={removeReadPending}
+      bind:error={removeReadError}
+      goodreadsUrl={workspaceProfile.goodreads_url}
+      bind:restoreFocus={removeReadRestoreFocus}
       opener={removeReadOpener}
-      fallback={removeReadFallbackTargets}
+      {profileHeaders}
+      getEpoch={() => discoverSession.getEpoch()}
+      beginScoreMutation={beginReaderScoreMutation}
+      onScoreJobQueued={handleReaderScoreJobQueued}
+      onDeleted={handleRemoveReadDeleted}
+      {announceActionSuccess}
+      onAfterDeleteRefresh={refreshAfterRemoveRead}
+      {isFocusLost}
       onClose={closeRemoveRead}
-      onConfirm={() => void confirmRemoveRead()}
     />
   {/if}
 </div>
