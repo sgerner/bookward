@@ -6742,7 +6742,10 @@ def _overview_decision_archive_in_snapshot(
             item.pop("active_decision_at", None)
             item.pop("active_decision_id", None)
             page_rows.append(item)
-        for item in _enrich_decision_archive_rows(page_rows, connection=connection):
+        for item in _attach_enabled_candidate_cover_urls(
+            _enrich_decision_archive_rows(page_rows, connection=connection),
+            connection=connection,
+        ):
             decisions.append(_format_recommendation_item(item))
 
     decision_genres = sorted(
