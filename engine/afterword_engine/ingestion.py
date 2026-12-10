@@ -2103,6 +2103,9 @@ CALIBRE_IDENTIFYING_HEADERS = CALIBRE_EXCLUSIVE_HEADERS | frozenset(
         "tags",
         "comments",
         "size",
+        "status",
+        "date_added",
+        "date added",
     }
 )
 SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
@@ -2281,6 +2284,7 @@ def _detect_csv_source(fieldnames) -> str:
         "authors" in headers
         and (headers & STORYGRAPH_IDENTIFYING_HEADERS)
         and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
+        and not (headers & HARDCOVER_IDENTIFYING_HEADERS)
     ):
         return "storygraph_csv"
     if has_author_col and (headers & OPENLIBRARY_IDENTIFYING_HEADERS):
@@ -2288,6 +2292,7 @@ def _detect_csv_source(fieldnames) -> str:
     if (
         has_author_col
         and not (headers & GOODREADS_EXCLUSIVE_HEADERS)
+        and not (headers & {"hardcover id", "hardcover_id"})
         and (
             (
                 "bookshelves" in headers
@@ -2300,17 +2305,28 @@ def _detect_csv_source(fieldnames) -> str:
         )
     ):
         return "fable_csv"
+    if has_author_col and (headers & OPENREADS_IDENTIFYING_HEADERS):
+        return "openreads_csv"
     if (
         has_author_col
         and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
         and (
             (headers & HARDCOVER_IDENTIFYING_HEADERS)
-            or ("status" in headers and ("date added" in headers or "date_added" in headers))
+            or (
+                "status" in headers
+                and ("date added" in headers or "date_added" in headers)
+                and not (
+                    headers
+                    & (
+                        OPENREADS_IDENTIFYING_HEADERS
+                        | {"tags", "pubdate", "identifiers", "formats"}
+                    )
+                )
+                and not any(header.startswith("#") for header in headers)
+            )
         )
     ):
         return "hardcover_csv"
-    if has_author_col and (headers & OPENREADS_IDENTIFYING_HEADERS):
-        return "openreads_csv"
     if "authors" in headers and (
         (headers & CALIBRE_EXCLUSIVE_HEADERS)
         or (headers & {"pubdate", "identifiers", "formats"})

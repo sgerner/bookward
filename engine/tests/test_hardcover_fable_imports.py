@@ -438,7 +438,161 @@ def test_downstream_registries_include_hardcover_and_fable():
 def test_detect_csv_source_distinguishes_hardcover_fable_and_existing_trackers():
     assert _detect_csv_source(["Title", "Author", "ISBN 13", "ISBN 10", "Rating", "Status", "Date Added", "Date Finished"]) == "hardcover_csv"
     assert _detect_csv_source(["Title", "Authors", "ISBN 13", "ISBN 10", "Rating", "Status", "Date Added", "Date Finished"]) == "hardcover_csv"
+    assert _detect_csv_source(["Title", "Authors", "Read Status", "ISBN 13", "Rating", "Date Finished"]) == "hardcover_csv"
+    assert _detect_csv_source(["title", "author", "num_pages", "date_finished", "status", "hardcover_id"]) == "hardcover_csv"
+    assert _detect_csv_source(["Title", "Author", "num_pages", "date_finished", "status", "Hardcover ID"]) == "hardcover_csv"
     assert _detect_csv_source(["isbn", "title", "author", "num_pages", "date_published", "date_started", "date_finished", "bookshelves", "rating", "review"]) == "fable_csv"
     assert _detect_csv_source(["Title", "Author", "My Rating", "Date Read", "Exclusive Shelf", "Bookshelves"]) == "goodreads_csv"
     assert _detect_csv_source(["title", "author", "isbn", "olid", "status", "rating", "finish_date"]) == "openreads_csv"
+    assert _detect_csv_source(["title", "author", "isbn", "olid", "status", "rating", "date_added", "finish_date"]) == "openreads_csv"
     assert _detect_csv_source(["title", "authors", "rating", "tags", "isbn"]) == "calibre_csv"
+    assert _detect_csv_source(["title", "authors", "isbn", "rating", "status", "date_added", "tags"]) == "calibre_csv"
+    assert _detect_csv_source(["title", "authors", "status", "date_added", "pubdate"]) == "calibre_csv"
+    assert _detect_csv_source(["title", "authors", "status", "date_added", "identifiers"]) == "calibre_csv"
+    assert _detect_csv_source(["title", "authors", "status", "date_added", "formats"]) == "calibre_csv"
+    assert _detect_csv_source(["title", "authors", "status", "date_added", "#read"]) == "calibre_csv"
+
+
+def test_openreads_csv_with_date_added_preserves_unrated_reads_finish_date_and_all_shelves(
+    database,
+):
+    openreads_csv = (
+        "title,author,isbn,olid,status,rating,date_added,finish_date,tags\n"
+        '"Rated Finished",Ursula K. Le Guin,9780441478125,OL1W,0,4.5,2025-01-01,2025-01-12,\n'
+        '"Unrated Finished",Susanna Clarke,9781635575637,OL2W,0,,2025-01-05,2025-01-20,\n'
+        '"Reading Now",Frank Herbert,9780593098233,OL3W,1,,2025-02-01,,\n'
+        '"Planned Book",Octavia E. Butler,9780807083697,OL4W,2,,2025-02-05,,\n'
+        '"Rated Abandoned",Stanislaw Lem,9780156027601,OL5W,3,2.0,2025-02-10,,\n'
+    ).encode("utf-8")
+
+    result = import_csv(openreads_csv, include_shelves=True)
+    assert result == {
+        "imported": 2,
+        "source": "openreads_csv",
+        "shelves": {"to-read": 1, "currently-reading": 1, "did-not-finish": 1},
+    }
+
+    assert rows(
+        "SELECT title, author, rating, read_at, isbn, source FROM reads "
+        "WHERE source='openreads_csv' ORDER BY title"
+    ) == [
+        {
+            "title": "Rated Finished",
+            "author": "Ursula K. Le Guin",
+            "rating": 4.5,
+            "read_at": "2025-01-12",
+            "isbn": "9780441478125",
+            "source": "openreads_csv",
+        },
+        {
+            "title": "Unrated Finished",
+            "author": "Susanna Clarke",
+            "rating": None,
+            "read_at": "2025-01-20",
+            "isbn": "9781635575637",
+            "source": "openreads_csv",
+        },
+    ]
+
+    assert rows(
+        "SELECT shelf, title, author, isbn, added_at, source FROM goodreads_shelf_items "
+        "WHERE source='openreads_csv' ORDER BY shelf, title"
+    ) == [
+        {
+            "shelf": "currently-reading",
+            "title": "Reading Now",
+            "author": "Frank Herbert",
+            "isbn": "9780593098233",
+            "added_at": "2025-02-01",
+            "source": "openreads_csv",
+        },
+        {
+            "shelf": "did-not-finish",
+            "title": "Rated Abandoned",
+            "author": "Stanislaw Lem",
+            "isbn": "9780156027601",
+            "added_at": "2025-02-10",
+            "source": "openreads_csv",
+        },
+        {
+            "shelf": "to-read",
+            "title": "Planned Book",
+            "author": "Octavia E. Butler",
+            "isbn": "9780807083697",
+            "added_at": "2025-02-05",
+            "source": "openreads_csv",
+        },
+    ]
+
+
+def test_cross_provider_collision_imports_route_to_hardcover_and_calibre(database):
+    # 1. Hardcover export with Authors + Read Status + ISBN 13 + Rating + Date Finished
+    # must route to hardcover_csv (not storygraph_csv) and preserve ISBN 13, rating, and date.
+    hardcover_read_status_csv = (
+        "Title,Authors,Read Status,ISBN 13,Rating,Date Finished\n"
+        '"The Dispossessed",Ursula K. Le Guin,Read,9780061054884,4.5,2025-03-10\n'
+        '"Queued Hardcover",Octavia E. Butler,Want to Read,9780807083697,,\n'
+    ).encode("utf-8")
+    hc_read_status_res = import_csv(hardcover_read_status_csv, include_shelves=True)
+    assert hc_read_status_res == {
+        "imported": 1,
+        "source": "hardcover_csv",
+        "shelves": {"to-read": 1, "currently-reading": 0, "did-not-finish": 0},
+    }
+    assert row(
+        "SELECT title, author, rating, read_at, isbn, source FROM reads WHERE title='The Dispossessed'"
+    ) == {
+        "title": "The Dispossessed",
+        "author": "Ursula K. Le Guin",
+        "rating": 4.5,
+        "read_at": "2025-03-10",
+        "isbn": "9780061054884",
+        "source": "hardcover_csv",
+    }
+
+    # 2. Hardcover export with num_pages + date_finished + status + hardcover_id
+    # must route to hardcover_csv (not fable_csv) and preserve status and read_at.
+    hardcover_id_csv = (
+        "title,author,num_pages,date_finished,status,hardcover_id,rating\n"
+        '"Hyperion",Dan Simmons,482,2025-04-02,Read,hc-101,5.0\n'
+        '"Endymion",Dan Simmons,441,,Want to Read,hc-102,\n'
+    ).encode("utf-8")
+    hc_id_res = import_csv(hardcover_id_csv, include_shelves=True)
+    assert hc_id_res == {
+        "imported": 1,
+        "source": "hardcover_csv",
+        "shelves": {"to-read": 1, "currently-reading": 0, "did-not-finish": 0},
+    }
+    assert row(
+        "SELECT title, author, rating, read_at, source FROM reads WHERE title='Hyperion'"
+    ) == {
+        "title": "Hyperion",
+        "author": "Dan Simmons",
+        "rating": 5.0,
+        "read_at": "2025-04-02",
+        "source": "hardcover_csv",
+    }
+
+    # 3. Calibre export with status + date_added + tags must route to calibre_csv
+    # (not hardcover_csv) and retain 0-10 rating halving.
+    calibre_status_csv = (
+        "title,authors,isbn,rating,status,date_added,tags\n"
+        '"Piranesi",Susanna Clarke,9781635575637,9,read,2025-05-01,fantasy\n'
+        '"Future Calibre",Ann Leckie,9780316246620,8,to-read,2025-05-02,sci-fi\n'
+    ).encode("utf-8")
+    calibre_res = import_csv(calibre_status_csv, include_shelves=True)
+    assert calibre_res == {
+        "imported": 1,
+        "source": "calibre_csv",
+        "shelves": {"to-read": 1, "currently-reading": 0, "did-not-finish": 0},
+    }
+    assert row(
+        "SELECT title, author, rating, isbn, source FROM reads WHERE title='Piranesi'"
+    ) == {
+        "title": "Piranesi",
+        "author": "Susanna Clarke",
+        "rating": 4.5,
+        "isbn": "9781635575637",
+        "source": "calibre_csv",
+    }
+
