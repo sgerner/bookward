@@ -48,9 +48,15 @@ jobs:
       - name: Unit tests
         env:
           BOOKWARD_REQUIRE_CLIENT_MANIFEST: "1"
+          BOOKWARD_VITEST_CACHE_MANIFEST: ${{ runner.temp }}/bookward-vitest-cache-manifest.txt
           DBUS_SESSION_BUS_ADDRESS: /dev/null
           DBUS_SYSTEM_BUS_ADDRESS: /dev/null
         run: npm test
+
+      - name: Prune unreferenced Vitest cache entries
+        env:
+          BOOKWARD_VITEST_CACHE_MANIFEST: ${{ runner.temp }}/bookward-vitest-cache-manifest.txt
+        run: node -e "import('./src/lib/components/svelte-dom-test-harness.ts').then(({ pruneVitestBundleCache }) => pruneVitestBundleCache())"
 
       - name: Save production build for integration smoke
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
