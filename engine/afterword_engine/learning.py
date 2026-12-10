@@ -1030,6 +1030,109 @@ def _latest_preceding_impression(
     )
 
 
+def resolve_preceding_discover_impression_in_connection(
+    con,
+    candidate_id: int,
+    read_time: datetime | None,
+    day_precision: bool,
+    *,
+    read_timezone: str | None = None,
+    preferred_run_id: str | None = None,
+    active_save_run_ids: Mapping[int, str] | None = None,
+    latest_impression_cache: dict[tuple[int, int], Any] | None = None,
+):
+    """Resolve the preceding Discover impression for a candidate read.
+
+    Precedence order:
+    1. Explicit or prior ``manual-read:`` ``preferred_run_id`` (if Discover and preceding cutoff).
+    2. Active shortlist save run via preloaded ``active_save_run_ids`` or ``active_save_run_id_in_connection``.
+    3. Latest preceding Discover impression before ``_impression_cutoff_us`` using ``read_timezone``.
+    """
+    if read_time is None:
+        return None
+    cid = int(candidate_id)
+    cutoff_us = _impression_cutoff_us(
+        read_time, day_precision, read_timezone=read_timezone
+    )
+
+    def _valid_preceding_run_impression(run_id: str | None):
+        normalized = str(run_id or "").strip()
+        if not normalized:
+            return None
+        imp = _run_impression(con, normalized, cid)
+        if imp is None or int(imp["is_discover"]) != 1:
+            return None
+        imp_time, _ = _read_time(imp["presented_at"])
+        if imp_time is None or _impression_cutoff_us(imp_time, False) >= cutoff_us:
+            return None
+        return imp
+
+    preferred_imp = _valid_preceding_run_impression(preferred_run_id)
+    if preferred_imp is not None:
+        return preferred_imp
+
+    if active_save_run_ids is not None:
+        active_save_run_id = active_save_run_ids.get(cid)
+    else:
+        active_save_run_id = active_save_run_id_in_connection(con, cid)
+    save_imp = _valid_preceding_run_impression(active_save_run_id)
+    if save_imp is not None:
+        return save_imp
+
+    if latest_impression_cache is not None:
+        cache_key = (cid, cutoff_us)
+        if cache_key not in latest_impression_cache:
+            latest_impression_cache[cache_key] = (
+                _latest_preceding_impression_before_cutoff(con, cid, cutoff_us)
+            )
+        return latest_impression_cache[cache_key]
+    return _latest_preceding_impression_before_cutoff(con, cid, cutoff_us)
+
+
+def _extract_existing_read_metadata(
+    existing_events: Iterable[Mapping[str, Any]],
+    *,
+    day_precision: bool,
+    explicit_read_timezone: str | None = None,
+    replace_read_timezone: bool = False,
+) -> tuple[str | None, str | None]:
+    """Extract ``(effective_read_timezone, existing_rated_at)`` from read events.
+
+    Preserves stored ``read_timezone`` for day-precision reads and drops it when
+    a read has full timestamp precision or when ``replace_read_timezone`` is set
+    (or a valid ``explicit_read_timezone`` replaces it).
+    """
+    events_list = list(existing_events)
+    existing_rated_at = next(
+        (ts for ev in events_list if (ts := _event_rated_at(ev.get("metadata")))),
+        None,
+    )
+    if not day_precision:
+        return None, existing_rated_at
+    validated_explicit = validated_iana_timezone(explicit_read_timezone)
+    if replace_read_timezone:
+        return validated_explicit, existing_rated_at
+    if validated_explicit is not None:
+        return validated_explicit, existing_rated_at
+    stored_tz = next(
+        (
+            tz
+            for ev in events_list
+            if str(ev.get("event_key") or "").startswith("manual-read:")
+            and (tz := _event_read_timezone(ev.get("metadata"))) is not None
+        ),
+        None,
+    ) or next(
+        (
+            tz
+            for ev in events_list
+            if (tz := _event_read_timezone(ev.get("metadata"))) is not None
+        ),
+        None,
+    )
+    return stored_tz, existing_rated_at
+
+
 def _normalized_read_rating(raw_rating: Any) -> float | None:
     if raw_rating is None or isinstance(raw_rating, bool):
         return None
@@ -1097,7 +1200,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
     existing_read_events_by_read_id: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for event_row in con.execute(
         "SELECT id,event_key,run_id,candidate_id,occurred_at,metadata "
-        "FROM recommendation_events WHERE event_type='read'"
+        "FROM recommendation_events WHERE event_type='read' ORDER BY id ASC"
     ).fetchall():
         event_dict = dict(event_row)
         key = str(event_dict["event_key"])
@@ -1119,6 +1222,9 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
         }
 
     candidate_lookup = AsymmetricIdentityLookup.from_rows(candidates)
+    active_save_run_ids = active_save_run_ids_in_connection(
+        con, (int(item["id"]) for item in candidates)
+    )
     read_cursor = con.execute("SELECT * FROM reads ORDER BY id")
     metadata_by_read_id: dict[int, dict[str, Any]] = {}
     try:
@@ -1162,14 +1268,16 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             read_time, day_precision = _read_time(read.get("created_at"))
 
         existing_events = existing_read_events_by_read_id.get(read_id, [])
-        existing_rated_at = next(
-            (ts for ev in existing_events if (ts := _event_rated_at(ev.get("metadata")))),
-            None,
+        effective_read_timezone, existing_rated_at = _extract_existing_read_metadata(
+            existing_events,
+            day_precision=day_precision,
         )
         metadata: dict[str, Any] = {
             "read_source": str(read.get("source") or "unknown")[:32],
             "time_precision": "day" if day_precision else "timestamp",
         }
+        if effective_read_timezone:
+            metadata["read_timezone"] = effective_read_timezone
         read_value = _normalized_read_rating(read.get("rating"))
         if existing_rated_at and read_value is not None:
             metadata["rated_at"] = existing_rated_at
@@ -1208,21 +1316,25 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
 
         exact_identity = book_identity(read["title"], read["author"])
         read_isbn_keys = _isbn_match_keys(read)
-        cutoff_us = _impression_cutoff_us(read_time, day_precision)
-        impressions_by_candidate: dict[int, Any] = {}
-        for cand_id in matched_by_id:
-            cache_key = (cand_id, cutoff_us)
-            if cache_key not in latest_impression_by_candidate_cutoff:
-                latest_impression_by_candidate_cutoff[cache_key] = (
-                    _latest_preceding_impression_before_cutoff(
-                        con,
-                        cand_id,
-                        cutoff_us,
-                    )
-                )
-            impressions_by_candidate[cand_id] = (
-                latest_impression_by_candidate_cutoff[cache_key]
+        prior_manual_run_id_by_candidate = {
+            int(ev["candidate_id"]): str(ev["run_id"]).strip()
+            for ev in existing_events
+            if str(ev.get("event_key") or "").startswith("manual-read:")
+            and str(ev.get("run_id") or "").strip()
+        }
+        impressions_by_candidate: dict[int, Any] = {
+            cand_id: resolve_preceding_discover_impression_in_connection(
+                con,
+                cand_id,
+                read_time,
+                day_precision,
+                read_timezone=effective_read_timezone,
+                preferred_run_id=prior_manual_run_id_by_candidate.get(cand_id),
+                active_save_run_ids=active_save_run_ids,
+                latest_impression_cache=latest_impression_by_candidate_cutoff,
             )
+            for cand_id in matched_by_id
+        }
 
         def _candidate_rank_key(item: dict[str, Any]):
             cand_id = int(item["id"])
@@ -1636,10 +1748,20 @@ def select_best_candidate_for_read_in_connection(
     if not matched_by_id:
         return None, None
 
+    active_save_run_ids = (
+        active_save_run_ids_in_connection(con, matched_by_id.keys())
+        if read_time is not None
+        else {}
+    )
     impressions_by_candidate: dict[int, Any] = {
         cand_id: (
-            _latest_preceding_impression(
-                con, cand_id, read_time, day_precision, read_timezone=read_timezone
+            resolve_preceding_discover_impression_in_connection(
+                con,
+                cand_id,
+                read_time,
+                day_precision,
+                read_timezone=read_timezone,
+                active_save_run_ids=active_save_run_ids,
             )
             if read_time is not None
             else None
@@ -1653,7 +1775,7 @@ def select_best_candidate_for_read_in_connection(
         imp_sort = (
             _impression_sort_key(imp)
             if imp is not None
-            else (datetime.min.replace(tzinfo=UTC), 0)
+            else (0, datetime.min.replace(tzinfo=UTC), 0)
         )
         return (
             1 if imp is not None else 0,
@@ -1698,6 +1820,7 @@ def sync_read_rating_in_connection(
     *,
     rated_at: str | None = None,
     preserve_only: bool = False,
+    read_timezone: str | None = None,
 ) -> dict[str, int]:
     """Synchronize read telemetry and attributed outcomes after an inline rating edit."""
 
@@ -1716,6 +1839,11 @@ def sync_read_rating_in_connection(
         read_time, day_precision = _read_time(read.get("created_at"))
 
     existing_events = load_read_events_for_read_in_connection(con, read_id)
+    effective_read_timezone, existing_rated_at = _extract_existing_read_metadata(
+        existing_events,
+        day_precision=day_precision,
+        explicit_read_timezone=read_timezone,
+    )
 
     events_updated = outcomes_created = outcomes_updated = 0
     if existing_events:
@@ -1784,6 +1912,7 @@ def sync_read_rating_in_connection(
                 read,
                 read_time=read_time,
                 day_precision=day_precision,
+                read_timezone=effective_read_timezone,
             )
             if best_cand is not None and best_imp is not None:
                 best_cid = int(best_cand["id"])
@@ -1911,20 +2040,12 @@ def sync_read_rating_in_connection(
                 "read_source": str(read.get("source") or "unknown")[:32],
                 "time_precision": "day" if day_precision else "timestamp",
             }
+            if effective_read_timezone:
+                fallback_meta["read_timezone"] = effective_read_timezone
             saved_rated_at = (
                 None
                 if rating_value is None
-                else (
-                    effective_rated_at
-                    or next(
-                        (
-                            ts
-                            for ev in existing_events
-                            if (ts := _event_rated_at(ev.get("metadata")))
-                        ),
-                        None,
-                    )
-                )
+                else (effective_rated_at or existing_rated_at)
             )
             if saved_rated_at:
                 fallback_meta["rated_at"] = saved_rated_at
@@ -1962,6 +2083,7 @@ def sync_read_rating_in_connection(
         read,
         read_time=read_time,
         day_precision=day_precision,
+        read_timezone=effective_read_timezone,
     )
     if not candidate:
         return {
@@ -1984,6 +2106,8 @@ def sync_read_rating_in_connection(
             else ("day" if day_precision else "timestamp")
         ),
     }
+    if effective_read_timezone:
+        metadata["read_timezone"] = effective_read_timezone
     if effective_rated_at is not None:
         metadata["rated_at"] = effective_rated_at
     result = record_event_in_connection(
@@ -2038,6 +2162,7 @@ def reconcile_read_outcomes_in_connection(
             read_row,
             rated_at=rated_at,
             preserve_only=not rating_updated,
+            read_timezone=read_timezone,
         )
         if synced["outcomes_updated"]:
             outcome_state = "updated"
@@ -2068,9 +2193,11 @@ def reconcile_read_outcomes_in_connection(
     event_key: str | None = None
     event_source = "read_import"
     existing_meta: dict[str, Any] = {}
-    existing_rated_at = next(
-        (ts for ev in existing_events if (ts := _event_rated_at(ev.get("metadata")))),
-        None,
+    effective_read_timezone, existing_rated_at = _extract_existing_read_metadata(
+        existing_events,
+        day_precision=day_precision,
+        explicit_read_timezone=read_timezone,
+        replace_read_timezone=read_at_updated,
     )
     if existing_events:
         chosen = next(
@@ -2098,60 +2225,25 @@ def reconcile_read_outcomes_in_connection(
     skip_attribution = force_historical or (
         was_historical_triage and not read_at_updated and not existing_outcomes
     )
-    effective_read_timezone = (
-        validated_iana_timezone(read_timezone)
-        if read_at_updated
-        else (
-            validated_iana_timezone(read_timezone)
-            or _event_read_timezone(existing_meta)
-        )
-    )
-    if not day_precision:
-        effective_read_timezone = None
 
     impression = None
     if candidate_id is not None and read_time is not None and not skip_attribution:
         is_manual_read_choice = chosen is not None and str(chosen["event_key"]).startswith(
             "manual-read:"
         )
-        if is_manual_read_choice and chosen is not None:
-            prior_run_id = str(chosen.get("run_id") or "").strip()
-            if prior_run_id:
-                prior_imp = _run_impression(con, prior_run_id, candidate_id)
-                if (
-                    prior_imp is not None
-                    and int(prior_imp["is_discover"]) == 1
-                    and _impression_precedes(
-                        prior_imp,
-                        read_time,
-                        day_precision,
-                        read_timezone=effective_read_timezone,
-                    )
-                ):
-                    impression = prior_imp
-        if impression is None:
-            active_save_run_id = active_save_run_id_in_connection(con, candidate_id)
-            if active_save_run_id:
-                save_imp = _run_impression(con, active_save_run_id, candidate_id)
-                if (
-                    save_imp is not None
-                    and int(save_imp["is_discover"]) == 1
-                    and _impression_precedes(
-                        save_imp,
-                        read_time,
-                        day_precision,
-                        read_timezone=effective_read_timezone,
-                    )
-                ):
-                    impression = save_imp
-        if impression is None:
-            impression = _latest_preceding_impression(
-                con,
-                candidate_id,
-                read_time,
-                day_precision,
-                read_timezone=effective_read_timezone,
-            )
+        prior_run_id = (
+            str(chosen.get("run_id") or "").strip() or None
+            if is_manual_read_choice and chosen is not None
+            else None
+        )
+        impression = resolve_preceding_discover_impression_in_connection(
+            con,
+            candidate_id,
+            read_time,
+            day_precision,
+            read_timezone=effective_read_timezone,
+            preferred_run_id=prior_run_id,
+        )
         if impression is None or (read_at_updated and not is_manual_read_choice):
             best_cand, best_imp = select_best_candidate_for_read_in_connection(
                 con,

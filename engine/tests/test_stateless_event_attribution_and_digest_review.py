@@ -22,6 +22,7 @@ from afterword_engine.event_reversals import (
 from afterword_engine.learning import (
     _impression_cutoff_us,
     _impression_precedes,
+    attribute_read_outcomes,
     create_recommendation_run,
 )
 from afterword_engine.main import _record_librarr_import_in_connection, app
@@ -406,3 +407,240 @@ def test_api_v1_overview_untracked_undo_filters_and_telemetry_rejects_librarr_im
         ).fetchall()
     ]
     assert kept == ["k1", "k4"]
+
+
+def test_attribute_read_outcomes_preserves_local_midnight_timezone_rank_score_and_evidence(database):
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        target_id = _seed_candidate(
+            con, title="Pacific Sync Survivor", author="West Coast Sync", score=91.5
+        )
+
+    run_id = create_recommendation_run(
+        [{"id": target_id, "score": 91.5, "status": "recommended", "propensity": 1.0}],
+        status="recommended",
+        limit=10,
+        offset=0,
+    )
+    # 2026-12-04 18:00 PST == 2026-12-05T02:00:00+00:00
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-12-05T02:00:00+00:00', "
+            "visible_at='2026-12-05T02:00:00+00:00' WHERE run_id=?",
+            (run_id,),
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        mark_res = client.post(
+            f"/api/recommendations/{target_id}/read",
+            json={
+                "rating": 5,
+                "read_at": "2026-12-05",
+                "timezone": "America/Los_Angeles",
+                "run_id": run_id,
+            },
+        )
+        assert mark_res.status_code == 200
+        read_id = mark_res.json()["read_id"]
+
+        before_ev_revs = row(
+            "SELECT COUNT(*) count FROM recommendation_evidence_events"
+        )["count"]
+        before_out_revs = row(
+            "SELECT COUNT(*) count FROM recommendation_evidence_outcomes"
+        )["count"]
+
+        summary = attribute_read_outcomes()
+        assert summary["outcomes_created"] == 0
+        assert summary["outcomes_updated"] == 0
+
+        ev = row(
+            "SELECT run_id, metadata FROM recommendation_events "
+            "WHERE candidate_id=? AND event_type='read'",
+            (target_id,),
+        )
+        assert ev["run_id"] == run_id
+        assert json.loads(ev["metadata"])["read_timezone"] == "America/Los_Angeles"
+
+        outcome = row(
+            "SELECT i.run_id, o.label_kind FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id=o.impression_id WHERE o.read_id=?",
+            (read_id,),
+        )
+        assert outcome == {"run_id": run_id, "label_kind": "rating_positive"}
+
+        assert (
+            row("SELECT COUNT(*) count FROM recommendation_evidence_events")["count"]
+            == before_ev_revs
+        )
+        assert (
+            row("SELECT COUNT(*) count FROM recommendation_evidence_outcomes")["count"]
+            == before_out_revs
+        )
+
+        history = client.get("/api/reading-history").json()
+        entry = next(item for item in history if item["id"] == read_id)
+        assert entry["rank_score"] == pytest.approx(91.5)
+
+
+def test_attribute_read_outcomes_preserves_explicit_manual_and_shortlist_run_provenance(database):
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        manual_cid = _seed_candidate(
+            con, title="Manual Provenance Book", author="Manual Author", score=82.0
+        )
+        shortlist_cid = _seed_candidate(
+            con, title="Shortlist Provenance Book", author="Shortlist Author", score=86.0
+        )
+
+    run_1 = create_recommendation_run(
+        [
+            {"id": manual_cid, "score": 82.0, "status": "recommended", "propensity": 1.0},
+            {"id": shortlist_cid, "score": 86.0, "status": "recommended", "propensity": 1.0},
+        ],
+        status="recommended",
+        limit=10,
+        offset=0,
+    )
+    run_2 = create_recommendation_run(
+        [
+            {"id": manual_cid, "score": 96.0, "status": "recommended", "propensity": 1.0},
+            {"id": shortlist_cid, "score": 95.0, "status": "recommended", "propensity": 1.0},
+        ],
+        status="recommended",
+        limit=10,
+        offset=0,
+    )
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-12-01T10:00:00+00:00', "
+            "visible_at='2026-12-01T10:00:00+00:00' WHERE run_id=?",
+            (run_1,),
+        )
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-12-03T10:00:00+00:00', "
+            "visible_at='2026-12-03T10:00:00+00:00' WHERE run_id=?",
+            (run_2,),
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # 1. Explicit-run manual read on run_1 even though run_2 is newer.
+        mark_res = client.post(
+            f"/api/recommendations/{manual_cid}/read",
+            json={"rating": 5, "read_at": "2026-12-05", "run_id": run_1},
+        )
+        assert mark_res.status_code == 200
+        manual_read_id = mark_res.json()["read_id"]
+
+        # 2. Shortlist save from run_1, then synced read arrives (no manual-read event).
+        save_res = client.post(
+            f"/api/recommendations/{shortlist_cid}/feedback",
+            json={"action": "save", "run_id": run_1},
+        )
+        assert save_res.status_code == 200
+
+    with transaction() as con:
+        shortlist_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Shortlist Provenance Book','Shortlist Author',5,'2026-12-05','goodreads_csv')"
+            ).lastrowid
+        )
+
+    before_manual_ev = row(
+        "SELECT COUNT(*) count FROM recommendation_evidence_events WHERE candidate_id=? AND event_type='read'",
+        (manual_cid,),
+    )["count"]
+
+    first_summary = attribute_read_outcomes()
+    assert first_summary["outcomes_created"] == 1
+    assert first_summary["outcomes_updated"] == 0
+
+    manual_outcome = row(
+        "SELECT i.run_id FROM recommendation_outcomes o "
+        "JOIN recommendation_impressions i ON i.id=o.impression_id WHERE o.read_id=?",
+        (manual_read_id,),
+    )
+    assert manual_outcome == {"run_id": run_1}
+    assert (
+        row(
+            "SELECT COUNT(*) count FROM recommendation_evidence_events WHERE candidate_id=? AND event_type='read'",
+            (manual_cid,),
+        )["count"]
+        == before_manual_ev
+    )
+
+    shortlist_outcome = row(
+        "SELECT i.run_id FROM recommendation_outcomes o "
+        "JOIN recommendation_impressions i ON i.id=o.impression_id WHERE o.read_id=?",
+        (shortlist_read_id,),
+    )
+    assert shortlist_outcome == {"run_id": run_1}
+
+    # Second bulk attribution is completely idempotent with zero new evidence revisions.
+    before_ev_total = row("SELECT COUNT(*) count FROM recommendation_evidence_events")["count"]
+    before_out_total = row("SELECT COUNT(*) count FROM recommendation_evidence_outcomes")["count"]
+    second_summary = attribute_read_outcomes()
+    assert second_summary["outcomes_created"] == 0
+    assert second_summary["outcomes_updated"] == 0
+    assert row("SELECT COUNT(*) count FROM recommendation_evidence_events")["count"] == before_ev_total
+    assert row("SELECT COUNT(*) count FROM recommendation_evidence_outcomes")["count"] == before_out_total
+
+
+def test_reading_history_parses_three_part_read_event_key_timezone(database):
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        target_id = _seed_candidate(
+            con, title="Three Part Key Book", author="Key Author", score=88.5
+        )
+
+    run_id = create_recommendation_run(
+        [{"id": target_id, "score": 88.5, "status": "recommended", "propensity": 1.0}],
+        status="recommended",
+        limit=10,
+        offset=0,
+    )
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-12-05T02:00:00+00:00', "
+            "visible_at='2026-12-05T02:00:00+00:00' WHERE run_id=?",
+            (run_id,),
+        )
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Three Part Key Book','Key Author',5,'2026-12-05','manual')"
+            ).lastrowid
+        )
+        # Seed a 3-part read:<read_id>:<candidate_id> event without an outcome row
+        # so reading_history must parse the 3-part event_key directly.
+        con.execute(
+            "INSERT INTO recommendation_events("
+            "event_key,run_id,candidate_id,event_type,value,source,occurred_at,metadata"
+            ") VALUES(?,?,?,?,?,?,?,?)",
+            (
+                f"read:{read_id:08d}:{target_id}",
+                None,
+                target_id,
+                "read",
+                5.0,
+                "read_import",
+                "2026-12-05",
+                json.dumps(
+                    {
+                        "read_source": "manual",
+                        "time_precision": "day",
+                        "read_timezone": "America/Los_Angeles",
+                    }
+                ),
+            ),
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        history = client.get("/api/reading-history").json()
+        entry = next(item for item in history if item["id"] == read_id)
+        assert entry["rank_score"] == pytest.approx(88.5)
+

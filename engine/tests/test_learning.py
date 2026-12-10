@@ -7208,3 +7208,274 @@ def test_decision_v4_and_v3_archive_replay_and_scoring_v4_invariance(database):
     ]
     v3_record = {**v4_evidence, "decision": v3_decision}
     assert verify_decision_evidence_replay(v3_record)["matches_archived"] is True
+
+
+def test_sync_read_rating_uses_stored_read_timezone_and_preserves_fallback_metadata(database):
+    from afterword_engine.learning import sync_read_rating_in_connection
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM reads")
+        other_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,genres,score,status,source_id,normalized_key) "
+                "VALUES('Unrelated Edition','Pacific Author','[\"Sci-Fi\"]',70.0,'recommended',?,'unrelated-tz')",
+                (source_id,),
+            ).lastrowid
+        )
+        target_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,genres,score,status,source_id,normalized_key) "
+                "VALUES('Pacific Rating Sync','Pacific Author','[\"Sci-Fi\"]',93.0,'recommended',?,'pacific-tz')",
+                (source_id,),
+            ).lastrowid
+        )
+        fallback_target_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,genres,score,status,source_id,normalized_key) "
+                "VALUES('Pacific Fallback Sync','Pacific Author','[\"Sci-Fi\"]',94.0,'recommended',?,'pacific-fb-tz')",
+                (source_id,),
+            ).lastrowid
+        )
+        for cid in (other_cid, target_cid, fallback_target_cid):
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1.0 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+
+    run_id = create_recommendation_run(
+        [
+            {"id": target_cid, "score": 93.0, "status": "recommended", "propensity": 1.0},
+            {"id": fallback_target_cid, "score": 94.0, "status": "recommended", "propensity": 1.0},
+        ],
+        status="recommended",
+        limit=10,
+        offset=0,
+    )
+    # 2026-12-04 18:00 PST == 2026-12-05T02:00:00+00:00
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-12-05T02:00:00+00:00', "
+            "visible_at='2026-12-05T02:00:00+00:00' WHERE run_id=?",
+            (run_id,),
+        )
+        # Case 1: Unlinked event on the matching candidate carrying stored read_timezone.
+        read_id_1 = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Pacific Rating Sync','Pacific Author',5,'2026-12-05','manual')"
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO recommendation_events("
+            "event_key,run_id,candidate_id,event_type,value,source,occurred_at,metadata"
+            ") VALUES(?,?,?,?,?,?,?,?)",
+            (
+                f"read:{read_id_1:08d}",
+                None,
+                target_cid,
+                "read",
+                None,
+                "read_import",
+                "2026-12-05",
+                json.dumps(
+                    {
+                        "read_source": "manual",
+                        "time_precision": "day",
+                        "read_timezone": "America/Los_Angeles",
+                    }
+                ),
+            ),
+        )
+        read_row_1 = dict(con.execute("SELECT * FROM reads WHERE id=?", (read_id_1,)).fetchone())
+        res_1 = sync_read_rating_in_connection(con, read_row_1)
+        assert res_1["outcomes_created"] == 1
+
+        # Case 2: Unlinked event pointing to a different candidate triggers fallback_best
+        # and retains read_timezone in fallback event metadata.
+        read_id_2 = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Pacific Fallback Sync','Pacific Author',4,'2026-12-05','manual')"
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO recommendation_events("
+            "event_key,run_id,candidate_id,event_type,value,source,occurred_at,metadata"
+            ") VALUES(?,?,?,?,?,?,?,?)",
+            (
+                f"read:{read_id_2:08d}",
+                None,
+                other_cid,
+                "read",
+                None,
+                "read_import",
+                "2026-12-05",
+                json.dumps(
+                    {
+                        "read_source": "manual",
+                        "time_precision": "day",
+                        "read_timezone": "America/Los_Angeles",
+                    }
+                ),
+            ),
+        )
+        read_row_2 = dict(con.execute("SELECT * FROM reads WHERE id=?", (read_id_2,)).fetchone())
+        res_2 = sync_read_rating_in_connection(con, read_row_2)
+        assert res_2["outcomes_created"] == 1
+
+    outcome_1 = row(
+        "SELECT i.run_id, o.label_kind FROM recommendation_outcomes o "
+        "JOIN recommendation_impressions i ON i.id=o.impression_id WHERE o.read_id=?",
+        (read_id_1,),
+    )
+    assert outcome_1 == {"run_id": run_id, "label_kind": "rating_positive"}
+
+    fallback_ev = row(
+        "SELECT run_id, metadata FROM recommendation_events WHERE event_key=?",
+        (f"read:{read_id_2:08d}:{fallback_target_cid}",),
+    )
+    assert fallback_ev["run_id"] == run_id
+    assert json.loads(fallback_ev["metadata"])["read_timezone"] == "America/Los_Angeles"
+
+
+def test_select_best_candidate_prefers_active_shortlist_save_run_over_newer_discover_run(database):
+    from datetime import UTC, datetime
+    from afterword_engine.learning import select_best_candidate_for_read_in_connection
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM candidates")
+        cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,genres,score,status,source_id,normalized_key) "
+                "VALUES('Shortlist Precedence Book','Precedence Author','[\"Sci-Fi\"]',88.0,'saved',?,'shortlist-prec')",
+                (source_id,),
+            ).lastrowid
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1.0 "
+            "WHERE candidate_id=?",
+            (cid,),
+        )
+
+    run_1 = create_recommendation_run(
+        [{"id": cid, "score": 88.0, "status": "recommended", "propensity": 1.0}],
+        status="recommended",
+        limit=10,
+        offset=0,
+    )
+    run_2 = create_recommendation_run(
+        [{"id": cid, "score": 95.0, "status": "recommended", "propensity": 1.0}],
+        status="recommended",
+        limit=10,
+        offset=0,
+    )
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-12-01T10:00:00+00:00', "
+            "visible_at='2026-12-01T10:00:00+00:00' WHERE run_id=?",
+            (run_1,),
+        )
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-12-03T10:00:00+00:00', "
+            "visible_at='2026-12-03T10:00:00+00:00' WHERE run_id=?",
+            (run_2,),
+        )
+        record_event_in_connection(
+            con,
+            event_key="save-precedence-1",
+            candidate_id=cid,
+            event_type="save",
+            run_id=run_1,
+            source="ui",
+            occurred_at="2026-12-01T12:00:00+00:00",
+        )
+        best_cand, best_imp = select_best_candidate_for_read_in_connection(
+            con,
+            {"title": "Shortlist Precedence Book", "author": "Precedence Author"},
+            read_time=datetime(2026, 12, 5, tzinfo=UTC),
+            day_precision=True,
+        )
+
+    assert best_cand is not None
+    assert int(best_cand["id"]) == cid
+    assert best_imp is not None
+    assert best_imp["run_id"] == run_1
+
+
+def test_attribute_read_outcomes_drops_read_timezone_for_timestamp_precision_reads(database):
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM reads")
+        cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,genres,score,status,source_id,normalized_key) "
+                "VALUES('Timestamp Precision Book','Time Author','[\"Sci-Fi\"]',85.0,'recommended',?,'ts-prec')",
+                (source_id,),
+            ).lastrowid
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1.0 "
+            "WHERE candidate_id=?",
+            (cid,),
+        )
+
+    run_id = create_recommendation_run(
+        [{"id": cid, "score": 85.0, "status": "recommended", "propensity": 1.0}],
+        status="recommended",
+        limit=10,
+        offset=0,
+    )
+    with transaction() as con:
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at='2026-12-01T10:00:00+00:00', "
+            "visible_at='2026-12-01T10:00:00+00:00' WHERE run_id=?",
+            (run_id,),
+        )
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source) "
+                "VALUES('Timestamp Precision Book','Time Author',5,'2026-12-05T18:30:00+00:00','manual')"
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO recommendation_events("
+            "event_key,run_id,candidate_id,event_type,value,source,occurred_at,metadata"
+            ") VALUES(?,?,?,?,?,?,?,?)",
+            (
+                f"read:{read_id:08d}",
+                run_id,
+                cid,
+                "read",
+                5.0,
+                "read_import",
+                "2026-12-05T18:30:00+00:00",
+                json.dumps(
+                    {
+                        "read_source": "manual",
+                        "time_precision": "day",
+                        "read_timezone": "America/Los_Angeles",
+                    }
+                ),
+            ),
+        )
+
+    attribute_read_outcomes()
+    ev = row(
+        "SELECT metadata FROM recommendation_events WHERE event_key=?",
+        (f"read:{read_id:08d}",),
+    )
+    parsed = json.loads(ev["metadata"])
+    assert parsed["time_precision"] == "timestamp"
+    assert "read_timezone" not in parsed
+
