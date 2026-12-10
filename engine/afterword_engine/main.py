@@ -1294,21 +1294,42 @@ def _load_association_job_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]
     return safe_association_settings(), rows("SELECT * FROM reads ORDER BY id")
 
 
-def _reconcile_post_audit_sources() -> list[dict[str, Any]]:
-    """Reconcile web source health after candidate quality audits or metadata refreshes."""
+def _reconcile_post_audit_sources(
+    *,
+    source_ids: Iterable[int] | None = None,
+    connection=None,
+) -> list[dict[str, Any]]:
+    """Reconcile web and pasted source health after candidate quality audits, metadata refreshes, or filter updates."""
+
+    scoped_ids: list[int] | None = None
+    if source_ids is not None:
+        scoped_ids = [int(sid) for sid in source_ids]
+        if not scoped_ids:
+            return []
 
     reference_time = datetime.now(UTC)
-    changed_sources: list[dict[str, Any]] = []
-    with transaction() as con:
-        target_sources = con.execute(
-            "SELECT * FROM sources WHERE kind IN ('web', 'pasted') "
-            "AND (last_status LIKE 'ok:%' OR last_status IN ('unverified:0','filtered:0') "
-            "OR last_status LIKE 'deferred:%') ORDER BY id ASC"
-        ).fetchall()
+
+    def _apply(con) -> list[dict[str, Any]]:
+        changed_sources: list[dict[str, Any]] = []
+        if scoped_ids is not None:
+            scope_placeholders = ",".join("?" for _ in scoped_ids)
+            target_sources = con.execute(
+                "SELECT * FROM sources WHERE kind IN ('web', 'pasted') "
+                f"AND id IN ({scope_placeholders}) "
+                "AND (last_status LIKE 'ok:%' OR last_status IN ('unverified:0','filtered:0') "
+                "OR last_status LIKE 'deferred:%') ORDER BY id ASC",
+                scoped_ids,
+            ).fetchall()
+        else:
+            target_sources = con.execute(
+                "SELECT * FROM sources WHERE kind IN ('web', 'pasted') "
+                "AND (last_status LIKE 'ok:%' OR last_status IN ('unverified:0','filtered:0') "
+                "OR last_status LIKE 'deferred:%') ORDER BY id ASC"
+            ).fetchall()
         if not target_sources:
             return []
-        source_ids = [int(item["id"]) for item in target_sources]
-        placeholders = ",".join("?" for _ in source_ids)
+        target_source_ids = [int(item["id"]) for item in target_sources]
+        placeholders = ",".join("?" for _ in target_source_ids)
         linked_rows = con.execute(
             f"""SELECT s.id AS linked_source_id,c.id,c.status,c.genres,c.cover_url,
             COALESCE(q.quality_status,'pending') AS quality_status,
@@ -1321,7 +1342,7 @@ def _reconcile_post_audit_sources() -> list[dict[str, Any]]:
                 ))
             ) LEFT JOIN candidate_quality q ON q.candidate_id=c.id
             WHERE s.id IN ({placeholders})""",
-            source_ids,
+            target_source_ids,
         ).fetchall()
         candidates_by_source: dict[int, list[dict[str, Any]]] = {}
         for item in linked_rows:
@@ -1381,7 +1402,12 @@ def _reconcile_post_audit_sources() -> list[dict[str, Any]]:
                 updated_row = con.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
                 if updated_row is not None:
                     changed_sources.append(_serialize_source(updated_row))
-    return changed_sources
+        return changed_sources
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
 
 def _reset_source_outage_quarantines(source_id: int, *, connection=None) -> int:
     """Reset outage-quarantined candidates attributed to a refreshed source back to pending."""
@@ -14579,6 +14605,8 @@ def update_source(source_id: int, payload: SourceUpdateIn):
                 ) from exc
             if payload.filters is not None:
                 reconcile_hidden_candidates(con)
+                if source["kind"] == "pasted":
+                    _reconcile_post_audit_sources(source_ids=[source_id], connection=con)
 
     filters = (
         payload.filters.model_dump()

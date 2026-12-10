@@ -668,3 +668,163 @@ def test_append_rename_and_filter_pasted_source(tmp_path, monkeypatch):
         piranesi = row("SELECT status FROM candidates WHERE title='Piranesi'")
         assert piranesi is not None
         assert piranesi["status"] == "hidden"
+
+
+def test_pasted_source_filter_update_reconciles_status_transitions(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+    with TestClient(app, headers=authenticated_headers()) as client:
+        create_resp = client.post(
+            "/api/sources/paste",
+            json={
+                "name": "Filtered Shelf",
+                "text": "James — Percival Everett\nPiranesi (Susanna Clarke)\n",
+            },
+        )
+        assert create_resp.status_code == 200, create_resp.text
+        source_id = create_resp.json()["id"]
+
+        # Create a second pasted source to ensure scoped reconciliation does not touch unrelated sources.
+        other_resp = client.post(
+            "/api/sources/paste",
+            json={
+                "name": "Other Shelf",
+                "text": "Dune by Frank Herbert\n",
+            },
+        )
+        assert other_resp.status_code == 200, other_resp.text
+        other_source_id = other_resp.json()["id"]
+
+        with transaction() as con:
+            con.execute(
+                "UPDATE candidates SET genres=? WHERE title='James'",
+                ('["historical fiction"]',),
+            )
+            con.execute(
+                "UPDATE candidates SET genres=? WHERE title='Piranesi'",
+                ('["fantasy"]',),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted' "
+                "WHERE candidate_id IN (SELECT id FROM candidates WHERE source_id=?)",
+                (source_id,),
+            )
+            # Mark other source's candidate quarantined so a global reconcile would mutate it.
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='quarantine', flags_json='[\"unverified\"]' "
+                "WHERE candidate_id IN (SELECT id FROM candidates WHERE source_id=?)",
+                (other_source_id,),
+            )
+
+        # Restricting filters to match zero accepted candidates transitions ok:2 -> filtered:0 immediately.
+        restrict_resp = client.put(
+            f"/api/sources/{source_id}",
+            json={"filters": {"include_genres": ["science fiction"], "exclude_genres": []}},
+        )
+        assert restrict_resp.status_code == 200, restrict_resp.text
+        restricted = restrict_resp.json()
+        assert restricted["source"]["last_status"] == "filtered:0"
+        assert row("SELECT last_status FROM sources WHERE id=?", (source_id,))["last_status"] == "filtered:0"
+        # Scoped reconciliation leaves unrelated pasted source untouched.
+        assert row("SELECT last_status FROM sources WHERE id=?", (other_source_id,))["last_status"] == "ok:1"
+
+        # Relaxing filters to match one accepted candidate transitions filtered:0 -> ok:1 immediately.
+        relax_resp = client.put(
+            f"/api/sources/{source_id}",
+            json={"filters": {"include_genres": [], "exclude_genres": ["fantasy"]}},
+        )
+        assert relax_resp.status_code == 200, relax_resp.text
+        relaxed = relax_resp.json()
+        assert relaxed["source"]["last_status"] == "ok:1"
+        assert row("SELECT last_status FROM sources WHERE id=?", (source_id,))["last_status"] == "ok:1"
+
+        # Clearing filters while already ok:N keeps healthy status; excluding all again yields filtered:0,
+        # then clearing restores ok:2.
+        zero_again_resp = client.put(
+            f"/api/sources/{source_id}",
+            json={"filters": {"include_genres": [], "exclude_genres": ["fantasy", "historical fiction"]}},
+        )
+        assert zero_again_resp.status_code == 200, zero_again_resp.text
+        assert zero_again_resp.json()["source"]["last_status"] == "filtered:0"
+
+        clear_resp = client.put(
+            f"/api/sources/{source_id}",
+            json={"filters": {"include_genres": [], "exclude_genres": []}},
+        )
+        assert clear_resp.status_code == 200, clear_resp.text
+        assert clear_resp.json()["source"]["last_status"] == "ok:2"
+        assert row("SELECT last_status FROM sources WHERE id=?", (source_id,))["last_status"] == "ok:2"
+
+
+def test_pasted_source_filter_update_preserves_status_with_pending_candidates(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+    with TestClient(app, headers=authenticated_headers()) as client:
+        create_resp = client.post(
+            "/api/sources/paste",
+            json={
+                "name": "Pending Shelf",
+                "text": "James — Percival Everett\nPiranesi (Susanna Clarke)\n",
+            },
+        )
+        assert create_resp.status_code == 200, create_resp.text
+        source_id = create_resp.json()["id"]
+        assert create_resp.json()["source"]["last_status"] == "ok:2"
+
+        # Accept one tagged candidate while keeping the second candidate pending audit.
+        with transaction() as con:
+            con.execute(
+                "UPDATE candidates SET genres=? WHERE title='James'",
+                ('["historical fiction"]',),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted' "
+                "WHERE candidate_id=(SELECT id FROM candidates WHERE title='James')",
+            )
+
+        filter_resp = client.put(
+            f"/api/sources/{source_id}",
+            json={"filters": {"include_genres": ["science fiction"], "exclude_genres": []}},
+        )
+        assert filter_resp.status_code == 200, filter_resp.text
+        assert filter_resp.json()["source"]["last_status"] == "ok:2"
+        assert row("SELECT last_status FROM sources WHERE id=?", (source_id,))["last_status"] == "ok:2"
+
+
+def test_pasted_source_filter_update_prefers_deferred_for_outage_quarantine(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+    with TestClient(app, headers=authenticated_headers()) as client:
+        create_resp = client.post(
+            "/api/sources/paste",
+            json={
+                "name": "Deferred Shelf",
+                "text": "James — Percival Everett\nPiranesi (Susanna Clarke)\n",
+            },
+        )
+        assert create_resp.status_code == 200, create_resp.text
+        source_id = create_resp.json()["id"]
+
+        with transaction() as con:
+            con.execute(
+                "UPDATE candidates SET genres=? WHERE title='James'",
+                ('["historical fiction"]',),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted' "
+                "WHERE candidate_id=(SELECT id FROM candidates WHERE title='James')",
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='quarantine', "
+                "flags_json='[\"catalog_provider_unavailable\"]' "
+                "WHERE candidate_id=(SELECT id FROM candidates WHERE title='Piranesi')",
+            )
+
+        filter_resp = client.put(
+            f"/api/sources/{source_id}",
+            json={"filters": {"include_genres": ["science fiction"], "exclude_genres": []}},
+        )
+        assert filter_resp.status_code == 200, filter_resp.text
+        assert filter_resp.json()["source"]["last_status"] == "deferred:1"
+        assert row("SELECT last_status FROM sources WHERE id=?", (source_id,))["last_status"] == "deferred:1"
+
