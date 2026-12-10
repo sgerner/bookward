@@ -1,0 +1,362 @@
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+from auth_helpers import authenticated_headers
+from fastapi.testclient import TestClient
+
+from afterword_engine import evaluation, learning, profiles, scoring, shelf_evidence_index
+from afterword_engine.config import settings
+from afterword_engine.database import (
+    CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION,
+    GOODREADS_SHELF_NAMES,
+    GOODREADS_SHELF_SOURCES,
+    MIGRATIONS,
+    _execute_migration_script,
+    connect,
+    initialize,
+    rows,
+)
+from afterword_engine.ingestion import (
+    SUPPORTED_IMPORT_FORMATS_ERROR,
+    _detect_csv_source,
+    import_csv,
+)
+from afterword_engine.main import app
+
+
+@pytest.fixture()
+def database(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "test.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+    profiles.initialize_auth()
+    return str(db_path)
+
+
+def test_minimal_title_author_rating_csv_imports_as_custom_csv(database):
+    payload = (
+        "Title,Author,Rating\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,5\n"
+        "Piranesi,Susanna Clarke,\n"
+    ).encode("utf-8")
+
+    result = import_csv(payload, include_shelves=True)
+    assert result == {
+        "imported": 2,
+        "source": "custom_csv",
+        "shelves": {"to-read": 0, "currently-reading": 0, "did-not-finish": 0},
+    }
+
+    stored = rows(
+        "SELECT title, author, rating, source FROM reads "
+        "WHERE source='custom_csv' ORDER BY title"
+    )
+    assert stored == [
+        {
+            "title": "Piranesi",
+            "author": "Susanna Clarke",
+            "rating": None,
+            "source": "custom_csv",
+        },
+        {
+            "title": "The Left Hand of Darkness",
+            "author": "Ursula K. Le Guin",
+            "rating": 5.0,
+            "source": "custom_csv",
+        },
+    ]
+
+
+def test_libby_export_imports_as_custom_csv(database):
+    libby_csv = (
+        "cover,title,author,publisher,isbn,timestamp,activity,details,library\n"
+        'https://example.test/cover.jpg,Sea of Tranquility,Emily St. John Mandel,Knopf,9780593321447,"Feb 14, 2025 15:30",Borrowed,14 days,City Library\n'
+        "https://example.test/cover2.jpg,Project Hail Mary,Andy Weir,Ballantine,9780593135204,2025-03-01T12:00:00Z,Borrowed,21 days,City Library\n"
+    ).encode("utf-8")
+
+    result = import_csv(libby_csv, include_shelves=True)
+    assert result["source"] == "custom_csv"
+    assert result["imported"] == 2
+    assert result["shelves"] == {"to-read": 0, "currently-reading": 0, "did-not-finish": 0}
+
+    stored = rows(
+        "SELECT title, author, isbn, read_at, source FROM reads "
+        "WHERE source='custom_csv' ORDER BY title"
+    )
+    assert stored == [
+        {
+            "title": "Project Hail Mary",
+            "author": "Andy Weir",
+            "isbn": "9780593135204",
+            "read_at": "2025-03-01T12:00:00Z",
+            "source": "custom_csv",
+        },
+        {
+            "title": "Sea of Tranquility",
+            "author": "Emily St. John Mandel",
+            "isbn": "9780593321447",
+            "read_at": "2025-02-14",
+            "source": "custom_csv",
+        },
+    ]
+
+
+def test_literal_club_export_imports_as_custom_csv(database):
+    literal_csv = (
+        "title,author,isbn13,isbn10,status,rating,date_read\n"
+        "A Memory Called Empire,Arkady Martine,9781250186430,,finished,4.5,2025-01-20\n"
+        "A Desolation Called Peace,Arkady Martine,9781250186461,,want to read,,\n"
+        "The Fifth Season,N. K. Jemisin,9780316229296,,reading,,\n"
+    ).encode("utf-8")
+
+    result = import_csv(literal_csv, include_shelves=True)
+    assert result == {
+        "imported": 1,
+        "source": "custom_csv",
+        "shelves": {"to-read": 1, "currently-reading": 1, "did-not-finish": 0},
+    }
+
+    stored_reads = rows(
+        "SELECT title, author, isbn, rating, read_at, source FROM reads "
+        "WHERE source='custom_csv'"
+    )
+    assert stored_reads == [
+        {
+            "title": "A Memory Called Empire",
+            "author": "Arkady Martine",
+            "isbn": "9781250186430",
+            "rating": 4.5,
+            "read_at": "2025-01-20",
+            "source": "custom_csv",
+        }
+    ]
+
+    stored_shelves = rows(
+        "SELECT shelf, title, author, isbn, source FROM goodreads_shelf_items "
+        "WHERE source='custom_csv' ORDER BY shelf, title"
+    )
+    assert stored_shelves == [
+        {
+            "shelf": "currently-reading",
+            "title": "The Fifth Season",
+            "author": "N. K. Jemisin",
+            "isbn": "9780316229296",
+            "source": "custom_csv",
+        },
+        {
+            "shelf": "to-read",
+            "title": "A Desolation Called Peace",
+            "author": "Arkady Martine",
+            "isbn": "9781250186461",
+            "source": "custom_csv",
+        },
+    ]
+
+
+def test_bookward_template_and_alias_headers_import_as_custom_csv(database):
+    template_csv = (
+        "Title,Author,Rating,Status,Date Read,ISBN\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,5,read,2025-01-15,9780441478125\n"
+        "The Dispossessed,Ursula K. Le Guin,,to-read,,9780061054884\n"
+        "DNF Sample,Some Writer,,dnf,,\n"
+    ).encode("utf-8")
+
+    result = import_csv(template_csv, include_shelves=True)
+    assert result == {
+        "imported": 1,
+        "source": "custom_csv",
+        "shelves": {"to-read": 1, "currently-reading": 0, "did-not-finish": 1},
+    }
+
+    notion_alias_csv = (
+        "Book Title,Writer,Score,State,Finished,ISBN 13\n"
+        "Ancillary Justice,Ann Leckie,4,completed,2025-02-02,9780316246620\n"
+        "Ancillary Sword,Ann Leckie,,tbr,,9780316246651\n"
+    ).encode("utf-8")
+
+    alias_result = import_csv(notion_alias_csv, include_shelves=True)
+    assert alias_result == {
+        "imported": 1,
+        "source": "custom_csv",
+        "shelves": {"to-read": 1, "currently-reading": 0, "did-not-finish": 0},
+    }
+
+    stored = rows(
+        "SELECT title, author, rating, read_at, isbn, source FROM reads "
+        "WHERE source='custom_csv' AND title='Ancillary Justice'"
+    )
+    assert stored == [
+        {
+            "title": "Ancillary Justice",
+            "author": "Ann Leckie",
+            "rating": 4.0,
+            "read_at": "2025-02-02",
+            "isbn": "9780316246620",
+            "source": "custom_csv",
+        }
+    ]
+
+
+def test_http_upload_accepts_custom_csv_and_rejects_unrelated_csv_with_400(database):
+    custom_csv = (
+        "Title,Author,Rating,Status,Date Read,ISBN\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,5,read,2025-01-15,9780441478125\n"
+        "The Lathe of Heaven,Ursula K. Le Guin,,to-read,,9781416556961\n"
+    ).encode("utf-8")
+    unrelated_csv = b"Item,Price,Category\nNotebook,12.50,Stationery\n"
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        ok_res = client.post(
+            "/api/import/csv",
+            files={"file": ("my-books.csv", custom_csv, "text/csv")},
+        )
+        assert ok_res.status_code == 200, ok_res.text
+        ok_body = ok_res.json()
+        assert ok_body["source"] == "custom_csv"
+        assert ok_body["imported"] == 1
+        assert ok_body["shelves"] == {
+            "to-read": 1,
+            "currently-reading": 0,
+            "did-not-finish": 0,
+        }
+
+        bad_res = client.post(
+            "/api/import/csv",
+            files={"file": ("expenses.csv", unrelated_csv, "text/csv")},
+        )
+        assert bad_res.status_code == 400
+        assert bad_res.json()["detail"] == SUPPORTED_IMPORT_FORMATS_ERROR
+        assert "Title and Author" in SUPPORTED_IMPORT_FORMATS_ERROR
+
+
+def test_migration_48_upgrades_existing_v47_profile_database_for_custom_csv_shelves(
+    tmp_path: Path, monkeypatch
+):
+    db_path = tmp_path / "legacy_v47.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, "
+            "applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+        )
+        for version, script in MIGRATIONS:
+            if version >= CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION:
+                continue
+            _execute_migration_script(con, script)
+            con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
+
+        # Simulate a real pre-v48 goodreads_shelf_items table without custom_csv.
+        con.execute("DROP TABLE goodreads_shelf_items")
+        con.execute(
+            """
+            CREATE TABLE goodreads_shelf_items (
+                id INTEGER PRIMARY KEY,
+                shelf TEXT NOT NULL CHECK(shelf IN ('to-read', 'currently-reading', 'did-not-finish')),
+                source TEXT NOT NULL DEFAULT 'goodreads_csv' CHECK(source IN (
+                    'goodreads_csv', 'goodreads_rss', 'storygraph_csv', 'bookwyrm_csv',
+                    'calibre_csv', 'openlibrary_csv', 'openreads_csv', 'librarything_tsv',
+                    'hardcover_csv', 'fable_csv', 'legacy'
+                )),
+                title TEXT NOT NULL,
+                author TEXT NOT NULL,
+                isbn TEXT,
+                openlibrary_work_id TEXT,
+                added_at TEXT,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                additional_authors TEXT NOT NULL DEFAULT '',
+                custom_tag TEXT NOT NULL DEFAULT 'keep',
+                UNIQUE(source, title, author)
+            )
+            """
+        )
+        con.execute(
+            "CREATE INDEX idx_custom_tag_pre_v48 ON goodreads_shelf_items(custom_tag)"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, custom_tag) "
+            "VALUES('to-read', 'goodreads_csv', 'Existing Book', 'Existing Author', 'preserved')"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+                "VALUES('to-read', 'custom_csv', 'Blocked', 'Author')"
+            )
+        con.commit()
+    finally:
+        con.close()
+
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        max_version = con.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
+        assert max_version == MIGRATIONS[-1][0] >= CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION
+
+        preserved = con.execute(
+            "SELECT shelf, source, title, author, custom_tag FROM goodreads_shelf_items"
+        ).fetchall()
+        assert [tuple(r) for r in preserved] == [
+            ("to-read", "goodreads_csv", "Existing Book", "Existing Author", "preserved")
+        ]
+
+        idx_names = {
+            r[0]
+            for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='goodreads_shelf_items'"
+            ).fetchall()
+        }
+        assert "idx_custom_tag_pre_v48" in idx_names
+
+        for shelf_name in GOODREADS_SHELF_NAMES:
+            con.execute(
+                "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+                "VALUES(?, ?, ?, ?)",
+                (shelf_name, "custom_csv", f"custom {shelf_name}", "Author"),
+            )
+
+
+def test_downstream_registries_include_custom_csv():
+    assert "custom_csv" in GOODREADS_SHELF_SOURCES
+    assert "custom_csv" in evaluation.HISTORICAL_READ_SOURCES
+    assert "custom_csv" in learning.HISTORICAL_READ_SOURCES
+
+    assert scoring.to_read_shelf_provider("custom_csv") == "custom_csv"
+    assert (
+        scoring.format_to_read_shelf_explanation(["custom_csv"])
+        == "On your Custom CSV to-read shelf"
+    )
+    assert shelf_evidence_index.shelf_provider_for_source("custom_csv") == "custom_csv"
+    assert shelf_evidence_index.shelf_provider_for_source("Custom CSV") == "custom_csv"
+    assert "On your Custom CSV to-read shelf" in shelf_evidence_index.TO_READ_SHELF_EXPLANATIONS
+
+
+def test_detect_csv_source_preserves_all_9_trackers_and_falls_back_to_custom_csv():
+    # Existing 9 built-in trackers still classify identically
+    assert _detect_csv_source(["Title", "Author", "My Rating", "Date Read", "Exclusive Shelf", "Bookshelves"]) == "goodreads_csv"
+    assert _detect_csv_source(["Title", "Authors", "Read Status", "Last Date Read", "Star Rating"]) == "storygraph_csv"
+    assert _detect_csv_source(["title", "author_text", "shelf_name", "rating"]) == "bookwyrm_csv"
+    assert _detect_csv_source(["title", "authors", "rating", "tags", "isbn"]) == "calibre_csv"
+    assert _detect_csv_source(["Work ID", "Title", "Authors", "Bookshelf"]) == "openlibrary_csv"
+    assert _detect_csv_source(["title", "author", "isbn", "olid", "status", "rating", "finish_date"]) == "openreads_csv"
+    assert _detect_csv_source(["Title", "Primary Author", "Collections", "Rating"]) == "librarything_tsv"
+    assert _detect_csv_source(["Title", "Author", "ISBN 13", "ISBN 10", "Rating", "Status", "Date Added", "Date Finished"]) == "hardcover_csv"
+    assert _detect_csv_source(["isbn", "title", "author", "num_pages", "date_published", "date_started", "date_finished", "bookshelves", "rating", "review"]) == "fable_csv"
+
+    # Generic fallback cases
+    assert _detect_csv_source(["Title", "Author", "Rating"]) == "custom_csv"
+    assert _detect_csv_source(["Title", "Author", "Rating", "Status", "Date Read", "ISBN"]) == "custom_csv"
+    assert _detect_csv_source(["Book", "Creator", "Stars"]) == "custom_csv"
+    assert _detect_csv_source(["Book Title", "Writer", "Score", "State"]) == "custom_csv"
+    assert _detect_csv_source(["cover", "title", "author", "publisher", "isbn", "timestamp", "activity"]) == "custom_csv"
+
+    # Rejects missing title or missing author
+    with pytest.raises(ValueError, match="Title and Author"):
+        _detect_csv_source(["Title", "Publisher", "Rating"])
+    with pytest.raises(ValueError, match="Title and Author"):
+        _detect_csv_source(["Heading", "Writer", "Rating"])

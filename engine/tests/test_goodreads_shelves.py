@@ -6590,6 +6590,17 @@ def test_zero_shelf_reimport_with_completed_reads_clears_stale_shelves_across_al
                 "Fable Finished Book,Fable Finisher,finished,5,2026-02-14,Great\n"
             ).encode("utf-8"),
         ),
+        (
+            "custom_csv",
+            (
+                "Title,Author,Rating,Status,Date Read,ISBN\n"
+                "Custom Shelf Book,Custom Author,,to-read,,\n"
+            ).encode("utf-8"),
+            (
+                "Title,Author,Rating,Status,Date Read,ISBN\n"
+                "Custom Finished Book,Custom Finisher,5,read,2026-02-14,\n"
+            ).encode("utf-8"),
+        ),
     ]
 
     assert {source for source, _, _ in tracker_cases} == set(SHELF_CAPABLE_HEADERS_BY_SOURCE)

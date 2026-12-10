@@ -34,6 +34,7 @@ OPENREADS_SHELF_PROVIDER = "openreads"
 LIBRARYTHING_SHELF_PROVIDER = "librarything"
 HARDCOVER_SHELF_PROVIDER = "hardcover"
 FABLE_SHELF_PROVIDER = "fable"
+CUSTOM_CSV_SHELF_PROVIDER = "custom_csv"
 ANY_SHELF_PROVIDER = "any"
 
 _SHELF_PROVIDER_DISPLAY_ORDER: tuple[tuple[str, str], ...] = (
@@ -46,6 +47,7 @@ _SHELF_PROVIDER_DISPLAY_ORDER: tuple[tuple[str, str], ...] = (
     (LIBRARYTHING_SHELF_PROVIDER, "LibraryThing"),
     (HARDCOVER_SHELF_PROVIDER, "Hardcover"),
     (FABLE_SHELF_PROVIDER, "Fable"),
+    (CUSTOM_CSV_SHELF_PROVIDER, "Custom CSV"),
 )
 
 
@@ -174,6 +176,8 @@ def shelf_provider_for_source(source: Any) -> str | None:
         return HARDCOVER_SHELF_PROVIDER
     if raw in {"fable_csv", FABLE_SHELF_PROVIDER}:
         return FABLE_SHELF_PROVIDER
+    if raw in {"custom_csv", "custom csv", CUSTOM_CSV_SHELF_PROVIDER}:
+        return CUSTOM_CSV_SHELF_PROVIDER
     return raw
 
 

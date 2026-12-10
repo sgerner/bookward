@@ -836,7 +836,14 @@ def _read_date_value(value):
         return raw
     except ValueError:
         pass
-    for fmt in ("%B %d, %Y", "%b %d, %Y", "%d %B %Y", "%d %b %Y"):
+    for fmt in (
+        "%B %d, %Y",
+        "%b %d, %Y",
+        "%d %B %Y",
+        "%d %b %Y",
+        "%B %d, %Y %H:%M",
+        "%b %d, %Y %H:%M",
+    ):
         try:
             return datetime.strptime(raw, fmt).date().isoformat()
         except ValueError:
@@ -1952,7 +1959,8 @@ def metadata_url(value, fallback=""):
 
 SUPPORTED_IMPORT_FORMATS_ERROR = (
     "CSV or TSV must match Goodreads, The StoryGraph, BookWyrm, Calibre, "
-    "Open Library, OpenReads, LibraryThing, Hardcover, or Fable export format"
+    "Open Library, OpenReads, LibraryThing, Hardcover, or Fable export format, "
+    "or include Title and Author columns"
 )
 STORYGRAPH_IDENTIFYING_HEADERS = frozenset(
     {"read status", "isbn/uid", "star rating", "last date read", "dates read"}
@@ -2035,23 +2043,27 @@ OPENREADS_IDENTIFYING_HEADERS = frozenset(
         "start_date_0",
     }
 )
-GOODREADS_EXCLUSIVE_HEADERS = frozenset(
+GOODREADS_STRICT_EXCLUSIVE_HEADERS = frozenset(
     {
         "exclusive shelf",
         "my rating",
         "author l-f",
         "bookshelves with positions",
         "additional authors",
-        "date read",
-        "date_read",
         "book id",
-        "isbn13",
         "average rating",
         "number of pages",
         "original publication year",
         "read count",
         "owned copies",
         "my review",
+    }
+)
+GOODREADS_EXCLUSIVE_HEADERS = GOODREADS_STRICT_EXCLUSIVE_HEADERS | frozenset(
+    {
+        "date read",
+        "date_read",
+        "isbn13",
     }
 )
 GOODREADS_IDENTIFYING_HEADERS = GOODREADS_EXCLUSIVE_HEADERS | frozenset({"bookshelves"})
@@ -2105,6 +2117,31 @@ CALIBRE_IDENTIFYING_HEADERS = CALIBRE_EXCLUSIVE_HEADERS | frozenset(
         "size",
     }
 )
+CUSTOM_CSV_TITLE_HEADERS: tuple[str, ...] = ("title", "book", "book title")
+CUSTOM_CSV_AUTHOR_HEADERS: tuple[str, ...] = ("author", "authors", "writer", "creator")
+CUSTOM_CSV_RATING_HEADERS: tuple[str, ...] = ("rating", "star rating", "stars", "score")
+CUSTOM_CSV_STATUS_HEADERS: tuple[str, ...] = (
+    "status",
+    "read status",
+    "shelf",
+    "bookshelf",
+    "state",
+)
+CUSTOM_CSV_READ_DATE_HEADERS: tuple[str, ...] = (
+    "date read",
+    "date_read",
+    "date finished",
+    "date_finished",
+    "finished",
+    "timestamp",
+)
+CUSTOM_CSV_ISBN_HEADERS: tuple[str, ...] = (
+    "isbn13",
+    "isbn 13",
+    "isbn_13",
+    "isbn",
+    "isbn10",
+)
 SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
     "goodreads_csv": frozenset({"exclusive shelf", "shelf"}),
     "storygraph_csv": frozenset({"read status"}),
@@ -2143,6 +2180,7 @@ SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
     ),
     "hardcover_csv": frozenset({"status", "read status", "shelf"}),
     "fable_csv": frozenset({"bookshelves"}),
+    "custom_csv": frozenset(CUSTOM_CSV_STATUS_HEADERS),
 }
 _COMPLETED_STATUS_VALUES = frozenset(
     {
@@ -2266,64 +2304,74 @@ def _normalize_header_name(name: object) -> str:
 def _detect_csv_source(fieldnames) -> str:
     headers = {_normalize_header_name(name) for name in (fieldnames or ()) if name is not None}
     headers.discard("")
-    if "title" not in headers:
-        raise ValueError(SUPPORTED_IMPORT_FORMATS_ERROR)
-    has_author_col = bool(headers & {"author", "authors"})
-    if "author_text" in headers or "author text" in headers or (
-        has_author_col and (headers & BOOKWYRM_IDENTIFYING_HEADERS)
-    ):
-        return "bookwyrm_csv"
-    if (headers & LIBRARYTHING_AUTHOR_HEADERS) or (
-        has_author_col and (headers & LIBRARYTHING_IDENTIFYING_HEADERS)
-    ):
-        return "librarything_tsv"
-    if (
-        "authors" in headers
-        and (headers & STORYGRAPH_IDENTIFYING_HEADERS)
-        and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
-    ):
-        return "storygraph_csv"
-    if has_author_col and (headers & OPENLIBRARY_IDENTIFYING_HEADERS):
-        return "openlibrary_csv"
-    if (
-        has_author_col
-        and not (headers & GOODREADS_EXCLUSIVE_HEADERS)
-        and (
-            (
-                "bookshelves" in headers
-                and (headers & (FABLE_IDENTIFYING_HEADERS | {"rating", "isbn", "review"}))
+    if "title" in headers:
+        has_author_col = bool(headers & {"author", "authors"})
+        if "author_text" in headers or "author text" in headers or (
+            has_author_col and (headers & BOOKWYRM_IDENTIFYING_HEADERS)
+        ):
+            return "bookwyrm_csv"
+        if (headers & LIBRARYTHING_AUTHOR_HEADERS) or (
+            has_author_col and (headers & LIBRARYTHING_IDENTIFYING_HEADERS)
+        ):
+            return "librarything_tsv"
+        if (
+            "authors" in headers
+            and (headers & STORYGRAPH_IDENTIFYING_HEADERS)
+            and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
+        ):
+            return "storygraph_csv"
+        if has_author_col and (headers & OPENLIBRARY_IDENTIFYING_HEADERS):
+            return "openlibrary_csv"
+        if (
+            has_author_col
+            and not (headers & GOODREADS_EXCLUSIVE_HEADERS)
+            and (
+                (
+                    "bookshelves" in headers
+                    and (headers & (FABLE_IDENTIFYING_HEADERS | {"rating", "isbn", "review"}))
+                )
+                or (
+                    (headers & {"num_pages", "date_published"})
+                    and (headers & {"date_finished", "date_started"})
+                )
             )
+        ):
+            return "fable_csv"
+        if (
+            has_author_col
+            and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
+            and (
+                (headers & HARDCOVER_IDENTIFYING_HEADERS)
+                or ("status" in headers and ("date added" in headers or "date_added" in headers))
+            )
+        ):
+            return "hardcover_csv"
+        if has_author_col and (headers & OPENREADS_IDENTIFYING_HEADERS):
+            return "openreads_csv"
+        if "authors" in headers and (
+            (headers & CALIBRE_EXCLUSIVE_HEADERS)
+            or (headers & {"pubdate", "identifiers", "formats"})
+            or any(header.startswith("#") for header in headers)
             or (
-                (headers & {"num_pages", "date_published"})
-                and (headers & {"date_finished", "date_started"})
+                "rating" in headers
+                and "isbn" in headers
+                and headers <= ({"title", "authors", "id"} | CALIBRE_IDENTIFYING_HEADERS)
             )
-        )
+        ):
+            return "calibre_csv"
+        if (
+            "author" in headers
+            and (headers & GOODREADS_EXCLUSIVE_HEADERS)
+            and not (
+                "status" in headers
+                and not (headers & (GOODREADS_STRICT_EXCLUSIVE_HEADERS | {"bookshelves"}))
+            )
+        ):
+            return "goodreads_csv"
+    if (headers & frozenset(CUSTOM_CSV_TITLE_HEADERS)) and (
+        headers & frozenset(CUSTOM_CSV_AUTHOR_HEADERS)
     ):
-        return "fable_csv"
-    if (
-        has_author_col
-        and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
-        and (
-            (headers & HARDCOVER_IDENTIFYING_HEADERS)
-            or ("status" in headers and ("date added" in headers or "date_added" in headers))
-        )
-    ):
-        return "hardcover_csv"
-    if has_author_col and (headers & OPENREADS_IDENTIFYING_HEADERS):
-        return "openreads_csv"
-    if "authors" in headers and (
-        (headers & CALIBRE_EXCLUSIVE_HEADERS)
-        or (headers & {"pubdate", "identifiers", "formats"})
-        or any(header.startswith("#") for header in headers)
-        or (
-            "rating" in headers
-            and "isbn" in headers
-            and headers <= ({"title", "authors", "id"} | CALIBRE_IDENTIFYING_HEADERS)
-        )
-    ):
-        return "calibre_csv"
-    if "author" in headers and (headers & GOODREADS_EXCLUSIVE_HEADERS):
-        return "goodreads_csv"
+        return "custom_csv"
     raise ValueError(SUPPORTED_IMPORT_FORMATS_ERROR)
 
 
@@ -3437,6 +3485,30 @@ def import_csv(
                     row_map.get("date added"),
                 )
                 shelf = _classify_exclusive_shelf(row_map.get("bookshelves", ""))
+            elif source == "custom_csv":
+                title = _first_present(row_map, *CUSTOM_CSV_TITLE_HEADERS)[:500]
+                author, additional_authors = _split_author_contributors(
+                    _first_present(row_map, *CUSTOM_CSV_AUTHOR_HEADERS)
+                )
+                isbn = _extract_canonical_isbn(
+                    *(row_map.get(header) for header in CUSTOM_CSV_ISBN_HEADERS)
+                )
+                rating_raw = _first_present(row_map, *CUSTOM_CSV_RATING_HEADERS)
+                read_at = _latest_read_date(
+                    *(row_map.get(header) for header in CUSTOM_CSV_READ_DATE_HEADERS)
+                )
+                added_at = _latest_read_date(
+                    row_map.get("date added"),
+                    row_map.get("date_added"),
+                    row_map.get("date started"),
+                    row_map.get("date_started"),
+                )
+                if not has_shelf_column:
+                    shelf = "read"
+                else:
+                    shelf = _classify_exclusive_shelf(
+                        _first_present(row_map, *CUSTOM_CSV_STATUS_HEADERS)
+                    )
             else:
                 author = row_map.get("author", "")[:300]
                 additional_authors = _first_present(

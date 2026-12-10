@@ -71,6 +71,7 @@ TO_READ_SHELF_PROVIDER_ORDER: tuple[tuple[str, str], ...] = (
     ("librarything", "LibraryThing"),
     ("hardcover", "Hardcover"),
     ("fable", "Fable"),
+    ("custom_csv", "Custom CSV"),
 )
 TO_READ_SHELF_PROVIDER_LABELS: dict[str, str] = dict(TO_READ_SHELF_PROVIDER_ORDER)
 VALID_TO_READ_SHELF_PROVIDERS: frozenset[str] = frozenset(TO_READ_SHELF_PROVIDER_LABELS)
@@ -86,6 +87,7 @@ SHELF_SOURCE_TO_PROVIDER: dict[str, str] = {
     "librarything_tsv": "librarything",
     "hardcover_csv": "hardcover",
     "fable_csv": "fable",
+    "custom_csv": "custom_csv",
 }
 
 

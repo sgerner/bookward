@@ -4440,6 +4440,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
         verify_decision_evidence_replay,
     )
     from afterword_engine.database import (
+        CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION,
         EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION,
         GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION,
         HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION,
@@ -4453,12 +4454,13 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     assert [version for version, _ in MIGRATIONS] == list(range(1, len(MIGRATIONS) + 1))
     assert GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION <= MIGRATIONS[-1][0]
     assert HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION <= MIGRATIONS[-1][0]
-    assert LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION == MIGRATIONS[-1][0]
+    assert LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION <= MIGRATIONS[-1][0]
+    assert CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION == MIGRATIONS[-1][0]
     db_module._validate_migrations()
 
     for invalid_migrations in (
         [*MIGRATIONS[:-1], (408, "-- gap")],
-        [*MIGRATIONS, (LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION, "-- duplicate")],
+        [*MIGRATIONS, (CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION, "-- duplicate")],
         [MIGRATIONS[1], MIGRATIONS[0], *MIGRATIONS[2:]],
     ):
         monkeypatch.setattr(db_module, "MIGRATIONS", invalid_migrations)

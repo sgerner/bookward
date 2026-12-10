@@ -238,23 +238,16 @@ def test_fable_csv_import_maps_bookshelves_dates_isbns_and_zero_ratings(database
     ("filename", "payload"),
     [
         (
-            "libbytimeline-all-loans.csv",
-            (
-                "cover,title,author,publisher,isbn,timestamp,activity,details,library\n"
-                "https://img.example/1.jpg,Piranesi,Susanna Clarke,Bloomsbury,9781635575637,2025-02-01,Borrowed,14 days,City Library\n"
-            ).encode("utf-8"),
+            "missing-author.csv",
+            b"Title,Publisher,ISBN,Timestamp\nPiranesi,Bloomsbury,9781635575637,2025-02-01\n",
         ),
         (
-            "generic-status.csv",
-            b"Title,Author,Status,Library\nPiranesi,Susanna Clarke,Borrowed,City Library\n",
+            "missing-title.csv",
+            b"Heading,Author,Status,Library\nPiranesi,Susanna Clarke,Borrowed,City Library\n",
         ),
         (
-            "generic-plural-authors.csv",
-            b"Title,Authors,Publisher,ISBN,Timestamp\nPiranesi,Susanna Clarke,Bloomsbury,9781635575637,2025-02-01\n",
-        ),
-        (
-            "bare-title-author.csv",
-            b"Title,Author\nPiranesi,Susanna Clarke\n",
+            "expenses.csv",
+            b"Item,Cost,Category\nNotebook,12.50,Stationery\n",
         ),
     ],
 )
