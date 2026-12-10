@@ -279,6 +279,7 @@ from .interaction_personalization import (
     personalize_recommendations,
 )
 from .discovery_slate import (
+    MAX_DISPLACEMENT as DISCOVERY_SLATE_MAX_DISPLACEMENT,
     diversify_discovery_slate,
     empty_diagnostics as empty_discovery_slate_diagnostics,
 )
@@ -4407,6 +4408,7 @@ def _load_candidate_provenance_series_tags(
             prov_rows = fetch(
                 "SELECT entity_id,source_payload FROM metadata_field_provenance "
                 f"WHERE entity_type='candidate' AND field='genres' AND entity_id IN ({placeholders}) "
+                "AND instr(source_payload, '\"series_tags\"') > 0 "
                 "ORDER BY id",
                 batch,
             )
@@ -6062,21 +6064,49 @@ def _complete_tracked_recommendations(
                     "digest_review" if recommended else "no_recommended_candidates"
                 )
             elif recommended:
-                _hydrate_recommendation_series_labels(
-                    recommended, connection=connection
-                )
-                if base_pool is not None:
-                    series_by_id = {
-                        int(item["id"]): item.get("series_label")
-                        for item in recommended
-                        if item.get("id") is not None
-                    }
-                    for base_item in base_pool:
-                        cid = base_item.get("id")
-                        if cid is not None and int(cid) in series_by_id:
-                            base_item["series_label"] = series_by_id[int(cid)]
+                if recommended_limit is not None and status is None and offset == 0:
+                    active_slate_size: int | None = min(
+                        len(recommended), max(0, int(recommended_limit))
+                    )
+                elif limit is None:
+                    active_slate_size = None
+                else:
+                    start = max(0, int(offset))
+                    page_limit = max(0, int(limit))
+                    if page_limit == 0 or start >= len(recommended):
+                        active_slate_size = 0
+                    else:
+                        active_slate_size = min(len(recommended), start + page_limit)
+                if active_slate_size is None:
+                    hydrate_window = recommended
+                elif active_slate_size == 0:
+                    hydrate_window = []
+                else:
+                    hydrate_window = recommended[
+                        : min(
+                            len(recommended),
+                            active_slate_size + DISCOVERY_SLATE_MAX_DISPLACEMENT,
+                        )
+                    ]
+                if hydrate_window:
+                    _hydrate_recommendation_series_labels(
+                        hydrate_window, connection=connection
+                    )
+                    if base_pool is not None:
+                        series_by_id = {
+                            int(item["id"]): item.get("series_label")
+                            for item in hydrate_window
+                            if item.get("id") is not None
+                        }
+                        for base_item in base_pool:
+                            cid = base_item.get("id")
+                            if cid is not None and int(cid) in series_by_id:
+                                base_item["series_label"] = series_by_id[int(cid)]
                 diversified, discovery_metadata = diversify_discovery_slate(
-                    recommended, cached_vectors, search=search
+                    recommended,
+                    cached_vectors,
+                    slate_size=active_slate_size,
+                    search=search,
                 )
                 # Sample the discovery pool before pagination so shortlist/imported
                 # candidates never inflate tail_size and paginated discovery slices
@@ -10051,33 +10081,43 @@ def _format_recommendation_urls(items):
 
 
 def _hydrate_recommendation_series_labels(items, connection=None):
-    raw_genres_by_index: list[list[Any]] = []
+    pending: list[tuple[dict[str, Any], list[Any]]] = []
     missing_ids: list[int] = []
     for item in items:
         popped_raw = item.pop("_raw_genres", None)
-        raw_genres_by_index.append(
+        needs_series = "series_label" not in item or item["series_label"] == ""
+        if not needs_series:
+            continue
+        raw_genres = (
             popped_raw
             if isinstance(popped_raw, list)
             else _parse_json_list(item.get("genres"))
         )
-        needs_series = "series_label" not in item or item["series_label"] == ""
-        if needs_series and item.get("id") is not None:
+        pending.append((item, raw_genres))
+        if item.get("id") is not None:
             missing_ids.append(int(item["id"]))
+    if not pending:
+        return items
     provenance_series_map = (
         _load_candidate_provenance_series_tags(missing_ids, connection)
         if missing_ids
         else {}
     )
-    for item, raw_genres in zip(items, raw_genres_by_index, strict=True):
-        if "series_label" not in item or item["series_label"] == "":
-            prov_tags = (
-                provenance_series_map.get(int(item["id"]), [])
-                if item.get("id") is not None
-                else []
-            )
-            item["series_label"] = derive_series_label(
-                item.get("title"), [*raw_genres, *prov_tags]
-            )
+    for item, raw_genres in pending:
+        prov_tags = (
+            provenance_series_map.get(int(item["id"]), [])
+            if item.get("id") is not None
+            else []
+        )
+        if prov_tags or any(
+            isinstance(entry, dict)
+            or (isinstance(entry, str) and "series" in entry.lower())
+            for entry in raw_genres
+        ):
+            raw_subjects: list[Any] | None = [*raw_genres, *prov_tags]
+        else:
+            raw_subjects = None
+        item["series_label"] = derive_series_label(item.get("title"), raw_subjects)
     return items
 
 
