@@ -265,7 +265,9 @@ def test_docker_compose_cli_blocks_dotenv_leakage_and_overrides_host_port(tmp_pa
     assert str(afterword_default["ports"][0]["published"]) == "3000"
     assert int(afterword_default["ports"][0]["target"]) == 3000
     assert afterword_default["environment"]["ORIGIN"] == ""
+    assert afterword_default["environment"]["AFTERWORD_PUBLIC_URL"] == ""
     assert afterword_default["environment"]["OIDC_AUTO_LOGIN"] == "false"
+    assert engine_default["environment"]["AFTERWORD_PUBLIC_URL"] == "http://127.0.0.1:3000"
     assert engine_default["environment"]["AFTERWORD_AUTH_PASSWORD"] == ""
     assert engine_default["environment"]["AFTERWORD_OIDC_ISSUER"] == ""
     assert engine_default["environment"]["AFTERWORD_EMBEDDING_BACKEND"] == "local"
@@ -305,6 +307,7 @@ def test_docker_compose_cli_blocks_dotenv_leakage_and_overrides_host_port(tmp_pa
     assert str(afterword_smoke["ports"][0]["published"]) == "13000"
     assert int(afterword_smoke["ports"][0]["target"]) == 3000
     assert afterword_smoke["environment"]["ORIGIN"] == "http://127.0.0.1:13000"
+    assert afterword_smoke["environment"]["AFTERWORD_PUBLIC_URL"] == "http://127.0.0.1:13000"
     assert engine_smoke["environment"]["AFTERWORD_PUBLIC_URL"] == "http://127.0.0.1:13000"
     assert engine_smoke["environment"]["AFTERWORD_AUTH_PASSWORD"] == ""
 
@@ -345,3 +348,55 @@ def test_compose_and_dotenv_wire_oidc_allowed_hosts(monkeypatch):
     assert Settings().oidc_allowed_hosts == ""
     monkeypatch.setenv("AFTERWORD_OIDC_ALLOWED_HOSTS", "keycloak, authelia")
     assert Settings().oidc_allowed_hosts == "keycloak, authelia"
+
+
+def test_compose_and_dotenv_wire_afterword_public_url(monkeypatch):
+    from afterword_engine.config import Settings
+
+    dotenv_entries = _parse_dotenv(DOTENV_EXAMPLE_PATH.read_text(encoding="utf-8"))
+    assert dotenv_entries.get("AFTERWORD_PUBLIC_URL") == "http://127.0.0.1:3000"
+
+    compose = _load_yaml(COMPOSE_PATH)
+    afterword_env = compose["services"]["afterword"]["environment"]
+    assert afterword_env.get("AFTERWORD_PUBLIC_URL") == "${AFTERWORD_PUBLIC_URL:-}"
+    assert _interpolate_compose_default(afterword_env["AFTERWORD_PUBLIC_URL"], {}) == ""
+    assert (
+        _interpolate_compose_default(
+            afterword_env["AFTERWORD_PUBLIC_URL"],
+            {"AFTERWORD_PUBLIC_URL": ""},
+        )
+        == ""
+    )
+    assert (
+        _interpolate_compose_default(
+            afterword_env["AFTERWORD_PUBLIC_URL"],
+            {"AFTERWORD_PUBLIC_URL": "https://books.example.com"},
+        )
+        == "https://books.example.com"
+    )
+
+    engine_env = compose["services"]["engine"]["environment"]
+    assert engine_env.get("AFTERWORD_PUBLIC_URL") == "${AFTERWORD_PUBLIC_URL:-http://127.0.0.1:3000}"
+    assert (
+        _interpolate_compose_default(engine_env["AFTERWORD_PUBLIC_URL"], {})
+        == "http://127.0.0.1:3000"
+    )
+    assert (
+        _interpolate_compose_default(
+            engine_env["AFTERWORD_PUBLIC_URL"],
+            {"AFTERWORD_PUBLIC_URL": ""},
+        )
+        == "http://127.0.0.1:3000"
+    )
+    assert (
+        _interpolate_compose_default(
+            engine_env["AFTERWORD_PUBLIC_URL"],
+            {"AFTERWORD_PUBLIC_URL": "https://books.example.com"},
+        )
+        == "https://books.example.com"
+    )
+
+    monkeypatch.delenv("AFTERWORD_PUBLIC_URL", raising=False)
+    assert Settings().public_url == "http://localhost:5173"
+    monkeypatch.setenv("AFTERWORD_PUBLIC_URL", "https://books.example.com")
+    assert Settings().public_url == "https://books.example.com"

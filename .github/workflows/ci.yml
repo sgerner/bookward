@@ -344,6 +344,7 @@ jobs:
             --health-retries=15 \
             -p 127.0.0.1:3000:3000 \
             -e ORIGIN=http://127.0.0.1:3000 \
+            -e AFTERWORD_PUBLIC_URL=http://127.0.0.1:3000 \
             -e ENGINE_URL=http://engine:8000 \
             -e "ENGINE_SERVICE_SECRET=$service_id" \
             -e ADDRESS_HEADER=x-forwarded-for \
