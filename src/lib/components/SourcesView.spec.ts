@@ -521,3 +521,94 @@ describe("SourcesView pasted list import banners", () => {
   });
 });
 
+describe("SourcesView pasted list preview keyboard accessibility", () => {
+  const pastedListOne: PageSource = {
+    ...sampleSource,
+    id: 20,
+    name: "Best of 2026",
+    label: "Best of 2026",
+    url: "pasted://best-2026",
+    kind: "pasted",
+    is_custom: false,
+    lifecycle: "one_time",
+    enabled: 1,
+  };
+  const pastedListTwo: PageSource = {
+    ...sampleSource,
+    id: 21,
+    name: "Winter TBR",
+    label: "Winter TBR",
+    url: "pasted://winter-tbr",
+    kind: "pasted",
+    is_custom: false,
+    lifecycle: "one_time",
+    enabled: 1,
+  };
+
+  it("renders focusable, labelled matched and skipped lists with focus-ring in the import paste preview", () => {
+    const { body } = renderSourcesView({
+      pastedSourcePreview: {
+        totalLines: 3,
+        matched: 2,
+        skipped: 1,
+        items: [
+          { title: "Piranesi", author: "Susanna Clarke" },
+          { title: "The Left Hand of Darkness", author: "Ursula K. Le Guin" },
+        ],
+        skipReasons: [
+          {
+            line: 3,
+            text: "Not a book line",
+            reason: "Unrecognized format",
+          },
+        ],
+      },
+    });
+
+    expect(body).toContain('id="paste-preview-matched-heading"');
+    expect(body).toContain(
+      '<ul tabindex="0" aria-labelledby="paste-preview-matched-heading" class="focus-ring mt-2 max-h-56 space-y-1 overflow-y-auto rounded-sm">',
+    );
+    expect(body).toContain('id="paste-preview-skipped-heading"');
+    expect(body).toContain(
+      '<ul tabindex="0" aria-labelledby="paste-preview-skipped-heading" class="focus-ring mt-2 max-h-48 space-y-1 overflow-y-auto rounded-sm">',
+    );
+  });
+
+  it("renders focusable, source-scoped labelled matched and skipped lists with focus-ring in the inline append preview", () => {
+    const { body } = renderSourcesView(
+      {
+        pastedSourcePreview: {
+          sourceId: 21,
+          totalLines: 3,
+          matched: 2,
+          skipped: 1,
+          items: [
+            { title: "Piranesi", author: "Susanna Clarke" },
+            { title: "James", author: "Percival Everett" },
+          ],
+          skipReasons: [
+            {
+              line: 3,
+              text: "Loose note",
+              reason: "Unrecognized format",
+            },
+          ],
+        },
+      },
+      [pastedListOne, pastedListTwo],
+    );
+
+    expect(body).toContain('id="append-preview-matched-heading-21"');
+    expect(body).toContain(
+      '<ul tabindex="0" aria-labelledby="append-preview-matched-heading-21" class="focus-ring mt-1.5 max-h-44 space-y-1 overflow-y-auto rounded-sm">',
+    );
+    expect(body).toContain('id="append-preview-skipped-heading-21"');
+    expect(body).toContain(
+      '<ul tabindex="0" aria-labelledby="append-preview-skipped-heading-21" class="focus-ring mt-1.5 max-h-36 space-y-1 overflow-y-auto rounded-sm">',
+    );
+    expect(body).not.toContain('id="append-preview-matched-heading-20"');
+    expect(body).not.toContain('id="append-preview-skipped-heading-20"');
+  });
+});
+
