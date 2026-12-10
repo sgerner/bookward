@@ -1452,6 +1452,7 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			}
 
 			if (kind.startsWith('association:')) {
+				applySettledSources(result?.sources, seq);
 				if (!result?.skipped) {
 					needsDiscoverRefresh = true;
 				}
@@ -1544,7 +1545,7 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 				}
 			}
 
-			if (kind === 'sync' || kind === 'sync_due') {
+			if (kind === 'sync' || kind === 'sync_due' || kind.startsWith('association:')) {
 				applySettledSources(result?.sources, seq);
 			}
 

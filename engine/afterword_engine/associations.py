@@ -13,17 +13,51 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 import json
+import re
 import time
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .database import normalize_key, row, rows, transaction, upsert_candidate_source
+from .database import (
+    RestoreEpochError,
+    normalize_key,
+    row,
+    rows,
+    transaction,
+    upsert_candidate_source,
+)
 from .identity import book_identity
 from .isbn import isbn_parts
+from .security import safe_error_message
 
 
 OPEN_LIBRARY_LISTS_PROVIDER = "openlibrary_lists"
+
+_ASSOCIATION_ERROR_FALLBACK = "The request could not be completed."
+_ASSOCIATION_TOKEN_RE = re.compile(r"\bbkw_[A-Za-z0-9_-]+")
+_ASSOCIATION_BEARER_RE = re.compile(r"\bBearer\s+\S+", re.IGNORECASE)
+_ASSOCIATION_BASIC_RE = re.compile(r"\bBasic\s+\S+", re.IGNORECASE)
+_ASSOCIATION_CREDENTIAL_KV_RE = re.compile(
+    r"\b(?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*\S+",
+    re.IGNORECASE,
+)
+_ASSOCIATION_URL_USERINFO_RE = re.compile(r"(https?://)[^\s/@]+@", re.IGNORECASE)
+_ASSOCIATION_STACK_TRACE_RE = re.compile(
+    r'(?:^|\n)\s*File "[^"]+", line \d+|\n\s+at\s+\S+'
+)
+_ASSOCIATION_INTERNAL_EXCEPTION_RE = re.compile(
+    r"\b(?:sqlite3\.|OperationalError|IntegrityError|DatabaseError|PermissionError|"
+    r"FileNotFoundError|IsADirectoryError|KeyError|AttributeError)\b|\[Errno\s+-?\d+\]",
+    re.IGNORECASE,
+)
+_ASSOCIATION_LOCAL_PATH_RE = re.compile(
+    r"(?<![:\w])/(?:app|data|etc|home|opt|proc|root|run|srv|tmp|usr|var|Users|Volumes)/\S+"
+    r"|(?<![:\w])/\S*\.(?:db|sqlite|sqlite3|py|pyc|ts|js|key|pem|env|crt|log|sock|toml|lock)"
+    r"(?:-(?:wal|shm|journal))?\b"
+    r"|\b[A-Za-z]:\\[^\s\"']+",
+    re.IGNORECASE,
+)
 
 
 def _is_openlibrary_list_url(value: object) -> bool:
@@ -269,6 +303,71 @@ def record_association_request(provider: str, request_key: str, status: str) -> 
         )
 
 
+def _ensure_association_source(con, provider: str) -> int | None:
+    normalized = str(provider or "").strip()[:100]
+    if not normalized:
+        return None
+    url = f"association://{normalized}"
+    con.execute(
+        """INSERT OR IGNORE INTO sources(name,url,kind,enabled,is_default,lifecycle)
+        VALUES(?,?,?,?,?,?)""",
+        (
+            f"Association · {normalized}",
+            url,
+            "association",
+            0,
+            0,
+            "permanent",
+        ),
+    )
+    source = con.execute("SELECT id FROM sources WHERE url=?", (url,)).fetchone()
+    if source is None:
+        return None
+    return int(source[0])
+
+
+def _sanitize_association_error(error: object, *, limit: int = 400) -> str:
+    cleaned = safe_error_message(error, limit=max(limit * 2, 1000))
+    cleaned = _ASSOCIATION_TOKEN_RE.sub("[redacted]", cleaned)
+    cleaned = _ASSOCIATION_BEARER_RE.sub("Bearer [redacted]", cleaned)
+    cleaned = _ASSOCIATION_BASIC_RE.sub("Basic [redacted]", cleaned)
+    cleaned = _ASSOCIATION_CREDENTIAL_KV_RE.sub("[redacted]", cleaned)
+    cleaned = _ASSOCIATION_URL_USERINFO_RE.sub(r"\1[redacted]@", cleaned)
+    if (
+        "Traceback (most recent call last)" in cleaned
+        or _ASSOCIATION_STACK_TRACE_RE.search(cleaned)
+        or _ASSOCIATION_INTERNAL_EXCEPTION_RE.search(cleaned)
+        or _ASSOCIATION_LOCAL_PATH_RE.search(cleaned)
+    ):
+        return _ASSOCIATION_ERROR_FALLBACK
+    collapsed = re.sub(r"[\x00-\x1f\x7f\s]+", " ", cleaned).strip()
+    return (collapsed or _ASSOCIATION_ERROR_FALLBACK)[:limit]
+
+
+def _record_association_source_health(
+    provider: str,
+    *,
+    last_status: str,
+    update_last_scanned: bool,
+) -> None:
+    with transaction() as con:
+        source_id = _ensure_association_source(con, provider)
+        if source_id is None:
+            return
+        if update_last_scanned:
+            con.execute(
+                "UPDATE sources SET last_status=?, last_scanned_at=CURRENT_TIMESTAMP, "
+                "last_attempted_at=CURRENT_TIMESTAMP WHERE id=?",
+                (last_status, source_id),
+            )
+        else:
+            con.execute(
+                "UPDATE sources SET last_status=?, last_attempted_at=CURRENT_TIMESTAMP "
+                "WHERE id=?",
+                (last_status, source_id),
+            )
+
+
 def persist_associations(
     associations: Sequence[Association], *, run_id: str | None = None
 ) -> int:
@@ -289,24 +388,10 @@ def persist_associations(
             if not provider or not external_id:
                 continue
             if provider not in source_ids:
-                cursor = con.execute(
-                    """INSERT OR IGNORE INTO sources(name,url,kind,enabled,is_default,lifecycle)
-                    VALUES(?,?,?,?,?,?)""",
-                    (
-                        f"Association · {provider}",
-                        f"association://{provider}",
-                        "association",
-                        0,
-                        0,
-                        "permanent",
-                    ),
-                )
-                source = con.execute(
-                    "SELECT id FROM sources WHERE url=?", (f"association://{provider}",)
-                ).fetchone()
-                if source is None:
+                source_id = _ensure_association_source(con, provider)
+                if source_id is None:
                     continue
-                source_ids[provider] = int(source[0])
+                source_ids[provider] = source_id
             key = normalize_key(title, author)
             isbn13, isbn10 = isbn_parts(association.isbn)
             con.execute(
@@ -407,10 +492,31 @@ async def run_association_provider(
         # the complete library to exclude low-rated, unrated, and non-seed reads.
         associations = await provider.collect(reads)
         persisted = persist_associations(associations, run_id=run_id) if persist else 0
+    except RestoreEpochError:
+        raise
     except Exception as exc:
         finish_association_run(run_id, status="failed", error=str(exc))
+        if persist:
+            _record_association_source_health(
+                provider.provider,
+                last_status=f"error:{_sanitize_association_error(exc)}",
+                update_last_scanned=False,
+            )
         raise
     finish_association_run(run_id, status="complete", edge_count=len(associations))
+    if persist:
+        if persisted > 0:
+            _record_association_source_health(
+                provider.provider,
+                last_status=f"ok:{persisted}",
+                update_last_scanned=True,
+            )
+        else:
+            _record_association_source_health(
+                provider.provider,
+                last_status="empty:0",
+                update_last_scanned=False,
+            )
     return AssociationRunResult(
         id=run_id,
         provider=provider.provider,
