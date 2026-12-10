@@ -139,10 +139,12 @@
     countDistinctStatusBooks,
     createUrlNavigationController,
     isOneTimeSourceCompleted,
+    isShortlistBookStatus,
     normalizeHydratedSlices,
     readUrlViewState,
     reconcilePagedBooks,
     resolveNeededHydrationTarget,
+    retainActiveUndoDetachedBooks,
     runPagedRecommendationsRequest,
     shouldNavigateForWorkspaceReload,
     shouldRefillDrainedSlice,
@@ -968,6 +970,27 @@
     const firstTitle = first?.title?.trim() ?? "";
     if (!firstTitle) return "";
     return `${firstTitle} + ${banner.decisions.length - 1} more`;
+  }
+  function collectActiveUndoBookIds(): Set<number> {
+    const ids = new Set<number>();
+    for (const banner of undoBanners) {
+      for (const decision of banner.decisions) {
+        ids.add(decision.id);
+      }
+    }
+    return ids;
+  }
+  function pruneInactiveUndoBookSnapshots() {
+    const activeIds = collectActiveUndoBookIds();
+    if (activeIds.size === 0) {
+      undoBookSnapshots.clear();
+      return;
+    }
+    for (const id of [...undoBookSnapshots.keys()]) {
+      if (!activeIds.has(id)) {
+        undoBookSnapshots.delete(id);
+      }
+    }
   }
   const activeDigestReviewBooks = $derived.by(() => {
     if (Array.isArray(workspaceDigestBooks)) {
@@ -1828,8 +1851,22 @@
     discoverSession.abortFiltered();
     decisionQueryAbortController?.abort();
     decisionQueryAbortController = null;
+    const activeUndoIds = collectActiveUndoBookIds();
+    const prevUndoCandidateSlices =
+      activeUndoIds.size > 0
+        ? [
+            workspaceShortlistBooks,
+            workspaceDiscoverBooks,
+            workspaceDecisions,
+            workspaceDigestBooks ?? [],
+            additionalDiscoverBooks,
+            filteredDiscoverBooks,
+            additionalDecisionBooks,
+            queriedDecisionBooks,
+            [...detachedBooks.values()],
+          ]
+        : [];
     additionalDiscoverBooks = [];
-    detachedBooks = new Map();
     unfilteredDiscoverOffset = workspaceDiscoverBooks.filter(
       (book) => book.status === "recommended",
     ).length;
@@ -1866,7 +1903,20 @@
     decisionsHasMoreOverride = null;
     decisionsLoading = false;
     decisionsLoadError = "";
-    undoBookSnapshots.clear();
+    detachedBooks = retainActiveUndoDetachedBooks({
+      activeUndoBookIds: activeUndoIds,
+      previousBooks: prevUndoCandidateSlices,
+      refreshedBooks: [
+        workspaceShortlistBooks,
+        workspaceDiscoverBooks,
+        workspaceDecisions,
+        workspaceDigestBooks ?? [],
+        filteredDiscoverBooks,
+      ],
+      hydratedSaved: hydratedSlices.saved,
+      hydratedDecisions: hydratedSlices.decisions,
+    });
+    pruneInactiveUndoBookSnapshots();
   }
   function resetReadingHistory() {
     readingHistoryCacheKey = {};
@@ -2181,6 +2231,7 @@
     },
     onViewChange: () => {
       notifications.dismissUndo();
+      undoBookSnapshots.clear();
     },
     onResetDecisionPagination: () => {
       readingHistoryVisibleCount = 30;
@@ -2865,8 +2916,8 @@
     updates: readonly BookStatusDelta[],
     fallbackSnapshots?: ReadonlyMap<number, PageBook>,
     commitOptions?: CommitDeltaOptions,
-  ) {
-    if (!updates.length) return;
+  ): number[] {
+    if (!updates.length) return [];
     const nextCheckedOverrides = { ...checkedBookStatusOverrides };
     for (const update of updates) {
       if (typeof update.id === "number" && typeof update.status === "string") {
@@ -2973,14 +3024,16 @@
         commitOptions?.focusSnapshot ?? lastCardActionFocusSnapshot,
       );
     }
+    return applied.unknownBookIds;
   }
 
   function applyActionDelta(
     delta: ActionDeltaPayload | undefined,
     fallbackSnapshots?: ReadonlyMap<number, PageBook>,
     commitOptions?: CommitDeltaOptions,
-  ) {
-    if (!delta) return;
+  ): number[] {
+    if (!delta) return [];
+    let unknownBookIds: number[] = [];
     if (
       (commitOptions?.recordBufferedDelta ?? true) &&
       workspaceRefreshDepth > 0
@@ -3010,7 +3063,7 @@
       }
     }
     if (delta.books?.length) {
-      commitBookStatusDeltas(delta.books, fallbackSnapshots, {
+      unknownBookIds = commitBookStatusDeltas(delta.books, fallbackSnapshots, {
         ...commitOptions,
         skipRefill: true,
       });
@@ -3196,6 +3249,7 @@
         commitOptions?.focusSnapshot ?? lastCardActionFocusSnapshot,
       );
     }
+    return unknownBookIds;
   }
 
   function submitUndoDecision(key: string): SubmitFunction {
@@ -3256,7 +3310,42 @@
           const snapshot = undoBookSnapshots.get(id);
           if (snapshot) sliceRunIds.set(id, snapshot.sliceRunIds);
         }
-        applyActionDelta(responseData?.delta, undefined, { sliceRunIds });
+        const unknownBookIds = applyActionDelta(responseData?.delta, undefined, {
+          sliceRunIds,
+        });
+        if (unknownBookIds.length > 0 && responseData?.delta?.books?.length) {
+          const unknownIdSet = new Set(unknownBookIds);
+          const unknownDeltas = responseData.delta.books.filter((entry) =>
+            unknownIdSet.has(entry.id),
+          );
+          const unknownShortlistCount = unknownDeltas.filter((entry) =>
+            isShortlistBookStatus(entry.status),
+          ).length;
+          const hasUnknownDiscover = unknownDeltas.some(
+            (entry) => entry.status === "recommended",
+          );
+          const hasUnknownDecisions = unknownDeltas.some(
+            (entry) =>
+              entry.status === "rejected" || entry.status === "maybe_later",
+          );
+          if (unknownShortlistCount > 0) {
+            const currentShortlistTotal = shortlistTotalCount;
+            if (hydratedSlices.saved) {
+              hydratedSlices = { ...hydratedSlices, saved: false };
+              workspaceShortlistCount =
+                currentShortlistTotal + unknownShortlistCount;
+              baselineShortlistIds = collectCommittedShortlistIds();
+            } else {
+              workspaceShortlistCount += unknownShortlistCount;
+            }
+          }
+          if (hasUnknownDiscover && hydratedSlices.discover) {
+            hydratedSlices = { ...hydratedSlices, discover: false };
+          }
+          if (hasUnknownDecisions && hydratedSlices.decisions) {
+            hydratedSlices = { ...hydratedSlices, decisions: false };
+          }
+        }
       },
       onFinally: async ({ failed, submitter, state }) => {
         await tick();
@@ -4663,7 +4752,7 @@
     initialLimit: 24,
     fallbackError: "Recommendations could not be loaded.",
     onRefreshReady: () => {
-      undoBookSnapshots.clear();
+      pruneInactiveUndoBookSnapshots();
       if (hasActiveDiscoverFilter) {
         reloadFilteredDiscover();
       }
@@ -5971,6 +6060,21 @@
     const priorRunId = previousDataRunId;
     const prevDecisions = untrack(() => additionalDecisionBooks);
     const prevDecisionsOverride = untrack(() => decisionsHasMoreOverride);
+    const activeUndoIds = untrack(() => collectActiveUndoBookIds());
+    const prevUndoCandidateSlices =
+      activeUndoIds.size > 0
+        ? untrack(() => [
+            workspaceShortlistBooks,
+            workspaceDiscoverBooks,
+            workspaceDecisions,
+            workspaceDigestBooks ?? [],
+            additionalDiscoverBooks,
+            filteredDiscoverBooks,
+            additionalDecisionBooks,
+            queriedDecisionBooks,
+            [...detachedBooks.values()],
+          ])
+        : [];
     const sliceChanged = previousDataDecisionSlice !== nextDecisionSlice;
     const reloadSeq = activeReloadSeq;
     activeReloadSeq = null;
@@ -6108,7 +6212,6 @@
       scanning: false,
       scoring: false,
     };
-    detachedBooks = new Map();
 
     if (nextHydrated.decisions) {
       const reconciledDecisions = reconcilePagedBooks(
@@ -6154,6 +6257,22 @@
       queriedDecisionPending = false;
     }
 
+    detachedBooks = retainActiveUndoDetachedBooks({
+      activeUndoBookIds: activeUndoIds,
+      previousBooks: prevUndoCandidateSlices,
+      refreshedBooks: [
+        workspaceShortlistBooks,
+        workspaceDiscoverBooks,
+        workspaceDecisions,
+        resolveServerDigestBooks(data) ?? [],
+        additionalDiscoverBooks,
+        additionalDecisionBooks,
+        queriedDecisionBooks,
+      ],
+      hydratedSaved: nextHydrated.saved,
+      hydratedDecisions: nextHydrated.decisions,
+    });
+
     if (
       reloadSeq !== null &&
       (nextHydrated.discover || nextHydrated.saved || nextHydrated.decisions)
@@ -6170,6 +6289,7 @@
       workspaceDiscoverBooks,
       workspaceDecisions,
       resolveServerDigestBooks(data) ?? [],
+      [...detachedBooks.values()],
     ]);
     decisionsLoadError = "";
   });
