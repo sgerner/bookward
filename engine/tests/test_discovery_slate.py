@@ -868,3 +868,419 @@ def test_v4_decision_record_with_hydrated_series_labels_replays_same_order(
         item["id"] for item in replay_decision_evidence(stripped)["pools"]["final"]
     ]
     assert stripped_ids != served_ids
+
+
+def _reference_diversify_discovery_slate(
+    recommendations,
+    candidate_vectors=None,
+    *,
+    slate_size=None,
+    window_size=discovery_slate.DEFAULT_WINDOW_SIZE,
+    max_displacement=None,
+    max_score_sacrifice=discovery_slate.MAX_SCORE_SACRIFICE,
+    legacy_author_keys=False,
+    v2_author_keys=False,
+    v3_slate_policy=False,
+    search=None,
+):
+    """Straightforward linear-scan reference implementation for equivalence testing."""
+    is_legacy = legacy_author_keys or v2_author_keys or v3_slate_policy
+    items = [dict(item) for item in recommendations]
+    author_sets = discovery_slate._resolve_slate_contributor_keys(
+        items,
+        legacy_author_keys=legacy_author_keys,
+        v2_author_keys=v2_author_keys,
+    )
+    exempt_authors = discovery_slate._matched_search_contributor_keys(
+        items, author_sets, search, legacy_author_keys=legacy_author_keys
+    )
+    enforce_series_and_source = not is_legacy
+    series_keys = (
+        [discovery_slate._series_key(item) for item in items]
+        if enforce_series_and_source
+        else [""] * len(items)
+    )
+    source_keys = (
+        [discovery_slate._source_key(item) for item in items]
+        if enforce_series_and_source
+        else [""] * len(items)
+    )
+    exempt_series = (
+        discovery_slate._matched_search_series_keys(series_keys, search)
+        if enforce_series_and_source
+        else frozenset()
+    )
+    original_positions = list(range(len(items)))
+    if slate_size is None:
+        effective_slate_size = (
+            min(discovery_slate.DEFAULT_SLATE_SIZE, len(items))
+            if is_legacy
+            else len(items)
+        )
+    else:
+        effective_slate_size = min(int(slate_size), len(items))
+    effective_window_size = int(window_size)
+    effective_max_displacement = (
+        (
+            discovery_slate.LEGACY_MAX_DISPLACEMENT
+            if is_legacy
+            else discovery_slate.MAX_DISPLACEMENT
+        )
+        if max_displacement is None
+        else int(max_displacement)
+    )
+    vectors = candidate_vectors or {}
+    normalized_vectors = {}
+    active_policy_version = (
+        discovery_slate.LEGACY_POLICY_VERSION
+        if legacy_author_keys
+        else discovery_slate.V2_POLICY_VERSION
+        if v2_author_keys
+        else discovery_slate.V3_POLICY_VERSION
+        if v3_slate_policy
+        else discovery_slate.POLICY_VERSION
+    )
+    diagnostics = discovery_slate.empty_diagnostics(
+        "no_qualifying_swaps", policy_version=active_policy_version
+    )
+    diagnostics.update(
+        {
+            "slate_size": effective_slate_size,
+            "window_size": effective_window_size,
+            "max_displacement": effective_max_displacement,
+            "max_score_sacrifice": float(max_score_sacrifice),
+        }
+    )
+
+    def ref_redundancy(idx, w_items, w_authors, w_series, w_sources):
+        cand_authors = author_sets[idx]
+        author_overflow = int(
+            any(
+                ak not in exempt_authors
+                and sum(ak in a for a in w_authors) >= discovery_slate.MAX_BOOKS_PER_AUTHOR
+                for ak in cand_authors
+            )
+        )
+        similar_pairs = sum(
+            (
+                sim := discovery_slate._similarity(
+                    items[idx], other, vectors, normalized_vectors
+                )
+            )
+            is not None
+            and sim >= discovery_slate.NEAR_DUPLICATE_COSINE
+            for other in w_items
+        )
+        series_overflow = 0
+        source_overflow = 0
+        if enforce_series_and_source:
+            cs = series_keys[idx]
+            if cs and cs not in exempt_series:
+                series_overflow = int(
+                    sum(k == cs for k in w_series) >= discovery_slate.MAX_BOOKS_PER_SERIES
+                )
+            csrc = source_keys[idx]
+            if csrc:
+                source_overflow = int(
+                    sum(k == csrc for k in w_sources) >= discovery_slate.MAX_BOOKS_PER_SOURCE
+                )
+        return author_overflow, int(similar_pairs), series_overflow, source_overflow
+
+    author_swaps = similarity_swaps = series_swaps = source_swaps = 0
+    for position in range(effective_slate_size):
+        window_start = 0 if is_legacy else max(0, position - effective_window_size)
+        w_items = items[window_start:position]
+        w_authors = author_sets[window_start:position]
+        w_series = series_keys[window_start:position]
+        w_sources = source_keys[window_start:position]
+        cur_red = ref_redundancy(position, w_items, w_authors, w_series, w_sources)
+        cur_cost = sum(cur_red)
+        if cur_cost == 0:
+            continue
+        cur_score = discovery_slate._score(items[position])
+        best = None
+        last_pos = min(len(items) - 1, position + effective_max_displacement)
+        for cand_pos in range(position + 1, last_pos + 1):
+            moved_forward = original_positions[cand_pos]
+            moved_back = original_positions[position]
+            if abs(moved_forward - position) > effective_max_displacement:
+                continue
+            pairwise_ok = abs(moved_back - cand_pos) <= effective_max_displacement
+            use_shift = False
+            if not pairwise_ok:
+                if is_legacy:
+                    continue
+                if not all(
+                    abs(original_positions[i] - (i + 1)) <= effective_max_displacement
+                    for i in range(position, cand_pos)
+                ):
+                    continue
+                use_shift = True
+            cand_score = discovery_slate._score(items[cand_pos])
+            if cand_score < cur_score - float(max_score_sacrifice):
+                continue
+            cand_red = ref_redundancy(cand_pos, w_items, w_authors, w_series, w_sources)
+            cand_cost = sum(cand_red)
+            if cand_cost >= cur_cost:
+                continue
+            key = (cand_cost, -cand_score, cand_pos - position, moved_forward)
+            if best is None or key < best[0]:
+                best = (key, cand_pos, cand_red, use_shift)
+        if best is None:
+            continue
+        _, cand_pos, cand_red, use_shift = best
+        a_red = cur_red[0] > cand_red[0]
+        sim_red = cur_red[1] > cand_red[1]
+        ser_red = cur_red[2] > cand_red[2]
+        src_red = cur_red[3] > cand_red[3]
+        author_swaps += int(a_red)
+        similarity_swaps += int(sim_red)
+        series_swaps += int(ser_red)
+        source_swaps += int(src_red)
+        if use_shift:
+            for seq in (items, author_sets, series_keys, source_keys, original_positions):
+                discovery_slate._rotate_right(seq, position, cand_pos)
+        else:
+            for seq in (items, author_sets, series_keys, source_keys, original_positions):
+                seq[position], seq[cand_pos] = seq[cand_pos], seq[position]
+        promoted = items[position]
+        existing = promoted.get("explanation")
+        exp_list = list(existing) if isinstance(existing, list) else []
+        if a_red and not sim_red and not ser_red and not src_red:
+            reason = "Moved up for variety so one author does not crowd your top picks"
+        elif ser_red and not a_red and not sim_red and not src_red:
+            reason = "Moved up for variety so one series does not crowd your recommendations"
+        elif src_red and not a_red and not sim_red and not ser_red:
+            reason = "Moved up for variety across recommendation sources"
+        else:
+            reason = "Moved up for variety alongside closely related books in your top picks"
+        if reason not in exp_list:
+            promoted["explanation"] = discovery_slate._insert_variety_explanation(
+                exp_list, reason, legacy_append=legacy_author_keys
+            )
+
+    reordered = sum(
+        original_positions[p] != p for p in range(effective_slate_size)
+    )
+    diagnostics.update(
+        {
+            "applied": reordered > 0,
+            "reason": "bounded_swaps" if reordered else "no_qualifying_swaps",
+            "author_repeat_swaps": author_swaps,
+            "similarity_swaps": similarity_swaps,
+            "series_repeat_swaps": series_swaps,
+            "source_repeat_swaps": source_swaps,
+            "reordered_items": reordered,
+        }
+    )
+    return items, diagnostics
+
+
+def test_optimized_v4_and_legacy_match_reference_across_diverse_inputs():
+    import numpy as np
+
+    rng = np.random.default_rng(12345)
+
+    # 1. Multi-source pool with dense author, series, source, and near-duplicate conflicts
+    #    that trigger swaps, right-rotations (shifts), and tie-breaking.
+    multi_source = []
+    multi_vectors = {}
+    base_dirs = [rng.standard_normal(16).astype(np.float32) for _ in range(8)]
+    for i in range(60):
+        multi_source.append(
+            {
+                "id": i + 1,
+                "title": f"Book {i + 1}",
+                "author": f"Author {i % 7}" if i % 4 != 0 else f"Author {i % 7} & Coauthor {i % 5}",
+                "score": 100.0 - (i // 3) * 0.4,
+                "source_id": 10 if i % 5 < 3 else 20 + (i % 3),
+                "series_label": f"Saga {i % 6} #{(i % 4) + 1}" if i % 3 == 0 else None,
+                "explanation": [f"Match {i}", "Reduced: sparse metadata"] if i % 5 == 0 else [],
+            }
+        )
+        # Create intentional near-duplicates for every 4th item.
+        if i % 4 == 1:
+            multi_vectors[i + 1] = base_dirs[i % len(base_dirs)] + rng.normal(
+                0, 0.05, size=16
+            ).astype(np.float32)
+        else:
+            multi_vectors[i + 1] = base_dirs[i % len(base_dirs)]
+
+    for kwargs in (
+        {},
+        {"window_size": 4},
+        {"window_size": 0},
+        {"slate_size": 12},
+        {"search": "Author 1"},
+        {"search": "Saga 0"},
+        {"legacy_author_keys": True},
+        {"v2_author_keys": True},
+        {"v3_slate_policy": True},
+        {"v3_slate_policy": True, "window_size": 0},
+    ):
+        actual_items, actual_diag = diversify_discovery_slate(
+            multi_source, multi_vectors, **kwargs
+        )
+        ref_items, ref_diag = _reference_diversify_discovery_slate(
+            multi_source, multi_vectors, **kwargs
+        )
+        assert actual_items == ref_items, f"Item mismatch for kwargs={kwargs}"
+        assert actual_diag == ref_diag, f"Diagnostic mismatch for kwargs={kwargs}"
+
+    # 2. Single-source pool with mixed author repeats and near-duplicates.
+    single_source = [
+        {
+            "id": i + 1,
+            "title": f"Single Source {i + 1}",
+            "author": f"Author {i % 6}",
+            "score": 100.0 - i * 0.1,
+            "source_id": 99,
+            "series_label": f"Chronicle {i % 5} #{(i % 3) + 1}" if i % 4 == 0 else None,
+        }
+        for i in range(40)
+    ]
+    single_vectors = {
+        i + 1: base_dirs[i % 4] + rng.normal(0, 0.03, size=16).astype(np.float32)
+        for i in range(40)
+    }
+    actual_single, actual_single_diag = diversify_discovery_slate(
+        single_source, single_vectors
+    )
+    ref_single, ref_single_diag = _reference_diversify_discovery_slate(
+        single_source, single_vectors
+    )
+    assert actual_single == ref_single
+    assert actual_single_diag == ref_single_diag
+
+    # 3. Mixed-dimension, missing, zero, non-finite, and duplicate-ID vectors.
+    mixed_items = [
+        {**book(1, "A1", 100.0), "source_id": 1},
+        {**book(2, "A2", 99.5), "source_id": 1},
+        {**book(3, "A3", 99.0), "source_id": 2},
+        {**book(4, "A4", 98.5), "source_id": 2},
+        {**book(5, "A5", 98.0), "source_id": 3},
+        {**book(6, "A6", 97.5), "source_id": 3},
+        {**book(7, "A7", 97.0), "source_id": 4},
+        {**book(8, "A8", 96.5), "source_id": 4},
+        {**book(9, "A9", 96.0), "source_id": 5},
+        {**book(10, "A10", 95.5), "source_id": 5},
+        {"id": "bad-id", "title": "Invalid ID", "author": "A11", "score": 95.0, "source_id": 6},
+        {**book(2, "A12", 94.5), "source_id": 6},  # duplicate ID
+    ]
+    mixed_vectors = {
+        1: [1.0, 0.0],
+        2: [0.99, 0.05],  # 2D near-dup of 1
+        3: [1.0, 0.0, 0.0],  # 3D triggers mixed-dimension fallback
+        4: [0.98, 0.1, 0.0],  # 3D near-dup of 3
+        5: [0.0, 0.0, 0.0],  # zero norm -> None
+        6: [float("nan"), 1.0],  # non-finite -> None
+        7: [float("inf"), 0.0],  # non-finite -> None
+        # 8 is intentionally missing
+        9: [0.0, 1.0],  # 2D orthogonal to 1
+        10: [0.0, 0.0, 1.0],  # 3D orthogonal to 3
+    }
+    actual_mixed, actual_mixed_diag = diversify_discovery_slate(
+        mixed_items, mixed_vectors, window_size=5
+    )
+    ref_mixed, ref_mixed_diag = _reference_diversify_discovery_slate(
+        mixed_items, mixed_vectors, window_size=5
+    )
+    assert actual_mixed == ref_mixed
+    assert actual_mixed_diag == ref_mixed_diag
+    assert actual_mixed_diag["similarity_swaps"] >= 1
+
+
+def test_lazy_vector_normalization_skips_untouched_tail_and_zero_window(monkeypatch):
+    recommendations = [
+        {**book(i, f"Author {i}", 100.0 - i * 0.5), "source_id": (i % 5) + 1}
+        for i in range(1, 21)
+    ]
+    vectors = {i: [1.0 if i % 2 else 0.0, 0.0 if i % 2 else 1.0] for i in range(1, 21)}
+    original_norm = discovery_slate.np.linalg.norm
+    calls = 0
+
+    def count_norm(value):
+        nonlocal calls
+        calls += 1
+        return original_norm(value)
+
+    monkeypatch.setattr(discovery_slate.np.linalg, "norm", count_norm)
+
+    # window_size=0 under v4 never builds a window, so zero vectors are normalized.
+    ranked_zero, diag_zero = diversify_discovery_slate(
+        recommendations, vectors, window_size=0
+    )
+    assert [item["id"] for item in ranked_zero] == list(range(1, 21))
+    assert diag_zero["applied"] is False
+    assert calls == 0
+
+    # Bounded slate_size=4 leaves the far tail untouched and unnormalized.
+    diversify_discovery_slate(recommendations, vectors, slate_size=4)
+    assert calls < len(vectors)
+    assert calls <= 10
+
+
+def test_single_source_lookahead_prunes_vector_similarity(monkeypatch):
+    recommendations = [
+        {**book(i, f"Distinct Author {i}", 100.0 - i * 0.05), "source_id": 1}
+        for i in range(1, 31)
+    ]
+    vectors = {i: [0.0] * 30 for i in range(1, 31)}
+    for i in range(1, 31):
+        vectors[i][i - 1] = 1.0
+
+    orig_count_similar = discovery_slate._WindowVectors.count_similar
+    sim_calls = 0
+
+    def tracked_count_similar(self, vec):
+        nonlocal sim_calls
+        sim_calls += 1
+        return orig_count_similar(self, vec)
+
+    monkeypatch.setattr(
+        discovery_slate._WindowVectors, "count_similar", tracked_count_similar
+    )
+
+    ranked, diagnostics = diversify_discovery_slate(recommendations, vectors)
+
+    assert [item["id"] for item in ranked] == list(range(1, 31))
+    assert diagnostics["applied"] is False
+    # Only one similarity check per non-zero position (29 total); all lookahead
+    # candidates are pruned by O(1) metadata cost (source_overflow == 1 >= current_cost).
+    assert sim_calls == len(recommendations) - 1
+
+
+def test_large_pool_v4_benchmark_and_invariants():
+    import time
+    import numpy as np
+
+    rng = np.random.default_rng(7)
+    n = 1000
+    dim = 128
+    vectors = {i + 1: rng.standard_normal(dim).astype(np.float32) for i in range(n)}
+
+    for single_source in (True, False):
+        pool = [
+            {
+                "id": i + 1,
+                "title": f"Book {i + 1}",
+                "author": f"Author {i % 120}",
+                "score": 100.0 - i * 0.01,
+                "source_id": 1 if single_source else (i % 5) + 1,
+                "series_label": f"Series {i % 40} #{(i % 4) + 1}" if i % 5 == 0 else None,
+            }
+            for i in range(n)
+        ]
+        t0 = time.perf_counter()
+        ranked, diag = diversify_discovery_slate(pool, vectors)
+        elapsed = time.perf_counter() - t0
+
+        assert len(ranked) == n
+        assert diag["policy_version"] == "discovery-slate-v4"
+        assert diag["slate_size"] == n
+        assert elapsed < 1.0, f"Expected <1.0s for N={n} (single_source={single_source}), took {elapsed:.3f}s"
+
+        original_pos = {item["id"]: idx for idx, item in enumerate(pool)}
+        for idx, item in enumerate(ranked):
+            assert abs(idx - original_pos[item["id"]]) <= discovery_slate.MAX_DISPLACEMENT
+

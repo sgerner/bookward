@@ -288,51 +288,109 @@ def _rotate_right(seq: list[Any], start: int, end: int) -> None:
     seq[start] = value
 
 
-def _redundancy(
-    candidate: Mapping[str, Any],
-    candidate_authors: frozenset[str] | set[str],
-    selected: list[Mapping[str, Any]],
-    selected_author_sets: list[frozenset[str] | set[str]],
-    vectors: Mapping[int, Any],
-    normalized_vectors: dict[int, np.ndarray | None],
-    exempt_author_keys: frozenset[str] = frozenset(),
-    *,
-    candidate_series: str = "",
-    selected_series: Sequence[str] = (),
-    exempt_series_keys: frozenset[str] = frozenset(),
-    candidate_source: str = "",
-    selected_sources: Sequence[str] = (),
-    enforce_series_and_source: bool = True,
-) -> tuple[int, int, int, int]:
-    author_overflow = 0
-    if candidate_authors:
-        author_overflow = int(
-            any(
-                author_key not in exempt_author_keys
-                and sum(author_key in item_authors for item_authors in selected_author_sets)
-                >= MAX_BOOKS_PER_AUTHOR
-                for author_key in candidate_authors
-            )
-        )
-    similar_pairs = sum(
-        (similarity := _similarity(candidate, item, vectors, normalized_vectors)) is not None
-        and similarity >= NEAR_DUPLICATE_COSINE
-        for item in selected
+_UNRESOLVED_VECTOR = object()
+
+
+class _WindowVectors:
+    """Sliding-window store for normalized candidate vectors.
+
+    Uses a preallocated float32 matrix with O(1) add and O(1) swap-with-last
+    eviction when all window vectors share a single dimension, falling back to
+    per-vector dot products if mixed vector dimensions are encountered.
+    """
+
+    __slots__ = (
+        "_initial_capacity",
+        "_matrix",
+        "_row_count",
+        "_pos_to_row",
+        "_row_to_pos",
+        "_mixed_mode",
+        "_fallback",
     )
-    series_overflow = 0
-    source_overflow = 0
-    if enforce_series_and_source:
-        if candidate_series and candidate_series not in exempt_series_keys:
-            series_overflow = int(
-                sum(key == candidate_series for key in selected_series)
-                >= MAX_BOOKS_PER_SERIES
-            )
-        if candidate_source:
-            source_overflow = int(
-                sum(key == candidate_source for key in selected_sources)
-                >= MAX_BOOKS_PER_SOURCE
-            )
-    return author_overflow, int(similar_pairs), series_overflow, source_overflow
+
+    def __init__(self, initial_capacity: int) -> None:
+        self._initial_capacity = max(1, initial_capacity)
+        self._matrix: np.ndarray | None = None
+        self._row_count = 0
+        self._pos_to_row: dict[int, int] = {}
+        self._row_to_pos: list[int] = []
+        self._mixed_mode = False
+        self._fallback: dict[int, np.ndarray] = {}
+
+    def add(self, pos: int, vec: np.ndarray | None) -> None:
+        if vec is None:
+            return
+        if self._mixed_mode:
+            self._fallback[pos] = vec
+            return
+        matrix = self._matrix
+        if matrix is None:
+            matrix = np.empty((self._initial_capacity, vec.shape[0]), dtype=np.float32)
+            matrix[0] = vec
+            self._matrix = matrix
+            self._row_count = 1
+            self._pos_to_row[pos] = 0
+            self._row_to_pos.append(pos)
+            return
+        if vec.shape[0] != matrix.shape[1]:
+            self._mixed_mode = True
+            self._fallback = {
+                self._row_to_pos[row_idx]: matrix[row_idx].copy()
+                for row_idx in range(self._row_count)
+            }
+            self._fallback[pos] = vec
+            self._matrix = None
+            self._row_count = 0
+            self._pos_to_row.clear()
+            self._row_to_pos.clear()
+            return
+        row_count = self._row_count
+        if row_count == matrix.shape[0]:
+            grown = np.empty((matrix.shape[0] * 2, matrix.shape[1]), dtype=np.float32)
+            grown[:row_count] = matrix
+            matrix = grown
+            self._matrix = matrix
+        matrix[row_count] = vec
+        self._pos_to_row[pos] = row_count
+        self._row_to_pos.append(pos)
+        self._row_count = row_count + 1
+
+    def evict(self, pos: int) -> None:
+        if self._mixed_mode:
+            self._fallback.pop(pos, None)
+            return
+        row_idx = self._pos_to_row.pop(pos, None)
+        if row_idx is None:
+            return
+        last_idx = self._row_count - 1
+        if row_idx != last_idx:
+            assert self._matrix is not None
+            self._matrix[row_idx] = self._matrix[last_idx]
+            moved_pos = self._row_to_pos[last_idx]
+            self._row_to_pos[row_idx] = moved_pos
+            self._pos_to_row[moved_pos] = row_idx
+        self._row_to_pos.pop()
+        self._row_count = last_idx
+
+    def count_similar(self, vec: np.ndarray | None) -> int:
+        if vec is None:
+            return 0
+        if self._mixed_mode:
+            vec_shape = vec.shape
+            count = 0
+            for other in self._fallback.values():
+                if other.shape == vec_shape:
+                    val = float(np.dot(vec, other))
+                    if math.isfinite(val) and val >= NEAR_DUPLICATE_COSINE:
+                        count += 1
+            return count
+        row_count = self._row_count
+        matrix = self._matrix
+        if row_count == 0 or matrix is None or vec.shape[0] != matrix.shape[1]:
+            return 0
+        dots = matrix[:row_count] @ vec
+        return int(np.count_nonzero(np.isfinite(dots) & (dots >= NEAR_DUPLICATE_COSINE)))
 
 
 def diversify_discovery_slate(
@@ -378,6 +436,7 @@ def diversify_discovery_slate(
         raise ValueError("max_score_sacrifice must be non-negative")
 
     items = [dict(item) for item in recommendations]
+    scores = [_score(item) for item in items]
     author_sets = _resolve_slate_contributor_keys(
         items,
         legacy_author_keys=legacy_author_keys,
@@ -419,7 +478,9 @@ def diversify_discovery_slate(
         else int(max_displacement)
     )
     vectors = candidate_vectors or {}
+    has_vectors = bool(vectors)
     normalized_vectors: dict[int, np.ndarray | None] = {}
+    item_vectors: list[Any] = [_UNRESOLVED_VECTOR] * len(items) if has_vectors else []
     active_policy_version = (
         LEGACY_POLICY_VERSION
         if legacy_author_keys
@@ -441,38 +502,121 @@ def diversify_discovery_slate(
         }
     )
 
+    use_window = is_legacy_slate_policy or effective_window_size > 0
+    window_author_counts: dict[str, int] = {}
+    window_series_counts: dict[str, int] = {}
+    window_source_counts: dict[str, int] = {}
+    window_vectors = (
+        _WindowVectors(
+            effective_window_size
+            if (not is_legacy_slate_policy and effective_window_size > 0)
+            else max(8, effective_slate_size)
+        )
+        if (has_vectors and use_window)
+        else None
+    )
+
+    def _get_item_vector(idx: int) -> np.ndarray | None:
+        vec = item_vectors[idx]
+        if vec is _UNRESOLVED_VECTOR:
+            vec = _normalized_vector(vectors, items[idx], normalized_vectors)
+            item_vectors[idx] = vec
+        return vec
+
+    def _metadata_overflow(idx: int) -> tuple[int, int, int]:
+        author_overflow = 0
+        item_authors = author_sets[idx]
+        if item_authors:
+            for author_key in item_authors:
+                if (
+                    author_key not in exempt_author_keys
+                    and window_author_counts.get(author_key, 0) >= MAX_BOOKS_PER_AUTHOR
+                ):
+                    author_overflow = 1
+                    break
+        series_overflow = 0
+        source_overflow = 0
+        if enforce_series_and_source:
+            item_series = series_keys[idx]
+            if (
+                item_series
+                and item_series not in exempt_series_keys
+                and window_series_counts.get(item_series, 0) >= MAX_BOOKS_PER_SERIES
+            ):
+                series_overflow = 1
+            item_source = source_keys[idx]
+            if (
+                item_source
+                and window_source_counts.get(item_source, 0) >= MAX_BOOKS_PER_SOURCE
+            ):
+                source_overflow = 1
+        return author_overflow, series_overflow, source_overflow
+
     author_swaps = 0
     similarity_swaps = 0
     series_swaps = 0
     source_swaps = 0
     for position in range(effective_slate_size):
-        window_start = (
-            0 if is_legacy_slate_policy else max(0, position - effective_window_size)
+        if position == 0 or not use_window:
+            continue
+
+        prev_pos = position - 1
+        for author_key in author_sets[prev_pos]:
+            window_author_counts[author_key] = window_author_counts.get(author_key, 0) + 1
+        if enforce_series_and_source:
+            prev_series = series_keys[prev_pos]
+            if prev_series:
+                window_series_counts[prev_series] = (
+                    window_series_counts.get(prev_series, 0) + 1
+                )
+            prev_source = source_keys[prev_pos]
+            if prev_source:
+                window_source_counts[prev_source] = (
+                    window_source_counts.get(prev_source, 0) + 1
+                )
+        if window_vectors is not None:
+            window_vectors.add(prev_pos, _get_item_vector(prev_pos))
+
+        if not is_legacy_slate_policy and position > effective_window_size:
+            evict_pos = position - effective_window_size - 1
+            for author_key in author_sets[evict_pos]:
+                remaining = window_author_counts[author_key] - 1
+                if remaining <= 0:
+                    del window_author_counts[author_key]
+                else:
+                    window_author_counts[author_key] = remaining
+            if enforce_series_and_source:
+                evict_series = series_keys[evict_pos]
+                if evict_series:
+                    remaining = window_series_counts[evict_series] - 1
+                    if remaining <= 0:
+                        del window_series_counts[evict_series]
+                    else:
+                        window_series_counts[evict_series] = remaining
+                evict_source = source_keys[evict_pos]
+                if evict_source:
+                    remaining = window_source_counts[evict_source] - 1
+                    if remaining <= 0:
+                        del window_source_counts[evict_source]
+                    else:
+                        window_source_counts[evict_source] = remaining
+            if window_vectors is not None:
+                window_vectors.evict(evict_pos)
+
+        cur_author, cur_series, cur_source = _metadata_overflow(position)
+        cur_similar = (
+            window_vectors.count_similar(_get_item_vector(position))
+            if window_vectors is not None
+            else 0
         )
-        window = items[window_start:position]
-        window_authors = author_sets[window_start:position]
-        window_series = series_keys[window_start:position]
-        window_sources = source_keys[window_start:position]
-        current_redundancy = _redundancy(
-            items[position],
-            author_sets[position],
-            window,
-            window_authors,
-            vectors,
-            normalized_vectors,
-            exempt_author_keys,
-            candidate_series=series_keys[position],
-            selected_series=window_series,
-            exempt_series_keys=exempt_series_keys,
-            candidate_source=source_keys[position],
-            selected_sources=window_sources,
-            enforce_series_and_source=enforce_series_and_source,
-        )
-        current_cost = sum(current_redundancy)
+        current_redundancy = (cur_author, cur_similar, cur_series, cur_source)
+        current_cost = cur_author + cur_similar + cur_series + cur_source
         if current_cost == 0:
             continue
 
-        current_score = _score(items[position])
+        current_score = scores[position]
+        min_candidate_score = current_score - max_score_sacrifice
+        moved_back = original_positions[position]
         best: (
             tuple[tuple[int, float, int, int], int, tuple[int, int, int, int], bool]
             | None
@@ -480,7 +624,6 @@ def diversify_discovery_slate(
         last_position = min(len(items) - 1, position + effective_max_displacement)
         for candidate_position in range(position + 1, last_position + 1):
             moved_forward = original_positions[candidate_position]
-            moved_back = original_positions[position]
             if abs(moved_forward - position) > effective_max_displacement:
                 continue
             pairwise_ok = abs(moved_back - candidate_position) <= effective_max_displacement
@@ -494,37 +637,43 @@ def diversify_discovery_slate(
                 ):
                     continue
                 use_shift = True
-            candidate = items[candidate_position]
-            if _score(candidate) < current_score - max_score_sacrifice:
+            candidate_score = scores[candidate_position]
+            if candidate_score < min_candidate_score:
                 continue
-            candidate_redundancy = _redundancy(
-                candidate,
-                author_sets[candidate_position],
-                window,
-                window_authors,
-                vectors,
-                normalized_vectors,
-                exempt_author_keys,
-                candidate_series=series_keys[candidate_position],
-                selected_series=window_series,
-                exempt_series_keys=exempt_series_keys,
-                candidate_source=source_keys[candidate_position],
-                selected_sources=window_sources,
-                enforce_series_and_source=enforce_series_and_source,
+            cand_author, cand_series, cand_source = _metadata_overflow(candidate_position)
+            meta_cost = cand_author + cand_series + cand_source
+            if meta_cost >= current_cost:
+                continue
+            neg_candidate_score = -candidate_score
+            dist = candidate_position - position
+            if (
+                best is not None
+                and (meta_cost, neg_candidate_score, dist, moved_forward) >= best[0]
+            ):
+                continue
+            cand_similar = (
+                window_vectors.count_similar(_get_item_vector(candidate_position))
+                if window_vectors is not None
+                else 0
             )
-            candidate_cost = sum(candidate_redundancy)
+            candidate_cost = meta_cost + cand_similar
             if candidate_cost >= current_cost:
                 continue
             # Prefer fewer conflicts, then higher score, then the nearest and
             # earliest original candidate for stable deterministic ties.
             key = (
                 candidate_cost,
-                -_score(candidate),
-                candidate_position - position,
+                neg_candidate_score,
+                dist,
                 moved_forward,
             )
             if best is None or key < best[0]:
-                best = (key, candidate_position, candidate_redundancy, use_shift)
+                best = (
+                    key,
+                    candidate_position,
+                    (cand_author, cand_similar, cand_series, cand_source),
+                    use_shift,
+                )
 
         if best is None:
             continue
@@ -543,14 +692,21 @@ def diversify_discovery_slate(
             source_swaps += 1
         if use_shift:
             _rotate_right(items, position, candidate_position)
+            _rotate_right(scores, position, candidate_position)
             _rotate_right(author_sets, position, candidate_position)
             _rotate_right(series_keys, position, candidate_position)
             _rotate_right(source_keys, position, candidate_position)
             _rotate_right(original_positions, position, candidate_position)
+            if has_vectors:
+                _rotate_right(item_vectors, position, candidate_position)
         else:
             items[position], items[candidate_position] = (
                 items[candidate_position],
                 items[position],
+            )
+            scores[position], scores[candidate_position] = (
+                scores[candidate_position],
+                scores[position],
             )
             author_sets[position], author_sets[candidate_position] = (
                 author_sets[candidate_position],
@@ -568,6 +724,11 @@ def diversify_discovery_slate(
                 original_positions[candidate_position],
                 original_positions[position],
             )
+            if has_vectors:
+                item_vectors[position], item_vectors[candidate_position] = (
+                    item_vectors[candidate_position],
+                    item_vectors[position],
+                )
         promoted = items[position]
         existing_explanation = promoted.get("explanation")
         explanation_list = (
