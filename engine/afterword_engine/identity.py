@@ -2546,6 +2546,25 @@ class ReadIdentityIndex:
     exact_match_keys: frozenset[tuple[str, ...]] = frozenset()
     exact_title_keys: frozenset[str] = frozenset()
     unknown_author_exact_title_keys: frozenset[str] = frozenset()
+    _rows: tuple[object, ...] | None = field(default=None, repr=False, compare=False)
+    _rows_by_match_key: dict[tuple[str, ...], tuple[int, ...]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    _rows_by_exact_match_key: dict[tuple[str, ...], tuple[int, ...]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    _rows_by_title_key: dict[str, tuple[int, ...]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    _rows_by_exact_title_key: dict[str, tuple[int, ...]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    _rows_by_unknown_author_title_key: dict[str, tuple[int, ...]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    _rows_by_unknown_author_exact_title_key: dict[str, tuple[int, ...]] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     @classmethod
     def from_reads(
@@ -2553,6 +2572,7 @@ class ReadIdentityIndex:
         reads,
         *,
         row_keys_out: list[tuple[set[tuple[str, ...]], set[tuple[str, ...]]]] | None = None,
+        retain_rows: bool = False,
     ) -> "ReadIdentityIndex":
         all_match_keys: set[tuple[str, ...]] = set()
         exact_match_keys: set[tuple[str, ...]] = set()
@@ -2560,6 +2580,17 @@ class ReadIdentityIndex:
         exact_title_keys: set[str] = set()
         unknown_all_titles: set[str] = set()
         unknown_exact_titles: set[str] = set()
+        retained_rows: list[object] | None = [] if retain_rows else None
+        by_match_key: dict[tuple[str, ...], list[int]] | None = {} if retain_rows else None
+        by_exact_match_key: dict[tuple[str, ...], list[int]] | None = (
+            {} if retain_rows else None
+        )
+        by_title_key: dict[str, list[int]] | None = {} if retain_rows else None
+        by_exact_title_key: dict[str, list[int]] | None = {} if retain_rows else None
+        by_unknown_title_key: dict[str, list[int]] | None = {} if retain_rows else None
+        by_unknown_exact_title_key: dict[str, list[int]] | None = (
+            {} if retain_rows else None
+        )
         in_worker = threading.current_thread() is not threading.main_thread()
         for idx, read in enumerate(reads):
             if in_worker and idx and idx % 64 == 0:
@@ -2585,6 +2616,34 @@ class ReadIdentityIndex:
                 unknown_exact_titles.update(exact_titles)
                 unknown_all_titles.update(exact_titles)
                 unknown_all_titles.update(prefix_titles)
+
+            if retain_rows:
+                assert retained_rows is not None
+                assert by_match_key is not None
+                assert by_exact_match_key is not None
+                assert by_title_key is not None
+                assert by_exact_title_key is not None
+                assert by_unknown_title_key is not None
+                assert by_unknown_exact_title_key is not None
+                retained_rows.append(read)
+                for key in read_exact:
+                    by_exact_match_key.setdefault(key, []).append(idx)
+                    by_match_key.setdefault(key, []).append(idx)
+                for key in read_prefix:
+                    by_match_key.setdefault(key, []).append(idx)
+                for key in exact_titles:
+                    by_exact_title_key.setdefault(key, []).append(idx)
+                    by_title_key.setdefault(key, []).append(idx)
+                for key in prefix_titles:
+                    if key not in exact_titles:
+                        by_title_key.setdefault(key, []).append(idx)
+                if unknown_author_key is not None:
+                    for key in exact_titles:
+                        by_unknown_exact_title_key.setdefault(key, []).append(idx)
+                        by_unknown_title_key.setdefault(key, []).append(idx)
+                    for key in prefix_titles:
+                        if key not in exact_titles:
+                            by_unknown_title_key.setdefault(key, []).append(idx)
         return cls(
             match_keys=frozenset(all_match_keys),
             title_keys=frozenset(all_title_keys),
@@ -2592,7 +2651,146 @@ class ReadIdentityIndex:
             exact_match_keys=frozenset(exact_match_keys),
             exact_title_keys=frozenset(exact_title_keys),
             unknown_author_exact_title_keys=frozenset(unknown_exact_titles),
+            _rows=tuple(retained_rows) if retained_rows is not None else None,
+            _rows_by_match_key=(
+                {key: tuple(indices) for key, indices in by_match_key.items()}
+                if by_match_key is not None
+                else None
+            ),
+            _rows_by_exact_match_key=(
+                {key: tuple(indices) for key, indices in by_exact_match_key.items()}
+                if by_exact_match_key is not None
+                else None
+            ),
+            _rows_by_title_key=(
+                {key: tuple(indices) for key, indices in by_title_key.items()}
+                if by_title_key is not None
+                else None
+            ),
+            _rows_by_exact_title_key=(
+                {key: tuple(indices) for key, indices in by_exact_title_key.items()}
+                if by_exact_title_key is not None
+                else None
+            ),
+            _rows_by_unknown_author_title_key=(
+                {key: tuple(indices) for key, indices in by_unknown_title_key.items()}
+                if by_unknown_title_key is not None
+                else None
+            ),
+            _rows_by_unknown_author_exact_title_key=(
+                {
+                    key: tuple(indices)
+                    for key, indices in by_unknown_exact_title_key.items()
+                }
+                if by_unknown_exact_title_key is not None
+                else None
+            ),
         )
+
+    def matching_rows(
+        self,
+        candidate,
+        *,
+        candidate_keys: (
+            tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
+            | WorkIdentityIndex
+            | None
+        ) = None,
+    ) -> list[object]:
+        """Return deduplicated indexed rows matching ``candidate`` in original input order."""
+
+        rows = self._rows
+        if rows is None:
+            raise ValueError(
+                "ReadIdentityIndex.matching_rows requires retain_rows=True"
+            )
+        if not rows:
+            return []
+
+        by_match_key = self._rows_by_match_key or {}
+        by_exact_match_key = self._rows_by_exact_match_key or {}
+        by_title_key = self._rows_by_title_key or {}
+        by_exact_title_key = self._rows_by_exact_title_key or {}
+        by_unknown_title_key = self._rows_by_unknown_author_title_key or {}
+        by_unknown_exact_title_key = self._rows_by_unknown_author_exact_title_key or {}
+
+        if candidate_keys is None:
+            (
+                cand_exact,
+                cand_prefix,
+                cand_exact_titles,
+                cand_prefix_titles,
+                author_keys,
+                unknown_author_key,
+            ) = _parse_row_identity(candidate)
+        else:
+            if isinstance(candidate_keys, WorkIdentityIndex):
+                cand_exact, cand_prefix = (
+                    candidate_keys.exact_keys,
+                    candidate_keys.prefix_keys,
+                )
+            else:
+                cand_exact, cand_prefix = candidate_keys
+            cand_exact_titles = None
+            cand_prefix_titles = None
+            author_keys = None
+            unknown_author_key = None
+
+        matched_indices: set[int] = set()
+        for key in cand_exact:
+            bucket = by_match_key.get(key)
+            if bucket:
+                matched_indices.update(bucket)
+        for key in cand_prefix:
+            bucket = by_exact_match_key.get(key)
+            if bucket:
+                matched_indices.update(bucket)
+        if matched_indices:
+            return [rows[idx] for idx in sorted(matched_indices)]
+
+        if candidate_keys is not None:
+            if not self.title_keys:
+                return []
+            title = _row_value(candidate, "title")
+            author = _row_value(candidate, "author")
+            additional_authors = _row_value(candidate, "additional_authors")
+            author_keys, unknown_author_key = _resolved_author_identity_state(
+                author, additional_authors
+            )
+            if unknown_author_key is not None or (
+                author_keys and self.unknown_author_title_keys
+            ):
+                cand_exact_titles, cand_prefix_titles = (
+                    _folded_split_title_keys_readonly(title)
+                )
+            else:
+                return []
+
+        if unknown_author_key is not None:
+            assert cand_exact_titles is not None and cand_prefix_titles is not None
+            for key in cand_exact_titles:
+                bucket = by_title_key.get(key)
+                if bucket:
+                    matched_indices.update(bucket)
+            for key in cand_prefix_titles:
+                bucket = by_exact_title_key.get(key)
+                if bucket:
+                    matched_indices.update(bucket)
+            return [rows[idx] for idx in sorted(matched_indices)]
+
+        if author_keys and self.unknown_author_title_keys:
+            assert cand_exact_titles is not None and cand_prefix_titles is not None
+            for key in cand_exact_titles:
+                bucket = by_unknown_title_key.get(key)
+                if bucket:
+                    matched_indices.update(bucket)
+            for key in cand_prefix_titles:
+                bucket = by_unknown_exact_title_key.get(key)
+                if bucket:
+                    matched_indices.update(bucket)
+            return [rows[idx] for idx in sorted(matched_indices)]
+
+        return []
 
     def matches(
         self,

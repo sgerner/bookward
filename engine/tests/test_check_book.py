@@ -779,3 +779,118 @@ def test_check_book_zero_read_and_single_read_self_check_omit_numeric_score(
         assert other_data["matched_candidate_id"] == saved_id
         assert other_data["candidate_id"] == saved_id
 
+
+def test_check_book_library_status_avoids_per_row_read_identity_rebuilds(
+    tmp_path, monkeypatch
+):
+    from afterword_engine import scoring
+    from afterword_engine.database import rows
+    from afterword_engine.identity import ReadIdentityIndex
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        # Multiple reads including duplicate editions to verify reversed() tie-breaking
+        con.executemany(
+            "INSERT INTO reads(title, author, rating, isbn, source) VALUES(?, ?, ?, ?, 'manual')",
+            [
+                ("Dune", "Frank Herbert", 4, "9780441172719"),
+                ("Dune: Deluxe Edition", "Frank Herbert", 5, "9780441172719"),
+                ("Dune: Collector's Edition", "Frank Herbert", None, ""),
+                ("Hyperion", "Dan Simmons", 4.5, ""),
+                ("Unknown Author Read", "Unknown author", 3, ""),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
+            "VALUES(?, 'goodreads_csv', ?, ?, ?)",
+            [
+                ("currently-reading", "Piranesi", "Susanna Clarke", ""),
+                ("to-read", "Circe", "Madeline Miller", ""),
+                ("did-not-finish", "Infinite Jest", "David Foster Wallace", ""),
+            ],
+        )
+        saved_cur = con.execute(
+            "INSERT INTO candidates(title, author, status, normalized_key) "
+            "VALUES(?, ?, 'saved', 'k-saved-piranesi')",
+            ("Piranesi", "Susanna Clarke"),
+        )
+        piranesi_candidate_id = int(saved_cur.lastrowid)
+        maybe_cur = con.execute(
+            "INSERT INTO candidates(title, author, status, normalized_key) "
+            "VALUES(?, ?, 'maybe_later', 'k-maybe-lathe')",
+            ("The Lathe of Heaven", "Ursula K. Le Guin"),
+        )
+        lathe_candidate_id = int(maybe_cur.lastrowid)
+
+    orig_from_reads = ReadIdentityIndex.from_reads.__func__
+    recorded_sizes: list[int] = []
+
+    @classmethod
+    def spy_from_reads(cls, items, *args, **kwargs):
+        materialized = list(items)
+        recorded_sizes.append(len(materialized))
+        return orig_from_reads(cls, materialized, *args, **kwargs)
+
+    monkeypatch.setattr(ReadIdentityIndex, "from_reads", spy_from_reads)
+
+    # 1. Batch annotation across reads, shelves, candidates, unknown-author fallback, and unmatched.
+    matches = [
+        {"title": "Dune", "author": "Frank Herbert", "isbn13": "9780441172719"},
+        {"title": "Piranesi", "author": "Susanna Clarke"},
+        {"title": "The Lathe of Heaven", "author": "Ursula K. Le Guin"},
+        {"title": "Circe", "author": "Madeline Miller"},
+        {"title": "Unknown Author Read", "author": "Some Catalog Author"},
+        {"title": "Unmatched Book", "author": "Unmatched Author"},
+    ]
+    annotated = scoring.annotate_catalog_matches_with_library_status(matches)
+    assert [m["library_status"] for m in annotated] == [
+        "read",
+        "currently-reading",
+        "maybe_later",
+        "to-read",
+        "read",
+        None,
+    ]
+    # Last rated read (rating=5) wins over earlier rating=4 and later unrated row.
+    assert annotated[0]["library_rating"] == 5.0
+    assert annotated[1]["candidate_id"] == piranesi_candidate_id
+    assert annotated[2]["candidate_id"] == lathe_candidate_id
+    assert annotated[4]["library_rating"] == 3.0
+    assert annotated[5]["candidate_id"] is None
+
+    # At most one from_reads build per non-empty table (reads, shelves, candidates) and zero single-row rebuilds.
+    assert len(recorded_sizes) == 3
+    assert all(size > 1 for size in recorded_sizes)
+
+    # 2. Single-book status resolution builds at most one index per non-empty table.
+    recorded_sizes.clear()
+    all_reads = rows("SELECT * FROM reads")
+    status, rating, matched_row, matched_cid = scoring._resolve_single_book_library_status(
+        {"title": "Dune", "author": "Frank Herbert", "isbn": "9780441172719"},
+        all_reads,
+    )
+    assert status == "read"
+    assert rating == 5.0
+    assert matched_row is not None and matched_row["title"] == "Dune: Deluxe Edition"
+    assert matched_cid is None
+    assert len(recorded_sizes) == 3
+    assert all(size > 1 for size in recorded_sizes)
+
+    # 3. With empty shelves and candidates, only 1 ReadIdentityIndex.from_reads call occurs.
+    with transaction() as con:
+        con.execute("DELETE FROM goodreads_shelf_items")
+        con.execute("DELETE FROM candidates")
+
+    recorded_sizes.clear()
+    annotated_reads_only = scoring.annotate_catalog_matches_with_library_status(
+        [
+            {"title": "Dune", "author": "Frank Herbert"},
+            {"title": "Hyperion", "author": "Dan Simmons"},
+        ]
+    )
+    assert [m["library_status"] for m in annotated_reads_only] == ["read", "read"]
+    assert recorded_sizes == [len(all_reads)]
+
+

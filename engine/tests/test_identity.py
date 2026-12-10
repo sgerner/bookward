@@ -3882,4 +3882,180 @@ def test_shared_folded_title_and_author_predicates_preserve_guardrails():
     assert book_catalog_title_identity_key("Cien años de soledad") == "cien años de soledad"
 
 
+def test_read_identity_index_matching_rows_parity_order_and_guards():
+    import pytest
+
+    from afterword_engine.identity import (
+        WorkIdentityIndex,
+        book_row_exact_and_prefix_match_keys,
+        book_row_identity_match_keys,
+    )
+
+    # Default retain_rows=False raises ValueError on matching_rows().
+    membership_only = ReadIdentityIndex.from_reads(
+        [{"id": 1, "title": "Dune", "author": "Frank Herbert"}]
+    )
+    assert membership_only.matches({"title": "Dune", "author": "Frank Herbert"})
+    with pytest.raises(ValueError, match="retain_rows=True"):
+        membership_only.matching_rows({"title": "Dune", "author": "Frank Herbert"})
+
+    # Empty retained index returns [] without raising.
+    empty_retained = ReadIdentityIndex.from_reads([], retain_rows=True)
+    assert empty_retained.matching_rows({"title": "Dune", "author": "Frank Herbert"}) == []
+
+    # Build a retained index from a single-pass generator covering ISBN, work ID,
+    # co-author, bare/subtitled prefix, sequels, unknown-author rows, and duplicates.
+    row_isbn_first = {
+        "id": 10,
+        "title": "Dune",
+        "author": "Frank Herbert",
+        "isbn": "978-0-441-17271-9",
+        "rating": 4,
+    }
+    row_isbn_second = {
+        "id": 20,
+        "title": "Dune: Deluxe Edition",
+        "author": "Frank Herbert",
+        "isbn": "9780441172719",
+        "rating": 5,
+    }
+    row_work_id = {
+        "id": 30,
+        "title": "Completely Different Localized Title",
+        "author": "Someone Else",
+        "openlibrary_work_id": "/works/OL893415W",
+    }
+    row_coauthor = {
+        "id": 40,
+        "title": "Good Omens",
+        "author": "Terry Pratchett",
+        "additional_authors": "Neil Gaiman",
+    }
+    row_subtitled_one = {
+        "id": 50,
+        "title": "The Dark Tower: The Gunslinger",
+        "author": "Stephen King",
+    }
+    row_bare_prefix = {
+        "id": 60,
+        "title": "Foundation",
+        "author": "Isaac Asimov",
+    }
+    row_unknown_author = {
+        "id": 70,
+        "title": "Mystery Monograph",
+        "author": "Unknown author",
+    }
+    row_known_for_unknown_query = {
+        "id": 80,
+        "title": "Shared Title Story",
+        "author": "Author Alpha",
+        "isbn": "9780143127741",
+    }
+    row_unrelated_same_title = {
+        "id": 90,
+        "title": "Shared Title Story",
+        "author": "Author Beta",
+    }
+
+    indexed_rows = [
+        row_isbn_first,
+        row_isbn_second,
+        row_work_id,
+        row_coauthor,
+        row_subtitled_one,
+        row_bare_prefix,
+        row_unknown_author,
+        row_known_for_unknown_query,
+        row_unrelated_same_title,
+    ]
+    index = ReadIdentityIndex.from_reads(iter(indexed_rows), retain_rows=True)
+    # Retained index remains hashable and equal to non-retained index with same keys.
+    assert hash(index) == hash(ReadIdentityIndex.from_reads(indexed_rows))
+
+    # Multi-key hit (ISBN + title/author) deduplicates and preserves original insertion order.
+    dune_query = {
+        "title": "Dune",
+        "author": "Frank Herbert",
+        "isbn": "9780441172719",
+    }
+    assert index.matching_rows(dune_query) == [row_isbn_first, row_isbn_second]
+    assert index.matching_rows(
+        dune_query,
+        candidate_keys=book_row_identity_match_keys(dune_query),
+    ) == [row_isbn_first, row_isbn_second]
+    assert index.matching_rows(
+        dune_query,
+        candidate_keys=book_row_exact_and_prefix_match_keys(dune_query),
+    ) == [row_isbn_first, row_isbn_second]
+
+    # Open Library work ID match.
+    work_query = {
+        "title": "Other Edition",
+        "author": "Different Credit",
+        "openlibrary_work_id": "/works/OL893415W",
+    }
+    assert index.matching_rows(work_query) == [row_work_id]
+
+    # Co-author match via additional_authors.
+    assert index.matching_rows(
+        {"title": "Good Omens", "author": "Neil Gaiman"}
+    ) == [row_coauthor]
+
+    # Asymmetric bare-to-subtitled prefix matching in both directions.
+    assert index.matching_rows(
+        {"title": "The Dark Tower", "author": "Stephen King"}
+    ) == [row_subtitled_one]
+    assert index.matching_rows(
+        {"title": "Foundation: Special Edition", "author": "Isaac Asimov"}
+    ) == [row_bare_prefix]
+
+    # Distinct subtitle sequel rejection (prefix-to-prefix must not match).
+    sequel_query = {
+        "title": "The Dark Tower: The Drawing of the Three",
+        "author": "Stephen King",
+    }
+    assert not index.matches(sequel_query)
+    assert index.matching_rows(sequel_query) == []
+
+    # Unknown-author title fallback in both directions:
+    # 1) Known-author query against unknown-author indexed row.
+    known_query = {"title": "Mystery Monograph", "author": "Jane Doe"}
+    assert index.matches(known_query)
+    assert index.matching_rows(known_query) == [row_unknown_author]
+    assert index.matching_rows(
+        known_query,
+        candidate_keys=WorkIdentityIndex.from_items([known_query]),
+    ) == [row_unknown_author]
+
+    # 2) Unknown-author query (without ISBN/work ID) against known-author indexed rows.
+    unknown_title_only_query = {
+        "title": "Shared Title Story",
+        "author": "Unknown author",
+    }
+    assert index.matches(unknown_title_only_query)
+    assert index.matching_rows(unknown_title_only_query) == [
+        row_known_for_unknown_query,
+        row_unrelated_same_title,
+    ]
+    assert index.matching_rows(
+        unknown_title_only_query,
+        candidate_keys=book_row_exact_and_prefix_match_keys(unknown_title_only_query),
+    ) == [row_known_for_unknown_query, row_unrelated_same_title]
+
+    # Primary match precedence: an unknown-author query with an ISBN hit must NOT
+    # fall back to title-only matching and pull in unrelated rows sharing the title.
+    unknown_with_isbn_query = {
+        "title": "Shared Title Story",
+        "author": "Unknown author",
+        "isbn": "9780143127741",
+    }
+    assert index.matching_rows(unknown_with_isbn_query) == [row_known_for_unknown_query]
+    assert index.matching_rows(
+        unknown_with_isbn_query,
+        candidate_keys=book_row_identity_match_keys(unknown_with_isbn_query),
+    ) == [row_known_for_unknown_query]
+
+
+
 

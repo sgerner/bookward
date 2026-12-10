@@ -1670,14 +1670,15 @@ def _load_library_status_context(reads: list[dict]) -> dict[str, object]:
         ]
 
     return {
-        "reads": reads,
-        "read_index": ReadIdentityIndex.from_reads(reads) if reads else None,
-        "shelf_rows": shelf_rows,
-        "shelf_lookup": AsymmetricIdentityLookup.from_rows(shelf_rows) if shelf_rows else None,
-        "shelf_read_index": ReadIdentityIndex.from_reads(shelf_rows) if shelf_rows else None,
-        "candidate_rows": candidate_rows,
-        "candidate_lookup": AsymmetricIdentityLookup.from_rows(candidate_rows) if candidate_rows else None,
-        "candidate_read_index": ReadIdentityIndex.from_reads(candidate_rows) if candidate_rows else None,
+        "read_index": ReadIdentityIndex.from_reads(reads, retain_rows=True) if reads else None,
+        "shelf_index": (
+            ReadIdentityIndex.from_reads(shelf_rows, retain_rows=True) if shelf_rows else None
+        ),
+        "candidate_index": (
+            ReadIdentityIndex.from_reads(candidate_rows, retain_rows=True)
+            if candidate_rows
+            else None
+        ),
     }
 
 
@@ -1686,23 +1687,14 @@ def _resolve_library_status_from_context(
     ctx: dict[str, object],
 ) -> tuple[str | None, float | None, dict | None, int | None]:
     """Resolve (library_status, library_rating, matched_row, matched_candidate_id) using preloaded context."""
-    reads = ctx["reads"]
     read_index = ctx["read_index"]
-    candidate_rows = ctx["candidate_rows"]
-    candidate_lookup = ctx["candidate_lookup"]
-    candidate_read_index = ctx["candidate_read_index"]
+    candidate_index = ctx["candidate_index"]
 
     matched_candidates = (
-        candidate_lookup.matching_rows(item)
-        if candidate_lookup is not None
+        candidate_index.matching_rows(item)
+        if isinstance(candidate_index, ReadIdentityIndex)
         else []
     )
-    if not matched_candidates and candidate_read_index is not None and candidate_read_index.matches(item):
-        matched_candidates = [
-            crow
-            for crow in candidate_rows  # type: ignore[union-attr]
-            if ReadIdentityIndex.from_reads([crow]).matches(item)
-        ]
 
     cand_by_status: dict[str, dict] = {}
     for crow in matched_candidates:
@@ -1715,35 +1707,31 @@ def _resolve_library_status_from_context(
             matched_candidate_id = int(cand_by_status[status_name]["id"])
             break
 
-    if read_index is not None and read_index.matches(item):
-        matched_reads = [
-            read_row
-            for read_row in reads  # type: ignore[union-attr]
-            if ReadIdentityIndex.from_reads([read_row]).matches(item)
-        ]
-        chosen_read = next(
-            (r for r in reversed(matched_reads) if r.get("rating") is not None),
-            matched_reads[-1] if matched_reads else None,
-        )
-        rating_val = chosen_read.get("rating") if chosen_read else None
-        rating = float(rating_val) if rating_val is not None else None
-        return "read", rating, chosen_read, matched_candidate_id
-
-    shelf_rows = ctx["shelf_rows"]
-    shelf_lookup = ctx["shelf_lookup"]
-    shelf_read_index = ctx["shelf_read_index"]
-
-    matched_shelves = (
-        shelf_lookup.matching_rows(item)
-        if shelf_lookup is not None
+    matched_reads = (
+        read_index.matching_rows(item)
+        if isinstance(read_index, ReadIdentityIndex)
         else []
     )
-    if not matched_shelves and shelf_read_index is not None and shelf_read_index.matches(item):
-        matched_shelves = [
-            srow
-            for srow in shelf_rows  # type: ignore[union-attr]
-            if ReadIdentityIndex.from_reads([srow]).matches(item)
-        ]
+    if matched_reads:
+        chosen_read = next(
+            (r for r in reversed(matched_reads) if isinstance(r, dict) and r.get("rating") is not None),
+            matched_reads[-1],
+        )
+        rating_val = chosen_read.get("rating") if isinstance(chosen_read, dict) else None
+        rating = float(rating_val) if rating_val is not None else None
+        return (
+            "read",
+            rating,
+            chosen_read if isinstance(chosen_read, dict) else None,
+            matched_candidate_id,
+        )
+
+    shelf_index = ctx["shelf_index"]
+    matched_shelves = (
+        shelf_index.matching_rows(item)
+        if isinstance(shelf_index, ReadIdentityIndex)
+        else []
+    )
 
     shelf_by_name: dict[str, dict] = {}
     for srow in matched_shelves:
