@@ -671,7 +671,6 @@
       undoBanner = snapshot.announcedUndo;
     },
     {
-      autoDismiss: typeof window !== "undefined",
       profileId: untrack(() => data.user?.profile_id),
     },
   );
@@ -1450,12 +1449,6 @@
   const formIsPending = $derived(
     Boolean(transientNotice?.pending && !transientNotice?.error),
   );
-
-  function onNotificationFocusOut(event: FocusEvent) {
-    const container = event.currentTarget as HTMLElement;
-    if (event.relatedTarget instanceof Node && container.contains(event.relatedTarget)) return;
-    notifications.setFocusInside(false);
-  }
 
   $effect(() => {
     notifications.setProfile(data.user?.profile_id);
@@ -7031,10 +7024,6 @@
                   : formIsPending
                     ? "Action in progress notification"
                     : "Action success notification"}
-                onpointerenter={() => notifications.setPointerInside(true)}
-                onpointerleave={() => notifications.setPointerInside(false)}
-                onfocusin={() => notifications.setFocusInside(true)}
-                onfocusout={onNotificationFocusOut}
               >
                 {#key transientNotice.id}
                   <div
@@ -7062,15 +7051,20 @@
                         <p class="leading-relaxed text-surface-900-100">
                           {transientNotice.message}
                         </p>
+                        <div class="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                          <button
+                            type="button"
+                            class="btn btn-sm min-h-9 preset-tonal-surface"
+                            aria-label="Dismiss notification"
+                            onclick={() => notifications.dismissTransient()}
+                          >
+                            Dismiss
+                          </button>
+                          <span class="text-xs text-surface-700-300">
+                            Press Esc to dismiss
+                          </span>
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        class="btn btn-icon btn-sm min-h-8 min-w-8 shrink-0 preset-tonal-surface"
-                        aria-label="Dismiss notification"
-                        onclick={() => notifications.dismissTransient()}
-                      >
-                        <X size={15} />
-                      </button>
                     </div>
                   </div>
                 {/key}

@@ -99,7 +99,7 @@ export function createNotificationChannels(
 ) {
 	const dismissMs = options?.dismissMs ?? TRANSIENT_NOTICE_DISMISS_MS;
 	const errorDismissMs = options?.errorDismissMs ?? TRANSIENT_ERROR_DISMISS_MS;
-	const autoDismiss = options?.autoDismiss ?? true;
+	const autoDismiss = options?.autoDismiss ?? false;
 	const maxUndoBanners = Math.max(1, options?.maxUndoBanners ?? MAX_UNDO_BANNERS);
 
 	let transientNotice: TransientNotice | null = null;

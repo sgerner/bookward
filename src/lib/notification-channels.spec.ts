@@ -14,7 +14,7 @@ describe('split notification channels', () => {
 	afterEach(() => vi.useRealTimers());
 
 	it('shows the Undo banner immediately after an action error and keeps it past 6.5 seconds', () => {
-		const channels = createNotificationChannels();
+		const channels = createNotificationChannels(undefined, { autoDismiss: true });
 
 		channels.announceError('The request could not be completed. Your change was reverted.');
 		expect(channels.getState().transientNotice).toMatchObject({
@@ -58,7 +58,7 @@ describe('split notification channels', () => {
 	});
 
 	it('pauses transient notice dismissal while hovered or focused and resumes afterward', () => {
-		const channels = createNotificationChannels();
+		const channels = createNotificationChannels(undefined, { autoDismiss: true });
 
 		channels.announceSuccess('Source preference updated.');
 		vi.advanceTimersByTime(3000);
@@ -104,7 +104,7 @@ describe('split notification channels', () => {
 	});
 
 	it('keeps hover and focus pause active when a new transient notice replaces an existing one', () => {
-		const channels = createNotificationChannels();
+		const channels = createNotificationChannels(undefined, { autoDismiss: true });
 
 		channels.announceSuccess('First notice.');
 		channels.setPointerInside(true);
@@ -309,6 +309,42 @@ describe('split notification channels', () => {
 		channels.destroy();
 	});
 
+	it('keeps transient notices visible past 6.5 seconds by default until dismissed or replaced', () => {
+		const channels = createNotificationChannels();
+
+		channels.announceSuccess('Permanent sources will be scanned daily (UTC).');
+		expect(vi.getTimerCount()).toBe(0);
+		vi.advanceTimersByTime(TRANSIENT_ERROR_DISMISS_MS * 3);
+		expect(channels.getState().transientNotice).toMatchObject({
+			message: 'Permanent sources will be scanned daily (UTC).',
+			tone: 'success',
+			heading: 'All set'
+		});
+
+		channels.announcePending('Refresh is still running (550e8400).');
+		expect(vi.getTimerCount()).toBe(0);
+		vi.advanceTimersByTime(TRANSIENT_ERROR_DISMISS_MS * 3);
+		expect(channels.getState().transientNotice).toMatchObject({
+			message: 'Refresh is still running (550e8400).',
+			tone: 'pending',
+			heading: 'In progress'
+		});
+
+		channels.announceError('Could not reach Librarr.');
+		expect(vi.getTimerCount()).toBe(0);
+		vi.advanceTimersByTime(TRANSIENT_ERROR_DISMISS_MS * 3);
+		expect(channels.getState().transientNotice).toMatchObject({
+			message: 'Could not reach Librarr.',
+			tone: 'error',
+			heading: 'Action needs attention'
+		});
+
+		channels.dismissTransient();
+		expect(channels.getState().transientNotice).toBeNull();
+
+		channels.destroy();
+	});
+
 	it('creates zero timers when autoDismiss is disabled for SSR rendering', () => {
 		const channels = createNotificationChannels(undefined, { autoDismiss: false });
 
@@ -503,7 +539,9 @@ describe('split notification channels', () => {
 
 	it('dismisses active undoBanner and transientNotice together via dismissAll in a single emission', () => {
 		const snapshots: NotificationSnapshot[] = [];
-		const channels = createNotificationChannels((snap) => snapshots.push(snap));
+		const channels = createNotificationChannels((snap) => snapshots.push(snap), {
+			autoDismiss: true
+		});
 
 		expect(channels.dismissAll()).toBe(false);
 		expect(snapshots).toHaveLength(0);
