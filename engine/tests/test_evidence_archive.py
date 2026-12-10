@@ -1400,3 +1400,369 @@ def test_raw_json_state_avoids_reference_cycles_and_preserves_root_identity(data
         finally:
             if was_enabled:
                 gc.enable()
+
+
+class _CountingConnectionProxy:
+    def __init__(self, con: sqlite3.Connection, on_executemany=None):
+        self._con = con
+        self._on_executemany = on_executemany
+        self.execute_calls: list[str] = []
+        self.executemany_calls: list[tuple[str, int]] = []
+
+    def execute(self, sql: str, params=()):
+        self.execute_calls.append(sql)
+        return self._con.execute(sql, params)
+
+    def executemany(self, sql: str, seq_of_parameters):
+        rows = list(seq_of_parameters)
+        self.executemany_calls.append((sql, len(rows)))
+        if self._on_executemany is not None:
+            self._on_executemany(self._con, sql, rows)
+        return self._con.executemany(sql, rows)
+
+
+def _make_vector_record(entity_type: str, entity_id: int, raw: bytes):
+    backend = "local"
+    model = "hashing-768"
+    dimensions = len(raw) // 4
+    artifact_hash, vector_sha256 = evidence_archive.compute_vector_digests(
+        backend=backend,
+        model=model,
+        dimensions=dimensions,
+        raw=raw,
+    )
+    descriptor = {
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "backend": backend,
+        "model": model,
+        "dimensions": dimensions,
+        "encoding": "float32-le",
+        "source_content_hash": f"src-{entity_id}",
+        "artifact_hash": artifact_hash,
+        "vector_sha256": vector_sha256,
+    }
+    return descriptor, raw, artifact_hash
+
+
+def test_persist_and_load_vectors_use_batched_queries_and_cache_digests(
+    database, monkeypatch
+):
+    import threading
+
+    rng = np.random.default_rng(42)
+    unique_raws = [
+        rng.standard_normal(16).astype(np.float32).tobytes() for _ in range(750)
+    ]
+    records = []
+    descriptors = []
+    # 750 unique vectors + 100 duplicate-hash links = 850 total links across 2 chunks (400 + 350)
+    for idx in range(850):
+        raw = unique_raws[idx if idx < 750 else idx - 750]
+        descriptor, raw_bytes, artifact_hash = _make_vector_record(
+            "candidate", idx + 1, raw
+        )
+        records.append((descriptor, raw_bytes, artifact_hash))
+        descriptors.append(descriptor)
+
+    sleep_calls: list[float] = []
+    monkeypatch.setattr(
+        evidence_archive.time,
+        "sleep",
+        lambda seconds: sleep_calls.append(seconds),
+    )
+
+    with transaction() as con:
+        for batch_id in ("batch-cold", "batch-warm"):
+            con.execute(
+                "INSERT INTO scoring_batches("
+                "id,schema_version,capture_status,reason,captured_at,"
+                "payload_encoding,payload,payload_sha256,payload_bytes,"
+                "read_count,candidate_count,vector_count) "
+                "VALUES(?,2,'complete','','2026-12-01T00:00:00+00:00','zlib-json',X'00','stub-sha',1,0,0,?)",
+                (batch_id, len(records)),
+            )
+
+    # Cold write on a worker thread: 2 chunked SELECTs, 2 executemany calls, 0 sleeps.
+    cold_execute_calls: list[str] = []
+    cold_executemany_calls: list[tuple[str, int]] = []
+    worker_exc: list[BaseException] = []
+
+    def _run_cold_write():
+        try:
+            with transaction() as worker_con:
+                cold_proxy = _CountingConnectionProxy(worker_con)
+                evidence_archive.persist_vector_artifacts(
+                    cold_proxy,
+                    owner_id="batch-cold",
+                    vector_records=records,
+                    link_table="scoring_batch_vectors",
+                    owner_column="batch_id",
+                    collision_label="Scoring",
+                )
+                cold_execute_calls.extend(cold_proxy.execute_calls)
+                cold_executemany_calls.extend(cold_proxy.executemany_calls)
+        except BaseException as exc:
+            worker_exc.append(exc)
+
+    worker = threading.Thread(target=_run_cold_write)
+    worker.start()
+    worker.join()
+    assert not worker_exc
+    assert sleep_calls == []
+    assert len(cold_execute_calls) == 2
+    assert all("WHERE artifact_hash IN (" in sql for sql in cold_execute_calls)
+    assert len(cold_executemany_calls) == 2
+    assert cold_executemany_calls[0][1] == 750
+    assert cold_executemany_calls[1][1] == 850
+
+    with transaction() as con:
+        # Warm write reusing existing hashes: 2 chunked SELECTs, 1 executemany (links only).
+        warm_proxy = _CountingConnectionProxy(con)
+        evidence_archive.persist_vector_artifacts(
+            warm_proxy,
+            owner_id="batch-warm",
+            vector_records=records,
+            link_table="scoring_batch_vectors",
+            owner_column="batch_id",
+            collision_label="Scoring",
+        )
+        assert len(warm_proxy.execute_calls) == 2
+        assert len(warm_proxy.executemany_calls) == 1
+        assert warm_proxy.executemany_calls[0][1] == 850
+
+        # Batched read: 2 chunked SELECT JOINs, 750 digest computations (cached per artifact_hash).
+        digest_calls = 0
+        orig_compute_digests = evidence_archive.compute_vector_digests
+
+        def _counting_compute_digests(**kwargs):
+            nonlocal digest_calls
+            digest_calls += 1
+            return orig_compute_digests(**kwargs)
+
+        monkeypatch.setattr(
+            evidence_archive, "compute_vector_digests", _counting_compute_digests
+        )
+        read_proxy = _CountingConnectionProxy(con)
+        loaded = evidence_archive.load_verified_vectors(
+            read_proxy,
+            owner_id="batch-cold",
+            descriptors=descriptors,
+            expected_count=len(descriptors),
+            link_table="scoring_batch_vectors",
+            owner_column="batch_id",
+            artifact_label="scoring batch",
+        )
+        assert len(read_proxy.execute_calls) == 2
+        assert digest_calls == 750
+        assert len(loaded) == 850
+        assert loaded[0]["vector_bytes"] == unique_raws[0]
+        assert loaded[750]["vector_bytes"] == unique_raws[0]
+
+
+def test_persist_vector_artifacts_edge_cases_and_concurrent_race(database):
+    raw_a = np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float32).tobytes()
+    raw_b = np.asarray([0.0, 1.0, 0.0, 0.0], dtype=np.float32).tobytes()
+    desc_1, _, hash_a = _make_vector_record("candidate", 1, raw_a)
+    desc_2, _, _ = _make_vector_record("candidate", 2, raw_a)
+
+    with transaction() as con:
+        for batch_id in ("empty-batch", "race-ok-batch", "race-collision-batch"):
+            con.execute(
+                "INSERT INTO scoring_batches("
+                "id,schema_version,capture_status,reason,captured_at,"
+                "payload_encoding,payload,payload_sha256,payload_bytes,"
+                "read_count,candidate_count,vector_count) "
+                "VALUES(?,2,'complete','','2026-12-01T00:00:00+00:00','zlib-json',X'00','stub-sha',1,0,0,0)",
+                (batch_id,),
+            )
+
+        # Empty vector_records executes no SQL and still validates link_table.
+        empty_proxy = _CountingConnectionProxy(con)
+        evidence_archive.persist_vector_artifacts(
+            empty_proxy,
+            owner_id="empty-batch",
+            vector_records=[],
+            link_table="scoring_batch_vectors",
+            owner_column="batch_id",
+            collision_label="Scoring",
+        )
+        assert empty_proxy.execute_calls == []
+        assert empty_proxy.executemany_calls == []
+
+        with pytest.raises(KeyError):
+            evidence_archive.persist_vector_artifacts(
+                empty_proxy,
+                owner_id="empty-batch",
+                vector_records=[],
+                link_table="unknown_table",
+                owner_column="batch_id",
+                collision_label="Scoring",
+            )
+
+        # Empty load_verified_vectors executes no SQL when expected_count == 0.
+        assert (
+            evidence_archive.load_verified_vectors(
+                empty_proxy,
+                owner_id="empty-batch",
+                descriptors=[],
+                expected_count=0,
+                link_table="scoring_batch_vectors",
+                owner_column="batch_id",
+                artifact_label="scoring batch",
+            )
+            == []
+        )
+        assert empty_proxy.execute_calls == []
+
+        # In-batch byte mismatch for the same artifact_hash fails immediately without SQL.
+        mismatch_proxy = _CountingConnectionProxy(con)
+        with pytest.raises(ValueError, match="Scoring vector artifact hash collision"):
+            evidence_archive.persist_vector_artifacts(
+                mismatch_proxy,
+                owner_id="empty-batch",
+                vector_records=[
+                    (desc_1, raw_a, hash_a),
+                    (desc_2, raw_b, hash_a),
+                ],
+                link_table="scoring_batch_vectors",
+                owner_column="batch_id",
+                collision_label="Scoring",
+            )
+        assert mismatch_proxy.execute_calls == []
+        assert mismatch_proxy.executemany_calls == []
+
+        # Simulated concurrent insert with identical bytes: rowcount mismatch triggers verification and succeeds.
+        def _inject_identical(inner_con, sql, _rows):
+            if "INSERT OR IGNORE INTO recommendation_evidence_vectors" in sql:
+                inner_con.execute(
+                    "INSERT INTO recommendation_evidence_vectors("
+                    "artifact_hash,backend,model,dimensions,encoding,vector) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (hash_a, "local", "hashing-768", 4, "float32-le", raw_a),
+                )
+
+        race_ok_proxy = _CountingConnectionProxy(con, on_executemany=_inject_identical)
+        evidence_archive.persist_vector_artifacts(
+            race_ok_proxy,
+            owner_id="race-ok-batch",
+            vector_records=[(desc_1, raw_a, hash_a)],
+            link_table="scoring_batch_vectors",
+            owner_column="batch_id",
+            collision_label="Scoring",
+        )
+        # 1 pre-check SELECT + 1 post-INSERT verification SELECT after rowcount == 0
+        assert len(race_ok_proxy.execute_calls) == 2
+
+        # Simulated concurrent insert with conflicting bytes: verification detects hash collision.
+        desc_b, _, hash_b = _make_vector_record("candidate", 3, raw_b)
+
+        def _inject_conflicting(inner_con, sql, _rows):
+            if "INSERT OR IGNORE INTO recommendation_evidence_vectors" in sql:
+                inner_con.execute(
+                    "INSERT INTO recommendation_evidence_vectors("
+                    "artifact_hash,backend,model,dimensions,encoding,vector) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (hash_b, "local", "hashing-768", 4, "float32-le", raw_a),
+                )
+
+        race_bad_proxy = _CountingConnectionProxy(
+            con, on_executemany=_inject_conflicting
+        )
+        with pytest.raises(ValueError, match="Scoring vector artifact hash collision"):
+            evidence_archive.persist_vector_artifacts(
+                race_bad_proxy,
+                owner_id="race-collision-batch",
+                vector_records=[(desc_b, raw_b, hash_b)],
+                link_table="scoring_batch_vectors",
+                owner_column="batch_id",
+                collision_label="Scoring",
+            )
+
+
+def test_load_decision_evidence_include_vectors_false_skips_vector_queries_and_verifies_manifest(
+    database, tmp_path
+):
+    vec_cand = np.asarray([0.8, 0.6, 0.0, 0.0], dtype=np.float32)
+    cand_row = {
+        "id": 2,
+        "title": "Rerank Replay Candidate",
+        "author": "C. Author",
+        "description": "Candidate description.",
+        "genres": '["Fiction"]',
+        "status": "recommended",
+        "score": 82.0,
+        "source_weight": 1.0,
+        "catalog_confidence": 0.85,
+    }
+    run_id = "run-include-vectors-false"
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO recommendation_runs(id,policy,policy_version,candidate_count) "
+            "VALUES(?,?,?,?)",
+            (run_id, "fixture", "v2", 1),
+        )
+        decision_ev = build_decision_evidence(
+            con,
+            base_pool=[cand_row],
+            personalized_pool=[cand_row],
+            final_pool=[cand_row],
+            interaction_events=[],
+            cached_vectors={2: vec_cand},
+            ranking_metadata={},
+            discovery_slate_metadata={},
+            request_context={"ranking_at": "2026-12-01T00:00:00+00:00"},
+            llm_rerank_settings={"enabled": True, "top_k": 5, "max_delta": 10.0},
+            llm_rerank_output={"status": "applied"},
+            llm_rerank_rankings=[{"id": 2, "reason": "Top pick"}],
+        )
+        assert persist_run_evidence(con, run_id=run_id, evidence=decision_ev) == "complete"
+
+    with connect() as con:
+        traced_sql: list[str] = []
+        con.set_trace_callback(traced_sql.append)
+        try:
+            meta_only = load_decision_evidence(con, run_id, include_vectors=False)
+        finally:
+            con.set_trace_callback(None)
+
+        assert meta_only is not None
+        assert meta_only["capture_status"] == "complete"
+        assert meta_only["decision"]["stage_inputs"]["llm_rerank"]["mode"] == "listwise"
+        assert len(meta_only["decision"]["vectors"]) == 1
+        assert "vector_bytes" not in meta_only["decision"]["vectors"][0]
+        assert not any(
+            "recommendation_run_evidence_vectors" in sql
+            or "recommendation_evidence_vectors" in sql
+            for sql in traced_sql
+        )
+
+    # Verify corrupting vector_count or payload_sha256 still fails closed with include_vectors=False.
+    corrupt_db = tmp_path / "corrupt-include-vectors-false.db"
+    shutil.copy2(database, corrupt_db)
+    raw_con = sqlite3.connect(corrupt_db)
+    raw_con.row_factory = sqlite3.Row
+    try:
+        raw_con.execute("DROP TRIGGER recommendation_run_evidence_immutable")
+        raw_con.execute(
+            "UPDATE recommendation_run_evidence SET vector_count = 99 WHERE run_id = ?",
+            (run_id,),
+        )
+        raw_con.commit()
+        with pytest.raises(
+            ValueError, match="Recommendation evidence vector count does not match"
+        ):
+            load_decision_evidence(raw_con, run_id, include_vectors=False)
+
+        raw_con.execute(
+            "UPDATE recommendation_run_evidence SET vector_count = 1, payload_sha256 = 'bad' WHERE run_id = ?",
+            (run_id,),
+        )
+        raw_con.commit()
+        with pytest.raises(
+            ValueError, match="Recommendation evidence checksum does not match"
+        ):
+            load_decision_evidence(raw_con, run_id, include_vectors=False)
+    finally:
+        raw_con.close()
+

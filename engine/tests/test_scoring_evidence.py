@@ -1416,9 +1416,9 @@ def test_persist_scoring_batch_deduplicates_and_chunks_400_key_vector_queries(da
         finally:
             con.set_trace_callback(None)
 
-    for traced, expected_in_chunks, expected_vectors in (
-        (traced_batch_1, 1, 425),
-        (traced_batch_2, 2, 449),
+    for traced, expected_in_chunks, expected_new_vectors in (
+        (traced_batch_1, 1, 400),
+        (traced_batch_2, 2, 30),
     ):
         assert not [
             sql
@@ -1432,22 +1432,30 @@ def test_persist_scoring_batch_deduplicates_and_chunks_400_key_vector_queries(da
             in sql
         ]
         assert len(in_queries) == expected_in_chunks
-        # Individual single-row INSERT + per-vector collision SELECT statements are preserved.
+        # Persist checks existing hashes in 400-hash chunks and inserts only missing unique vectors.
         vector_inserts = [
             sql
             for sql in traced
             if sql.startswith("INSERT OR IGNORE INTO recommendation_evidence_vectors(")
         ]
-        collision_selects = [
+        chunked_collision_selects = [
+            sql
+            for sql in traced
+            if sql.startswith(
+                "SELECT artifact_hash, vector FROM recommendation_evidence_vectors WHERE artifact_hash IN ("
+            )
+        ]
+        per_vector_collision_selects = [
             sql
             for sql in traced
             if sql.startswith(
                 "SELECT vector FROM recommendation_evidence_vectors WHERE artifact_hash="
             )
         ]
-        assert len(vector_inserts) >= expected_vectors
+        assert len(set(vector_inserts)) == expected_new_vectors
         assert all("),(" not in sql for sql in vector_inserts)
-        assert len(collision_selects) == expected_vectors
+        assert len(chunked_collision_selects) == expected_in_chunks
+        assert per_vector_collision_selects == []
 
     with connect() as con:
         assert (
