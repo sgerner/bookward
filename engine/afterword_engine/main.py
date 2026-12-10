@@ -125,7 +125,6 @@ from .ingestion import (
     ingest_pasted_source,
     load_verified_read_metadata_rows_in_connection,
     normalize_source_filters,
-    parse_pasted_book_list,
     parse_pasted_book_list_detailed,
     preview_source,
     read_metadata_refresh_remaining,
@@ -5213,16 +5212,16 @@ def _connection_database_path(connection) -> Path | None:
         rows = connection.execute("PRAGMA database_list").fetchall()
     except Exception:
         return None
-    for row in rows:
+    for db_row in rows:
         name = (
-            row["name"]
-            if isinstance(row, Mapping) or hasattr(row, "keys")
-            else row[1]
+            db_row["name"]
+            if isinstance(db_row, Mapping) or hasattr(db_row, "keys")
+            else db_row[1]
         )
         file_path = (
-            row["file"]
-            if isinstance(row, Mapping) or hasattr(row, "keys")
-            else row[2]
+            db_row["file"]
+            if isinstance(db_row, Mapping) or hasattr(db_row, "keys")
+            else db_row[2]
         )
         if name == "main" and file_path:
             return Path(str(file_path))
@@ -6761,9 +6760,9 @@ def _overview_job_state(connection) -> tuple[dict[str, bool], dict[str, object]]
     scoring_active = False
     job_ids: list[str] = []
     entries: list[dict[str, str]] = []
-    for row in rows:
-        job_id = str(row["id"] or "").strip()
-        kind = str(row["kind"] or "")
+    for job_row in rows:
+        job_id = str(job_row["id"] or "").strip()
+        kind = str(job_row["kind"] or "")
         if job_id:
             job_ids.append(job_id)
             entries.append({"id": job_id, "kind": kind})

@@ -944,7 +944,6 @@ def test_digest_review_mints_personalized_run_and_replays_evidence(database):
     from afterword_engine.database import connect, rows
     from afterword_engine.decision_evidence import (
         load_decision_evidence,
-        verify_decision_evidence_replay,
     )
     from afterword_engine.main import tracked_recommendations
 
@@ -1220,7 +1219,6 @@ def test_digest_review_preserves_delivery_order_without_variety_notes_and_isolat
     from afterword_engine.database import connect, rows
     from afterword_engine.decision_evidence import (
         load_decision_evidence,
-        verify_decision_evidence_replay,
     )
 
     monkeypatch.setattr(settings, "exploration_enabled", True)

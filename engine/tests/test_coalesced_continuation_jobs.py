@@ -16,7 +16,7 @@ import afterword_engine.main as main_module
 import afterword_engine.scoring as scoring_module
 from afterword_engine import profiles
 from afterword_engine.config import settings
-from afterword_engine.database import MIGRATIONS, connect, initialize, row, rows, transaction
+from afterword_engine.database import MIGRATIONS, initialize, row, rows, transaction
 from afterword_engine.jobs import enqueue_job, worker_loop
 from afterword_engine.main import app, handle_job
 from afterword_engine.scoring import cached_vectors

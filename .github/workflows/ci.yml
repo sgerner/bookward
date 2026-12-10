@@ -92,6 +92,9 @@ jobs:
       - name: Verify build-system dependency group parity
         run: uv run --project engine python -c 'import pathlib, tomllib; d = tomllib.loads(pathlib.Path("engine/pyproject.toml").read_text(encoding="utf-8")); req, grp = d["build-system"]["requires"], d["dependency-groups"]["build"]; assert req == grp, f"build-system.requires ({req}) != dependency-groups.build ({grp})"'
 
+      - name: Python lint
+        run: uv run --project engine ruff check --config engine/pyproject.toml engine/afterword_engine engine/scripts engine/tests scripts
+
       - name: Engine tests
         run: uv run --project engine pytest -q -n auto --dist worksteal engine/tests
 

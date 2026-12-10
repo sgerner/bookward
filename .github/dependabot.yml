@@ -32,6 +32,7 @@ updates:
           - pytest
           - pytest-xdist
           - respx
+          - ruff
           - sentence-transformers
       engine-tooling:
         patterns:
@@ -39,6 +40,7 @@ updates:
           - pytest
           - pytest-xdist
           - respx
+          - ruff
           - sentence-transformers
 
   - package-ecosystem: github-actions

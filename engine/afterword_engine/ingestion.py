@@ -72,8 +72,6 @@ from .identity import (
     ReadIdentityIndex,
     WorkIdentityIndex,
     _isbn_match_keys,
-    book_author_identity_keys,
-    book_catalog_title_identity_key,
     book_identity,
     book_identity_match_keys,
     book_openlibrary_work_id,
@@ -100,10 +98,7 @@ from . import security as _security_module
 from .security import (
     BLOCKED_HOSTS,
     pinned_stream_async,
-    redact_url,
     resolve_pinned_target_async,
-    resolve_public_target,
-    sanitize_pinned_error_message,
     validate_public_url,
 )
 
@@ -6703,9 +6698,9 @@ def _persist_imported_history(
         if batch[0] != "read":
             continue
         values = batch[1] if len(batch) == 2 else batch[2]
-        for row in values:
-            if len(row) >= 7:
-                promotion_sources.update(_read_promotion_shelf_sources(str(row[6] or "")))
+        for batch_row in values:
+            if len(batch_row) >= 7:
+                promotion_sources.update(_read_promotion_shelf_sources(str(batch_row[6] or "")))
 
     context = nullcontext(connection) if connection is not None else transaction()
     with context as con, _cooperative_import_connection(con):
@@ -6926,25 +6921,25 @@ def purge_deleted_shelf_evidence(
     }
 
     stale_rows: list[dict] = []
-    for row in normalized_previous_rows:
+    for prev_row in normalized_previous_rows:
         prov = shelf_provider_for_source(
-            row.get("shelf_provider") or row.get("source")
+            prev_row.get("shelf_provider") or prev_row.get("source")
         )
         if prov is not None:
             prov_all_lookup = remaining_provider_all_lookups.get(prov)
-            if prov_all_lookup and prov_all_lookup.matches(row):
+            if prov_all_lookup and prov_all_lookup.matches(prev_row):
                 continue
-            candidate_row = dict(row)
-            if remaining_all_lookup and remaining_all_lookup.matches(row):
+            candidate_row = dict(prev_row)
+            if remaining_all_lookup and remaining_all_lookup.matches(prev_row):
                 candidate_row["shelf_provider"] = prov
             else:
                 candidate_row.pop("source", None)
                 candidate_row.pop("shelf_provider", None)
             stale_rows.append(candidate_row)
         else:
-            if remaining_all_lookup and remaining_all_lookup.matches(row):
+            if remaining_all_lookup and remaining_all_lookup.matches(prev_row):
                 continue
-            stale_rows.append(dict(row))
+            stale_rows.append(dict(prev_row))
 
     if not previous_suppressed_candidates and not stale_rows:
         return None

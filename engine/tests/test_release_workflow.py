@@ -1436,8 +1436,16 @@ def test_ci_workflow_engine_compiles_all_python_trees_and_verifies_clis():
         if "name" in step and "run" in step
     }
 
-    compile_cmd = steps_by_name["Python compilation"].strip()
     expected_targets = ("engine/afterword_engine", "engine/scripts", "engine/tests", "scripts")
+
+    lint_cmd = steps_by_name["Python lint"].strip()
+    assert lint_cmd == (
+        "uv run --project engine ruff check --config engine/pyproject.toml "
+        + " ".join(expected_targets)
+    )
+    assert lint_cmd in agents_md
+
+    compile_cmd = steps_by_name["Python compilation"].strip()
     assert compile_cmd == (
         "uv run --project engine python -m compileall -q " + " ".join(expected_targets)
     )
@@ -1481,9 +1489,17 @@ def test_ci_workflow_engine_compiles_all_python_trees_and_verifies_clis():
 
     # Execute the exact CI steps offline against the active interpreter.
     python_bin = shlex.quote(sys.executable)
-    for step_name in ("Python compilation", "Verify auth_admin CLI", "Verify engine scripts"):
+    ruff_bin = shlex.quote(str(Path(sys.executable).with_name("ruff")))
+    for step_name in (
+        "Python lint",
+        "Python compilation",
+        "Verify auth_admin CLI",
+        "Verify engine scripts",
+    ):
         raw_script = steps_by_name[step_name]
-        offline_script = raw_script.replace("uv run --project engine python", python_bin)
+        offline_script = raw_script.replace("uv run --project engine python", python_bin).replace(
+            "uv run --project engine ruff", ruff_bin
+        )
         subprocess.run(
             ["bash", "-euo", "pipefail", "-c", offline_script],
             cwd=REPO_ROOT,
