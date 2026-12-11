@@ -1204,4 +1204,3 @@ def test_lifespan_isolates_profile_error_during_orphaned_job_recovery(
     assert legacy_row["status"] == "running"
     assert alice_row["status"] == "queued"
     assert alice_row["lease_token"] is None
-
