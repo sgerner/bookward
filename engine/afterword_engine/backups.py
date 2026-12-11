@@ -3944,6 +3944,26 @@ def _stage_restored_database(
                     )
                 else:
                     con.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+            if "association_runs" in tables:
+                assoc_run_columns = {
+                    item[1]
+                    for item in con.execute("PRAGMA table_info(association_runs)")
+                }
+                if "status" in assoc_run_columns:
+                    assignments = ["status='failed'"]
+                    params: list[object] = []
+                    if "error" in assoc_run_columns:
+                        assignments.append("error=COALESCE(NULLIF(error, ''), ?)")
+                        params.append("Interrupted before backup restore")
+                    if "finished_at" in assoc_run_columns:
+                        assignments.append(
+                            "finished_at=COALESCE(finished_at, CURRENT_TIMESTAMP)"
+                        )
+                    con.execute(
+                        f"UPDATE association_runs SET {', '.join(assignments)} "
+                        "WHERE status='running'",
+                        params,
+                    )
             con.execute(
                 "CREATE TABLE IF NOT EXISTS settings ("
                 "key TEXT PRIMARY KEY, value TEXT NOT NULL, "

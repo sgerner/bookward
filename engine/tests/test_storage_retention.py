@@ -2175,3 +2175,52 @@ def test_outcome_and_exposure_queries_use_migration_43_indexes(database):
             in history_evidence_delete_plan
         )
         assert "SCAN recommendation_evidence_outcomes" not in history_evidence_delete_plan
+
+
+def test_reconciled_interrupted_association_runs_are_pruned_after_30_days(
+    tmp_path: Path, monkeypatch
+):
+    from afterword_engine.associations import reconcile_interrupted_association_runs
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    monkeypatch.setattr(settings, "retention_enabled", True)
+    initialize(seed_demo=False)
+
+    now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
+    old_ts = (now - timedelta(days=45)).isoformat()
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO association_runs(id, provider, status, started_at) "
+            "VALUES('assoc-orphaned', 'openlibrary_lists', 'running', ?)",
+            (old_ts,),
+        )
+
+    assert reconcile_interrupted_association_runs() == 1
+
+    # Simulate the reconciled row aging past the 30-day retention window,
+    # alongside a genuinely active running row that must still be protected.
+    with transaction() as con:
+        reconciled = con.execute(
+            "SELECT status, finished_at FROM association_runs WHERE id='assoc-orphaned'"
+        ).fetchone()
+        assert reconciled["status"] == "failed"
+        assert reconciled["finished_at"] is not None
+        con.execute(
+            "UPDATE association_runs SET finished_at=? WHERE id='assoc-orphaned'",
+            (old_ts,),
+        )
+        con.execute(
+            "INSERT INTO association_runs(id, provider, status, started_at) "
+            "VALUES('assoc-active', 'openlibrary_lists', 'running', ?)",
+            (old_ts,),
+        )
+
+    result = run_storage_maintenance(now=now)
+    assert result["operational"]["pruned_association_runs"] == 1
+
+    with connect() as con:
+        remaining = {
+            r["id"] for r in con.execute("SELECT id FROM association_runs").fetchall()
+        }
+        assert remaining == {"assoc-active"}
