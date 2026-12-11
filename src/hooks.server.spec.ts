@@ -3000,4 +3000,77 @@ describe('authentication boundary', () => {
 		expect(sameOriginPost.headers.get('cache-control')).toBe('no-store');
 		expect(sameOriginPost.headers.get('referrer-policy')).toBe('no-referrer');
 	});
+
+	it('populates event.locals.user on /setup-password/[token] when signed in without blocking on invalid or unavailable sessions', async () => {
+		const fetchMock = vi.fn();
+		vi.stubGlobal('fetch', fetchMock);
+
+		fetchMock.mockResolvedValueOnce(
+			new Response(
+				JSON.stringify({
+					id: 'acct-1',
+					profile_id: 'legacy',
+					username: 'alex',
+					display_name: 'Alex Rivera',
+					role: 'admin',
+					must_change_password: false
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			)
+		);
+		let resolvedUser: App.Locals['user'];
+		const validResponse = await handle({
+			event: eventFor(
+				new Request('https://books.test/setup-password/test-token-123'),
+				'valid-session-token'
+			),
+			resolve: async (ev) => {
+				resolvedUser = ev.locals.user;
+				return new Response('setup page', { status: 200 });
+			}
+		});
+		expect(validResponse.status).toBe(200);
+		expect(validResponse.headers.get('cache-control')).toBe('no-store');
+		expect(validResponse.headers.get('referrer-policy')).toBe('no-referrer');
+		expect(resolvedUser).toMatchObject({ username: 'alex', display_name: 'Alex Rivera' });
+
+		fetchMock.mockResolvedValueOnce(
+			new Response(JSON.stringify({ detail: 'Invalid session' }), {
+				status: 401,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		let invalidUser: App.Locals['user'] = undefined;
+		let deletedCookie = false;
+		const invalidEvent = eventFor(
+			new Request('https://books.test/setup-password/test-token-123'),
+			'expired-session-token'
+		);
+		const invalidResponse = await handle({
+			event: invalidEvent,
+			resolve: async (ev) => {
+				invalidUser = ev.locals.user;
+				deletedCookie = vi.isMockFunction(ev.cookies.delete) && ev.cookies.delete.mock.calls.length > 0;
+				return new Response('setup page', { status: 200 });
+			}
+		});
+		expect(invalidResponse.status).toBe(200);
+		expect(invalidUser).toBeUndefined();
+		expect(deletedCookie).toBe(false);
+
+		fetchMock.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+		let unavailableUser: App.Locals['user'] = undefined;
+		const unavailableResponse = await handle({
+			event: eventFor(
+				new Request('https://books.test/setup-password/test-token-123'),
+				'session-when-engine-down'
+			),
+			resolve: async (ev) => {
+				unavailableUser = ev.locals.user;
+				return new Response('setup page', { status: 200 });
+			}
+		});
+		expect(unavailableResponse.status).toBe(200);
+		expect(unavailableUser).toBeUndefined();
+	});
 });

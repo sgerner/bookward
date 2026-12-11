@@ -53,4 +53,86 @@ describe('/setup-password/[token] SSR', () => {
 		expect(body).toContain('href="/login"');
 		expect(body).not.toContain('name="password"');
 	});
+
+	it('transitions to unavailable recovery view when POST returns form.tokenStatus', () => {
+		const { body } = render(SetupPasswordPage, {
+			props: {
+				data: {
+					...baseTheme,
+					status: 'valid',
+					username: 'maya',
+					display_name: 'Maya Reader',
+					purpose: 'invite',
+					expires_at: '2026-12-08T18:00:00+00:00'
+				},
+				form: {
+					formId: 'setupPassword',
+					error: true,
+					tokenStatus: 'revoked',
+					message: 'This setup link was revoked by an administrator.',
+					fieldErrors: {}
+				} as never
+			}
+		});
+
+		expect(body).toContain('This setup link was revoked');
+		expect(body).toContain('This setup link was revoked by an administrator.');
+		expect(body).toContain('Go to sign in');
+		expect(body).not.toContain('name="password"');
+	});
+
+	it('transitions to Too many attempts recovery view when POST returns form.rateLimited', () => {
+		const { body } = render(SetupPasswordPage, {
+			props: {
+				data: {
+					...baseTheme,
+					status: 'valid',
+					username: 'maya',
+					display_name: 'Maya Reader',
+					purpose: 'invite',
+					expires_at: '2026-12-08T18:00:00+00:00'
+				},
+				form: {
+					formId: 'setupPassword',
+					error: true,
+					rateLimited: true,
+					retryAfterSeconds: 420,
+					message: 'Too many setup link attempts from this address. Wait 7 minutes before trying again.',
+					fieldErrors: {}
+				} as never
+			}
+		});
+
+		expect(body).toContain('Too many attempts');
+		expect(body).toContain('Wait for the cooldown window to pass');
+		expect(body).toContain('Go to sign in');
+		expect(body).not.toContain('name="password"');
+	});
+
+	it('renders active-session warning banner and confirm_session_switch checkbox when signed in as another user', () => {
+		const { body } = render(SetupPasswordPage, {
+			props: {
+				data: {
+					...baseTheme,
+					status: 'valid',
+					username: 'maya',
+					display_name: 'Maya Lin',
+					purpose: 'invite',
+					expires_at: '2026-12-10T14:30:00+00:00',
+					activeSessionUser: {
+						username: 'alex',
+						display_name: 'Alex Rivera',
+						has_local_username: true
+					}
+				},
+				form: null
+			}
+		});
+
+		expect(body).toContain('You are currently signed in as');
+		expect(body).toContain('alex');
+		expect(body).toContain('Alex Rivera');
+		expect(body).toContain('name="confirm_session_switch"');
+		expect(body).toContain('Sign out alex and sign in as maya');
+	});
 });

@@ -461,6 +461,7 @@
 		{/if}
 		{#each data.accounts as account}
 			{@const hasLocalUsername = account.has_local_username ?? !account.username.trim().toLowerCase().startsWith('oidc:')}
+			{@const hasPassword = account.has_password !== false}
 			{@const loginLabel = hasLocalUsername ? account.username : 'SSO-only'}
 			{@const headingLabel = account.display_name || loginLabel}
 			{@const accountHeadingId = `account-heading-${account.id}`}
@@ -481,6 +482,13 @@
 			)}
 			{@const resetFormId = `resetPassword-${account.id}`}
 			{@const generateLinkFormId = `generateSetupLink-${account.id}`}
+			{@const generateLinkHasError = Boolean(
+				fieldError(form, generateLinkFormId, 'current_password') ||
+					formErrorBanner(form, generateLinkFormId)
+			)}
+			{@const generateLinkRateLimited = Boolean(
+				form && form.formId === generateLinkFormId && 'rateLimited' in form && form.rateLimited
+			)}
 			{@const revokeLinkFormId = `revokeSetupLink-${account.id}`}
 			{@const rowSetupLink = formSetupLink(form, generateLinkFormId)}
 			{@const pendingLink = account.pending_setup_link ?? null}
@@ -891,11 +899,15 @@
 						<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, revokeLinkFormId)}</p>
 					{/if}
 					{#if hasLocalUsername}
-						<div class="mt-4 flex min-w-0 flex-wrap items-center justify-between gap-3 border-t border-surface-300-700/40 pt-4">
+						<div class="mt-4 flex min-w-0 flex-wrap items-start justify-between gap-3 border-t border-surface-300-700/40 pt-4">
 							<div class="min-w-0">
 								{#if pendingLink}
 									<p class="text-reflow text-xs text-surface-700-300">
 										Active {pendingLink.purpose === 'invite' ? 'invite' : 'reset'} link expires {formatUtcTime(pendingLink.expires_at)}.
+									</p>
+								{:else if !hasPassword}
+									<p class="text-reflow text-xs text-surface-700-300">
+										Reissue a single-use 24-hour invite link so this reader can set their initial password.
 									</p>
 								{:else}
 									<p class="text-reflow text-xs text-surface-700-300">
@@ -903,14 +915,68 @@
 									</p>
 								{/if}
 							</div>
-							<div class="flex min-w-0 flex-wrap items-center gap-2">
-								<form method="POST" action="?/generateSetupLink" use:enhanceValidatedForm={adminEnhanceOptions}>
-									<ProfileField profileId={data.user?.profile_id} />
-									<input type="hidden" name="account_id" value={account.id} />
-									<button class="btn btn-sm btn-reflow preset-tonal-surface" type="submit" aria-label={`Generate reset link for ${headingLabel}`}>
-										Generate reset link
-									</button>
-								</form>
+							<div class="flex min-w-0 max-w-full flex-wrap items-start gap-2">
+								<details open={generateLinkHasError} class="min-w-0 max-w-full">
+									<summary
+										class="btn btn-sm btn-reflow cursor-pointer preset-tonal-surface"
+										aria-label={hasPassword ? `Generate reset link for ${headingLabel}` : `Reissue invite link for ${headingLabel}`}
+									>
+										{hasPassword ? 'Generate reset link' : 'Reissue invite link'}
+									</summary>
+									<form
+										method="POST"
+										action="?/generateSetupLink"
+										use:enhanceValidatedForm={adminEnhanceOptions}
+										class="mt-3 grid max-w-xs min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3"
+									>
+										<ProfileField profileId={data.user?.profile_id} />
+										<input type="hidden" name="account_id" value={account.id} />
+										<p class="text-reflow text-xs text-surface-700-300">
+											{#if hasPassword}
+												Generates a single-use 24-hour reset link, revokes any prior unused link, and signs out active sessions for this account.
+											{:else}
+												Generates a fresh single-use 24-hour invite link and revokes any prior unused link so this reader can set their initial password.
+											{/if}
+										</p>
+										{#if hasPassword}
+											{#if data.password_enabled !== false}
+												<FormField
+													id={`setup-link-password-${account.id}`}
+													label="Your password"
+													srLabel={`to generate a reset link for ${headingLabel}`}
+													error={fieldError(form, generateLinkFormId, 'current_password')}
+													class="grid min-w-0 gap-1"
+													labelClass="text-reflow block text-xs font-medium text-surface-800-200"
+													errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
+												>
+													{#snippet children(field)}
+														<input {...field} class="input min-w-0 text-sm" type="password" name="current_password" autocomplete="current-password" required />
+													{/snippet}
+												</FormField>
+											{:else if recentAuthVerified}
+												<p class="text-reflow text-xs text-surface-700-300">Single sign-on confirmed for the next 10 minutes.</p>
+											{:else}
+												<div class="grid min-w-0 justify-items-start gap-2">
+													<p class="text-reflow text-xs text-surface-700-300">Confirm with single sign-on within 10 minutes before generating a reset link.</p>
+													<a
+														class="btn btn-sm btn-reflow preset-tonal-primary"
+														href={buildAccountOidcStartHref('enroll', data.user?.profile_id ?? '', { next: '/admin' })}
+													>Confirm with SSO</a>
+												</div>
+											{/if}
+										{/if}
+										{#if formErrorBanner(form, generateLinkFormId)}
+											<p class="text-reflow rounded-xl p-2 text-xs {generateLinkRateLimited ? 'preset-tonal-warning' : 'preset-tonal-error'}" role="alert">{formErrorBanner(form, generateLinkFormId)}</p>
+										{/if}
+										<button
+											class="btn btn-sm btn-reflow {hasPassword ? 'preset-filled-warning-500' : 'preset-filled-primary-500'} justify-self-start"
+											type="submit"
+											aria-label={hasPassword ? `Confirm generating reset link for ${headingLabel}` : `Confirm reissuing invite link for ${headingLabel}`}
+										>
+											{hasPassword ? 'Generate reset link' : 'Reissue invite link'}
+										</button>
+									</form>
+								</details>
 								{#if pendingLink}
 									<form method="POST" action="?/revokeSetupLink" use:enhanceValidatedForm={adminEnhanceOptions}>
 										<ProfileField profileId={data.user?.profile_id} />
@@ -923,11 +989,12 @@
 							</div>
 						</div>
 						{#if rowSetupLink}
-							<div class="mt-3 grid min-w-0 gap-3 rounded-xl border border-primary-500/30 bg-surface-100-900/70 p-4" role="region" aria-label={`Reset link for ${headingLabel}`}>
+							{@const isRowInvite = rowSetupLink.purpose === 'invite'}
+							<div class="mt-3 grid min-w-0 gap-3 rounded-xl border border-primary-500/30 bg-surface-100-900/70 p-4" role="region" aria-label={isRowInvite ? `Invite link for ${headingLabel}` : `Reset link for ${headingLabel}`}>
 								<div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
 									<p class="text-reflow inline-flex items-center gap-2 text-sm font-semibold text-surface-950-50">
 										<Link2 size={16} aria-hidden="true" />
-										Single-use reset link
+										{isRowInvite ? 'Single-use invite link' : 'Single-use reset link'}
 									</p>
 									<span class="text-reflow text-xs text-surface-700-300">Expires {formatUtcTime(rowSetupLink.expiresAt)}</span>
 								</div>
@@ -936,7 +1003,7 @@
 										type="text"
 										readonly
 										value={rowSetupLink.url}
-										aria-label={`Single-use reset link for ${headingLabel}`}
+										aria-label={isRowInvite ? `Single-use invite link for ${headingLabel}` : `Single-use reset link for ${headingLabel}`}
 										class="input url-reflow min-w-0 flex-1 font-mono text-xs select-all"
 									/>
 									<button
@@ -961,9 +1028,6 @@
 									/>
 								{/if}
 							</div>
-						{/if}
-						{#if formErrorBanner(form, generateLinkFormId)}
-							<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, generateLinkFormId)}</p>
 						{/if}
 						{#if formErrorBanner(form, revokeLinkFormId)}
 							<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, revokeLinkFormId)}</p>
