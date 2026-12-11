@@ -34,6 +34,8 @@ ENGINE_DOCKERFILE_PATH = REPO_ROOT / "engine" / "Dockerfile"
 DEPENDABOT_CONFIG_PATH = REPO_ROOT / ".github" / "dependabot.yml"
 ENGINE_PYPROJECT_PATH = REPO_ROOT / "engine" / "pyproject.toml"
 ENGINE_UV_LOCK_PATH = REPO_ROOT / "engine" / "uv.lock"
+REFLOW_AUDIT_PYPROJECT_PATH = REPO_ROOT / "scripts" / "reflow-audit" / "pyproject.toml"
+REFLOW_AUDIT_UV_LOCK_PATH = REPO_ROOT / "scripts" / "reflow-audit" / "uv.lock"
 
 PINNED_EXTERNAL_ACTION_RE = re.compile(
     r"^[a-z0-9-]+/[a-z0-9._-]+(?:/[a-z0-9._-]+)*@[0-9a-f]{40}$"
@@ -1436,8 +1438,16 @@ def test_ci_workflow_engine_compiles_all_python_trees_and_verifies_clis():
         if "name" in step and "run" in step
     }
 
-    compile_cmd = steps_by_name["Python compilation"].strip()
     expected_targets = ("engine/afterword_engine", "engine/scripts", "engine/tests", "scripts")
+
+    lint_cmd = steps_by_name["Python lint"].strip()
+    assert lint_cmd == (
+        "uv run --project engine ruff check --config engine/pyproject.toml "
+        + " ".join(expected_targets)
+    )
+    assert lint_cmd in agents_md
+
+    compile_cmd = steps_by_name["Python compilation"].strip()
     assert compile_cmd == (
         "uv run --project engine python -m compileall -q " + " ".join(expected_targets)
     )
@@ -1481,14 +1491,162 @@ def test_ci_workflow_engine_compiles_all_python_trees_and_verifies_clis():
 
     # Execute the exact CI steps offline against the active interpreter.
     python_bin = shlex.quote(sys.executable)
-    for step_name in ("Python compilation", "Verify auth_admin CLI", "Verify engine scripts"):
+    ruff_bin = shlex.quote(str(Path(sys.executable).with_name("ruff")))
+    for step_name in (
+        "Python lint",
+        "Python compilation",
+        "Verify auth_admin CLI",
+        "Verify engine scripts",
+    ):
         raw_script = steps_by_name[step_name]
-        offline_script = raw_script.replace("uv run --project engine python", python_bin)
+        offline_script = raw_script.replace("uv run --project engine python", python_bin).replace(
+            "uv run --project engine ruff", ruff_bin
+        )
         subprocess.run(
             ["bash", "-euo", "pipefail", "-c", offline_script],
             cwd=REPO_ROOT,
             check=True,
         )
+
+
+def test_ci_smoke_job_runs_locked_reflow_audit_and_matches_agents_and_dependabot():
+    ci = _load_workflow(CI_WORKFLOW_PATH)
+    agents_md = AGENTS_DOC_PATH.read_text(encoding="utf-8")
+    dependabot = _load_workflow(DEPENDABOT_CONFIG_PATH)
+    engine_pyproject = _load_toml(ENGINE_PYPROJECT_PATH)
+    reflow_pyproject = _load_toml(REFLOW_AUDIT_PYPROJECT_PATH)
+    reflow_uv_lock_text = REFLOW_AUDIT_UV_LOCK_PATH.read_text(encoding="utf-8")
+
+    reflow_deps = reflow_pyproject["project"]["dependencies"]
+    playwright_reqs = [
+        Requirement(dep)
+        for dep in reflow_deps
+        if canonicalize_name(Requirement(dep).name) == "playwright"
+    ]
+    assert len(playwright_reqs) == 1
+    assert any(spec.operator == "==" for spec in playwright_reqs[0].specifier)
+    assert reflow_pyproject["tool"]["uv"]["package"] is False
+    assert (
+        reflow_pyproject["tool"]["uv"]["required-version"]
+        == engine_pyproject["tool"]["uv"]["required-version"]
+    )
+    assert 'name = "playwright"' in reflow_uv_lock_text.lower()
+
+    expected_cmd = (
+        "uv run --project scripts/reflow-audit --locked python scripts/reflow_overlay_audit.py"
+    )
+    assert expected_cmd in agents_md
+
+    smoke_steps = ci["jobs"]["smoke"]["steps"]
+    community_idx = next(
+        idx
+        for idx, step in enumerate(smoke_steps)
+        if "scripts/community_smoke.py" in step.get("run", "")
+    )
+    reflow_idx = next(
+        idx
+        for idx, step in enumerate(smoke_steps)
+        if "scripts/reflow_overlay_audit.py" in step.get("run", "")
+    )
+    assert community_idx < reflow_idx
+
+    reflow_step = smoke_steps[reflow_idx]
+    reflow_run = reflow_step["run"]
+    assert expected_cmd in reflow_run
+    assert "--screenshots-dir" in reflow_run
+    assert "playwright install" not in reflow_run.lower()
+    assert reflow_step.get("env", {}).get("DBUS_SESSION_BUS_ADDRESS") == "/dev/null"
+    assert reflow_step.get("env", {}).get("DBUS_SYSTEM_BUS_ADDRESS") == "/dev/null"
+
+    reflow_step_id = reflow_step.get("id")
+    assert isinstance(reflow_step_id, str) and reflow_step_id
+
+    screenshots_match = re.search(r"--screenshots-dir\s+(\S+)", reflow_run)
+    assert screenshots_match is not None
+    screenshots_dir = screenshots_match.group(1)
+
+    upload_steps = [
+        step
+        for step in smoke_steps[reflow_idx + 1 :]
+        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        and step.get("with", {}).get("name") == "reflow-audit-screenshots"
+    ]
+    assert len(upload_steps) == 1
+    upload_step = upload_steps[0]
+    upload_if = str(upload_step.get("if", ""))
+    assert "failure()" in upload_if
+    assert f"steps.{reflow_step_id}.outcome == 'failure'" in upload_if
+    assert upload_step["with"]["path"] == screenshots_dir
+    retention_days = upload_step["with"].get("retention-days")
+    assert isinstance(retention_days, int) and 1 <= retention_days <= 30
+
+    reflow_dependabot = [
+        entry
+        for entry in dependabot.get("updates", [])
+        if isinstance(entry, dict)
+        and entry.get("package-ecosystem") == "uv"
+        and entry.get("directory") == "/scripts/reflow-audit"
+    ]
+    assert len(reflow_dependabot) == 1
+    assert reflow_dependabot[0].get("schedule") == {"interval": "weekly"}
+
+
+def test_reflow_audit_launch_chromium_honors_chrome_bin_and_dbus_isolation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        monkeypatch.syspath_prepend(scripts_dir)
+
+    import reflow_overlay_audit
+
+    class FakePlaywrightError(Exception):
+        pass
+
+    calls: list[dict] = []
+
+    class FakeChromium:
+        def __init__(self, fail_default: bool = False) -> None:
+            self.fail_default = fail_default
+
+        def launch(self, **kwargs):
+            calls.append(kwargs)
+            if self.fail_default and "executable_path" not in kwargs:
+                raise FakePlaywrightError("bundled browser missing")
+            return {"launched": kwargs}
+
+    class FakePlaywright:
+        def __init__(self, fail_default: bool = False) -> None:
+            self.chromium = FakeChromium(fail_default=fail_default)
+
+    fake_chrome = tmp_path / "fake-chrome"
+    fake_chrome.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    monkeypatch.setenv("CHROME_BIN", str(fake_chrome))
+    result = reflow_overlay_audit._launch_chromium(FakePlaywright(), FakePlaywrightError)
+    assert result["launched"]["executable_path"] == str(fake_chrome)
+    assert result["launched"]["env"]["DBUS_SESSION_BUS_ADDRESS"] == "/dev/null"
+    assert result["launched"]["env"]["DBUS_SYSTEM_BUS_ADDRESS"] == "/dev/null"
+    assert len(calls) == 1
+
+    monkeypatch.setenv("CHROME_BIN", str(tmp_path / "missing-chrome"))
+    with pytest.raises(FileNotFoundError, match="CHROME_BIN"):
+        reflow_overlay_audit._launch_chromium(FakePlaywright(), FakePlaywrightError)
+
+    calls.clear()
+    monkeypatch.delenv("CHROME_BIN", raising=False)
+    monkeypatch.setattr(
+        reflow_overlay_audit.shutil,
+        "which",
+        lambda name: "/usr/bin/google-chrome" if name == "google-chrome" else None,
+    )
+    fallback = reflow_overlay_audit._launch_chromium(
+        FakePlaywright(fail_default=True), FakePlaywrightError
+    )
+    assert fallback["launched"]["executable_path"] == "/usr/bin/google-chrome"
+    assert fallback["launched"]["env"]["DBUS_SESSION_BUS_ADDRESS"] == "/dev/null"
+    assert fallback["launched"]["env"]["DBUS_SYSTEM_BUS_ADDRESS"] == "/dev/null"
+    assert len(calls) == 2
 
 
 def test_ci_containers_job_runs_full_stack_proxy_smoke_and_checks_lockout_logs():

@@ -13,7 +13,6 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from .config import settings
 from .database import connect, transaction, upsert_setting
 from .decision_evidence import (
     STORAGE_RETENTION_ENABLED_KEY,

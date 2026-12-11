@@ -34,6 +34,7 @@ import {
 } from "#lib/restore-fence.js";
 import {
   readDecisionFilter,
+  readDiscoverSourceId,
   readView,
   type CandidateEligibilityPatch,
   type HydratedOverviewSlices,
@@ -43,6 +44,7 @@ import {
   isQuarterStarRating,
   parseStarRating,
 } from "#lib/reading-history-ratings.js";
+import { parseReadReviewFormValue } from "#lib/reading-history-reviews.js";
 import {
   normalizeIanaTimeZone,
   parseOptionalReadAtInput,
@@ -388,8 +390,21 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     activeView === "discover" &&
     url.searchParams.get("digest") === "1" &&
     !url.searchParams.has("digest_period");
+  const requestedDiscoverSourceId =
+    activeView === "discover" &&
+    !hasDigestReviewOnDiscover &&
+    !isDigestThresholdPreview
+      ? readDiscoverSourceId(url.searchParams.get("source"))
+      : null;
+  const discoverSourceSliceRequest =
+    requestedDiscoverSourceId !== null
+      ? engineWithHeaders<UpstreamRecommendationsPage>(
+          `/api/recommendations?status=recommended&source_id=${requestedDiscoverSourceId}&limit=24&offset=0`,
+        ).catch(() => null)
+      : Promise.resolve(null);
   const shouldTrackDiscoverRun =
     activeView === "discover" &&
+    requestedDiscoverSourceId === null &&
     !hasDigestReviewOnDiscover &&
     !isDigestThresholdPreview &&
     !isDataRequest &&
@@ -448,6 +463,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         digestDeliveriesRequest,
         digestPreviewRequest,
         decisionSliceRequest,
+        discoverSourceSliceRequest,
       ]);
       const backupStatus = initialBackupStatus ?? (await fetchBackupStatus());
       const defaultDigest: DigestSettings = {
@@ -483,6 +499,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         decisions_has_more: false,
         decision_genres: [],
         decision_slice: null,
+        discover_source_slice: null,
+        discover_source_notice: null,
         history: [],
         readCount: 0,
         shortlistCount: 0,
@@ -542,12 +560,14 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     rawDigestDeliveries,
     rawDigestPreview,
     rawDecisionSlice,
+    rawDiscoverSourceSlice,
   ] = await Promise.all([
     backupStatusRequest,
     catalogQualityRequest,
     digestDeliveriesRequest,
     digestPreviewRequest,
     decisionSliceRequest,
+    discoverSourceSliceRequest,
   ]);
   const backupStatus: BackupStatus | null = rawBackupStatus
     ? {
@@ -582,6 +602,78 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         has_more: mappedDecisionSlice.has_more,
       }
     : null;
+  type DiscoverSourceNotice = {
+    reason: "paused" | "missing";
+    source_id: number;
+    label: string | null;
+  };
+  let discoverSourceSlice: {
+    source_id: number;
+    items: typeof books;
+    has_more: boolean;
+    recommendation_run_id: string;
+  } | null = null;
+  let discoverSourceNotice: DiscoverSourceNotice | null = null;
+  if (requestedDiscoverSourceId !== null) {
+    const matchedBuiltIn =
+      builtIn && builtIn.id === requestedDiscoverSourceId ? builtIn : null;
+    const matchedSource = matchedBuiltIn
+      ? null
+      : (overview.sources.find(
+          (source) => !source.is_default && source.id === requestedDiscoverSourceId,
+        ) ?? null);
+    if (matchedBuiltIn) {
+      if (Boolean(matchedBuiltIn.enabled)) {
+        if (rawDiscoverSourceSlice) {
+          const mappedSourceSlice = toRecommendationsPage({
+            data: rawDiscoverSourceSlice.data,
+            headers: rawDiscoverSourceSlice.headers,
+            limit: 24,
+          });
+          discoverSourceSlice = {
+            source_id: requestedDiscoverSourceId,
+            items: mappedSourceSlice.items,
+            has_more: mappedSourceSlice.has_more,
+            recommendation_run_id: mappedSourceSlice.recommendation_run_id,
+          };
+        }
+      } else {
+        discoverSourceNotice = {
+          reason: "paused",
+          source_id: requestedDiscoverSourceId,
+          label: matchedBuiltIn.name?.trim() || "Bookward demo books",
+        };
+      }
+    } else if (matchedSource) {
+      if (Boolean(matchedSource.enabled)) {
+        if (rawDiscoverSourceSlice) {
+          const mappedSourceSlice = toRecommendationsPage({
+            data: rawDiscoverSourceSlice.data,
+            headers: rawDiscoverSourceSlice.headers,
+            limit: 24,
+          });
+          discoverSourceSlice = {
+            source_id: requestedDiscoverSourceId,
+            items: mappedSourceSlice.items,
+            has_more: mappedSourceSlice.has_more,
+            recommendation_run_id: mappedSourceSlice.recommendation_run_id,
+          };
+        }
+      } else {
+        discoverSourceNotice = {
+          reason: "paused",
+          source_id: requestedDiscoverSourceId,
+          label: matchedSource.name?.trim() || null,
+        };
+      }
+    } else {
+      discoverSourceNotice = {
+        reason: "missing",
+        source_id: requestedDiscoverSourceId,
+        label: null,
+      };
+    }
+  }
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
   let digestReviewIds: number[] = [];
   let digestReviewBooks: typeof books = [];
@@ -645,6 +737,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     decisions_has_more: mappedOverview.decisions_has_more,
     decision_genres: mappedOverview.decision_genres,
     decision_slice: decisionSlice,
+    discover_source_slice: discoverSourceSlice,
+    discover_source_notice: discoverSourceNotice,
     history: mappedOverview.history,
     readCount: mappedOverview.readCount,
     shortlistCount: mappedOverview.shortlistCount,
@@ -1573,6 +1667,7 @@ export const actions: Actions = {
       formText(data, "read_at"),
       callerTimezone,
     );
+    const parsedReview = parseReadReviewFormValue(data.get("review"));
     if (
       !id.success ||
       !parsedRating.ok ||
@@ -1589,6 +1684,12 @@ export const actions: Actions = {
         fieldErrors: { read_at: parsedReadAt.message },
       });
     }
+    if (!parsedReview.ok) {
+      return fail(400, {
+        message: parsedReview.message,
+        fieldErrors: { review: parsedReview.message },
+      });
+    }
     try {
       const result = await engine<{
         id?: number;
@@ -1601,6 +1702,7 @@ export const actions: Actions = {
         read_at?: string | null;
         source?: string;
         created_at?: string;
+        review?: string;
         already_present?: boolean;
         transitioned_shortlist_ids?: number[];
         job_id?: string | number | null;
@@ -1613,6 +1715,7 @@ export const actions: Actions = {
           ...(historical ? { historical: true } : {}),
           ...(parsedReadAt.value === undefined ? {} : { read_at: parsedReadAt.value }),
           ...(callerTimezone ? { timezone: callerTimezone } : {}),
+          ...(parsedReview.value === undefined ? {} : { review: parsedReview.value }),
           ...(runId ? { run_id: runId } : {}),
         }),
       });
@@ -1662,6 +1765,11 @@ export const actions: Actions = {
                 ...(typeof result.created_at === "string"
                   ? { created_at: result.created_at }
                   : {}),
+                ...(typeof result.review === "string"
+                  ? { review: result.review }
+                  : parsedReview.value !== undefined
+                    ? { review: parsedReview.value }
+                    : {}),
                 already_present: Boolean(result.already_present),
               },
             }
@@ -3866,174 +3974,42 @@ export const actions: Actions = {
     const mode = parsedMode.data;
     const modeLabel =
       mode === "full" ? "Full catalog audit" : "Incremental catalog audit";
-    try {
-      const queued = await engine<{
-        job_id: string;
-        mode?: string;
-        remaining?: number;
-        quality_summary?: unknown;
-      }>("/api/candidates/audit", {
-        method: "POST",
-        body: JSON.stringify({ mode }),
-      });
-      const job = await waitForJob(queued.job_id, 2, 250);
-      if (job.status === "failed")
-        return fail(502, {
-          message: sanitizeJobError(job.error) || `${modeLabel} failed.`,
-        });
-      const qualityDelta = extractAuditQualityDelta(
-        job.result,
-        queued.quality_summary,
-      );
-      if (job.status === "complete") {
-        const remaining = parseAuditRemaining(job.result);
-        const followupJobIds = parseAuditFollowupJobIds(job.result);
-        if (remaining !== null && remaining > 0)
-          return withQueuedJobIds(
-            {
-              message: `${modeLabel} batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
-              reloadWorkspace: false,
-              delta: qualityDelta
-                ? { catalogQuality: qualityDelta }
-                : {
-                    catalogAuditPatch: {
-                      status: "queued" as const,
-                      active: true,
-                      mode,
-                      remaining,
-                      job_id: queued.job_id,
-                      last_error: null,
-                    },
-                  },
-            },
-            followupJobIds,
-          );
-        return withQueuedJobIds(
-          {
-            message: `${modeLabel} complete and recommendations queued for refresh.`,
-            reloadWorkspace: true,
-            ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
-          },
-          followupJobIds,
-        );
-      }
-      const remainingSuffix =
-        typeof queued.remaining === "number" && queued.remaining > 0
-          ? ` (${queued.remaining} book${queued.remaining === 1 ? "" : "s"} remaining)`
-          : "";
-      return {
-        message: `${modeLabel} queued in bounded 50-book batches${remainingSuffix}.`,
-        job_id: queued.job_id,
-        pending: true,
-        reloadWorkspace: false,
-        delta: qualityDelta
-          ? { catalogQuality: qualityDelta }
-          : {
-              catalogAuditPatch: {
-                status:
-                  job.status === "running"
-                    ? ("running" as const)
-                    : ("queued" as const),
-                active: true,
-                mode,
-                ...(typeof queued.remaining === "number"
-                  ? { remaining: queued.remaining }
-                  : {}),
-                job_id: queued.job_id,
-                last_error: null,
-              },
-            },
-      };
-    } catch (error) {
-      return fail(engineStatus(error), { message: message(error) });
-    }
+    return runCatalogAudit({
+      payload: { mode },
+      resolveMode: () => mode,
+      failedMessage: `${modeLabel} failed.`,
+      batchFinishedMessage: (remaining) =>
+        `${modeLabel} batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
+      completedMessage: `${modeLabel} complete and recommendations queued for refresh.`,
+      pendingMessage: (queued) => {
+        const remainingSuffix =
+          typeof queued.remaining === "number" && queued.remaining > 0
+            ? ` (${queued.remaining} book${queued.remaining === 1 ? "" : "s"} remaining)`
+            : "";
+        return `${modeLabel} queued in bounded 50-book batches${remainingSuffix}.`;
+      },
+    });
   },
   retryCatalogAudit: async (event) => {
     try {
       const form = event?.request ? await event.request.formData() : null;
       const retryQuarantined = form?.get("retryQuarantined") === "true";
-      const queued = await engine<{
-        job_id: string;
-        mode?: string;
-        remaining?: number;
-        quality_summary?: unknown;
-      }>("/api/candidates/audit", {
-        method: "POST",
-        body: JSON.stringify(
-          retryQuarantined ? { retry_quarantined: true } : { retry: true },
-        ),
+      return await runCatalogAudit({
+        payload: retryQuarantined ? { retry_quarantined: true } : { retry: true },
+        resolveMode: (queued) =>
+          queued.mode === "full" ? ("full" as const) : ("incremental" as const),
+        failedMessage: "Catalog audit retry failed.",
+        batchFinishedMessage: (remaining) =>
+          `Catalog audit retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
+        completedMessage:
+          "Catalog audit complete and recommendations queued for refresh.",
+        pendingMessage: (queued) =>
+          retryQuarantined && typeof queued.remaining === "number"
+            ? `Quarantined book retry queued in bounded 50-book batches (${queued.remaining} book${queued.remaining === 1 ? "" : "s"} remaining).`
+            : `Catalog audit retry queued (${queued.job_id.slice(0, 8)}).`,
+        remainingCanRetry: false,
+        pendingCanRetry: retryQuarantined ? undefined : false,
       });
-      const job = await waitForJob(queued.job_id, 2, 250);
-      if (job.status === "failed")
-        return fail(502, {
-          message: sanitizeJobError(job.error) || "Catalog audit retry failed.",
-        });
-      const qualityDelta = extractAuditQualityDelta(
-        job.result,
-        queued.quality_summary,
-      );
-      const retryMode = queued.mode === "full" ? ("full" as const) : ("incremental" as const);
-      if (job.status === "complete") {
-        const remaining = parseAuditRemaining(job.result);
-        const followupJobIds = parseAuditFollowupJobIds(job.result);
-        if (remaining !== null && remaining > 0)
-          return withQueuedJobIds(
-            {
-              message: `Catalog audit retry batch finished; ${remaining} book${remaining === 1 ? "" : "s"} remaining in the background.`,
-              reloadWorkspace: false,
-              delta: qualityDelta
-                ? { catalogQuality: qualityDelta }
-                : {
-                    catalogAuditPatch: {
-                      status: "queued" as const,
-                      active: true,
-                      mode: retryMode,
-                      remaining,
-                      job_id: queued.job_id,
-                      last_error: null,
-                      can_retry: false,
-                    },
-                  },
-            },
-            followupJobIds,
-          );
-        return withQueuedJobIds(
-          {
-            message: "Catalog audit complete and recommendations queued for refresh.",
-            reloadWorkspace: true,
-            ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
-          },
-          followupJobIds,
-        );
-      }
-      const retryMessage =
-        retryQuarantined && typeof queued.remaining === "number"
-          ? `Quarantined book retry queued in bounded 50-book batches (${queued.remaining} book${queued.remaining === 1 ? "" : "s"} remaining).`
-          : `Catalog audit retry queued (${queued.job_id.slice(0, 8)}).`;
-      return {
-        message: retryMessage,
-        job_id: queued.job_id,
-        pending: true,
-        reloadWorkspace: false,
-        delta: qualityDelta
-          ? { catalogQuality: qualityDelta }
-          : {
-              catalogAuditPatch: {
-                status:
-                  job.status === "running"
-                    ? ("running" as const)
-                    : ("queued" as const),
-                active: true,
-                mode: retryMode,
-                ...(typeof queued.remaining === "number"
-                  ? { remaining: queued.remaining }
-                  : {}),
-                job_id: queued.job_id,
-                last_error: null,
-                ...(!retryQuarantined ? { can_retry: false } : {}),
-              },
-            },
-      };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
@@ -4483,4 +4459,118 @@ function extractAuditQualityDelta(
     return normalizeCatalogQuality(queuedSummary);
   }
   return null;
+}
+
+type CatalogAuditMode = "incremental" | "full";
+
+type CatalogAuditQueuedResponse = {
+  job_id: string;
+  mode?: string;
+  remaining?: number;
+  quality_summary?: unknown;
+};
+
+type RunCatalogAuditOptions = {
+  payload: Record<string, unknown>;
+  resolveMode: (queued: CatalogAuditQueuedResponse) => CatalogAuditMode;
+  failedMessage: string;
+  batchFinishedMessage: (remaining: number) => string;
+  completedMessage: string;
+  pendingMessage: (queued: CatalogAuditQueuedResponse) => string;
+  remainingCanRetry?: boolean;
+  pendingCanRetry?: boolean;
+};
+
+async function runCatalogAudit({
+  payload,
+  resolveMode,
+  failedMessage,
+  batchFinishedMessage,
+  completedMessage,
+  pendingMessage,
+  remainingCanRetry,
+  pendingCanRetry,
+}: RunCatalogAuditOptions) {
+  try {
+    const queued = await engine<CatalogAuditQueuedResponse>(
+      "/api/candidates/audit",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+    const job = await waitForJob(queued.job_id, 2, 250);
+    if (job.status === "failed")
+      return fail(502, {
+        message: sanitizeJobError(job.error) || failedMessage,
+      });
+    const qualityDelta = extractAuditQualityDelta(
+      job.result,
+      queued.quality_summary,
+    );
+    const mode = resolveMode(queued);
+    if (job.status === "complete") {
+      const remaining = parseAuditRemaining(job.result);
+      const followupJobIds = parseAuditFollowupJobIds(job.result);
+      if (remaining !== null && remaining > 0)
+        return withQueuedJobIds(
+          {
+            message: batchFinishedMessage(remaining),
+            reloadWorkspace: false,
+            delta: qualityDelta
+              ? { catalogQuality: qualityDelta }
+              : {
+                  catalogAuditPatch: {
+                    status: "queued" as const,
+                    active: true,
+                    mode,
+                    remaining,
+                    job_id: queued.job_id,
+                    last_error: null,
+                    ...(remainingCanRetry !== undefined
+                      ? { can_retry: remainingCanRetry }
+                      : {}),
+                  },
+                },
+          },
+          followupJobIds,
+        );
+      return withQueuedJobIds(
+        {
+          message: completedMessage,
+          reloadWorkspace: true,
+          ...(qualityDelta ? { delta: { catalogQuality: qualityDelta } } : {}),
+        },
+        followupJobIds,
+      );
+    }
+    return {
+      message: pendingMessage(queued),
+      job_id: queued.job_id,
+      pending: true,
+      reloadWorkspace: false,
+      delta: qualityDelta
+        ? { catalogQuality: qualityDelta }
+        : {
+            catalogAuditPatch: {
+              status:
+                job.status === "running"
+                  ? ("running" as const)
+                  : ("queued" as const),
+              active: true,
+              mode,
+              ...(typeof queued.remaining === "number"
+                ? { remaining: queued.remaining }
+                : {}),
+              job_id: queued.job_id,
+              last_error: null,
+              ...(pendingCanRetry !== undefined
+                ? { can_retry: pendingCanRetry }
+                : {}),
+            },
+          },
+    };
+  } catch (error) {
+    return fail(engineStatus(error), { message: message(error) });
+  }
 }

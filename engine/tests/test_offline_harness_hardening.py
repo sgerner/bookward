@@ -26,7 +26,6 @@ import evaluate_next_five_combinations as next_five_combo
 import evaluate_ordinal_interests as ordinal
 import evaluate_ranking as ranking_eval
 import evaluate_ranking_experiments as ranking_experiments
-import evaluate_ranking_synergy as synergy
 from afterword_engine.embeddings import content_hash
 from afterword_engine.identity import read_metadata_identity_hash
 from afterword_engine.ranking import rank_candidates

@@ -18,7 +18,7 @@ import resource
 import sys
 import time
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +33,6 @@ ENGINE = Path(__file__).resolve().parents[1]
 SCRIPTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(SCRIPTS), str(ENGINE)]
 
-from afterword_engine.embeddings import content_hash
 from afterword_engine.identity import read_metadata_identity_hash
 from afterword_engine.ingestion import _clean_text
 from afterword_engine.ranking import (
@@ -53,7 +52,7 @@ from afterword_engine.scoring import document
 from afterword_engine.subjects import normalize_subjects
 from evaluate_next_five import development_folds as frozen_development_folds
 from evaluate_ordinal_interests import BASE_NAMES, history_components
-from evaluate_ranking import load_corpus, ndcg_at_k, prepare, read_time, tail_metrics_at_k
+from evaluate_ranking import load_corpus, ndcg_at_k, prepare, tail_metrics_at_k
 
 QWEN_MODEL = "qwen3-embedding:4b"
 QWEN_DIGEST = "df5bd2e3c74cd8d069d21dc038f1b359fcdc9458fce1c99bd43c9eb1518ff907"
@@ -376,8 +375,8 @@ def tfidf_vectors(
         analyzer="char_wb", ngram_range=(3, 5), lowercase=True,
         strip_accents="unicode", norm="l2", min_df=1, max_features=100000,
     )
-    word_train = word.fit_transform(train_texts)
-    char_train = char.fit_transform(train_texts)
+    word.fit_transform(train_texts)
+    char.fit_transform(train_texts)
     word_all = word.transform(all_texts)
     char_all = char.transform(all_texts)
     features = hstack((word_all * 0.5, char_all * 0.5), format="csr", dtype=np.float32)
@@ -723,7 +722,6 @@ def fastembed_reuse_views(
         raise ValueError("FastEmbed BGE artifact does not match the frozen bounded model")
     started = time.perf_counter()
     embedder = FastEmbedder(BGE_MODEL)
-    encoded_counts: dict[str, int] = {}
 
     def encode(texts: list[str]) -> np.ndarray:
         return np.asarray(asyncio.run(embedder.embed(texts)), dtype=np.float32)
@@ -1456,7 +1454,6 @@ def build_experiment(
             }
 
     dev_mask = partition_masks["development_oof"]
-    dev_indexes = np.flatnonzero(dev_mask)
     paired_day_groups = _days_to_groups(day_values[dev_mask])
     aggregate["uncertainty"]["selected_complement_vs_current_ridge_by_day"] = grouped_bootstrap_delta(
         ratings[dev_mask], baseline_score[dev_mask], selected_complement[dev_mask], paired_day_groups)

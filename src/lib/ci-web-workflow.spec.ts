@@ -17,6 +17,7 @@ import { parseWorkflow } from "./test-workflow-yaml";
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const VITEST_CLI_PATH = join(REPO_ROOT, "node_modules/vitest/vitest.mjs");
 const CLIENT_MANIFEST_ENV_VAR = "BOOKWARD_REQUIRE_CLIENT_MANIFEST";
+const VITEST_CACHE_MANIFEST_ENV_VAR = "BOOKWARD_VITEST_CACHE_MANIFEST";
 const VITEST_BUNDLE_CACHE_PATH = "node_modules/.cache/bookward-vitest-bundles";
 const PINNED_ACTIONS_CACHE_RE = /^actions\/cache@[0-9a-f]{40}$/;
 const LAZY_SURFACE_PATHS = [
@@ -102,6 +103,9 @@ function validateCiWebWorkflowPolicy(options: {
     const checkIdx = steps.findIndex((step) => step.run?.trim() === "npm run check");
     const buildIdx = steps.findIndex((step) => step.run?.trim() === "npm run build");
     const testIdx = steps.findIndex((step) => step.run?.trim() === "npm test");
+    const pruneIdx = steps.findIndex((step) =>
+      step.run?.includes("pruneVitestBundleCache"),
+    );
     const uploadIdx = steps.findIndex((step) =>
       step.uses?.startsWith("actions/upload-artifact@"),
     );
@@ -122,6 +126,11 @@ function validateCiWebWorkflowPolicy(options: {
     }
     if (testIdx < 0) {
       errors.push("ci.yml jobs.web must run npm test");
+    }
+    if (pruneIdx < 0) {
+      errors.push(
+        "ci.yml jobs.web must prune unreferenced Vitest cache entries after npm test",
+      );
     }
     if (uploadIdx < 0) {
       errors.push("ci.yml jobs.web must upload the web-build artifact");
@@ -183,6 +192,16 @@ function validateCiWebWorkflowPolicy(options: {
     if (buildIdx >= 0 && testIdx >= 0 && !(buildIdx < testIdx)) {
       errors.push("ci.yml jobs.web must run npm run build before npm test");
     }
+    if (testIdx >= 0 && pruneIdx >= 0 && !(testIdx < pruneIdx)) {
+      errors.push(
+        "ci.yml jobs.web must prune unreferenced Vitest cache entries after npm test",
+      );
+    }
+    if (pruneIdx >= 0 && uploadIdx >= 0 && !(pruneIdx < uploadIdx)) {
+      errors.push(
+        "ci.yml jobs.web must prune unreferenced Vitest cache entries before actions/upload-artifact",
+      );
+    }
     if (uploadIdx >= 0) {
       if (uploadIdx !== steps.length - 1) {
         errors.push("ci.yml jobs.web must keep actions/upload-artifact as the final step");
@@ -215,6 +234,11 @@ function validateCiWebWorkflowPolicy(options: {
           `ci.yml jobs.web Unit tests step must set env.${CLIENT_MANIFEST_ENV_VAR} to "1"`,
         );
       }
+      if (!testStep.env[VITEST_CACHE_MANIFEST_ENV_VAR]?.trim()) {
+        errors.push(
+          `ci.yml jobs.web Unit tests step must set env.${VITEST_CACHE_MANIFEST_ENV_VAR}`,
+        );
+      }
       if (testStep.env.DBUS_SESSION_BUS_ADDRESS !== "/dev/null") {
         errors.push(
           "ci.yml jobs.web Unit tests step must set env.DBUS_SESSION_BUS_ADDRESS to /dev/null",
@@ -224,6 +248,22 @@ function validateCiWebWorkflowPolicy(options: {
         errors.push(
           "ci.yml jobs.web Unit tests step must set env.DBUS_SYSTEM_BUS_ADDRESS to /dev/null",
         );
+      }
+    }
+    if (pruneIdx >= 0) {
+      const pruneStep = steps[pruneIdx];
+      const pruneManifest = pruneStep.env[VITEST_CACHE_MANIFEST_ENV_VAR]?.trim() ?? "";
+      if (!pruneManifest) {
+        errors.push(
+          `ci.yml jobs.web prune step must set env.${VITEST_CACHE_MANIFEST_ENV_VAR}`,
+        );
+      } else if (testIdx >= 0) {
+        const testManifest = steps[testIdx].env[VITEST_CACHE_MANIFEST_ENV_VAR]?.trim() ?? "";
+        if (testManifest && testManifest !== pruneManifest) {
+          errors.push(
+            `ci.yml jobs.web Unit tests and prune steps must share the same env.${VITEST_CACHE_MANIFEST_ENV_VAR} path`,
+          );
+        }
       }
     }
   }
@@ -459,12 +499,14 @@ describe("CI web build-before-test workflow and client manifest guardrails", () 
       "Type and Svelte checks",
       "Production build",
       "Unit tests",
+      "Prune unreferenced Vitest cache entries",
       "Save production build for integration smoke",
     ]);
 
     const unitTestsStep = webJob?.steps.find((step) => step.name === "Unit tests");
     expect(unitTestsStep?.env).toEqual({
       BOOKWARD_REQUIRE_CLIENT_MANIFEST: "1",
+      BOOKWARD_VITEST_CACHE_MANIFEST: "${{ runner.temp }}/bookward-vitest-cache-manifest.txt",
       DBUS_SESSION_BUS_ADDRESS: "/dev/null",
       DBUS_SYSTEM_BUS_ADDRESS: "/dev/null",
     });
@@ -538,30 +580,48 @@ describe("CI web build-before-test workflow and client manifest guardrails", () 
       `ci.yml jobs.web actions/cache step must set path: ${VITEST_BUNDLE_CACHE_PATH}`,
     );
 
+    const unitTestsStepBlock = [
+      "      - name: Unit tests",
+      "        env:",
+      '          BOOKWARD_REQUIRE_CLIENT_MANIFEST: "1"',
+      "          BOOKWARD_VITEST_CACHE_MANIFEST: ${{ runner.temp }}/bookward-vitest-cache-manifest.txt",
+      "          DBUS_SESSION_BUS_ADDRESS: /dev/null",
+      "          DBUS_SYSTEM_BUS_ADDRESS: /dev/null",
+      "        run: npm test",
+    ].join("\n");
+
+    const pruneStepBlock = [
+      "      - name: Prune unreferenced Vitest cache entries",
+      "        env:",
+      "          BOOKWARD_VITEST_CACHE_MANIFEST: ${{ runner.temp }}/bookward-vitest-cache-manifest.txt",
+      '        run: node -e "import(\'./src/lib/components/svelte-dom-test-harness.ts\').then(({ pruneVitestBundleCache }) => pruneVitestBundleCache())"',
+    ].join("\n");
+
+    const uploadStepBlock = [
+      "      - name: Save production build for integration smoke",
+      "        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2",
+      "        with:",
+      "          name: web-build",
+      "          path: build/",
+      "          if-no-files-found: error",
+      "          retention-days: 1",
+    ].join("\n");
+
     const regressedPreBuildTestOrder = live.ciSource.replace(
       [
         "      - name: Production build",
         "        run: npm run build",
         "",
-        "      - name: Unit tests",
-        "        env:",
-        '          BOOKWARD_REQUIRE_CLIENT_MANIFEST: "1"',
-        "          DBUS_SESSION_BUS_ADDRESS: /dev/null",
-        "          DBUS_SYSTEM_BUS_ADDRESS: /dev/null",
-        "        run: npm test",
+        unitTestsStepBlock,
       ].join("\n"),
       [
-        "      - name: Unit tests",
-        "        env:",
-        '          BOOKWARD_REQUIRE_CLIENT_MANIFEST: "1"',
-        "          DBUS_SESSION_BUS_ADDRESS: /dev/null",
-        "          DBUS_SYSTEM_BUS_ADDRESS: /dev/null",
-        "        run: npm test",
+        unitTestsStepBlock,
         "",
         "      - name: Production build",
         "        run: npm run build",
       ].join("\n"),
     );
+    expect(regressedPreBuildTestOrder).not.toBe(live.ciSource);
     expect(
       validateCiWebWorkflowPolicy({ ...live, ciSource: regressedPreBuildTestOrder }),
     ).toContain("ci.yml jobs.web must run npm run build before npm test");
@@ -582,40 +642,68 @@ describe("CI web build-before-test workflow and client manifest guardrails", () 
       validateCiWebWorkflowPolicy({ ...live, ciSource: regressedDisabledManifestEnv }),
     ).toContain('ci.yml jobs.web Unit tests step must set env.BOOKWARD_REQUIRE_CLIENT_MANIFEST to "1"');
 
-    const regressedUploadBeforeTests = live.ciSource.replace(
-      [
-        "      - name: Unit tests",
-        "        env:",
-        '          BOOKWARD_REQUIRE_CLIENT_MANIFEST: "1"',
-        "          DBUS_SESSION_BUS_ADDRESS: /dev/null",
-        "          DBUS_SYSTEM_BUS_ADDRESS: /dev/null",
-        "        run: npm test",
+    const regressedMissingCacheManifestEnv = live.ciSource.replace(
+      unitTestsStepBlock,
+      unitTestsStepBlock.replace(
+        "          BOOKWARD_VITEST_CACHE_MANIFEST: ${{ runner.temp }}/bookward-vitest-cache-manifest.txt\n",
         "",
-        "      - name: Save production build for integration smoke",
-        "        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2",
-        "        with:",
-        "          name: web-build",
-        "          path: build/",
-        "          if-no-files-found: error",
-        "          retention-days: 1",
-      ].join("\n"),
-      [
-        "      - name: Save production build for integration smoke",
-        "        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2",
-        "        with:",
-        "          name: web-build",
-        "          path: build/",
-        "          if-no-files-found: error",
-        "          retention-days: 1",
-        "",
-        "      - name: Unit tests",
-        "        env:",
-        '          BOOKWARD_REQUIRE_CLIENT_MANIFEST: "1"',
-        "          DBUS_SESSION_BUS_ADDRESS: /dev/null",
-        "          DBUS_SYSTEM_BUS_ADDRESS: /dev/null",
-        "        run: npm test",
-      ].join("\n"),
+      ),
     );
+    expect(regressedMissingCacheManifestEnv).not.toBe(live.ciSource);
+    expect(
+      validateCiWebWorkflowPolicy({ ...live, ciSource: regressedMissingCacheManifestEnv }),
+    ).toContain(`ci.yml jobs.web Unit tests step must set env.${VITEST_CACHE_MANIFEST_ENV_VAR}`);
+
+    const regressedMissingPruneStep = live.ciSource.replace(`${pruneStepBlock}\n\n`, "");
+    expect(regressedMissingPruneStep).not.toBe(live.ciSource);
+    expect(
+      validateCiWebWorkflowPolicy({ ...live, ciSource: regressedMissingPruneStep }),
+    ).toContain("ci.yml jobs.web must prune unreferenced Vitest cache entries after npm test");
+
+    const regressedPruneBeforeTests = live.ciSource.replace(
+      `${unitTestsStepBlock}\n\n${pruneStepBlock}`,
+      `${pruneStepBlock}\n\n${unitTestsStepBlock}`,
+    );
+    expect(regressedPruneBeforeTests).not.toBe(live.ciSource);
+    expect(
+      validateCiWebWorkflowPolicy({ ...live, ciSource: regressedPruneBeforeTests }),
+    ).toContain("ci.yml jobs.web must prune unreferenced Vitest cache entries after npm test");
+
+    const regressedPruneAfterUpload = live.ciSource.replace(
+      `${pruneStepBlock}\n\n${uploadStepBlock}`,
+      `${uploadStepBlock}\n\n${pruneStepBlock}`,
+    );
+    expect(regressedPruneAfterUpload).not.toBe(live.ciSource);
+    const pruneAfterUploadErrors = validateCiWebWorkflowPolicy({
+      ...live,
+      ciSource: regressedPruneAfterUpload,
+    });
+    expect(pruneAfterUploadErrors).toContain(
+      "ci.yml jobs.web must keep actions/upload-artifact as the final step",
+    );
+    expect(pruneAfterUploadErrors).toContain(
+      "ci.yml jobs.web must prune unreferenced Vitest cache entries before actions/upload-artifact",
+    );
+
+    const regressedMismatchedCacheManifest = live.ciSource.replace(
+      pruneStepBlock,
+      pruneStepBlock.replace(
+        "bookward-vitest-cache-manifest.txt",
+        "different-manifest.txt",
+      ),
+    );
+    expect(regressedMismatchedCacheManifest).not.toBe(live.ciSource);
+    expect(
+      validateCiWebWorkflowPolicy({ ...live, ciSource: regressedMismatchedCacheManifest }),
+    ).toContain(
+      `ci.yml jobs.web Unit tests and prune steps must share the same env.${VITEST_CACHE_MANIFEST_ENV_VAR} path`,
+    );
+
+    const regressedUploadBeforeTests = live.ciSource.replace(
+      `${unitTestsStepBlock}\n\n${pruneStepBlock}\n\n${uploadStepBlock}`,
+      `${uploadStepBlock}\n\n${unitTestsStepBlock}\n\n${pruneStepBlock}`,
+    );
+    expect(regressedUploadBeforeTests).not.toBe(live.ciSource);
     const uploadOrderErrors = validateCiWebWorkflowPolicy({
       ...live,
       ciSource: regressedUploadBeforeTests,

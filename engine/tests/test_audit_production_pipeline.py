@@ -4,7 +4,6 @@ import importlib.util
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 from afterword_engine.embeddings import content_hash
 from afterword_engine.scoring import document

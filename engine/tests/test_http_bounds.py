@@ -14,7 +14,7 @@ import pytest
 import respx
 
 from auth_helpers import authenticated_headers
-from afterword_engine import covers, digest, embeddings, ingestion, librarr, llm_reranker, main, quality
+from afterword_engine import covers, digest, embeddings, ingestion, llm_reranker, main, quality
 from afterword_engine.association_sources.common import fetch_pinned_association_json
 from afterword_engine.association_sources.google_books import GoogleBooksClient
 from afterword_engine.association_sources.librarything import LibraryThingClient

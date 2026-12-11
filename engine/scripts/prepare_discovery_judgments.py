@@ -11,7 +11,6 @@ import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import evaluate_typed_retrieval as typed
 import evaluate_ranking as historical

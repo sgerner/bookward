@@ -4,7 +4,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
-import ipaddress
 import json
 import os
 import re
@@ -26,6 +25,8 @@ from .http_bounds import (
     stream_json_async,
 )
 from .security import (
+    SAFE_SERVICE_PATH_RE,
+    canonical_service_url,
     parse_allowed_hosts,
     pinned_stream_async,
     resolve_pinned_target_async,
@@ -34,7 +35,6 @@ from .security import (
     send_pinned_json_async,
 )
 
-_SAFE_EMBEDDING_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/%+:@-]*$")
 _BEARER_SECRET_RE = re.compile(r"(?i)\bbearer\s+[^\s,;\"']+")
 _KEY_TOKEN_RE = re.compile(r"\b(?:sk|rk|pk|gsk|xai|AIza)[A-Za-z0-9_-]{8,}\b")
 _DEFAULT_STREAM_JSON_ASYNC = stream_json_async
@@ -110,24 +110,6 @@ def embedding_allowed_hosts(raw: str | None = None) -> set[str]:
     return parse_allowed_hosts(source)
 
 
-def looks_like_local_embedding_host(host: str) -> bool:
-    cleaned = str(host or "").strip().lower().strip("[]").rstrip(".")
-    if not cleaned:
-        return False
-    try:
-        addr = ipaddress.ip_address(cleaned)
-        if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
-            return False
-        return bool(addr.is_loopback or addr.is_private)
-    except ValueError:
-        pass
-    if cleaned == "localhost" or cleaned.endswith(
-        (".localhost", ".local", ".internal", ".lan", ".home.arpa")
-    ):
-        return True
-    return "." not in cleaned
-
-
 def sanitize_embedding_error(
     error: object,
     *,
@@ -187,7 +169,7 @@ def canonical_embedding_endpoint_key(
     raw_path = parsed.path or ""
     if "%" in raw_path or any(seg in {".", ".."} for seg in raw_path.split("/")):
         return None
-    if raw_path and not _SAFE_EMBEDDING_PATH_RE.fullmatch(raw_path):
+    if raw_path and not SAFE_SERVICE_PATH_RE.fullmatch(raw_path):
         return None
     scheme = parsed.scheme.lower()
     hostname = parsed.hostname.lower().rstrip(".")
@@ -200,43 +182,6 @@ def canonical_embedding_endpoint_key(
     )
     base_path = _strip_embedding_known_suffix(raw_path, backend)
     return (scheme, hostname, resolved_port, base_path)
-
-
-def _canonical_embedding_url(base_url: str, suffix: str) -> tuple[httpx.URL, str]:
-    cleaned_base = str(base_url or "").strip().rstrip("/")
-    parsed = urlparse(cleaned_base)
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError("Service URL must be a plain HTTP(S) origin") from exc
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-        or port == 0
-    ):
-        raise ValueError("Service URL must be a plain HTTP(S) origin")
-    base_path = parsed.path.rstrip("/")
-    if "\\" in base_path or "%" in base_path or any(
-        seg in {".", ".."} for seg in base_path.split("/")
-    ):
-        raise ValueError("Service URL must be a plain HTTP(S) origin")
-    full_path = f"{base_path}{suffix}" or "/"
-    if not _SAFE_EMBEDDING_PATH_RE.fullmatch(full_path):
-        raise ValueError("Service URL must be a plain HTTP(S) origin")
-    scheme = parsed.scheme.lower()
-    hostname = parsed.hostname.lower().rstrip(".")
-    try:
-        is_ipv6 = ipaddress.ip_address(hostname).version == 6
-    except ValueError:
-        is_ipv6 = False
-    authority_host = f"[{hostname}]" if is_ipv6 else hostname
-    authority = f"{authority_host}:{port}" if port is not None else authority_host
-    return httpx.URL(urlunsplit((scheme, authority, full_path, "", ""))), hostname
-
 
 
 def _extract_error_detail_from_bytes(
@@ -355,7 +300,12 @@ async def _request_embedding_json(
     size_error: str = "Embedding response is too large",
 ) -> Any:
     verb = method.strip().upper() or "POST"
-    original, hostname = _canonical_embedding_url(base_url, suffix)
+    original, hostname = canonical_service_url(
+        base_url,
+        suffix,
+        reject_percent_in_base_path=True,
+        default_root_path=True,
+    )
     target = await resolve_pinned_target_async(
         original,
         allow_http=original.scheme == "http",
