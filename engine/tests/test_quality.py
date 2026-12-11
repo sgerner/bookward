@@ -4440,10 +4440,10 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
         verify_decision_evidence_replay,
     )
     from afterword_engine.database import (
-        EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION,
         GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION,
         HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION,
         LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION,
+        READS_REVIEW_MIGRATION_VERSION,
     )
     from afterword_engine.learning import create_recommendation_run
     from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
@@ -4453,12 +4453,13 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     assert [version for version, _ in MIGRATIONS] == list(range(1, len(MIGRATIONS) + 1))
     assert GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION <= MIGRATIONS[-1][0]
     assert HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION <= MIGRATIONS[-1][0]
-    assert LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION == MIGRATIONS[-1][0]
+    assert LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION <= MIGRATIONS[-1][0]
+    assert READS_REVIEW_MIGRATION_VERSION == MIGRATIONS[-1][0]
     db_module._validate_migrations()
 
     for invalid_migrations in (
         [*MIGRATIONS[:-1], (408, "-- gap")],
-        [*MIGRATIONS, (LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION, "-- duplicate")],
+        [*MIGRATIONS, (READS_REVIEW_MIGRATION_VERSION, "-- duplicate")],
         [MIGRATIONS[1], MIGRATIONS[0], *MIGRATIONS[2:]],
     ):
         monkeypatch.setattr(db_module, "MIGRATIONS", invalid_migrations)
@@ -6660,3 +6661,401 @@ def test_requeue_falsely_rejected_local_derivatives_preserves_user_dismissals_an
     assert qual["quality_status"] == "accepted"
     assert qual["provider"] == "openlibrary"
 
+
+@respx.mock
+def test_audit_persists_openlibrary_series_tags_when_google_books_supplies_same_genres(database):
+    candidate_id = add_candidate("The Final Empire", "Brandon Sanderson")
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id!=?", (candidate_id,))
+
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": "gb-final-empire",
+                        "volumeInfo": {
+                            "title": "The Final Empire",
+                            "authors": ["Brandon Sanderson"],
+                            "categories": ["Fantasy"],
+                            "description": "A heist in a world of ash and mist.",
+                            "publishedDate": "2006-07-17",
+                            "language": "en",
+                        },
+                    }
+                ]
+            },
+        )
+    )
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL9001001W",
+                        "title": "The Final Empire",
+                        "author_name": ["Brandon Sanderson"],
+                        "subject": ["Fantasy", "series:Mistborn"],
+                        "first_publish_year": 2006,
+                        "language": ["eng"],
+                    }
+                ]
+            },
+        )
+    )
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    outcome = asyncio.run(audit_candidates(only_pending=False, limit=10))
+    assert outcome["audited"] == 1
+    assert outcome["accepted"] == 1
+
+    prov_rows = rows(
+        "SELECT provider, provider_id, source_payload FROM metadata_field_provenance "
+        "WHERE entity_type='candidate' AND entity_id=? AND field='genres'",
+        (candidate_id,),
+    )
+    by_provider = {item["provider"]: item for item in prov_rows}
+    assert "openlibrary" in by_provider
+    ol_decoded = json.loads(by_provider["openlibrary"]["source_payload"])
+    assert ol_decoded["payload"]["series_tags"] == ["series:Mistborn"]
+
+
+@respx.mock
+def test_audit_persists_openlibrary_series_tags_without_rewriting_identical_candidate_genres(database):
+    candidate_id = add_candidate("The Well of Ascension", "Brandon Sanderson")
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id!=?", (candidate_id,))
+        con.execute(
+            "UPDATE candidates SET description=?, cover_url=?, release_date=?, date_kind=?, genres=?, updated_at=? WHERE id=?",
+            (
+                "Existing curated synopsis.",
+                "https://covers.openlibrary.org/b/id/12345-L.jpg",
+                "2007-08-21",
+                "source",
+                json.dumps(["Fantasy"]),
+                "2000-01-01 00:00:00",
+                candidate_id,
+            ),
+        )
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL9001002W",
+                        "title": "The Well of Ascension",
+                        "author_name": ["Brandon Sanderson"],
+                        "subject": ["Fantasy", "series:Mistborn"],
+                        "first_publish_year": 2007,
+                        "language": ["eng"],
+                    }
+                ]
+            },
+        )
+    )
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    outcome = asyncio.run(audit_candidates(only_pending=False, limit=10))
+    assert outcome["audited"] == 1
+    assert outcome["accepted"] == 1
+
+    cand = row("SELECT genres, updated_at FROM candidates WHERE id=?", (candidate_id,))
+    assert json.loads(cand["genres"]) == ["Fantasy"]
+    assert cand["updated_at"] == "2000-01-01 00:00:00"
+
+    prov = row(
+        "SELECT provider, source_payload FROM metadata_field_provenance "
+        "WHERE entity_type='candidate' AND entity_id=? AND field='genres' AND provider='openlibrary'",
+        (candidate_id,),
+    )
+    assert prov is not None
+    assert json.loads(prov["source_payload"])["payload"]["series_tags"] == ["series:Mistborn"]
+
+
+@respx.mock
+def test_audit_persists_series_only_openlibrary_provenance_and_preserves_source_genres_across_reconciliation(database):
+    candidate_id = add_candidate("The Obelisk Gate", "N. K. Jemisin")
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id!=?", (candidate_id,))
+        con.execute(
+            "UPDATE candidates SET description=?, cover_url=?, release_date=?, date_kind=?, genres=?, updated_at=? WHERE id=?",
+            (
+                "Existing source blurb.",
+                "https://covers.openlibrary.org/b/id/54321-L.jpg",
+                "2016-08-16",
+                "source",
+                json.dumps(["Literary fiction"]),
+                "2000-01-01 00:00:00",
+                candidate_id,
+            ),
+        )
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL9001003W",
+                        "title": "The Obelisk Gate",
+                        "author_name": ["N. K. Jemisin"],
+                        "subject": ["series:The Broken Earth"],
+                        "first_publish_year": 2016,
+                        "language": ["eng"],
+                    }
+                ]
+            },
+        )
+    )
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"items": []}))
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    first = asyncio.run(audit_candidates(only_pending=False, limit=10))
+    assert first["audited"] == 1
+    assert first["accepted"] == 1
+
+    cand = row("SELECT genres, updated_at FROM candidates WHERE id=?", (candidate_id,))
+    assert json.loads(cand["genres"]) == ["Literary fiction"]
+    assert cand["updated_at"] == "2000-01-01 00:00:00"
+
+    prov = row(
+        "SELECT source_payload FROM metadata_field_provenance "
+        "WHERE entity_type='candidate' AND entity_id=? AND field='genres' AND provider='openlibrary'",
+        (candidate_id,),
+    )
+    assert prov is not None
+    decoded = json.loads(prov["source_payload"])
+    assert decoded["payload"]["genres"] == []
+    assert decoded["payload"]["series_tags"] == ["series:The Broken Earth"]
+
+    # Trigger a later catalog reconciliation where Open Library no longer returns genres or series tags.
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidate_quality SET audit_version='candidate-quality-v4' WHERE candidate_id=?",
+            (candidate_id,),
+        )
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL9001003W",
+                        "title": "The Obelisk Gate",
+                        "author_name": ["N. K. Jemisin"],
+                        "first_publish_year": 2016,
+                        "language": ["eng"],
+                    }
+                ]
+            },
+        )
+    )
+    second = asyncio.run(audit_candidates(only_pending=False, limit=10))
+    assert second["audited"] == 1
+    assert second["accepted"] == 1
+
+    after_reconcile = row("SELECT genres FROM candidates WHERE id=?", (candidate_id,))
+    assert json.loads(after_reconcile["genres"]) == ["Literary fiction"]
+
+
+@respx.mock
+def test_audit_does_not_persist_series_tags_from_mismatched_isbn_openlibrary_record(database):
+    candidate_id = add_candidate("The Hero of Ages", "Brandon Sanderson", isbn13="9780765316899")
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='rejected' WHERE id!=?", (candidate_id,))
+
+    def gb_handler(request):
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": "gb-hero-of-ages",
+                        "volumeInfo": {
+                            "title": "The Hero of Ages",
+                            "authors": ["Brandon Sanderson"],
+                            "categories": ["Fantasy"],
+                            "industryIdentifiers": [
+                                {"type": "ISBN_13", "identifier": "9780765316899"}
+                            ],
+                            "language": "en",
+                        },
+                    }
+                ]
+            },
+        )
+
+    def ol_handler(request):
+        if request.url.params.get("isbn"):
+            return httpx.Response(200, json={"docs": []})
+        return httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OLMISMATCHW",
+                        "title": "The Hero of Ages",
+                        "author_name": ["Brandon Sanderson"],
+                        "isbn": ["9780306406157"],
+                        "subject": ["Fantasy", "series:Wrong Series"],
+                        "language": ["eng"],
+                    }
+                ]
+            },
+        )
+
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(side_effect=gb_handler)
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=ol_handler)
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    outcome = asyncio.run(audit_candidates(only_pending=False, limit=10))
+    assert outcome["audited"] == 1
+    assert outcome["accepted"] == 1
+
+    prov_rows = rows(
+        "SELECT provider, source_payload FROM metadata_field_provenance "
+        "WHERE entity_type='candidate' AND entity_id=? AND field='genres'",
+        (candidate_id,),
+    )
+    assert all(item["provider"] != "openlibrary" for item in prov_rows)
+
+
+@respx.mock
+def test_audit_openlibrary_series_tags_hydrate_series_label_and_enforce_slate_series_cap(database):
+    from afterword_engine.discovery_slate import diversify_discovery_slate
+    from afterword_engine.main import _hydrate_recommendation_series_labels
+
+    first_id = add_candidate("The Final Empire", "Brandon Sanderson")
+    second_id = add_candidate("The Well of Ascension", "Brandon Sanderson")
+    standalone_id = add_candidate("The Martian", "Andy Weir")
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidates SET status='rejected' WHERE id NOT IN (?,?,?)",
+            (first_id, second_id, standalone_id),
+        )
+
+    def ol_handler(request):
+        title = request.url.params.get("title", "")
+        if "Final Empire" in title:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL9002001W",
+                            "title": "The Final Empire",
+                            "author_name": ["Brandon Sanderson"],
+                            "subject": ["Fantasy", "series:Mistborn"],
+                            "language": ["eng"],
+                        }
+                    ]
+                },
+            )
+        if "Well of Ascension" in title:
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL9002002W",
+                            "title": "The Well of Ascension",
+                            "author_name": ["Brandon Sanderson"],
+                            "subject": ["series:Mistborn"],
+                            "language": ["eng"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL9002003W",
+                        "title": "The Martian",
+                        "author_name": ["Andy Weir"],
+                        "subject": ["Science fiction"],
+                        "language": ["eng"],
+                    }
+                ]
+            },
+        )
+
+    def gb_handler(request):
+        q = request.url.params.get("q", "")
+        if "Final Empire" in q:
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": "gb-e1",
+                            "volumeInfo": {
+                                "title": "The Final Empire",
+                                "authors": ["Brandon Sanderson"],
+                                "categories": ["Fantasy"],
+                                "language": "en",
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(200, json={"items": []})
+
+    respx.get(OPEN_LIBRARY_SEARCH).mock(side_effect=ol_handler)
+    respx.get(GOOGLE_BOOKS_SEARCH).mock(side_effect=gb_handler)
+    respx.get(APPLE_BOOKS_SEARCH).mock(return_value=httpx.Response(200, json={"results": []}))
+
+    outcome = asyncio.run(audit_candidates(only_pending=False, limit=10))
+    assert outcome["audited"] == 3
+    assert outcome["accepted"] == 3
+
+    recs = [
+        {
+            "id": first_id,
+            "title": "The Final Empire",
+            "author": "Brandon Sanderson",
+            "genres": json.loads(row("SELECT genres FROM candidates WHERE id=?", (first_id,))["genres"]),
+            "score": 0.95,
+            "source_id": 1,
+        },
+        {
+            "id": second_id,
+            "title": "The Well of Ascension",
+            "author": "Brandon Sanderson",
+            "genres": json.loads(row("SELECT genres FROM candidates WHERE id=?", (second_id,))["genres"]),
+            "score": 0.94,
+            "source_id": 2,
+        },
+        {
+            "id": standalone_id,
+            "title": "The Martian",
+            "author": "Andy Weir",
+            "genres": json.loads(row("SELECT genres FROM candidates WHERE id=?", (standalone_id,))["genres"]),
+            "score": 0.91,
+            "source_id": 3,
+        },
+    ]
+
+    hydrated = _hydrate_recommendation_series_labels(recs)
+    by_id = {item["id"]: item for item in hydrated}
+    assert by_id[first_id]["series_label"] == "Mistborn"
+    assert by_id[second_id]["series_label"] == "Mistborn"
+    assert by_id[standalone_id]["series_label"] is None
+
+    # Use distinct author names for the slate test to isolate the series cap (MAX_BOOKS_PER_SERIES = 1)
+    # from the author cap (MAX_BOOKS_PER_AUTHOR = 2).
+    slate_input = [
+        {**by_id[first_id], "author": "Author One"},
+        {**by_id[second_id], "author": "Author Two"},
+        {**by_id[standalone_id], "author": "Author Three"},
+    ]
+    diversified, _slate_meta = diversify_discovery_slate(slate_input, slate_size=2, window_size=2)
+    top_two_ids = [item["id"] for item in diversified[:2]]
+    assert top_two_ids == [first_id, standalone_id]

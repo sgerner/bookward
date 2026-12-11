@@ -1,15 +1,13 @@
 """Transactional profile-key migration and staged snapshot secret re-sealing."""
 
-import errno
 import json
 import logging
 import os
 import sqlite3
 import stat
-import threading
-from collections import OrderedDict
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
+from .file_permissions import chmod_private_file
 from .registry_keys import read_valid_fernet_key
 from .secrets import (
     configured_secret_key,
@@ -24,17 +22,6 @@ from .snapshot_manifests import (
 from .tenancy import profile_database_path
 
 LOGGER = logging.getLogger(__name__)
-_CHMOD_WARN_LOCK = threading.Lock()
-_CHMOD_WARNED_INODES: OrderedDict[tuple[int, int], None] = OrderedDict()
-_TOLERATED_CHMOD_ERRNOS: frozenset[int] = frozenset(
-    {
-        errno.EPERM,
-        errno.EACCES,
-        errno.ENOTSUP,
-        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
-        errno.EROFS,
-    }
-)
 
 
 class SnapshotSecretError(RuntimeError):
@@ -81,27 +68,21 @@ def resolve_snapshot_key_sidecar(
             raise
         except (OSError, ValueError) as exc:
             raise error_cls("This backup's generated encryption key is invalid.") from exc
-        identity = (target_stat.st_dev, target_stat.st_ino)
-        try:
-            sidecar.chmod(0o600)
-            if _CHMOD_WARNED_INODES:
-                with _CHMOD_WARN_LOCK:
-                    _CHMOD_WARNED_INODES.pop(identity, None)
-        except OSError as exc:
-            if not (isinstance(exc, PermissionError) or exc.errno in _TOLERATED_CHMOD_ERRNOS):
-                raise error_cls("This backup's generated encryption key is invalid.") from exc
-            should_warn = False
-            with _CHMOD_WARN_LOCK:
-                if identity not in _CHMOD_WARNED_INODES:
-                    if len(_CHMOD_WARNED_INODES) >= 4096:
-                        _CHMOD_WARNED_INODES.popitem(last=False)
-                    _CHMOD_WARNED_INODES[identity] = None
-                    should_warn = True
-            if should_warn:
-                LOGGER.warning(
-                    "Could not restrict permissions on snapshot key file %s",
-                    sidecar.name,
-                )
+        chmod_private_file(
+            sidecar,
+            label=f"snapshot key file {sidecar.name}",
+            logger=LOGGER,
+            access_flags=0,
+            verify_open=False,
+            error_cls=error_cls,
+            stat_error_message="This backup's generated encryption key is invalid.",
+            symlink_error_message=(
+                "This backup has no generated encryption key. "
+                "Restore it with the original data volume or configured key."
+            ),
+            untolerated_error_message="This backup's generated encryption key is invalid.",
+            include_error_in_warning=False,
+        )
         return sidecar
     if configured_secret_key() is not None:
         return None

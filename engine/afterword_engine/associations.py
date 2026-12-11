@@ -23,7 +23,6 @@ from .database import (
     RestoreEpochError,
     normalize_key,
     row,
-    rows,
     transaction,
     upsert_candidate_source,
 )

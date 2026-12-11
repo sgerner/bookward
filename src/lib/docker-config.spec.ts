@@ -9,6 +9,7 @@ const dockerignorePath = join(REPO_ROOT, '.dockerignore');
 const engineDockerfilePath = join(REPO_ROOT, 'engine', 'Dockerfile');
 const engineDockerignorePath = join(REPO_ROOT, 'engine', '.dockerignore');
 const ciWorkflowPath = join(REPO_ROOT, '.github', 'workflows', 'ci.yml');
+const packageLockPath = join(REPO_ROOT, 'package-lock.json');
 
 function readConfigLines(filePath: string): string[] {
 	return readFileSync(filePath, 'utf8')
@@ -379,6 +380,25 @@ function validateEngineRuntimeAndCiBackupConfig(
 	return errors;
 }
 
+function validateCiSmokeWebConfig(ciWorkflowSource: string): string[] {
+	const errors: string[] = [];
+	const webRunMatch =
+		/docker run -d(?:(?!docker run\b)[\s\S])*?--name bookward-smoke-web[\s\S]*?bookward:ci/.exec(
+			ciWorkflowSource,
+		);
+	if (!webRunMatch) {
+		errors.push('ci.yml must boot bookward-smoke-web from bookward:ci');
+	} else if (
+		!/-e\s+AFTERWORD_PUBLIC_URL=http:\/\/127\.0\.0\.1:3000(?:\s|\\|$)/.test(webRunMatch[0])
+	) {
+		errors.push(
+			'ci.yml bookward-smoke-web must pass -e AFTERWORD_PUBLIC_URL=http://127.0.0.1:3000',
+		);
+	}
+
+	return errors;
+}
+
 const REQUIRED_DOCKERIGNORE_RULES = [
 	'backups',
 	'**/.env*',
@@ -481,9 +501,55 @@ const KEPT_WEB_INPUTS = [
 ];
 
 const REQUIRED_BUILD_INPUTS = ['tsconfig.json', 'vite.config.ts', 'server.js', 'static', 'src'];
+const RUNTIME_PACKAGE_JSON_COPY =
+	'COPY --chown=node:node --from=prod-deps /app/package.json ./package.json';
+const RUNTIME_NODE_MODULES_COPY =
+	'COPY --chown=node:node --from=prod-deps /app/node_modules ./node_modules';
 const RUNTIME_BUILD_COPY = 'COPY --chown=node:node --from=build /app/build ./build';
 const RUNTIME_SERVER_COPY = 'COPY --chown=node:node --from=build /app/server.js ./server.js';
 const RUNTIME_CMD = 'CMD ["node", "server.js"]';
+const RUNTIME_NPM_INSTALL_REGEX =
+	/^RUN\b.*\bnpm\s+(?:ci|install|i|add|install-clean|ic|install-test|it|cit)(?:\s|$)/i;
+
+interface PackageLockEntry {
+	dev?: boolean;
+	os?: unknown;
+	cpu?: unknown;
+	libc?: unknown;
+	hasInstallScript?: unknown;
+	gypfile?: unknown;
+	optional?: unknown;
+}
+
+interface PackageLock {
+	packages?: Record<string, PackageLockEntry>;
+}
+
+function hasNonEmptyConstraint(value: unknown): boolean {
+	if (Array.isArray(value)) return value.length > 0;
+	return Boolean(value);
+}
+
+function findPlatformSpecificProdDependencies(lockfile: PackageLock): string[] {
+	const violations: string[] = [];
+	const packages = lockfile.packages ?? {};
+
+	for (const [pkgPath, entry] of Object.entries(packages)) {
+		if (!pkgPath || entry.dev === true) continue;
+		const reasons: string[] = [];
+		if (hasNonEmptyConstraint(entry.os)) reasons.push('os');
+		if (hasNonEmptyConstraint(entry.cpu)) reasons.push('cpu');
+		if (hasNonEmptyConstraint(entry.libc)) reasons.push('libc');
+		if (entry.hasInstallScript === true) reasons.push('hasInstallScript');
+		if (entry.gypfile === true) reasons.push('gypfile');
+		if (entry.optional === true) reasons.push('optional');
+		if (reasons.length > 0) {
+			violations.push(`${pkgPath} declares ${reasons.join(', ')}`);
+		}
+	}
+
+	return violations;
+}
 
 function extractContextCopySources(instruction: string): string[] {
 	if (!instruction.startsWith('COPY ')) return [];
@@ -569,6 +635,30 @@ function validateWebDockerConfig(dockerignoreRules: string[], dockerfileLines: s
 		}
 	}
 
+	const prodDepsStage = parseStageInstructions(dockerfileLines, 'prod-deps');
+	if (prodDepsStage.length === 0) {
+		errors.push('Dockerfile missing prod-deps stage');
+	} else {
+		if (stagePlatforms.get('prod-deps') !== '$BUILDPLATFORM') {
+			errors.push('Dockerfile prod-deps stage must set --platform=$BUILDPLATFORM');
+		}
+		const manifestCopyIndex = prodDepsStage.findIndex(
+			(line) =>
+				copyInstructionIncludesInput(line, 'package*.json') &&
+				copyInstructionIncludesInput(line, '.npmrc'),
+		);
+		const prodInstallIndex = prodDepsStage.indexOf('RUN npm ci --omit=dev --ignore-scripts');
+
+		if (manifestCopyIndex < 0) {
+			errors.push('prod-deps stage must copy package*.json and .npmrc');
+		}
+		if (prodInstallIndex <= manifestCopyIndex) {
+			errors.push(
+				'prod-deps stage must run npm ci --omit=dev --ignore-scripts after copying manifests',
+			);
+		}
+	}
+
 	const runtimeStage = parseStageInstructions(dockerfileLines, 'runtime');
 	if (runtimeStage.length === 0) {
 		errors.push('Dockerfile missing runtime stage');
@@ -576,12 +666,12 @@ function validateWebDockerConfig(dockerignoreRules: string[], dockerfileLines: s
 		if (stagePlatforms.get('runtime') !== null) {
 			errors.push('Dockerfile runtime stage must omit --platform');
 		}
-		const manifestCopyIndex = runtimeStage.findIndex(
-			(line) =>
-				copyInstructionIncludesInput(line, 'package*.json') &&
-				copyInstructionIncludesInput(line, '.npmrc'),
-		);
-		const prodInstallIndex = runtimeStage.indexOf('RUN npm ci --omit=dev --ignore-scripts');
+		const joinedRuntimeStage = joinContinuedLines(runtimeStage);
+		if (joinedRuntimeStage.some((line) => RUNTIME_NPM_INSTALL_REGEX.test(line))) {
+			errors.push('runtime stage must not run npm install or npm ci');
+		}
+		const packageJsonCopyIndex = runtimeStage.indexOf(RUNTIME_PACKAGE_JSON_COPY);
+		const nodeModulesCopyIndex = runtimeStage.indexOf(RUNTIME_NODE_MODULES_COPY);
 		const buildCopyIndex = runtimeStage.indexOf(RUNTIME_BUILD_COPY);
 		const serverCopyIndex = runtimeStage.indexOf(RUNTIME_SERVER_COPY);
 		const userNodeIndex = runtimeStage.indexOf('USER node');
@@ -589,24 +679,30 @@ function validateWebDockerConfig(dockerignoreRules: string[], dockerfileLines: s
 		const entrypointLines = runtimeStage.filter((line) => /^ENTRYPOINT\b/i.test(line));
 		const lastRuntimeInstruction = runtimeStage[runtimeStage.length - 1];
 
-		if (manifestCopyIndex < 0) {
-			errors.push('runtime stage must copy package*.json and .npmrc');
+		if (packageJsonCopyIndex < 0) {
+			errors.push('runtime stage must copy /app/package.json from prod-deps with --chown=node:node');
 		}
-		if (prodInstallIndex <= manifestCopyIndex) {
+		if (nodeModulesCopyIndex < 0) {
 			errors.push(
-				'runtime stage must run npm ci --omit=dev --ignore-scripts after copying manifests',
+				'runtime stage must copy /app/node_modules from prod-deps with --chown=node:node',
 			);
 		}
-		if (buildCopyIndex <= prodInstallIndex) {
-			errors.push('runtime stage must copy /app/build after production npm ci');
+		if (buildCopyIndex < 0) {
+			errors.push('runtime stage must copy /app/build from build with --chown=node:node');
 		}
-		if (serverCopyIndex <= prodInstallIndex) {
-			errors.push('runtime stage must copy /app/server.js after production npm ci');
+		if (serverCopyIndex < 0) {
+			errors.push('runtime stage must copy /app/server.js from build with --chown=node:node');
 		}
-		if (userNodeIndex <= buildCopyIndex) {
+		if (packageJsonCopyIndex >= 0 && userNodeIndex <= packageJsonCopyIndex) {
+			errors.push('runtime stage must copy /app/package.json before USER node');
+		}
+		if (nodeModulesCopyIndex >= 0 && userNodeIndex <= nodeModulesCopyIndex) {
+			errors.push('runtime stage must copy /app/node_modules before USER node');
+		}
+		if (buildCopyIndex >= 0 && userNodeIndex <= buildCopyIndex) {
 			errors.push('runtime stage must switch to USER node after copying /app/build');
 		}
-		if (userNodeIndex <= serverCopyIndex) {
+		if (serverCopyIndex >= 0 && userNodeIndex <= serverCopyIndex) {
 			errors.push('runtime stage must copy /app/server.js before USER node');
 		}
 		if (runtimeStage.some((line) => line.includes('chown -R'))) {
@@ -677,25 +773,36 @@ describe('root Docker web build configuration', () => {
 		}
 	});
 
-	it('copies build output and server.js before USER node and ends with CMD ["node", "server.js"]', () => {
-		const runtimeStage = parseStageInstructions(dockerfileLines, 'runtime');
-		expect(runtimeStage.length).toBeGreaterThan(0);
+	it('installs production dependencies in prod-deps and copies runtime files before USER node without running npm in runtime', () => {
+		const prodDepsStage = parseStageInstructions(dockerfileLines, 'prod-deps');
+		expect(prodDepsStage.length).toBeGreaterThan(0);
 
-		const manifestCopyIndex = runtimeStage.findIndex(
+		const manifestCopyIndex = prodDepsStage.findIndex(
 			(line) =>
 				copyInstructionIncludesInput(line, 'package*.json') &&
 				copyInstructionIncludesInput(line, '.npmrc'),
 		);
-		const prodInstallIndex = runtimeStage.indexOf('RUN npm ci --omit=dev --ignore-scripts');
+		const prodInstallIndex = prodDepsStage.indexOf('RUN npm ci --omit=dev --ignore-scripts');
+		expect(manifestCopyIndex).toBeGreaterThanOrEqual(0);
+		expect(prodInstallIndex).toBeGreaterThan(manifestCopyIndex);
+
+		const runtimeStage = parseStageInstructions(dockerfileLines, 'runtime');
+		expect(runtimeStage.length).toBeGreaterThan(0);
+
+		const packageJsonCopyIndex = runtimeStage.indexOf(RUNTIME_PACKAGE_JSON_COPY);
+		const nodeModulesCopyIndex = runtimeStage.indexOf(RUNTIME_NODE_MODULES_COPY);
 		const buildCopyIndex = runtimeStage.indexOf(RUNTIME_BUILD_COPY);
 		const serverCopyIndex = runtimeStage.indexOf(RUNTIME_SERVER_COPY);
 		const userNodeIndex = runtimeStage.indexOf('USER node');
 		const cmdIndex = runtimeStage.indexOf(RUNTIME_CMD);
 
-		expect(manifestCopyIndex).toBeGreaterThanOrEqual(0);
-		expect(prodInstallIndex).toBeGreaterThan(manifestCopyIndex);
-		expect(buildCopyIndex).toBeGreaterThan(prodInstallIndex);
-		expect(serverCopyIndex).toBeGreaterThan(prodInstallIndex);
+		expect(runtimeStage.some((line) => RUNTIME_NPM_INSTALL_REGEX.test(line))).toBe(false);
+		expect(packageJsonCopyIndex).toBeGreaterThanOrEqual(0);
+		expect(nodeModulesCopyIndex).toBeGreaterThanOrEqual(0);
+		expect(buildCopyIndex).toBeGreaterThanOrEqual(0);
+		expect(serverCopyIndex).toBeGreaterThanOrEqual(0);
+		expect(userNodeIndex).toBeGreaterThan(packageJsonCopyIndex);
+		expect(userNodeIndex).toBeGreaterThan(nodeModulesCopyIndex);
 		expect(userNodeIndex).toBeGreaterThan(buildCopyIndex);
 		expect(userNodeIndex).toBeGreaterThan(serverCopyIndex);
 		expect(cmdIndex).toBeGreaterThan(userNodeIndex);
@@ -704,7 +811,7 @@ describe('root Docker web build configuration', () => {
 		expect(validateWebDockerConfig(dockerignoreRules, dockerfileLines)).toEqual([]);
 	});
 
-	it('rejects .dockerignore server.js exclusions, missing server.js copies, and regressed runtime CMD', () => {
+	it('rejects .dockerignore server.js exclusions, missing runtime copies, runtime npm installs, and regressed runtime CMD', () => {
 		expect(
 			validateWebDockerConfig([...dockerignoreRules, 'server.js'], dockerfileLines),
 		).toContain('server.js should remain in the root Docker context');
@@ -728,24 +835,76 @@ describe('root Docker web build configuration', () => {
 			(line) => line !== RUNTIME_SERVER_COPY,
 		);
 		expect(validateWebDockerConfig(dockerignoreRules, withoutRuntimeServerCopy)).toContain(
-			'runtime stage must copy /app/server.js after production npm ci',
+			'runtime stage must copy /app/server.js from build with --chown=node:node',
 		);
 
 		const unchownedRuntimeServerCopy = dockerfileLines.map((line) =>
 			line === RUNTIME_SERVER_COPY ? 'COPY --from=build /app/server.js ./server.js' : line,
 		);
 		expect(validateWebDockerConfig(dockerignoreRules, unchownedRuntimeServerCopy)).toContain(
-			'runtime stage must copy /app/server.js after production npm ci',
+			'runtime stage must copy /app/server.js from build with --chown=node:node',
 		);
 
-		const serverCopiedBeforeProdInstall = (() => {
-			const mutated = withoutRuntimeServerCopy.slice();
-			const prodInstallIdx = mutated.indexOf('RUN npm ci --omit=dev --ignore-scripts');
-			mutated.splice(prodInstallIdx, 0, RUNTIME_SERVER_COPY);
+		const withoutRuntimePackageJsonCopy = dockerfileLines.filter(
+			(line) => line !== RUNTIME_PACKAGE_JSON_COPY,
+		);
+		expect(validateWebDockerConfig(dockerignoreRules, withoutRuntimePackageJsonCopy)).toContain(
+			'runtime stage must copy /app/package.json from prod-deps with --chown=node:node',
+		);
+
+		const unchownedRuntimePackageJsonCopy = dockerfileLines.map((line) =>
+			line === RUNTIME_PACKAGE_JSON_COPY
+				? 'COPY --from=prod-deps /app/package.json ./package.json'
+				: line,
+		);
+		expect(validateWebDockerConfig(dockerignoreRules, unchownedRuntimePackageJsonCopy)).toContain(
+			'runtime stage must copy /app/package.json from prod-deps with --chown=node:node',
+		);
+
+		const withoutRuntimeNodeModulesCopy = dockerfileLines.filter(
+			(line) => line !== RUNTIME_NODE_MODULES_COPY,
+		);
+		expect(validateWebDockerConfig(dockerignoreRules, withoutRuntimeNodeModulesCopy)).toContain(
+			'runtime stage must copy /app/node_modules from prod-deps with --chown=node:node',
+		);
+
+		const unchownedRuntimeNodeModulesCopy = dockerfileLines.map((line) =>
+			line === RUNTIME_NODE_MODULES_COPY
+				? 'COPY --from=prod-deps /app/node_modules ./node_modules'
+				: line,
+		);
+		expect(validateWebDockerConfig(dockerignoreRules, unchownedRuntimeNodeModulesCopy)).toContain(
+			'runtime stage must copy /app/node_modules from prod-deps with --chown=node:node',
+		);
+
+		const runtimeWithNpmCi = (() => {
+			const mutated = dockerfileLines.slice();
+			const userIdx = mutated.indexOf('USER node');
+			mutated.splice(userIdx, 0, 'RUN npm ci --omit=dev --ignore-scripts');
 			return mutated;
 		})();
-		expect(validateWebDockerConfig(dockerignoreRules, serverCopiedBeforeProdInstall)).toContain(
-			'runtime stage must copy /app/server.js after production npm ci',
+		expect(validateWebDockerConfig(dockerignoreRules, runtimeWithNpmCi)).toContain(
+			'runtime stage must not run npm install or npm ci',
+		);
+
+		const packageJsonCopiedAfterUserNode = (() => {
+			const mutated = withoutRuntimePackageJsonCopy.slice();
+			const userIdx = mutated.indexOf('USER node');
+			mutated.splice(userIdx + 1, 0, RUNTIME_PACKAGE_JSON_COPY);
+			return mutated;
+		})();
+		expect(validateWebDockerConfig(dockerignoreRules, packageJsonCopiedAfterUserNode)).toContain(
+			'runtime stage must copy /app/package.json before USER node',
+		);
+
+		const nodeModulesCopiedAfterUserNode = (() => {
+			const mutated = withoutRuntimeNodeModulesCopy.slice();
+			const userIdx = mutated.indexOf('USER node');
+			mutated.splice(userIdx + 1, 0, RUNTIME_NODE_MODULES_COPY);
+			return mutated;
+		})();
+		expect(validateWebDockerConfig(dockerignoreRules, nodeModulesCopiedAfterUserNode)).toContain(
+			'runtime stage must copy /app/node_modules before USER node',
 		);
 
 		const serverCopiedAfterUserNode = (() => {
@@ -869,9 +1028,10 @@ describe('root Docker web build configuration', () => {
 		expect(runtimeStage[healthcheckIndex]).toContain('/login?manual=1');
 	});
 
-	it('targets $BUILDPLATFORM in the build stage while omitting --platform in runtime', () => {
+	it('targets $BUILDPLATFORM in build and prod-deps stages while omitting --platform in runtime', () => {
 		const stagePlatforms = parseStagePlatforms(dockerfileLines);
 		expect(stagePlatforms.get('build')).toBe('$BUILDPLATFORM');
+		expect(stagePlatforms.get('prod-deps')).toBe('$BUILDPLATFORM');
 		expect(stagePlatforms.get('runtime')).toBeNull();
 
 		const buildWithoutPlatform = dockerfileLines.map((line) =>
@@ -879,6 +1039,15 @@ describe('root Docker web build configuration', () => {
 		);
 		expect(validateWebDockerConfig(dockerignoreRules, buildWithoutPlatform)).toContain(
 			'Dockerfile build stage must set --platform=$BUILDPLATFORM',
+		);
+
+		const prodDepsWithoutPlatform = dockerfileLines.map((line) =>
+			/\bAS\s+prod-deps$/i.test(line)
+				? line.replace(/\s+--platform=\$BUILDPLATFORM\b/, '')
+				: line,
+		);
+		expect(validateWebDockerConfig(dockerignoreRules, prodDepsWithoutPlatform)).toContain(
+			'Dockerfile prod-deps stage must set --platform=$BUILDPLATFORM',
 		);
 
 		const runtimeWithPlatform = dockerfileLines.map((line) =>
@@ -889,6 +1058,45 @@ describe('root Docker web build configuration', () => {
 		expect(validateWebDockerConfig(dockerignoreRules, runtimeWithPlatform)).toContain(
 			'Dockerfile runtime stage must omit --platform',
 		);
+	});
+
+	it('keeps non-dev dependencies in package-lock.json free of platform constraints, install scripts, gypfiles, and optional flags', () => {
+		const lockfile = JSON.parse(readFileSync(packageLockPath, 'utf8')) as PackageLock;
+		const prodPackages = Object.entries(lockfile.packages ?? {}).filter(
+			([pkgPath, entry]) => Boolean(pkgPath) && entry.dev !== true,
+		);
+		expect(prodPackages.length).toBeGreaterThan(0);
+		expect(findPlatformSpecificProdDependencies(lockfile)).toEqual([]);
+
+		expect(
+			findPlatformSpecificProdDependencies({
+				packages: {
+					'': {},
+					'node_modules/dev-native': {
+						dev: true,
+						os: ['linux'],
+						cpu: ['arm64'],
+						libc: ['glibc'],
+						hasInstallScript: true,
+						gypfile: true,
+						optional: true,
+					},
+					'node_modules/prod-os': { os: ['linux'] },
+					'node_modules/prod-cpu': { cpu: ['x64'] },
+					'node_modules/prod-libc': { libc: ['glibc'] },
+					'node_modules/prod-script': { hasInstallScript: true },
+					'node_modules/prod-gyp': { gypfile: true },
+					'node_modules/prod-opt': { optional: true },
+				},
+			}),
+		).toEqual([
+			'node_modules/prod-os declares os',
+			'node_modules/prod-cpu declares cpu',
+			'node_modules/prod-libc declares libc',
+			'node_modules/prod-script declares hasInstallScript',
+			'node_modules/prod-gyp declares gypfile',
+			'node_modules/prod-opt declares optional',
+		]);
 	});
 });
 
@@ -1298,4 +1506,18 @@ describe('engine Docker build configuration (./engine)', () => {
 			);
 		},
 	);
+
+	it('passes AFTERWORD_PUBLIC_URL=http://127.0.0.1:3000 to bookward-smoke-web in ci.yml', () => {
+		const ciWorkflowSource = readFileSync(ciWorkflowPath, 'utf8');
+		expect(validateCiSmokeWebConfig(ciWorkflowSource)).toEqual([]);
+
+		const withoutWebPublicUrl = ciWorkflowSource.replace(
+			'            -e AFTERWORD_PUBLIC_URL=http://127.0.0.1:3000 \\\n            -e ENGINE_URL=http://engine:8000 \\',
+			'            -e ENGINE_URL=http://engine:8000 \\',
+		);
+		expect(withoutWebPublicUrl).not.toBe(ciWorkflowSource);
+		expect(validateCiSmokeWebConfig(withoutWebPublicUrl)).toContain(
+			'ci.yml bookward-smoke-web must pass -e AFTERWORD_PUBLIC_URL=http://127.0.0.1:3000',
+		);
+	});
 });

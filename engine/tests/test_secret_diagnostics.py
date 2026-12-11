@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx
 import pytest
 import respx
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 

@@ -1,0 +1,407 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  CdpBrowserSession,
+  compileSvelteClientBundle,
+} from "./svelte-dom-test-harness";
+
+describe("SourcesView triage layout, counts, and focus recovery in Chromium", () => {
+  let session: CdpBrowserSession;
+
+  beforeAll(async () => {
+    const bundle = await compileSvelteClientBundle({
+      entryFile: "src/lib/components/__sources_triage_browser_entry.ts",
+      includeTailwindAndLayoutCss: true,
+      files: {
+        "src/lib/components/__SourcesTriageHarness.svelte": `
+          <script lang="ts">
+            import { tick } from "svelte";
+            import SourcesView from "#lib/components/reader/SourcesView.svelte";
+            import {
+              reconcilePendingFocusAfterUpdate,
+              resolvePendingActionFallback,
+            } from "#lib/pending-focus.js";
+            import type {
+              PageProfile,
+              PageSource,
+              ReaderPageData,
+            } from "#lib/components/reader/types.js";
+
+            const profile: PageProfile = {
+              goodreads_url: "",
+              goodreads_rss_last_sync_at: "",
+              goodreads_rss_last_status: "",
+              goodreads_rss_last_attempt_at: "",
+              goodreads_rss_last_error: "",
+              default_source_enabled: 1,
+              default_source_id: 1,
+              librar_url: "",
+              librar_connected: 0,
+              embedding_backend: "local",
+              embedding_model: "local-hash-v1",
+              embedding_url: "",
+              embedding_api_key_set: false,
+              nyt_api_key_set: false,
+              librarr_url: "",
+              librarr_api_key_set: false,
+              librarr_media_type: "ebook",
+              source_sync_interval_hours: 24,
+              digest: {
+                enabled: false,
+                channels: [],
+                day: 5,
+                time: "14:00",
+                timezone: "UTC",
+                minimum_score: 60,
+                maximum_books: 5,
+                only_new: true,
+                app_url: "",
+                discord_webhook_set: false,
+                email_to: "",
+                email_from: "",
+                smtp_host: "",
+                smtp_port: 587,
+                smtp_security: "starttls",
+                smtp_username_set: false,
+                smtp_password_set: false,
+                last_period: "",
+                last_delivery: null,
+              },
+              llm_rerank: {
+                enabled: false,
+                mode: "",
+                provider: "",
+                api_url: "",
+                api_key_set: false,
+                model: "",
+                last_status: "",
+                last_error: "",
+                last_attempt_at: "",
+                last_success_at: "",
+                cooldown_until: "",
+              },
+              api_tokens: [],
+              unreadable_secrets: [],
+            };
+
+            let sources = $state<PageSource[]>([
+              {
+                id: 17,
+                name: "Speculative Weekly",
+                label: "Speculative Weekly",
+                url: "https://speculative.example/rss.xml",
+                enabled: 1,
+                kind: "web",
+                is_default: 0,
+                is_custom: true,
+                lifecycle: "permanent",
+                filters: { include_genres: [], exclude_genres: [] },
+                last_status: "error:Timeout",
+                last_scanned_at: null,
+                last_attempted_at: "2026-10-12T10:00:00Z",
+              },
+              {
+                id: 18,
+                name: "Healthy Indie",
+                label: "Healthy Indie",
+                url: "https://indie.example/feed.xml",
+                enabled: 1,
+                kind: "web",
+                is_default: 0,
+                is_custom: true,
+                lifecycle: "permanent",
+                filters: { include_genres: [], exclude_genres: [] },
+                last_status: "ok:12",
+                last_scanned_at: "2026-10-12T10:00:00Z",
+                last_attempted_at: "2026-10-12T10:00:00Z",
+              },
+              {
+                id: 19,
+                name: "Paused Archive",
+                label: "Paused Archive",
+                url: "https://paused.example/atom.xml",
+                enabled: 0,
+                kind: "web",
+                is_default: 0,
+                is_custom: true,
+                lifecycle: "permanent",
+                filters: { include_genres: [], exclude_genres: [] },
+                last_status: "ok:4",
+                last_scanned_at: "2026-10-01T10:00:00Z",
+                last_attempted_at: "2026-10-01T10:00:00Z",
+              },
+            ]);
+
+            let defaultSourceEnabled = $state(true);
+            let pending = $state(new Set<string>());
+
+            function withPending(key: string, add: boolean) {
+              const next = new Set(pending);
+              if (add) next.add(key);
+              else next.delete(key);
+              pending = next;
+            }
+
+            function isPending(key: string) {
+              return pending.has(key);
+            }
+
+            const activeSourceCount = $derived(
+              sources.filter((s) => s.enabled === 1).length +
+                (defaultSourceEnabled ? 1 : 0),
+            );
+
+            const data = $derived({
+              user: {
+                user_id: "user-1",
+                profile_id: "profile-1",
+                username: "reader",
+                display_name: "Reader",
+                role: "admin",
+              },
+              books: [],
+              decisions: [],
+              history: [],
+              readCount: 4,
+              sources,
+              profile,
+            } as unknown as ReaderPageData);
+
+            function setPending(key: string) {
+              return ({ formElement, submitter }: { formElement: HTMLFormElement; submitter: HTMLElement | null }) => {
+                const doc = formElement?.ownerDocument ?? document;
+                const hadFocus = Boolean(submitter && doc.activeElement === submitter);
+                withPending(key, true);
+                return async ({ update }: { update: (opts?: unknown) => Promise<void> }) => {
+                  await update({ reset: false, navigate: false, invalidateAll: false });
+                  if (key === "toggle-default") {
+                    defaultSourceEnabled = !defaultSourceEnabled;
+                  } else if (key.startsWith("toggle-source-")) {
+                    const id = Number(key.slice("toggle-source-".length));
+                    sources = sources.map((s) =>
+                      s.id === id ? { ...s, enabled: s.enabled ? 0 : 1 } : s,
+                    );
+                  }
+                  withPending(key, false);
+                  if (hadFocus) {
+                    await tick();
+                    reconcilePendingFocusAfterUpdate({
+                      doc,
+                      submitter,
+                      hadFocus,
+                      fallback: resolvePendingActionFallback(key, formElement),
+                    });
+                  }
+                };
+              };
+            }
+
+            function handleSourceEditSuccess(_data: unknown, sourceId?: number) {
+              if (sourceId == null) return;
+              // Mirror backend update_source clearing last_status on URL/name update
+              sources = sources.map((s) =>
+                s.id === sourceId
+                  ? { ...s, label: "Fixed Feed", last_status: null }
+                  : s,
+              );
+            }
+
+            (window as unknown as {
+              __mockFormAction: (input: { action: URL }) => Promise<{ result: Record<string, unknown> }>;
+            }).__mockFormAction = async () => ({
+              result: { type: "success", status: 200, data: { message: "Updated." } },
+            });
+          </script>
+
+          <main class="mx-auto max-w-6xl p-6">
+            <SourcesView
+              {data}
+              {sources}
+              {profile}
+              formState={null}
+              activeView="sources"
+              {defaultSourceEnabled}
+              {activeSourceCount}
+              sourceEnabled={(source) => Boolean(source.enabled)}
+              optimisticDefaultToggle={() => ({ commit: () => {}, rollback: () => {} })}
+              optimisticSourceToggle={() => ({ commit: () => {}, rollback: () => {} })}
+              {setPending}
+              {withPending}
+              {isPending}
+              announceActionError={() => {}}
+              onSourceEditSuccess={handleSourceEditSuccess}
+              motionDuration={() => 0}
+              motionDelay={() => 0}
+            />
+          </main>
+        `,
+        "src/lib/components/__sources_triage_browser_entry.ts": `
+          import { mount } from "svelte";
+          import Harness from "./__SourcesTriageHarness.svelte";
+
+          mount(Harness, {
+            target: document.getElementById("app")!,
+          });
+        `,
+      },
+    });
+
+    session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+    await session.loadBundle(bundle);
+  });
+
+  afterAll(async () => {
+    await session?.close();
+  });
+
+  it("aligns Permanent count with All chip, keeps tablist fixed on Import, and recovers focus across clear, toggle, and edit actions", async () => {
+    const result = await session.evaluate<{
+      permanentTabCount: string;
+      allChipCount: string;
+      tabTopPermanent: number;
+      tabTopImport: number;
+      tabTopReturn: number;
+      activeAfterClearSearch: string;
+      activeAfterClearFilters: string;
+      activeAfterToggleSourceWithRemaining: string;
+      activeAfterToggleDefaultToEmpty: string;
+      activeAfterDetachedEdit: string;
+    }>(`
+      (async () => {
+        const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+        await wait(60);
+
+        const permanentTab = document.getElementById("sources-panel-tab-permanent");
+        const importTab = document.getElementById("sources-panel-tab-import");
+        const tablist = document.querySelector('[aria-label="Sources sections"]');
+        const permanentTabCount = (
+          permanentTab?.querySelector(".segmented-tab-count")?.textContent ?? ""
+        ).trim();
+        const chipButtons = () =>
+          Array.from(
+            document.querySelectorAll('[aria-label="Filter sources by status"] button'),
+          );
+        const clickChip = (label) => {
+          const btn = chipButtons().find((b) => (b.textContent ?? "").includes(label));
+          btn?.click();
+        };
+        const allChip = chipButtons().find((b) => (b.textContent ?? "").includes("All"));
+        const allChipCount = (allChip?.querySelectorAll("span")[1]?.textContent ?? "").trim();
+
+        // 1. Zero tab shift when switching Permanent -> Import -> Permanent
+        const tabTopPermanent = Math.round(tablist.getBoundingClientRect().top);
+        importTab.click();
+        await wait(50);
+        const tabTopImport = Math.round(tablist.getBoundingClientRect().top);
+        permanentTab.click();
+        await wait(50);
+        const tabTopReturn = Math.round(tablist.getBoundingClientRect().top);
+
+        // 2. Clear source search moves focus to #sources-search-input
+        const searchInput = document.getElementById("sources-search-input");
+        searchInput.value = "no-match-xyz";
+        searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+        await wait(40);
+        const clearSearchBtn = document.querySelector('[aria-label="Clear source search"]');
+        clearSearchBtn.focus();
+        clearSearchBtn.click();
+        await wait(40);
+        const activeAfterClearSearch = document.activeElement?.id ?? document.activeElement?.tagName ?? "";
+
+        // 3. Empty-state [data-clear-source-filters] moves focus to #sources-search-input
+        searchInput.value = "no-match-xyz";
+        searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+        await wait(40);
+        const clearFiltersBtn = document.querySelector("[data-clear-source-filters]");
+        clearFiltersBtn.focus();
+        clearFiltersBtn.click();
+        await wait(40);
+        const activeAfterClearFilters = document.activeElement?.id ?? document.activeElement?.tagName ?? "";
+
+        // 4. Filtered toggle-source-* with remaining visible switch focuses a remaining switch
+        clickChip("Paused");
+        await wait(40);
+        // Paused Archive (id 19) is the only paused source -> toggle it so 0 paused remain
+        const pausedSwitch = document.getElementById("toggle-source-switch-19");
+        pausedSwitch.focus();
+        pausedSwitch.click();
+        await wait(60);
+        // Wait: 0 paused remain -> focuses [data-clear-source-filters]
+        const activeAfterPauseToEmpty =
+          document.activeElement?.hasAttribute("data-clear-source-filters")
+            ? "clear-filters"
+            : document.activeElement?.id || document.activeElement?.tagName || "";
+
+        // Now go to Active chip (all 4 sources are active: 17, 18, 19, default)
+        clickChip("Active");
+        await wait(40);
+        const source18Switch = document.getElementById("toggle-source-switch-18");
+        source18Switch.focus();
+        source18Switch.click();
+        await wait(60);
+        const activeAfterToggleSourceWithRemaining =
+          document.activeElement?.getAttribute("role") === "switch"
+            ? "switch:" + document.activeElement.id
+            : document.activeElement?.id || document.activeElement?.tagName || "";
+
+        // 5. Filtered toggle-default when searching "demo" leaves 0 matching active sources -> focuses [data-clear-source-filters]
+        searchInput.value = "demo";
+        searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+        await wait(40);
+        const defaultSwitch = document.getElementById("toggle-default-source-switch");
+        defaultSwitch.focus();
+        defaultSwitch.click();
+        await wait(60);
+        const activeAfterToggleDefaultToEmpty =
+          document.activeElement?.hasAttribute("data-clear-source-filters")
+            ? "clear-filters"
+            : document.activeElement?.id || document.activeElement?.tagName || "";
+
+        // Reset filters and test detached edit under "Needs attention" (id 17 has error:Timeout)
+        document.querySelector("[data-clear-source-filters]")?.click();
+        await wait(40);
+        clickChip("Needs attention");
+        await wait(40);
+        const editSummary = document.getElementById("edit-source-summary-17");
+        editSummary.click();
+        await wait(40);
+        const editForm = editSummary.closest("details").querySelector("form");
+        const saveBtn = editForm.querySelector('button[type="submit"]');
+        saveBtn.focus();
+        saveBtn.click();
+        await wait(80);
+        const activeAfterDetachedEdit =
+          document.activeElement?.hasAttribute("data-clear-source-filters")
+            ? "clear-filters"
+            : document.activeElement?.id || document.activeElement?.tagName || "";
+
+        // Sanity check that activeAfterPauseToEmpty also stayed off BODY
+        if (activeAfterPauseToEmpty !== "clear-filters") {
+          throw new Error("Unexpected focus after pausing last paused source: " + activeAfterPauseToEmpty);
+        }
+
+        return {
+          permanentTabCount,
+          allChipCount,
+          tabTopPermanent,
+          tabTopImport,
+          tabTopReturn,
+          activeAfterClearSearch,
+          activeAfterClearFilters,
+          activeAfterToggleSourceWithRemaining,
+          activeAfterToggleDefaultToEmpty,
+          activeAfterDetachedEdit,
+        };
+      })()
+    `);
+
+    expect(result.permanentTabCount).toBe("4");
+    expect(result.allChipCount).toBe("4");
+    expect(result.tabTopImport).toBe(result.tabTopPermanent);
+    expect(result.tabTopReturn).toBe(result.tabTopPermanent);
+    expect(result.activeAfterClearSearch).toBe("sources-search-input");
+    expect(result.activeAfterClearFilters).toBe("sources-search-input");
+    expect(result.activeAfterToggleSourceWithRemaining).toMatch(/^switch:/);
+    expect(result.activeAfterToggleDefaultToEmpty).toBe("clear-filters");
+    expect(result.activeAfterDetachedEdit).toBe("clear-filters");
+  });
+});

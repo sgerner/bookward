@@ -8,7 +8,6 @@ synthetic tests without reading or scoring private corpus rows.
 from __future__ import annotations
 
 import hashlib
-import itertools
 import json
 import os
 import re
@@ -511,7 +510,6 @@ def score_from_similarities(
     negative = ratings <= 2.5
     positive_values = sims[positive]
     negative_values = sims[negative]
-    positive_max = float(positive_values.max()) if len(positive_values) else 0.25
     negative_max = float(negative_values.max()) if len(negative_values) else 0.0
     positive_top = float(_top_weighted(positive_values.reshape(1, -1), default=0.25)[0])
 
@@ -1249,7 +1247,6 @@ def evaluate_private_artifacts(
     facets, evidence, provenance_summary = _grounded_facets_for_records(
         corpus, provenance_path, records)
     reference_similarity = cosine_similarity_matrix(full_vectors)
-    all_target_positions = np.arange(len(eligible_record_indexes), dtype=np.int64)
     baseline_replay = score_records_from_similarity(
         records, eligible_record_indexes, reference_similarity, context=scoring_context)
     baseline_mismatches = int(np.count_nonzero(baseline_replay != current))

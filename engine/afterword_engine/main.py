@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
 from functools import lru_cache
@@ -102,7 +102,6 @@ from .embeddings import (
     embedding_target_fence_from_settings,
     embedding_target_fence_scope,
     get_embedder,
-    looks_like_local_embedding_host,
     normalize_embedding_url,
     resolve_embedding_target,
     sanitize_embedding_error,
@@ -125,7 +124,6 @@ from .ingestion import (
     ingest_pasted_source,
     load_verified_read_metadata_rows_in_connection,
     normalize_source_filters,
-    parse_pasted_book_list,
     parse_pasted_book_list_detailed,
     preview_source,
     read_metadata_refresh_remaining,
@@ -147,6 +145,7 @@ from .http_bounds import (
     stream_json_async,
 )
 from .security import (
+    looks_like_local_host,
     parse_allowed_hosts,
     resolve_service_target_async,
     safe_error_message,
@@ -279,6 +278,7 @@ from .interaction_personalization import (
     personalize_recommendations,
 )
 from .discovery_slate import (
+    MAX_DISPLACEMENT as DISCOVERY_SLATE_MAX_DISPLACEMENT,
     diversify_discovery_slate,
     empty_diagnostics as empty_discovery_slate_diagnostics,
 )
@@ -329,16 +329,14 @@ from .identity import (
     AsymmetricIdentityLookup,
     ReadIdentityIndex,
     WorkIdentityIndex,
-    _is_unknown_author_row,
     _isbn_match_keys,
-    _split_title_match_keys,
     book_author_identity_key,
     book_identity,
     book_openlibrary_work_id,
-    book_row_author_identity_keys,
     book_row_exact_and_prefix_match_keys,
     candidate_quality_identity_projection,
     derive_series_label,
+    match_candidates_by_read_id,
     read_metadata_identity_hash,
 )
 from .isbn import canonical_isbn, isbn_parts, looks_like_isbn_query
@@ -853,6 +851,23 @@ async def _verify_account_confirmation(
 def _require_enrollment_verification(account):
     if not identity_store.is_enrollment_verified(account.get("enrollment_verified_at")):
         raise HTTPException(401, "Confirm with single sign-on before adding a local password")
+
+
+async def _verify_admin_step_up(
+    admin: dict,
+    current_password: str,
+    request: Request,
+) -> None:
+    if current_password:
+        await _verify_account_confirmation(admin, current_password, request)
+        await asyncio.to_thread(
+            identity_store.mark_session_enrollment_verified,
+            request.headers.get("x-bookward-session"),
+        )
+        return
+    if _has_recent_authentication(admin):
+        return
+    raise HTTPException(401, "Confirm your identity to sign out user sessions")
 
 
 def _mark_private_no_store(response: Response) -> None:
@@ -3231,6 +3246,83 @@ def admin_unlock_account(account_id: str, request: Request):
         raise HTTPException(404, str(exc)) from exc
 
 
+@app.get("/admin/accounts/{account_id}/sessions")
+def admin_list_account_sessions(account_id: str, request: Request):
+    admin = _require_admin(request)
+    target = identity_store.account_by_id(account_id)
+    if not target:
+        raise HTTPException(404, "Account not found")
+    current_token_hash = (
+        _session_token_hash(admin, request) if admin["id"] == account_id else None
+    )
+    return {
+        "account_id": account_id,
+        "sessions": identity_store.list_account_sessions(
+            account_id, current_token_hash=current_token_hash
+        ),
+    }
+
+
+@app.post("/admin/accounts/{account_id}/sessions/revoke-all")
+async def admin_revoke_all_sessions(
+    account_id: str,
+    request: Request,
+    payload: SessionReauthIn | None = Body(default=None),
+):
+    admin = _require_admin(request)
+    if admin["id"] == account_id:
+        raise HTTPException(400, "Use Account settings to manage your own sessions")
+    target = await asyncio.to_thread(identity_store.account_by_id, account_id)
+    if not target:
+        raise HTTPException(404, "Account not found")
+    current_password = payload.current_password if payload is not None else ""
+    await _verify_admin_step_up(admin, current_password, request)
+    try:
+        return await asyncio.to_thread(
+            identity_store.admin_revoke_all_account_sessions,
+            account_id,
+            actor_account_id=admin["id"],
+            actor_username=admin["username"],
+        )
+    except PermissionError as exc:
+        raise HTTPException(401, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.delete("/admin/accounts/{account_id}/sessions/{session_id}")
+async def admin_revoke_session(
+    account_id: str,
+    session_id: str,
+    request: Request,
+    payload: SessionReauthIn | None = Body(default=None),
+):
+    admin = _require_admin(request)
+    if admin["id"] == account_id:
+        raise HTTPException(400, "Use Account settings to manage your own sessions")
+    target = await asyncio.to_thread(identity_store.account_by_id, account_id)
+    if not target:
+        raise HTTPException(404, "Account not found")
+    current_password = payload.current_password if payload is not None else ""
+    await _verify_admin_step_up(admin, current_password, request)
+    try:
+        return await asyncio.to_thread(
+            identity_store.admin_revoke_account_session,
+            account_id,
+            session_id,
+            actor_account_id=admin["id"],
+            actor_username=admin["username"],
+        )
+    except PermissionError as exc:
+        raise HTTPException(401, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @app.put("/admin/accounts/{account_id}/status")
 def admin_set_account_status(account_id: str, payload: dict, request: Request):
     admin = _require_admin(request)
@@ -3844,11 +3936,27 @@ def _validate_quarter_star_rating(
     return int(canonical) if canonical.is_integer() else canonical
 
 
+MAX_READ_REVIEW_LENGTH = 10_000
+READ_REVIEW_MAX_LENGTH_ERROR = "Personal review must be 10,000 characters or fewer"
+
+
+def _validate_read_review(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Personal review must be a string or null")
+    cleaned = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(cleaned) > MAX_READ_REVIEW_LENGTH:
+        raise HTTPException(400, READ_REVIEW_MAX_LENGTH_ERROR)
+    return cleaned
+
+
 class MarkReadIn(BaseModel):
     rating: int | float | None = None
     historical: bool = False
     read_at: str | None = Field(default=None, max_length=64)
     timezone: str | None = Field(default=None, max_length=64)
+    review: str | None = None
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     session_id: str | None = Field(
         default=None,
@@ -3867,11 +3975,17 @@ class MarkReadIn(BaseModel):
     def validate_quarter_star_rating(cls, value: Any) -> int | float | None:
         return _validate_quarter_star_rating(value, blank_http_400=True)
 
+    @field_validator("review", mode="before")
+    @classmethod
+    def validate_review(cls, value: Any) -> str | None:
+        return _validate_read_review(value)
+
 
 class ReadingHistoryRatingIn(BaseModel):
     rating: int | float | None = None
     read_at: str | None = Field(default=None, max_length=64)
     timezone: str | None = Field(default=None, max_length=64)
+    review: str | None = None
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -3892,10 +4006,15 @@ class ReadingHistoryRatingIn(BaseModel):
             return value
         raise ValueError("Completion date must be a string (YYYY, YYYY-MM, or YYYY-MM-DD) or null")
 
+    @field_validator("review", mode="before")
+    @classmethod
+    def validate_review(cls, value: Any) -> str | None:
+        return _validate_read_review(value)
+
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadingHistoryRatingIn":
-        if not ({"rating", "read_at"} & self.model_fields_set):
-            raise ValueError("Provide rating or read_at to update")
+        if not ({"rating", "read_at", "review"} & self.model_fields_set):
+            raise ValueError("Provide rating, read_at, or review to update")
         return self
 
 
@@ -4013,7 +4132,7 @@ def _validate_embedding_service_url(url: str) -> str:
             host
             and host != "metadata.google.internal"
             and host not in allowed
-            and looks_like_local_embedding_host(host)
+            and looks_like_local_host(host)
             and "AFTERWORD_EMBEDDING_ALLOWED_HOSTS" not in msg
         ):
             raise ValueError(
@@ -4413,6 +4532,7 @@ def _load_candidate_provenance_series_tags(
             prov_rows = fetch(
                 "SELECT entity_id,source_payload FROM metadata_field_provenance "
                 f"WHERE entity_type='candidate' AND field='genres' AND entity_id IN ({placeholders}) "
+                "AND instr(source_payload, '\"series_tags\"') > 0 "
                 "ORDER BY id",
                 batch,
             )
@@ -4971,7 +5091,11 @@ def _replay_owned_seed_rerank(
             )
             if verified_src is None:
                 return None, None
-            return verified_src, load_decision_evidence(con, source_run_id)
+            return verified_src, load_decision_evidence(
+                con,
+                source_run_id,
+                include_vectors=False,
+            )
 
         if connection is not None:
             source_state, evidence = _load_from_con(connection)
@@ -5219,16 +5343,16 @@ def _connection_database_path(connection) -> Path | None:
         rows = connection.execute("PRAGMA database_list").fetchall()
     except Exception:
         return None
-    for row in rows:
+    for db_row in rows:
         name = (
-            row["name"]
-            if isinstance(row, Mapping) or hasattr(row, "keys")
-            else row[1]
+            db_row["name"]
+            if isinstance(db_row, Mapping) or hasattr(db_row, "keys")
+            else db_row[1]
         )
         file_path = (
-            row["file"]
-            if isinstance(row, Mapping) or hasattr(row, "keys")
-            else row[2]
+            db_row["file"]
+            if isinstance(db_row, Mapping) or hasattr(db_row, "keys")
+            else db_row[2]
         )
         if name == "main" and file_path:
             return Path(str(file_path))
@@ -6068,21 +6192,49 @@ def _complete_tracked_recommendations(
                     "digest_review" if recommended else "no_recommended_candidates"
                 )
             elif recommended:
-                _hydrate_recommendation_series_labels(
-                    recommended, connection=connection
-                )
-                if base_pool is not None:
-                    series_by_id = {
-                        int(item["id"]): item.get("series_label")
-                        for item in recommended
-                        if item.get("id") is not None
-                    }
-                    for base_item in base_pool:
-                        cid = base_item.get("id")
-                        if cid is not None and int(cid) in series_by_id:
-                            base_item["series_label"] = series_by_id[int(cid)]
+                if recommended_limit is not None and status is None and offset == 0:
+                    active_slate_size: int | None = min(
+                        len(recommended), max(0, int(recommended_limit))
+                    )
+                elif limit is None:
+                    active_slate_size = None
+                else:
+                    start = max(0, int(offset))
+                    page_limit = max(0, int(limit))
+                    if page_limit == 0 or start >= len(recommended):
+                        active_slate_size = 0
+                    else:
+                        active_slate_size = min(len(recommended), start + page_limit)
+                if active_slate_size is None:
+                    hydrate_window = recommended
+                elif active_slate_size == 0:
+                    hydrate_window = []
+                else:
+                    hydrate_window = recommended[
+                        : min(
+                            len(recommended),
+                            active_slate_size + DISCOVERY_SLATE_MAX_DISPLACEMENT,
+                        )
+                    ]
+                if hydrate_window:
+                    _hydrate_recommendation_series_labels(
+                        hydrate_window, connection=connection
+                    )
+                    if base_pool is not None:
+                        series_by_id = {
+                            int(item["id"]): item.get("series_label")
+                            for item in hydrate_window
+                            if item.get("id") is not None
+                        }
+                        for base_item in base_pool:
+                            cid = base_item.get("id")
+                            if cid is not None and int(cid) in series_by_id:
+                                base_item["series_label"] = series_by_id[int(cid)]
                 diversified, discovery_metadata = diversify_discovery_slate(
-                    recommended, cached_vectors, search=search
+                    recommended,
+                    cached_vectors,
+                    slate_size=active_slate_size,
+                    search=search,
                 )
                 # Sample the discovery pool before pagination so shortlist/imported
                 # candidates never inflate tail_size and paginated discovery slices
@@ -6748,7 +6900,10 @@ def _overview_decision_archive_in_snapshot(
             item.pop("active_decision_at", None)
             item.pop("active_decision_id", None)
             page_rows.append(item)
-        for item in _enrich_decision_archive_rows(page_rows, connection=connection):
+        for item in _attach_enabled_candidate_cover_urls(
+            _enrich_decision_archive_rows(page_rows, connection=connection),
+            connection=connection,
+        ):
             decisions.append(_format_recommendation_item(item))
 
     decision_genres = sorted(
@@ -6767,9 +6922,9 @@ def _overview_job_state(connection) -> tuple[dict[str, bool], dict[str, object]]
     scoring_active = False
     job_ids: list[str] = []
     entries: list[dict[str, str]] = []
-    for row in rows:
-        job_id = str(row["id"] or "").strip()
-        kind = str(row["kind"] or "")
+    for job_row in rows:
+        job_id = str(job_row["id"] or "").strip()
+        kind = str(job_row["kind"] or "")
         if job_id:
             job_ids.append(job_id)
             entries.append({"id": job_id, "kind": kind})
@@ -7191,104 +7346,6 @@ def _load_read_metadata_work_id_rows(
         return []
 
 
-def _match_candidates_by_read_id(
-    projected_reads: Sequence[dict[str, Any]],
-    candidates: Sequence[dict[str, Any]],
-) -> dict[int, list[dict[str, Any]]]:
-    if not projected_reads or not candidates:
-        return {}
-    slice_index = ReadIdentityIndex.from_reads(projected_reads)
-    indexed_candidates: list[
-        tuple[int, dict[str, Any], set[tuple[str, ...]], set[tuple[str, ...]]]
-    ] = []
-    for order_idx, candidate in enumerate(candidates):
-        cand_exact, cand_prefix = book_row_exact_and_prefix_match_keys(candidate)
-        if slice_index.matches(candidate, candidate_keys=(cand_exact, cand_prefix)):
-            indexed_candidates.append((order_idx, candidate, cand_exact, cand_prefix))
-    if not indexed_candidates:
-        return {}
-
-    by_exact_match_key: dict[tuple[str, ...], list[tuple[int, dict[str, Any]]]] = (
-        defaultdict(list)
-    )
-    by_any_match_key: dict[tuple[str, ...], list[tuple[int, dict[str, Any]]]] = (
-        defaultdict(list)
-    )
-    unknown_cand_by_exact_title: dict[str, list[tuple[int, dict[str, Any]]]] = (
-        defaultdict(list)
-    )
-    unknown_cand_by_any_title: dict[str, list[tuple[int, dict[str, Any]]]] = (
-        defaultdict(list)
-    )
-    known_cand_by_exact_title: dict[str, list[tuple[int, dict[str, Any]]]] = (
-        defaultdict(list)
-    )
-    known_cand_by_any_title: dict[str, list[tuple[int, dict[str, Any]]]] = (
-        defaultdict(list)
-    )
-
-    for order_idx, candidate, cand_exact, cand_prefix in indexed_candidates:
-        entry = (order_idx, candidate)
-        for key in cand_exact:
-            by_exact_match_key[key].append(entry)
-            by_any_match_key[key].append(entry)
-        for key in cand_prefix:
-            by_any_match_key[key].append(entry)
-
-        cand_exact_titles, cand_prefix_titles = _split_title_match_keys(
-            candidate.get("title")
-        )
-        if _is_unknown_author_row(candidate):
-            for title_key in cand_exact_titles:
-                unknown_cand_by_exact_title[title_key].append(entry)
-                unknown_cand_by_any_title[title_key].append(entry)
-            for title_key in cand_prefix_titles:
-                unknown_cand_by_any_title[title_key].append(entry)
-        elif book_row_author_identity_keys(candidate):
-            for title_key in cand_exact_titles:
-                known_cand_by_exact_title[title_key].append(entry)
-                known_cand_by_any_title[title_key].append(entry)
-            for title_key in cand_prefix_titles:
-                known_cand_by_any_title[title_key].append(entry)
-
-    matches_by_read_id: dict[int, list[dict[str, Any]]] = {}
-    for read in projected_reads:
-        matched_by_order: dict[int, dict[str, Any]] = {}
-        read_exact, read_prefix = book_row_exact_and_prefix_match_keys(read)
-        for key in read_exact:
-            for order_idx, candidate in by_any_match_key.get(key, ()):
-                matched_by_order[order_idx] = candidate
-        for key in read_prefix:
-            for order_idx, candidate in by_exact_match_key.get(key, ()):
-                matched_by_order[order_idx] = candidate
-
-        read_exact_titles, read_prefix_titles = _split_title_match_keys(
-            read.get("title")
-        )
-        for title_key in read_exact_titles:
-            for order_idx, candidate in unknown_cand_by_any_title.get(title_key, ()):
-                matched_by_order[order_idx] = candidate
-        for title_key in read_prefix_titles:
-            for order_idx, candidate in unknown_cand_by_exact_title.get(title_key, ()):
-                matched_by_order[order_idx] = candidate
-
-        if _is_unknown_author_row(read):
-            for title_key in read_exact_titles:
-                for order_idx, candidate in known_cand_by_any_title.get(title_key, ()):
-                    matched_by_order[order_idx] = candidate
-            for title_key in read_prefix_titles:
-                for order_idx, candidate in known_cand_by_exact_title.get(
-                    title_key, ()
-                ):
-                    matched_by_order[order_idx] = candidate
-
-        if matched_by_order:
-            matches_by_read_id[int(read["id"])] = [
-                matched_by_order[idx] for idx in sorted(matched_by_order)
-            ]
-    return matches_by_read_id
-
-
 def _non_quarantine_quality_identity_projection(connection) -> str:
     return candidate_quality_identity_projection(
         connection, exclude_quarantined=True
@@ -7329,7 +7386,7 @@ def reading_history():
             dict(item)
             for item in connection.execute(
                 "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
-                "openlibrary_work_id,additional_authors FROM reads "
+                "openlibrary_work_id,additional_authors,review FROM reads "
                 f"ORDER BY {READS_RECENT_ORDER_SQL}"
             ).fetchall()
         ]
@@ -7354,7 +7411,7 @@ def reading_history():
             if projected_reads
             else []
         )
-        matches_by_read_id = _match_candidates_by_read_id(
+        matches_by_read_id = match_candidates_by_read_id(
             projected_reads, served_candidates
         )
         historical_triage_read_ids: set[int] = set()
@@ -7440,6 +7497,7 @@ def reading_history():
                     "read_at": raw["read_at"],
                     "source": raw["source"],
                     "created_at": raw["created_at"],
+                    "review": str(raw.get("review") or ""),
                     "rank_score": best_score,
                     "algorithm_score": None,
                     "algorithm_explanation": [],
@@ -7451,11 +7509,13 @@ def reading_history():
 
 @app.put("/api/reading-history/{read_id}")
 def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn):
-    """Set, change, or clear rating and/or completion date on an existing read entry."""
+    """Set, change, or clear rating, completion date, and/or personal review on an existing read entry."""
     if read_id <= 0:
         raise HTTPException(404, "Read entry not found")
     rating_updated = "rating" in payload.model_fields_set
     read_at_updated = "read_at" in payload.model_fields_set
+    review_updated = "review" in payload.model_fields_set
+    affects_scoring = rating_updated or read_at_updated
     normalized_read_at = (
         _normalize_read_at_input(payload.read_at, payload.timezone)
         if read_at_updated
@@ -7470,14 +7530,15 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             raise HTTPException(404, "Read entry not found")
         new_rating = payload.rating if rating_updated else existing["rating"]
         new_read_at = normalized_read_at if read_at_updated else existing["read_at"]
+        new_review = (payload.review or "") if review_updated else str(existing["review"] or "")
         new_source = str(existing["source"] or "manual")
         if new_source == "demo":
             new_source = "manual_history"
         elif read_at_updated and new_read_at is None and new_source == "manual":
             new_source = "manual_history"
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, source=? WHERE id=?",
-            (new_rating, new_read_at, new_source, read_id),
+            "UPDATE reads SET rating=?, read_at=?, source=?, review=? WHERE id=?",
+            (new_rating, new_read_at, new_source, new_review, read_id),
         )
         updated = dict(
             con.execute(
@@ -7485,18 +7546,22 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 (read_id,),
             ).fetchone()
         )
-        try:
-            reconcile_read_outcomes_in_connection(
-                con,
-                updated,
-                read_at_updated=read_at_updated,
-                rating_updated=rating_updated,
-                read_timezone=validated_iana_timezone(payload.timezone),
-            )
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-    clear_llm_rerank_cache(current_profile_id() or "legacy")
-    job_id = enqueue_followup_job("score")
+        if affects_scoring:
+            try:
+                reconcile_read_outcomes_in_connection(
+                    con,
+                    updated,
+                    read_at_updated=read_at_updated,
+                    rating_updated=rating_updated,
+                    read_timezone=validated_iana_timezone(payload.timezone),
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+    if affects_scoring:
+        clear_llm_rerank_cache(current_profile_id() or "legacy")
+        job_id = enqueue_followup_job("score")
+    else:
+        job_id = None
     raw_rating = updated.get("rating")
     normalized_rating = (
         int(raw_rating)
@@ -7513,6 +7578,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         "read_at": updated.get("read_at"),
         "source": updated.get("source") or "",
         "created_at": updated.get("created_at"),
+        "review": str(updated.get("review") or ""),
         "job_id": job_id,
     }
 
@@ -9171,7 +9237,7 @@ def _prepare_reading_history_scoring_context(
         enriched["_verified_confidence"] = confidence
         verified_candidates.append(enriched)
 
-    matches_by_read_id = _match_candidates_by_read_id(
+    matches_by_read_id = match_candidates_by_read_id(
         projected_items, verified_candidates
     )
     virtual_candidates = []
@@ -10057,33 +10123,43 @@ def _format_recommendation_urls(items):
 
 
 def _hydrate_recommendation_series_labels(items, connection=None):
-    raw_genres_by_index: list[list[Any]] = []
+    pending: list[tuple[dict[str, Any], list[Any]]] = []
     missing_ids: list[int] = []
     for item in items:
         popped_raw = item.pop("_raw_genres", None)
-        raw_genres_by_index.append(
+        needs_series = "series_label" not in item or item["series_label"] == ""
+        if not needs_series:
+            continue
+        raw_genres = (
             popped_raw
             if isinstance(popped_raw, list)
             else _parse_json_list(item.get("genres"))
         )
-        needs_series = "series_label" not in item or item["series_label"] == ""
-        if needs_series and item.get("id") is not None:
+        pending.append((item, raw_genres))
+        if item.get("id") is not None:
             missing_ids.append(int(item["id"]))
+    if not pending:
+        return items
     provenance_series_map = (
         _load_candidate_provenance_series_tags(missing_ids, connection)
         if missing_ids
         else {}
     )
-    for item, raw_genres in zip(items, raw_genres_by_index, strict=True):
-        if "series_label" not in item or item["series_label"] == "":
-            prov_tags = (
-                provenance_series_map.get(int(item["id"]), [])
-                if item.get("id") is not None
-                else []
-            )
-            item["series_label"] = derive_series_label(
-                item.get("title"), [*raw_genres, *prov_tags]
-            )
+    for item, raw_genres in pending:
+        prov_tags = (
+            provenance_series_map.get(int(item["id"]), [])
+            if item.get("id") is not None
+            else []
+        )
+        if prov_tags or any(
+            isinstance(entry, dict)
+            or (isinstance(entry, str) and "series" in entry.lower())
+            for entry in raw_genres
+        ):
+            raw_subjects: list[Any] | None = [*raw_genres, *prov_tags]
+        else:
+            raw_subjects = None
+        item["series_label"] = derive_series_label(item.get("title"), raw_subjects)
     return items
 
 
@@ -10255,6 +10331,8 @@ def _mark_candidate_read_in_connection(
     read_at: str | None = None,
     rating_provided: bool = False,
     read_at_provided: bool = False,
+    review: str | None = None,
+    review_provided: bool = False,
     strip_unverified_read_isbn: str = "",
 ):
     demo_existing = con.execute(
@@ -10299,9 +10377,9 @@ def _mark_candidate_read_in_connection(
         )
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
-            "openlibrary_work_id,openlibrary_lookup_attempted_at) "
+            "openlibrary_work_id,openlibrary_lookup_attempted_at,review) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -10311,6 +10389,7 @@ def _mark_candidate_read_in_connection(
                 target_source,
                 openlibrary_work_id,
                 openlibrary_work_id,
+                review or "",
             ),
         )
         read_row_id = int(cursor.lastrowid)
@@ -10340,18 +10419,24 @@ def _mark_candidate_read_in_connection(
         if read_at_provided and target_read_at is None and target_source == "manual":
             target_source = "manual_history"
         target_isbn = existing["isbn"] or (isbn13 or None)
+        target_review = (
+            (review or "")
+            if review_provided
+            else str(existing.get("review") or "")
+        )
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=? WHERE id=?",
+            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=? WHERE id=?",
             (
                 target_rating,
                 target_read_at,
                 target_isbn,
                 target_source,
+                target_review,
                 read_row_id,
             ),
         )
     read = con.execute(
-        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at "
+        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review "
         "FROM reads WHERE id=?",
         (read_row_id,),
     ).fetchone()
@@ -10363,7 +10448,7 @@ def _mark_candidate_read_in_connection(
             (openlibrary_work_id, read["id"]),
         )
         read = con.execute(
-            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at "
+            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review "
             "FROM reads WHERE id=?",
             (read["id"],),
         ).fetchone()
@@ -11178,6 +11263,8 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             read_at=normalized_read_at,
             rating_provided="rating" in payload.model_fields_set,
             read_at_provided="read_at" in payload.model_fields_set,
+            review=payload.review,
+            review_provided="review" in payload.model_fields_set,
             strip_unverified_read_isbn=(
                 unverified_quality_isbn13
                 if unverified_quality_isbn13 and not prior_read_had_quality_isbn
@@ -11237,6 +11324,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "read_at": read["read_at"],
         "source": read["source"],
         "created_at": read["created_at"],
+        "review": str(read["review"] or ""),
         "job_id": job_id,
         "read_work_identities_job_id": read_work_identities_job_id,
         "read_metadata_job_id": read_metadata_job_id,
@@ -12980,8 +13068,9 @@ def bulk_toggle_sources(payload: SourceBulkToggleIn):
                 for sid in changed_ids:
                     recompute_candidate_sources(con, source_id=sid)
                     demoted_candidates += demote_orphaned_recommended_candidates(
-                        con, source_id=sid
+                        con, source_id=sid, reconcile_hidden=False
                     )
+                reconcile_hidden_candidates(con)
             else:
                 for source in changed_sources:
                     sid = int(source["id"])

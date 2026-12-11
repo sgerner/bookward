@@ -4381,18 +4381,27 @@ def test_tracked_recommendations_defers_provenance_hydration_until_after_paginat
     assert unhydrated[1]["genres"] == ["Fantasy", "Dark Academia"]
     assert unhydrated[1]["_raw_genres"] == ["Fantasy", "series:alex_stern", "Dark Academia"]
 
-    # First Discover page hydrates the recommended pool once before v4 series-cap
-    # diversification (never re-querying post-slice) and captures series_label
+    # First Discover page hydrates only the active slate window
+    # (limit + MAX_DISPLACEMENT) before v4 series-cap diversification
+    # (never re-querying post-slice) and captures those series_label values
     # in decision evidence for deterministic v4 replay.
     served, run_id = main_module.tracked_recommendations(
         status="recommended", limit=8, offset=0
     )
     assert len(served) == 8
-    expected_recommended_ids = sorted(
-        [obelisk_id, hell_bent_id, expanse_id, piranesi_id, *tail_ids]
+    ordered_recommended_ids = [
+        obelisk_id,
+        hell_bent_id,
+        expanse_id,
+        piranesi_id,
+        *tail_ids,
+    ]
+    expected_recommended_ids = sorted(ordered_recommended_ids)
+    expected_first_window_ids = sorted(
+        ordered_recommended_ids[: 8 + main_module.DISCOVERY_SLATE_MAX_DISPLACEMENT]
     )
-    assert provenance_batches == [expected_recommended_ids]
-    assert len(derive_calls) == len(expected_recommended_ids)
+    assert provenance_batches == [expected_first_window_ids]
+    assert len(derive_calls) == len(expected_first_window_ids)
     assert served[0]["series_label"] == "The Broken Earth"
     assert served[1]["series_label"] == "Alex Stern"
     assert served[1]["genres"] == ["Fantasy", "Dark Academia"]
@@ -4406,7 +4415,13 @@ def test_tracked_recommendations_defers_provenance_hydration_until_after_paginat
     assert evidence is not None and evidence["capture_status"] == "complete"
     assert len(evidence["decision"]["pools"]["base"]) == 200
     assert all("_raw_genres" not in item for item in evidence["decision"]["pools"]["base"])
-    assert all("series_label" in item for item in evidence["decision"]["pools"]["base"])
+    assert evidence["decision"]["policy"]["discovery_slate"]["slate_size"] == 8
+    hydrated_base_ids = sorted(
+        item["id"]
+        for item in evidence["decision"]["pools"]["base"]
+        if "series_label" in item
+    )
+    assert hydrated_base_ids == expected_first_window_ids
     assert evidence["decision"]["pools"]["base"][0]["series_label"] == "The Broken Earth"
     assert all("_raw_genres" not in item for item in evidence["decision"]["pools"]["final"])
     for exposure in evidence["served_exposures"]:
@@ -4414,8 +4429,8 @@ def test_tracked_recommendations_defers_provenance_hydration_until_after_paginat
         assert "_raw_genres" not in snap
         assert "series_label" in snap
 
-    # Discover scroll page (offset=24, limit=8) hydrates recommended once before
-    # v4 diversification and never re-queries post-slice
+    # Discover scroll page (offset=24, limit=8) hydrates only offset + limit + MAX_DISPLACEMENT
+    # before v4 diversification and never re-queries post-slice
     provenance_batches.clear()
     derive_calls.clear()
     paged_slice, paged_run_id, paged_has_more = main_module.tracked_recommendations_page(
@@ -4424,25 +4439,51 @@ def test_tracked_recommendations_defers_provenance_hydration_until_after_paginat
     assert len(paged_slice) == 8
     assert paged_run_id
     assert paged_has_more is True
-    assert provenance_batches == [expected_recommended_ids]
-    assert len(derive_calls) == len(expected_recommended_ids)
+    expected_scroll_window_ids = sorted(
+        ordered_recommended_ids[: 24 + 8 + main_module.DISCOVERY_SLATE_MAX_DISPLACEMENT]
+    )
+    assert provenance_batches == [expected_scroll_window_ids]
+    assert len(derive_calls) == len(expected_scroll_window_ids)
     assert all("_raw_genres" not in item for item in paged_slice)
 
-    # Overview payload (view=None) hydrates recommended before v4 diversification
-    # and still defers saved (non-recommended) cards until after pagination
+    # Unbounded limit=None covers the full recommended pool; limit=0 skips hydration cleanly
+    provenance_batches.clear()
+    derive_calls.clear()
+    unbounded_slice, _ = main_module.tracked_recommendations(
+        status="recommended", limit=None, offset=0, track_impressions=False
+    )
+    assert len(unbounded_slice) == len(expected_recommended_ids)
+    assert provenance_batches == [expected_recommended_ids]
+    assert len(derive_calls) == len(expected_recommended_ids)
+
+    provenance_batches.clear()
+    derive_calls.clear()
+    empty_slice, empty_run_id = main_module.tracked_recommendations(
+        status="recommended", limit=0, offset=0, track_impressions=False
+    )
+    assert empty_slice == []
+    assert empty_run_id == ""
+    assert provenance_batches == []
+    assert derive_calls == []
+
+    # Overview payload (view=None) hydrates only recommendation_limit + MAX_DISPLACEMENT
+    # before v4 diversification and still defers saved (non-recommended) cards until after pagination
     provenance_batches.clear()
     provenance_connections.clear()
     derive_calls.clear()
     overview = main_module.overview_payload(recommendation_limit=4, decision_limit=1)
     assert len(overview["recommendations"]) == 6  # 4 recommended + 2 saved
     assert len(overview["decisions"]) == 1
+    expected_overview_window_ids = sorted(
+        ordered_recommended_ids[: 4 + main_module.DISCOVERY_SLATE_MAX_DISPLACEMENT]
+    )
     assert provenance_batches == [
-        expected_recommended_ids,
+        expected_overview_window_ids,
         sorted([saved_first_id, saved_second_id]),
     ]
     assert provenance_connections[0] is not None
     assert provenance_connections[1] is not None
-    assert len(derive_calls) == len(expected_recommended_ids) + 3  # 200 recommended + 2 saved + 1 decision card
+    assert len(derive_calls) == len(expected_overview_window_ids) + 3  # 10 recommended + 2 saved + 1 decision card
     assert all("_raw_genres" not in item for item in overview["recommendations"])
     assert all("_raw_genres" not in item for item in overview["decisions"])
 
@@ -4452,8 +4493,8 @@ def test_tracked_recommendations_defers_provenance_hydration_until_after_paginat
         view="discover", recommendation_limit=4
     )
     assert len(discover_overview["recommendations"]) == 4
-    assert provenance_batches == [expected_recommended_ids]
-    assert len(derive_calls) == len(expected_recommended_ids)
+    assert provenance_batches == [expected_overview_window_ids]
+    assert len(derive_calls) == len(expected_overview_window_ids)
     assert all("_raw_genres" not in item for item in discover_overview["recommendations"])
 
     # Genre filter narrows the pool before v4 pre-diversification hydration so only
@@ -4764,6 +4805,110 @@ def test_tracked_recommendations_provenance_hydration_reuses_connection_forwards
     assert len(seen_prov_calls) == 1
     assert seen_prov_calls[0][0] == sorted([inserted_ids[0], inserted_ids[1], inserted_ids[3]])
     assert all("_raw_genres" not in item for item in pre_fb_search)
+
+
+def test_provenance_series_tags_handles_malformed_json_and_skips_redundant_hydration(
+    database, monkeypatch
+):
+    import afterword_engine.main as main_module
+
+    with transaction() as con:
+        con.execute("DELETE FROM metadata_field_provenance")
+        # 1. Valid payload without series_tags (filtered out by SQL instr)
+        con.execute(
+            """INSERT INTO metadata_field_provenance(
+                entity_type,entity_id,field,provider,source_payload
+            ) VALUES('candidate',101,'genres','openlibrary',?)""",
+            (json.dumps({"payload": {"subjects": ["Fantasy"]}}),),
+        )
+        # 2. Malformed JSON containing "series_tags" (passes SQL instr, safely skipped in Python)
+        con.execute(
+            """INSERT INTO metadata_field_provenance(
+                entity_type,entity_id,field,provider,source_payload
+            ) VALUES('candidate',102,'genres','openlibrary',?)""",
+            ('{"payload": {"series_tags": ["series:Broken"',),
+        )
+        # 3. Malformed JSON without "series_tags" (filtered out in SQL)
+        con.execute(
+            """INSERT INTO metadata_field_provenance(
+                entity_type,entity_id,field,provider,source_payload
+            ) VALUES('candidate',103,'genres','openlibrary',?)""",
+            ("{not valid json",),
+        )
+        # 4. Valid payload with series_tags alongside a malformed row for the same candidate
+        con.execute(
+            """INSERT INTO metadata_field_provenance(
+                entity_type,entity_id,field,provider,source_payload
+            ) VALUES('candidate',104,'genres','openlibrary',?)""",
+            ('{"payload": {"series_tags": [truncated',),
+        )
+        con.execute(
+            """INSERT INTO metadata_field_provenance(
+                entity_type,entity_id,field,provider,source_payload
+            ) VALUES('candidate',104,'genres','google_books',?)""",
+            (json.dumps({"payload": {"series_tags": ["series:Wayfarers"]}}),),
+        )
+
+    with main_module.connect() as con:
+        loaded = main_module._load_candidate_provenance_series_tags(
+            [101, 102, 103, 104], connection=con
+        )
+    assert loaded == {104: ["series:Wayfarers"]}
+
+    # Already-hydrated items pop _raw_genres without parsing genres JSON or calling derive_series_label
+    parse_calls: list[object] = []
+    derive_args: list[tuple[object, object]] = []
+    real_parse = main_module._parse_json_list
+    real_derive = main_module.derive_series_label
+
+    def spy_parse(raw):
+        parse_calls.append(raw)
+        return real_parse(raw)
+
+    def spy_derive(title, raw_subjects=None):
+        derive_args.append((title, raw_subjects))
+        return real_derive(title, raw_subjects)
+
+    monkeypatch.setattr(main_module, "_parse_json_list", spy_parse)
+    monkeypatch.setattr(main_module, "derive_series_label", spy_derive)
+
+    already_hydrated = [
+        {
+            "id": 101,
+            "title": "Standalone",
+            "genres": '["Fantasy"]',
+            "_raw_genres": ["Fantasy"],
+            "series_label": None,
+        },
+        {
+            "id": 104,
+            "title": "The Long Way to a Small, Angry Planet",
+            "genres": '["Science Fiction"]',
+            "_raw_genres": ["Science Fiction"],
+            "series_label": "Wayfarers",
+        },
+    ]
+    main_module._hydrate_recommendation_series_labels(already_hydrated)
+    assert all("_raw_genres" not in item for item in already_hydrated)
+    assert parse_calls == []
+    assert derive_args == []
+
+    # Pending items pass None for raw_subjects when prov_tags is empty and genres have no "series"/dict
+    pending_items = [
+        {"id": 101, "title": "Piranesi", "genres": '["Fantasy", "Mystery"]'},
+        {"id": 102, "title": "Hell Bent", "genres": '["Fantasy", "series:alex_stern"]'},
+        {"id": 103, "title": "Dict Genre", "genres": [{"name": "series:dict_saga"}]},
+        {"id": 104, "title": "A Closed and Common Orbit", "genres": '["Science Fiction"]'},
+    ]
+    main_module._hydrate_recommendation_series_labels(pending_items)
+    assert derive_args[0] == ("Piranesi", None)
+    assert derive_args[1] == ("Hell Bent", ["Fantasy", "series:alex_stern"])
+    assert derive_args[2] == ("Dict Genre", [{"name": "series:dict_saga"}])
+    assert derive_args[3] == ("A Closed and Common Orbit", ["Science Fiction", "series:Wayfarers"])
+    assert pending_items[0]["series_label"] is None
+    assert pending_items[1]["series_label"] == "Alex Stern"
+    assert pending_items[2]["series_label"] == "Dict Saga"
+    assert pending_items[3]["series_label"] == "Wayfarers"
 
 @respx.mock
 def test_book_metadata_lookup_supplies_summary_and_year():

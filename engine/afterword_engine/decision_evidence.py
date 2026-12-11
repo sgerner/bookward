@@ -29,7 +29,6 @@ from .embeddings import content_hash
 from .evidence_archive import (
     EvidenceLimitError as _EvidenceLimitError,
     MAX_FIELD_BYTES,
-    MAX_JSON_DEPTH,
     MAX_VECTOR_DIMENSIONS,
     RawJsonState as _RawJsonState,
     SUPPORTED_ARCHIVE_SCHEMA_VERSIONS as SUPPORTED_EVIDENCE_SCHEMA_VERSIONS,
@@ -2308,26 +2307,32 @@ def persist_run_evidence(
         owner_column="run_id",
         collision_label="Recommendation",
     )
-    for identity in identities:
-        candidate_id = int(identity.get("candidate_id") or 0)
-        if candidate_id <= 0:
-            continue
-        connection.execute(
-            "INSERT OR IGNORE INTO recommendation_run_evidence_candidates(" 
+    candidate_link_rows = [
+        (run_id, candidate_id, str(identity.get("identity_hash") or ""))
+        for identity in identities
+        if (candidate_id := int(identity.get("candidate_id") or 0)) > 0
+    ]
+    if candidate_link_rows:
+        connection.executemany(
+            "INSERT OR IGNORE INTO recommendation_run_evidence_candidates("
             "run_id,candidate_id,identity_hash) VALUES(?,?,?)",
-            (run_id, candidate_id, str(identity.get("identity_hash") or "")),
+            candidate_link_rows,
         )
-    for batch_id in sorted(score_batch_ids):
-        connection.execute(
+    if score_batch_ids:
+        connection.executemany(
             "INSERT INTO recommendation_run_evidence_scoring_batches(run_id,score_batch_id) "
             "VALUES(?,?)",
-            (run_id, batch_id),
+            [(run_id, batch_id) for batch_id in sorted(score_batch_ids)],
         )
     return "complete"
 
 
-def load_decision_evidence(connection, run_id: str) -> dict[str, Any] | None:
-    """Load and verify a replay artifact, including its actual vector bytes."""
+def load_decision_evidence(
+    connection,
+    run_id: str,
+    include_vectors: bool = True,
+) -> dict[str, Any] | None:
+    """Load and verify a replay artifact, optionally including its vector bytes."""
 
     row = connection.execute(
         "SELECT schema_version,capture_status,reason,captured_at,payload_encoding," 
@@ -2378,18 +2383,27 @@ def load_decision_evidence(connection, run_id: str) -> dict[str, Any] | None:
     if expected_batches != linked_batches:
         raise ValueError("Recommendation score-batch links do not match payload")
 
-    vectors = load_verified_vectors(
-        connection,
-        owner_id=run_id,
-        descriptors=payload.get("vectors", []),
-        expected_count=int(row["vector_count"]),
-        link_table="recommendation_run_evidence_vectors",
-        owner_column="run_id",
-        artifact_label="recommendation evidence",
-    )
+    descriptors = payload.get("vectors", [])
+    if include_vectors:
+        vectors = load_verified_vectors(
+            connection,
+            owner_id=run_id,
+            descriptors=descriptors,
+            expected_count=int(row["vector_count"]),
+            link_table="recommendation_run_evidence_vectors",
+            owner_column="run_id",
+            artifact_label="recommendation evidence",
+        )
+        payload["vectors"] = vectors
+    else:
+        if not isinstance(descriptors, list) or any(
+            not isinstance(descriptor, dict) for descriptor in descriptors
+        ):
+            raise ValueError("Recommendation evidence vector manifest is invalid")
+        if len(descriptors) != int(row["vector_count"]):
+            raise ValueError("Recommendation evidence vector count does not match")
     if isinstance(payload.get("pools"), Mapping):
         payload["pools"] = _resolve_pools(payload["pools"])
-    payload["vectors"] = vectors
     result["decision"] = payload
     result["served_exposures"] = [
         dict(item)

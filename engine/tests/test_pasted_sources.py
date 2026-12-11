@@ -233,6 +233,142 @@ def test_parse_pasted_book_list_handles_titles_containing_by_and_blurbs():
     ]
 
 
+def test_parse_pasted_book_list_html_inline_tags_blocks_and_angle_brackets():
+    html_sample = """
+    <style>.book { color: navy; }</style>
+    <script>console.log("Not a Book by Fake Author");</script>
+    <ul>
+      <li><a href="https://example.com/ministry">The Ministry of Time</a> by <em>Kaliane Bradley</em></li>
+      <li><strong>James</strong> — <span class="author">Percival Everett</span></li>
+    </ul>
+    <p><a href="https://example.com/intermezzo">Intermezzo</a><br>By <em>Sally Rooney</em></p>
+    <div><a href="https://example.com/piranesi">
+      Piranesi
+    </a> (Susanna Clarke)</div>
+    """
+    items = parse_pasted_book_list(html_sample, source_url="")
+    assert [(i["title"], i["author"]) for i in items] == [
+        ("The Ministry of Time", "Kaliane Bradley"),
+        ("James", "Percival Everett"),
+        ("Intermezzo", "Sally Rooney"),
+        ("Piranesi", "Susanna Clarke"),
+    ]
+
+    plain_angles = "\n".join(
+        [
+            "A < B > C by Jane Doe",
+            "1 < 2 and 3 > 2 — John Smith",
+        ]
+    )
+    angle_items = parse_pasted_book_list(plain_angles, source_url="")
+    assert [(i["title"], i["author"]) for i in angle_items] == [
+        ("A < B > C", "Jane Doe"),
+        ("1 < 2 and 3 > 2", "John Smith"),
+    ]
+
+
+def test_parse_pasted_book_list_two_line_blurbs_roles_and_isbns():
+    sample = "\n".join(
+        [
+            "Intermezzo",
+            "By Sally Rooney. A poignant novel about two brothers.",
+            "The Odyssey",
+            "By Homer, translated by Emily Wilson. A brisk new translation.",
+            "James (ISBN: 978-0-385-55036-9)",
+            "By Percival Everett",
+            "Martyr!",
+            "By Kaveh Akbar — ISBN-13: 978-0-593-53761-9",
+            "The Ministry of Time",
+            "By Kaliane Bradley (Avid Reader Press)",
+        ]
+    )
+    items = parse_pasted_book_list(sample, source_url="")
+    assert [(i["title"], i["author"], i["description"], i.get("isbn", "")) for i in items] == [
+        ("Intermezzo", "Sally Rooney", "A poignant novel about two brothers.", ""),
+        ("The Odyssey", "Homer", "A brisk new translation.", ""),
+        ("James", "Percival Everett", "", "978-0-385-55036-9"),
+        ("Martyr!", "Kaveh Akbar", "", "978-0-593-53761-9"),
+        ("The Ministry of Time", "Kaliane Bradley", "(Avid Reader Press)", ""),
+    ]
+
+
+def test_parse_pasted_book_list_sep_multi_dash_blurbs_and_roles():
+    sample = "\n".join(
+        [
+            "Catch-22 - A Novel - Joseph Heller",
+            "Sapiens - A Brief History of Humankind - Yuval Noah Harari",
+            "The Hobbit - J. R. R. Tolkien (Houghton Mifflin - 1937)",
+            "James - Percival Everett. A bold reimagining - witty and sharp.",
+            "The Odyssey — Homer, translated by Emily Wilson",
+            "Piranesi | Susanna Clarke. A labyrinthine fantasy.",
+        ]
+    )
+    items = parse_pasted_book_list(sample, source_url="")
+    assert [(i["title"], i["author"], i["description"]) for i in items] == [
+        ("Catch-22 - A Novel", "Joseph Heller", ""),
+        ("Sapiens - A Brief History of Humankind", "Yuval Noah Harari", ""),
+        ("The Hobbit", "J. R. R. Tolkien", "(Houghton Mifflin - 1937)"),
+        ("James", "Percival Everett", "A bold reimagining - witty and sharp."),
+        ("The Odyssey", "Homer", ""),
+        ("Piranesi", "Susanna Clarke", "A labyrinthine fantasy."),
+    ]
+
+
+def test_parse_pasted_book_list_strips_inline_isbns_and_preserves_years():
+    sample = "\n".join(
+        [
+            "James — Percival Everett (ISBN: 978-0-385-55036-9)",
+            "Kindred (Octavia E. Butler) — ISBN 978-0-8070-8369-7",
+            "Dune by Frank Herbert [ISBN-10: 0-441-17271-7]",
+            "Ursula K. Le Guin: The Left Hand of Darkness, ISBN 978-0-441-47812-5",
+            "Stand by Me (1982) by Stephen King",
+            "ISBN: 978-0-385-55036-9",
+            "9780385550369",
+            "Some Book (2024)",
+        ]
+    )
+    parsed = parse_pasted_book_list_detailed(sample, source_url="")
+    assert [(i["title"], i["author"], i.get("isbn", "")) for i in parsed["items"]] == [
+        ("James", "Percival Everett", "978-0-385-55036-9"),
+        ("Kindred", "Octavia E. Butler", "978-0-8070-8369-7"),
+        ("Dune", "Frank Herbert", "0-441-17271-7"),
+        ("The Left Hand of Darkness", "Ursula K. Le Guin", "978-0-441-47812-5"),
+        ("Stand by Me (1982)", "Stephen King", ""),
+    ]
+    assert parsed["skipped"] == 3
+    assert [r["line"] for r in parsed["skip_reasons"]] == [6, 7, 8]
+
+
+def test_strip_pasted_isbn_linear_time_on_adversarial_inputs():
+    from afterword_engine.ingestion import _strip_pasted_isbn
+
+    # Adversarial inputs that previously caused quadratic regex backtracking.
+    isbn_tabs = "ISBN" + "\t" * 5000 + "!"
+    assert _strip_pasted_isbn(isbn_tabs) == (isbn_tabs, "")
+
+    open_paren_tabs = "Book (" + "\t" * 5000 + "ISBN: 978-0-385-55036-9"
+    cleaned_paren, isbn_paren = _strip_pasted_isbn(open_paren_tabs)
+    assert isbn_paren == "978-0-385-55036-9"
+    assert cleaned_paren == "Book ("
+
+    open_bracket_tabs = "Book [" + "\t" * 5000 + "ISBN: 978-0-385-55036-9"
+    cleaned_bracket, isbn_bracket = _strip_pasted_isbn(open_bracket_tabs)
+    assert isbn_bracket == "978-0-385-55036-9"
+    assert cleaned_bracket == "Book ["
+
+    many_commas = "Book " + "," * 5000 + " ISBN: 978-0-385-55036-9"
+    cleaned_commas, isbn_commas = _strip_pasted_isbn(many_commas)
+    assert isbn_commas == "978-0-385-55036-9"
+    assert cleaned_commas == "Book"
+
+    # Also verify punctuation before closers is still stripped cleanly.
+    cleaned_closer, isbn_closer = _strip_pasted_isbn(
+        "Dune by Frank Herbert (Ace Books, ISBN-13: 978-0-441-17271-9)"
+    )
+    assert isbn_closer == "978-0-441-17271-9"
+    assert cleaned_closer == "Dune by Frank Herbert (Ace Books)"
+
+
 def test_paste_source_endpoint_creates_pasted_source_and_enqueues_quality_audit(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
     initialize(seed_demo=False)

@@ -28,6 +28,11 @@ const BROWSER_HARNESS_TARGETS = new Set([
 	join(REPO_ROOT, 'src/lib/test-chrome.ts'),
 	join(REPO_ROOT, 'src/lib/components/svelte-dom-test-harness.ts'),
 ]);
+const ALLOWED_FIND_CHROME_BINARY_UNIT_SPECS = new Set([
+	'src/lib/actions/modal-focus.spec.ts',
+]);
+const VITEST_SUITE_AND_TEST_GLOBALS = new Set(['describe', 'it', 'test']);
+const VITEST_SKIP_MODIFIERS = new Set(['skip', 'skipIf']);
 
 interface RootPackageJson {
 	dependencies?: Record<string, string>;
@@ -280,6 +285,63 @@ function importsBrowserHarness(
 	visiting.delete(entryAbsPath);
 	memo.set(entryAbsPath, reachesHarness);
 	return reachesHarness;
+}
+
+function findChromiumChromeSkipGuards(
+	sourceText: string,
+	filePath: string,
+	allowFindChromeBinaryUnitTests: boolean,
+): string[] {
+	const sourceFile = ts.createSourceFile(
+		filePath,
+		sourceText,
+		ts.ScriptTarget.Latest,
+		false,
+		ts.ScriptKind.TS,
+	);
+	const violations: string[] = [];
+
+	const isTestCallbackCall = (node: ts.Node): boolean =>
+		ts.isCallExpression(node) &&
+		ts.isIdentifier(node.expression) &&
+		(node.expression.text === 'it' || node.expression.text === 'test');
+
+	const visit = (node: ts.Node, insideTestBody: boolean): void => {
+		if (ts.isImportDeclaration(node) && node.importClause?.namedBindings) {
+			if (ts.isNamedImports(node.importClause.namedBindings)) {
+				for (const element of node.importClause.namedBindings.elements) {
+					const importedName = element.propertyName?.text ?? element.name.text;
+					if (importedName === 'findChromeBinary' && !allowFindChromeBinaryUnitTests) {
+						violations.push('imports findChromeBinary (use resolveChromeBinary instead)');
+					}
+				}
+			}
+		}
+
+		if (
+			ts.isPropertyAccessExpression(node) &&
+			ts.isIdentifier(node.expression) &&
+			VITEST_SUITE_AND_TEST_GLOBALS.has(node.expression.text) &&
+			VITEST_SKIP_MODIFIERS.has(node.name.text)
+		) {
+			violations.push(`uses ${node.expression.text}.${node.name.text}`);
+		}
+
+		if (
+			ts.isCallExpression(node) &&
+			ts.isIdentifier(node.expression) &&
+			node.expression.text === 'findChromeBinary' &&
+			!insideTestBody
+		) {
+			violations.push('calls findChromeBinary outside a test callback');
+		}
+
+		const nextInsideTestBody = insideTestBody || isTestCallbackCall(node);
+		ts.forEachChild(node, (child) => visit(child, nextInsideTestBody));
+	};
+
+	visit(sourceFile, false);
+	return violations;
 }
 
 function writeFiles(rootDir: string, files: Record<string, string>): void {
@@ -561,7 +623,52 @@ describe('Vitest project routing and dependency pinning', () => {
 					`${specRelPath} imports the browser harness; name it *.browser.{spec,test}.ts or list it in CHROMIUM_SPEC_FILES`,
 				).toContain(matchedProjects[0]);
 			}
+
+			if (matchedProjects[0] === 'chromium' || matchedProjects[0] === 'chromium-runes') {
+				const specAbsPath = join(REPO_ROOT, specRelPath);
+				const skipGuardViolations = findChromiumChromeSkipGuards(
+					readFileSync(specAbsPath, 'utf8'),
+					specAbsPath,
+					ALLOWED_FIND_CHROME_BINARY_UNIT_SPECS.has(specRelPath),
+				);
+				expect(
+					skipGuardViolations,
+					`${specRelPath} must fail closed through resolveChromeBinary without silent Chrome skip guards`,
+				).toEqual([]);
+			}
 		}
+
+		expect(
+			findChromiumChromeSkipGuards(
+				`import { findChromeBinary } from './test-chrome';\nconst skip = findChromeBinary() === null;\ndescribe.skipIf(skip)('suite', () => {});`,
+				'synthetic-skip-if.browser.spec.ts',
+				false,
+			),
+		).toEqual([
+			'imports findChromeBinary (use resolveChromeBinary instead)',
+			'calls findChromeBinary outside a test callback',
+			'uses describe.skipIf',
+		]);
+
+		expect(
+			findChromiumChromeSkipGuards(
+				`import { findChromeBinary } from './test-chrome';\ndescribe('suite', () => {\n\tconst chromeIt = findChromeBinary() === null ? it.skip : it;\n\tchromeIt('runs', () => {});\n});`,
+				'synthetic-it-skip.browser.spec.ts',
+				false,
+			),
+		).toEqual([
+			'imports findChromeBinary (use resolveChromeBinary instead)',
+			'calls findChromeBinary outside a test callback',
+			'uses it.skip',
+		]);
+
+		expect(
+			findChromiumChromeSkipGuards(
+				`import { findChromeBinary } from '../test-chrome';\ndescribe('unit', () => {\n\tit('checks null', () => { expect(findChromeBinary({ env: { PATH: '' } })).toBeNull(); });\n});`,
+				'src/lib/actions/modal-focus.spec.ts',
+				true,
+			),
+		).toEqual([]);
 
 		expect(matchingProjectNamesForSpec('src/lib/vitest-projects.spec.ts', projects)).toEqual([
 			'server',

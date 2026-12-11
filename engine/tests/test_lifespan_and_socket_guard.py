@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 import socket
 import threading
@@ -18,7 +19,7 @@ from afterword_engine import main as main_module
 from afterword_engine import profiles
 from afterword_engine.api_tokens import generate_api_token, legacy_hash_api_token
 from afterword_engine.config import Settings, settings
-from afterword_engine.covers import METADATA_NORMALIZATION_VERSION, OPEN_LIBRARY_SEARCH
+from afterword_engine.covers import OPEN_LIBRARY_SEARCH
 from afterword_engine.database import connect, initialize, transaction
 from afterword_engine.main import app
 from afterword_engine.quality import QUALITY_VERSION, audit_candidates
@@ -333,9 +334,14 @@ def test_socket_guard_allows_loopback_asgi_and_respx_transports(
 
 
 def test_monkeypatch_undo_preserves_autouse_guards_and_reverts_per_test_overrides(
-    monkeypatch: pytest.MonkeyPatch, restore_production_kdf
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore_production_kdf
 ) -> None:
     baseline_rate_sleep = covers._openlibrary_rate_sleep
+    expected_db = str(tmp_path / "afterword.db")
+    assert settings.db == expected_db
+    assert settings.backup_dir == ""
+    assert "AFTERWORD_DB" not in os.environ
+    assert "AFTERWORD_BACKUP_DIR" not in os.environ
     assert settings.enable_background_loops is False
     assert profiles.PASSWORD_HASHER is FAST_PASSWORD_HASHER
     assert profiles.DUMMY_PASSWORD_HASH == FAST_DUMMY_PASSWORD_HASH
@@ -347,10 +353,20 @@ def test_monkeypatch_undo_preserves_autouse_guards_and_reverts_per_test_override
     async def fake_sleep(delay: float) -> None:
         recorded_delays.append(delay)
 
+    custom_db = str(tmp_path / "custom.db")
+    custom_backup_dir = str(tmp_path / "custom-backups")
+    monkeypatch.setattr(settings, "db", custom_db)
+    monkeypatch.setattr(settings, "backup_dir", custom_backup_dir)
+    monkeypatch.setenv("AFTERWORD_DB", custom_db)
+    monkeypatch.setenv("AFTERWORD_BACKUP_DIR", custom_backup_dir)
     monkeypatch.setattr(settings, "enable_background_loops", True)
     restore_production_kdf()
     monkeypatch.setattr(covers, "_openlibrary_rate_sleep", fake_sleep)
 
+    assert settings.db == custom_db
+    assert settings.backup_dir == custom_backup_dir
+    assert os.environ["AFTERWORD_DB"] == custom_db
+    assert os.environ["AFTERWORD_BACKUP_DIR"] == custom_backup_dir
     assert settings.enable_background_loops is True
     assert profiles.PASSWORD_HASHER is PRODUCTION_PASSWORD_HASHER
     assert profiles.DUMMY_PASSWORD_HASH == PRODUCTION_DUMMY_PASSWORD_HASH
@@ -359,7 +375,11 @@ def test_monkeypatch_undo_preserves_autouse_guards_and_reverts_per_test_override
 
     monkeypatch.undo()
 
-    # All four autouse guards stay active and per-test overrides revert to fixture baselines.
+    # All five autouse guards stay active and per-test overrides revert to fixture baselines.
+    assert settings.db == expected_db
+    assert settings.backup_dir == ""
+    assert "AFTERWORD_DB" not in os.environ
+    assert "AFTERWORD_BACKUP_DIR" not in os.environ
     assert settings.enable_background_loops is False
     assert profiles.PASSWORD_HASHER is FAST_PASSWORD_HASHER
     assert profiles.DUMMY_PASSWORD_HASH == FAST_DUMMY_PASSWORD_HASH
@@ -425,6 +445,74 @@ def test_pytester_unmocked_external_call_fails_active_test_immediately(
         ]
     )
     assert elapsed < 2.0
+
+
+def test_database_isolation_provides_writable_tmp_path_and_preserves_settings_defaults(
+    tmp_path: Path,
+) -> None:
+    expected_db = tmp_path / "afterword.db"
+    assert settings.db == str(expected_db)
+    assert settings.backup_dir == ""
+    assert "AFTERWORD_DB" not in os.environ
+    assert "AFTERWORD_BACKUP_DIR" not in os.environ
+    assert Settings().db == "/data/afterword.db"
+    assert Settings().backup_dir == ""
+
+    initialize(seed_demo=False)
+    assert expected_db.is_file()
+    with connect() as con:
+        assert con.execute("SELECT COUNT(*) FROM reads").fetchone()[0] == 0
+
+
+def test_pytester_direct_settings_db_mutation_does_not_leak_between_tests(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AFTERWORD_DB", "/nonexistent/host/afterword.db")
+    monkeypatch.setenv("AFTERWORD_BACKUP_DIR", "/nonexistent/host/backups")
+
+    conftest_source = Path(__file__).with_name("conftest.py").read_text()
+    pytester.makeconftest(conftest_source)
+    pytester.makepyfile(
+        test_db_isolation="""
+        import os
+
+        from afterword_engine.config import Settings, settings
+        from afterword_engine.database import connect, initialize, transaction
+
+        def test_first_mutates_settings_directly(tmp_path):
+            assert settings.db == str(tmp_path / "afterword.db")
+            assert settings.backup_dir == ""
+            assert "AFTERWORD_DB" not in os.environ
+            assert "AFTERWORD_BACKUP_DIR" not in os.environ
+            assert Settings().db == "/data/afterword.db"
+            assert Settings().backup_dir == ""
+
+            settings.db = str(tmp_path / "leaked.db")
+            settings.backup_dir = str(tmp_path / "leaked-backups")
+            initialize(seed_demo=False)
+            with transaction() as con:
+                con.execute(
+                    "INSERT INTO reads(title,author,source) VALUES('Leaked','Author','test')"
+                )
+
+        def test_second_starts_with_clean_isolated_db(tmp_path):
+            assert settings.db == str(tmp_path / "afterword.db")
+            assert "leaked.db" not in settings.db
+            assert settings.backup_dir == ""
+            assert "AFTERWORD_DB" not in os.environ
+            assert "AFTERWORD_BACKUP_DIR" not in os.environ
+            assert Settings().db == "/data/afterword.db"
+            assert Settings().backup_dir == ""
+
+            initialize(seed_demo=False)
+            with connect() as con:
+                assert con.execute("SELECT COUNT(*) FROM reads").fetchone()[0] == 0
+        """
+    )
+
+    result = pytester.runpytest_inprocess("-q")
+    result.assert_outcomes(passed=2)
 
 
 def test_container_and_uvicorn_graceful_shutdown_budgets_are_aligned() -> None:

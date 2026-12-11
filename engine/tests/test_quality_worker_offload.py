@@ -33,13 +33,11 @@ from afterword_engine.covers import (
 from afterword_engine.database import (
     JobClaimError,
     RestoreEpochError,
-    connect,
     current_restore_epoch,
     database_lock,
     initialize,
     reset_profile_history,
     row,
-    rows,
     transaction,
     upsert_setting,
 )
@@ -93,7 +91,6 @@ def _mock_catalog_routes(router: respx.MockRouter, *, observed_api_keys: list[st
             on_ol_call(request)
         title = request.url.params.get("title", "") or request.url.params.get("q", "Book")
         author = request.url.params.get("author", "") or "Catalog Author"
-        slug = "".join(ch if ch.isalnum() else "" for ch in title)[:24] or "BOOK"
         return httpx.Response(
             200,
             json={
