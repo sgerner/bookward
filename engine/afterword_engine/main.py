@@ -5085,7 +5085,11 @@ def _replay_owned_seed_rerank(
             )
             if verified_src is None:
                 return None, None
-            return verified_src, load_decision_evidence(con, source_run_id)
+            return verified_src, load_decision_evidence(
+                con,
+                source_run_id,
+                include_vectors=False,
+            )
 
         if connection is not None:
             source_state, evidence = _load_from_con(connection)
