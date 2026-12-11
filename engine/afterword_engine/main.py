@@ -852,6 +852,23 @@ def _require_enrollment_verification(account):
         raise HTTPException(401, "Confirm with single sign-on before adding a local password")
 
 
+async def _verify_admin_step_up(
+    admin: dict,
+    current_password: str,
+    request: Request,
+) -> None:
+    if current_password:
+        await _verify_account_confirmation(admin, current_password, request)
+        await asyncio.to_thread(
+            identity_store.mark_session_enrollment_verified,
+            request.headers.get("x-bookward-session"),
+        )
+        return
+    if _has_recent_authentication(admin):
+        return
+    raise HTTPException(401, "Confirm your identity to sign out user sessions")
+
+
 def _mark_private_no_store(response: Response) -> None:
     """Prevent shared/private caching while preserving stream directives."""
     content_type = response.headers.get("content-type", "").lower()
@@ -3220,6 +3237,83 @@ def admin_unlock_account(account_id: str, request: Request):
         return identity_store.unlock_account(account_id, admin_id=admin["id"])
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/admin/accounts/{account_id}/sessions")
+def admin_list_account_sessions(account_id: str, request: Request):
+    admin = _require_admin(request)
+    target = identity_store.account_by_id(account_id)
+    if not target:
+        raise HTTPException(404, "Account not found")
+    current_token_hash = (
+        _session_token_hash(admin, request) if admin["id"] == account_id else None
+    )
+    return {
+        "account_id": account_id,
+        "sessions": identity_store.list_account_sessions(
+            account_id, current_token_hash=current_token_hash
+        ),
+    }
+
+
+@app.post("/admin/accounts/{account_id}/sessions/revoke-all")
+async def admin_revoke_all_sessions(
+    account_id: str,
+    request: Request,
+    payload: SessionReauthIn | None = Body(default=None),
+):
+    admin = _require_admin(request)
+    if admin["id"] == account_id:
+        raise HTTPException(400, "Use Account settings to manage your own sessions")
+    target = await asyncio.to_thread(identity_store.account_by_id, account_id)
+    if not target:
+        raise HTTPException(404, "Account not found")
+    current_password = payload.current_password if payload is not None else ""
+    await _verify_admin_step_up(admin, current_password, request)
+    try:
+        return await asyncio.to_thread(
+            identity_store.admin_revoke_all_account_sessions,
+            account_id,
+            actor_account_id=admin["id"],
+            actor_username=admin["username"],
+        )
+    except PermissionError as exc:
+        raise HTTPException(401, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.delete("/admin/accounts/{account_id}/sessions/{session_id}")
+async def admin_revoke_session(
+    account_id: str,
+    session_id: str,
+    request: Request,
+    payload: SessionReauthIn | None = Body(default=None),
+):
+    admin = _require_admin(request)
+    if admin["id"] == account_id:
+        raise HTTPException(400, "Use Account settings to manage your own sessions")
+    target = await asyncio.to_thread(identity_store.account_by_id, account_id)
+    if not target:
+        raise HTTPException(404, "Account not found")
+    current_password = payload.current_password if payload is not None else ""
+    await _verify_admin_step_up(admin, current_password, request)
+    try:
+        return await asyncio.to_thread(
+            identity_store.admin_revoke_account_session,
+            account_id,
+            session_id,
+            actor_account_id=admin["id"],
+            actor_username=admin["username"],
+        )
+    except PermissionError as exc:
+        raise HTTPException(401, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @app.put("/admin/accounts/{account_id}/status")
