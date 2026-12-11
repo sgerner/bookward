@@ -22,12 +22,24 @@ export function isDocumentFocusLost(
 	return !isFocusableTarget(active as Element);
 }
 
+export const SOURCE_TRIAGE_FALLBACK_SELECTORS: readonly string[] = [
+	'#sources-active-panel button[role="switch"]:not(:disabled)',
+	'[data-clear-source-filters]',
+	'#sources-search-input',
+	'[aria-label="Filter sources by status"] button[aria-pressed="true"]',
+	'[role="tab"][aria-selected="true"]',
+	'#sources-view-heading'
+];
+
 export function resolvePendingActionFallback(
 	key: string,
 	formElement?: (ParentNode & { closest?: (selector: string) => Element | null }) | null
 ): FocusTarget | readonly FocusTarget[] {
 	if (key.startsWith('catalog-audit-')) {
 		return ['#catalog-audit-settings button:not(:disabled)', '#catalog-audit-settings'];
+	}
+	if (key === 'toggle-default' || key.startsWith('toggle-source-')) {
+		return SOURCE_TRIAGE_FALLBACK_SELECTORS;
 	}
 	if (key.startsWith('source-lifecycle-')) {
 		const id = key.slice('source-lifecycle-'.length);

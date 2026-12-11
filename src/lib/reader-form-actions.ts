@@ -4,6 +4,7 @@ import { actionResultMessage } from '#lib/action-result-message.js';
 import { focusFirstInvalidControl } from '#lib/form-errors.js';
 import {
 	reconcilePendingFocusAfterUpdate,
+	SOURCE_TRIAGE_FALLBACK_SELECTORS,
 	type PendingFocusDocumentLike
 } from '#lib/pending-focus.js';
 import {
@@ -834,7 +835,13 @@ export function createSourceEditSubmit<
 		const doc =
 			formElement?.ownerDocument ??
 			(typeof document !== 'undefined' ? document : undefined);
-		const hadFocus = Boolean(resolvedSubmitter && doc?.activeElement === resolvedSubmitter);
+		const activeElement = doc?.activeElement ?? null;
+		const hadFocus = Boolean(
+			activeElement &&
+				(activeElement === resolvedSubmitter ||
+					(typeof formElement?.contains === 'function' &&
+						formElement.contains(activeElement as Node)))
+		);
 		const detailsElement = formElement?.closest?.('details') ?? null;
 		const state = options.onBeforeSubmit?.({
 			formData,
@@ -878,7 +885,8 @@ export function createSourceEditSubmit<
 								formElement?.querySelector<HTMLElement>(
 									'button[type="submit"]:not(:disabled)'
 								) ?? null,
-							() => detailsElement?.querySelector<HTMLElement>('summary') ?? null
+							() => detailsElement?.querySelector<HTMLElement>('summary') ?? null,
+							...SOURCE_TRIAGE_FALLBACK_SELECTORS
 						]
 					});
 				}

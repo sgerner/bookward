@@ -1,26 +1,30 @@
 import type { ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
+	appendFileSync,
 	existsSync,
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	renameSync,
+	rmdirSync,
 	rmSync,
 	writeFileSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, posix, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import tailwindcss from '@tailwindcss/vite';
 import { VERSION as SVELTE_COMPILER_VERSION } from 'svelte/compiler';
 import ts from 'typescript';
 import { build, normalizePath, type Plugin, type PluginOption } from 'vite';
-import { resolveChromeBinary, spawnIsolatedChrome } from '../test-chrome';
+import { resolveChromeBinary, spawnIsolatedChrome } from '../test-chrome.ts';
 
 export { resolveChromeBinary };
 
 export const DEFAULT_TEST_BUNDLE_CACHE_SUBDIR =
 	'node_modules/.cache/bookward-vitest-bundles';
+export const VITEST_CACHE_MANIFEST_ENV_VAR = 'BOOKWARD_VITEST_CACHE_MANIFEST';
 
 const CACHE_SCHEMA_VERSION = 'v1';
 const LUCIDE_BARREL_SPECIFIERS = new Set(['@lucide/svelte', '@lucide/svelte/icons']);
@@ -71,9 +75,27 @@ type ToolchainFingerprint = {
 };
 
 const toolchainCache = new Map<string, ToolchainFingerprint>();
-const lucideRegistryCache = new Map<string, LucideExportRegistry>();
+const lucideRegistryCache = new Map<
+	string,
+	{ registry: LucideExportRegistry; diskPath: string }
+>();
 const memoryTransformCache = new Map<string, CachedTransformOutput>();
 const memoryBundleCache = new Map<string, CachedBundleRecord>();
+
+export type PruneVitestBundleCacheOptions = {
+	rootDir?: string;
+	cacheDir?: string;
+	manifestPath?: string;
+};
+
+export type PruneVitestBundleCacheResult = {
+	cacheDir: string;
+	manifestPath: string | null;
+	pruned: boolean;
+	keptFiles: number;
+	deletedFiles: number;
+	removedDirs: number;
+};
 
 function sha256Hex(content: string | Buffer): string {
 	return createHash('sha256').update(content).digest('hex');
@@ -160,6 +182,116 @@ function getToolchainFingerprint(rootDir: string): ToolchainFingerprint {
 	};
 	toolchainCache.set(normalizedRoot, fingerprint);
 	return fingerprint;
+}
+
+function isPathInsideDir(targetPath: string, parentDir: string): boolean {
+	const rel = relative(parentDir, targetPath);
+	return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+function recordActiveCacheFile(filePath: string, manifestPath?: string): void {
+	if (!filePath) return;
+	const rawManifest = manifestPath ?? process.env[VITEST_CACHE_MANIFEST_ENV_VAR];
+	if (!rawManifest || !rawManifest.trim()) return;
+	const resolvedManifest = resolve(rawManifest.trim());
+	const resolvedFile = resolve(filePath);
+	try {
+		mkdirSync(dirname(resolvedManifest), { recursive: true });
+		appendFileSync(resolvedManifest, `${resolvedFile}\n`, 'utf8');
+	} catch {
+		// Best-effort active-set tracking; never fail tests on manifest I/O errors.
+	}
+}
+
+export function pruneVitestBundleCache(
+	options: PruneVitestBundleCacheOptions = {},
+): PruneVitestBundleCacheResult {
+	const resolvedCacheDir = resolve(
+		resolveTestBundleCacheDir(options.rootDir ?? process.cwd(), options.cacheDir),
+	);
+	const rawManifest = options.manifestPath ?? process.env[VITEST_CACHE_MANIFEST_ENV_VAR];
+	if (!rawManifest || !rawManifest.trim()) {
+		return {
+			cacheDir: resolvedCacheDir,
+			manifestPath: null,
+			pruned: false,
+			keptFiles: 0,
+			deletedFiles: 0,
+			removedDirs: 0,
+		};
+	}
+
+	const resolvedManifestPath = resolve(rawManifest.trim());
+	let rawManifestText: string;
+	try {
+		rawManifestText = readFileSync(resolvedManifestPath, 'utf8');
+	} catch {
+		return {
+			cacheDir: resolvedCacheDir,
+			manifestPath: resolvedManifestPath,
+			pruned: false,
+			keptFiles: 0,
+			deletedFiles: 0,
+			removedDirs: 0,
+		};
+	}
+
+	const activeFiles = new Set<string>();
+	for (const rawLine of rawManifestText.split(/\r?\n/)) {
+		const trimmed = rawLine.trim();
+		if (!trimmed) continue;
+		const candidate = isAbsolute(trimmed)
+			? resolve(trimmed)
+			: resolve(resolvedCacheDir, trimmed);
+		if (isPathInsideDir(candidate, resolvedCacheDir)) {
+			activeFiles.add(candidate);
+		}
+	}
+
+	let keptFiles = 0;
+	let deletedFiles = 0;
+	let removedDirs = 0;
+
+	const pruneDirectory = (dirPath: string): void => {
+		for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+			const entryPath = resolve(dirPath, entry.name);
+			if (!isPathInsideDir(entryPath, resolvedCacheDir)) continue;
+			if (entryPath === resolvedManifestPath) continue;
+			if (entry.isDirectory()) {
+				pruneDirectory(entryPath);
+				if (readdirSync(entryPath).length === 0) {
+					rmdirSync(entryPath);
+					removedDirs += 1;
+				}
+			} else if (activeFiles.has(entryPath)) {
+				keptFiles += 1;
+			} else {
+				rmSync(entryPath, { force: true });
+				deletedFiles += 1;
+			}
+		}
+	};
+
+	try {
+		if (existsSync(resolvedCacheDir)) {
+			pruneDirectory(resolvedCacheDir);
+		}
+	} finally {
+		try {
+			rmSync(resolvedManifestPath, { force: true });
+		} catch {
+			// Best-effort cleanup of the temporary manifest file.
+		}
+	}
+
+	return {
+		cacheDir: resolvedCacheDir,
+		manifestPath: resolvedManifestPath,
+		pruned: true,
+		keptFiles,
+		deletedFiles,
+		removedDirs,
+	};
 }
 
 export function resolveTestBundleCacheDir(rootDir = process.cwd(), cacheDir?: string): string {
@@ -255,7 +387,10 @@ export function getLucideExportRegistry(
 	const resolvedCacheDir = resolveTestBundleCacheDir(rootDir, cacheDir);
 	const memoKey = `${normalizedDistDir}\0${normalizePath(resolvedCacheDir)}`;
 	const inMemory = lucideRegistryCache.get(memoKey);
-	if (inMemory) return inMemory;
+	if (inMemory) {
+		recordActiveCacheFile(inMemory.diskPath);
+		return inMemory.registry;
+	}
 
 	const toolchain = getToolchainFingerprint(rootDir);
 	const diskKey = sha256Hex(
@@ -308,7 +443,8 @@ export function getLucideExportRegistry(
 				}
 				if (valid && runtimeExports.size > 0) {
 					const hydrated: LucideExportRegistry = { runtimeExports, typeExports };
-					lucideRegistryCache.set(memoKey, hydrated);
+					recordActiveCacheFile(diskPath);
+					lucideRegistryCache.set(memoKey, { registry: hydrated, diskPath });
 					return hydrated;
 				}
 			}
@@ -406,10 +542,11 @@ export function getLucideExportRegistry(
 				typeExports: Array.from(typeExports).sort(),
 			}),
 		);
+		recordActiveCacheFile(diskPath);
 	}
 
 	const built: LucideExportRegistry = { runtimeExports, typeExports };
-	lucideRegistryCache.set(memoKey, built);
+	lucideRegistryCache.set(memoKey, { registry: built, diskPath });
 	return built;
 }
 
@@ -673,22 +810,24 @@ function wrapSveltePluginTransformWithCache(
 			}),
 		);
 		const memoryKey = `${normalizedCacheRoot}\0${cacheKey}`;
-		const memoryHit = memoryTransformCache.get(memoryKey);
-		if (memoryHit) {
-			context.onSvelteCompile?.({ id, kind, cached: true });
-			return structuredClone(memoryHit);
-		}
-
 		const diskPath = join(
 			context.resolvedCacheDir,
 			'transforms',
 			cacheKey.slice(0, 2),
 			`${cacheKey}.json`,
 		);
+		const memoryHit = memoryTransformCache.get(memoryKey);
+		if (memoryHit) {
+			recordActiveCacheFile(diskPath);
+			context.onSvelteCompile?.({ id, kind, cached: true });
+			return structuredClone(memoryHit);
+		}
+
 		if (existsSync(diskPath)) {
 			try {
 				const parsed = JSON.parse(readFileSync(diskPath, 'utf8')) as unknown;
 				if (isValidCachedTransformOutput(parsed)) {
+					recordActiveCacheFile(diskPath);
 					memoryTransformCache.set(memoryKey, parsed);
 					context.onSvelteCompile?.({ id, kind, cached: true });
 					return structuredClone(parsed);
@@ -711,6 +850,7 @@ function wrapSveltePluginTransformWithCache(
 		};
 		memoryTransformCache.set(memoryKey, serializable);
 		writeCacheFileAtomic(diskPath, JSON.stringify(serializable));
+		recordActiveCacheFile(diskPath);
 		context.onSvelteCompile?.({ id, kind, cached: false });
 		return structuredClone(serializable);
 	};
@@ -1201,6 +1341,7 @@ export async function compileSvelteClientBundle(options: {
 	if (canCacheAssembledBundle) {
 		const memBundle = memoryBundleCache.get(memoryBundleKey);
 		if (memBundle && bundleInputsStillMatch(memBundle.inputs)) {
+			recordActiveCacheFile(diskBundlePath);
 			options.onBundleCache?.({ cached: true });
 			return { js: memBundle.js, css: memBundle.css };
 		}
@@ -1208,6 +1349,7 @@ export async function compileSvelteClientBundle(options: {
 			try {
 				const parsed = JSON.parse(readFileSync(diskBundlePath, 'utf8')) as unknown;
 				if (isValidCachedBundleRecord(parsed) && bundleInputsStillMatch(parsed.inputs)) {
+					recordActiveCacheFile(diskBundlePath);
 					memoryBundleCache.set(memoryBundleKey, parsed);
 					options.onBundleCache?.({ cached: true });
 					return { js: parsed.js, css: parsed.css };
@@ -1372,6 +1514,7 @@ export async function compileSvelteClientBundle(options: {
 			const record: CachedBundleRecord = { js, css, inputs };
 			memoryBundleCache.set(memoryBundleKey, record);
 			writeCacheFileAtomic(diskBundlePath, JSON.stringify(record));
+			recordActiveCacheFile(diskBundlePath);
 		}
 		options.onBundleCache?.({ cached: false });
 	}

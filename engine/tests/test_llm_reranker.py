@@ -930,7 +930,7 @@ def test_ssrf_validation_redirect_rejection_and_host_credential_isolation(
     monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
 
     profiles.initialize_auth()
-    admin = profiles.create_first_admin("owner", "owner-password-with-enough-length")
+    profiles.create_first_admin("owner", "owner-password-with-enough-length")
     tenant = profiles.create_account("tenant", "tenant-password-with-enough-length")
     profiles.update_password(tenant["id"], f"cred-{uuid.uuid4().hex}")
     with profile_scope("legacy"):
@@ -3337,7 +3337,6 @@ def test_query_urls_and_cached_slate_decision_evidence_replay_zero_drift(
     tmp_path, monkeypatch
 ) -> None:
     import socket
-    import numpy as np
     import pytest
     import afterword_engine.llm_reranker as reranker_module
     from afterword_engine.config import settings
@@ -4817,7 +4816,7 @@ def test_ollama_mode_saves_keyless_discovers_offline_and_reranks_recommendations
     from auth_helpers import authenticated_headers
     from afterword_engine import profiles
     from afterword_engine.config import settings
-    from afterword_engine.database import initialize, rows, transaction
+    from afterword_engine.database import initialize, transaction
     import afterword_engine.llm_reranker as reranker_module
     import afterword_engine.main as main_module
 
@@ -5158,8 +5157,6 @@ def test_ssrf_blocks_unapproved_private_loopback_and_link_local_before_socket(
     tmp_path: Path, monkeypatch
 ) -> None:
     import socket
-    import httpx
-    import pytest
     from fastapi.testclient import TestClient
     from auth_helpers import authenticated_headers
     from afterword_engine import profiles
@@ -7319,7 +7316,7 @@ def test_real_full_pool_cache_replay_across_filtered_pages_diversification_and_e
     import afterword_engine.llm_reranker as reranker_module
     import afterword_engine.main as main_module
     from afterword_engine.config import settings
-    from afterword_engine.database import connect, initialize, rows, transaction
+    from afterword_engine.database import connect, rows, transaction
     from afterword_engine.decision_evidence import (
         load_decision_evidence,
         verify_decision_evidence_replay,
