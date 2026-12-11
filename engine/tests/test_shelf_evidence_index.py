@@ -522,7 +522,6 @@ def test_provider_scoped_purge_across_migrated_and_legacy_rows_through_rotation_
         build_decision_evidence,
         evidence_budget_summary,
         load_decision_evidence,
-        persist_run_evidence,
         set_evidence_rotation_enabled,
         verify_decision_evidence_replay,
     )

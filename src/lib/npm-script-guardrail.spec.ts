@@ -1019,11 +1019,14 @@ describe("npm install-script policy guardrails", () => {
     expect(findUnreviewedLinuxInstallScripts(lockfile, allowScripts)).toEqual([]);
   });
 
-  it("copies .npmrc and passes --ignore-scripts in every Dockerfile npm ci stage", () => {
+  it("copies .npmrc and passes --ignore-scripts in build and prod-deps while running zero npm installs in runtime", () => {
     const stages = parseDockerfileStages(readRepoFile("../../Dockerfile"));
     const stageNames = stages.map((stage) => stage.name);
     expect(stageNames).toContain("build");
+    expect(stageNames).toContain("prod-deps");
     expect(stageNames).toContain("runtime");
+
+    const installStages = new Set(["build", "prod-deps"]);
 
     for (const stage of stages) {
       let copiedNpmrc = false;
@@ -1043,10 +1046,18 @@ describe("npm install-script policy guardrails", () => {
         }
       }
 
-      expect(
-        stageInstallCommands.length,
-        `Dockerfile stage "${stage.name}" should run npm ci`,
-      ).toBeGreaterThan(0);
+      if (stage.name === "runtime") {
+        expect(
+          stageInstallCommands,
+          'Dockerfile stage "runtime" must not run npm install/ci',
+        ).toEqual([]);
+      } else if (installStages.has(stage.name)) {
+        expect(
+          stageInstallCommands.length,
+          `Dockerfile stage "${stage.name}" should run npm ci`,
+        ).toBeGreaterThan(0);
+      }
+
       for (const command of stageInstallCommands) {
         expect(
           hasStrictIgnoreScriptsFlag(command),

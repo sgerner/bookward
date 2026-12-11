@@ -106,7 +106,7 @@ def test_mutations_return_safe_deltas_and_do_not_grow_recommendation_runs(
         c2 = _seed_candidate(
             con, title="Book Beta", author="Author Two", score=89.0, source_id=default_source_id
         )
-        c3 = _seed_candidate(
+        _seed_candidate(
             con, title="Book Gamma", author="Author Three", score=86.0, source_id=owning_source_id
         )
 

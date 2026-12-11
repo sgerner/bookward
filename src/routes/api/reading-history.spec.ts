@@ -130,6 +130,52 @@ describe("reading-history endpoints", () => {
     });
   });
 
+  it("updates and clears personal reviews via PUT on /api/reading-history/[id] and rejects reviews over 10,000 characters", async () => {
+    engineMock.mockResolvedValueOnce({
+      id: 3,
+      title: "Piranesi",
+      author: "Susanna Clarke",
+      rating: 5,
+      read_at: "2024-11-18",
+      source: "goodreads_csv",
+      created_at: "2024-12-01T00:00:00Z",
+      review: "Haunting, quiet labyrinth story.",
+      job_id: null,
+    });
+
+    const saveResponse = await PUT({
+      params: { id: "3" },
+      request: new Request("http://bookward.test/api/reading-history/3", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ review: "  Haunting, quiet labyrinth story.  " }),
+      }),
+    } as never);
+
+    expect(saveResponse.status).toBe(200);
+    expect(engineMock).toHaveBeenCalledWith("/api/reading-history/3", {
+      method: "PUT",
+      body: JSON.stringify({ review: "Haunting, quiet labyrinth story." }),
+    });
+    expect(await saveResponse.json()).toEqual({
+      item: expect.objectContaining({
+        id: 3,
+        review: "Haunting, quiet labyrinth story.",
+      }),
+      job_id: null,
+    });
+
+    const tooLongResponse = await PUT({
+      params: { id: "3" },
+      request: new Request("http://bookward.test/api/reading-history/3", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ review: "x".repeat(10_001) }),
+      }),
+    } as never);
+    expect(tooLongResponse.status).toBe(400);
+  });
+
   it("coerces valid digit strings and rejects invalid IDs, missing rating keys, empty strings, or out-of-range ratings with 400", async () => {
     engineMock.mockResolvedValue({
       id: 12,

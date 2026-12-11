@@ -9,7 +9,7 @@ import {
   CdpBrowserSession,
   createTestBuildPlugins,
 } from "./components/svelte-dom-test-harness";
-import { findChromeBinary, resolveChromeBinary } from "./test-chrome";
+import { resolveChromeBinary } from "./test-chrome";
 
 const LIB_DIR = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(LIB_DIR, "../..");
@@ -591,13 +591,7 @@ describe("sticky shell scroll padding (WCAG 2.2 C43)", () => {
     expect(auditScript).toContain('assert mlc["undoBannerCleared"]');
   });
 
-  const shouldSkipLocalBrowserSuite =
-    !process.env.CHROME_BIN?.trim() &&
-    process.env.CI !== "true" &&
-    findChromeBinary() === null;
-  const chromeIt = shouldSkipLocalBrowserSuite ? it.skip : it;
-
-  chromeIt(
+  it(
     "verifies in Chromium 390x844 mobile scrollport bounds, <nav> targets, undoBanner clearance on Shift+Tab and goToLibrarrSettings, and top-layer Mark Read popover focus restoration",
     async () => {
       resolveChromeBinary();

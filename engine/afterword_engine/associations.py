@@ -18,7 +18,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .database import normalize_key, row, rows, transaction, upsert_candidate_source
+from .database import normalize_key, row, transaction, upsert_candidate_source
 from .identity import book_identity
 from .isbn import isbn_parts
 
@@ -289,7 +289,7 @@ def persist_associations(
             if not provider or not external_id:
                 continue
             if provider not in source_ids:
-                cursor = con.execute(
+                con.execute(
                     """INSERT OR IGNORE INTO sources(name,url,kind,enabled,is_default,lifecycle)
                     VALUES(?,?,?,?,?,?)""",
                     (

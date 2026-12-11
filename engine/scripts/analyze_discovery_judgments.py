@@ -10,7 +10,6 @@ import os
 import sys
 from pathlib import Path
 from collections import Counter
-import numpy as np
 
 LABELS={'interested','not_interested','unsure','already_read'}
 
