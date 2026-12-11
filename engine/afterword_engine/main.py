@@ -15,7 +15,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -24,7 +24,7 @@ from urllib.parse import parse_qsl, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from contextlib import asynccontextmanager, suppress
 import httpx
-from fastapi import APIRouter, Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -124,6 +124,7 @@ from .ingestion import (
     has_candidate_sources_table,
     import_csv,
     import_goodreads_rss,
+    preview_csv,
     validate_goodreads_rss_url,
     append_pasted_source,
     ingest_pasted_source,
@@ -172,6 +173,7 @@ from .jobs import (
     QUALITY_RETRY_QUARANTINED_BEFORE_KEY,
     enqueue_job,
     fenced_write_transaction,
+    recover_orphaned_running_jobs,
     run_fenced_write_stage,
     verify_active_job_claim,
     worker_loop,
@@ -259,6 +261,7 @@ from .learning import (
     reconcile_read_outcomes_in_connection,
     record_event_in_connection,
     record_events,
+    resolve_preceding_discover_impression_in_connection,
     select_best_candidate_for_read_in_connection,
     validate_candidate_run_id,
     validated_iana_timezone,
@@ -266,9 +269,7 @@ from .learning import (
     _event_read_timezone,
     _find_latest_impression,
     _impression_cutoff_us,
-    _impression_precedes,
     _impression_sort_key,
-    _latest_preceding_impression,
     _latest_preceding_impression_before_cutoff,
     _normalized_read_rating,
     _read_label,
@@ -460,6 +461,10 @@ class AdminAccountRoleIn(BaseModel):
     role: Literal["user", "admin"]
     current_password: str = Field(default="", max_length=1024)
     confirm_username: str | None = Field(default=None, max_length=160)
+
+
+class AdminSetupLinkIn(BaseModel):
+    current_password: str = Field(default="", max_length=1024)
 
 
 class SessionReauthIn(BaseModel):
@@ -1316,13 +1321,13 @@ def _load_association_job_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]
 
 
 def _reconcile_post_audit_sources() -> list[dict[str, Any]]:
-    """Reconcile web source health after candidate quality audits or metadata refreshes."""
+    """Reconcile web, pasted, and association source health after candidate quality audits or metadata refreshes."""
 
     reference_time = datetime.now(UTC)
     changed_sources: list[dict[str, Any]] = []
     with transaction() as con:
         target_sources = con.execute(
-            "SELECT * FROM sources WHERE kind IN ('web', 'pasted') "
+            "SELECT * FROM sources WHERE kind IN ('web', 'pasted', 'association') "
             "AND (last_status LIKE 'ok:%' OR last_status IN ('unverified:0','filtered:0') "
             "OR last_status LIKE 'deferred:%') ORDER BY id ASC"
         ).fetchall()
@@ -1841,6 +1846,11 @@ async def handle_job(kind: str):
             raise ValueError("Unknown association provider")
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
+        updated_sources = await asyncio.to_thread(
+            rows,
+            "SELECT * FROM sources WHERE is_default=0 AND kind!=? ORDER BY id ASC",
+            (MANUAL_CHECK_SOURCE_KIND,),
+        )
         return {
             "run_id": assoc_result.id,
             "provider": assoc_result.provider,
@@ -1849,6 +1859,7 @@ async def handle_job(kind: str):
             "edges": assoc_result.edges,
             "persisted": assoc_result.persisted,
             "quality": quality,
+            "sources": [_serialize_source(item) for item in updated_sources],
         }
     if kind == "rebuild_embeddings":
         # Embedding vectors are model-specific. Rebuild the selected provider's
@@ -2293,6 +2304,36 @@ async def _engine_lifespan(app):
                 # A broken profile must not prevent the rest of the installation
                 # from serving. Its worker retries initialization with backoff.
                 LOGGER.exception("Could not initialize profile %s during startup", profile_id)
+    for profile_id in sorted(ready_profiles):
+        try:
+            with profile_scope(profile_id):
+                recovered = _recover_orphaned_librarr_imports()
+                if recovered:
+                    LOGGER.info(
+                        "Reset %d orphaned pending Librarr wishlist import(s) for profile %s during startup",
+                        recovered,
+                        profile_id,
+                    )
+        except Exception:
+            LOGGER.warning(
+                "Could not reset orphaned pending Librarr wishlist imports for profile %s during startup",
+                profile_id,
+            )
+    for profile_id in sorted(ready_profiles):
+        try:
+            with profile_scope(profile_id):
+                recovered = recover_orphaned_running_jobs()
+            if recovered:
+                LOGGER.info(
+                    "Recovered %d expired running job(s) for profile %s during startup",
+                    recovered,
+                    profile_id,
+                )
+        except Exception:
+            LOGGER.exception(
+                "Could not recover expired running jobs for profile %s during startup",
+                profile_id,
+            )
     if not settings.enable_background_loops:
         try:
             yield
@@ -3204,15 +3245,41 @@ async def admin_create_account(payload: AccountCreateIn, request: Request):
 
 
 @app.post("/admin/accounts/{account_id}/setup-link")
-async def admin_issue_setup_link(account_id: str, request: Request):
+async def admin_issue_setup_link(
+    account_id: str,
+    request: Request,
+    payload: AdminSetupLinkIn | None = Body(default=None),
+):
     admin = _require_admin(request)
     if admin["id"] == account_id:
         raise HTTPException(400, "Use Account settings to change your own password")
+    target = await asyncio.to_thread(identity_store.account_by_id, account_id)
+    if not target or target["status"] != "active":
+        raise HTTPException(404, "Account not found.")
+    target_has_local = (
+        bool(target["has_local_username"])
+        if "has_local_username" in target
+        else identity_store.has_local_username(target.get("username"))
+    )
+    if not target_has_local:
+        raise HTTPException(
+            400,
+            "SSO-only accounts must choose a local username before a password link can be created.",
+        )
+    target_has_password = await asyncio.to_thread(
+        identity_store.account_has_password, account_id
+    )
+    if target_has_password:
+        await _verify_account_confirmation(
+            admin,
+            payload.current_password if payload is not None else "",
+            request,
+        )
     try:
         return await asyncio.to_thread(
             identity_store.issue_password_setup_link,
             account_id,
-            purpose="reset",
+            purpose="reset" if target_has_password else "invite",
         )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -3858,7 +3925,7 @@ class SourceBulkToggleIn(BaseModel):
 
 class DigestSettingsIn(BaseModel):
     enabled: bool = False
-    channels: list[Literal["discord", "email"]] = Field(default_factory=list)
+    channels: list[Literal["discord", "email", "webhook"]] = Field(default_factory=list)
     day: int = Field(default=1, ge=1, le=7)
     time: str = "09:00"
     timezone: str = "UTC"
@@ -3876,10 +3943,14 @@ class DigestSettingsIn(BaseModel):
     smtp_security: Literal["none", "starttls", "ssl"] = "starttls"
     smtp_username: str | None = None
     smtp_password: str | None = None
+    webhook_url: str | None = None
+    webhook_format: Literal["json", "text"] = "json"
+    webhook_auth_header: str | None = None
+    webhook_secret: str | None = None
 
 
 class DigestTestIn(BaseModel):
-    channel: Literal["discord", "email"] | None = None
+    channel: Literal["discord", "email", "webhook"] | None = None
 
 class UrlIn(BaseModel): url: HttpUrl
 
@@ -7448,7 +7519,12 @@ def reading_history():
                         linked_read_id = int(parts[2])
                 elif ev_key.startswith(("read:", "goodreads-read:")):
                     parts = ev_key.split(":")
-                    if len(parts) == 2 and parts[1].isdigit():
+                    if (len(parts) == 2 and parts[1].isdigit()) or (
+                        parts[0] == "read"
+                        and len(parts) == 3
+                        and parts[1].isdigit()
+                        and parts[2].isdigit()
+                    ):
                         linked_read_id = int(parts[1])
                 if linked_read_id is None:
                     continue
@@ -10574,42 +10650,14 @@ def _mark_candidate_read_in_connection(
     target_candidate_id = clicked_candidate_id
     impression = None
     if not skip_attribution and read_time is not None:
-        if (
-            explicit_impression is not None
-            and int(explicit_impression["is_discover"]) == 1
-            and _impression_precedes(
-                explicit_impression,
-                read_time,
-                day_precision,
-                read_timezone=effective_read_tz,
-            )
-        ):
-            impression = explicit_impression
-        if impression is None and normalized_explicit_run_id is None:
-            active_save_run_id = active_save_run_id_in_connection(
-                con, clicked_candidate_id
-            )
-            if active_save_run_id:
-                save_imp = _run_impression(con, active_save_run_id, clicked_candidate_id)
-                if (
-                    save_imp is not None
-                    and int(save_imp["is_discover"]) == 1
-                    and _impression_precedes(
-                        save_imp,
-                        read_time,
-                        day_precision,
-                        read_timezone=effective_read_tz,
-                    )
-                ):
-                    impression = save_imp
-        if impression is None:
-            impression = _latest_preceding_impression(
-                con,
-                clicked_candidate_id,
-                read_time,
-                day_precision,
-                read_timezone=effective_read_tz,
-            )
+        impression = resolve_preceding_discover_impression_in_connection(
+            con,
+            clicked_candidate_id,
+            read_time,
+            day_precision,
+            read_timezone=effective_read_tz,
+            preferred_run_id=normalized_explicit_run_id,
+        )
         if impression is None:
             best_cand, best_imp = select_best_candidate_for_read_in_connection(
                 con,
@@ -11682,6 +11730,32 @@ def telemetry_events(payload: TelemetryBatchIn):
 def post_telemetry_events(payload: TelemetryBatchIn):
     return telemetry_events(payload)
 
+LIBRARR_WISHLIST_PENDING_TTL_SECONDS = 60
+
+
+def _librarr_pending_window_modifier() -> str:
+    return f"-{max(1, int(LIBRARR_WISHLIST_PENDING_TTL_SECONDS))} seconds"
+
+
+def _recover_orphaned_librarr_imports() -> int:
+    expired_pending = "status=? AND datetime(updated_at) <= datetime('now', ?)"
+    pending_args = ("pending", _librarr_pending_window_modifier())
+    with connect() as con:
+        if not con.execute(
+            f"SELECT 1 FROM librarr_imports WHERE {expired_pending} LIMIT 1",
+            pending_args,
+        ).fetchone():
+            return 0
+    with transaction() as con:
+        cursor = con.execute(
+            "UPDATE librarr_imports "
+            "SET status=?, error=?, updated_at=CURRENT_TIMESTAMP "
+            f"WHERE {expired_pending}",
+            ("failed", "Librarr wishlist import expired before engine startup", *pending_args),
+        )
+        return int(cursor.rowcount or 0)
+
+
 class LibrarrImportIn(BaseModel):
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     media_type: str | None = None
@@ -11869,8 +11943,10 @@ async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn |
         if claimed_status not in {"recommended", "saved", "imported", "read"}:
             raise HTTPException(409, "Shortlist this book before importing it")
         attempt = con.execute(
-            "SELECT status,remote_id FROM librarr_imports WHERE idempotency_key=?",
-            (key,),
+            "SELECT status, remote_id, "
+            "CASE WHEN status='pending' AND datetime(updated_at) > datetime('now', ?) THEN 1 ELSE 0 END AS pending_active "
+            "FROM librarr_imports WHERE idempotency_key=?",
+            (_librarr_pending_window_modifier(), key),
         ).fetchone()
         if attempt and attempt["status"] == "complete":
             current_status = claimed_status
@@ -11897,7 +11973,7 @@ async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn |
             }
         if claimed_status not in {"recommended", "saved", "imported"}:
             raise HTTPException(409, "Shortlist this book before importing it")
-        if attempt and attempt["status"] == "pending":
+        if attempt and attempt["status"] == "pending" and attempt["pending_active"]:
             raise HTTPException(409, "This book is already being imported")
         if wishlist_target is not None:
             if attempt:
@@ -11927,10 +12003,12 @@ async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn |
             ) from exc
         with transaction() as con:
             attempt = con.execute(
-                "SELECT status FROM librarr_imports WHERE idempotency_key=?",
-                (key,),
+                "SELECT status, "
+                "CASE WHEN status='pending' AND datetime(updated_at) > datetime('now', ?) THEN 1 ELSE 0 END AS pending_active "
+                "FROM librarr_imports WHERE idempotency_key=?",
+                (_librarr_pending_window_modifier(), key),
             ).fetchone()
-            if attempt and attempt["status"] == "pending":
+            if attempt and attempt["status"] == "pending" and attempt["pending_active"]:
                 raise HTTPException(409, "This book is already being imported")
             if attempt:
                 con.execute(
@@ -11996,8 +12074,33 @@ async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn |
         return {"id": candidate_id, "status": current_status, "remote_id": remote_id}
     except (httpx.HTTPError, ValueError) as exc:
         message = safe_error_message(exc, limit=1000)
-        with transaction() as con: con.execute("UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=?",(message,key))
+        with transaction() as con:
+            con.execute(
+                "UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP "
+                "WHERE idempotency_key=? AND status='pending'",
+                (message, key),
+            )
         raise HTTPException(502, f"Librarr request failed: {message}")
+    except BaseException as exc:
+        message = (
+            "Librarr wishlist import was interrupted before completion"
+            if isinstance(exc, asyncio.CancelledError)
+            else safe_error_message(exc, limit=1000) or "Librarr wishlist import failed unexpectedly"
+        )
+        try:
+            with transaction() as con:
+                con.execute(
+                    "UPDATE librarr_imports SET status='failed',error=?,updated_at=CURRENT_TIMESTAMP "
+                    "WHERE idempotency_key=? AND status='pending'",
+                    (message, key),
+                )
+        except Exception:
+            LOGGER.warning(
+                "Could not mark interrupted Librarr wishlist import %s as failed",
+                key,
+                exc_info=True,
+            )
+        raise
 
 
 @app.get("/api/librarr/search")
@@ -12185,8 +12288,9 @@ def list_librarr_handoffs(candidate_id: Annotated[int | None, Query(gt=0)] = Non
 _DISCONNECTED_IMPORT_HEADERS = {"Cache-Control": "no-store"}
 
 
-@fenced_async
-async def _import_csv_upload(file: UploadFile, request: Request | None = None):
+async def _read_csv_upload_bytes(
+    file: UploadFile, request: Request | None = None
+) -> bytes | JSONResponse:
     content = bytearray()
     while chunk := await file.read(1024 * 1024):
         content.extend(chunk)
@@ -12204,16 +12308,16 @@ async def _import_csv_upload(file: UploadFile, request: Request | None = None):
             status_code=499,
             headers=_DISCONNECTED_IMPORT_HEADERS,
         )
+    return bytes(content)
 
-    async def _run_serialized_import() -> dict[str, Any]:
-        async with ingestion.serialize_profile_import():
-            return await ingestion.run_in_import_worker(
-                _import_csv_and_enqueue_jobs, bytes(content)
-            )
 
+async def _run_cancellable_import_task(
+    runner: Callable[[], Coroutine[Any, Any, dict[str, Any]]],
+    request: Request | None = None,
+) -> dict[str, Any] | JSONResponse:
     try:
         if request is None:
-            return await _run_serialized_import()
+            return await runner()
 
         disconnected = False
 
@@ -12226,7 +12330,7 @@ async def _import_csv_upload(file: UploadFile, request: Request | None = None):
                     return
                 await asyncio.sleep(0.02)
 
-        import_task = asyncio.create_task(_run_serialized_import())
+        import_task = asyncio.create_task(runner())
         watcher_task = asyncio.create_task(_watch_disconnect(import_task))
         try:
             return await import_task
@@ -12258,7 +12362,46 @@ async def _import_csv_upload(file: UploadFile, request: Request | None = None):
         raise HTTPException(400, safe_error_message(exc)) from exc
 
 
-def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
+@fenced_async
+async def _preview_csv_upload(file: UploadFile, request: Request | None = None):
+    payload = await _read_csv_upload_bytes(file, request)
+    if isinstance(payload, JSONResponse):
+        return payload
+
+    async def _run_preview() -> dict[str, Any]:
+        return await ingestion.run_in_import_worker(preview_csv, payload)
+
+    return await _run_cancellable_import_task(_run_preview, request)
+
+
+@fenced_async
+async def _import_csv_upload(
+    file: UploadFile,
+    request: Request | None = None,
+    *,
+    invalid_rating_mode: str = "fail",
+):
+    try:
+        normalized_mode = ingestion._normalize_invalid_rating_mode(invalid_rating_mode)
+    except ValueError as exc:
+        raise HTTPException(400, safe_error_message(exc)) from exc
+
+    payload = await _read_csv_upload_bytes(file, request)
+    if isinstance(payload, JSONResponse):
+        return payload
+
+    async def _run_serialized_import() -> dict[str, Any]:
+        async with ingestion.serialize_profile_import():
+            return await ingestion.run_in_import_worker(
+                _import_csv_and_enqueue_jobs, payload, normalized_mode
+            )
+
+    return await _run_cancellable_import_task(_run_serialized_import, request)
+
+
+def _import_csv_and_enqueue_jobs(
+    content: bytes, invalid_rating_mode: str = "fail"
+) -> dict[str, Any]:
     ingestion._check_import_worker_abort()
     queued_job_id: str | None = None
     if import_csv is ingestion.import_csv:
@@ -12271,6 +12414,8 @@ def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
         result = import_csv(
             content,
             include_shelves=True,
+            include_diagnostics=True,
+            invalid_rating_mode=invalid_rating_mode,
             before_commit=_enqueue_in_import_transaction,
         )
     else:
@@ -12279,23 +12424,55 @@ def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
         queued_job_id = enqueue_followup_job("score")
         enqueue_followup_job("read_work_identities")
     shelves = result["shelves"]
-    return {
+    response: dict[str, Any] = {
         "imported": result["imported"],
         "source": result["source"],
         "shelves": shelves,
         "shelf_items": sum(int(v) for v in shelves.values()) if isinstance(shelves, dict) else 0,
         "job_id": queued_job_id,
     }
+    for diag_key in (
+        "total_rows",
+        "duplicates_merged",
+        "skipped",
+        "invalid_ratings",
+        "skip_reasons",
+        "truncated_skips",
+        "invalid_rating_rows",
+        "truncated_invalid_ratings",
+        "duplicate_rows",
+        "truncated_duplicates",
+    ):
+        if diag_key in result:
+            response[diag_key] = result[diag_key]
+    return response
+
+
+@app.post("/api/import/csv/preview")
+async def preview_reading_csv(request: Request, file: Annotated[UploadFile, File()]):
+    return await _preview_csv_upload(file, request)
 
 
 @app.post("/api/import/csv")
-async def reading_csv(request: Request, file: Annotated[UploadFile, File()]):
-    return await _import_csv_upload(file, request)
+async def reading_csv(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    invalid_rating_mode: Annotated[str, Form()] = "fail",
+):
+    return await _import_csv_upload(
+        file, request, invalid_rating_mode=invalid_rating_mode
+    )
 
 
 @app.post("/api/import/goodreads/csv")
-async def goodreads_csv(request: Request, file: Annotated[UploadFile, File()]):
-    return await _import_csv_upload(file, request)
+async def goodreads_csv(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    invalid_rating_mode: Annotated[str, Form()] = "fail",
+):
+    return await _import_csv_upload(
+        file, request, invalid_rating_mode=invalid_rating_mode
+    )
 
 
 @fenced_async
@@ -13062,6 +13239,8 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int
 def _source_toggle_job_id(
     source_id: int, source, became_enabled: bool, purged_demo: int
 ) -> str | None:
+    if became_enabled and source["kind"] == "association":
+        return enqueue_followup_job("score")
     if became_enabled and source["kind"] not in {"builtin", "association"}:
         if _completed_one_time_snapshot(source):
             return enqueue_followup_job("score")
@@ -13231,7 +13410,9 @@ def toggle_source(source_id:int):
         updated_source = con.execute(
             "SELECT * FROM sources WHERE id=?", (source_id,)
         ).fetchone()
-    if became_enabled and source["kind"] not in {"builtin", "association"}:
+    if became_enabled and source["kind"] == "association":
+        job_id = enqueue_followup_job("score")
+    elif became_enabled and source["kind"] not in {"builtin", "association"}:
         if _completed_one_time_snapshot(source):
             job_id = enqueue_followup_job("score")
         else:
@@ -14848,6 +15029,15 @@ def _save_digest_settings(updates: dict):
         merged["channels"] = [ch for ch in merged["channels"] if ch != "discord"]
         if not merged["channels"]:
             merged["enabled"] = False
+    if (
+        "channels" not in updates
+        and "webhook_url" in updates
+        and not str(updates.get("webhook_url") or "").strip()
+        and "webhook" in merged["channels"]
+    ):
+        merged["channels"] = [ch for ch in merged["channels"] if ch != "webhook"]
+        if not merged["channels"]:
+            merged["enabled"] = False
     try:
         validate_digest_config(merged, previous=existing)
     except ValueError as exc:
@@ -14882,6 +15072,10 @@ def _save_digest_settings(updates: dict):
         "digest_smtp_security": merged["smtp_security"],
         "digest_smtp_username": merged["smtp_username"],
         "digest_smtp_password": merged["smtp_password"],
+        "digest_webhook_url": merged["webhook_url"],
+        "digest_webhook_format": merged["webhook_format"],
+        "digest_webhook_auth_header": merged["webhook_auth_header"],
+        "digest_webhook_secret": merged["webhook_secret"],
     }
     untouched_digest_secrets = [
         setting_key
@@ -14889,6 +15083,9 @@ def _save_digest_settings(updates: dict):
             "digest_discord_webhook_url": "discord_webhook_url",
             "digest_smtp_username": "smtp_username",
             "digest_smtp_password": "smtp_password",
+            "digest_webhook_url": "webhook_url",
+            "digest_webhook_auth_header": "webhook_auth_header",
+            "digest_webhook_secret": "webhook_secret",
         }.items()
         if update_key not in updates
     ]
@@ -15005,7 +15202,7 @@ def test_digest(payload: DigestTestIn = DigestTestIn()):
         else:
             configured = [
                 candidate
-                for candidate in ("discord", "email")
+                for candidate in ("discord", "email", "webhook")
                 if has_digest_channel_credentials(config, candidate)
             ]
             if len(configured) != 1:

@@ -36,6 +36,12 @@ type SetupLinkSessionResult = {
 
 export type SetupLinkErrorStatus = 'invalid' | 'expired' | 'used' | 'revoked' | 'rate_limited';
 
+export type ActiveSessionUser = {
+	username: string;
+	display_name: string;
+	has_local_username?: boolean;
+};
+
 const SETUP_LINK_HEADERS = {
 	'cache-control': 'no-store',
 	'referrer-policy': 'no-referrer'
@@ -60,6 +66,13 @@ export const load: PageServerLoad = async (event) => {
 	}
 	const clientIp = currentClientIp() ?? resolveClientAddress(event);
 	const clientLabel = currentClientLabel() ?? resolveClientLabel(event);
+	const activeSessionUser: ActiveSessionUser | undefined = event.locals?.user
+		? {
+				username: event.locals.user.username,
+				display_name: event.locals.user.display_name,
+				has_local_username: event.locals.user.has_local_username
+			}
+		: undefined;
 	try {
 		const info = await withRequestContext({ clientIp, clientLabel }, () =>
 			engine<SetupLinkInspectResult>(`/auth/setup-link/${encodeURIComponent(token)}`)
@@ -69,7 +82,8 @@ export const load: PageServerLoad = async (event) => {
 			username: info.username,
 			display_name: info.display_name,
 			purpose: info.purpose,
-			expires_at: info.expires_at
+			expires_at: info.expires_at,
+			...(activeSessionUser ? { activeSessionUser } : {})
 		};
 	} catch (error) {
 		if (error instanceof EngineError && error.status === 429) {
@@ -111,11 +125,27 @@ export const actions: Actions = {
 		} else if (password && confirm_password !== password) {
 			fieldErrors.confirm_password = 'Passwords do not match.';
 		}
+		if (event.locals?.user) {
+			const submittedTarget = String(form.get('target_username') || '').trim().toLowerCase();
+			const activeUsername = event.locals.user.username.trim().toLowerCase();
+			const rawConfirmSwitch = String(form.get('confirm_session_switch') || '')
+				.trim()
+				.toLowerCase();
+			const confirmedSwitch =
+				rawConfirmSwitch.length > 0 && rawConfirmSwitch !== '0' && rawConfirmSwitch !== 'false';
+			if ((!submittedTarget || submittedTarget !== activeUsername) && !confirmedSwitch) {
+				fieldErrors.confirm_session_switch =
+					'Confirm that you want to sign out the current account before continuing.';
+			}
+		}
 		if (Object.keys(fieldErrors).length > 0) {
 			return fail(400, {
 				formId: 'setupPassword' as const,
 				error: true as const,
-				message: fieldErrors.password ?? fieldErrors.confirm_password!,
+				message:
+					fieldErrors.password ??
+					fieldErrors.confirm_password ??
+					fieldErrors.confirm_session_switch!,
 				fieldErrors
 			});
 		}

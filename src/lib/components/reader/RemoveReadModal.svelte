@@ -1,11 +1,194 @@
+<script module lang="ts">
+  import { tick } from "svelte";
+  import { resolveFocusTarget, type FocusTarget } from "#lib/actions/modal-focus.js";
+  import {
+    clientFetchErrorMessage,
+    payloadErrorMessage,
+  } from "#lib/client-errors.js";
+  import type { ScoreMutationFence } from "#lib/job-tracker.js";
+  import {
+    buildReadDeletionFocusTargets,
+    formatReadRemovalConfirmation,
+    preserveFocusAfterReadDeletion,
+    shouldWarnGoodreadsFeedSync,
+    type ReadingHistoryDeleteTarget,
+    type RestoredCandidateSummary,
+  } from "#lib/reading-history-delete.js";
+  import type { RemoveReadBookItem } from "./types.js";
+
+  export type RemoveReadDeletedResult = {
+    deletedId: number;
+    updatedCandidateIds: Set<number>;
+    restoredCandidates: RestoredCandidateSummary[];
+    stillSuppressed: boolean;
+  };
+
+  async function executeRemoveRead(params: {
+    item: RemoveReadBookItem;
+    surface: "history" | "recent";
+    targetStatus: ReadingHistoryDeleteTarget;
+    nextFocusId: number | null;
+    profileHeaders: Record<string, string>;
+    getEpoch?: () => number;
+    beginScoreMutation?: (actionKey: string) => ScoreMutationFence;
+    onScoreJobQueued?: (actionKey: string, payload: unknown, trackedSeq?: number) => void;
+    setPending: (next: boolean) => void;
+    setError: (next: string) => void;
+    setRestoreFocus: (next: boolean) => void;
+    onDeleted?: (result: RemoveReadDeletedResult) => void;
+    announceActionSuccess?: (message: string) => void;
+    onAfterDeleteRefresh?: () => Promise<void> | void;
+    isFocusLost?: () => boolean;
+  }): Promise<void> {
+    const {
+      item,
+      surface,
+      targetStatus,
+      nextFocusId,
+      profileHeaders,
+      getEpoch,
+      beginScoreMutation,
+      onScoreJobQueued,
+      setPending,
+      setError,
+      setRestoreFocus,
+      onDeleted,
+      announceActionSuccess,
+      onAfterDeleteRefresh,
+      isFocusLost,
+    } = params;
+    const expectedEpoch = getEpoch?.();
+    setPending(true);
+    setError("");
+    const mutationFence = beginScoreMutation?.("history-delete") ?? null;
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}`, {
+        method: "DELETE",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({ target_status: targetStatus }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        deleted_id?: number;
+        target_status?: string;
+        updated_candidate_ids?: number[];
+        restored_candidates?: RestoredCandidateSummary[];
+        still_suppressed_by_other_read?: boolean;
+        job_id?: string | number | null;
+        message?: string;
+        detail?: string;
+      };
+      if (expectedEpoch !== undefined && getEpoch && getEpoch() !== expectedEpoch) {
+        setPending(false);
+        return;
+      }
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Could not remove this book from read history.",
+          ),
+        );
+      }
+      onScoreJobQueued?.("history-delete", payload, mutationFence?.seq);
+      mutationFence?.finish();
+      const deletedId =
+        typeof payload.deleted_id === "number" ? payload.deleted_id : item.id;
+      const updatedCandidateIds = new Set(
+        Array.isArray(payload.updated_candidate_ids)
+          ? payload.updated_candidate_ids.filter(
+              (cid): cid is number => Number.isInteger(cid) && cid > 0,
+            )
+          : [],
+      );
+      const restoredCandidates = Array.isArray(payload.restored_candidates)
+        ? payload.restored_candidates
+        : [];
+      const stillSuppressed = Boolean(payload.still_suppressed_by_other_read);
+
+      setRestoreFocus(false);
+      await tick();
+      setPending(false);
+      setError("");
+      onDeleted?.({
+        deletedId,
+        updatedCandidateIds,
+        restoredCandidates,
+        stillSuppressed,
+      });
+
+      await tick();
+      preserveFocusAfterReadDeletion({
+        surface,
+        nextFocusId,
+        deletedId,
+      });
+      announceActionSuccess?.(
+        formatReadRemovalConfirmation({
+          title: item.title,
+          targetStatus,
+          restoredCandidates,
+          stillSuppressedByOtherRead: stillSuppressed,
+        }),
+      );
+
+      try {
+        await onAfterDeleteRefresh?.();
+      } catch {
+        // Post-delete background slice refresh failure should not surface as a modal delete failure.
+      }
+      await tick();
+      if (isFocusLost?.()) {
+        preserveFocusAfterReadDeletion({
+          surface,
+          nextFocusId,
+          deletedId,
+        });
+      }
+    } catch (err) {
+      if (expectedEpoch !== undefined && getEpoch && getEpoch() !== expectedEpoch) {
+        setPending(false);
+        return;
+      }
+      setError(
+        clientFetchErrorMessage(
+          err,
+          "Could not remove this book from read history.",
+        ),
+      );
+      setPending(false);
+      await tick();
+      if (typeof document !== "undefined") {
+        const dialogEl = document.getElementById("remove-read-dialog");
+        if (
+          dialogEl &&
+          (!document.activeElement ||
+            document.activeElement === dialogEl ||
+            !dialogEl.contains(document.activeElement))
+        ) {
+          resolveFocusTarget(
+            [
+              "[data-remove-read-submit]",
+              '[role="radio"][tabindex="0"]',
+              '[role="radio"]',
+            ],
+            dialogEl,
+          )?.focus({ preventScroll: true });
+        }
+      }
+    } finally {
+      mutationFence?.finish();
+    }
+  }
+</script>
+
 <script lang="ts">
   import { Check, RefreshCw, Trash, X } from "@lucide/svelte";
-  import type { FocusTarget } from "#lib/actions/modal-focus.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import ModalDialog from "#lib/components/ModalDialog.svelte";
   import RadioGroup from "#lib/components/RadioGroup.svelte";
-  import type { ReadingHistoryDeleteTarget } from "#lib/reading-history-delete.js";
-  import type { RemoveReadBookItem } from "./types.js";
 
   type StatusOption = {
     value: ReadingHistoryDeleteTarget;
@@ -29,27 +212,93 @@
 
   let {
     item,
+    surface = "history",
+    nextFocusId = null,
     targetStatus = $bindable<ReadingHistoryDeleteTarget>("discover"),
-    pending = false,
-    error = "",
-    warnGoodreadsFeedSync = false,
-    restoreFocus = true,
+    pending = $bindable(false),
+    error = $bindable(""),
+    warnGoodreadsFeedSync = undefined,
+    goodreadsUrl = undefined,
+    restoreFocus = $bindable(true),
     opener = undefined,
     fallback = undefined,
+    profileHeaders = {},
+    getEpoch = undefined,
+    beginScoreMutation = undefined,
+    onScoreJobQueued = undefined,
+    onDeleted = undefined,
+    announceActionSuccess = undefined,
+    onAfterDeleteRefresh = undefined,
+    isFocusLost = undefined,
     onClose,
-    onConfirm,
+    onConfirm = undefined,
   }: {
     item: RemoveReadBookItem | null;
+    surface?: "history" | "recent";
+    nextFocusId?: number | null;
     targetStatus?: ReadingHistoryDeleteTarget;
     pending?: boolean;
     error?: string;
     warnGoodreadsFeedSync?: boolean;
+    goodreadsUrl?: string | null;
     restoreFocus?: boolean;
     opener?: Element | null;
     fallback?: FocusTarget | readonly FocusTarget[];
+    profileHeaders?: Record<string, string>;
+    getEpoch?: () => number;
+    beginScoreMutation?: (actionKey: string) => ScoreMutationFence;
+    onScoreJobQueued?: (actionKey: string, payload: unknown, trackedSeq?: number) => void;
+    onDeleted?: (result: RemoveReadDeletedResult) => void;
+    announceActionSuccess?: (message: string) => void;
+    onAfterDeleteRefresh?: () => Promise<void> | void;
+    isFocusLost?: () => boolean;
     onClose: () => void;
-    onConfirm: () => void;
+    onConfirm?: () => void;
   } = $props();
+
+  const resolvedWarnGoodreadsFeedSync = $derived(
+    warnGoodreadsFeedSync ?? shouldWarnGoodreadsFeedSync(goodreadsUrl),
+  );
+  const resolvedFallback = $derived(
+    fallback ??
+      buildReadDeletionFocusTargets({
+        surface,
+        nextFocusId,
+        deletedId: item?.id ?? null,
+      }),
+  );
+
+  function handleConfirm() {
+    if (pending) return;
+    if (onConfirm) {
+      onConfirm();
+      return;
+    }
+    if (!item) return;
+    void executeRemoveRead({
+      item,
+      surface,
+      targetStatus,
+      nextFocusId,
+      profileHeaders,
+      getEpoch,
+      beginScoreMutation,
+      onScoreJobQueued,
+      setPending: (next) => {
+        pending = next;
+      },
+      setError: (next) => {
+        error = next;
+      },
+      setRestoreFocus: (next) => {
+        restoreFocus = next;
+      },
+      onDeleted,
+      announceActionSuccess,
+      onAfterDeleteRefresh,
+      isFocusLost,
+    });
+  }
 </script>
 
 {#if item}
@@ -59,9 +308,9 @@
     closeOnBackdrop={!pending}
     {restoreFocus}
     {opener}
-    {fallback}
+    fallback={resolvedFallback}
     ariaLabelledby="remove-read-title"
-    ariaDescribedby={warnGoodreadsFeedSync
+    ariaDescribedby={resolvedWarnGoodreadsFeedSync
       ? "remove-read-description remove-read-goodreads-warning"
       : "remove-read-description"}
     onClose={() => {
@@ -119,7 +368,7 @@
         completion date for recommendations.
       </p>
 
-      {#if warnGoodreadsFeedSync}
+      {#if resolvedWarnGoodreadsFeedSync}
         <div
           id="remove-read-goodreads-warning"
           data-goodreads-sync-warning
@@ -243,7 +492,7 @@
             event.preventDefault();
             return;
           }
-          onConfirm();
+          handleConfirm();
         }}
       >
         {#if pending}

@@ -1369,6 +1369,64 @@ describe('admin page load and actions', () => {
 					message: 'Use Account settings to change your own password'
 				}
 			});
+
+			// Blank current_password on reset submission fails fast with 400 before calling engine.
+			engine.mockClear();
+			const blankPw = await actions.generateSetupLink!({
+				request: makeRequest({ account_id: 'acct-2', current_password: '' }),
+				url: new URL('https://bookward.test/admin')
+			} as never);
+			expect(blankPw).toMatchObject({
+				status: 400,
+				data: {
+					formId: 'generateSetupLink-acct-2',
+					error: true,
+					fieldErrors: { current_password: 'Enter your current password.' }
+				}
+			});
+			expect(engine).not.toHaveBeenCalled();
+
+			// Reset link with current_password forwards current_password in JSON body.
+			engine.mockResolvedValueOnce({
+				account_id: 'acct-2',
+				username: 'reader',
+				display_name: 'Reader',
+				purpose: 'reset',
+				token: 'reset-token-pw',
+				expires_at: '2026-12-08T15:00:00+00:00'
+			});
+			const withPw = await actions.generateSetupLink!({
+				request: makeRequest({ account_id: 'acct-2', current_password: 'admin-secret-password' }),
+				url: new URL('https://bookward.test/admin')
+			} as never);
+			expect(engine).toHaveBeenLastCalledWith('/admin/accounts/acct-2/setup-link', {
+				method: 'POST',
+				body: JSON.stringify({ current_password: 'admin-secret-password' })
+			});
+			expect(withPw).toMatchObject({
+				formId: 'generateSetupLink-acct-2',
+				message: 'Reset link generated; active sessions and prior unused links were revoked.',
+				setupLink: { purpose: 'reset' }
+			});
+
+			// Reissuing invite link for uninitialized account returns invite copy.
+			engine.mockResolvedValueOnce({
+				account_id: 'acct-3',
+				username: 'nora',
+				display_name: 'Nora',
+				purpose: 'invite',
+				token: 'invite-token-reissued',
+				expires_at: '2026-12-08T15:00:00+00:00'
+			});
+			const inviteReissue = await actions.generateSetupLink!({
+				request: makeRequest({ account_id: 'acct-3' }),
+				url: new URL('https://bookward.test/admin')
+			} as never);
+			expect(inviteReissue).toMatchObject({
+				formId: 'generateSetupLink-acct-3',
+				message: 'Invite link generated; any prior unused link was revoked.',
+				setupLink: { purpose: 'invite' }
+			});
 		} finally {
 			if (prevPublicUrl === undefined) {
 				delete process.env.AFTERWORD_PUBLIC_URL;

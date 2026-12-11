@@ -373,6 +373,238 @@ def test_kill_switch_rejects_changed_webhook_host_and_invalid_email(tmp_path, mo
     assert row("SELECT value FROM settings WHERE key='digest_email_to'")["value"] == "reader@example.com"
 
 
+def test_disabling_schedule_and_unchecking_channels_skip_unchanged_host_checks(tmp_path, monkeypatch):
+    import socket
+    from fastapi.testclient import TestClient
+    from afterword_engine.main import app
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "disable-dns-outage.db"))
+    monkeypatch.setattr(settings, "smtp_allowed_hosts", "mail.internal")
+    dns_available = True
+
+    def fake_getaddrinfo(host, *args, **kwargs):
+        if host == "mail.internal":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 587))]
+        if not dns_available:
+            raise socket.gaierror("temporary DNS outage")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("162.159.135.42", 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    initialize()
+
+    client = TestClient(app)
+    headers = _auth_headers(client)
+    valid_webhook = "https://discord.com/api/webhooks/123/valid-hook"
+    email_fields = {
+        "email_to": "reader@example.com",
+        "email_from": "bookward@example.com",
+        "smtp_host": "mail.internal",
+    }
+
+    active = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": True,
+            "channels": ["discord", "email"],
+            "app_url": "https://books.example.com",
+            "discord_webhook_url": valid_webhook,
+            **email_fields,
+        },
+    )
+    assert active.status_code == 200
+
+    # Simulate allowlist removal breaking SMTP while Discord DNS is still healthy:
+    # unchecking email while keeping Discord active succeeds and preserves smtp_host.
+    monkeypatch.setattr(settings, "smtp_allowed_hosts", "")
+    uncheck_email_while_active = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": True,
+            "channels": ["discord"],
+            **email_fields,
+        },
+    )
+    assert uncheck_email_while_active.status_code == 200
+    assert uncheck_email_while_active.json()["digest"]["enabled"] is True
+    assert uncheck_email_while_active.json()["digest"]["channels"] == ["discord"]
+    assert uncheck_email_while_active.json()["digest"]["smtp_host"] == "mail.internal"
+
+    # Re-enable both channels with allowlist restored, then simulate both a DNS outage
+    # (breaking Discord) and allowlist removal (breaking SMTP).
+    monkeypatch.setattr(settings, "smtp_allowed_hosts", "mail.internal")
+    re_enabled = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": True,
+            "channels": ["discord", "email"],
+            **email_fields,
+        },
+    )
+    assert re_enabled.status_code == 200
+
+    dns_available = False
+    monkeypatch.setattr(settings, "smtp_allowed_hosts", "")
+
+    # Active channel saves must still reject hosts failing live DNS/allowlist checks.
+    active_discord = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": True,
+            "channels": ["discord"],
+            **email_fields,
+        },
+    )
+    assert active_discord.status_code == 400
+
+    active_email = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": True,
+            "channels": ["email"],
+            **email_fields,
+        },
+    )
+    assert active_email.status_code == 400
+
+    # Editing webhook URL or SMTP host while disabling schedule must still reject.
+    edited_webhook = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": ["discord", "email"],
+            "discord_webhook_url": "https://discord.com/api/webhooks/999/other-hook",
+            **email_fields,
+        },
+    )
+    assert edited_webhook.status_code == 400
+
+    edited_smtp = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": ["discord", "email"],
+            **email_fields,
+            "smtp_host": "smtp.other.example",
+        },
+    )
+    assert edited_smtp.status_code == 400
+
+    # Kill-switch disable (enabled=True -> False) succeeds with unchanged credentials preserved.
+    disable_schedule = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": ["discord", "email"],
+            **email_fields,
+        },
+    )
+    assert disable_schedule.status_code == 200
+    assert disable_schedule.json()["digest"]["enabled"] is False
+    assert disable_schedule.json()["digest"]["discord_webhook_set"] is True
+    assert disable_schedule.json()["digest"]["smtp_host"] == "mail.internal"
+
+    # Unchecking Discord while keeping email fails while email's SMTP host is disallowed,
+    # whereas unchecking both channels succeeds without deleting saved credentials.
+    uncheck_discord_only = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": ["email"],
+            **email_fields,
+        },
+    )
+    assert uncheck_discord_only.status_code == 400
+
+    uncheck_all = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": [],
+            **email_fields,
+        },
+    )
+    assert uncheck_all.status_code == 200
+    assert uncheck_all.json()["digest"]["channels"] == []
+    assert uncheck_all.json()["digest"]["discord_webhook_set"] is True
+    assert uncheck_all.json()["digest"]["smtp_host"] == "mail.internal"
+
+    # Editing an unchecked channel's host still validates and rejects failing hosts.
+    edited_unchecked_smtp = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": [],
+            **email_fields,
+            "smtp_host": "127.0.0.1",
+        },
+    )
+    assert edited_unchecked_smtp.status_code == 400
+
+    edited_unchecked_webhook = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": [],
+            "discord_webhook_url": "https://discord.com/api/webhooks/456/new-hook",
+            **email_fields,
+        },
+    )
+    assert edited_unchecked_webhook.status_code == 400
+
+    # Test endpoints and delivery helpers still enforce live DNS and allowlist checks.
+    test_discord = client.post("/api/digest/test", headers=headers, json={"channel": "discord"})
+    assert test_discord.status_code == 400
+    test_email = client.post("/api/digest/test", headers=headers, json={"channel": "email"})
+    assert test_email.status_code == 400
+
+    with pytest.raises(ValueError):
+        asyncio.run(digest._send_discord({"discord_webhook_url": valid_webhook}, {"content": "hi"}))
+    with pytest.raises(ValueError):
+        asyncio.run(
+            digest._send_email(
+                {
+                    "smtp_host": "mail.internal",
+                    "smtp_port": 587,
+                    "smtp_security": "starttls",
+                    "email_to": "reader@example.com",
+                    "email_from": "bookward@example.com",
+                },
+                "Subject",
+                "Body",
+            )
+        )
+
+    # Without previous config, validate_digest_config still validates every non-empty host.
+    base = {
+        "enabled": False,
+        "channels": [],
+        "day": 1,
+        "time": "09:00",
+        "timezone": "UTC",
+        "minimum_score": 80,
+        "maximum_books": 5,
+        "only_new": True,
+        "app_url": "https://books.example.com",
+        "smtp_security": "starttls",
+    }
+    with pytest.raises(ValueError):
+        digest.validate_digest_config({**base, "discord_webhook_url": valid_webhook})
+    with pytest.raises(ValueError):
+        digest.validate_digest_config({**base, "smtp_host": "mail.internal"})
+
+
 def test_stored_non_discord_webhook_is_refused_at_delivery_time(tmp_path, monkeypatch):
     import socket
 
@@ -1189,3 +1421,430 @@ def test_send_discord_offloads_dns_and_pins_transport_with_error_sanitization(mo
     assert hook_token not in str(err_info.value)
     assert public_ip not in str(err_info.value.__cause__)
     assert hook_token not in str(err_info.value.__cause__)
+
+
+@respx.mock
+def test_generic_webhook_ssrf_allowlist_and_secret_persistence(tmp_path, monkeypatch):
+    import socket
+    from fastapi.testclient import TestClient
+    from afterword_engine import database, main
+
+    db_path = tmp_path / "webhook.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "webhook_allowed_hosts", "")
+    database.initialize(seed_demo=False)
+
+    public_ip = "93.184.216.34"
+
+    def fake_getaddrinfo(host, port, *_args, **_kwargs):
+        if host == "hooks.example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, port))]
+        if host == "ntfy.internal":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.42", port))]
+        raise socket.gaierror(f"unknown host {host}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    with TestClient(main.app) as client:
+        headers = _auth_headers(client)
+        # 1. Reject loopback, private IP, and non-HTTPS public URLs when not allowlisted.
+        for bad_url in (
+            "http://127.0.0.1:8080/topic",
+            "http://10.0.0.42/topic",
+            "https://10.0.0.42/topic",
+            "http://hooks.example.com/bookward",
+            "https://ntfy.internal/bookward",
+        ):
+            res = client.put(
+                "/api/digest/settings",
+                headers=headers,
+                json={
+                    "enabled": False,
+                    "channels": ["webhook"],
+                    "webhook_url": bad_url,
+                    "webhook_auth_header": "Bearer token",
+                },
+            )
+            assert res.status_code == 400, (bad_url, res.status_code, res.text)
+
+        # 2. Reject unsigned and unauthenticated HTTPS webhooks on save (enabled or off-schedule).
+        for channels in (["webhook"], []):
+            res = client.put(
+                "/api/digest/settings",
+                headers=headers,
+                json={
+                    "enabled": False,
+                    "channels": channels,
+                    "webhook_url": "https://hooks.example.com/bookward",
+                },
+            )
+            assert res.status_code == 400, (channels, res.status_code, res.text)
+            assert "authorization header or signing secret" in res.text.lower()
+
+        # 3. Save a valid public HTTPS webhook with auth header and signing secret.
+        secret_url = "https://hooks.example.com/secret-topic-xyz?token=abc"
+        auth_value = "Bearer super-secret-token"
+        signing_secret = "hmac-signing-secret-123"
+        res = client.put(
+            "/api/digest/settings",
+            headers=headers,
+            json={
+                "enabled": False,
+                "channels": ["webhook"],
+                "webhook_url": secret_url,
+                "webhook_format": "json",
+                "webhook_auth_header": auth_value,
+                "webhook_secret": signing_secret,
+            },
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()["digest"]
+        assert body["channels"] == ["webhook"]
+        assert body["webhook_url_set"] is True
+        assert body["webhook_auth_header_set"] is True
+        assert body["webhook_secret_set"] is True
+        assert body["webhook_format"] == "json"
+        # Decrypted secrets must never be returned to the frontend.
+        serialized = json.dumps(body)
+        assert secret_url not in serialized
+        assert auth_value not in serialized
+        assert signing_secret not in serialized
+
+        # Values stored in SQLite must be Fernet-encrypted (not plaintext).
+        with database.connect() as con:
+            for key, raw in (
+                ("digest_webhook_url", secret_url),
+                ("digest_webhook_auth_header", auth_value),
+                ("digest_webhook_secret", signing_secret),
+            ):
+                row_data = con.execute(
+                    "SELECT value, secret FROM settings WHERE key=?", (key,)
+                ).fetchone()
+                assert row_data is not None
+                assert row_data["secret"] == 1
+                assert row_data["value"] != raw
+                assert raw not in row_data["value"]
+
+        # 4. Clearing both auth header and signing secret while webhook_url remains set is rejected.
+        res = client.put(
+            "/api/digest/settings",
+            headers=headers,
+            json={
+                "enabled": False,
+                "channels": ["webhook"],
+                "webhook_auth_header": "",
+                "webhook_secret": "",
+            },
+        )
+        assert res.status_code == 400, res.text
+        assert "authorization header or signing secret" in res.text.lower()
+
+        # 5. Private/local HTTP endpoints are rejected even when explicitly allowlisted.
+        monkeypatch.setattr(
+            settings, "webhook_allowed_hosts", "ntfy.internal,10.0.0.42,127.0.0.1"
+        )
+        for private_http in (
+            "http://ntfy.internal:8080/bookward",
+            "http://10.0.0.42:8080/bookward",
+            "http://127.0.0.1:8080/bookward",
+        ):
+            res = client.put(
+                "/api/digest/settings",
+                headers=headers,
+                json={
+                    "enabled": False,
+                    "channels": ["webhook"],
+                    "webhook_url": private_http,
+                    "webhook_auth_header": auth_value,
+                    "webhook_secret": signing_secret,
+                },
+            )
+            assert res.status_code == 400, (private_http, res.status_code, res.text)
+            assert "https" in res.text.lower()
+
+        # 6. Allowlisted private HTTPS host is accepted with signing secret only (no auth header).
+        res = client.put(
+            "/api/digest/settings",
+            headers=headers,
+            json={
+                "enabled": False,
+                "channels": ["webhook"],
+                "webhook_url": "https://ntfy.internal:8443/bookward",
+                "webhook_format": "text",
+                "webhook_auth_header": "",
+                "webhook_secret": signing_secret,
+            },
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["digest"]["webhook_format"] == "text"
+        assert res.json()["digest"]["webhook_url_set"] is True
+        assert res.json()["digest"]["webhook_auth_header_set"] is False
+        assert res.json()["digest"]["webhook_secret_set"] is True
+
+        # 7. Public HTTPS host is accepted with authorization header only (no signing secret).
+        res = client.put(
+            "/api/digest/settings",
+            headers=headers,
+            json={
+                "enabled": False,
+                "channels": ["webhook"],
+                "webhook_url": "https://hooks.example.com/auth-only",
+                "webhook_format": "json",
+                "webhook_auth_header": auth_value,
+                "webhook_secret": "",
+            },
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["digest"]["webhook_auth_header_set"] is True
+        assert res.json()["digest"]["webhook_secret_set"] is False
+
+
+@respx.mock
+def test_generic_webhook_json_text_hmac_and_independent_retry(tmp_path, monkeypatch):
+    import hashlib
+    import hmac
+    import socket
+    from afterword_engine import database
+
+    db_path = tmp_path / "webhook_dispatch.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "webhook_allowed_hosts", "ntfy.local")
+    database.initialize(seed_demo=False)
+
+    public_ip = "93.184.216.34"
+
+    def fake_getaddrinfo(host, port, *_args, **_kwargs):
+        if host == "hooks.example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, port))]
+        raise socket.gaierror(f"unknown host {host}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    # Seed one accepted recommended candidate.
+    with database.connect() as con:
+        cur = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,is_default) VALUES('Test Feed','https://feed.example.com','web',1,0)"
+        )
+        source_id = cur.lastrowid
+        con.execute(
+            "INSERT INTO candidates(id,title,author,description,source_id,score,explanation,status,normalized_key) "
+            "VALUES(101,'Piranesi','Susanna Clarke','Labyrinth',?,92.5,'[\"Matches literary fantasy\"]','recommended','piranesi|susanna clarke')",
+            (source_id,),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,audit_version) VALUES(101,'accepted',1)"
+        )
+        con.commit()
+
+    signing_secret = "top-secret-hmac-key"
+    auth_header = "Bearer ntfy-token-42"
+
+    # 1. Authenticated-only JSON delivery on pinned public HTTPS host (no signing secret).
+    json_route = respx.post(f"https://{public_ip}/digest-hook").mock(
+        return_value=httpx.Response(200, text="ok")
+    )
+    auth_only_values = {
+        "digest_enabled": "1",
+        "digest_channels": "webhook",
+        "digest_minimum_score": "80",
+        "digest_maximum_books": "5",
+        "digest_app_url": "https://bookward.example.com",
+        "digest_webhook_url": "https://hooks.example.com/digest-hook",
+        "digest_webhook_format": "json",
+        "digest_webhook_auth_header": auth_header,
+        "digest_webhook_secret": "",
+    }
+    test_result = asyncio.run(digest.send_digest(auth_only_values, test_channel="webhook"))
+    assert test_result["status"] == "sent"
+    assert json_route.call_count == 1
+    req = json_route.calls[0].request
+    assert req.url.host == public_ip
+    assert req.headers["host"] == "hooks.example.com"
+    assert req.headers["authorization"] == auth_header
+    assert "x-bookward-signature-256" not in req.headers
+    parsed_json = json.loads(req.content.decode("utf-8"))
+    assert parsed_json["event"] == "digest.test"
+    assert parsed_json["count"] == 0
+    assert parsed_json["books"] == []
+
+    # 2. Signed-only plain-text delivery with Title header on allowlisted private HTTPS host,
+    # failing first then retrying independently.
+    respx.routes.clear()
+    fail_route = respx.post("https://ntfy.local:8443/bookward-topic").mock(
+        return_value=httpx.Response(503, text="temporarily unavailable")
+    )
+    signed_only_values = {
+        **auth_only_values,
+        "digest_webhook_url": "https://ntfy.local:8443/bookward-topic",
+        "digest_webhook_format": "text",
+        "digest_webhook_auth_header": "",
+        "digest_webhook_secret": signing_secret,
+    }
+    run_result = asyncio.run(digest.send_digest(signed_only_values))
+    assert run_result["status"] == "failed"
+    assert fail_route.call_count == 1
+    delivery_id = run_result["deliveries"][0]["id"]
+    delivery_row = database.row(
+        "SELECT channel,status,recipient,error FROM notification_deliveries WHERE id=?",
+        (delivery_id,),
+    )
+    assert delivery_row["channel"] == "webhook"
+    assert delivery_row["status"] == "failed"
+    assert delivery_row["recipient"] == "Webhook"
+    assert "bookward-topic" not in (delivery_row["error"] or "")
+    assert "HTTP 503" in (delivery_row["error"] or "")
+
+    # Now endpoint recovers -> retry_delivery succeeds and sends Title + text/plain + HMAC (without Authorization).
+    respx.routes.clear()
+    ok_route = respx.post("https://ntfy.local:8443/bookward-topic").mock(
+        return_value=httpx.Response(200, text="accepted")
+    )
+    retry_result = asyncio.run(digest.retry_delivery(delivery_id, signed_only_values))
+    assert retry_result["status"] == "sent"
+    assert ok_route.call_count == 1
+    retry_req = ok_route.calls[0].request
+    assert retry_req.headers["content-type"].startswith("text/plain")
+    assert retry_req.headers["title"] == "Bookward: 1 new book recommendation"
+    assert "authorization" not in retry_req.headers
+    retry_sig = (
+        "sha256="
+        + hmac.new(
+            signing_secret.encode("utf-8"), retry_req.content, hashlib.sha256
+        ).hexdigest()
+    )
+    assert retry_req.headers["x-bookward-signature-256"] == retry_sig
+    assert "Piranesi" in retry_req.content.decode("utf-8")
+
+    safe = digest.safe_digest_settings(signed_only_values)
+    assert safe["channel_deliveries"]["webhook"]["status"] == "sent"
+
+
+@respx.mock
+def test_generic_webhook_pre_delivery_validation_rejects_private_http_and_unauthenticated_existing_settings(
+    tmp_path, monkeypatch
+):
+    import socket
+    from fastapi.testclient import TestClient
+    from afterword_engine import database, main
+
+    db_path = tmp_path / "webhook_pre_delivery.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "webhook_allowed_hosts", "ntfy.local,127.0.0.1")
+    database.initialize(seed_demo=False)
+
+    public_ip = "93.184.216.34"
+
+    def fake_getaddrinfo(host, port, *_args, **_kwargs):
+        if host == "hooks.example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, port))]
+        raise socket.gaierror(f"unknown host {host}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    with database.connect() as con:
+        cur = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,is_default) VALUES('Test Feed','https://feed.example.com','web',1,0)"
+        )
+        source_id = cur.lastrowid
+        con.execute(
+            "INSERT INTO candidates(id,title,author,description,source_id,score,explanation,status,normalized_key) "
+            "VALUES(201,'Dune','Frank Herbert','Arrakis',?,95.0,'[\"Matches sci-fi\"]','recommended','dune|frank herbert')",
+            (source_id,),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id,quality_status,audit_version) VALUES(201,'accepted',1)"
+        )
+        con.commit()
+
+    # Catch-all mocks to assert zero outbound requests are ever dispatched.
+    private_http_route = respx.post("http://ntfy.local:8080/bookward").mock(
+        return_value=httpx.Response(200, text="should-not-run")
+    )
+    public_https_route = respx.post(f"https://{public_ip}/unauthenticated").mock(
+        return_value=httpx.Response(200, text="should-not-run")
+    )
+
+    # 1. Existing/stored allowlisted private HTTP webhook is rejected before test, scheduled, and retry delivery.
+    private_http_values = {
+        "digest_enabled": "1",
+        "digest_channels": "webhook",
+        "digest_minimum_score": "80",
+        "digest_maximum_books": "5",
+        "digest_app_url": "https://bookward.example.com",
+        "digest_webhook_url": "http://ntfy.local:8080/bookward",
+        "digest_webhook_format": "json",
+        "digest_webhook_auth_header": "Bearer token",
+        "digest_webhook_secret": "signing-secret",
+    }
+    test_res = asyncio.run(digest.send_digest(private_http_values, test_channel="webhook"))
+    assert test_res["status"] == "failed"
+    assert "https" in (test_res["deliveries"][0]["error"] or "").lower()
+    sched_res = asyncio.run(digest.send_digest(private_http_values, automatic=True))
+    assert sched_res["status"] == "failed"
+    assert "https" in (sched_res["deliveries"][0]["error"] or "").lower()
+    retry_res = asyncio.run(
+        digest.retry_delivery(sched_res["deliveries"][0]["id"], private_http_values)
+    )
+    assert retry_res["status"] == "failed"
+    assert "https" in (retry_res["error"] or "").lower()
+    assert private_http_route.call_count == 0
+
+    # 2. Existing/stored unauthenticated and unsigned HTTPS webhook is rejected before test, scheduled, and retry delivery.
+    unauth_https_values = {
+        "digest_enabled": "1",
+        "digest_channels": "webhook",
+        "digest_minimum_score": "80",
+        "digest_maximum_books": "5",
+        "digest_app_url": "https://bookward.example.com",
+        "digest_webhook_url": "https://hooks.example.com/unauthenticated",
+        "digest_webhook_format": "json",
+        "digest_webhook_auth_header": "",
+        "digest_webhook_secret": "",
+    }
+    test_res = asyncio.run(digest.send_digest(unauth_https_values, test_channel="webhook"))
+    assert test_res["status"] == "failed"
+    assert "authorization header or signing secret" in (
+        test_res["deliveries"][0]["error"] or ""
+    ).lower()
+    sched_res = asyncio.run(digest.send_digest(unauth_https_values, automatic=True))
+    assert sched_res["status"] == "failed"
+    assert "authorization header or signing secret" in (
+        sched_res["deliveries"][0]["error"] or ""
+    ).lower()
+    retry_res = asyncio.run(
+        digest.retry_delivery(sched_res["deliveries"][0]["id"], unauth_https_values)
+    )
+    assert retry_res["status"] == "failed"
+    assert "authorization header or signing secret" in (retry_res["error"] or "").lower()
+    assert public_https_route.call_count == 0
+
+    # 3. POST /api/digest/test also rejects existing unauthenticated HTTPS or private HTTP settings with HTTP 400.
+    with TestClient(main.app) as client:
+        headers = _auth_headers(client)
+        database.upsert_settings(
+            {
+                "digest_channels": "webhook",
+                "digest_webhook_url": "https://hooks.example.com/unauthenticated",
+                "digest_webhook_auth_header": "",
+                "digest_webhook_secret": "",
+            }
+        )
+        res = client.post(
+            "/api/digest/test", headers=headers, json={"channel": "webhook"}
+        )
+        assert res.status_code == 400, res.text
+        assert "authorization header or signing secret" in res.text.lower()
+
+        database.upsert_settings(
+            {
+                "digest_channels": "webhook",
+                "digest_webhook_url": "http://ntfy.local:8080/bookward",
+                "digest_webhook_auth_header": "Bearer token",
+                "digest_webhook_secret": "",
+            }
+        )
+        res = client.post(
+            "/api/digest/test", headers=headers, json={"channel": "webhook"}
+        )
+        assert res.status_code == 400, res.text
+        assert "https" in res.text.lower()

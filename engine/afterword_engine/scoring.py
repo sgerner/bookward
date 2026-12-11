@@ -71,6 +71,7 @@ TO_READ_SHELF_PROVIDER_ORDER: tuple[tuple[str, str], ...] = (
     ("librarything", "LibraryThing"),
     ("hardcover", "Hardcover"),
     ("fable", "Fable"),
+    ("custom_csv", "Custom CSV"),
 )
 TO_READ_SHELF_PROVIDER_LABELS: dict[str, str] = dict(TO_READ_SHELF_PROVIDER_ORDER)
 VALID_TO_READ_SHELF_PROVIDERS: frozenset[str] = frozenset(TO_READ_SHELF_PROVIDER_LABELS)
@@ -86,6 +87,7 @@ SHELF_SOURCE_TO_PROVIDER: dict[str, str] = {
     "librarything_tsv": "librarything",
     "hardcover_csv": "hardcover",
     "fable_csv": "fable",
+    "custom_csv": "custom_csv",
 }
 
 
@@ -544,6 +546,16 @@ def _provider_vector_values(
     return validated, dimensions
 
 
+def _filter_rated_reads(read_history) -> list[dict]:
+    return [
+        dict(row)
+        for row in read_history
+        if isinstance(row.get("rating"), (int, float))
+        and not isinstance(row.get("rating"), bool)
+        and 0 < row["rating"] <= 5
+    ]
+
+
 def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = None):
     verify_restore_fence(for_write=True)
     verify_active_job_claim()
@@ -560,13 +572,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         else:
             verify_embedding_target_fence(con, fence)
     read_history = rows("SELECT * FROM reads ORDER BY id")
-    reads = [
-        dict(row)
-        for row in read_history
-        if isinstance(row.get("rating"), (int, float))
-        and not isinstance(row.get("rating"), bool)
-        and 0 < row["rating"] <= 5
-    ]
+    reads = _filter_rated_reads(read_history)
     read_metadata_rows = rows(
         "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
         "FROM read_metadata WHERE verified_work_id!=''"
@@ -838,6 +844,40 @@ def _calibrate_scoring_era_stage(reads, read_vectors, candidates):
     return read_profile, era_fit
 
 
+def _apply_to_read_shelf_boost(
+    candidate: dict,
+    to_read_lookup: AsymmetricIdentityLookup,
+    *,
+    candidate_keys=None,
+) -> tuple[bool, list[str]]:
+    base_score = float(candidate["score"])
+    matched_to_read_rows = to_read_lookup.matching_rows(
+        candidate, candidate_keys=candidate_keys
+    )
+    on_to_read = bool(matched_to_read_rows)
+    matched_providers: list[str] = []
+    if on_to_read:
+        matched_providers = sorted(
+            {
+                to_read_shelf_provider(srow.get("source"))
+                for srow in matched_to_read_rows
+            }
+        )
+        shelf_explanation = format_to_read_shelf_explanation(matched_providers)
+        candidate["score"] = round(min(100.0, base_score + 10.0), 1)
+        explanation = [
+            item
+            for item in (candidate.get("explanation") or [])
+            if item not in TO_READ_SHELF_EXPLANATIONS
+        ]
+        explanation.insert(0, shelf_explanation)
+        candidate["explanation"] = explanation
+    candidate["base_score"] = base_score
+    candidate["shelf_boost"] = round(float(candidate["score"]) - base_score, 1)
+    candidate["on_goodreads_to_read"] = on_to_read
+    return on_to_read, matched_providers
+
+
 def _rank_scoring_candidates_stage(
     reads,
     read_vectors,
@@ -893,31 +933,11 @@ def _rank_scoring_candidates_stage(
         ):
             hidden_ids.append(int(candidate["id"]))
             continue
-        base_score = float(candidate["score"])
-        matched_to_read_rows = to_read_lookup.matching_rows(
-            candidate, candidate_keys=candidate_keys
+        on_to_read, matched_providers = _apply_to_read_shelf_boost(
+            candidate,
+            to_read_lookup,
+            candidate_keys=candidate_keys,
         )
-        on_to_read = bool(matched_to_read_rows)
-        matched_providers: list[str] = []
-        if on_to_read:
-            matched_providers = sorted(
-                {
-                    to_read_shelf_provider(srow.get("source"))
-                    for srow in matched_to_read_rows
-                }
-            )
-            shelf_explanation = format_to_read_shelf_explanation(matched_providers)
-            candidate["score"] = round(min(100.0, base_score + 10.0), 1)
-            explanation = [
-                item
-                for item in (candidate.get("explanation") or [])
-                if item not in TO_READ_SHELF_EXPLANATIONS
-            ]
-            explanation.insert(0, shelf_explanation)
-            candidate["explanation"] = explanation
-        candidate["base_score"] = base_score
-        candidate["shelf_boost"] = round(float(candidate["score"]) - base_score, 1)
-        candidate["on_goodreads_to_read"] = on_to_read
         scored_updates.append(
             (candidate, json.dumps(candidate["explanation"]), on_to_read, matched_providers)
         )
@@ -1669,11 +1689,14 @@ def _load_library_status_context(reads: list[dict]) -> dict[str, object]:
             ).fetchall()
         ]
 
+    to_read_rows = [srow for srow in shelf_rows if srow.get("shelf") == "to-read"]
+
     return {
         "read_index": ReadIdentityIndex.from_reads(reads, retain_rows=True) if reads else None,
         "shelf_index": (
             ReadIdentityIndex.from_reads(shelf_rows, retain_rows=True) if shelf_rows else None
         ),
+        "to_read_rows": to_read_rows,
         "candidate_index": (
             ReadIdentityIndex.from_reads(candidate_rows, retain_rows=True)
             if candidate_rows
@@ -1922,6 +1945,39 @@ def _upsert_checked_candidate(
         return int(cursor.lastrowid), DORMANT_CHECK_STATUS
 
 
+def _prepare_single_book_publication_years(
+    rated_reads: list[dict],
+    item: dict,
+    matched_candidate_id: int | None,
+) -> dict:
+    """Attach verified publication years read-only for single-book scoring."""
+    from .publication_year_metadata import attach_publication_years
+
+    scoring_item = dict(item)
+    with connect() as con:
+        existing = None
+        if matched_candidate_id is not None:
+            existing = con.execute(
+                "SELECT id, release_date FROM candidates WHERE id=?",
+                (matched_candidate_id,),
+            ).fetchone()
+        if existing is None:
+            key = normalize_key(
+                str(scoring_item.get("title") or ""),
+                str(scoring_item.get("author") or "Unknown author"),
+            )
+            existing = con.execute(
+                "SELECT id, release_date FROM candidates WHERE normalized_key=?",
+                (key,),
+            ).fetchone()
+        if existing is not None:
+            scoring_item["id"] = int(existing["id"])
+            if not scoring_item.get("release_date") and existing["release_date"]:
+                scoring_item["release_date"] = existing["release_date"]
+        attach_publication_years(con, rated_reads, [scoring_item])
+    return scoring_item
+
+
 async def score_single_book(
     *,
     title: str,
@@ -1971,6 +2027,8 @@ async def score_single_book(
             or (effective_isbn and (not item["title"] or item["author"] == "Unknown author"))
         )
     )
+    enrichment_status = "skipped"
+    enrichment_warning: str | None = None
     if needs_enrichment:
         try:
             enriched_list = await enrich_book_metadata([dict(item)])
@@ -1987,12 +2045,27 @@ async def score_single_book(
                     item["genres"] = list(enriched["genres"])
                 if enriched.get("_metadata_work_id") and not item.get("openlibrary_work_id"):
                     item["openlibrary_work_id"] = enriched["_metadata_work_id"]
-        except Exception:
-            pass
+            enrichment_status = "ok"
+        except Exception as exc:
+            LOGGER.warning(
+                "Single-book metadata enrichment failed",
+                extra={
+                    "event": "check_book_enrichment_failed",
+                    "error_type": type(exc).__name__,
+                    "has_title": bool(item["title"]),
+                    "has_isbn": bool(effective_isbn),
+                },
+                exc_info=exc,
+            )
+            enrichment_status = "failed"
+            enrichment_warning = (
+                "External metadata lookup failed; scored with available book details."
+            )
 
-    reads = await asyncio.to_thread(rows, "SELECT * FROM reads")
-    library_status, library_rating, matched_library_row, matched_candidate_id = await asyncio.to_thread(
-        _resolve_single_book_library_status, item, reads
+    reads = await asyncio.to_thread(rows, "SELECT * FROM reads ORDER BY id")
+    library_ctx = await asyncio.to_thread(_load_library_status_context, reads)
+    library_status, library_rating, matched_library_row, matched_candidate_id = (
+        await asyncio.to_thread(_resolve_library_status_from_context, item, library_ctx)
     )
     if matched_library_row:
         if not item["title"] and matched_library_row.get("title"):
@@ -2007,43 +2080,63 @@ async def score_single_book(
             "No catalog record was found for that ISBN. Enter the title and author to check it instead."
         )
 
+    rated_reads = _filter_rated_reads(reads)
     score_value: float | None = None
     has_comparison_reads = False
-    if reads:
+    if rated_reads:
         if embedder is None:
             embedder = await asyncio.to_thread(get_embedder)
-        read_vectors = await cached_vectors(embedder, "read", reads, _as_numpy=True)
-        read_profile = await asyncio.to_thread(prepare_read_profile, reads, read_vectors)
+        read_vectors = await cached_vectors(
+            embedder,
+            "read",
+            rated_reads,
+            persist=False,
+            _as_numpy=True,
+        )
+        scoring_item = await asyncio.to_thread(
+            _prepare_single_book_publication_years,
+            rated_reads,
+            item,
+            matched_candidate_id,
+        )
+        read_profile = await asyncio.to_thread(
+            prepare_read_profile, rated_reads, read_vectors
+        )
         if read_profile.history_matcher is not None:
-            excluded_indices = read_profile.history_matcher.matching_indices(item)
+            excluded_indices = read_profile.history_matcher.matching_indices(scoring_item)
         else:
             single_idx = read_profile.history_index_by_identity.get(
-                book_identity(item.get("title", ""), item.get("author", ""))
+                book_identity(scoring_item.get("title", ""), scoring_item.get("author", ""))
             )
             excluded_indices = [single_idx] if single_idx is not None else []
         comparison_read_count = max(0, read_profile.size - len(set(excluded_indices)))
 
         if comparison_read_count > 0:
-            embed_input = " ".join(
-                part
-                for part in (
-                    item["title"],
-                    item["author"],
-                    " ".join(item.get("genres") or []),
-                    item.get("description") or "",
-                )
-                if part
-            ).strip()
-            raw_vec = await embedder.embed([embed_input])
+            raw_vec = await embedder.embed([document(scoring_item)])
             candidate_vector = np.asarray(raw_vec[0], dtype=np.float32)
+            era_fit = await asyncio.to_thread(
+                calibrate_publication_era_with_profile,
+                read_profile,
+                [scoring_item],
+                exclude_candidate_identity=bool(excluded_indices),
+            )
             ranked = await asyncio.to_thread(
                 rank_candidates_with_profile,
                 read_profile,
-                [item],
+                [scoring_item],
                 [candidate_vector],
                 exclude_candidate_identity=True,
+                era_fit=era_fit,
             )
-            scored = ranked[0] if ranked else item
+            scored = ranked[0] if ranked else scoring_item
+            to_read_rows = library_ctx.get("to_read_rows")
+            if isinstance(to_read_rows, list) and to_read_rows:
+                to_read_lookup = await asyncio.to_thread(
+                    AsymmetricIdentityLookup.from_rows, to_read_rows
+                )
+                await asyncio.to_thread(
+                    _apply_to_read_shelf_boost, scored, to_read_lookup
+                )
             score_value = round(float(scored.get("score", 0.0)), 1)
             explanation = list(scored.get("explanation") or [])
             has_comparison_reads = True
@@ -2053,6 +2146,11 @@ async def score_single_book(
             explanation = [
                 "This book is already in your reading history, and there are no other read books to compare it against yet. Mark another book as read to see personalized fit scores."
             ]
+    elif reads:
+        verdict = "Rate read books to personalize"
+        explanation = [
+            "Your reading history has no rated books yet. Rate at least one read book (1–5 stars) to see personalized ranking scores."
+        ]
     else:
         verdict = _fit_verdict(None, False)
         explanation = ["Import or mark a few books as read to personalize match scores."]
@@ -2084,5 +2182,7 @@ async def score_single_book(
         "has_reads": has_comparison_reads,
         "library_status": library_status,
         "library_rating": library_rating,
+        "enrichment_status": enrichment_status,
+        "enrichment_warning": enrichment_warning,
     }
 

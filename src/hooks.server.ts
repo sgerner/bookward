@@ -371,6 +371,12 @@ export const handle: Handle = async ({ event, resolve }) => {
 		}
 
 		if (isSetupPasswordPath(path)) {
+			if (session) {
+				const lookup = await sessionUser(session);
+				if (lookup.status === 'authenticated') {
+					event.locals.user = lookup.user;
+				}
+			}
 			const response = withSecurityHeaders(await resolve(event));
 			response.headers.set('cache-control', 'no-store');
 			response.headers.set('referrer-policy', 'no-referrer');

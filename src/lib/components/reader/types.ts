@@ -175,6 +175,79 @@ export type FormState =
         results: CatalogSearchResult[];
       };
       bookCheck?: BookCheckResult;
+      csvPreview?: {
+        source: string;
+        provider: string;
+        totalRows: number;
+        readyToImport: number;
+        shelves: Record<string, number>;
+        shelfItems: number;
+        duplicatesMerged: number;
+        skipped: number;
+        invalidRatings: number;
+        importableInvalidRatings: number;
+        items: Array<{
+          title: string;
+          author: string;
+          rating?: number | null;
+          readAt?: string | null;
+          isbn?: string;
+        }>;
+        truncatedItems?: boolean;
+        skipReasons: Array<{
+          rowNumber: number;
+          title: string;
+          reason: string;
+          rawValue?: string;
+        }>;
+        truncatedSkips?: boolean;
+        invalidRatingRows: Array<{
+          rowNumber: number;
+          title: string;
+          reason: string;
+          rawValue?: string;
+        }>;
+        truncatedInvalidRatings?: boolean;
+        duplicateRows: Array<{
+          rowNumber: number;
+          title: string;
+          reason: string;
+          rawValue?: string;
+        }>;
+        truncatedDuplicates?: boolean;
+      };
+      csvImport?: {
+        imported: number;
+        source: string;
+        provider: string;
+        totalRows: number;
+        shelves: Record<string, number>;
+        shelfItems: number;
+        duplicatesMerged: number;
+        skipped: number;
+        invalidRatings: number;
+        skipReasons: Array<{
+          rowNumber: number;
+          title: string;
+          reason: string;
+          rawValue?: string;
+        }>;
+        truncatedSkips?: boolean;
+        invalidRatingRows: Array<{
+          rowNumber: number;
+          title: string;
+          reason: string;
+          rawValue?: string;
+        }>;
+        truncatedInvalidRatings?: boolean;
+        duplicateRows: Array<{
+          rowNumber: number;
+          title: string;
+          reason: string;
+          rawValue?: string;
+        }>;
+        truncatedDuplicates?: boolean;
+      };
     }
   | null
   | undefined;

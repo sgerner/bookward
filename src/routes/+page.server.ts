@@ -210,7 +210,7 @@ type DigestDelivery = {
 
 type DigestSettings = {
   enabled: boolean;
-  channels: Array<"discord" | "email">;
+  channels: Array<"discord" | "email" | "webhook">;
   day: number;
   time: string;
   timezone: string;
@@ -226,11 +226,16 @@ type DigestSettings = {
   smtp_security: "none" | "starttls" | "ssl";
   smtp_username_set: boolean;
   smtp_password_set: boolean;
+  webhook_url_set?: boolean;
+  webhook_format?: "json" | "text";
+  webhook_auth_header_set?: boolean;
+  webhook_secret_set?: boolean;
   last_period: string;
   last_delivery: DigestDelivery | null;
   channel_deliveries?: {
     discord: DigestDelivery | null;
     email: DigestDelivery | null;
+    webhook?: DigestDelivery | null;
   };
 };
 
@@ -486,6 +491,10 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         smtp_security: "starttls",
         smtp_username_set: false,
         smtp_password_set: false,
+        webhook_url_set: false,
+        webhook_format: "json",
+        webhook_auth_header_set: false,
+        webhook_secret_set: false,
         last_period: "",
         last_delivery: null,
       };
@@ -1030,7 +1039,94 @@ function formatSyncedShelvesSummary(
   return `${fallbackTotal} ${fallbackNoun}`;
 }
 
-async function handleCsvImport(request: Request) {
+type CsvDiagnosticRow = {
+  rowNumber: number;
+  title: string;
+  reason: string;
+  rawValue?: string;
+};
+
+type CsvEngineDiagnosticRow = {
+  row_number?: unknown;
+  title?: unknown;
+  reason?: unknown;
+  raw_value?: unknown;
+};
+
+type CsvEngineResponse = {
+  imported: number;
+  source?: string;
+  shelves?: SyncedShelves;
+  shelf_items?: number;
+  job_id?: string | number | null;
+  total_rows?: number;
+  duplicates_merged?: number;
+  skipped?: number;
+  invalid_ratings?: number;
+  skip_reasons?: CsvEngineDiagnosticRow[];
+  truncated_skips?: boolean;
+  invalid_rating_rows?: CsvEngineDiagnosticRow[];
+  truncated_invalid_ratings?: boolean;
+  duplicate_rows?: CsvEngineDiagnosticRow[];
+  truncated_duplicates?: boolean;
+};
+
+type CsvPreviewEngineResponse = {
+  source?: string;
+  total_rows?: number;
+  ready_to_import?: number;
+  shelves?: SyncedShelves;
+  shelf_items?: number;
+  duplicates_merged?: number;
+  skipped?: number;
+  invalid_ratings?: number;
+  importable_invalid_ratings?: number;
+  items?: Array<{
+    title?: unknown;
+    author?: unknown;
+    rating?: unknown;
+    read_at?: unknown;
+    isbn?: unknown;
+  }>;
+  truncated_items?: boolean;
+  skip_reasons?: CsvEngineDiagnosticRow[];
+  truncated_skips?: boolean;
+  invalid_rating_rows?: CsvEngineDiagnosticRow[];
+  truncated_invalid_ratings?: boolean;
+  duplicate_rows?: CsvEngineDiagnosticRow[];
+  truncated_duplicates?: boolean;
+};
+
+function normalizeCsvDiagnosticRows(
+  rows?: CsvEngineDiagnosticRow[] | null,
+): CsvDiagnosticRow[] {
+  if (!Array.isArray(rows)) return [];
+  return rows.slice(0, 50).map((entry) => {
+    const rawValue = String(entry?.raw_value ?? "").slice(0, 160);
+    return {
+      rowNumber: Math.max(1, Math.trunc(Number(entry?.row_number ?? 1) || 1)),
+      title: String(entry?.title ?? "(untitled)").slice(0, 200),
+      reason: String(entry?.reason ?? "").slice(0, 240),
+      ...(rawValue ? { rawValue } : {}),
+    };
+  });
+}
+
+function normalizeCsvShelves(shelves?: SyncedShelves | null): Record<string, number> {
+  return {
+    "to-read": Math.max(0, Math.trunc(Number(shelves?.["to-read"] ?? 0) || 0)),
+    "currently-reading": Math.max(
+      0,
+      Math.trunc(Number(shelves?.["currently-reading"] ?? 0) || 0),
+    ),
+    "did-not-finish": Math.max(
+      0,
+      Math.trunc(Number(shelves?.["did-not-finish"] ?? 0) || 0),
+    ),
+  };
+}
+
+async function handleCsvPreview(request: Request) {
   let incoming: FormData;
   try {
     incoming = await request.formData();
@@ -1048,13 +1144,136 @@ async function handleCsvImport(request: Request) {
   const body = new FormData();
   body.set("file", file, file.name);
   try {
-    const result = await engine<{
-      imported: number;
-      source?: string;
-      shelves?: SyncedShelves;
-      shelf_items?: number;
-      job_id?: string | number | null;
-    }>(
+    const result = await engine<CsvPreviewEngineResponse>(
+      "/api/import/csv/preview",
+      { method: "POST", body, signal: request.signal },
+      120_000,
+    );
+    const source = String(result.source ?? "goodreads_csv");
+    const provider = formatReadingSourceProvider(source);
+    const shelves = normalizeCsvShelves(result.shelves);
+    const shelfItems =
+      typeof result.shelf_items === "number"
+        ? Math.max(0, Math.trunc(result.shelf_items))
+        : shelves["to-read"] + shelves["currently-reading"] + shelves["did-not-finish"];
+    const readyToImport = Math.max(0, Math.trunc(Number(result.ready_to_import ?? 0) || 0));
+    const totalRows = Math.max(0, Math.trunc(Number(result.total_rows ?? readyToImport) || 0));
+    const duplicatesMerged = Math.max(
+      0,
+      Math.trunc(Number(result.duplicates_merged ?? 0) || 0),
+    );
+    const skipped = Math.max(0, Math.trunc(Number(result.skipped ?? 0) || 0));
+    const invalidRatings = Math.max(
+      0,
+      Math.trunc(Number(result.invalid_ratings ?? 0) || 0),
+    );
+    const importableInvalidRatings = Math.max(
+      0,
+      Math.trunc(Number(result.importable_invalid_ratings ?? 0) || 0),
+    );
+    const rawItems = Array.isArray(result.items) ? result.items : [];
+    const items = rawItems.slice(0, 25).flatMap((entry) => {
+      const title = String(entry?.title ?? "").trim();
+      const author = String(entry?.author ?? "").trim();
+      if (!title) return [];
+      const rating =
+        typeof entry?.rating === "number" && Number.isFinite(entry.rating)
+          ? entry.rating
+          : null;
+      const readAt =
+        typeof entry?.read_at === "string" && entry.read_at.trim()
+          ? entry.read_at.trim()
+          : null;
+      const isbn =
+        typeof entry?.isbn === "string" && entry.isbn.trim()
+          ? entry.isbn.trim()
+          : undefined;
+      return [{ title, author, rating, readAt, ...(isbn ? { isbn } : {}) }];
+    });
+    const skipReasons = normalizeCsvDiagnosticRows(result.skip_reasons);
+    const invalidRatingRows = normalizeCsvDiagnosticRows(result.invalid_rating_rows);
+    const duplicateRows = normalizeCsvDiagnosticRows(result.duplicate_rows);
+    const summaryParts = [
+      `Detected ${provider}`,
+      `${readyToImport} book${readyToImport === 1 ? "" : "s"} ready`,
+    ];
+    if (shelfItems > 0) {
+      summaryParts.push(`${shelfItems} shelf item${shelfItems === 1 ? "" : "s"}`);
+    }
+    if (invalidRatings > 0) {
+      summaryParts.push(
+        `${invalidRatings} invalid rating${invalidRatings === 1 ? "" : "s"}`,
+      );
+    }
+    return {
+      message: `${summaryParts.join(" · ")}.`,
+      csvPreview: {
+        source,
+        provider,
+        totalRows,
+        readyToImport,
+        shelves,
+        shelfItems,
+        duplicatesMerged,
+        skipped,
+        invalidRatings,
+        importableInvalidRatings,
+        items,
+        ...(result.truncated_items || readyToImport > items.length
+          ? { truncatedItems: true }
+          : {}),
+        skipReasons,
+        ...(result.truncated_skips || skipped > skipReasons.length
+          ? { truncatedSkips: true }
+          : {}),
+        invalidRatingRows,
+        ...(result.truncated_invalid_ratings ||
+        invalidRatings > invalidRatingRows.length
+          ? { truncatedInvalidRatings: true }
+          : {}),
+        duplicateRows,
+        ...(result.truncated_duplicates ||
+        duplicatesMerged > duplicateRows.length
+          ? { truncatedDuplicates: true }
+          : {}),
+      },
+    };
+  } catch (error) {
+    return fail(engineStatus(error), { message: message(error) });
+  }
+}
+
+async function handleCsvImport(request: Request) {
+  let incoming: FormData;
+  try {
+    incoming = await request.formData();
+  } catch (error) {
+    if (isPayloadTooLarge(error)) {
+      return fail(413, { message: GOODREADS_CSV_LIMIT_MESSAGE });
+    }
+    throw error;
+  }
+  const file = incoming.get("file");
+  if (!(file instanceof File) || file.size === 0)
+    return fail(400, { message: "Choose a CSV or TSV library export." });
+  if (file.size > GOODREADS_CSV_MAX_BYTES)
+    return fail(413, { message: GOODREADS_CSV_LIMIT_MESSAGE });
+  const rawInvalidRatingMode = String(
+    incoming.get("invalid_rating_mode") ?? "",
+  ).trim();
+  const invalidRatingMode = z
+    .enum(["fail", "import_unrated", "skip_row"])
+    .safeParse(rawInvalidRatingMode || "fail");
+  if (!invalidRatingMode.success) {
+    return fail(400, { message: "Invalid rating handling mode." });
+  }
+  const body = new FormData();
+  body.set("file", file, file.name);
+  if (rawInvalidRatingMode) {
+    body.set("invalid_rating_mode", invalidRatingMode.data);
+  }
+  try {
+    const result = await engine<CsvEngineResponse>(
       "/api/import/csv",
       { method: "POST", body, signal: request.signal },
       120_000,
@@ -1070,6 +1289,70 @@ async function handleCsvImport(request: Request) {
         ? `Synced ${shelfSummary} from ${provider}`
         : `Imported ${result.imported} ${noun} and synced ${shelfSummary} from ${provider}`
       : `Imported ${result.imported} ${noun} from ${provider}`;
+    const hasDiagnostics =
+      typeof result.total_rows === "number" ||
+      typeof result.duplicates_merged === "number" ||
+      typeof result.skipped === "number" ||
+      typeof result.invalid_ratings === "number" ||
+      Array.isArray(result.skip_reasons);
+    const csvImport = hasDiagnostics
+      ? (() => {
+          const shelves = normalizeCsvShelves(result.shelves);
+          const shelfItems =
+            typeof result.shelf_items === "number"
+              ? Math.max(0, Math.trunc(result.shelf_items))
+              : shelves["to-read"] +
+                shelves["currently-reading"] +
+                shelves["did-not-finish"];
+          const duplicatesMerged = Math.max(
+            0,
+            Math.trunc(Number(result.duplicates_merged ?? 0) || 0),
+          );
+          const skipped = Math.max(
+            0,
+            Math.trunc(Number(result.skipped ?? 0) || 0),
+          );
+          const invalidRatings = Math.max(
+            0,
+            Math.trunc(Number(result.invalid_ratings ?? 0) || 0),
+          );
+          const skipReasons = normalizeCsvDiagnosticRows(result.skip_reasons);
+          const invalidRatingRows = normalizeCsvDiagnosticRows(
+            result.invalid_rating_rows,
+          );
+          const duplicateRows = normalizeCsvDiagnosticRows(
+            result.duplicate_rows,
+          );
+          return {
+            imported: Math.max(0, Math.trunc(Number(result.imported ?? 0) || 0)),
+            source: String(result.source ?? "goodreads_csv"),
+            provider,
+            totalRows: Math.max(
+              0,
+              Math.trunc(Number(result.total_rows ?? result.imported ?? 0) || 0),
+            ),
+            shelves,
+            shelfItems,
+            duplicatesMerged,
+            skipped,
+            invalidRatings,
+            skipReasons,
+            ...(result.truncated_skips || skipped > skipReasons.length
+              ? { truncatedSkips: true }
+              : {}),
+            invalidRatingRows,
+            ...(result.truncated_invalid_ratings ||
+            invalidRatings > invalidRatingRows.length
+              ? { truncatedInvalidRatings: true }
+              : {}),
+            duplicateRows,
+            ...(result.truncated_duplicates ||
+            duplicatesMerged > duplicateRows.length
+              ? { truncatedDuplicates: true }
+              : {}),
+          };
+        })()
+      : undefined;
     const jobId = normalizeQueuedJobId(result.job_id);
     if (jobId) {
       const job = await waitForJob(jobId, 20);
@@ -1077,6 +1360,7 @@ async function handleCsvImport(request: Request) {
         return {
           message: `${importSummary} and refreshed recommendations.`,
           reloadWorkspace: true,
+          ...(csvImport ? { csvImport } : {}),
         };
       }
       if (job.status === "failed") {
@@ -1084,6 +1368,7 @@ async function handleCsvImport(request: Request) {
           message:
             sanitizeJobError(job.error) ||
             `${importSummary}, but recommendation refresh failed.`,
+          ...(csvImport ? { csvImport } : {}),
         });
       }
       return {
@@ -1091,11 +1376,13 @@ async function handleCsvImport(request: Request) {
         reloadWorkspace: true,
         job_id: jobId,
         pending: true,
+        ...(csvImport ? { csvImport } : {}),
       };
     }
     return {
       message: `${importSummary}.`,
       reloadWorkspace: true,
+      ...(csvImport ? { csvImport } : {}),
     };
   } catch (error) {
     return fail(engineStatus(error), { message: message(error) });
@@ -2196,6 +2483,8 @@ export const actions: Actions = {
           | "rejected"
           | null;
         library_rating?: number | null;
+        enrichment_status?: "ok" | "failed" | "skipped";
+        enrichment_warning?: string | null;
       }>("/api/check-book", {
         method: "POST",
         body: JSON.stringify(payload),
@@ -3394,6 +3683,9 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  previewCsv: async ({ request }) => {
+    return handleCsvPreview(request);
+  },
   importCsv: async ({ request }) => {
     return handleCsvImport(request);
   },
@@ -4114,8 +4406,8 @@ export const actions: Actions = {
     const enabled = data.get("enabled") === "on";
     const channels = data
       .getAll("channels")
-      .filter((value): value is "discord" | "email" =>
-        value === "discord" || value === "email",
+      .filter((value): value is "discord" | "email" | "webhook" =>
+        value === "discord" || value === "email" || value === "webhook",
       );
     const day = z.coerce.number().int().min(1).max(7).safeParse(data.get("day"));
     const time = z
@@ -4144,6 +4436,14 @@ export const actions: Actions = {
     const smtpSecurity = z
       .enum(["none", "starttls", "ssl"])
       .safeParse(data.get("smtpSecurity"));
+    const rawWebhookFormat = data.get("webhookFormat");
+    const webhookFormat = z
+      .enum(["json", "text"])
+      .safeParse(
+        rawWebhookFormat === null || String(rawWebhookFormat).trim() === ""
+          ? "json"
+          : rawWebhookFormat,
+      );
     if (
       !day.success ||
       !time.success ||
@@ -4152,7 +4452,8 @@ export const actions: Actions = {
       !maximumBooks.success ||
       !appUrl.success ||
       !smtpPort.success ||
-      !smtpSecurity.success
+      !smtpSecurity.success ||
+      !webhookFormat.success
     )
       return fail(400, { message: "Choose valid digest timing and delivery settings." });
 
@@ -4162,6 +4463,9 @@ export const actions: Actions = {
     const smtpHost = String(data.get("smtpHost") || "").trim();
     const smtpUsername = String(data.get("smtpUsername") || "").trim();
     const smtpPassword = String(data.get("smtpPassword") || "");
+    const genericWebhookUrl = String(data.get("webhookUrl") || "").trim();
+    const webhookAuthHeader = String(data.get("webhookAuthHeader") || "").trim();
+    const webhookSecret = String(data.get("webhookSecret") || "");
     const payload: Record<string, unknown> = {
       enabled,
       channels,
@@ -4177,6 +4481,7 @@ export const actions: Actions = {
       smtp_host: smtpHost,
       smtp_port: smtpPort.data,
       smtp_security: smtpSecurity.data,
+      webhook_format: webhookFormat.data,
     };
     // Secret inputs are optional on purpose: an empty password/webhook should
     // keep the encrypted value already stored by the engine. Explicit clear
@@ -4190,6 +4495,12 @@ export const actions: Actions = {
       if (smtpUsername) payload.smtp_username = smtpUsername;
       if (smtpPassword) payload.smtp_password = smtpPassword;
     }
+    if (data.get("clearWebhook") === "on") payload.webhook_url = "";
+    else if (genericWebhookUrl) payload.webhook_url = genericWebhookUrl;
+    if (data.get("clearWebhookAuthHeader") === "on") payload.webhook_auth_header = "";
+    else if (webhookAuthHeader) payload.webhook_auth_header = webhookAuthHeader;
+    if (data.get("clearWebhookSecret") === "on") payload.webhook_secret = "";
+    else if (webhookSecret) payload.webhook_secret = webhookSecret;
     try {
       const saved = await engine<{ digest?: DigestSettings }>(
         "/api/digest/settings",
@@ -4209,10 +4520,16 @@ export const actions: Actions = {
     }
   },
   sendDigestTest: async ({ request }) => {
-    const channel = z.enum(["discord", "email"]).safeParse(
+    const channel = z.enum(["discord", "email", "webhook"]).safeParse(
       (await request.formData()).get("channel"),
     );
     if (!channel.success) return fail(400, { message: "Choose a digest channel to test." });
+    const channelLabel =
+      channel.data === "discord"
+        ? "Discord"
+        : channel.data === "webhook"
+          ? "Webhook"
+          : "Email";
     try {
       const queued = await engine<{ job_id: string }>("/api/digest/test", {
         method: "POST",
@@ -4236,13 +4553,13 @@ export const actions: Actions = {
         });
       if (job.status !== "complete")
         return {
-          message: `${channel.data === "discord" ? "Discord" : "Email"} test is still running (${queued.job_id.slice(0, 8)}).`,
+          message: `${channelLabel} test is still running (${queued.job_id.slice(0, 8)}).`,
           job_id: queued.job_id,
           pending: true,
           ...digestDelta,
         };
       return {
-        message: `${channel.data === "discord" ? "Discord" : "Email"} test sent.`,
+        message: `${channelLabel} test sent.`,
         ...digestDelta,
       };
     } catch (error) {

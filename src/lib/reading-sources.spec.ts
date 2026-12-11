@@ -31,6 +31,7 @@ describe("formatReadingSourceLabel", () => {
       "Hardcover CSV export",
     );
     expect(formatReadingSourceLabel("fable_csv")).toBe("Fable CSV export");
+    expect(formatReadingSourceLabel("custom_csv")).toBe("Custom CSV export");
     expect(formatReadingSourceLabel("goodreads_rss")).toBe(
       "Goodreads read shelf RSS",
     );
@@ -64,6 +65,7 @@ describe("formatReadingSourceLabel", () => {
     );
     expect(formatReadingSourceProvider("hardcover_csv")).toBe("Hardcover");
     expect(formatReadingSourceProvider("fable_csv")).toBe("Fable");
+    expect(formatReadingSourceProvider("custom_csv")).toBe("Custom CSV");
     expect(formatReadingSourceProvider(undefined)).toBe("Goodreads");
   });
 });

@@ -350,7 +350,9 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 		const channel = kind.startsWith('digest:test:')
 			? kind.slice('digest:test:'.length)
 			: job.actionKey.slice('digest-test-'.length);
-		return `${channel === 'discord' ? 'Discord' : 'Email'} test sent.`;
+		const label =
+			channel === 'discord' ? 'Discord' : channel === 'webhook' ? 'Webhook' : 'Email';
+		return `${label} test sent.`;
 	}
 	if (kind === 'digest:manual' || kind === 'digest:force' || job.actionKey === 'digest-run') {
 		if (result?.status === 'skipped') {
@@ -1452,6 +1454,7 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 			}
 
 			if (kind.startsWith('association:')) {
+				applySettledSources(result?.sources, seq);
 				if (!result?.skipped) {
 					needsDiscoverRefresh = true;
 				}
@@ -1544,7 +1547,7 @@ export function createActionJobCoordinator(options: ActionJobCoordinatorOptions)
 				}
 			}
 
-			if (kind === 'sync' || kind === 'sync_due') {
+			if (kind === 'sync' || kind === 'sync_due' || kind.startsWith('association:')) {
 				applySettledSources(result?.sources, seq);
 			}
 

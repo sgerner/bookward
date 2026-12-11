@@ -358,3 +358,148 @@ def test_provider_receives_reads_beyond_runner_seed_limit(database):
     result = asyncio.run(run_association_provider(RecordingProvider(), reads, persist=False))
     assert result.seeds == 25
     assert result.edges == result.persisted == 0
+    assert row("SELECT * FROM sources WHERE url='association://recording'") is None
+
+
+def test_run_association_provider_persisted_health_transitions_and_preserves_last_scanned(database):
+    class ToggleProvider:
+        provider = "health_demo"
+
+        def __init__(self):
+            self.mode = "ok"
+
+        async def collect(self, _reads):
+            if self.mode == "ok":
+                return [
+                    Association(
+                        provider=self.provider,
+                        seed_read_id=1,
+                        external_id="/works/OLHEALTH1",
+                        title="Healthy Pick",
+                        author="Author One",
+                        source_url="https://openlibrary.org/works/OLHEALTH1",
+                    )
+                ]
+            if self.mode == "empty":
+                return []
+            raise RuntimeError("HTTP 503 Service Unavailable")
+
+    provider = ToggleProvider()
+
+    first = asyncio.run(run_association_provider(provider, []))
+    assert first.persisted == 1
+    after_ok = row(
+        "SELECT name,kind,enabled,lifecycle,last_status,last_scanned_at,last_attempted_at "
+        "FROM sources WHERE url='association://health_demo'"
+    )
+    assert after_ok is not None
+    assert after_ok["kind"] == "association"
+    assert after_ok["enabled"] == 0
+    assert after_ok["lifecycle"] == "permanent"
+    assert after_ok["last_status"] == "ok:1"
+    assert after_ok["last_scanned_at"]
+    assert after_ok["last_attempted_at"]
+
+    # Pin an older last_scanned_at to verify empty:0 and error:* preserve it.
+    with transaction() as con:
+        con.execute(
+            "UPDATE sources SET last_scanned_at='2026-01-01 00:00:00', "
+            "last_attempted_at='2026-01-01 00:00:00' WHERE url='association://health_demo'"
+        )
+
+    provider.mode = "empty"
+    second = asyncio.run(run_association_provider(provider, []))
+    assert second.persisted == 0
+    after_empty = row(
+        "SELECT last_status,last_scanned_at,last_attempted_at "
+        "FROM sources WHERE url='association://health_demo'"
+    )
+    assert after_empty["last_status"] == "empty:0"
+    assert after_empty["last_scanned_at"] == "2026-01-01 00:00:00"
+    assert after_empty["last_attempted_at"] != "2026-01-01 00:00:00"
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE sources SET last_attempted_at='2026-01-02 00:00:00' "
+            "WHERE url='association://health_demo'"
+        )
+
+    provider.mode = "fail"
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        asyncio.run(run_association_provider(provider, []))
+    after_fail = row(
+        "SELECT last_status,last_scanned_at,last_attempted_at "
+        "FROM sources WHERE url='association://health_demo'"
+    )
+    assert after_fail["last_status"] == "error:HTTP 503 Service Unavailable"
+    assert after_fail["last_scanned_at"] == "2026-01-01 00:00:00"
+    assert after_fail["last_attempted_at"] != "2026-01-02 00:00:00"
+
+
+@pytest.mark.parametrize(
+    ("raw_message", "expected_status", "forbidden"),
+    [
+        (
+            "Traceback (most recent call last):\n  File \"/app/engine/x.py\", line 12\nRuntimeError: boom",
+            "error:The request could not be completed.",
+            ("/app/engine", "Traceback"),
+        ),
+        (
+            "sqlite3.OperationalError: unable to open database file /var/lib/bookward/afterword.db",
+            "error:The request could not be completed.",
+            ("/var/lib/bookward", "sqlite3.OperationalError"),
+        ),
+        (
+            "401 Unauthorized for https://reader:topsecret@api.example.test/v1?api_key=abc123",
+            None,
+            ("topsecret", "abc123"),
+        ),
+        (
+            "Upstream rejected Bearer supersecrettoken and bkw_tokenvalue123",
+            None,
+            ("supersecrettoken", "bkw_tokenvalue123"),
+        ),
+    ],
+)
+def test_run_association_provider_sanitizes_source_error_status(
+    database, raw_message, expected_status, forbidden
+):
+    class LeakyProvider:
+        provider = "leaky_provider"
+
+        async def collect(self, _reads):
+            raise RuntimeError(raw_message)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(run_association_provider(LeakyProvider(), [], persist=True))
+
+    source = row(
+        "SELECT kind,enabled,lifecycle,last_status,last_scanned_at,last_attempted_at "
+        "FROM sources WHERE url='association://leaky_provider'"
+    )
+    assert source is not None
+    assert source["kind"] == "association"
+    assert source["enabled"] == 0
+    assert source["lifecycle"] == "permanent"
+    assert source["last_scanned_at"] is None
+    assert source["last_attempted_at"] is not None
+    assert source["last_status"].startswith("error:")
+    if expected_status is not None:
+        assert source["last_status"] == expected_status
+    for secret in forbidden:
+        assert secret not in source["last_status"]
+
+
+def test_run_association_provider_persist_false_never_writes_sources_on_failure(database):
+    class EphemeralBrokenProvider:
+        provider = "google_books_ephemeral"
+
+        async def collect(self, _reads):
+            raise RuntimeError("quota exceeded")
+
+    with pytest.raises(RuntimeError, match="quota exceeded"):
+        asyncio.run(run_association_provider(EphemeralBrokenProvider(), [], persist=False))
+
+    assert row("SELECT * FROM sources WHERE url='association://google_books_ephemeral'") is None
+    failed = row("SELECT status,error FROM association_runs WHERE provider='google_books_ephemeral'")
+    assert failed == {"status": "failed", "error": "quota exceeded"}

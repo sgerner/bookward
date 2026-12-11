@@ -1,7 +1,10 @@
+export type DigestChannel = "discord" | "email" | "webhook";
+export type WebhookFormat = "json" | "text";
+
 export type DigestDeliverySummary = {
   id: string | number;
   period_key?: string | null;
-  channel: "discord" | "email";
+  channel: DigestChannel;
   status: "pending" | "sent" | "failed" | string;
   recipient?: string | null;
   candidate_ids?: string | number[] | null;
@@ -15,13 +18,13 @@ export type DigestDeliverySummary = {
 export type SentDigestEdition = {
   period_key: string;
   href: string;
-  channels: Array<"discord" | "email">;
+  channels: DigestChannel[];
   sent_at: string | null;
 };
 
 export type SavedDigestSettings = {
   enabled: boolean;
-  channels: Array<"discord" | "email">;
+  channels: DigestChannel[];
   day: number;
   time: string;
   timezone: string;
@@ -37,10 +40,15 @@ export type SavedDigestSettings = {
   smtp_security: "none" | "starttls" | "ssl";
   smtp_username_set: boolean;
   smtp_password_set: boolean;
+  webhook_url_set?: boolean;
+  webhook_format?: WebhookFormat;
+  webhook_auth_header_set?: boolean;
+  webhook_secret_set?: boolean;
   last_delivery?: DigestDeliverySummary | null;
   channel_deliveries?: {
     discord?: DigestDeliverySummary | null;
     email?: DigestDeliverySummary | null;
+    webhook?: DigestDeliverySummary | null;
   } | null;
 };
 
@@ -48,6 +56,7 @@ export type DigestFormDraft = {
   enabled: boolean;
   discord: boolean;
   email: boolean;
+  webhook?: boolean;
   day: number;
   time: string;
   timezone: string;
@@ -65,6 +74,13 @@ export type DigestFormDraft = {
   smtpUsername: string;
   smtpPassword: string;
   clearSmtpCredentials: boolean;
+  webhookUrl?: string;
+  webhookFormat?: WebhookFormat;
+  webhookAuthHeader?: string;
+  webhookSecret?: string;
+  clearWebhook?: boolean;
+  clearWebhookAuthHeader?: boolean;
+  clearWebhookSecret?: boolean;
 };
 
 function normalizeUrl(value: string): string {
@@ -84,10 +100,16 @@ function isValidEmailAddress(value: string): boolean {
 
 export function hasSavedDigestChannelCredentials(
   saved: SavedDigestSettings,
-  channel: "discord" | "email",
+  channel: DigestChannel,
 ): boolean {
   if (channel === "discord") {
     return Boolean(saved.discord_webhook_set);
+  }
+  if (channel === "webhook") {
+    return (
+      Boolean(saved.webhook_url_set) &&
+      (Boolean(saved.webhook_auth_header_set) || Boolean(saved.webhook_secret_set))
+    );
   }
   const port = Number(saved.smtp_port);
   const validPort = Number.isInteger(port) && port >= 1 && port <= 65535;
@@ -113,7 +135,14 @@ export function hasUnsavedDigestChanges(
   const savedChannels = Array.isArray(saved.channels) ? saved.channels : [];
   const savedDiscord = savedChannels.includes("discord");
   const savedEmail = savedChannels.includes("email");
-  if (draft.discord !== savedDiscord || draft.email !== savedEmail) return true;
+  const savedWebhook = savedChannels.includes("webhook");
+  if (
+    draft.discord !== savedDiscord ||
+    draft.email !== savedEmail ||
+    Boolean(draft.webhook) !== savedWebhook
+  ) {
+    return true;
+  }
   if (Number(draft.day) !== Number(saved.day)) return true;
   if (draft.time.trim() !== String(saved.time ?? "").trim()) return true;
   if (draft.timezone.trim() !== String(saved.timezone ?? "").trim()) return true;
@@ -138,13 +167,26 @@ export function hasUnsavedDigestChanges(
   ) {
     return true;
   }
+  const savedWebhookFormat = saved.webhook_format ?? "json";
+  const draftWebhookFormat = draft.webhookFormat ?? savedWebhookFormat;
+  if (draftWebhookFormat !== savedWebhookFormat) return true;
+  if (
+    String(draft.webhookUrl ?? "").trim() !== "" ||
+    String(draft.webhookAuthHeader ?? "").trim() !== "" ||
+    String(draft.webhookSecret ?? "") !== "" ||
+    Boolean(draft.clearWebhook) ||
+    Boolean(draft.clearWebhookAuthHeader) ||
+    Boolean(draft.clearWebhookSecret)
+  ) {
+    return true;
+  }
   return false;
 }
 
 export function shouldShowDigestTestButton(
   saved: SavedDigestSettings,
   draft: DigestFormDraft,
-  channel: "discord" | "email",
+  channel: DigestChannel,
 ): boolean {
   const savedChannels = Array.isArray(saved.channels) ? saved.channels : [];
   if (channel === "discord") {
@@ -153,6 +195,14 @@ export function shouldShowDigestTestButton(
       savedChannels.includes("discord") ||
       draft.discord ||
       draft.discordWebhook.trim() !== ""
+    );
+  }
+  if (channel === "webhook") {
+    return (
+      hasSavedDigestChannelCredentials(saved, "webhook") ||
+      savedChannels.includes("webhook") ||
+      Boolean(draft.webhook) ||
+      String(draft.webhookUrl ?? "").trim() !== ""
     );
   }
   return (
@@ -170,7 +220,7 @@ export function shouldShowDigestTestButton(
 export function canTestDigestChannel(
   saved: SavedDigestSettings,
   draft: DigestFormDraft,
-  channel: "discord" | "email",
+  channel: DigestChannel,
 ): boolean {
   return (
     hasSavedDigestChannelCredentials(saved, channel) &&
@@ -185,7 +235,7 @@ export function canRunDigestNow(
   const savedChannels = Array.isArray(saved.channels) ? saved.channels : [];
   return (
     savedChannels.length > 0 &&
-    (draft.discord || draft.email) &&
+    (draft.discord || draft.email || Boolean(draft.webhook)) &&
     !hasUnsavedDigestChanges(saved, draft)
   );
 }
@@ -195,7 +245,7 @@ export function visibleDigestDeliveries(
 ): DigestDeliverySummary[] {
   if (saved.channel_deliveries && typeof saved.channel_deliveries === "object") {
     const entries: DigestDeliverySummary[] = [];
-    for (const channel of ["discord", "email"] as const) {
+    for (const channel of ["discord", "email", "webhook"] as const) {
       const delivery = saved.channel_deliveries[channel];
       if (delivery && !String(delivery.period_key ?? "").startsWith("test-")) {
         entries.push(delivery);
@@ -234,7 +284,9 @@ export function sentDigestEditions(
     const periodKey = String(entry.period_key ?? "").trim();
     if (!periodKey || periodKey.startsWith("test-")) continue;
     const channel =
-      entry.channel === "discord" || entry.channel === "email"
+      entry.channel === "discord" ||
+      entry.channel === "email" ||
+      entry.channel === "webhook"
         ? entry.channel
         : null;
     const timestamp =

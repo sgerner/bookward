@@ -8634,13 +8634,18 @@ def test_seed_run_id_pins_cold_and_warm_continuation_reranking_and_fences_owners
 
             with profile_scope("legacy"):
                 legacy_db_path = profile_database_path()
+                run_session_id = row(
+                    "SELECT session_id FROM recommendation_runs WHERE id=?",
+                    (warm_seed_run,),
+                )["session_id"]
+                assert run_session_id.startswith("sess:")
             with database_path_override(legacy_db_path), profile_scope(other["profile_id"]):
                 _, wrong_prof_run_id = main_module.tracked_recommendations(
                     status="recommended",
                     limit=8,
                     offset=16,
                     seed_run_id=warm_seed_run,
-                    session_id=owner_session,
+                    session_id=run_session_id,
                 )
                 wrong_prof_meta = json.loads(
                     row(
@@ -8660,7 +8665,7 @@ def test_seed_run_id_pins_cold_and_warm_continuation_reranking_and_fences_owners
                     limit=8,
                     offset=16,
                     seed_run_id=warm_seed_run,
-                    session_id=owner_session,
+                    session_id=run_session_id,
                 )
                 clone_meta = json.loads(
                     row(

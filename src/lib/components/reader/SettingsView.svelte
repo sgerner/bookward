@@ -13,9 +13,11 @@
     Compass,
     Copy,
     Database,
+    Download,
     ExternalLink,
     KeyRound,
     Library,
+    Link2,
     Mail,
     MessageCircle,
     RefreshCw,
@@ -64,6 +66,7 @@
     clientFetchErrorMessage,
     payloadErrorMessage,
   } from "#lib/client-errors.js";
+  import { downloadCsvTemplate } from "#lib/csv-template.js";
   import {
     canRunDigestNow,
     canTestDigestChannel,
@@ -99,7 +102,7 @@
   } from "#lib/librarr.js";
   import { formatLlmCatalogStatus } from "#lib/live-status.js";
   import type { DecisionFilter, View } from "#lib/page-state.js";
-  import RemoveReadModal from "./RemoveReadModal.svelte";
+  import type RemoveReadModalType from "./RemoveReadModal.svelte";
   import {
     deriveRecentReads,
     type DateOverridePatch,
@@ -112,6 +115,7 @@
     subscribeCachedReadingHistoryItems,
   } from "./shared-rating-session.js";
   import type {
+    FormState,
     MediaType,
     OptimisticFactory,
     PageHistoryItem,
@@ -139,6 +143,7 @@
     data,
     profile,
     history,
+    formState = null,
     backupStatus = $bindable<BackupStatus | null>(null),
     catalogQuality = $bindable<CatalogQuality>(EMPTY_CATALOG_QUALITY),
     hasLoadedCatalogQuality = $bindable<boolean>(false),
@@ -177,6 +182,7 @@
     data: ReaderPageData;
     profile: PageProfile;
     history: PageHistoryItem[];
+    formState?: FormState;
     backupStatus?: BackupStatus | null;
     catalogQuality?: CatalogQuality;
     hasLoadedCatalogQuality?: boolean;
@@ -205,7 +211,7 @@
       surface: "recent";
       listIds: number[];
       opener: HTMLElement;
-      modalComponent: typeof RemoveReadModal;
+      modalComponent: typeof RemoveReadModalType;
     }) => void;
     beginScoreMutation?: (actionKey: string) => {
       seq: number;
@@ -229,6 +235,117 @@
   } = $props();
 
   const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
+  let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
+  let removeReadModalPromise: Promise<typeof RemoveReadModalType> | null = null;
+  let removeReadChunkLoadingId = $state<number | null>(null);
+  let removeReadChunkError = $state("");
+  let removeReadChunkErrorRequest = $state<{
+    item: RemoveReadBookItem;
+    listIds: number[];
+    opener: HTMLElement;
+  } | null>(null);
+  let removeReadOpenRequestId = 0;
+
+  onDestroy(() => {
+    removeReadOpenRequestId += 1;
+  });
+
+  function loadRemoveReadModal() {
+    if (RemoveReadModalComponent) {
+      return Promise.resolve(RemoveReadModalComponent);
+    }
+    removeReadModalPromise ??= import("./RemoveReadModal.svelte")
+      .then((mod) => {
+        RemoveReadModalComponent = mod.default;
+        return mod.default;
+      })
+      .catch((error) => {
+        removeReadModalPromise = null;
+        throw error;
+      });
+    return removeReadModalPromise;
+  }
+
+  function restoreRemoveReadTriggerFocus(
+    itemId: number,
+    opener: HTMLElement | null,
+  ) {
+    if (typeof document === "undefined") return;
+    const target =
+      (opener &&
+      opener.isConnected &&
+      opener.getAttribute("aria-disabled") !== "true"
+        ? opener
+        : null) ??
+      document.querySelector<HTMLElement>(
+        `[data-remove-read-trigger="recent-${itemId}"]`,
+      ) ??
+      document.getElementById("recent-reads-view-history");
+    target?.focus({ preventScroll: true });
+  }
+
+  function requestRemoveRead(request: {
+    item: RemoveReadBookItem;
+    listIds: number[];
+    opener: HTMLElement;
+  }) {
+    if (!onRequestRemoveRead) return;
+    removeReadChunkError = "";
+    removeReadChunkErrorRequest = null;
+    const requestId = ++removeReadOpenRequestId;
+    if (RemoveReadModalComponent) {
+      removeReadChunkLoadingId = null;
+      onRequestRemoveRead({
+        item: request.item,
+        surface: "recent",
+        listIds: request.listIds,
+        opener: request.opener,
+        modalComponent: RemoveReadModalComponent,
+      });
+      return;
+    }
+    removeReadChunkLoadingId = request.item.id;
+    void loadRemoveReadModal()
+      .then((modalComponent) => {
+        if (requestId !== removeReadOpenRequestId) return;
+        removeReadChunkLoadingId = null;
+        removeReadChunkError = "";
+        removeReadChunkErrorRequest = null;
+        onRequestRemoveRead({
+          item: request.item,
+          surface: "recent",
+          listIds: request.listIds,
+          opener: request.opener,
+          modalComponent,
+        });
+      })
+      .catch(async () => {
+        if (requestId !== removeReadOpenRequestId) return;
+        removeReadChunkLoadingId = null;
+        removeReadChunkErrorRequest = request;
+        removeReadChunkError = "Remove from read dialog could not be loaded.";
+        await tick();
+        restoreRemoveReadTriggerFocus(request.item.id, request.opener);
+      });
+  }
+
+  function retryRemoveRead() {
+    if (!removeReadChunkErrorRequest) return;
+    const retryRequest = removeReadChunkErrorRequest;
+    const freshListIds = recentReads.map((entry) => entry.id);
+    const opener = retryRequest.opener.isConnected
+      ? retryRequest.opener
+      : ((typeof document !== "undefined"
+          ? document.querySelector<HTMLElement>(
+              `[data-remove-read-trigger="recent-${retryRequest.item.id}"]`,
+            )
+          : null) ?? retryRequest.opener);
+    requestRemoveRead({
+      item: retryRequest.item,
+      listIds: freshListIds.length > 0 ? freshListIds : retryRequest.listIds,
+      opener,
+    });
+  }
   let historyRatingOverrides = $state<Record<number, number | null>>(
     ratingSession.getOverrides(),
   );
@@ -241,6 +358,122 @@
   let cachedReadingHistoryItems = $state<ReadingHistoryItem[]>(
     untrack(() => getOrCreateReadingHistoryCacheEntry(readingHistoryCacheKey).items),
   );
+
+  type CsvPreviewPayload = NonNullable<NonNullable<FormState>["csvPreview"]>;
+  type CsvImportPayload = NonNullable<NonNullable<FormState>["csvImport"]>;
+  type CsvDiagnosticItem = CsvPreviewPayload["skipReasons"][number];
+
+  let dismissedCsvPreview = $state.raw<CsvPreviewPayload | null>(null);
+  let dismissedCsvImport = $state.raw<CsvImportPayload | null>(null);
+  let lastCsvPreviewRef: CsvPreviewPayload | null = null;
+  let csvInvalidRatingMode = $state<"import_unrated" | "skip_row">("import_unrated");
+
+  $effect(() => {
+    const current = formState?.csvPreview ?? null;
+    if (current && current !== lastCsvPreviewRef) {
+      lastCsvPreviewRef = current;
+      csvInvalidRatingMode = "import_unrated";
+    }
+  });
+
+  const activeCsvPreview = $derived(
+    formState?.csvPreview && formState.csvPreview !== dismissedCsvPreview
+      ? formState.csvPreview
+      : null,
+  );
+  const activeCsvImport = $derived(
+    formState?.csvImport && formState.csvImport !== dismissedCsvImport
+      ? formState.csvImport
+      : null,
+  );
+
+  function handleCsvFileChange() {
+    dismissedCsvPreview = formState?.csvPreview ?? null;
+    dismissedCsvImport = formState?.csvImport ?? null;
+    csvInvalidRatingMode = "import_unrated";
+  }
+
+  function formatCsvPreviewSummary(preview: CsvPreviewPayload): string {
+    const parts = [
+      `Detected format: ${preview.provider}`,
+      `${preview.readyToImport} book${preview.readyToImport === 1 ? "" : "s"} ready`,
+    ];
+    if (preview.shelfItems > 0) {
+      parts.push(
+        `${preview.shelfItems} shelf item${preview.shelfItems === 1 ? "" : "s"}`,
+      );
+    }
+    if (preview.duplicatesMerged > 0) {
+      parts.push(
+        `${preview.duplicatesMerged} duplicate${preview.duplicatesMerged === 1 ? "" : "s"} merged`,
+      );
+    }
+    if (preview.skipped > 0) {
+      parts.push(`${preview.skipped} skipped`);
+    }
+    if (preview.invalidRatings > 0) {
+      parts.push(
+        `${preview.invalidRatings} invalid rating${preview.invalidRatings === 1 ? "" : "s"}`,
+      );
+    }
+    return parts.join(" · ");
+  }
+
+  function formatCsvImportSummary(imp: CsvImportPayload): string {
+    const parts = [
+      `Imported ${imp.imported} book${imp.imported === 1 ? "" : "s"} from ${imp.provider}`,
+    ];
+    if (imp.shelfItems > 0) {
+      parts.push(
+        `${imp.shelfItems} shelf item${imp.shelfItems === 1 ? "" : "s"}`,
+      );
+    }
+    if (imp.duplicatesMerged > 0) {
+      parts.push(
+        `${imp.duplicatesMerged} duplicate${imp.duplicatesMerged === 1 ? "" : "s"} merged`,
+      );
+    }
+    if (imp.skipped > 0) {
+      parts.push(`${imp.skipped} skipped`);
+    }
+    if (imp.invalidRatings > 0) {
+      parts.push(
+        `${imp.invalidRatings} invalid rating${imp.invalidRatings === 1 ? "" : "s"}`,
+      );
+    }
+    return parts.join(" · ");
+  }
+
+  function combineCsvIssueRows(
+    skipReasons: CsvDiagnosticItem[],
+    invalidRatingRows: CsvDiagnosticItem[],
+  ): CsvDiagnosticItem[] {
+    const seen = new Set<string>();
+    const combined: CsvDiagnosticItem[] = [];
+    for (const item of [...invalidRatingRows, ...skipReasons]) {
+      const key = `${item.rowNumber}:${item.reason}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      combined.push(item);
+    }
+    combined.sort((a, b) => a.rowNumber - b.rowNumber);
+    return combined;
+  }
+
+  const csvImportButtonLabel = $derived.by(() => {
+    if (!activeCsvPreview) return "Import CSV or TSV";
+    const plannedBooks =
+      csvInvalidRatingMode === "import_unrated"
+        ? activeCsvPreview.readyToImport + activeCsvPreview.importableInvalidRatings
+        : activeCsvPreview.readyToImport;
+    if (plannedBooks > 0) {
+      return `Import ${plannedBooks} book${plannedBooks === 1 ? "" : "s"}`;
+    }
+    if (activeCsvPreview.shelfItems > 0) {
+      return `Sync ${activeCsvPreview.shelfItems} shelf item${activeCsvPreview.shelfItems === 1 ? "" : "s"}`;
+    }
+    return "Import CSV or TSV";
+  });
 
   $effect(() => {
     ratingSession.setHandlers({
@@ -981,11 +1214,19 @@
   let digestSmtpSecurityOverride = $state<"none" | "starttls" | "ssl" | null>(
     null,
   );
+  let digestWebhookOverride = $state<boolean | null>(null);
+  let digestWebhookFormatOverride = $state<"json" | "text" | null>(null);
   let digestDiscordWebhook = $state("");
   let digestClearDiscord = $state(false);
   let digestSmtpUsername = $state("");
   let digestSmtpPassword = $state("");
   let digestClearSmtpCredentials = $state(false);
+  let digestWebhookUrl = $state("");
+  let digestWebhookAuthHeader = $state("");
+  let digestWebhookSecret = $state("");
+  let digestClearWebhook = $state(false);
+  let digestClearWebhookAuthHeader = $state(false);
+  let digestClearWebhookSecret = $state(false);
   type DigestPreviewBook = {
     id: number;
     title: string;
@@ -1002,6 +1243,7 @@
   };
   let digestDiscordExpanded = $state(false);
   let digestEmailExpanded = $state(false);
+  let digestWebhookExpanded = $state(false);
   let digestPreview = $state<DigestPreviewData | null>(null);
   let digestPreviewLoading = $state(false);
   let digestPreviewError = $state("");
@@ -1021,6 +1263,7 @@
     digestPreviewLoading = false;
     digestDiscordExpanded = false;
     digestEmailExpanded = false;
+    digestWebhookExpanded = false;
     revokedApiTokenIds = new Set();
     apiTokenScope = DEFAULT_API_TOKEN_SCOPE;
     apiTokenExpiration = DEFAULT_API_TOKEN_EXPIRATION;
@@ -1075,8 +1318,24 @@
     unreadableSecretSet.has("digest_smtp_username") ||
       unreadableSecretSet.has("digest_smtp_password"),
   );
+  const hasUnreadableDigestWebhookUrl = $derived(
+    unreadableSecretSet.has("digest_webhook_url"),
+  );
+  const hasUnreadableDigestWebhookAuthHeader = $derived(
+    unreadableSecretSet.has("digest_webhook_auth_header"),
+  );
+  const hasUnreadableDigestWebhookSecret = $derived(
+    unreadableSecretSet.has("digest_webhook_secret"),
+  );
+  const hasUnreadableDigestWebhook = $derived(
+    hasUnreadableDigestWebhookUrl ||
+      hasUnreadableDigestWebhookAuthHeader ||
+      hasUnreadableDigestWebhookSecret,
+  );
   const hasUnreadableDigestSecret = $derived(
-    hasUnreadableDigestDiscord || hasUnreadableDigestSmtp,
+    hasUnreadableDigestDiscord ||
+      hasUnreadableDigestSmtp ||
+      hasUnreadableDigestWebhook,
   );
   const digestSettings = $derived(profile.digest);
   const digestEnabled = $derived(
@@ -1090,6 +1349,9 @@
   );
   const digestEmail = $derived(
     digestEmailOverride ?? digestSettings.channels.includes("email"),
+  );
+  const digestWebhook = $derived(
+    digestWebhookOverride ?? digestSettings.channels.includes("webhook"),
   );
   const digestDay = $derived(digestDayOverride ?? digestSettings.day);
   const digestTime = $derived(digestTimeOverride ?? digestSettings.time);
@@ -1118,10 +1380,14 @@
   const digestSmtpSecurity = $derived(
     digestSmtpSecurityOverride ?? digestSettings.smtp_security,
   );
+  const digestWebhookFormat = $derived(
+    digestWebhookFormatOverride ?? digestSettings.webhook_format ?? "json",
+  );
   const digestDraft = $derived({
     enabled: digestEnabled,
     discord: digestDiscord,
     email: digestEmail,
+    webhook: digestWebhook,
     day: digestDay,
     time: digestTime,
     timezone: digestTimezone,
@@ -1139,17 +1405,30 @@
     smtpUsername: digestSmtpUsername,
     smtpPassword: digestSmtpPassword,
     clearSmtpCredentials: digestClearSmtpCredentials,
+    webhookUrl: digestWebhookUrl,
+    webhookFormat: digestWebhookFormat,
+    webhookAuthHeader: digestWebhookAuthHeader,
+    webhookSecret: digestWebhookSecret,
+    clearWebhook: digestClearWebhook,
+    clearWebhookAuthHeader: digestClearWebhookAuthHeader,
+    clearWebhookSecret: digestClearWebhookSecret,
   });
   const digestDirty = $derived(
     hasUnsavedDigestChanges(digestSettings, digestDraft) ||
       (hasUnreadableDigestDiscord && digestClearDiscord) ||
-      (hasUnreadableDigestSmtp && digestClearSmtpCredentials),
+      (hasUnreadableDigestSmtp && digestClearSmtpCredentials) ||
+      (hasUnreadableDigestWebhookUrl && digestClearWebhook) ||
+      (hasUnreadableDigestWebhookAuthHeader && digestClearWebhookAuthHeader) ||
+      (hasUnreadableDigestWebhookSecret && digestClearWebhookSecret),
   );
   const showDiscordFields = $derived(
     digestDiscord || digestDiscordExpanded || hasUnreadableDigestDiscord,
   );
   const showEmailFields = $derived(
     digestEmail || digestEmailExpanded || hasUnreadableDigestSmtp,
+  );
+  const showWebhookFields = $derived(
+    digestWebhook || digestWebhookExpanded || hasUnreadableDigestWebhook,
   );
   const channelDigestDeliveries = $derived(visibleDigestDeliveries(digestSettings));
   const sentDigestEditionList = $derived(
@@ -1299,6 +1578,7 @@
       onlyNew: digestOnlyNewOverride,
       discord: digestDiscordOverride,
       email: digestEmailOverride,
+      webhook: digestWebhookOverride,
       day: digestDayOverride,
       time: digestTimeOverride,
       timezone: digestTimezoneOverride,
@@ -1310,22 +1590,26 @@
       smtpHost: digestSmtpHostOverride,
       smtpPort: digestSmtpPortOverride,
       smtpSecurity: digestSmtpSecurityOverride,
+      webhookFormat: digestWebhookFormatOverride,
     };
     const nextEnabled = formData.get("enabled") === "on";
     const nextOnlyNew = formData.get("onlyNew") === "on";
     const channels = formData.getAll("channels");
     const nextDiscord = channels.includes("discord");
     const nextEmail = channels.includes("email");
+    const nextWebhook = channels.includes("webhook");
     digestEnabledOverride = nextEnabled;
     digestOnlyNewOverride = nextOnlyNew;
     digestDiscordOverride = nextDiscord;
     digestEmailOverride = nextEmail;
+    digestWebhookOverride = nextWebhook;
     return {
       commit: () => {
         digestEnabledOverride = null;
         digestOnlyNewOverride = null;
         digestDiscordOverride = null;
         digestEmailOverride = null;
+        digestWebhookOverride = null;
         digestDayOverride = null;
         digestTimeOverride = null;
         digestTimezoneOverride = null;
@@ -1337,11 +1621,18 @@
         digestSmtpHostOverride = null;
         digestSmtpPortOverride = null;
         digestSmtpSecurityOverride = null;
+        digestWebhookFormatOverride = null;
         digestDiscordWebhook = "";
         digestClearDiscord = false;
         digestSmtpUsername = "";
         digestSmtpPassword = "";
         digestClearSmtpCredentials = false;
+        digestWebhookUrl = "";
+        digestWebhookAuthHeader = "";
+        digestWebhookSecret = "";
+        digestClearWebhook = false;
+        digestClearWebhookAuthHeader = false;
+        digestClearWebhookSecret = false;
         digestPreview = null;
         digestPreviewError = "";
       },
@@ -1350,6 +1641,7 @@
         digestOnlyNewOverride = previousOverrides.onlyNew;
         digestDiscordOverride = previousOverrides.discord;
         digestEmailOverride = previousOverrides.email;
+        digestWebhookOverride = previousOverrides.webhook;
         digestDayOverride = previousOverrides.day;
         digestTimeOverride = previousOverrides.time;
         digestTimezoneOverride = previousOverrides.timezone;
@@ -1361,6 +1653,7 @@
         digestSmtpHostOverride = previousOverrides.smtpHost;
         digestSmtpPortOverride = previousOverrides.smtpPort;
         digestSmtpSecurityOverride = previousOverrides.smtpSecurity;
+        digestWebhookFormatOverride = previousOverrides.webhookFormat;
       },
     };
   }
@@ -1975,27 +2268,260 @@
       >
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Import completed books, ratings, and read dates from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, LibraryThing, Hardcover, or Fable exports, and sync <code>to-read</code> boosts and <code>currently-reading</code> shelf priors outside Read History and Shortlist. Bookward detects the format automatically, including plain-text <code>.txt</code> TSV exports.
+      Import completed books, ratings, and read dates from 9 built-in trackers or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns, and sync <code>to-read</code> boosts and <code>currently-reading</code> shelf priors outside Read History and Shortlist. Bookward detects built-in formats and common spreadsheet headers automatically, including plain-text <code>.txt</code> TSV exports.
     </p>
-    <label
-      class="mt-5 block min-w-0 text-sm font-medium text-surface-800-200"
-      >CSV or TSV export<input
-        class="input mt-2"
-        name="file"
-        type="file"
-        accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
-        required
-      /></label
-    ><button
-      class="btn btn-reflow mt-5 min-h-11 w-full preset-filled-tertiary-500"
-      type="submit"
-      aria-disabled={isPending("csv-import")}
-      aria-busy={isPending("csv-import")}
-      >{#if isPending("csv-import")}<RefreshCw
-          size={16}
-          class="animate-spin"
-        />{:else}<Upload size={16} />{/if} Import CSV or TSV</button
+    <div
+      class="mt-3.5 flex flex-wrap items-center gap-1.5 rounded-lg border border-surface-200-800 bg-surface-100-900/60 px-3 py-2"
+      data-testid="csv-recognized-columns"
     >
+      <span class="mr-1 text-xs font-medium text-surface-600-400"
+        >Recognized columns:</span
+      >
+      {#each ["Title", "Author", "Rating", "Status", "Date read", "ISBN"] as col (col)}
+        <code
+          class="rounded bg-primary-500/15 px-1.5 py-0.5 font-mono text-xs text-primary-700-300"
+          >{col}</code
+        >
+      {/each}
+    </div>
+    <div class="mt-4 min-w-0">
+      <label
+        class="block text-sm font-medium text-surface-800-200"
+        for="csv-import-file">CSV or TSV export</label
+      >
+      <div class="mt-2 flex flex-col gap-2.5 sm:flex-row sm:items-center">
+        <input
+          id="csv-import-file"
+          class="input min-w-0 flex-1"
+          name="file"
+          type="file"
+          accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
+          onchange={handleCsvFileChange}
+          required
+        />
+        <button
+          class="btn btn-reflow min-h-11 shrink-0 border border-surface-300-700 preset-tonal-surface"
+          type="button"
+          onclick={downloadCsvTemplate}
+          ><Download size={16} /> Download CSV template</button
+        >
+      </div>
+    </div>
+    {#if activeCsvPreview}
+      {@const previewIssues = combineCsvIssueRows(
+        activeCsvPreview.skipReasons,
+        activeCsvPreview.invalidRatingRows,
+      )}
+      {@const previewIssueCount =
+        activeCsvPreview.skipped + activeCsvPreview.invalidRatings}
+      <div
+        transition:slide={{ duration: motionDuration(180) }}
+        class="mt-4 space-y-3 text-xs leading-5"
+        data-csv-preview-panel
+      >
+        <div
+          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${activeCsvPreview.readyToImport === 0 && activeCsvPreview.shelfItems === 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+        >
+          <p class="text-reflow font-medium">
+            {formatCsvPreviewSummary(activeCsvPreview)}
+          </p>
+        </div>
+
+        {#if activeCsvPreview.invalidRatings > 0}
+          <fieldset
+            class="rounded-r-lg border-l-4 border-warning-500 preset-tonal-warning px-3.5 py-2.5"
+          >
+            <legend class="sr-only">Invalid rating handling</legend>
+            <p class="mb-2 font-semibold">
+              {activeCsvPreview.invalidRatings} invalid rating {activeCsvPreview.invalidRatings === 1 ? "cell" : "cells"}
+            </p>
+            <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
+              <label class="inline-flex cursor-pointer items-center gap-2">
+                <input
+                  type="radio"
+                  name="invalid_rating_mode"
+                  value="import_unrated"
+                  bind:group={csvInvalidRatingMode}
+                />
+                <span>
+                  Import {activeCsvPreview.invalidRatings === 1 ? "that 1 row" : `those ${activeCsvPreview.invalidRatings} rows`} as unrated
+                </span>
+              </label>
+              <label class="inline-flex cursor-pointer items-center gap-2">
+                <input
+                  type="radio"
+                  name="invalid_rating_mode"
+                  value="skip_row"
+                  bind:group={csvInvalidRatingMode}
+                />
+                <span>
+                  Skip {activeCsvPreview.invalidRatings === 1 ? "that 1 row" : `those ${activeCsvPreview.invalidRatings} rows`}
+                </span>
+              </label>
+            </div>
+          </fieldset>
+        {/if}
+
+        {#if previewIssueCount > 0}
+          <details
+            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+            open={activeCsvPreview.invalidRatings > 0}
+          >
+            <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
+              Skipped &amp; invalid rows ({previewIssueCount})
+            </summary>
+            {#if previewIssues.length > 0}
+              <ul class="mt-2 max-h-48 space-y-1.5 overflow-y-auto border-t border-surface-300-700/50 pt-2 font-mono">
+                {#each previewIssues as item, idx (idx)}
+                  <li class="text-reflow">
+                    Row {item.rowNumber} · {item.title} · {item.reason}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            {#if activeCsvPreview.truncatedSkips || activeCsvPreview.truncatedInvalidRatings}
+              <p class="mt-2 text-surface-600-400">
+                Showing the first {previewIssues.length} diagnostic rows.
+              </p>
+            {/if}
+          </details>
+        {/if}
+
+        {#if activeCsvPreview.duplicatesMerged > 0}
+          <details
+            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+          >
+            <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
+              Merged duplicates ({activeCsvPreview.duplicatesMerged})
+            </summary>
+            {#if activeCsvPreview.duplicateRows.length > 0}
+              <ul class="mt-2 max-h-48 space-y-1.5 overflow-y-auto border-t border-surface-300-700/50 pt-2 font-mono">
+                {#each activeCsvPreview.duplicateRows as item, idx (idx)}
+                  <li class="text-reflow">
+                    Row {item.rowNumber} · {item.title} · {item.reason}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            {#if activeCsvPreview.truncatedDuplicates}
+              <p class="mt-2 text-surface-600-400">
+                Showing the first {activeCsvPreview.duplicateRows.length} merged duplicates.
+              </p>
+            {/if}
+          </details>
+        {/if}
+
+        {#if activeCsvPreview.items.length > 0}
+          <details
+            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+          >
+            <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
+              Sample parsed books ({activeCsvPreview.items.length}{#if activeCsvPreview.truncatedItems} of {activeCsvPreview.readyToImport}{/if})
+            </summary>
+            <ul class="mt-2 max-h-48 space-y-1 overflow-y-auto border-t border-surface-300-700/50 pt-2">
+              {#each activeCsvPreview.items as item, idx (idx)}
+                <li class="text-reflow">
+                  <span class="font-medium">{item.title}</span>{#if item.author}{" — "}{item.author}{/if}{#if item.rating != null}{" · "}{item.rating}★{/if}
+                </li>
+              {/each}
+            </ul>
+          </details>
+        {/if}
+      </div>
+    {:else if activeCsvImport}
+      {@const importIssues = combineCsvIssueRows(
+        activeCsvImport.skipReasons,
+        activeCsvImport.invalidRatingRows,
+      )}
+      {@const importIssueCount =
+        importIssues.length > 0
+          ? Math.max(activeCsvImport.skipped, importIssues.length)
+          : activeCsvImport.skipped + activeCsvImport.invalidRatings}
+      <div
+        transition:slide={{ duration: motionDuration(180) }}
+        class="mt-4 space-y-3 text-xs leading-5"
+        data-csv-import-summary
+      >
+        <div
+          class={`rounded-r-lg border-l-4 px-3.5 py-2.5 ${activeCsvImport.skipped > 0 || activeCsvImport.invalidRatings > 0 ? "border-warning-500 preset-tonal-warning" : "border-success-500 preset-tonal-success"}`}
+        >
+          <p class="text-reflow font-medium">
+            {formatCsvImportSummary(activeCsvImport)}
+          </p>
+        </div>
+
+        {#if importIssueCount > 0}
+          <details
+            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+          >
+            <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
+              Skipped &amp; invalid rows ({importIssueCount})
+            </summary>
+            {#if importIssues.length > 0}
+              <ul class="mt-2 max-h-48 space-y-1.5 overflow-y-auto border-t border-surface-300-700/50 pt-2 font-mono">
+                {#each importIssues as item, idx (idx)}
+                  <li class="text-reflow">
+                    Row {item.rowNumber} · {item.title} · {item.reason}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            {#if activeCsvImport.truncatedSkips || activeCsvImport.truncatedInvalidRatings}
+              <p class="mt-2 text-surface-600-400">
+                Showing the first {importIssues.length} diagnostic rows.
+              </p>
+            {/if}
+          </details>
+        {/if}
+
+        {#if activeCsvImport.duplicatesMerged > 0}
+          <details
+            class="rounded-xl border border-surface-300-700/60 bg-surface-100-900/60 px-3.5 py-2.5"
+          >
+            <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
+              Merged duplicates ({activeCsvImport.duplicatesMerged})
+            </summary>
+            {#if activeCsvImport.duplicateRows.length > 0}
+              <ul class="mt-2 max-h-48 space-y-1.5 overflow-y-auto border-t border-surface-300-700/50 pt-2 font-mono">
+                {#each activeCsvImport.duplicateRows as item, idx (idx)}
+                  <li class="text-reflow">
+                    Row {item.rowNumber} · {item.title} · {item.reason}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            {#if activeCsvImport.truncatedDuplicates}
+              <p class="mt-2 text-surface-600-400">
+                Showing the first {activeCsvImport.duplicateRows.length} merged duplicates.
+              </p>
+            {/if}
+          </details>
+        {/if}
+      </div>
+    {/if}
+    <div class="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <button
+        class="btn btn-reflow min-h-11 w-full preset-tonal-surface"
+        type="submit"
+        formaction="?/previewCsv"
+        aria-disabled={isPending("csv-import") || isPending("csv-import-preview")}
+        aria-busy={isPending("csv-import-preview")}
+        >{#if isPending("csv-import-preview")}<RefreshCw
+            size={16}
+            class="animate-spin"
+          />{:else}<Search size={16} />{/if} Preview import</button
+      >
+      <button
+        class="btn btn-reflow min-h-11 w-full preset-filled-tertiary-500"
+        type="submit"
+        aria-disabled={isPending("csv-import") || isPending("csv-import-preview")}
+        aria-busy={isPending("csv-import")}
+        >{#if isPending("csv-import")}<RefreshCw
+            size={16}
+            class="animate-spin"
+          />{:else}<Upload size={16} />{/if} {csvImportButtonLabel}</button
+      >
+    </div>
   </form>
   <form
     id="librarr-settings"
@@ -3378,7 +3904,7 @@
           <section aria-labelledby="settings-digest-delivery-heading" class="min-w-0 preset-tonal-surface p-4 sm:p-5">
             <div class="mb-4 min-w-0">
               <h3 id="settings-digest-delivery-heading" class="font-semibold text-surface-950-50">Delivery</h3>
-              <p class="mt-1 text-sm text-surface-700-300">Configure and test one or both channels before turning on the schedule.</p>
+              <p class="mt-1 text-sm text-surface-700-300">Configure and test one or more channels before turning on the schedule. Digests can send book titles, authors, scores, recommendation reasons, and source names. JSON webhooks also include book IDs, release dates, genres, the digest period and generation time, and Bookward and review links.</p>
             </div>
             <div class="grid min-w-0 gap-3">
               <div role="group" aria-labelledby="digest-discord-label" class="relative min-w-0 border border-surface-300-700/50 p-4">
@@ -3461,6 +3987,50 @@
                   {#if digestSettings.smtp_username_set || digestSettings.smtp_password_set || hasUnreadableDigestSmtp}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearSmtpCredentials" checked={digestClearSmtpCredentials} onchange={(event) => (digestClearSmtpCredentials = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved credentials</label>{/if}
                 </div>{:else}<input type="hidden" name="emailTo" value={digestEmailTo} /><input type="hidden" name="emailFrom" value={digestEmailFrom} /><input type="hidden" name="smtpHost" value={digestSmtpHost} /><input type="hidden" name="smtpPort" value={digestSmtpPort} /><input type="hidden" name="smtpSecurity" value={digestSmtpSecurity} /><input type="hidden" name="smtpUsername" value={digestSmtpUsername} /><input type="hidden" name="smtpPassword" value={digestSmtpPassword} />{#if digestClearSmtpCredentials}<input type="hidden" name="clearSmtpCredentials" value="on" />{/if}{/if}
               </div>
+
+              <div role="group" aria-labelledby="digest-webhook-label" class="relative min-w-0 border border-surface-300-700/50 p-4">
+                <div class="relative flex min-w-0 items-center gap-3">
+                  <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary" aria-hidden="true"><Link2 size={17} /></span>
+                  <div class="min-w-0 flex-1">
+                    <label id="digest-webhook-label" for="digest-webhook" class="block cursor-pointer font-medium text-surface-950-50 after:absolute after:inset-0 after:z-10 after:content-['']">Webhook</label>
+                    <p id="digest-webhook-description" class="mt-0.5 text-xs text-surface-700-300">POST JSON or plain text to an HTTPS endpoint</p>
+                  </div>
+                  <SwitchControl
+                    id="digest-webhook"
+                    name="channels"
+                    value="webhook"
+                    ariaLabelledBy="digest-webhook-label"
+                    ariaDescribedBy="digest-webhook-description"
+                    class="z-20"
+                    bind:checked={() => digestWebhook, (next) => (digestWebhookOverride = next)}
+                  />
+                </div>
+                {#if !digestWebhook}
+                  <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+                    {#if digestSettings.webhook_url_set}<span class="badge preset-tonal-surface">Webhook saved · off schedule</span>{/if}
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                      aria-expanded={showWebhookFields}
+                      onclick={() => (digestWebhookExpanded = !digestWebhookExpanded)}
+                    >
+                      {showWebhookFields ? "Hide webhook settings" : digestSettings.webhook_url_set ? "Edit webhook" : "Configure webhook"}
+                    </button>
+                  </div>
+                {/if}
+                {#if showWebhookFields}<div in:slide={{ duration: motionDuration(200) }} out:fade={{ duration: motionDuration(140) }} class="mt-4 min-w-0 space-y-3 border-t border-surface-300-700/40 pt-4">
+                  <label class="block min-w-0 text-sm font-medium text-surface-800-200">Webhook URL<input class="input mt-2" name="webhookUrl" type="url" value={digestWebhookUrl} oninput={(event) => (digestWebhookUrl = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.webhook_url_set ? "Already configured · leave blank to keep" : "https://ntfy.example.com/bookward"} /></label>
+                  <label class="block min-w-0 text-sm font-medium text-surface-800-200">Payload format<select class="select mt-2" name="webhookFormat" value={digestWebhookFormat} onchange={(event) => (digestWebhookFormatOverride = (event.currentTarget as HTMLSelectElement).value as "json" | "text")}><option value="json" selected={digestWebhookFormat === "json"}>Structured JSON</option><option value="text" selected={digestWebhookFormat === "text"}>Plain text</option></select></label>
+                  <div class="grid min-w-0 gap-3 sm:grid-cols-2">
+                    <label class="block min-w-0 text-sm font-medium text-surface-800-200">Authorization header<input class="input mt-2" name="webhookAuthHeader" type="text" autocomplete="off" value={digestWebhookAuthHeader} oninput={(event) => (digestWebhookAuthHeader = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.webhook_auth_header_set ? "Already configured · leave blank" : "Bearer token"} /></label>
+                    <label class="block min-w-0 text-sm font-medium text-surface-800-200">Signing secret<input class="input mt-2" name="webhookSecret" type="password" value={digestWebhookSecret} oninput={(event) => (digestWebhookSecret = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.webhook_secret_set ? "Already configured · leave blank" : "HMAC-SHA256 secret"} /></label>
+                  </div>
+                  <p class="text-xs text-surface-700-300">HTTPS is required for all webhook URLs, including allowlisted local hosts. Configure an authorization header or a signing secret to authenticate deliveries.</p>
+                  {#if digestSettings.webhook_url_set || hasUnreadableDigestWebhookUrl}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearWebhook" checked={digestClearWebhook} onchange={(event) => (digestClearWebhook = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved webhook URL</label>{/if}
+                  {#if digestSettings.webhook_auth_header_set || hasUnreadableDigestWebhookAuthHeader}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearWebhookAuthHeader" checked={digestClearWebhookAuthHeader} onchange={(event) => (digestClearWebhookAuthHeader = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved authorization header</label>{/if}
+                  {#if digestSettings.webhook_secret_set || hasUnreadableDigestWebhookSecret}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearWebhookSecret" checked={digestClearWebhookSecret} onchange={(event) => (digestClearWebhookSecret = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved signing secret</label>{/if}
+                </div>{:else}<input type="hidden" name="webhookUrl" value={digestWebhookUrl} /><input type="hidden" name="webhookFormat" value={digestWebhookFormat} /><input type="hidden" name="webhookAuthHeader" value={digestWebhookAuthHeader} /><input type="hidden" name="webhookSecret" value={digestWebhookSecret} />{#if digestClearWebhook}<input type="hidden" name="clearWebhook" value="on" />{/if}{#if digestClearWebhookAuthHeader}<input type="hidden" name="clearWebhookAuthHeader" value="on" />{/if}{#if digestClearWebhookSecret}<input type="hidden" name="clearWebhookSecret" value="on" />{/if}{/if}
+              </div>
             </div>
           </section>
         </div>
@@ -3492,11 +4062,11 @@
         {#if digestPreviewLoading}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if}
         Preview matching books
       </button>
-      {#each ["discord", "email"] as const as channel}
+      {#each ["discord", "email", "webhook"] as const as channel}
         {#if shouldShowDigestTestButton(digestSettings, digestDraft, channel)}<form method="POST" action="?/sendDigestTest" aria-labelledby={`settings-digest-test-${channel}-button`} use:enhance={setPending(`digest-test-${channel}`)}>
           <ProfileField profileId={data.user?.profile_id} view={activeView} />
           <input type="hidden" name="channel" value={channel} />
-          <button id={`settings-digest-test-${channel}-button`} class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else if channel === "discord"}<MessageCircle size={15} />{:else}<Mail size={15} />{/if} Send {channel} test</button>
+          <button id={`settings-digest-test-${channel}-button`} class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else if channel === "discord"}<MessageCircle size={15} />{:else if channel === "webhook"}<Link2 size={15} />{:else}<Mail size={15} />{/if} Send {channel} test</button>
         </form>{/if}
       {/each}
       <form method="POST" action="?/runDigest" aria-labelledby="settings-run-digest-button" use:enhance={setPending("digest-run")} class="sm:ml-auto">
@@ -3563,7 +4133,7 @@
     {#if channelDigestDeliveries.length > 0}
       <div class="mt-4 space-y-2">
         {#each channelDigestDeliveries as delivery (delivery.channel)}
-          {@const channelLabel = delivery.channel === "discord" ? "Discord" : "Email"}
+          {@const channelLabel = delivery.channel === "discord" ? "Discord" : delivery.channel === "webhook" ? "Webhook" : "Email"}
           <div class={`flex min-w-0 flex-wrap items-center gap-3 border-l-2 p-3 text-sm ${delivery.status === "failed" ? "border-error-500 preset-tonal-error" : delivery.status === "sent" ? "border-success-500 preset-tonal-success" : "border-secondary-500 preset-tonal-secondary"}`}>
             {#if delivery.status === "sent"}<Check size={16} class="shrink-0" />{:else if delivery.status === "failed"}<TriangleAlert size={16} class="shrink-0" />{:else}<Clock size={16} class="shrink-0" aria-hidden="true" />{/if}
             <span class="min-w-0 flex-1 break-words">{channelLabel} weekly delivery{#if delivery.period_key}{` (${delivery.period_key})`}{/if}: <strong>{delivery.status}</strong>{#if delivery.sent_at}{` · ${formatDeliveryDate(delivery.sent_at)}`}{:else if delivery.updated_at}{` · ${formatDeliveryDate(delivery.updated_at)}`}{/if}{#if delivery.error}<span class="mt-1 block text-xs">{delivery.error}</span>{/if}</span>
@@ -3580,7 +4150,7 @@
           {#each sentDigestEditionList as edition (edition.period_key)}
             <li class="flex min-w-0 flex-wrap items-center justify-between gap-2 text-surface-800-200">
               <span class="min-w-0 flex-1 break-words">
-                <strong class="font-medium text-surface-950-50">{edition.period_key}</strong>{#if edition.channels.length > 0}{` · ${edition.channels.map((channel) => (channel === "discord" ? "Discord" : "Email")).join(", ")}`}{/if}{#if edition.sent_at}{` · ${formatDeliveryDate(edition.sent_at)}`}{/if}
+                <strong class="font-medium text-surface-950-50">{edition.period_key}</strong>{#if edition.channels.length > 0}{` · ${edition.channels.map((channel) => (channel === "discord" ? "Discord" : channel === "webhook" ? "Webhook" : "Email")).join(", ")}`}{/if}{#if edition.sent_at}{` · ${formatDeliveryDate(edition.sent_at)}`}{/if}
               </span>
               <a
                 href={edition.href}
@@ -3631,7 +4201,32 @@
           <RefreshCw size={17} class="animate-spin" />Loading recent reads…
         </div>
       {/if}
-    {:else if recentReads.length}<div
+    {:else if recentReads.length}
+      {#if removeReadChunkError}
+        <div
+          data-remove-read-chunk-error
+          class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-error-500/30 preset-tonal-surface p-3"
+        >
+          <InlineAlert message={removeReadChunkError} size="sm" class="flex-1" />
+          <button
+            type="button"
+            data-remove-read-chunk-retry
+            class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-filled-primary-500"
+            aria-disabled={removeReadChunkLoadingId !== null}
+            aria-busy={removeReadChunkLoadingId !== null}
+            onclick={() => {
+              if (removeReadChunkLoadingId !== null) return;
+              retryRemoveRead();
+            }}
+          >
+            <RefreshCw
+              size={14}
+              class={removeReadChunkLoadingId !== null ? "animate-spin" : ""}
+            /> Try again
+          </button>
+        </div>
+      {/if}
+      <div
         class="grid min-w-0 gap-2 sm:grid-cols-2 lg:grid-cols-3"
       >
         {#each recentReads as item (item.id)}{@const contributors = formatReadContributors(item.author, item.additional_authors)}<div
@@ -3672,21 +4267,27 @@
                   data-remove-read-trigger={`recent-${item.id}`}
                   class="btn btn-xs btn-reflow min-h-9 preset-tonal-error"
                   aria-label={`Remove from read: ${item.title} by ${contributors}`}
-                  onclick={(event) =>
-                    onRequestRemoveRead({
+                  aria-disabled={removeReadChunkLoadingId === item.id}
+                  aria-busy={removeReadChunkLoadingId === item.id}
+                  onclick={(event) => {
+                    if (removeReadChunkLoadingId === item.id) return;
+                    requestRemoveRead({
                       item: {
                         id: item.id,
                         title: item.title,
                         author: contributors,
                         source: "source" in item && typeof item.source === "string" ? item.source : undefined,
                       },
-                      surface: "recent",
                       listIds: recentReads.map((entry) => entry.id),
                       opener: event.currentTarget,
-                      modalComponent: RemoveReadModal,
-                    })}
+                    });
+                  }}
                 >
-                  <Trash size={13} /> Remove from read
+                  {#if removeReadChunkLoadingId === item.id}
+                    <RefreshCw size={13} class="animate-spin" /> Loading…
+                  {:else}
+                    <Trash size={13} /> Remove from read
+                  {/if}
                 </button>
               {/if}
             </div>
