@@ -8451,6 +8451,7 @@
       getRunId={getBookAttributionRunId}
       {isPending}
       getEpoch={() => discoverSession.getEpoch()}
+      isModalOpen={() => librarrSearchOpen}
       setPending={withPending}
       startOptimisticWaitlist={optimisticImport}
       flushTelemetry={() => telemetry.flush()}
@@ -8459,6 +8460,7 @@
       onWaitlistSuccess={handleLibrarrWaitlistSuccess}
       {recordBookEvent}
       {announceActionSuccess}
+      {announceActionError}
       onBookImported={handleLibrarrBookImported}
       onBulkFinished={flushLibrarrInvalidate}
       {motionDuration}

@@ -67,6 +67,7 @@
     isPending = undefined,
     submitLibrarrWaitlist = undefined,
     getEpoch = undefined,
+    isModalOpen = undefined,
     setPending = undefined,
     startOptimisticWaitlist = undefined,
     flushTelemetry = undefined,
@@ -75,6 +76,7 @@
     onWaitlistSuccess = undefined,
     recordBookEvent,
     announceActionSuccess,
+    announceActionError = undefined,
     onBookImported,
     onBulkFinished,
     motionDuration,
@@ -101,6 +103,7 @@
       },
     ) => SubmitFunction;
     getEpoch?: () => number;
+    isModalOpen?: () => boolean;
     setPending?: (key: string, pending: boolean) => void;
     startOptimisticWaitlist?: (formData: FormData) => OptimisticChange | void;
     flushTelemetry?: () => Promise<void> | void;
@@ -117,6 +120,7 @@
       explicitRunId?: string,
     ) => void;
     announceActionSuccess: (message: string) => void;
+    announceActionError?: (message: string) => void;
     onBookImported?: (
       candidate?: { id?: unknown; status?: unknown },
       options?: { detached?: boolean },
@@ -194,9 +198,15 @@
         : localWaitlistPending
       : false,
   );
-  const waitlistDisabled = $derived(
+  const handoffPending = $derived(
     waitlistPending || librarrAddingKey !== null || librarrBulkAdding,
   );
+  const waitlistDisabled = $derived(handoffPending);
+  let destroyed = false;
+
+  function isModalStillOpen(): boolean {
+    return !destroyed && (isModalOpen ? isModalOpen() : open);
+  }
 
   function resetToBookQuery() {
     if (!book) return;
@@ -225,6 +235,10 @@
   function buildWaitlistSubmit(bookId: number): SubmitFunction {
     const callbacks = {
       setError: (message: string) => {
+        if (!isModalStillOpen() && message) {
+          announceActionError?.(message);
+          return;
+        }
         librarrWaitlistError = message;
       },
       onClose: closeModal,
@@ -297,7 +311,13 @@
     onClose();
   }
 
+  function handleClose() {
+    if (handoffPending) return;
+    closeModal();
+  }
+
   onDestroy(() => {
+    destroyed = true;
     abortActiveSearch();
     abortActiveHandoffsFetch();
   });
@@ -689,8 +709,8 @@
     librarrSearchError = "";
     librarrWaitlistError = "";
     setLibrarrModalMessage("");
+    const expectedProfile = profileHeaders["x-bookward-profile"] ?? "";
     try {
-      const expectedProfile = profileHeaders["x-bookward-profile"] ?? "";
       const detachedDownload =
         !book ||
         librarrQueryDetached ||
@@ -742,10 +762,20 @@
       const nextAdded = new Set(librarrAdded);
       nextAdded.delete(identity);
       librarrAdded = nextAdded;
-      librarrSearchError = clientFetchErrorMessage(
+      if ((profileHeaders["x-bookward-profile"] ?? "") !== expectedProfile) {
+        return "failed";
+      }
+      const message = clientFetchErrorMessage(
         error,
         "Librarr could not add that book.",
       );
+      if (!isModalStillOpen() && message) {
+        if (!librarrBulkAdding) {
+          announceActionError?.(message);
+        }
+      } else {
+        librarrSearchError = message;
+      }
       return "failed";
     } finally {
       if (librarrAddingKey === identity) librarrAddingKey = null;
@@ -760,6 +790,7 @@
       librarrBulkAdding
     )
       return;
+    const expectedProfile = profileHeaders["x-bookward-profile"] ?? "";
     librarrBulkAdding = true;
     librarrQueryInvalid = false;
     librarrQueryError = "";
@@ -777,15 +808,23 @@
       else failed += 1;
     }
     librarrBulkAdding = false;
+    if ((profileHeaders["x-bookward-profile"] ?? "") !== expectedProfile) {
+      return;
+    }
     if (failed) {
-      setLibrarrModalMessage(
-        added
-          ? `${added} high-confidence match${added === 1 ? "" : "es"} added.`
-          : alreadyAdded
-            ? `${alreadyAdded} high-confidence match${alreadyAdded === 1 ? "" : "es"} already added.`
-            : "No high-confidence matches were added.",
-      );
-      librarrSearchError = `${failed} match${failed === 1 ? "" : "es"} could not be added. Review the remaining results and try again.`;
+      const summaryMessage = `${failed} match${failed === 1 ? "" : "es"} could not be added. Review the remaining results and try again.`;
+      if (!isModalStillOpen()) {
+        announceActionError?.(summaryMessage);
+      } else {
+        setLibrarrModalMessage(
+          added
+            ? `${added} high-confidence match${added === 1 ? "" : "es"} added.`
+            : alreadyAdded
+              ? `${alreadyAdded} high-confidence match${alreadyAdded === 1 ? "" : "es"} already added.`
+              : "No high-confidence matches were added.",
+        );
+        librarrSearchError = summaryMessage;
+      }
       if (added) {
         onBulkFinished?.();
       }
@@ -834,10 +873,11 @@
 {#if open}
   <ModalDialog
     {open}
+    closeOnBackdrop={!handoffPending}
     {opener}
     fallback={resolveLibrarrFallback}
     ariaLabelledby="librarr-search-title"
-    onClose={closeModal}
+    onClose={handleClose}
     class="card max-h-[min(44rem,calc(100dvh-2rem))] w-[min(42rem,calc(100vw-2rem))] preset-filled-surface-50-950 shadow-2xl shadow-surface-950/30 [@media(min-height:28rem)]:flex [@media(min-height:28rem)]:flex-col [@media(min-height:28rem)]:overflow-y-hidden"
   >
     <div
@@ -861,7 +901,8 @@
         type="button"
         class="btn btn-icon btn-sm min-h-9 min-w-9 shrink-0 preset-tonal-surface"
         aria-label="Close Librarr search"
-        onclick={closeModal}><X size={17} /></button
+        aria-disabled={handoffPending}
+        onclick={handleClose}><X size={17} /></button
       >
     </div>
     <div class="min-w-0 p-4 sm:p-6 [@media(min-height:28rem)]:max-h-[calc(100dvh-11rem)] [@media(min-height:28rem)]:min-h-0 [@media(min-height:28rem)]:flex-1 [@media(min-height:28rem)]:overflow-y-auto">
