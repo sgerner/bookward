@@ -399,6 +399,22 @@ describe("test-chrome binary discovery and crash cleanup", () => {
         }),
       ).toBeNull();
 
+      expect(() =>
+        resolveChromeBinary({
+          env: { PATH: "" },
+          fixedPaths: [],
+          playwrightRoots: [join(sandbox, "empty-pw")],
+        }),
+      ).toThrow(/No Chrome\/Chromium binary found/);
+
+      expect(() =>
+        resolveChromeBinary({
+          env: { CI: "1", PATH: "" },
+          fixedPaths: [],
+          playwrightRoots: [join(sandbox, "empty-pw")],
+        }),
+      ).toThrow(/No Chrome\/Chromium binary found/);
+
       expect(
         resolveChromeBinary({
           env: { PATH: pathDir },
@@ -643,12 +659,7 @@ function buildBrowserBundle(): string {
   return `(() => {\n${withoutExports}\nwindow.__modalFocusTest = { modalFocus, isFocusableTarget, resolveFocusTarget };\n})();`;
 }
 
-const shouldSkipLocalBrowserSuite =
-  !process.env.CHROME_BIN?.trim() &&
-  process.env.CI !== "true" &&
-  findChromeBinary() === null;
-
-describe.skipIf(shouldSkipLocalBrowserSuite)(
+describe(
   "modalFocus in real headless Chromium DOM",
   () => {
     let browser: CdpPipeSession;
