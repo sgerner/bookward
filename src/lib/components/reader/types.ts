@@ -1,5 +1,6 @@
 import type { SubmitFunction } from "$app/forms";
 import type { BackupStatus } from "#lib/backup-status.js";
+import type { MutedAuthor } from "#lib/muted-authors.js";
 import type {
   CatalogAuditStatus,
   CatalogQuality,
@@ -22,8 +23,12 @@ export type ReaderPageData = PageServerData;
 export type PageBook = ReaderPageData["books"][number];
 export type PageSource = ReaderPageData["sources"][number];
 export type PageHistoryItem = ReaderPageData["history"][number];
-export type PageProfile = Omit<ReaderPageData["profile"], "default_source_id"> & {
+export type PageProfile = Omit<
+  ReaderPageData["profile"],
+  "default_source_id" | "muted_authors"
+> & {
   default_source_id?: number | null;
+  muted_authors?: MutedAuthor[];
 };
 export type PageBackupStatus = BackupStatus;
 export type ApiTokenEntry = PageProfile["api_tokens"][number];
@@ -70,6 +75,7 @@ export type FormState =
       id?: number;
       undo_id?: number;
       undo_decisions?: Array<{ id: number; decision_id: number }>;
+      undo_muted_author?: MutedAuthor;
       undo_label?: string;
       editSource?: {
         id: number;
@@ -260,4 +266,7 @@ export type OptimisticFactory = (
 export type SetPendingFn = (
   key: string,
   optimistic?: OptimisticFactory,
+  options?: {
+    fallbackSnapshots?: ReadonlyMap<number, PageBook>;
+  },
 ) => SubmitFunction;

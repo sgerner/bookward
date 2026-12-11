@@ -101,6 +101,7 @@ class Settings(BaseSettings):
     source_max_items: int = 250
     source_sync_interval_hours: int = 24
     enable_background_loops: bool = True
+    worker_max_concurrency: int = 4
     # Contact address included in identified Open Library requests.  The
     # provider remains usable without one, but Open Library asks applications
     # making regular requests to identify themselves.
@@ -152,6 +153,11 @@ class Settings(BaseSettings):
     @classmethod
     def _validate_secret_key(cls, value: str | None) -> str:
         return validate_fernet_secret_key(value)
+
+    @field_validator("worker_max_concurrency", mode="after")
+    @classmethod
+    def _clamp_worker_max_concurrency(cls, value: int) -> int:
+        return max(1, value)
 
     @classmethod
     def settings_customise_sources(
