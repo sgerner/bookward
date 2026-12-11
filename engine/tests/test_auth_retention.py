@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+import errno
 import hashlib
 from pathlib import Path
 import uuid
@@ -475,3 +476,39 @@ def test_prune_auth_registry_deletes_expired_api_tokens_after_30_days(
     assert recent_expired["id"] in remaining_ids
     assert old_expired_iso["id"] not in remaining_ids
     assert old_expired_space["id"] not in remaining_ids
+
+
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_prune_auth_registry_tolerates_host_mount_chmod_errors(
+    identity_store, monkeypatch, err_code: int
+):
+    from afterword_engine import file_permissions
+
+    file_permissions.clear_chmod_warning_cache()
+    try:
+        now_dt = datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC)
+        old_ts = profiles.iso(now_dt - timedelta(days=3))
+        with profiles.auth_connect() as con:
+            con.execute(
+                "INSERT INTO login_attempts(normalized_username, remote_address, succeeded, attempted_at) "
+                "VALUES ('old-user', '203.0.113.10', 0, ?)",
+                (old_ts,),
+            )
+
+        auth_db = profiles.auth_path()
+        real_chmod = Path.chmod
+
+        def fake_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if str(self).startswith(str(auth_db)):
+                raise OSError(err_code, "chmod blocked on host mount")
+            return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "chmod", fake_chmod)
+        summary = auth_retention.prune_auth_registry(now=now_dt)
+        assert summary["pruned_login_attempts"] == 1
+    finally:
+        file_permissions.clear_chmod_warning_cache()
+

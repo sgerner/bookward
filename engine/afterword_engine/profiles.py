@@ -55,6 +55,7 @@ from .auth_unlock import (
     unlock_account as unlock_account,
 )
 from .config import settings
+from .file_permissions import chmod_private_file
 from .password_hasher import (
     DUMMY_PASSWORD_HASH,
     PASSWORD_HASHER,
@@ -245,11 +246,23 @@ def auth_path() -> Path:
 
 def _restrict_auth_files(target: Path | None = None) -> None:
     path = target if target is not None else auth_path()
-    for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm"), Path(f"{path}-journal")):
-        try:
-            candidate.chmod(0o600)
-        except FileNotFoundError:
-            continue
+    for candidate in (
+        path,
+        Path(f"{path}-wal"),
+        Path(f"{path}-shm"),
+        Path(f"{path}-journal"),
+    ):
+        chmod_private_file(
+            candidate,
+            label=f"existing auth registry file {candidate}",
+            logger=LOGGER,
+            error_cls=PermissionError,
+            symlink_error_message="Auth registry file cannot be a symlink",
+            non_regular_error_message="Auth registry path must be a regular file",
+            access_error_message="Auth registry file is not readable",
+            ignore_missing_initial=True,
+            ignore_missing_post=(candidate != path),
+        )
 
 
 def _vacuum_auth_registry() -> None:
@@ -2939,7 +2952,13 @@ def delete_account(
                 (f"{ERASURE_PENDING_PREFIX}{target_id}",),
             )
             con.commit()
-        _vacuum_auth_registry()
+        try:
+            _vacuum_auth_registry()
+        except (OSError, sqlite3.Error) as exc:
+            LOGGER.warning(
+                "Could not vacuum identity registry after account deletion: %s",
+                exc,
+            )
         invalidate_auth_caches(account_id=target_id, profile_id=profile_id)
 
         try:
@@ -3043,7 +3062,13 @@ def recover_incomplete_account_erasures() -> int:
                     con.execute("DELETE FROM api_tokens WHERE profile_id=?", (profile_id,))
                     con.execute("DELETE FROM profiles WHERE id=?", (profile_id,))
                     con.commit()
-                _vacuum_auth_registry()
+                try:
+                    _vacuum_auth_registry()
+                except (OSError, sqlite3.Error) as exc:
+                    LOGGER.warning(
+                        "Could not vacuum identity registry after orphan profile cleanup: %s",
+                        exc,
+                    )
                 invalidate_auth_caches(profile_id=profile_id)
             completed += 1
         except Exception:

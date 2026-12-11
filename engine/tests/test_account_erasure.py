@@ -3371,3 +3371,78 @@ def test_reset_reading_history_clears_feedback_unlocks_overlaps_and_populates_di
         assert row("SELECT status FROM candidates WHERE id=?", (passed_dup_cid,))["status"] == "hidden"
         assert row("SELECT status FROM candidates WHERE id=?", (intrinsic_bad_cid,))["status"] == "rejected"
         assert row("SELECT status FROM candidates WHERE id=?", (disabled_src_cid,))["status"] == "new"
+
+
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_delete_account_tolerates_host_mount_chmod_errors(
+    identity_store, monkeypatch, err_code: int
+):
+    from afterword_engine import file_permissions
+
+    file_permissions.clear_chmod_warning_cache()
+    try:
+        reader = profiles.create_account("chmod-delete-reader", _fake_cred("reader"))
+        token = profiles.create_profile_api_token(reader["profile_id"], "reader-token")["token"]
+        assert profiles.authenticate_api_token(token) is not None
+        assert profiles.has_cached_api_token(token) is True
+
+        auth_db = profiles.auth_path()
+        real_chmod = Path.chmod
+
+        def fake_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if str(self).startswith(str(auth_db)):
+                raise OSError(err_code, "chmod blocked on host mount")
+            return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "chmod", fake_chmod)
+        result = profiles.delete_account(reader["id"])
+        assert result["deleted"] is True
+        assert profiles.account_by_id(reader["id"]) is None
+        assert profiles.has_cached_api_token(token) is False
+        assert profiles.authenticate_api_token(token) is None
+    finally:
+        file_permissions.clear_chmod_warning_cache()
+
+
+@pytest.mark.parametrize(
+    "vacuum_error",
+    [
+        OSError(errno.EIO, "simulated vacuum I/O error"),
+        sqlite3.OperationalError("database is locked during vacuum"),
+    ],
+)
+def test_delete_account_runs_post_commit_cleanup_when_vacuum_fails(
+    identity_store, monkeypatch, caplog, vacuum_error: Exception
+):
+    reader = profiles.create_account("vacuum-fail-reader", _fake_cred("vacuum"))
+    token = profiles.create_profile_api_token(reader["profile_id"], "vacuum-token")["token"]
+    assert profiles.authenticate_api_token(token) is not None
+    assert profiles.has_cached_api_token(token) is True
+
+    scrub_calls: list[tuple[str, str]] = []
+    real_complete_scrub = backups.complete_auth_backup_scrub
+
+    def spy_complete_scrub(account_id: str, profile_id: str, *args, **kwargs):
+        scrub_calls.append((account_id, profile_id))
+        return real_complete_scrub(account_id, profile_id, *args, **kwargs)
+
+    def fail_vacuum():
+        raise vacuum_error
+
+    monkeypatch.setattr(profiles, "_vacuum_auth_registry", fail_vacuum)
+    monkeypatch.setattr(backups, "complete_auth_backup_scrub", spy_complete_scrub)
+    caplog.set_level(logging.WARNING, logger=profiles.LOGGER.name)
+
+    result = profiles.delete_account(reader["id"])
+    assert result["deleted"] is True
+    assert profiles.account_by_id(reader["id"]) is None
+    assert profiles.has_cached_api_token(token) is False
+    assert scrub_calls == [(reader["id"], reader["profile_id"])]
+    assert any(
+        "Could not vacuum identity registry after account deletion" in rec.getMessage()
+        for rec in caplog.records
+    )
+

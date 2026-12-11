@@ -3284,9 +3284,11 @@ def _write_atomic_profile_key_file(key_path: Path, key_bytes: bytes) -> None:
     descriptor, tmp_name = tempfile.mkstemp(
         prefix=".bookward-key-journal-restore-", suffix=".tmp", dir=key_path.parent
     )
-    os.fchmod(descriptor, 0o600)
     tmp_path = Path(tmp_name)
+    descriptor_open = True
     try:
+        _fchmod_private_fd(descriptor, label="profile key temporary file")
+        descriptor_open = False
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(key_bytes)
             handle.flush()
@@ -3294,8 +3296,10 @@ def _write_atomic_profile_key_file(key_path: Path, key_bytes: bytes) -> None:
         if key_path.is_symlink():
             raise OSError("Secret key file cannot be a symlink")
         os.replace(tmp_path, key_path)
-        os.chmod(key_path, 0o600)
+        _chmod_private_file(key_path, require_write=False)
     except Exception:
+        if descriptor_open:
+            os.close(descriptor)
         tmp_path.unlink(missing_ok=True)
         raise
 
@@ -3395,7 +3399,7 @@ def clear_interrupted_restore_journal() -> bool:
                                         _write_atomic_profile_key_file(
                                             key_path, journal_key_bytes
                                         )
-                    except (sqlite3.Error, OSError) as exc:
+                    except (sqlite3.Error, OSError, BackupError) as exc:
                         raise BackupError(
                             "Could not safely update profile recovery state. The restore journal was retained."
                         ) from exc
