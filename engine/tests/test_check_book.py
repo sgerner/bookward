@@ -1275,3 +1275,354 @@ def test_checked_status_in_shared_inactive_and_non_discovery_constants():
     assert "checked" in learning.INACTIVE_CANDIDATE_STATUSES
     assert "checked" in evaluation.INACTIVE_CANDIDATE_STATUSES
     assert "checked" in run_metadata.NON_DISCOVERY_ITEM_STATUSES
+
+
+def test_score_single_book_matches_score_all_with_genres_era_and_to_read_boost(
+    tmp_path, monkeypatch
+):
+    import json
+    from types import SimpleNamespace
+
+    from afterword_engine import publication_era_signal, scoring
+    from afterword_engine.database import normalize_key
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    candidate_title = "Starlight Voyage"
+    candidate_author = "Ursula K. Le Guin"
+    candidate_description = (
+        "An expansive philosophical science fiction novel following an envoy across "
+        "twin worlds shaped by anarchist ideals, scarcity, and quiet diplomacy. "
+        "As tensions mount between rival orbital colonies, a physicist travels across "
+        "the political divide to reconcile competing theories of time, solidarity, "
+        "and human freedom in a vividly realized speculative universe filled with "
+        "intricate social institutions, scientific wonder, and unforgettable character studies."
+    )
+    candidate_genres = [
+        "Science Fiction",
+        "Space Opera",
+        "Political Fiction",
+        "Philosophical Fiction",
+        "nyt:bestsellers",
+    ]
+    work_id = "/works/OL991234W"
+
+    with transaction() as con:
+        source_id = int(
+            con.execute(
+                "INSERT INTO sources(name, url, kind, enabled, weight, lifecycle, filters) "
+                "VALUES('Test Feed', 'https://example.test/feed', 'rss', 1, 1.0, 'recurring', '{}')"
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES(?, ?, ?, ?, 'manual')",
+            (
+                "The Left Hand of Darkness",
+                "Ursula K. Le Guin",
+                5,
+                "2024-03-01",
+            ),
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES(?, ?, ?, ?, 'manual')",
+            (
+                "A Wizard of Earthsea",
+                "Ursula K. Le Guin",
+                4,
+                "2024-02-01",
+            ),
+        )
+        # Unrated read must be ignored for scoring parity with score_all
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source) "
+            "VALUES(?, ?, ?, ?, 'manual')",
+            (
+                "Unrated Memoir",
+                "Other Author",
+                None,
+                "2024-04-01",
+            ),
+        )
+        candidate_id = int(
+            con.execute(
+                "INSERT INTO candidates("
+                "title, author, description, genres, release_date, date_kind, "
+                "source_id, status, normalized_key"
+                ") VALUES(?, ?, ?, ?, ?, 'year', ?, 'new', ?)",
+                (
+                    candidate_title,
+                    candidate_author,
+                    candidate_description,
+                    json.dumps(candidate_genres),
+                    "1974",
+                    source_id,
+                    normalize_key(candidate_title, candidate_author),
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', quality_score=1.0, "
+            "provider='openlibrary', provider_id=?, work_id=? WHERE candidate_id=?",
+            (work_id, work_id, candidate_id),
+        )
+        source_payload = {
+            "field": "release_date",
+            "field_provenance": {
+                "provider": "openlibrary",
+                "provider_id": work_id,
+                "source_field": "first_publish_date",
+            },
+            "payload": {
+                "key": work_id,
+                "publication_date": "1974",
+                "publication_date_source_field": "first_publish_date",
+            },
+        }
+        con.execute(
+            "INSERT INTO metadata_field_provenance("
+            "entity_type, entity_id, field, provider, provider_id, source_payload"
+            ") VALUES('candidate', ?, 'release_date', 'openlibrary', ?, ?)",
+            (candidate_id, work_id, json.dumps(source_payload, sort_keys=True)),
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('to-read', 'goodreads_csv', ?, ?)",
+            (candidate_title, candidate_author),
+        )
+
+    era_calls = []
+
+    def fake_fit_era(era_rows, era_vectors, baseline_cb):
+        era_calls.append(len(era_rows))
+        return SimpleNamespace(
+            adjustment=lambda year: 2.5 if year == 1974 else 0.0,
+            diagnostics={"enabled": True, "reason": "validated"},
+        )
+
+    monkeypatch.setattr(publication_era_signal, "fit_publication_era_signal", fake_fit_era)
+
+    scored_count = asyncio.run(scoring.score_all())
+    assert scored_count >= 1
+    score_all_row = row(
+        "SELECT score, explanation FROM candidates WHERE id=?",
+        (candidate_id,),
+    )
+    score_all_score = float(score_all_row["score"])
+    score_all_explanation = json.loads(score_all_row["explanation"])
+
+    # Clear embeddings before calling score_single_book to ensure read-only parity without cache reliance
+    with transaction() as con:
+        con.execute("DELETE FROM embeddings")
+
+    single = asyncio.run(
+        scoring.score_single_book(
+            title=candidate_title,
+            author=candidate_author,
+            description=candidate_description,
+            genres=candidate_genres,
+            release_date="1974",
+            date_kind="year",
+            enrich=False,
+        )
+    )
+
+    assert len(era_calls) == 2  # Once in score_all, once in score_single_book
+    assert single["has_reads"] is True
+    assert single["score"] is not None
+    assert abs(single["score"] - score_all_score) <= 0.1
+    assert any("to-read shelf" in reason.lower() for reason in score_all_explanation)
+    assert any("to-read shelf" in reason.lower() for reason in single["explanation"])
+    assert any("1970s" in reason for reason in single["explanation"])
+    assert single["enrichment_status"] == "skipped"
+    assert single["enrichment_warning"] is None
+    assert row("SELECT COUNT(*) AS count FROM embeddings")["count"] == 0
+
+
+def test_check_book_writes_zero_rows_to_embeddings_table(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return [
+            {
+                **item,
+                "description": "A vivid speculative fiction novel about orbital cities.",
+                "genres": ["science fiction"],
+            }
+            for item in items
+        ]
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        with transaction() as con:
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM embeddings")
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("Unrated Read Only", "Some Author", None),
+            )
+
+        unrated_resp = client.post(
+            "/api/check-book",
+            json={"title": "Orbital Drift", "author": "Ada Lovelace"},
+        )
+        assert unrated_resp.status_code == 200, unrated_resp.text
+        assert row("SELECT COUNT(*) AS count FROM embeddings")["count"] == 0
+
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("Dune", "Frank Herbert", 5),
+            )
+
+        rated_resp = client.post(
+            "/api/check-book",
+            json={"title": "Dune Messiah", "author": "Frank Herbert"},
+        )
+        assert rated_resp.status_code == 200, rated_resp.text
+        assert rated_resp.json()["has_reads"] is True
+        assert isinstance(rated_resp.json()["score"], (int, float))
+        assert row("SELECT COUNT(*) AS count FROM embeddings")["count"] == 0
+
+
+def test_check_book_unrated_only_history_returns_rating_prompt_instead_of_already_read(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return [
+            {
+                **item,
+                "description": "A gripping mystery set on a coastal island.",
+                "genres": ["mystery"],
+            }
+            for item in items
+        ]
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        with transaction() as con:
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM candidates")
+            con.execute("DELETE FROM embeddings")
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("Piranesi", "Susanna Clarke", None),
+            )
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("Circe", "Madeline Miller", 0),
+            )
+
+        resp = client.post(
+            "/api/check-book",
+            json={"title": "The Glass Hotel", "author": "Emily St. John Mandel"},
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["score"] is None
+        assert data["has_reads"] is False
+        assert data["library_status"] is None
+        assert "rate" in data["verdict"].lower()
+        joined_explanation = " ".join(data["explanation"]).lower()
+        assert "rate" in joined_explanation
+        assert "already in your reading history" not in joined_explanation
+        assert row("SELECT COUNT(*) AS count FROM embeddings")["count"] == 0
+
+        # Checking one of the unrated reads still preserves library_status='read'
+        # while prompting for star ratings instead of claiming no other reads exist.
+        read_resp = client.post(
+            "/api/check-book",
+            json={"title": "Piranesi", "author": "Susanna Clarke"},
+        )
+        assert read_resp.status_code == 200, read_resp.text
+        read_data = read_resp.json()
+        assert read_data["library_status"] == "read"
+        assert read_data["library_rating"] is None
+        assert read_data["score"] is None
+        assert read_data["has_reads"] is False
+        assert "rate" in read_data["verdict"].lower()
+
+
+def test_check_book_logs_enrichment_errors_and_surfaces_enrichment_status(
+    tmp_path, monkeypatch, caplog
+):
+    import logging
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def failing_enrich(_items, **_kwargs):
+        raise RuntimeError("secret upstream token=xyz timeout")
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", failing_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        with transaction() as con:
+            con.execute("DELETE FROM reads")
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("Dune", "Frank Herbert", 5),
+            )
+
+        with caplog.at_level(logging.WARNING, logger="afterword_engine.scoring"):
+            failed_resp = client.post(
+                "/api/check-book",
+                json={"title": "Dune Messiah", "author": "Frank Herbert"},
+            )
+        assert failed_resp.status_code == 200, failed_resp.text
+        failed_data = failed_resp.json()
+        assert failed_data["has_reads"] is True
+        assert isinstance(failed_data["score"], (int, float))
+        assert failed_data["enrichment_status"] == "failed"
+        assert isinstance(failed_data["enrichment_warning"], str)
+        assert failed_data["enrichment_warning"].strip() != ""
+        assert "secret upstream token=xyz" not in failed_data["enrichment_warning"]
+        assert any(
+            getattr(rec, "event", None) == "check_book_enrichment_failed"
+            and getattr(rec, "error_type", None) == "RuntimeError"
+            for rec in caplog.records
+        )
+
+        # Complete metadata skips enrichment
+        skipped_resp = client.post(
+            "/api/check-book",
+            json={
+                "title": "Children of Dune",
+                "author": "Frank Herbert",
+                "description": "The heirs of Paul Atreides face a changing Arrakis.",
+                "genres": ["science fiction"],
+            },
+        )
+        assert skipped_resp.status_code == 200, skipped_resp.text
+        skipped_data = skipped_resp.json()
+        assert skipped_data["enrichment_status"] == "skipped"
+        assert skipped_data["enrichment_warning"] is None
+
+        # Successful enrichment reports ok
+        async def ok_enrich(items, **_kwargs):
+            return [
+                {
+                    **item,
+                    "description": "The God Emperor rules Arrakis for millennia.",
+                    "genres": ["science fiction"],
+                }
+                for item in items
+            ]
+
+        monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", ok_enrich)
+        ok_resp = client.post(
+            "/api/check-book",
+            json={"title": "God Emperor of Dune", "author": "Frank Herbert"},
+        )
+        assert ok_resp.status_code == 200, ok_resp.text
+        ok_data = ok_resp.json()
+        assert ok_data["enrichment_status"] == "ok"
+        assert ok_data["enrichment_warning"] is None

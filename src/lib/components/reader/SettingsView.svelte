@@ -3904,7 +3904,7 @@
           <section aria-labelledby="settings-digest-delivery-heading" class="min-w-0 preset-tonal-surface p-4 sm:p-5">
             <div class="mb-4 min-w-0">
               <h3 id="settings-digest-delivery-heading" class="font-semibold text-surface-950-50">Delivery</h3>
-              <p class="mt-1 text-sm text-surface-700-300">Configure and test one or more channels before turning on the schedule. Digests can send book titles, authors, scores, recommendation reasons, and source names.</p>
+              <p class="mt-1 text-sm text-surface-700-300">Configure and test one or more channels before turning on the schedule. Digests can send book titles, authors, scores, recommendation reasons, and source names. JSON webhooks also include book IDs, release dates, genres, the digest period and generation time, and Bookward and review links.</p>
             </div>
             <div class="grid min-w-0 gap-3">
               <div role="group" aria-labelledby="digest-discord-label" class="relative min-w-0 border border-surface-300-700/50 p-4">

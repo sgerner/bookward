@@ -2483,6 +2483,8 @@ export const actions: Actions = {
           | "rejected"
           | null;
         library_rating?: number | null;
+        enrichment_status?: "ok" | "failed" | "skipped";
+        enrichment_warning?: string | null;
       }>("/api/check-book", {
         method: "POST",
         body: JSON.stringify(payload),
