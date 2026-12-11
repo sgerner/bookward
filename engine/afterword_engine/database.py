@@ -100,6 +100,9 @@ SECRET_SETTING_KEYS: frozenset[str] = frozenset(
         "digest_discord_webhook_url",
         "digest_smtp_password",
         "digest_smtp_username",
+        "digest_webhook_auth_header",
+        "digest_webhook_secret",
+        "digest_webhook_url",
         "embedding_api_key",
         "librarr_api_key",
         "llm_rerank_api_key",
@@ -2440,6 +2443,10 @@ DIGEST_SETTING_DEFAULTS = {
     "digest_smtp_security": "starttls",
     "digest_smtp_username": "",
     "digest_smtp_password": "",
+    "digest_webhook_url": "",
+    "digest_webhook_format": "json",
+    "digest_webhook_auth_header": "",
+    "digest_webhook_secret": "",
     "digest_last_period": "",
 }
 

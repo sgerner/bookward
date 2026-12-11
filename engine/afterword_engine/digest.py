@@ -8,6 +8,8 @@ records, and never exposes provider credentials to the web application.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import ipaddress
 import json
 import re
@@ -53,6 +55,7 @@ from .security import (
     PublicTarget,
     parse_allowed_hosts,
     resolve_pinned_target,
+    resolve_pinned_target_async,
     resolve_public_target_addresses,
     safe_error_message,
     sanitize_pinned_error_message,
@@ -61,7 +64,8 @@ from .security import (
 )
 
 
-CHANNELS = {"discord", "email"}
+CHANNELS = {"discord", "email", "webhook"}
+WEBHOOK_FORMATS = {"json", "text"}
 DISCORD_WEBHOOK_HOSTS = frozenset(
     {"discord.com", "discordapp.com", "canary.discord.com", "ptb.discord.com"}
 )
@@ -129,6 +133,9 @@ def digest_config(values: dict | None = None) -> dict:
     time_value = str(values.get("digest_time") or "09:00")
     if not _TIME_RE.fullmatch(time_value):
         time_value = "09:00"
+    webhook_format = str(values.get("digest_webhook_format") or "json").strip().lower()
+    if webhook_format not in WEBHOOK_FORMATS:
+        webhook_format = "json"
     return {
         "enabled": _bool(values.get("digest_enabled")),
         "channels": parse_channels(values.get("digest_channels")),
@@ -149,6 +156,10 @@ def digest_config(values: dict | None = None) -> dict:
         "smtp_security": str(values.get("digest_smtp_security") or "starttls").lower(),
         "smtp_username": str(values.get("digest_smtp_username") or ""),
         "smtp_password": str(values.get("digest_smtp_password") or ""),
+        "webhook_url": str(values.get("digest_webhook_url") or ""),
+        "webhook_format": webhook_format,
+        "webhook_auth_header": str(values.get("digest_webhook_auth_header") or ""),
+        "webhook_secret": str(values.get("digest_webhook_secret") or ""),
         "last_period": str(values.get("digest_last_period") or ""),
     }
 
@@ -216,6 +227,15 @@ def validate_digest_config(config: dict, *, previous: dict | None = None) -> Non
         raw_smtp_host = str(config.get("smtp_host") or "").strip()
         if raw_smtp_host:
             validate_smtp_host(raw_smtp_host)
+    raw_webhook_format = str(config.get("webhook_format") or "json").strip().lower()
+    if raw_webhook_format not in WEBHOOK_FORMATS:
+        raise ValueError("Webhook format must be json or text")
+    raw_webhook_auth_header = str(config.get("webhook_auth_header") or "")
+    if any(c in raw_webhook_auth_header for c in "\r\n"):
+        raise ValueError("Webhook authorization header must not contain newlines")
+    generic_webhook = str(config.get("webhook_url") or "").strip()
+    if "webhook" in channels_to_validate or generic_webhook:
+        validate_digest_channel_credentials(config, "webhook")
 
 
 def validate_digest_channel_credentials(config: dict, channel: str) -> None:
@@ -229,6 +249,22 @@ def validate_digest_channel_credentials(config: dict, channel: str) -> None:
         if not webhook:
             raise ValueError("Discord webhook URL is required when Discord is enabled")
         validate_discord_webhook_url(webhook)
+        return
+    if normalized == "webhook":
+        raw_webhook_format = str(config.get("webhook_format") or "json").strip().lower()
+        if raw_webhook_format not in WEBHOOK_FORMATS:
+            raise ValueError("Webhook format must be json or text")
+        raw_webhook_auth_header = str(config.get("webhook_auth_header") or "")
+        if any(c in raw_webhook_auth_header for c in "\r\n"):
+            raise ValueError("Webhook authorization header must not contain newlines")
+        generic_webhook = str(config.get("webhook_url") or "").strip()
+        if not generic_webhook:
+            raise ValueError("Webhook URL is required when Webhook is enabled")
+        validate_webhook_url(generic_webhook)
+        if not _has_webhook_auth(config):
+            raise ValueError(
+                "Webhook requires an authorization header or signing secret"
+            )
         return
     if config.get("smtp_security") not in SMTP_SECURITY:
         raise ValueError("SMTP security must be none, starttls, or ssl")
@@ -252,6 +288,11 @@ def has_digest_channel_credentials(config: dict, channel: str) -> bool:
     normalized = str(channel or "").strip().lower()
     if normalized == "discord":
         return bool(str(config.get("discord_webhook_url") or "").strip())
+    if normalized == "webhook":
+        return (
+            bool(str(config.get("webhook_url") or "").strip())
+            and _has_webhook_auth(config)
+        )
     if normalized == "email":
         if config.get("smtp_security") not in SMTP_SECURITY:
             return False
@@ -299,6 +340,75 @@ def _resolve_discord_webhook_target(webhook: str) -> PinnedRequestTarget:
     else:
         url = _validate_discord_webhook_syntax(webhook)
     return resolve_pinned_target(url, allow_http=False)
+
+
+def _allowed_webhook_hosts() -> set[str]:
+    return parse_allowed_hosts(settings.webhook_allowed_hosts)
+
+
+def _has_webhook_auth(config: dict) -> bool:
+    auth_header = str(config.get("webhook_auth_header") or "").strip()
+    signing_secret = str(config.get("webhook_secret") or "").strip()
+    return bool(auth_header or signing_secret)
+
+
+def _validate_webhook_url_syntax(webhook_url: str) -> str:
+    url = str(webhook_url or "").strip()
+    if not url:
+        raise ValueError("Webhook URL is required when Webhook is enabled")
+    if any(c in url for c in "\r\n") or any(c.isspace() for c in url):
+        raise ValueError("Webhook URL is invalid")
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Webhook URL is invalid") from exc
+    if parsed.scheme != "https" or not url.lower().startswith("https://"):
+        raise ValueError("Webhook URL must use HTTPS")
+    if (
+        not parsed.hostname
+        or port == 0
+        or parsed.username is not None
+        or parsed.password is not None
+        or "#" in url
+    ):
+        raise ValueError("Webhook URL is invalid")
+    return url
+
+
+def validate_webhook_url(
+    webhook_url: str,
+    allowed_hosts: set[str] | None = None,
+) -> str:
+    url = _validate_webhook_url_syntax(webhook_url)
+    allowed = (
+        _allowed_webhook_hosts()
+        if allowed_hosts is None
+        else parse_allowed_hosts(allowed_hosts)
+    )
+    resolve_pinned_target(
+        url,
+        allow_http=False,
+        allow_allowlisted_http=False,
+        allowed_hosts=allowed,
+    )
+    return url
+
+
+_DEFAULT_VALIDATE_WEBHOOK_URL = validate_webhook_url
+
+
+async def _resolve_webhook_target_async(webhook_url: str) -> PinnedRequestTarget:
+    if validate_webhook_url is not _DEFAULT_VALIDATE_WEBHOOK_URL:
+        url = await asyncio.to_thread(validate_webhook_url, webhook_url)
+    else:
+        url = _validate_webhook_url_syntax(webhook_url)
+    return await resolve_pinned_target_async(
+        url,
+        allow_http=False,
+        allow_allowlisted_http=False,
+        allowed_hosts=_allowed_webhook_hosts(),
+    )
 
 
 def _allowed_smtp_hosts() -> set[str]:
@@ -707,6 +817,118 @@ async def _send_discord(config: dict, payload: dict) -> str:
     return "discord webhook"
 
 
+def _webhook_title(items: list[dict], test: bool = False) -> str:
+    if test:
+        return "Bookward weekly digest test"
+    count = len(items)
+    return f"Bookward: {count} new book recommendation{'s' if count != 1 else ''}"
+
+
+def _webhook_payload(items: list[dict], config: dict, key: str, test: bool = False) -> dict:
+    fmt = str(config.get("webhook_format") or "json").strip().lower()
+    if fmt not in WEBHOOK_FORMATS:
+        fmt = "json"
+    title = _webhook_title(items, test=test)
+    if fmt == "text":
+        return {
+            "format": "text",
+            "title": title,
+            "body": _lines(items, config, key, test),
+        }
+    body: dict = {
+        "event": "digest.test" if test else "digest.weekly",
+        "period": key,
+        "generated_at": datetime.now(UTC).isoformat(),
+        "app_url": config["app_url"],
+        "review_url": config["app_url"] if test else _link(config, key),
+        "count": len(items),
+        "books": [
+            {
+                "id": int(item["id"]),
+                "title": item["title"],
+                "author": item["author"],
+                "score": round(float(item["score"]), 2),
+                "reason": _select_digest_reason(item),
+                "source_name": str(item.get("source_name") or ""),
+                "release_date": item.get("release_date") or "",
+                "genres": item.get("genres") or [],
+            }
+            for item in items
+        ],
+    }
+    if test:
+        body["message"] = _lines([], config, key, True)
+    return {
+        "format": "json",
+        "title": title,
+        "body": body,
+    }
+
+
+def _sign_webhook_body(secret: str, body_bytes: bytes) -> str:
+    digest = hmac.new(secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+async def _send_webhook(config: dict, payload: dict) -> str:
+    raw_auth_header = str(config.get("webhook_auth_header") or "")
+    if any(c in raw_auth_header for c in "\r\n"):
+        raise ValueError("Webhook authorization header must not contain newlines")
+    auth_header = raw_auth_header.strip()
+    signing_secret = str(config.get("webhook_secret") or "")
+    if not auth_header and not signing_secret.strip():
+        raise ValueError("Webhook requires an authorization header or signing secret")
+    target = await _resolve_webhook_target_async(config.get("webhook_url", ""))
+    fmt = str(payload.get("format") or config.get("webhook_format") or "json").strip().lower()
+    if fmt not in WEBHOOK_FORMATS:
+        fmt = "json"
+    headers: dict[str, str] = {}
+    if fmt == "text":
+        body_text = str(payload.get("body") or "")
+        body_bytes = body_text.encode("utf-8")
+        headers["Content-Type"] = "text/plain; charset=utf-8"
+        raw_title = str(payload.get("title") or "Bookward weekly digest").strip()
+        ascii_title = raw_title.encode("ascii", errors="ignore").decode("ascii").strip()
+        if ascii_title and not any(c in ascii_title for c in "\r\n"):
+            headers["Title"] = ascii_title
+    else:
+        body_obj = (
+            payload.get("body")
+            if isinstance(payload, dict) and "body" in payload
+            else payload
+        )
+        body_bytes = json.dumps(
+            body_obj, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    if auth_header:
+        headers["Authorization"] = auth_header
+    if signing_secret.strip():
+        headers["X-Bookward-Signature-256"] = _sign_webhook_body(
+            signing_secret, body_bytes
+        )
+    try:
+        async with httpx.AsyncClient(
+            timeout=15,
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            await send_pinned_bytes_async(
+                "POST",
+                target,
+                client=client,
+                content=body_bytes,
+                headers=headers,
+                max_bytes=settings.webhook_max_bytes,
+                size_error="Webhook response is too large",
+            )
+    except httpx.HTTPStatusError as exc:
+        raise RuntimeError(f"Webhook returned HTTP {exc.response.status_code}") from None
+    except (httpx.HTTPError, ValueError):
+        raise RuntimeError("Webhook request failed") from None
+    return "Webhook"
+
+
 def _smtp_send(config: dict, subject: str, body: str) -> str:
     raw_host = config.get("smtp_host", "")
     port = int(config["smtp_port"])
@@ -842,6 +1064,9 @@ async def send_digest(
                 if channel == "discord":
                     payload = _discord_payload([], config, key, True)
                     await _send_discord(config, payload)
+                elif channel == "webhook":
+                    payload = _webhook_payload([], config, key, True)
+                    await _send_webhook(config, payload)
                 else:
                     await _send_email(config, subject, body)
                 return {"channel": channel, "status": "sent"}
@@ -942,6 +1167,9 @@ async def send_digest(
         if channel == "discord":
             payload = _discord_payload(items, config, key, test)
             recipient = "Discord webhook"
+        elif channel == "webhook":
+            payload = _webhook_payload(items, config, key, test)
+            recipient = "Webhook"
         else:
             payload = {"subject": subject, "body": body}
             recipient = config["email_to"]
@@ -953,6 +1181,8 @@ async def send_digest(
         try:
             if channel == "discord":
                 await _send_discord(config, payload)
+            elif channel == "webhook":
+                await _send_webhook(config, payload)
             else:
                 await _send_email(config, subject, body)
             _delivery_result(delivery_id, True)
@@ -1008,6 +1238,8 @@ async def retry_delivery(delivery_id: str, values: dict | None = None) -> dict:
     try:
         if channel == "discord":
             await _send_discord(config, payload)
+        elif channel == "webhook":
+            await _send_webhook(config, payload)
         elif channel == "email":
             await _send_email(config, payload.get("subject", "Bookward digest"), payload.get("body", ""))
         else:
@@ -1053,14 +1285,14 @@ def safe_digest_settings(values: dict | None = None, connection=None) -> dict:
         latest_row = connection.execute(query).fetchone()
         latest = dict(latest_row) if latest_row else None
         channel_deliveries = {}
-        for channel_name in ("discord", "email"):
+        for channel_name in ("discord", "email", "webhook"):
             channel_row = connection.execute(channel_query, (channel_name,)).fetchone()
             channel_deliveries[channel_name] = dict(channel_row) if channel_row else None
     else:
         latest_row = row(query)
         latest = dict(latest_row) if latest_row else None
         channel_deliveries = {}
-        for channel_name in ("discord", "email"):
+        for channel_name in ("discord", "email", "webhook"):
             channel_row = row(channel_query, (channel_name,))
             channel_deliveries[channel_name] = dict(channel_row) if channel_row else None
     return {
@@ -1081,6 +1313,10 @@ def safe_digest_settings(values: dict | None = None, connection=None) -> dict:
         "smtp_security": config["smtp_security"],
         "smtp_username_set": bool(config["smtp_username"]),
         "smtp_password_set": bool(config["smtp_password"]),
+        "webhook_url_set": bool(config["webhook_url"].strip()),
+        "webhook_format": config["webhook_format"],
+        "webhook_auth_header_set": bool(config["webhook_auth_header"].strip()),
+        "webhook_secret_set": bool(config["webhook_secret"].strip()),
         "last_period": config["last_period"],
         "last_delivery": latest,
         "channel_deliveries": channel_deliveries,

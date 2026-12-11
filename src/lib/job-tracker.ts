@@ -350,7 +350,9 @@ export function formatCompletedJobNotice(job: SettledJobRecord): string | null {
 		const channel = kind.startsWith('digest:test:')
 			? kind.slice('digest:test:'.length)
 			: job.actionKey.slice('digest-test-'.length);
-		return `${channel === 'discord' ? 'Discord' : 'Email'} test sent.`;
+		const label =
+			channel === 'discord' ? 'Discord' : channel === 'webhook' ? 'Webhook' : 'Email';
+		return `${label} test sent.`;
 	}
 	if (kind === 'digest:manual' || kind === 'digest:force' || job.actionKey === 'digest-run') {
 		if (result?.status === 'skipped') {

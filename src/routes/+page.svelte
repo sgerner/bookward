@@ -3858,6 +3858,21 @@
           resolved.add("digest_smtp_password");
         }
       }
+      if (formData.get("clearWebhook") === "on" || hasText("webhookUrl")) {
+        resolved.add("digest_webhook_url");
+      }
+      if (
+        formData.get("clearWebhookAuthHeader") === "on" ||
+        hasText("webhookAuthHeader")
+      ) {
+        resolved.add("digest_webhook_auth_header");
+      }
+      if (
+        formData.get("clearWebhookSecret") === "on" ||
+        String(formData.get("webhookSecret") ?? "").length > 0
+      ) {
+        resolved.add("digest_webhook_secret");
+      }
     }
     if (resolved.size === 0) return;
     const next = current.filter((key) => !resolved.has(key));

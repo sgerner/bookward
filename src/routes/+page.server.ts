@@ -210,7 +210,7 @@ type DigestDelivery = {
 
 type DigestSettings = {
   enabled: boolean;
-  channels: Array<"discord" | "email">;
+  channels: Array<"discord" | "email" | "webhook">;
   day: number;
   time: string;
   timezone: string;
@@ -226,11 +226,16 @@ type DigestSettings = {
   smtp_security: "none" | "starttls" | "ssl";
   smtp_username_set: boolean;
   smtp_password_set: boolean;
+  webhook_url_set?: boolean;
+  webhook_format?: "json" | "text";
+  webhook_auth_header_set?: boolean;
+  webhook_secret_set?: boolean;
   last_period: string;
   last_delivery: DigestDelivery | null;
   channel_deliveries?: {
     discord: DigestDelivery | null;
     email: DigestDelivery | null;
+    webhook?: DigestDelivery | null;
   };
 };
 
@@ -486,6 +491,10 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         smtp_security: "starttls",
         smtp_username_set: false,
         smtp_password_set: false,
+        webhook_url_set: false,
+        webhook_format: "json",
+        webhook_auth_header_set: false,
+        webhook_secret_set: false,
         last_period: "",
         last_delivery: null,
       };
@@ -4395,8 +4404,8 @@ export const actions: Actions = {
     const enabled = data.get("enabled") === "on";
     const channels = data
       .getAll("channels")
-      .filter((value): value is "discord" | "email" =>
-        value === "discord" || value === "email",
+      .filter((value): value is "discord" | "email" | "webhook" =>
+        value === "discord" || value === "email" || value === "webhook",
       );
     const day = z.coerce.number().int().min(1).max(7).safeParse(data.get("day"));
     const time = z
@@ -4425,6 +4434,14 @@ export const actions: Actions = {
     const smtpSecurity = z
       .enum(["none", "starttls", "ssl"])
       .safeParse(data.get("smtpSecurity"));
+    const rawWebhookFormat = data.get("webhookFormat");
+    const webhookFormat = z
+      .enum(["json", "text"])
+      .safeParse(
+        rawWebhookFormat === null || String(rawWebhookFormat).trim() === ""
+          ? "json"
+          : rawWebhookFormat,
+      );
     if (
       !day.success ||
       !time.success ||
@@ -4433,7 +4450,8 @@ export const actions: Actions = {
       !maximumBooks.success ||
       !appUrl.success ||
       !smtpPort.success ||
-      !smtpSecurity.success
+      !smtpSecurity.success ||
+      !webhookFormat.success
     )
       return fail(400, { message: "Choose valid digest timing and delivery settings." });
 
@@ -4443,6 +4461,9 @@ export const actions: Actions = {
     const smtpHost = String(data.get("smtpHost") || "").trim();
     const smtpUsername = String(data.get("smtpUsername") || "").trim();
     const smtpPassword = String(data.get("smtpPassword") || "");
+    const genericWebhookUrl = String(data.get("webhookUrl") || "").trim();
+    const webhookAuthHeader = String(data.get("webhookAuthHeader") || "").trim();
+    const webhookSecret = String(data.get("webhookSecret") || "");
     const payload: Record<string, unknown> = {
       enabled,
       channels,
@@ -4458,6 +4479,7 @@ export const actions: Actions = {
       smtp_host: smtpHost,
       smtp_port: smtpPort.data,
       smtp_security: smtpSecurity.data,
+      webhook_format: webhookFormat.data,
     };
     // Secret inputs are optional on purpose: an empty password/webhook should
     // keep the encrypted value already stored by the engine. Explicit clear
@@ -4471,6 +4493,12 @@ export const actions: Actions = {
       if (smtpUsername) payload.smtp_username = smtpUsername;
       if (smtpPassword) payload.smtp_password = smtpPassword;
     }
+    if (data.get("clearWebhook") === "on") payload.webhook_url = "";
+    else if (genericWebhookUrl) payload.webhook_url = genericWebhookUrl;
+    if (data.get("clearWebhookAuthHeader") === "on") payload.webhook_auth_header = "";
+    else if (webhookAuthHeader) payload.webhook_auth_header = webhookAuthHeader;
+    if (data.get("clearWebhookSecret") === "on") payload.webhook_secret = "";
+    else if (webhookSecret) payload.webhook_secret = webhookSecret;
     try {
       const saved = await engine<{ digest?: DigestSettings }>(
         "/api/digest/settings",
@@ -4490,10 +4518,16 @@ export const actions: Actions = {
     }
   },
   sendDigestTest: async ({ request }) => {
-    const channel = z.enum(["discord", "email"]).safeParse(
+    const channel = z.enum(["discord", "email", "webhook"]).safeParse(
       (await request.formData()).get("channel"),
     );
     if (!channel.success) return fail(400, { message: "Choose a digest channel to test." });
+    const channelLabel =
+      channel.data === "discord"
+        ? "Discord"
+        : channel.data === "webhook"
+          ? "Webhook"
+          : "Email";
     try {
       const queued = await engine<{ job_id: string }>("/api/digest/test", {
         method: "POST",
@@ -4517,13 +4551,13 @@ export const actions: Actions = {
         });
       if (job.status !== "complete")
         return {
-          message: `${channel.data === "discord" ? "Discord" : "Email"} test is still running (${queued.job_id.slice(0, 8)}).`,
+          message: `${channelLabel} test is still running (${queued.job_id.slice(0, 8)}).`,
           job_id: queued.job_id,
           pending: true,
           ...digestDelta,
         };
       return {
-        message: `${channel.data === "discord" ? "Discord" : "Email"} test sent.`,
+        message: `${channelLabel} test sent.`,
         ...digestDelta,
       };
     } catch (error) {

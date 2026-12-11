@@ -23,6 +23,7 @@ TYPED_FIELD_PADDED_SAMPLES: dict[str, tuple[str, int | float | bool]] = {
     "embedding_max_bytes": ("  20000000  ", 20_000_000),
     "llm_rerank_max_bytes": ("  4000000  ", 4_000_000),
     "discord_max_bytes": ("  2000000  ", 2_000_000),
+    "webhook_max_bytes": ("  2000000  ", 2_000_000),
     "oidc_max_bytes": ("  2000000  ", 2_000_000),
     "oidc_cache_ttl_seconds": ("  450.5  ", 450.5),
     "oidc_jwks_refresh_cooldown_seconds": ("  15.5  ", 15.5),
