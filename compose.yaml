@@ -5,6 +5,7 @@ services:
     ports: ["${BIND_ADDRESS:-127.0.0.1}:${HOST_PORT:-3000}:3000"]
     environment:
       ORIGIN: ${ORIGIN:-}
+      AFTERWORD_PUBLIC_URL: ${AFTERWORD_PUBLIC_URL:-}
       PROTOCOL_HEADER: ${PROTOCOL_HEADER:-}
       HOST_HEADER: ${HOST_HEADER:-}
       ENGINE_URL: http://engine:8000

@@ -28,7 +28,6 @@ import httpx
 
 from .config import settings
 from .database import RestoreEpochError, fenced_async, row, rows, transaction, upsert_setting
-from .http_bounds import stream_bytes_async
 from .identity import (
     ReadIdentityIndex,
     WorkIdentityIndex,
@@ -48,7 +47,6 @@ from .security import (
     parse_allowed_hosts,
     resolve_pinned_target,
     resolve_pinned_target_async,
-    resolve_public_target_address,
     resolve_public_target_addresses,
     safe_error_message,
     sanitize_pinned_error_message,

@@ -748,7 +748,6 @@ def run_compare(*, corpus_path: Path, features_path: Path, manifest_path: Path,
     read_ids = np.asarray(feature_arrays["read_ids"], dtype=np.int64)
     if not np.isfinite(ratings).all() or not np.isfinite(current).all():
         raise ValueError("Frozen causal labels or current scores are malformed")
-    eligible_set = set(map(int, read_ids))
     metadata = _verified_metadata(corpus, supplement, read_ids)
     records, selected_encoder, _ = evaluate_ranking.prepare(
         corpus, *manifest["backend_model"]
