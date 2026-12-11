@@ -1443,20 +1443,19 @@ def persist_scoring_batch(
         owner_column="batch_id",
         collision_label="Scoring",
     )
-    for cand_idx, (candidate_id, score, identity_hash, input_hash) in enumerate(candidate_records):
-        if in_worker and cand_idx and cand_idx % 128 == 0:
-            time.sleep(_WORKER_YIELD_SECONDS)
-        connection.execute(
+    if candidate_records:
+        connection.executemany(
             "INSERT INTO scoring_batch_candidates(batch_id,candidate_id,score,identity_hash,input_content_hash) "
             "VALUES(?,?,?,?,?)",
-            (batch_id, candidate_id, score, identity_hash, input_hash),
+            [
+                (batch_id, candidate_id, score, identity_hash, input_hash)
+                for candidate_id, score, identity_hash, input_hash in candidate_records
+            ],
         )
-    for read_idx, read_id in enumerate(read_ids):
-        if in_worker and read_idx and read_idx % 128 == 0:
-            time.sleep(_WORKER_YIELD_SECONDS)
-        connection.execute(
+    if read_ids:
+        connection.executemany(
             "INSERT INTO scoring_batch_reads(batch_id,read_id) VALUES(?,?)",
-            (batch_id, read_id),
+            [(batch_id, read_id) for read_id in read_ids],
         )
     return "complete"
 

@@ -30,6 +30,7 @@
     Sparkles,
     ThumbsDown,
     Upload,
+    VolumeX,
     X,
   } from "@lucide/svelte";
   import BookCoverTrigger from "#lib/components/BookCoverTrigger.svelte";
@@ -44,6 +45,11 @@
   import ThemePicker from "#lib/components/ThemePicker.svelte";
   import ToggleButtonGroup from "#lib/components/ToggleButtonGroup.svelte";
   import type { ApiTokenCopyStatus } from "#lib/api-token-clipboard.js";
+  import {
+    buildMutedAuthorKeySet,
+    isAuthorMuted,
+    normalizeMutedAuthorKey,
+  } from "#lib/muted-authors.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
     EMPTY_CATALOG_QUALITY,
@@ -767,7 +773,6 @@
       if (decisionFilter !== "read") decisionsLoadError = "";
       decisionsSearch = value;
     } else {
-      discoverLoadError = "";
       discoverSearch = value;
     }
   }
@@ -784,7 +789,6 @@
       decisionsLoadError = "";
       decisionsGenre = value;
     } else {
-      discoverLoadError = "";
       discoverGenre = value;
     }
   }
@@ -992,6 +996,7 @@
     return allBooks.find((book) => book.id === id) ?? undoBookSnapshots.get(id)?.book;
   }
   function undoBannerBookTitle(banner: UndoBanner): string {
+    if (banner.mutedAuthor) return banner.mutedAuthor.name;
     if (!banner.decisions.length) return "";
     const first = resolveUndoBook(banner.decisions[0].id);
     if (banner.decisions.length === 1) return first?.title?.trim() ?? "";
@@ -1020,6 +1025,9 @@
       }
     }
   }
+  const mutedAuthorKeys = $derived(
+    buildMutedAuthorKeySet(workspaceProfile.muted_authors),
+  );
   const activeDigestReviewBooks = $derived.by(() => {
     if (Array.isArray(workspaceDigestBooks)) {
       return overlayDigestRunIds(workspaceDigestBooks, [
@@ -1027,13 +1035,20 @@
         ...additionalDiscoverBooks,
       ])
         .map((book) => withSliceStatusOverride(book, "digest"))
-        .filter((book) => book.status === "recommended");
+        .filter(
+          (book) =>
+            book.status === "recommended" &&
+            !isAuthorMuted(book.author, mutedAuthorKeys),
+        );
     }
     const fallbackIds = data.digestReview.requested
       ? data.digestReview.ids
       : (data.digestPreview?.ids ?? []);
     return allBooks.filter(
-      (book) => book.status === "recommended" && fallbackIds.includes(book.id),
+      (book) =>
+        book.status === "recommended" &&
+        fallbackIds.includes(book.id) &&
+        !isAuthorMuted(book.author, mutedAuthorKeys),
     );
   });
   const unfilteredDiscoverBooks = $derived.by(() => {
@@ -1043,14 +1058,17 @@
       if (seen.has(raw.id)) continue;
       seen.add(raw.id);
       const book = withSliceStatusOverride(raw, "unfiltered");
-      if (book.status === "recommended") items.push(book);
+      if (book.status === "recommended" && !isAuthorMuted(book.author, mutedAuthorKeys)) {
+        items.push(book);
+      }
     }
     const optimisticRestored = allBooks
       .filter(
         (book) =>
           !seen.has(book.id) &&
           bookStatusOverrides[book.id] === "recommended" &&
-          book.status === "recommended",
+          book.status === "recommended" &&
+          !isAuthorMuted(book.author, mutedAuthorKeys),
       )
       .sort(
         (left, right) =>
@@ -1112,7 +1130,10 @@
     hasActiveDiscoverFilter &&
       (filteredDiscoverPending ||
         (discoverLoading && filteredDiscoverLoadedKey !== activeDiscoverFilterKey) ||
-        (filteredDiscoverLoadedKey !== activeDiscoverFilterKey && !discoverLoadError)),
+        (filteredDiscoverLoadedKey !== activeDiscoverFilterKey &&
+          !discoverLoadError &&
+          discoverRunRetryMode !== "initial" &&
+          discoverRunRetryMode !== "refresh")),
   );
   const discoverBooks = $derived.by(() => {
     if (!hasActiveDiscoverFilter) return unfilteredDiscoverBooks;
@@ -1126,7 +1147,7 @@
           "filtered",
           activeDiscoverFilterKey,
         );
-        if (book.status === "recommended") {
+        if (book.status === "recommended" && !isAuthorMuted(book.author, mutedAuthorKeys)) {
           items.push(book);
         }
       }
@@ -1136,6 +1157,7 @@
             !seen.has(book.id) &&
             bookStatusOverrides[book.id] === "recommended" &&
             book.status === "recommended" &&
+            !isAuthorMuted(book.author, mutedAuthorKeys) &&
             matchesBookFilter(
               book,
               discoverSearch,
@@ -1190,7 +1212,11 @@
     if (filteredDiscoverLoadedKey !== "" || filteredDiscoverCommitted) {
       return filteredDiscoverBooks
         .map(withStatusOverride)
-        .filter((book) => book.status === "recommended");
+        .filter(
+          (book) =>
+            book.status === "recommended" &&
+            !isAuthorMuted(book.author, mutedAuthorKeys),
+        );
     }
     return unfilteredDiscoverBooks;
   });
@@ -2865,6 +2891,7 @@
     focusSnapshot?: CardFocusSnapshot | null;
     recordBufferedDelta?: boolean;
     sliceRunIds?: ReadonlyMap<number, SliceRecommendationRunIds>;
+    reconcileUnknownShortlist?: boolean;
   };
 
   function countCommittedDiscoverSliceBooks(): number {
@@ -2992,6 +3019,35 @@
         if (!snapshots.has(id)) snapshots.set(id, book);
       }
     }
+    const existingBookIds = new Set<number>();
+    for (const list of [
+      workspaceDiscoverBooks,
+      workspaceShortlistBooks,
+      workspaceDecisions,
+      workspaceDigestBooks ?? [],
+      additionalDiscoverBooks,
+      additionalDecisionBooks,
+      filteredDiscoverBooks,
+      queriedDecisionBooks,
+    ]) {
+      for (const book of list) {
+        existingBookIds.add(book.id);
+      }
+    }
+    for (const id of detachedBooks.keys()) {
+      existingBookIds.add(id);
+    }
+    const unknownShortlistWithoutSnapshotIds = new Set<number>();
+    for (const update of updates) {
+      if (
+        (update.status === "saved" || update.status === "imported") &&
+        !existingBookIds.has(update.id) &&
+        !snapshots.has(update.id)
+      ) {
+        unknownShortlistWithoutSnapshotIds.add(update.id);
+      }
+    }
+    const currentShortlistTotalBeforeDelta = shortlistTotalCount;
     const beforeUnfilteredRecommended = countDistinctStatusBooks(
       [workspaceDiscoverBooks, additionalDiscoverBooks],
       (status) => status === "recommended",
@@ -3065,6 +3121,20 @@
       queriedDecisionOffset = applied.queriedDecisionOffset;
     }
     discoverSession.recordCommittedDeltas(updates, snapshots, sliceRunIds);
+    if (
+      commitOptions?.reconcileUnknownShortlist !== false &&
+      unknownShortlistWithoutSnapshotIds.size > 0
+    ) {
+      if (hydratedSlices.saved) {
+        hydratedSlices = { ...hydratedSlices, saved: false };
+        workspaceShortlistCount =
+          currentShortlistTotalBeforeDelta +
+          unknownShortlistWithoutSnapshotIds.size;
+        baselineShortlistIds = collectCommittedShortlistIds();
+      } else {
+        workspaceShortlistCount += unknownShortlistWithoutSnapshotIds.size;
+      }
+    }
     const cleanedOverrides = { ...bookStatusOverrides };
     let overridesChanged = false;
     for (const item of updates) {
@@ -3243,6 +3313,9 @@
       }
     }
     if (delta.profile) {
+      const previousMutedKeys = new Set(
+        (workspaceProfile.muted_authors ?? []).map((entry) => entry.key),
+      );
       workspaceProfile = {
         ...workspaceProfile,
         ...delta.profile,
@@ -3257,6 +3330,16 @@
             }
           : {}),
       };
+      if (Array.isArray(delta.profile.muted_authors)) {
+        const nextMutedKeys = new Set(
+          delta.profile.muted_authors.map((entry) => entry.key),
+        );
+        for (const removedKey of previousMutedKeys) {
+          if (!nextMutedKeys.has(removedKey)) {
+            notifications.clearUndoKey(`undo-mute-${removedKey}`);
+          }
+        }
+      }
     }
     if (delta.apiTokenAdded) {
       const added = delta.apiTokenAdded;
@@ -3802,6 +3885,9 @@
   function setPending(
     key: string,
     optimistic?: OptimisticFactory,
+    options?: {
+      fallbackSnapshots?: ReadonlyMap<number, PageBook>;
+    },
   ): SubmitFunction {
     let capturedEpoch = discoverSession.getEpoch();
     let currentSubmissionState: PendingFocusState | null = null;
@@ -3971,7 +4057,7 @@
           },
         );
         if (!reloadedWorkspace) {
-          applyActionDelta(responseData?.delta);
+          applyActionDelta(responseData?.delta, options?.fallbackSnapshots);
           clearResolvedUnreadableSecrets(actionKey, formData, responseData);
           if (
             !trackedUuidJob &&
@@ -4434,6 +4520,54 @@
         else next[id] = previous;
         bookStatusOverrides = next;
       },
+    };
+  }
+
+  function optimisticMuteAuthor(book: PageBook, closeMenu?: () => void) {
+    return () => {
+      closeMenu?.();
+      const authorName = book.author.trim();
+      const normalizedKey = normalizeMutedAuthorKey(authorName);
+      if (!authorName || !normalizedKey) return undefined;
+      const previous = [...(workspaceProfile.muted_authors ?? [])];
+      if (!previous.some((entry) => entry.key === normalizedKey)) {
+        workspaceProfile = {
+          ...workspaceProfile,
+          muted_authors: [...previous, { key: normalizedKey, name: authorName }],
+        };
+      }
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            muted_authors: previous,
+          };
+        },
+      };
+    };
+  }
+
+  function optimisticUnmuteAuthor(key: string, bannerKey?: string) {
+    return () => {
+      const previous = [...(workspaceProfile.muted_authors ?? [])];
+      const next = previous.filter((entry) => entry.key !== key);
+      if (next.length !== previous.length) {
+        workspaceProfile = {
+          ...workspaceProfile,
+          muted_authors: next,
+        };
+      }
+      if (bannerKey) {
+        notifications.clearUndoKey(bannerKey);
+      }
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            muted_authors: previous,
+          };
+        },
+      };
     };
   }
 
@@ -5522,7 +5656,9 @@
       );
       const currentShortlistTotal = shortlistTotalCount;
 
-      commitBookStatusDeltas(restoredCandidates);
+      commitBookStatusDeltas(restoredCandidates, undefined, {
+        reconcileUnknownShortlist: false,
+      });
       let detachedChanged = false;
       const cleanedDetached = new Map(detachedBooks);
       for (const rc of restoredCandidates) {
@@ -7056,36 +7192,64 @@
                     <p class="leading-relaxed text-surface-900-100">
                       {banner.message}
                     </p>
-                    <form
-                      method="POST"
-                      action="?/undoDecision"
-                      class="mt-3"
-                      use:enhance={submitUndoDecision(banner.key)}
-                    >
-                      <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
-                      {#each banner.decisions as item (`${item.id}-${item.decision_id}`)}
-                        <input type="hidden" name="id" value={item.id} />
-                        <input type="hidden" name="decision_id" value={item.decision_id} />
-                      {/each}
-                      <button
-                        type="submit"
-                        class="btn btn-sm min-h-9 preset-tonal-primary"
-                        data-undo-button={banner.key}
-                        disabled={
-                          isPending(banner.key) ||
-                          banner.decisions.some((item) => isBookMutationPending(item.id))
-                        }
-                        aria-busy={isPending(banner.key)}
-                        aria-label={
-                          bannerTitle
-                            ? `Undo ${banner.undo_label ?? "this decision"} for ${bannerTitle}`
-                            : `Undo ${banner.undo_label ?? "this decision"}`
-                        }
+                    {#if banner.mutedAuthor}
+                      {@const mutedAuthor = banner.mutedAuthor}
+                      <form
+                        method="POST"
+                        action="?/unmuteAuthor"
+                        class="mt-3"
+                        use:enhance={setPending(
+                          banner.key,
+                          optimisticUnmuteAuthor(mutedAuthor.key, banner.key),
+                        )}
                       >
-                        {#if isPending(banner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
-                        Undo
-                      </button>
-                    </form>
+                        <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
+                        <input type="hidden" name="key" value={mutedAuthor.key} />
+                        <input type="hidden" name="name" value={mutedAuthor.name} />
+                        <button
+                          type="submit"
+                          class="btn btn-sm min-h-9 preset-tonal-primary"
+                          data-undo-button={banner.key}
+                          disabled={isPending(banner.key)}
+                          aria-busy={isPending(banner.key)}
+                          aria-label={`Undo muting ${mutedAuthor.name}`}
+                        >
+                          {#if isPending(banner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
+                          Undo
+                        </button>
+                      </form>
+                    {:else}
+                      <form
+                        method="POST"
+                        action="?/undoDecision"
+                        class="mt-3"
+                        use:enhance={submitUndoDecision(banner.key)}
+                      >
+                        <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
+                        {#each banner.decisions as item (`${item.id}-${item.decision_id}`)}
+                          <input type="hidden" name="id" value={item.id} />
+                          <input type="hidden" name="decision_id" value={item.decision_id} />
+                        {/each}
+                        <button
+                          type="submit"
+                          class="btn btn-sm min-h-9 preset-tonal-primary"
+                          data-undo-button={banner.key}
+                          disabled={
+                            isPending(banner.key) ||
+                            banner.decisions.some((item) => isBookMutationPending(item.id))
+                          }
+                          aria-busy={isPending(banner.key)}
+                          aria-label={
+                            bannerTitle
+                              ? `Undo ${banner.undo_label ?? "this decision"} for ${bannerTitle}`
+                              : `Undo ${banner.undo_label ?? "this decision"}`
+                          }
+                        >
+                          {#if isPending(banner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
+                          Undo
+                        </button>
+                      </form>
+                    {/if}
                   </div>
                   <button
                     type="button"
@@ -7538,7 +7702,14 @@
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
                   {#if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
                   {#if releaseLabel}<span>{releaseLabel}</span>{/if}
-                  {#if book.series_label}<span class="badge badge-sm preset-tonal-secondary max-w-full whitespace-normal text-left" data-series-badge>{book.series_label}</span>{/if}
+                  {#if book.series_label}<button
+                      type="button"
+                      class="badge badge-sm preset-tonal-secondary focus-ring min-h-8 max-w-full cursor-pointer whitespace-normal px-2.5 text-left transition-colors hover:preset-filled-secondary-500"
+                      data-series-badge
+                      aria-label={`Search books in ${book.series_label}`}
+                      title={`Search for ${book.series_label}`}
+                      onclick={() => setSearchForView(view, book.series_label!)}
+                    >{book.series_label}</button>{/if}
                   {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => setGenreForView(view, next ? canonicalGenreForView(view, genre) : "")} />{/each}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
                   {#if view === "discover" && !digestVisible && book.source_id != null && book.source_name && discoverSources.some((source) => source.id === book.source_id)}
@@ -7564,7 +7735,18 @@
                 </div>
                 <div class="min-w-0">
                   <h2 class="text-reflow text-2xl font-semibold tracking-tight text-surface-950-50 sm:text-3xl">{book.title}</h2>
-                  <p class="text-reflow mt-1 text-base text-surface-700-300">{book.author}</p>
+                  {#if book.author}
+                    <p class="text-reflow mt-1 text-base text-surface-700-300">
+                      <button
+                        type="button"
+                        data-author-search
+                        class="group focus-ring inline-flex min-h-8 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-left text-base text-surface-700-300 transition-colors hover:text-primary-600-400"
+                        aria-label={`Search books by ${book.author}`}
+                        title={`Search for ${book.author}`}
+                        onclick={() => setSearchForView(view, book.author)}
+                      ><span class="text-reflow">{book.author}</span><Search size={14} class="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" /></button>
+                    </p>
+                  {/if}
                 </div>
                 {#if synopsisText}
                   <div class="space-y-1">
@@ -7662,6 +7844,27 @@
                               openMarkRead(book, { historical: true });
                             }}
                           ><BookOpen size={14} aria-hidden="true" /> Mark Read</button>
+                          {#if book.author.trim()}
+                            <form
+                              method="POST"
+                              action="?/muteAuthor"
+                              class="mt-3 border-t border-surface-200-800 pt-3"
+                              use:enhance={setPending(
+                                `mute-author-${book.id}`,
+                                optimisticMuteAuthor(book, () => close(true)),
+                              )}
+                            >
+                              <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                              <input type="hidden" name="author" value={book.author} />
+                              <button
+                                type="submit"
+                                data-card-action="mute-author"
+                                class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
+                                aria-label={`Mute author ${book.author}`}
+                                aria-busy={isPending(`mute-author-${book.id}`)}
+                              >{#if isPending(`mute-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute author</button>
+                            </form>
+                          {/if}
                         </div>
                       {/snippet}
                     </PopoverDialog>

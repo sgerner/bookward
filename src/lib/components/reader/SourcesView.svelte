@@ -159,7 +159,15 @@
   let bookSearchQuery = $state(untrack(() => formStateProp?.bookSearch?.query ?? ""));
   let bookSearchValidationError = $state("");
   let bookSearchResults = $state<CatalogSearchResult[]>(
-    untrack(() => formStateProp?.bookSearch?.results ?? []),
+    untrack(() =>
+      formStateProp?.bookSearch?.results
+        ? backfillBookSearchResults(
+            formStateProp.bookSearch.results,
+            formStateProp.bookCheck,
+            "",
+          )
+        : [],
+    ),
   );
   let bookSearchAttempted = $state(untrack(() => Boolean(formStateProp?.bookSearch)));
   let activeBookCheck = $state<BookCheckResult | null>(
@@ -237,20 +245,73 @@
     return raw;
   }
 
+  function backfillBookSearchResults(
+    results: CatalogSearchResult[],
+    check: BookCheckResult | null | undefined,
+    selectedKey: string,
+  ): CatalogSearchResult[] {
+    if (!check || !(check.candidate_id > 0) || results.length === 0) {
+      return results;
+    }
+    const checkedId = check.candidate_id;
+    const normalizedTitle = check.title.trim().toLowerCase();
+    const normalizedAuthor = check.author.trim().toLowerCase();
+    let changed = false;
+    const nextResults = results.map((match) => {
+      const matchesSelected =
+        Boolean(selectedKey) && catalogMatchKey(match) === selectedKey;
+      const matchesById =
+        match.candidate_id != null && match.candidate_id === checkedId;
+      const matchesByIsbn =
+        (Boolean(match.isbn13) && match.isbn13 === check.isbn13) ||
+        (Boolean(match.isbn10) && match.isbn10 === check.isbn10);
+      const matchesByTitleAuthor =
+        match.title.trim().toLowerCase() === normalizedTitle &&
+        match.author.trim().toLowerCase() === normalizedAuthor;
+      if (!matchesSelected && !matchesById && !matchesByIsbn && !matchesByTitleAuthor) {
+        return match;
+      }
+      const nextLibraryStatus =
+        check.library_status !== undefined ? check.library_status : match.library_status;
+      const nextLibraryRating =
+        check.library_rating !== undefined ? check.library_rating : match.library_rating;
+      if (
+        match.candidate_id === checkedId &&
+        match.library_status === nextLibraryStatus &&
+        match.library_rating === nextLibraryRating
+      ) {
+        return match;
+      }
+      changed = true;
+      return {
+        ...match,
+        candidate_id: checkedId,
+        library_status: nextLibraryStatus,
+        library_rating: nextLibraryRating,
+      };
+    });
+    return changed ? nextResults : results;
+  }
+
   function bookCheckToPageBook(check: BookCheckResult): PageBook {
     const status = effectiveLibraryStatus(check.candidate_id, check.library_status);
+    const explanation = check.explanation ?? [];
     return {
       id: check.candidate_id,
       title: check.title,
       author: check.author,
       description: check.description,
+      synopsis: check.description ?? "",
       cover_url: check.cover_url,
       source_url: "",
       release_date: check.release_date ?? null,
       date_kind: check.date_kind ?? "unknown",
-      genres: check.genres,
+      published_on: check.release_date ?? null,
+      published_kind: check.date_kind ?? "unknown",
+      genres: check.genres ?? [],
       score: check.score ?? 0,
-      explanation: check.explanation,
+      explanation,
+      reason: explanation[0] ?? "",
       status: status ?? check.candidate_status ?? "checked",
       isbn13: check.isbn13 ?? "",
       isbn10: check.isbn10 ?? "",
@@ -321,29 +382,51 @@
     };
   }
 
-  function handleCheckedBookShortlist(candidateId: number, targetStatus: "saved" | "recommended"): SubmitFunction {
-    return setPending(`check-decide-${candidateId}`, () => {
-      const prev =
-        candidateId in localCandidateStatusOverrides
-          ? localCandidateStatusOverrides[candidateId]
-          : undefined;
-      localCandidateStatusOverrides = {
-        ...localCandidateStatusOverrides,
-        [candidateId]: targetStatus === "saved" ? "saved" : null,
-      };
-      return {
-        commit: () => {},
-        rollback: () => {
-          const next = { ...localCandidateStatusOverrides };
-          if (prev === undefined) {
-            delete next[candidateId];
-          } else {
-            next[candidateId] = prev;
-          }
-          localCandidateStatusOverrides = next;
-        },
-      };
-    });
+  function handleCheckedBookShortlist(
+    check: BookCheckResult,
+    targetStatus: "saved" | "recommended",
+  ): SubmitFunction {
+    const candidateId = check.candidate_id;
+    const fallbackSnapshots = new Map<number, PageBook>([
+      [candidateId, bookCheckToPageBook(check)],
+    ]);
+    return setPending(
+      `check-decide-${candidateId}`,
+      () => {
+        const prev =
+          candidateId in localCandidateStatusOverrides
+            ? localCandidateStatusOverrides[candidateId]
+            : undefined;
+        const nextOverride: LibraryStatus | null =
+          targetStatus === "saved" ? "saved" : null;
+        localCandidateStatusOverrides = {
+          ...localCandidateStatusOverrides,
+          [candidateId]: nextOverride,
+        };
+        return {
+          commit: () => {
+            if (
+              candidateId in localCandidateStatusOverrides &&
+              localCandidateStatusOverrides[candidateId] === nextOverride
+            ) {
+              const next = { ...localCandidateStatusOverrides };
+              delete next[candidateId];
+              localCandidateStatusOverrides = next;
+            }
+          },
+          rollback: () => {
+            const next = { ...localCandidateStatusOverrides };
+            if (prev === undefined) {
+              delete next[candidateId];
+            } else {
+              next[candidateId] = prev;
+            }
+            localCandidateStatusOverrides = next;
+          },
+        };
+      },
+      { fallbackSnapshots },
+    );
   }
 
   function libraryStatusLabel(
@@ -798,6 +881,16 @@
           const nextLocal = { ...currentLocal };
           delete nextLocal[checkedCandidateId];
           localCandidateStatusOverrides = nextLocal;
+        }
+        const currentResults = untrack(() => bookSearchResults);
+        const currentSelectedKey = untrack(() => selectedMatchKey);
+        const backfilled = backfillBookSearchResults(
+          currentResults,
+          formState.bookCheck,
+          currentSelectedKey,
+        );
+        if (backfilled !== currentResults) {
+          bookSearchResults = backfilled;
         }
       }
     } else if (formState?.pastedSourcePreview) {
@@ -2223,7 +2316,7 @@
                                     method="POST"
                                     action="?/decide"
                                     use:enhance={handleCheckedBookShortlist(
-                                      check.candidate_id,
+                                      check,
                                       isShortlisted ? "recommended" : "saved",
                                     )}
                                   >
@@ -2312,7 +2405,7 @@
                                   </a>
                                 {:else if isRead || detailStatus === "rejected"}
                                   <a
-                                    href={isRead ? "/?view=decisions&decision=read" : "/?view=decisions&decision=rejected"}
+                                    href={isRead ? "/?view=decisions&filter=read" : "/?view=decisions&filter=rejected"}
                                     data-check-action="view-history"
                                     class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
                                     onclick={(event) =>
