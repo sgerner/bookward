@@ -147,8 +147,9 @@ PY
 # First-run web/engine integration (requires npm run build)
 uv run --project engine python scripts/community_smoke.py
 
-# Browser reflow & top-layer overlay audit (requires npm run build and Python playwright)
-python3 scripts/reflow_overlay_audit.py
+# Browser reflow & top-layer overlay audit (requires npm run build and headless Chrome or Chromium;
+# set CHROME_BIN=/path/to/chrome to override)
+uv run --project scripts/reflow-audit --locked python scripts/reflow_overlay_audit.py
 
 # Container validation and disposable full-stack proxy/lockout smoke check
 # (omit BOOKWARD_SMOKE_FULL_STACK=1 for lightweight external/mock smoke checks)

@@ -15,6 +15,7 @@ data/profiles/
 .ruff_cache/
 *.egg-info/
 engine/.venv/
+scripts/reflow-audit/.venv/
 engine/.pytest_cache/
 engine/.ruff_cache/
 engine/**/__pycache__/

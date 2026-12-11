@@ -260,6 +260,20 @@ jobs:
           uv sync --project engine --no-dev --locked
       - name: Verify fresh-install web and engine flows
         run: uv run --project engine --no-dev --locked python scripts/community_smoke.py
+      - name: Verify WCAG reflow and top-layer overlays
+        id: reflow-audit
+        env:
+          DBUS_SESSION_BUS_ADDRESS: /dev/null
+          DBUS_SYSTEM_BUS_ADDRESS: /dev/null
+        run: uv run --project scripts/reflow-audit --locked python scripts/reflow_overlay_audit.py --screenshots-dir /tmp/reflow-audit-screenshots
+      - name: Upload reflow audit failure screenshots
+        if: failure() && steps.reflow-audit.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reflow-audit-screenshots
+          path: /tmp/reflow-audit-screenshots
+          if-no-files-found: ignore
+          retention-days: 7
 
   containers:
     name: Container builds
