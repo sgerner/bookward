@@ -3436,7 +3436,7 @@
           <section aria-labelledby="settings-digest-delivery-heading" class="min-w-0 preset-tonal-surface p-4 sm:p-5">
             <div class="mb-4 min-w-0">
               <h3 id="settings-digest-delivery-heading" class="font-semibold text-surface-950-50">Delivery</h3>
-              <p class="mt-1 text-sm text-surface-700-300">Configure and test one or more channels before turning on the schedule.</p>
+              <p class="mt-1 text-sm text-surface-700-300">Configure and test one or more channels before turning on the schedule. Digests can send book titles, authors, scores, recommendation reasons, and source names.</p>
             </div>
             <div class="grid min-w-0 gap-3">
               <div role="group" aria-labelledby="digest-discord-label" class="relative min-w-0 border border-surface-300-700/50 p-4">
@@ -3525,7 +3525,7 @@
                   <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary" aria-hidden="true"><Link2 size={17} /></span>
                   <div class="min-w-0 flex-1">
                     <label id="digest-webhook-label" for="digest-webhook" class="block cursor-pointer font-medium text-surface-950-50 after:absolute after:inset-0 after:z-10 after:content-['']">Webhook</label>
-                    <p id="digest-webhook-description" class="mt-0.5 text-xs text-surface-700-300">POST JSON or plain text to any endpoint</p>
+                    <p id="digest-webhook-description" class="mt-0.5 text-xs text-surface-700-300">POST JSON or plain text to an HTTPS endpoint</p>
                   </div>
                   <SwitchControl
                     id="digest-webhook"
@@ -3554,9 +3554,10 @@
                   <label class="block min-w-0 text-sm font-medium text-surface-800-200">Webhook URL<input class="input mt-2" name="webhookUrl" type="url" value={digestWebhookUrl} oninput={(event) => (digestWebhookUrl = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.webhook_url_set ? "Already configured · leave blank to keep" : "https://ntfy.example.com/bookward"} /></label>
                   <label class="block min-w-0 text-sm font-medium text-surface-800-200">Payload format<select class="select mt-2" name="webhookFormat" value={digestWebhookFormat} onchange={(event) => (digestWebhookFormatOverride = (event.currentTarget as HTMLSelectElement).value as "json" | "text")}><option value="json" selected={digestWebhookFormat === "json"}>Structured JSON</option><option value="text" selected={digestWebhookFormat === "text"}>Plain text</option></select></label>
                   <div class="grid min-w-0 gap-3 sm:grid-cols-2">
-                    <label class="block min-w-0 text-sm font-medium text-surface-800-200">Authorization header<input class="input mt-2" name="webhookAuthHeader" type="text" autocomplete="off" value={digestWebhookAuthHeader} oninput={(event) => (digestWebhookAuthHeader = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.webhook_auth_header_set ? "Already configured · leave blank" : "Bearer token · optional"} /></label>
-                    <label class="block min-w-0 text-sm font-medium text-surface-800-200">Signing secret<input class="input mt-2" name="webhookSecret" type="password" value={digestWebhookSecret} oninput={(event) => (digestWebhookSecret = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.webhook_secret_set ? "Already configured · leave blank" : "HMAC-SHA256 · optional"} /></label>
+                    <label class="block min-w-0 text-sm font-medium text-surface-800-200">Authorization header<input class="input mt-2" name="webhookAuthHeader" type="text" autocomplete="off" value={digestWebhookAuthHeader} oninput={(event) => (digestWebhookAuthHeader = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.webhook_auth_header_set ? "Already configured · leave blank" : "Bearer token"} /></label>
+                    <label class="block min-w-0 text-sm font-medium text-surface-800-200">Signing secret<input class="input mt-2" name="webhookSecret" type="password" value={digestWebhookSecret} oninput={(event) => (digestWebhookSecret = (event.currentTarget as HTMLInputElement).value)} placeholder={digestSettings.webhook_secret_set ? "Already configured · leave blank" : "HMAC-SHA256 secret"} /></label>
                   </div>
+                  <p class="text-xs text-surface-700-300">HTTPS is required for all webhook URLs, including allowlisted local hosts. Configure an authorization header or a signing secret to authenticate deliveries.</p>
                   {#if digestSettings.webhook_url_set || hasUnreadableDigestWebhookUrl}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearWebhook" checked={digestClearWebhook} onchange={(event) => (digestClearWebhook = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved webhook URL</label>{/if}
                   {#if digestSettings.webhook_auth_header_set || hasUnreadableDigestWebhookAuthHeader}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearWebhookAuthHeader" checked={digestClearWebhookAuthHeader} onchange={(event) => (digestClearWebhookAuthHeader = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved authorization header</label>{/if}
                   {#if digestSettings.webhook_secret_set || hasUnreadableDigestWebhookSecret}<label class="flex min-h-10 cursor-pointer items-center gap-3 text-xs text-surface-700-300"><input class="checkbox size-6 shrink-0" type="checkbox" name="clearWebhookSecret" checked={digestClearWebhookSecret} onchange={(event) => (digestClearWebhookSecret = (event.currentTarget as HTMLInputElement).checked)} /> Clear saved signing secret</label>{/if}

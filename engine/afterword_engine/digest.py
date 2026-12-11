@@ -227,10 +227,8 @@ def validate_digest_config(config: dict, *, previous: dict | None = None) -> Non
     if any(c in raw_webhook_auth_header for c in "\r\n"):
         raise ValueError("Webhook authorization header must not contain newlines")
     generic_webhook = str(config.get("webhook_url") or "").strip()
-    if "webhook" in channels_to_validate:
+    if "webhook" in channels_to_validate or generic_webhook:
         validate_digest_channel_credentials(config, "webhook")
-    elif generic_webhook:
-        validate_webhook_url(generic_webhook)
 
 
 def validate_digest_channel_credentials(config: dict, channel: str) -> None:
@@ -256,6 +254,10 @@ def validate_digest_channel_credentials(config: dict, channel: str) -> None:
         if not generic_webhook:
             raise ValueError("Webhook URL is required when Webhook is enabled")
         validate_webhook_url(generic_webhook)
+        if not _has_webhook_auth(config):
+            raise ValueError(
+                "Webhook requires an authorization header or signing secret"
+            )
         return
     if config.get("smtp_security") not in SMTP_SECURITY:
         raise ValueError("SMTP security must be none, starttls, or ssl")
@@ -280,7 +282,10 @@ def has_digest_channel_credentials(config: dict, channel: str) -> bool:
     if normalized == "discord":
         return bool(str(config.get("discord_webhook_url") or "").strip())
     if normalized == "webhook":
-        return bool(str(config.get("webhook_url") or "").strip())
+        return (
+            bool(str(config.get("webhook_url") or "").strip())
+            and _has_webhook_auth(config)
+        )
     if normalized == "email":
         if config.get("smtp_security") not in SMTP_SECURITY:
             return False
@@ -334,6 +339,12 @@ def _allowed_webhook_hosts() -> set[str]:
     return parse_allowed_hosts(settings.webhook_allowed_hosts)
 
 
+def _has_webhook_auth(config: dict) -> bool:
+    auth_header = str(config.get("webhook_auth_header") or "").strip()
+    signing_secret = str(config.get("webhook_secret") or "").strip()
+    return bool(auth_header or signing_secret)
+
+
 def _validate_webhook_url_syntax(webhook_url: str) -> str:
     url = str(webhook_url or "").strip()
     if not url:
@@ -345,9 +356,10 @@ def _validate_webhook_url_syntax(webhook_url: str) -> str:
         port = parsed.port
     except ValueError as exc:
         raise ValueError("Webhook URL is invalid") from exc
+    if parsed.scheme != "https" or not url.lower().startswith("https://"):
+        raise ValueError("Webhook URL must use HTTPS")
     if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
+        not parsed.hostname
         or port == 0
         or parsed.username is not None
         or parsed.password is not None
@@ -370,7 +382,7 @@ def validate_webhook_url(
     resolve_pinned_target(
         url,
         allow_http=False,
-        allow_allowlisted_http=True,
+        allow_allowlisted_http=False,
         allowed_hosts=allowed,
     )
     return url
@@ -387,7 +399,7 @@ async def _resolve_webhook_target_async(webhook_url: str) -> PinnedRequestTarget
     return await resolve_pinned_target_async(
         url,
         allow_http=False,
-        allow_allowlisted_http=True,
+        allow_allowlisted_http=False,
         allowed_hosts=_allowed_webhook_hosts(),
     )
 
@@ -849,6 +861,13 @@ def _sign_webhook_body(secret: str, body_bytes: bytes) -> str:
 
 
 async def _send_webhook(config: dict, payload: dict) -> str:
+    raw_auth_header = str(config.get("webhook_auth_header") or "")
+    if any(c in raw_auth_header for c in "\r\n"):
+        raise ValueError("Webhook authorization header must not contain newlines")
+    auth_header = raw_auth_header.strip()
+    signing_secret = str(config.get("webhook_secret") or "")
+    if not auth_header and not signing_secret.strip():
+        raise ValueError("Webhook requires an authorization header or signing secret")
     target = await _resolve_webhook_target_async(config.get("webhook_url", ""))
     fmt = str(payload.get("format") or config.get("webhook_format") or "json").strip().lower()
     if fmt not in WEBHOOK_FORMATS:
@@ -872,13 +891,9 @@ async def _send_webhook(config: dict, payload: dict) -> str:
             body_obj, separators=(",", ":"), ensure_ascii=False
         ).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
-    auth_header = str(config.get("webhook_auth_header") or "").strip()
     if auth_header:
-        if any(c in auth_header for c in "\r\n"):
-            raise ValueError("Webhook authorization header must not contain newlines")
         headers["Authorization"] = auth_header
-    signing_secret = str(config.get("webhook_secret") or "")
-    if signing_secret:
+    if signing_secret.strip():
         headers["X-Bookward-Signature-256"] = _sign_webhook_body(
             signing_secret, body_bytes
         )
@@ -1288,10 +1303,10 @@ def safe_digest_settings(values: dict | None = None, connection=None) -> dict:
         "smtp_security": config["smtp_security"],
         "smtp_username_set": bool(config["smtp_username"]),
         "smtp_password_set": bool(config["smtp_password"]),
-        "webhook_url_set": bool(config["webhook_url"]),
+        "webhook_url_set": bool(config["webhook_url"].strip()),
         "webhook_format": config["webhook_format"],
-        "webhook_auth_header_set": bool(config["webhook_auth_header"]),
-        "webhook_secret_set": bool(config["webhook_secret"]),
+        "webhook_auth_header_set": bool(config["webhook_auth_header"].strip()),
+        "webhook_secret_set": bool(config["webhook_secret"].strip()),
         "last_period": config["last_period"],
         "last_delivery": latest,
         "channel_deliveries": channel_deliveries,

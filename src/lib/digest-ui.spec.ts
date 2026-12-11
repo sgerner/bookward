@@ -285,6 +285,36 @@ describe("digest settings dirty guard and action controls", () => {
     };
 
     expect(hasSavedDigestChannelCredentials(saved, "webhook")).toBe(true);
+    expect(
+      hasSavedDigestChannelCredentials(
+        {
+          ...saved,
+          webhook_auth_header_set: false,
+          webhook_secret_set: false,
+        },
+        "webhook",
+      ),
+    ).toBe(false);
+    expect(
+      hasSavedDigestChannelCredentials(
+        {
+          ...saved,
+          webhook_auth_header_set: true,
+          webhook_secret_set: false,
+        },
+        "webhook",
+      ),
+    ).toBe(true);
+    expect(
+      hasSavedDigestChannelCredentials(
+        {
+          ...saved,
+          webhook_auth_header_set: false,
+          webhook_secret_set: true,
+        },
+        "webhook",
+      ),
+    ).toBe(true);
     expect(hasUnsavedDigestChanges(saved, draft)).toBe(false);
     expect(shouldShowDigestTestButton(saved, draft, "webhook")).toBe(true);
     expect(canTestDigestChannel(saved, draft, "webhook")).toBe(true);

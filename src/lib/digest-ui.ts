@@ -106,7 +106,10 @@ export function hasSavedDigestChannelCredentials(
     return Boolean(saved.discord_webhook_set);
   }
   if (channel === "webhook") {
-    return Boolean(saved.webhook_url_set);
+    return (
+      Boolean(saved.webhook_url_set) &&
+      (Boolean(saved.webhook_auth_header_set) || Boolean(saved.webhook_secret_set))
+    );
   }
   const port = Number(saved.smtp_port);
   const validPort = Number.isInteger(port) && port >= 1 && port <= 65535;

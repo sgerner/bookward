@@ -3152,4 +3152,18 @@ describe("+page.svelte URL state & Read history initial render", () => {
     },
     30_000,
   );
+
+  it("discloses digest payload fields and webhook HTTPS/auth requirements in settings", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const settingsSource = readFileSync(
+      resolve(process.cwd(), "src/lib/components/reader/SettingsView.svelte"),
+      "utf8",
+    );
+    expect(settingsSource).toContain(
+      "book titles, authors, scores, recommendation reasons, and source names",
+    );
+    expect(settingsSource).toContain("HTTPS is required for all webhook URLs");
+    expect(settingsSource).toContain("authorization header or a signing secret");
+  });
 });
