@@ -8260,6 +8260,252 @@ describe("page actions", () => {
     });
   });
 
+  it("hydrates ?source=<active_id> on SSR using an untracked sources overview in parallel with source-scoped recommendations", async () => {
+    const requestedPaths: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const parsed = new URL(typeof input === "string" ? input : input.toString());
+      const pathWithQuery = `${parsed.pathname}${parsed.search}`;
+      requestedPaths.push(pathWithQuery);
+      if (parsed.pathname === "/api/recommendations") {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 501,
+              title: "Orbital Echo",
+              author: "A. Author",
+              description: "From Tor.com Sci-Fi",
+              cover_url: "",
+              source_url: "https://example.org/orbital-echo",
+              release_date: "2025-02-01",
+              date_kind: "publication",
+              genres: ["Space Opera"],
+              score: 91,
+              explanation: ["Matches your sci-fi reads"],
+              status: "recommended",
+              source_id: 14,
+              source_name: "Tor.com Sci-Fi",
+              source_enabled: true,
+              quality_status: "accepted",
+            },
+          ]),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-has-more": "true",
+              "x-bookward-recommendation-run": "run-source-14",
+            },
+          },
+        );
+      }
+      if (parsed.pathname === "/api/overview") {
+        return new Response(
+          JSON.stringify({
+            hydrated: { discover: false, saved: false, decisions: false, history: false },
+            recommendations: [],
+            decisions: [],
+            history: [],
+            sources: [
+              {
+                id: 1,
+                name: "Bookward demo books",
+                url: "",
+                kind: "builtin",
+                lifecycle: "permanent",
+                enabled: 1,
+                is_default: 1,
+                filters: { include_genres: [], exclude_genres: [] },
+              },
+              {
+                id: 14,
+                name: "Tor.com Sci-Fi",
+                url: "https://example.org/tor.xml",
+                kind: "web",
+                lifecycle: "permanent",
+                enabled: 1,
+                is_default: 0,
+                filters: { include_genres: [], exclude_genres: [] },
+              },
+            ],
+            settings: {
+              embedding_backend: "local",
+              embedding_model: "hashing-768",
+              embedding_url: "",
+              embedding_api_key_set: false,
+              librarr_url: "",
+              librarr_api_key_set: false,
+              librarr_media_type: "audiobook",
+              digest: {},
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch path: ${pathWithQuery}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = (await load({
+      url: new URL("http://afterword.test/?source=14"),
+      locals: { user: null },
+    } as never)) as {
+      books: unknown[];
+      recommendation_run_id: string;
+      hydrated: { discover: boolean };
+      discover_source_slice: {
+        source_id: number;
+        items: Array<{ id: number; title: string; recommendation_run_id: string }>;
+        has_more: boolean;
+        recommendation_run_id: string;
+      } | null;
+      discover_source_notice: unknown;
+    };
+
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/recommendations?status=recommended&source_id=14&limit=24&offset=0",
+    ]);
+    expect(result.books).toEqual([]);
+    expect(result.recommendation_run_id).toBe("");
+    expect(result.hydrated.discover).toBe(true);
+    expect(result.discover_source_notice).toBeNull();
+    expect(result.discover_source_slice).toMatchObject({
+      source_id: 14,
+      has_more: true,
+      recommendation_run_id: "run-source-14",
+    });
+    expect(result.discover_source_slice?.items).toHaveLength(1);
+    expect(result.discover_source_slice?.items[0]).toMatchObject({
+      id: 501,
+      title: "Orbital Echo",
+      recommendation_run_id: "run-source-14",
+    });
+  });
+
+  it("returns discover_source_notice for paused, paused-default, and missing ?source= links while leaving digest mode untouched", async () => {
+    const overviewPayload = {
+      hydrated: { discover: false, saved: false, decisions: false, history: false },
+      recommendations: [],
+      decisions: [],
+      history: [],
+      sources: [
+        {
+          id: 1,
+          name: "Bookward demo books",
+          url: "",
+          kind: "builtin",
+          lifecycle: "permanent",
+          enabled: 0,
+          is_default: 1,
+          filters: { include_genres: [], exclude_genres: [] },
+        },
+        {
+          id: 19,
+          name: "Paused Speculative Feed",
+          url: "https://example.org/paused.xml",
+          kind: "web",
+          lifecycle: "permanent",
+          enabled: 0,
+          is_default: 0,
+          filters: { include_genres: [], exclude_genres: [] },
+        },
+      ],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    const requestedPaths: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const parsed = new URL(typeof input === "string" ? input : input.toString());
+        requestedPaths.push(`${parsed.pathname}${parsed.search}`);
+        if (parsed.pathname === "/api/overview") {
+          return new Response(JSON.stringify(overviewPayload), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (parsed.pathname === "/api/recommendations") {
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (parsed.pathname === "/api/digest/preview") {
+          return new Response(JSON.stringify({ items: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        throw new Error(`Unexpected fetch path: ${parsed.pathname}${parsed.search}`);
+      }),
+    );
+
+    const paused = (await load({
+      url: new URL("http://afterword.test/?source=19"),
+      locals: { user: null },
+    } as never)) as {
+      discover_source_slice: unknown;
+      discover_source_notice: unknown;
+    };
+    expect(paused.discover_source_slice).toBeNull();
+    expect(paused.discover_source_notice).toEqual({
+      reason: "paused",
+      source_id: 19,
+      label: "Paused Speculative Feed",
+    });
+
+    const pausedDefault = (await load({
+      url: new URL("http://afterword.test/?source=1"),
+      locals: { user: null },
+    } as never)) as {
+      discover_source_slice: unknown;
+      discover_source_notice: unknown;
+    };
+    expect(pausedDefault.discover_source_slice).toBeNull();
+    expect(pausedDefault.discover_source_notice).toEqual({
+      reason: "paused",
+      source_id: 1,
+      label: "Bookward demo books",
+    });
+
+    const missing = (await load({
+      url: new URL("http://afterword.test/?source=999"),
+      locals: { user: null },
+    } as never)) as {
+      discover_source_slice: unknown;
+      discover_source_notice: unknown;
+    };
+    expect(missing.discover_source_slice).toBeNull();
+    expect(missing.discover_source_notice).toEqual({
+      reason: "missing",
+      source_id: 999,
+      label: null,
+    });
+
+    requestedPaths.length = 0;
+    const digestWithSource = (await load({
+      url: new URL("http://afterword.test/?view=discover&digest=1&source=19"),
+      locals: { user: null },
+    } as never)) as {
+      discover_source_slice: unknown;
+      discover_source_notice: unknown;
+    };
+    expect(digestWithSource.discover_source_slice).toBeNull();
+    expect(digestWithSource.discover_source_notice).toBeNull();
+    expect(
+      requestedPaths.some((path) => path.includes("/api/recommendations")),
+    ).toBe(false);
+  });
+
   it("forwards view and filter to /api/overview, preserves Settings side-request degradation and fatal 503s, and supports Discover digest_period", async () => {
     const baseOverview = (overrides: Record<string, unknown> = {}) => ({
       counts: {
