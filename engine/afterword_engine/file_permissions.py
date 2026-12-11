@@ -16,6 +16,7 @@ import stat
 import threading
 
 MAX_CHMOD_WARNED_INODES = 4096
+_GROUP_OR_OTHER_MODE_MASK = stat.S_IRWXG | stat.S_IRWXO
 TOLERATED_CHMOD_ERRNOS: frozenset[int] = frozenset(
     {
         errno.EPERM,
@@ -28,6 +29,11 @@ TOLERATED_CHMOD_ERRNOS: frozenset[int] = frozenset(
 
 _CHMOD_WARN_LOCK = threading.Lock()
 _CHMOD_WARNED_INODES: OrderedDict[tuple[int, int], None] = OrderedDict()
+
+
+def _has_group_or_other_access(mode: int) -> bool:
+    """Return True when file mode bits grant any group or other access."""
+    return bool(stat.S_IMODE(mode) & _GROUP_OR_OTHER_MODE_MASK)
 
 
 def is_tolerated_chmod_error(exc: OSError) -> bool:
@@ -68,6 +74,8 @@ def fchmod_private_fd(
     logger: logging.Logger,
     error_cls: type[Exception] = PermissionError,
     invalid_file_message: str | None = None,
+    require_private_mode: bool = False,
+    unsafe_mode_error_message: str | None = None,
 ) -> None:
     """Restrict an open regular file descriptor to mode 0o600 with tolerated-errno fallback."""
     try:
@@ -81,6 +89,13 @@ def fchmod_private_fd(
         fd_stat = os.fstat(descriptor)
         if invalid_file_message is not None and not stat.S_ISREG(fd_stat.st_mode):
             raise error_cls(invalid_file_message) from exc
+        if require_private_mode and _has_group_or_other_access(fd_stat.st_mode):
+            if unsafe_mode_error_message is not None:
+                raise error_cls(unsafe_mode_error_message) from exc
+            raise error_cls(
+                f"Refusing to use {label} with insecure permissions "
+                f"{oct(stat.S_IMODE(fd_stat.st_mode))}"
+            ) from exc
         if record_chmod_warning_inode((fd_stat.st_dev, fd_stat.st_ino)):
             logger.warning(
                 "Could not restrict permissions on %s: %s",
@@ -105,6 +120,8 @@ def chmod_private_file(
     ignore_missing_initial: bool = False,
     ignore_missing_post: bool = False,
     include_error_in_warning: bool = True,
+    require_private_mode: bool = False,
+    unsafe_mode_error_message: str | None = None,
 ) -> None:
     """Restrict a regular non-symlink file to mode 0o600 with tolerated-errno fallback."""
     try:
@@ -146,8 +163,17 @@ def chmod_private_file(
             if ignore_missing_post:
                 return
             raise
-        if stat.S_ISLNK(post_stat.st_mode) or not stat.S_ISREG(post_stat.st_mode):
+        if stat.S_ISLNK(post_stat.st_mode):
             raise error_cls(symlink_error_message) from exc
+        if not stat.S_ISREG(post_stat.st_mode):
+            raise error_cls(non_regular_error_message or symlink_error_message) from exc
+        if require_private_mode and _has_group_or_other_access(post_stat.st_mode):
+            if unsafe_mode_error_message is not None:
+                raise error_cls(unsafe_mode_error_message) from exc
+            raise error_cls(
+                f"Refusing to use {label} with insecure permissions "
+                f"{oct(stat.S_IMODE(post_stat.st_mode))}"
+            ) from exc
         if access_flags:
             if not os.access(target, access_flags):
                 if access_error_message is not None:

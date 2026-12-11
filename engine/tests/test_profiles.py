@@ -7299,6 +7299,8 @@ def test_restrict_auth_files_tolerates_host_mount_chmod_and_deduplicates(
         wal_file = Path(f"{auth_db}-wal")
         auth_db.write_bytes(b"auth-db")
         wal_file.write_bytes(b"auth-wal")
+        auth_db.chmod(0o600)
+        wal_file.chmod(0o600)
 
         real_chmod = Path.chmod
         fail_chmod = True
@@ -7337,6 +7339,46 @@ def test_restrict_auth_files_tolerates_host_mount_chmod_and_deduplicates(
         file_permissions.clear_chmod_warning_cache()
 
 
+@pytest.mark.parametrize("unsafe_mode", [0o640, 0o644, 0o604, 0o660])
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_restrict_auth_files_rejects_unsafe_mode_when_chmod_denied(
+    tmp_path: Path, monkeypatch, unsafe_mode: int, err_code: int
+):
+    from afterword_engine import file_permissions
+
+    file_permissions.clear_chmod_warning_cache()
+    try:
+        auth_db = tmp_path / "unsafe.auth.sqlite3"
+        wal_file = Path(f"{auth_db}-wal")
+        auth_db.write_bytes(b"auth-db")
+        wal_file.write_bytes(b"auth-wal")
+
+        real_chmod = Path.chmod
+
+        def deny_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if self in (auth_db, wal_file):
+                raise OSError(err_code, "chmod blocked on mount")
+            return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        # Primary auth DB with group/other access must fail closed.
+        real_chmod(auth_db, unsafe_mode)
+        real_chmod(wal_file, 0o600)
+        monkeypatch.setattr(Path, "chmod", deny_chmod)
+        with pytest.raises(PermissionError, match="group or other access"):
+            profiles._restrict_auth_files(auth_db)
+
+        # Sidecar (-wal) with group/other access must also fail closed.
+        real_chmod(auth_db, 0o600)
+        real_chmod(wal_file, unsafe_mode)
+        with pytest.raises(PermissionError, match="group or other access"):
+            profiles._restrict_auth_files(auth_db)
+    finally:
+        file_permissions.clear_chmod_warning_cache()
+
+
 def test_restrict_auth_files_rejects_symlinks_non_regular_and_unreadable(
     tmp_path: Path, monkeypatch
 ):
@@ -7362,9 +7404,10 @@ def test_restrict_auth_files_rejects_symlinks_non_regular_and_unreadable(
         with pytest.raises(PermissionError, match="must be a regular file"):
             profiles._restrict_auth_files(fifo_auth)
 
-        # Unreadable regular file must still fail even when chmod returns EPERM.
+        # Unreadable regular file must still fail even when chmod returns EPERM and mode is private.
         unreadable = tmp_path / "unreadable.auth.sqlite3"
         unreadable.write_bytes(b"auth")
+        unreadable.chmod(0o600)
         real_chmod = Path.chmod
 
         def fail_eperm(self: Path, mode: int, *, follow_symlinks: bool = True):

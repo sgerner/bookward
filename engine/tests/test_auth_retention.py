@@ -509,6 +509,11 @@ def test_prune_auth_registry_tolerates_host_mount_chmod_errors(
         monkeypatch.setattr(Path, "chmod", fake_chmod)
         summary = auth_retention.prune_auth_registry(now=now_dt)
         assert summary["pruned_login_attempts"] == 1
+
+        # If the auth registry has group/other access and chmod is denied, fail closed.
+        real_chmod(auth_db, 0o644)
+        with pytest.raises(PermissionError, match="group or other access"):
+            auth_retention.prune_auth_registry(now=now_dt)
     finally:
         file_permissions.clear_chmod_warning_cache()
 

@@ -262,6 +262,10 @@ def _restrict_auth_files(target: Path | None = None) -> None:
             access_error_message="Auth registry file is not readable",
             ignore_missing_initial=True,
             ignore_missing_post=(candidate != path),
+            require_private_mode=True,
+            unsafe_mode_error_message=(
+                "Auth registry file permissions must not grant group or other access"
+            ),
         )
 
 
@@ -2952,13 +2956,7 @@ def delete_account(
                 (f"{ERASURE_PENDING_PREFIX}{target_id}",),
             )
             con.commit()
-        try:
-            _vacuum_auth_registry()
-        except (OSError, sqlite3.Error) as exc:
-            LOGGER.warning(
-                "Could not vacuum identity registry after account deletion: %s",
-                exc,
-            )
+        _vacuum_auth_registry()
         invalidate_auth_caches(account_id=target_id, profile_id=profile_id)
 
         try:
@@ -3062,13 +3060,7 @@ def recover_incomplete_account_erasures() -> int:
                     con.execute("DELETE FROM api_tokens WHERE profile_id=?", (profile_id,))
                     con.execute("DELETE FROM profiles WHERE id=?", (profile_id,))
                     con.commit()
-                try:
-                    _vacuum_auth_registry()
-                except (OSError, sqlite3.Error) as exc:
-                    LOGGER.warning(
-                        "Could not vacuum identity registry after orphan profile cleanup: %s",
-                        exc,
-                    )
+                _vacuum_auth_registry()
                 invalidate_auth_caches(profile_id=profile_id)
             completed += 1
         except Exception:

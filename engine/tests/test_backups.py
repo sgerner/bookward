@@ -6008,6 +6008,7 @@ def test_write_atomic_profile_key_file_tolerates_host_mount_chmod_and_deduplicat
 
         backups._write_atomic_profile_key_file(key_path, key_bytes)
         assert key_path.read_bytes() == key_bytes
+        assert stat.S_IMODE(key_path.stat().st_mode) & (stat.S_IRWXG | stat.S_IRWXO) == 0
         # Both fchmod(tmp) and chmod(key_path) hit the exact same inode -> only 1 warning.
         key_warnings = [
             rec
@@ -6016,6 +6017,53 @@ def test_write_atomic_profile_key_file_tolerates_host_mount_chmod_and_deduplicat
         ]
         assert len(key_warnings) == 1
         monkeypatch.setattr(os, "fchmod", real_fchmod)
+    finally:
+        file_permissions.clear_chmod_warning_cache()
+
+
+@pytest.mark.parametrize("unsafe_mode", [0o640, 0o644, 0o604])
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_write_atomic_profile_key_file_rejects_unsafe_mode_when_chmod_denied(
+    tmp_path: Path, monkeypatch, unsafe_mode: int, err_code: int
+):
+    import os
+    from afterword_engine import file_permissions
+
+    file_permissions.clear_chmod_warning_cache()
+    try:
+        key_bytes = Fernet.generate_key()
+        real_fchmod = os.fchmod
+        real_chmod = Path.chmod
+
+        # 1. Temp file on a restricted mount with broader mode fails closed before writing/replacing.
+        key_path_fd = tmp_path / "unsafe-fd.key"
+
+        def broaden_and_deny_fchmod(fd: int, mode: int):
+            real_fchmod(fd, unsafe_mode)
+            raise OSError(err_code, "fchmod blocked on restricted mount")
+
+        monkeypatch.setattr(os, "fchmod", broaden_and_deny_fchmod)
+        with pytest.raises(backups.BackupError, match="group or other access"):
+            backups._write_atomic_profile_key_file(key_path_fd, key_bytes)
+        assert not key_path_fd.exists()
+        assert not list(tmp_path.glob(".bookward-key-journal-restore-*.tmp"))
+        monkeypatch.setattr(os, "fchmod", real_fchmod)
+
+        # 2. Resulting key file after replace with broader mode fails closed when chmod is denied.
+        key_path_post = tmp_path / "unsafe-post.key"
+
+        def broaden_and_deny_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if self == key_path_post:
+                real_chmod(self, unsafe_mode, follow_symlinks=follow_symlinks)
+                raise OSError(err_code, "chmod blocked on restricted mount")
+            return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "chmod", broaden_and_deny_chmod)
+        with pytest.raises(backups.BackupError, match="group or other access"):
+            backups._write_atomic_profile_key_file(key_path_post, key_bytes)
     finally:
         file_permissions.clear_chmod_warning_cache()
 
@@ -6092,7 +6140,12 @@ def test_clear_interrupted_restore_journal_tolerates_chmod_and_retains_journal_o
         key_path.unlink()
 
         # 1. If _chmod_private_file raises BackupError, the restore journal MUST be retained.
-        def fail_chmod_backup_error(target: Path, *, require_write: bool = False):
+        def fail_chmod_backup_error(
+            target: Path,
+            *,
+            require_write: bool = False,
+            require_private_mode: bool = False,
+        ):
             raise backups.BackupError("The backup file permissions do not allow required access.")
 
         monkeypatch.setattr(backups, "_chmod_private_file", fail_chmod_backup_error)
@@ -6108,17 +6161,41 @@ def test_clear_interrupted_restore_journal_tolerates_chmod_and_retains_journal_o
 
         real_fchmod_helper = backups._fchmod_private_fd
 
-        def fail_fchmod_backup_error(descriptor: int, *, label: str = "backup temporary file"):
+        def fail_fchmod_backup_error(
+            descriptor: int,
+            *,
+            label: str = "backup temporary file",
+            require_private_mode: bool = False,
+        ):
             if label == "profile key temporary file":
                 raise backups.BackupError("The backup file path is invalid.")
-            return real_fchmod_helper(descriptor, label=label)
+            return real_fchmod_helper(
+                descriptor, label=label, require_private_mode=require_private_mode
+            )
 
         monkeypatch.setattr(backups, "_fchmod_private_fd", fail_fchmod_backup_error)
         with pytest.raises(backups.BackupError, match="restore journal was retained"):
             backups.clear_interrupted_restore_journal()
         assert backups.has_restore_journal()
 
-        # 3. Under tolerated EPERM on fchmod/chmod, recovery succeeds and clears the journal.
+        # 3. If the recovery key temp file has an unsafe mode and fchmod is denied, fail closed and retain journal.
+        monkeypatch.undo()
+        monkeypatch.setattr(settings, "db", str(database / "afterword.db"))
+        monkeypatch.setattr(settings, "backup_dir", "")
+        key_path.unlink(missing_ok=True)
+        real_fchmod = os.fchmod
+
+        def broaden_and_deny_fchmod(fd: int, mode: int):
+            real_fchmod(fd, 0o644)
+            raise OSError(errno.EPERM, "Operation not permitted")
+
+        monkeypatch.setattr(os, "fchmod", broaden_and_deny_fchmod)
+        with pytest.raises(backups.BackupError, match="restore journal was retained"):
+            backups.clear_interrupted_restore_journal()
+        assert backups.has_restore_journal()
+        assert not key_path.exists()
+
+        # 4. Under tolerated EPERM on fchmod/chmod for an already-private key file, recovery succeeds and clears the journal.
         monkeypatch.undo()
         monkeypatch.setattr(settings, "db", str(database / "afterword.db"))
         monkeypatch.setattr(settings, "backup_dir", "")
