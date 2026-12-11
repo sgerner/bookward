@@ -3059,7 +3059,7 @@ def auth_identities(request: Request):
 @app.post("/auth/reauth")
 async def auth_reauth(
     request: Request,
-    payload: SessionReauthIn | None = Body(default=None),
+    payload: Annotated[SessionReauthIn | None, Body()] = None,
 ):
     account = _principal(request)
     current_password = payload.current_password if payload is not None else ""
@@ -3090,7 +3090,7 @@ def auth_unlink_identity(identity_id: int, request: Request):
 @app.post("/auth/account/reset-history")
 async def auth_reset_history(
     request: Request,
-    payload: HistoryResetIn | None = Body(default=None),
+    payload: Annotated[HistoryResetIn | None, Body()] = None,
 ):
     account = _principal(request)
     if payload is None or payload.confirm != "RESET":
@@ -3120,7 +3120,7 @@ async def auth_reset_history(
 @app.delete("/auth/account")
 async def auth_delete_account(
     request: Request,
-    payload: AccountDeleteIn | None = Body(default=None),
+    payload: Annotated[AccountDeleteIn | None, Body()] = None,
 ):
     account = _principal(request)
     if payload is None or payload.confirm != "DELETE":
@@ -3459,7 +3459,7 @@ async def admin_set_account_role(
 async def admin_delete_account(
     account_id: str,
     request: Request,
-    payload: AdminAccountDeleteIn | None = Body(default=None),
+    payload: Annotated[AdminAccountDeleteIn | None, Body()] = None,
 ):
     admin = _require_admin(request)
     target = await asyncio.to_thread(identity_store.account_by_id, account_id)
@@ -3523,7 +3523,7 @@ async def admin_delete_account(
 async def oidc_start(
     request: Request,
     intent: Literal["login", "link", "enroll"] = "login",
-    prompt: str | None = Query(default=None, max_length=64),
+    prompt: Annotated[str | None, Query(max_length=64)] = None,
 ):
     account = getattr(request.state, "account", None)
     if intent == "link" and not account:
@@ -3587,9 +3587,12 @@ async def oidc_start(
 
 
 @app.get("/auth/oidc/callback")
-async def oidc_callback(request: Request, code: str = Query(min_length=1, max_length=4096),
-                        state: str = Query(min_length=1, max_length=256),
-                        x_oidc_state: str | None = Header(default=None, alias="X-OIDC-State")):
+async def oidc_callback(
+    request: Request,
+    code: Annotated[str, Query(min_length=1, max_length=4096)],
+    state: Annotated[str, Query(min_length=1, max_length=256)],
+    x_oidc_state: Annotated[str | None, Header(alias="X-OIDC-State")] = None,
+):
     transaction_record = identity_store.consume_oidc_transaction(
         state, x_oidc_state or "", request.headers.get("x-bookward-session")
     )
@@ -3739,7 +3742,7 @@ def make_identity_backup(request: Request):
 
 
 @app.post("/api/backups/create")
-def make_backup(payload: BackupCreateIn | None = Body(default=None)):
+def make_backup(payload: Annotated[BackupCreateIn | None, Body()] = None):
     try:
         confirmed = bool(
             payload and (payload.confirm_recovery_hold or payload.confirm_clear_hold)
@@ -7315,13 +7318,13 @@ async def health():
 
 @app.get("/api/overview")
 def overview(
-    recommendation_limit: int | None = Query(default=None, ge=1, le=100),
-    decision_limit: int = Query(default=24, ge=1, le=24),
-    view: OverviewView | None = Query(default=None),
+    recommendation_limit: Annotated[int | None, Query(ge=1, le=100)] = None,
+    decision_limit: Annotated[int, Query(ge=1, le=24)] = 24,
+    view: Annotated[OverviewView | None, Query()] = None,
     filter: Annotated[str | None, Query(max_length=32)] = None,
-    track_recommendations: bool = Query(default=True),
-    track_impressions: bool = Query(default=True),
-    slice_only: bool = Query(default=False),
+    track_recommendations: Annotated[bool, Query()] = True,
+    track_impressions: Annotated[bool, Query()] = True,
+    slice_only: Annotated[bool, Query()] = False,
 ):
     return overview_payload(
         recommendation_limit=recommendation_limit,
@@ -11793,7 +11796,7 @@ def _record_librarr_import_in_connection(
 
 @app.post("/api/recommendations/{candidate_id}/import")
 @fenced_async
-async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Body(default=None)):
+async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn | None, Body()] = None):
     run_id = payload.run_id if isinstance(payload, LibrarrImportIn) else None
     requested_media_type = (
         payload.media_type
@@ -11994,7 +11997,10 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
 
 
 @app.get("/api/librarr/search")
-async def search_librarr(q: str = Query(min_length=2, max_length=200), media_type: str = Query(default="audiobook")):
+async def search_librarr(
+    q: Annotated[str, Query(min_length=2, max_length=200)],
+    media_type: Annotated[str, Query()] = "audiobook",
+):
     try:
         media = normalize_media_type(media_type)
         config = {**private_settings(), "librarr_allowed_hosts": settings.librarr_allowed_hosts}
@@ -12007,8 +12013,8 @@ async def search_librarr(q: str = Query(min_length=2, max_length=200), media_typ
 
 @app.get("/api/librarr/search/stream")
 async def stream_librarr_search(
-    q: str = Query(min_length=2, max_length=200),
-    media_type: str = Query(default="audiobook"),
+    q: Annotated[str, Query(min_length=2, max_length=200)],
+    media_type: Annotated[str, Query()] = "audiobook",
 ):
     client: httpx.AsyncClient | None = None
     upstream: httpx.Response | None = None
@@ -12141,7 +12147,7 @@ async def download_librarr(payload: LibrarrDownloadIn):
 
 
 @app.get("/api/librarr/handoffs")
-def list_librarr_handoffs(candidate_id: int | None = Query(default=None, gt=0)):
+def list_librarr_handoffs(candidate_id: Annotated[int | None, Query(gt=0)] = None):
     with connect() as con:
         handoffs: list[dict[str, Any]] = []
         if candidate_id is not None:
@@ -12279,12 +12285,12 @@ def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
 
 
 @app.post("/api/import/csv")
-async def reading_csv(request: Request, file: UploadFile = File(...)):
+async def reading_csv(request: Request, file: Annotated[UploadFile, File()]):
     return await _import_csv_upload(file, request)
 
 
 @app.post("/api/import/goodreads/csv")
-async def goodreads_csv(request: Request, file: UploadFile = File(...)):
+async def goodreads_csv(request: Request, file: Annotated[UploadFile, File()]):
     return await _import_csv_upload(file, request)
 
 
@@ -12485,8 +12491,8 @@ class CheckBookIn(BaseModel):
 
 @app.get("/api/check-book/search")
 async def search_check_book(
-    q: str = Query(default="", max_length=300),
-    limit: int = Query(default=5, ge=1, le=5),
+    q: Annotated[str, Query(max_length=300)] = "",
+    limit: Annotated[int, Query(ge=1, le=5)] = 5,
 ):
     cleaned_query = " ".join(q.split()).strip()
     if not cleaned_query:
@@ -12989,10 +12995,10 @@ def export_opml_sources():
 @app.post("/api/sources/opml", openapi_extra=_OPML_IMPORT_OPENAPI_EXTRA)
 async def import_opml(
     request: Request,
-    lifecycle: str | None = Query(default=None),
-    include_genres: list[str] | None = Query(default=None),
-    exclude_genres: list[str] | None = Query(default=None),
-    override_metadata: bool = Query(default=False),
+    lifecycle: Annotated[str | None, Query()] = None,
+    include_genres: Annotated[list[str] | None, Query()] = None,
+    exclude_genres: Annotated[list[str] | None, Query()] = None,
+    override_metadata: Annotated[bool, Query()] = False,
 ):
     return await _import_opml_request(
         request,
@@ -14908,8 +14914,8 @@ def preview_digest():
 
 @app.get("/api/digest/review")
 def digest_review(
-    period: str = Query(min_length=8, max_length=8),
-    track_impressions: bool = Query(default=True),
+    period: Annotated[str, Query(min_length=8, max_length=8)],
+    track_impressions: Annotated[bool, Query()] = True,
 ):
     """Return the candidate IDs and unread book cards for a digest period.
 
@@ -14978,7 +14984,7 @@ def digest_review(
 
 
 @app.get("/api/digest/deliveries")
-def digest_deliveries(limit: int = Query(default=20, ge=1, le=100)):
+def digest_deliveries(limit: Annotated[int, Query(ge=1, le=100)] = 20):
     return {"deliveries": rows(
         "SELECT id,period_key,channel,status,recipient,candidate_ids,attempts,error,created_at,updated_at,sent_at "
         "FROM notification_deliveries WHERE period_key NOT LIKE 'test-%' ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)
@@ -15306,7 +15312,7 @@ async def preview_google_book_associations():
 
 
 @app.get("/api/associations/runs")
-def association_runs(limit: int = Query(default=20, ge=1, le=100)):
+def association_runs(limit: Annotated[int, Query(ge=1, le=100)] = 20):
     return {
         "runs": rows(
             "SELECT id,provider,status,seed_count,edge_count,error,started_at,finished_at "
@@ -15788,8 +15794,8 @@ READ_ONLY_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 
 def require_api_token(
     request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
 ):
     """Authenticate the public API without accepting browser credentials.
 
@@ -15989,7 +15995,7 @@ def api_telemetry_events(payload: TelemetryBatchIn):
 
 
 @api_v1.post("/recommendations/{candidate_id}/import")
-async def api_import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Body(default=None)):
+async def api_import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn | None, Body()] = None):
     return await import_librarr(candidate_id, payload)
 
 
@@ -16016,10 +16022,10 @@ def api_export_opml_sources():
 @api_v1.post("/sources/opml", openapi_extra=_OPML_IMPORT_OPENAPI_EXTRA)
 async def api_import_opml(
     request: Request,
-    lifecycle: str | None = Query(default=None),
-    include_genres: list[str] | None = Query(default=None),
-    exclude_genres: list[str] | None = Query(default=None),
-    override_metadata: bool = Query(default=False),
+    lifecycle: Annotated[str | None, Query()] = None,
+    include_genres: Annotated[list[str] | None, Query()] = None,
+    exclude_genres: Annotated[list[str] | None, Query()] = None,
+    override_metadata: Annotated[bool, Query()] = False,
 ):
     return await import_opml(
         request,
@@ -16076,7 +16082,7 @@ def api_association_settings():
 
 
 @api_v1.get("/associations/runs")
-def api_association_runs(limit: int = Query(default=20, ge=1, le=100)):
+def api_association_runs(limit: Annotated[int, Query(ge=1, le=100)] = 20):
     return association_runs(limit=limit)
 
 
@@ -16097,16 +16103,16 @@ def api_job(job_id: str):
 
 @api_v1.get("/librarr/search")
 async def api_librarr_search(
-    q: str = Query(min_length=2, max_length=200),
-    media_type: str = Query(default="audiobook"),
+    q: Annotated[str, Query(min_length=2, max_length=200)],
+    media_type: Annotated[str, Query()] = "audiobook",
 ):
     return await search_librarr(q=q, media_type=media_type)
 
 
 @api_v1.get("/librarr/search/stream")
 async def api_librarr_search_stream(
-    q: str = Query(min_length=2, max_length=200),
-    media_type: str = Query(default="audiobook"),
+    q: Annotated[str, Query(min_length=2, max_length=200)],
+    media_type: Annotated[str, Query()] = "audiobook",
 ):
     return await stream_librarr_search(q=q, media_type=media_type)
 
