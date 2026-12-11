@@ -7059,5 +7059,3 @@ def test_audit_openlibrary_series_tags_hydrate_series_label_and_enforce_slate_se
     diversified, _slate_meta = diversify_discovery_slate(slate_input, slate_size=2, window_size=2)
     top_two_ids = [item["id"] for item in diversified[:2]]
     assert top_two_ids == [first_id, standalone_id]
-
-

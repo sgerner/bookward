@@ -1765,4 +1765,3 @@ def test_load_decision_evidence_include_vectors_false_skips_vector_queries_and_v
             load_decision_evidence(raw_con, run_id, include_vectors=False)
     finally:
         raw_con.close()
-
