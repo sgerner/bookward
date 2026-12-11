@@ -15,7 +15,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -24,7 +24,7 @@ from urllib.parse import parse_qsl, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from contextlib import asynccontextmanager, suppress
 import httpx
-from fastapi import APIRouter, Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -124,6 +124,7 @@ from .ingestion import (
     has_candidate_sources_table,
     import_csv,
     import_goodreads_rss,
+    preview_csv,
     validate_goodreads_rss_url,
     append_pasted_source,
     ingest_pasted_source,
@@ -12191,8 +12192,9 @@ def list_librarr_handoffs(candidate_id: Annotated[int | None, Query(gt=0)] = Non
 _DISCONNECTED_IMPORT_HEADERS = {"Cache-Control": "no-store"}
 
 
-@fenced_async
-async def _import_csv_upload(file: UploadFile, request: Request | None = None):
+async def _read_csv_upload_bytes(
+    file: UploadFile, request: Request | None = None
+) -> bytes | JSONResponse:
     content = bytearray()
     while chunk := await file.read(1024 * 1024):
         content.extend(chunk)
@@ -12210,16 +12212,16 @@ async def _import_csv_upload(file: UploadFile, request: Request | None = None):
             status_code=499,
             headers=_DISCONNECTED_IMPORT_HEADERS,
         )
+    return bytes(content)
 
-    async def _run_serialized_import() -> dict[str, Any]:
-        async with ingestion.serialize_profile_import():
-            return await ingestion.run_in_import_worker(
-                _import_csv_and_enqueue_jobs, bytes(content)
-            )
 
+async def _run_cancellable_import_task(
+    runner: Callable[[], Coroutine[Any, Any, dict[str, Any]]],
+    request: Request | None = None,
+) -> dict[str, Any] | JSONResponse:
     try:
         if request is None:
-            return await _run_serialized_import()
+            return await runner()
 
         disconnected = False
 
@@ -12232,7 +12234,7 @@ async def _import_csv_upload(file: UploadFile, request: Request | None = None):
                     return
                 await asyncio.sleep(0.02)
 
-        import_task = asyncio.create_task(_run_serialized_import())
+        import_task = asyncio.create_task(runner())
         watcher_task = asyncio.create_task(_watch_disconnect(import_task))
         try:
             return await import_task
@@ -12264,7 +12266,46 @@ async def _import_csv_upload(file: UploadFile, request: Request | None = None):
         raise HTTPException(400, safe_error_message(exc)) from exc
 
 
-def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
+@fenced_async
+async def _preview_csv_upload(file: UploadFile, request: Request | None = None):
+    payload = await _read_csv_upload_bytes(file, request)
+    if isinstance(payload, JSONResponse):
+        return payload
+
+    async def _run_preview() -> dict[str, Any]:
+        return await ingestion.run_in_import_worker(preview_csv, payload)
+
+    return await _run_cancellable_import_task(_run_preview, request)
+
+
+@fenced_async
+async def _import_csv_upload(
+    file: UploadFile,
+    request: Request | None = None,
+    *,
+    invalid_rating_mode: str = "fail",
+):
+    try:
+        normalized_mode = ingestion._normalize_invalid_rating_mode(invalid_rating_mode)
+    except ValueError as exc:
+        raise HTTPException(400, safe_error_message(exc)) from exc
+
+    payload = await _read_csv_upload_bytes(file, request)
+    if isinstance(payload, JSONResponse):
+        return payload
+
+    async def _run_serialized_import() -> dict[str, Any]:
+        async with ingestion.serialize_profile_import():
+            return await ingestion.run_in_import_worker(
+                _import_csv_and_enqueue_jobs, payload, normalized_mode
+            )
+
+    return await _run_cancellable_import_task(_run_serialized_import, request)
+
+
+def _import_csv_and_enqueue_jobs(
+    content: bytes, invalid_rating_mode: str = "fail"
+) -> dict[str, Any]:
     ingestion._check_import_worker_abort()
     queued_job_id: str | None = None
     if import_csv is ingestion.import_csv:
@@ -12277,6 +12318,8 @@ def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
         result = import_csv(
             content,
             include_shelves=True,
+            include_diagnostics=True,
+            invalid_rating_mode=invalid_rating_mode,
             before_commit=_enqueue_in_import_transaction,
         )
     else:
@@ -12285,23 +12328,55 @@ def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
         queued_job_id = enqueue_followup_job("score")
         enqueue_followup_job("read_work_identities")
     shelves = result["shelves"]
-    return {
+    response: dict[str, Any] = {
         "imported": result["imported"],
         "source": result["source"],
         "shelves": shelves,
         "shelf_items": sum(int(v) for v in shelves.values()) if isinstance(shelves, dict) else 0,
         "job_id": queued_job_id,
     }
+    for diag_key in (
+        "total_rows",
+        "duplicates_merged",
+        "skipped",
+        "invalid_ratings",
+        "skip_reasons",
+        "truncated_skips",
+        "invalid_rating_rows",
+        "truncated_invalid_ratings",
+        "duplicate_rows",
+        "truncated_duplicates",
+    ):
+        if diag_key in result:
+            response[diag_key] = result[diag_key]
+    return response
+
+
+@app.post("/api/import/csv/preview")
+async def preview_reading_csv(request: Request, file: Annotated[UploadFile, File()]):
+    return await _preview_csv_upload(file, request)
 
 
 @app.post("/api/import/csv")
-async def reading_csv(request: Request, file: Annotated[UploadFile, File()]):
-    return await _import_csv_upload(file, request)
+async def reading_csv(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    invalid_rating_mode: Annotated[str, Form()] = "fail",
+):
+    return await _import_csv_upload(
+        file, request, invalid_rating_mode=invalid_rating_mode
+    )
 
 
 @app.post("/api/import/goodreads/csv")
-async def goodreads_csv(request: Request, file: Annotated[UploadFile, File()]):
-    return await _import_csv_upload(file, request)
+async def goodreads_csv(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    invalid_rating_mode: Annotated[str, Form()] = "fail",
+):
+    return await _import_csv_upload(
+        file, request, invalid_rating_mode=invalid_rating_mode
+    )
 
 
 @fenced_async

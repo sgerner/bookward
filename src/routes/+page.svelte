@@ -8297,6 +8297,7 @@
                 {data}
                 profile={workspaceProfile}
                 history={workspaceHistory}
+                {formState}
                 bind:backupStatus={workspaceBackupStatus}
                 bind:catalogQuality={workspaceCatalogQuality}
                 bind:hasLoadedCatalogQuality

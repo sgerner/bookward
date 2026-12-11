@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
 import feedparser
@@ -839,7 +839,14 @@ def _read_date_value(value):
         return raw
     except ValueError:
         pass
-    for fmt in ("%B %d, %Y", "%b %d, %Y", "%d %B %Y", "%d %b %Y"):
+    for fmt in (
+        "%B %d, %Y",
+        "%b %d, %Y",
+        "%d %B %Y",
+        "%d %b %Y",
+        "%B %d, %Y %H:%M",
+        "%b %d, %Y %H:%M",
+    ):
         try:
             return datetime.strptime(raw, fmt).date().isoformat()
         except ValueError:
@@ -1955,7 +1962,8 @@ def metadata_url(value, fallback=""):
 
 SUPPORTED_IMPORT_FORMATS_ERROR = (
     "CSV or TSV must match Goodreads, The StoryGraph, BookWyrm, Calibre, "
-    "Open Library, OpenReads, LibraryThing, Hardcover, or Fable export format"
+    "Open Library, OpenReads, LibraryThing, Hardcover, or Fable export format, "
+    "or include Title and Author columns"
 )
 STORYGRAPH_IDENTIFYING_HEADERS = frozenset(
     {"read status", "isbn/uid", "star rating", "last date read", "dates read"}
@@ -2038,23 +2046,27 @@ OPENREADS_IDENTIFYING_HEADERS = frozenset(
         "start_date_0",
     }
 )
-GOODREADS_EXCLUSIVE_HEADERS = frozenset(
+GOODREADS_STRICT_EXCLUSIVE_HEADERS = frozenset(
     {
         "exclusive shelf",
         "my rating",
         "author l-f",
         "bookshelves with positions",
         "additional authors",
-        "date read",
-        "date_read",
         "book id",
-        "isbn13",
         "average rating",
         "number of pages",
         "original publication year",
         "read count",
         "owned copies",
         "my review",
+    }
+)
+GOODREADS_EXCLUSIVE_HEADERS = GOODREADS_STRICT_EXCLUSIVE_HEADERS | frozenset(
+    {
+        "date read",
+        "date_read",
+        "isbn13",
     }
 )
 GOODREADS_IDENTIFYING_HEADERS = GOODREADS_EXCLUSIVE_HEADERS | frozenset({"bookshelves"})
@@ -2108,6 +2120,31 @@ CALIBRE_IDENTIFYING_HEADERS = CALIBRE_EXCLUSIVE_HEADERS | frozenset(
         "size",
     }
 )
+CUSTOM_CSV_TITLE_HEADERS: tuple[str, ...] = ("title", "book", "book title")
+CUSTOM_CSV_AUTHOR_HEADERS: tuple[str, ...] = ("author", "authors", "writer", "creator")
+CUSTOM_CSV_RATING_HEADERS: tuple[str, ...] = ("rating", "star rating", "stars", "score")
+CUSTOM_CSV_STATUS_HEADERS: tuple[str, ...] = (
+    "status",
+    "read status",
+    "shelf",
+    "bookshelf",
+    "state",
+)
+CUSTOM_CSV_READ_DATE_HEADERS: tuple[str, ...] = (
+    "date read",
+    "date_read",
+    "date finished",
+    "date_finished",
+    "finished",
+    "timestamp",
+)
+CUSTOM_CSV_ISBN_HEADERS: tuple[str, ...] = (
+    "isbn13",
+    "isbn 13",
+    "isbn_13",
+    "isbn",
+    "isbn10",
+)
 SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
     "goodreads_csv": frozenset({"exclusive shelf", "shelf"}),
     "storygraph_csv": frozenset({"read status"}),
@@ -2146,6 +2183,7 @@ SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
     ),
     "hardcover_csv": frozenset({"status", "read status", "shelf"}),
     "fable_csv": frozenset({"bookshelves"}),
+    "custom_csv": frozenset(CUSTOM_CSV_STATUS_HEADERS),
 }
 _COMPLETED_STATUS_VALUES = frozenset(
     {
@@ -2269,64 +2307,74 @@ def _normalize_header_name(name: object) -> str:
 def _detect_csv_source(fieldnames) -> str:
     headers = {_normalize_header_name(name) for name in (fieldnames or ()) if name is not None}
     headers.discard("")
-    if "title" not in headers:
-        raise ValueError(SUPPORTED_IMPORT_FORMATS_ERROR)
-    has_author_col = bool(headers & {"author", "authors"})
-    if "author_text" in headers or "author text" in headers or (
-        has_author_col and (headers & BOOKWYRM_IDENTIFYING_HEADERS)
-    ):
-        return "bookwyrm_csv"
-    if (headers & LIBRARYTHING_AUTHOR_HEADERS) or (
-        has_author_col and (headers & LIBRARYTHING_IDENTIFYING_HEADERS)
-    ):
-        return "librarything_tsv"
-    if (
-        "authors" in headers
-        and (headers & STORYGRAPH_IDENTIFYING_HEADERS)
-        and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
-    ):
-        return "storygraph_csv"
-    if has_author_col and (headers & OPENLIBRARY_IDENTIFYING_HEADERS):
-        return "openlibrary_csv"
-    if (
-        has_author_col
-        and not (headers & GOODREADS_EXCLUSIVE_HEADERS)
-        and (
-            (
-                "bookshelves" in headers
-                and (headers & (FABLE_IDENTIFYING_HEADERS | {"rating", "isbn", "review"}))
+    if "title" in headers:
+        has_author_col = bool(headers & {"author", "authors"})
+        if "author_text" in headers or "author text" in headers or (
+            has_author_col and (headers & BOOKWYRM_IDENTIFYING_HEADERS)
+        ):
+            return "bookwyrm_csv"
+        if (headers & LIBRARYTHING_AUTHOR_HEADERS) or (
+            has_author_col and (headers & LIBRARYTHING_IDENTIFYING_HEADERS)
+        ):
+            return "librarything_tsv"
+        if (
+            "authors" in headers
+            and (headers & STORYGRAPH_IDENTIFYING_HEADERS)
+            and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
+        ):
+            return "storygraph_csv"
+        if has_author_col and (headers & OPENLIBRARY_IDENTIFYING_HEADERS):
+            return "openlibrary_csv"
+        if (
+            has_author_col
+            and not (headers & GOODREADS_EXCLUSIVE_HEADERS)
+            and (
+                (
+                    "bookshelves" in headers
+                    and (headers & (FABLE_IDENTIFYING_HEADERS | {"rating", "isbn", "review"}))
+                )
+                or (
+                    (headers & {"num_pages", "date_published"})
+                    and (headers & {"date_finished", "date_started"})
+                )
             )
+        ):
+            return "fable_csv"
+        if (
+            has_author_col
+            and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
+            and (
+                (headers & HARDCOVER_IDENTIFYING_HEADERS)
+                or ("status" in headers and ("date added" in headers or "date_added" in headers))
+            )
+        ):
+            return "hardcover_csv"
+        if has_author_col and (headers & OPENREADS_IDENTIFYING_HEADERS):
+            return "openreads_csv"
+        if "authors" in headers and (
+            (headers & CALIBRE_EXCLUSIVE_HEADERS)
+            or (headers & {"pubdate", "identifiers", "formats"})
+            or any(header.startswith("#") for header in headers)
             or (
-                (headers & {"num_pages", "date_published"})
-                and (headers & {"date_finished", "date_started"})
+                "rating" in headers
+                and "isbn" in headers
+                and headers <= ({"title", "authors", "id"} | CALIBRE_IDENTIFYING_HEADERS)
             )
-        )
+        ):
+            return "calibre_csv"
+        if (
+            "author" in headers
+            and (headers & GOODREADS_EXCLUSIVE_HEADERS)
+            and not (
+                "status" in headers
+                and not (headers & (GOODREADS_STRICT_EXCLUSIVE_HEADERS | {"bookshelves"}))
+            )
+        ):
+            return "goodreads_csv"
+    if (headers & frozenset(CUSTOM_CSV_TITLE_HEADERS)) and (
+        headers & frozenset(CUSTOM_CSV_AUTHOR_HEADERS)
     ):
-        return "fable_csv"
-    if (
-        has_author_col
-        and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
-        and (
-            (headers & HARDCOVER_IDENTIFYING_HEADERS)
-            or ("status" in headers and ("date added" in headers or "date_added" in headers))
-        )
-    ):
-        return "hardcover_csv"
-    if has_author_col and (headers & OPENREADS_IDENTIFYING_HEADERS):
-        return "openreads_csv"
-    if "authors" in headers and (
-        (headers & CALIBRE_EXCLUSIVE_HEADERS)
-        or (headers & {"pubdate", "identifiers", "formats"})
-        or any(header.startswith("#") for header in headers)
-        or (
-            "rating" in headers
-            and "isbn" in headers
-            and headers <= ({"title", "authors", "id"} | CALIBRE_IDENTIFYING_HEADERS)
-        )
-    ):
-        return "calibre_csv"
-    if "author" in headers and (headers & GOODREADS_EXCLUSIVE_HEADERS):
-        return "goodreads_csv"
+        return "custom_csv"
     raise ValueError(SUPPORTED_IMPORT_FORMATS_ERROR)
 
 
@@ -3064,14 +3112,49 @@ def _decode_tabular_bytes(content: bytes) -> str:
     return text
 
 
-def import_csv(
+MAX_CSV_PREVIEW_ITEMS = 25
+MAX_CSV_DIAGNOSTICS = 50
+VALID_INVALID_RATING_MODES = frozenset({"fail", "import_unrated", "skip_row"})
+
+
+def _normalize_invalid_rating_mode(mode: str | None) -> str:
+    normalized = (mode or "fail").strip().lower()
+    if normalized not in VALID_INVALID_RATING_MODES:
+        raise ValueError(
+            "invalid_rating_mode must be one of 'fail', 'import_unrated', or 'skip_row'"
+        )
+    return normalized
+
+
+def _append_csv_diagnostic(
+    bucket: list[dict[str, Any]],
+    *,
+    row_number: int,
+    title: str,
+    reason: str,
+    raw_value: str = "",
+) -> None:
+    if len(bucket) >= MAX_CSV_DIAGNOSTICS:
+        return
+    bucket.append(
+        {
+            "row_number": row_number,
+            "title": (title or "(untitled)")[:200],
+            "reason": reason[:240],
+            "raw_value": str(raw_value or "")[:160],
+        }
+    )
+
+
+def _parse_csv_import(
     content: bytes,
     *,
-    connection=None,
-    include_shelves: bool = False,
-    before_commit: Callable[[object], None] | None = None,
-) -> dict[str, int | str | dict[str, int]]:
-    if len(content) > 10_000_000: raise ValueError("CSV is larger than 10 MB")
+    invalid_rating_mode: str = "fail",
+    preview_mode: bool = False,
+) -> dict[str, Any]:
+    mode = _normalize_invalid_rating_mode(invalid_rating_mode)
+    if len(content) > 10_000_000:
+        raise ValueError("CSV is larger than 10 MB")
     text = _decode_tabular_bytes(content)
     try:
         normalized_headers, source, row_iter = _open_tabular_rows(text)
@@ -3080,16 +3163,28 @@ def import_csv(
     header_set = {header for header in normalized_headers if header}
     has_shelf_column = bool(header_set & SHELF_CAPABLE_HEADERS_BY_SOURCE[source])
     shelf_rows: list[tuple] = []
+    shelf_counts: dict[str, int] = {name: 0 for name in GOODREADS_SHELF_NAMES}
+    seen_shelf_keys: set[tuple[str, tuple[str, ...]]] = set()
     parsed_reads: dict[tuple[str, ...], dict] = {}
     work_key_by_ol_id: dict[str, tuple[str, ...]] = {}
     raw_read_keys: list[tuple[str, str]] = []
+    total_rows = 0
+    duplicates_merged = 0
+    skipped = 0
+    invalid_ratings = 0
+    skip_reasons: list[dict[str, Any]] = []
+    invalid_rating_rows: list[dict[str, Any]] = []
+    duplicate_rows: list[dict[str, Any]] = []
+    importable_invalid_work_keys: set[tuple[str, ...]] = set()
     try:
         for row_number, raw_cells in enumerate(row_iter, start=2):
-            if row_number > 20_001: raise ValueError("CSV exceeds the 20,000-book limit")
+            if row_number > 20_001:
+                raise ValueError("CSV exceeds the 20,000-book limit")
             if row_number % 25 == 0:
                 _import_worker_batch_yield()
             if not any(str(cell or "").strip() for cell in raw_cells):
                 continue
+            total_rows += 1
             row_map: dict[str, str] = {}
             for header, cell in zip(normalized_headers, raw_cells):
                 if not header:
@@ -3099,6 +3194,7 @@ def import_csv(
                     row_map[header] = val
             title = row_map.get("title", "")[:500]
             added_at: str | None = None
+            raw_shelf_value = ""
             openlibrary_work_id = _extract_openlibrary_work_id(
                 row_map.get("openlibrary_work_id"),
                 row_map.get("openlibrary_key"),
@@ -3115,13 +3211,15 @@ def import_csv(
             )
             pre_parsed_rating: float | None = None
             has_pre_parsed_rating = False
+            pre_parsed_rating_invalid = False
             review_raw = ""
             private_notes_raw = ""
             if source == "storygraph_csv":
                 author, additional_authors = _storygraph_authors(
                     row_map.get("authors"), row_map.get("contributors")
                 )
-                shelf = _classify_exclusive_shelf(row_map.get("read status", ""))
+                raw_shelf_value = row_map.get("read status", "")
+                shelf = _classify_exclusive_shelf(raw_shelf_value)
                 isbn = _storygraph_isbn(row_map.get("isbn/uid"))
                 rating_raw = row_map.get("star rating", "")
                 read_at = _storygraph_read_date(
@@ -3178,6 +3276,7 @@ def import_csv(
                 shelf_raw = _first_present(
                     row_map, "shelf_name", "shelf", "shelves", "read_status", "status"
                 )
+                raw_shelf_value = shelf_raw
                 stopped_raw = _first_present(
                     row_map, "stopped_dates", "stopped_date", "stopped date", "stopped_reading"
                 )
@@ -3239,6 +3338,7 @@ def import_csv(
                 )
                 bool_read = _first_present(row_map, "#read", "read").casefold()
                 tags_raw = row_map.get("tags", "")
+                raw_shelf_value = explicit_status or bool_read or tags_raw
                 if bool_read in _FALSY_BOOL_VALUES:
                     status_shelf = (
                         _classify_exclusive_shelf(explicit_status) if explicit_status else ""
@@ -3323,11 +3423,10 @@ def import_csv(
                         "ratings_date",
                     )
                 )
-                shelf = _classify_exclusive_shelf(
-                    _first_present(
-                        row_map, "bookshelf", "shelf", "reading log", "reading_log", "status"
-                    )
+                raw_shelf_value = _first_present(
+                    row_map, "bookshelf", "shelf", "reading log", "reading_log", "status"
                 )
+                shelf = _classify_exclusive_shelf(raw_shelf_value)
                 review_raw = _first_present(row_map, "my review", "my_review", "review")
                 private_notes_raw = _first_present(
                     row_map, "private notes", "private_notes", "notes"
@@ -3368,6 +3467,7 @@ def import_csv(
                     row_map, "notes", "private_notes", "private notes"
                 )
                 status_raw = row_map.get("status", "").strip().casefold()
+                raw_shelf_value = status_raw or row_map.get("tags", "")
                 if status_raw == "0":
                     shelf = "read"
                 elif status_raw == "1":
@@ -3419,10 +3519,11 @@ def import_csv(
                     "comments",
                     "notes",
                 )
-                collections_tokens = _split_tokens(
-                    _first_present(row_map, "collections", "collection")
-                )
-                tags_tokens = _split_tokens(row_map.get("tags", ""))
+                raw_collections = _first_present(row_map, "collections", "collection")
+                raw_tags = row_map.get("tags", "")
+                raw_shelf_value = raw_collections or raw_tags
+                collections_tokens = _split_tokens(raw_collections)
+                tags_tokens = _split_tokens(raw_tags)
                 combined_tokens = collections_tokens + tags_tokens
                 currently_reading_flag = (
                     row_map.get("currently reading", "").casefold() in _TRUTHY_BOOL_VALUES
@@ -3453,17 +3554,26 @@ def import_csv(
                 ):
                     shelf = "read"
                 elif title and author:
-                    pre_parsed_rating = _parse_row_rating(
-                        rating_raw,
-                        source=source,
-                        row_number=row_number,
-                        title=title,
-                    )
-                    has_pre_parsed_rating = True
+                    try:
+                        pre_parsed_rating = _parse_row_rating(
+                            rating_raw,
+                            source=source,
+                            row_number=row_number,
+                            title=title,
+                        )
+                        has_pre_parsed_rating = True
+                    except ValueError:
+                        if not preview_mode and mode == "fail":
+                            raise
+                        pre_parsed_rating_invalid = True
+                        has_pre_parsed_rating = True
+                        pre_parsed_rating = None
                     shelf = (
                         "read"
                         if read_at is not None
                         or (pre_parsed_rating is not None and pre_parsed_rating > 0)
+                        else "neutral"
+                        if pre_parsed_rating_invalid
                         else "skip"
                     )
                 else:
@@ -3495,9 +3605,8 @@ def import_csv(
                     row_map.get("date started"),
                     row_map.get("date_started"),
                 )
-                shelf = _classify_exclusive_shelf(
-                    _first_present(row_map, "status", "read status", "shelf")
-                )
+                raw_shelf_value = _first_present(row_map, "status", "read status", "shelf")
+                shelf = _classify_exclusive_shelf(raw_shelf_value)
                 review_raw = _first_present(row_map, "review", "my review", "my_review")
                 private_notes_raw = _first_present(
                     row_map, "private notes", "private_notes", "notes"
@@ -3524,10 +3633,39 @@ def import_csv(
                     row_map.get("date_added"),
                     row_map.get("date added"),
                 )
-                shelf = _classify_exclusive_shelf(row_map.get("bookshelves", ""))
+                raw_shelf_value = row_map.get("bookshelves", "")
+                shelf = _classify_exclusive_shelf(raw_shelf_value)
                 review_raw = _first_present(row_map, "review", "my_review", "my review")
                 private_notes_raw = _first_present(
                     row_map, "private_notes", "private notes", "notes"
+                )
+            elif source == "custom_csv":
+                title = _first_present(row_map, *CUSTOM_CSV_TITLE_HEADERS)[:500]
+                author, additional_authors = _split_author_contributors(
+                    _first_present(row_map, *CUSTOM_CSV_AUTHOR_HEADERS)
+                )
+                isbn = _extract_canonical_isbn(
+                    *(row_map.get(header) for header in CUSTOM_CSV_ISBN_HEADERS)
+                )
+                rating_raw = _first_present(row_map, *CUSTOM_CSV_RATING_HEADERS)
+                read_at = _latest_read_date(
+                    *(row_map.get(header) for header in CUSTOM_CSV_READ_DATE_HEADERS)
+                )
+                added_at = _latest_read_date(
+                    row_map.get("date added"),
+                    row_map.get("date_added"),
+                    row_map.get("date started"),
+                    row_map.get("date_started"),
+                )
+                if not has_shelf_column:
+                    shelf = "read"
+                else:
+                    shelf = _classify_exclusive_shelf(
+                        _first_present(row_map, *CUSTOM_CSV_STATUS_HEADERS)
+                    )
+                review_raw = _first_present(row_map, "review", "my review", "my_review")
+                private_notes_raw = _first_present(
+                    row_map, "private notes", "private_notes", "notes"
                 )
             else:
                 author = row_map.get("author", "")[:300]
@@ -3535,6 +3673,7 @@ def import_csv(
                     row_map, "additional authors", "additional_authors"
                 )[:500]
                 raw_shelf = _first_present(row_map, "exclusive shelf", "shelf")
+                raw_shelf_value = raw_shelf
                 normalized_shelf = re.sub(r"\s+", " ", raw_shelf).strip().casefold()
                 if not has_shelf_column:
                     shelf = "read"
@@ -3559,7 +3698,23 @@ def import_csv(
                 private_notes_raw = _first_present(
                     row_map, "private notes", "private_notes", "notes"
                 )
-            if not title or not author: continue
+            if not title or not author:
+                skipped += 1
+                missing_reason = (
+                    "Missing title and author"
+                    if not title and not author
+                    else "Missing title"
+                    if not title
+                    else "Missing author"
+                )
+                _append_csv_diagnostic(
+                    skip_reasons,
+                    row_number=row_number,
+                    title=title,
+                    reason=missing_reason,
+                    raw_value=author if not title else title,
+                )
+                continue
             if shelf in GOODREADS_SHELF_NAMES:
                 shelf_rows.append(
                     (
@@ -3572,17 +3727,77 @@ def import_csv(
                         openlibrary_work_id or None,
                     )
                 )
+                shelf_dedupe_key = (shelf, _csv_read_work_key(title, author))
+                if shelf_dedupe_key not in seen_shelf_keys:
+                    seen_shelf_keys.add(shelf_dedupe_key)
+                    shelf_counts[shelf] = shelf_counts.get(shelf, 0) + 1
                 continue
             if shelf == "skip":
-                continue
-            rating = (
-                pre_parsed_rating
-                if has_pre_parsed_rating
-                else _parse_row_rating(
-                    rating_raw, source=source, row_number=row_number, title=title
+                skipped += 1
+                shelf_reason = (
+                    f"Skipped shelf '{raw_shelf_value}'"
+                    if raw_shelf_value
+                    else "Skipped unread row"
                 )
-            )
+                _append_csv_diagnostic(
+                    skip_reasons,
+                    row_number=row_number,
+                    title=title,
+                    reason=shelf_reason,
+                    raw_value=raw_shelf_value,
+                )
+                continue
+            rating_invalid = pre_parsed_rating_invalid
+            if has_pre_parsed_rating:
+                rating = pre_parsed_rating
+            else:
+                try:
+                    rating = _parse_row_rating(
+                        rating_raw, source=source, row_number=row_number, title=title
+                    )
+                except ValueError:
+                    if not preview_mode and mode == "fail":
+                        raise
+                    rating_invalid = True
+                    rating = None
+            if rating_invalid:
+                invalid_ratings += 1
+                rating_reason = f"Invalid rating '{rating_raw}'"
+                _append_csv_diagnostic(
+                    invalid_rating_rows,
+                    row_number=row_number,
+                    title=title,
+                    reason=rating_reason,
+                    raw_value=rating_raw,
+                )
+                if preview_mode:
+                    if shelf == "read" or read_at is not None:
+                        importable_invalid_work_keys.add(_csv_read_work_key(title, author))
+                    continue
+                if mode == "skip_row":
+                    skipped += 1
+                    _append_csv_diagnostic(
+                        skip_reasons,
+                        row_number=row_number,
+                        title=title,
+                        reason=rating_reason,
+                        raw_value=rating_raw,
+                    )
+                    continue
             if shelf != "read" and read_at is None and (rating is None or rating <= 0):
+                skipped += 1
+                unrated_reason = (
+                    f"Skipped shelf '{raw_shelf_value}'"
+                    if raw_shelf_value
+                    else "No read date or rating"
+                )
+                _append_csv_diagnostic(
+                    skip_reasons,
+                    row_number=row_number,
+                    title=title,
+                    reason=unrated_reason,
+                    raw_value=raw_shelf_value,
+                )
                 continue
             raw_read_keys.append((title, author))
             work_key = _csv_read_work_key(title, author)
@@ -3599,11 +3814,27 @@ def import_csv(
                 "review": review,
             }
             if work_key in parsed_reads:
+                duplicates_merged += 1
+                _append_csv_diagnostic(
+                    duplicate_rows,
+                    row_number=row_number,
+                    title=title,
+                    reason="Merged duplicate book",
+                    raw_value=author,
+                )
                 _merge_csv_read_entry(parsed_reads[work_key], entry)
                 merged_work_id = book_openlibrary_work_id(parsed_reads[work_key])
                 if merged_work_id:
                     work_key_by_ol_id.setdefault(merged_work_id, work_key)
             elif openlibrary_work_id and openlibrary_work_id in work_key_by_ol_id:
+                duplicates_merged += 1
+                _append_csv_diagnostic(
+                    duplicate_rows,
+                    row_number=row_number,
+                    title=title,
+                    reason="Merged duplicate book",
+                    raw_value=author,
+                )
                 existing_key = work_key_by_ol_id[openlibrary_work_id]
                 _merge_csv_read_entry(parsed_reads[existing_key], entry)
             else:
@@ -3612,21 +3843,114 @@ def import_csv(
                     work_key_by_ol_id[openlibrary_work_id] = work_key
     except csv.Error as exc:
         raise ValueError("CSV is malformed") from exc
+    importable_invalid_ratings = sum(
+        1 for key in importable_invalid_work_keys if key not in parsed_reads
+    )
+    return {
+        "source": source,
+        "has_shelf_column": has_shelf_column,
+        "shelf_rows": shelf_rows,
+        "shelf_counts": shelf_counts,
+        "parsed_reads": parsed_reads,
+        "raw_read_keys": raw_read_keys,
+        "total_rows": total_rows,
+        "ready_to_import": len(parsed_reads),
+        "duplicates_merged": duplicates_merged,
+        "skipped": skipped,
+        "invalid_ratings": invalid_ratings,
+        "importable_invalid_ratings": importable_invalid_ratings,
+        "skip_reasons": skip_reasons,
+        "truncated_skips": skipped > len(skip_reasons),
+        "invalid_rating_rows": invalid_rating_rows,
+        "truncated_invalid_ratings": invalid_ratings > len(invalid_rating_rows),
+        "duplicate_rows": duplicate_rows,
+        "truncated_duplicates": duplicates_merged > len(duplicate_rows),
+    }
+
+
+def preview_csv(content: bytes) -> dict[str, Any]:
+    parsed = _parse_csv_import(content, invalid_rating_mode="fail", preview_mode=True)
+    parsed_reads: dict[tuple[str, ...], dict] = parsed["parsed_reads"]
+    items = [
+        {
+            "title": entry["title"],
+            "author": entry["author"],
+            "rating": entry["rating"],
+            "read_at": entry["read_at"],
+            **({"isbn": entry["isbn"]} if entry.get("isbn") else {}),
+        }
+        for entry in list(parsed_reads.values())[:MAX_CSV_PREVIEW_ITEMS]
+    ]
+    shelves = parsed["shelf_counts"]
+    return {
+        "source": parsed["source"],
+        "total_rows": parsed["total_rows"],
+        "ready_to_import": parsed["ready_to_import"],
+        "shelves": shelves,
+        "shelf_items": sum(shelves.values()),
+        "duplicates_merged": parsed["duplicates_merged"],
+        "skipped": parsed["skipped"],
+        "invalid_ratings": parsed["invalid_ratings"],
+        "importable_invalid_ratings": parsed["importable_invalid_ratings"],
+        "items": items,
+        "truncated_items": parsed["ready_to_import"] > len(items),
+        "skip_reasons": parsed["skip_reasons"],
+        "truncated_skips": parsed["truncated_skips"],
+        "invalid_rating_rows": parsed["invalid_rating_rows"],
+        "truncated_invalid_ratings": parsed["truncated_invalid_ratings"],
+        "duplicate_rows": parsed["duplicate_rows"],
+        "truncated_duplicates": parsed["truncated_duplicates"],
+    }
+
+
+def import_csv(
+    content: bytes,
+    *,
+    connection=None,
+    include_shelves: bool = False,
+    include_diagnostics: bool = False,
+    invalid_rating_mode: str = "fail",
+    before_commit: Callable[[object], None] | None = None,
+) -> dict[str, Any]:
+    parsed = _parse_csv_import(
+        content,
+        invalid_rating_mode=invalid_rating_mode,
+        preview_mode=False,
+    )
+    parsed_reads = parsed["parsed_reads"]
+    shelf_rows = parsed["shelf_rows"]
+    source = parsed["source"]
     count = len(parsed_reads)
     has_shelf_rows = bool(shelf_rows)
     synced_shelves = _persist_imported_history(
         [("shelf", shelf_rows)] if shelf_rows else (),
         read_count=count,
         csv_source=source,
-        replace_shelves=has_shelf_rows or has_shelf_column,
+        replace_shelves=has_shelf_rows or parsed["has_shelf_column"],
         parsed_reads=parsed_reads,
-        raw_read_keys=raw_read_keys,
+        raw_read_keys=parsed["raw_read_keys"],
         connection=connection,
         before_commit=before_commit,
     )
+    result: dict[str, Any] = {"imported": count, "source": source}
     if include_shelves:
-        return {"imported": count, "source": source, "shelves": synced_shelves}
-    return {"imported": count, "source": source}
+        result["shelves"] = synced_shelves
+    if include_diagnostics:
+        result.update(
+            {
+                "total_rows": parsed["total_rows"],
+                "duplicates_merged": parsed["duplicates_merged"],
+                "skipped": parsed["skipped"],
+                "invalid_ratings": parsed["invalid_ratings"],
+                "skip_reasons": parsed["skip_reasons"],
+                "truncated_skips": parsed["truncated_skips"],
+                "invalid_rating_rows": parsed["invalid_rating_rows"],
+                "truncated_invalid_ratings": parsed["truncated_invalid_ratings"],
+                "duplicate_rows": parsed["duplicate_rows"],
+                "truncated_duplicates": parsed["truncated_duplicates"],
+            }
+        )
+    return result
 
 
 def import_goodreads_csv(content: bytes, *, connection=None):

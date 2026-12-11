@@ -60,6 +60,7 @@ HISTORICAL_READ_SOURCES = frozenset(
         "librarything_tsv",
         "hardcover_csv",
         "fable_csv",
+        "custom_csv",
     }
 )
 INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "hidden", "checked"})

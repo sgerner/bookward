@@ -84,6 +84,10 @@ HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION = 46
 HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_MARKER = (
     "-- DYNAMIC_SHELF_ITEMS_MULTI_TRACKER_V46"
 )
+CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION = 49
+CUSTOM_CSV_SHELF_SOURCE_MIGRATION_MARKER = (
+    "-- DYNAMIC_SHELF_ITEMS_MULTI_TRACKER_V49"
+)
 LOGGER = logging.getLogger(__name__)
 METADATA_PROVENANCE_MAX_BYTES = 8192
 SEEDED_DEFAULT_SOURCES_KEY = "seeded_default_source_urls"
@@ -2401,6 +2405,12 @@ MIGRATIONS = [
         ALTER TABLE reads ADD COLUMN review TEXT NOT NULL DEFAULT '';
         """,
     ),
+    (
+        CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION,
+        f"""
+        {CUSTOM_CSV_SHELF_SOURCE_MIGRATION_MARKER}
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -3953,6 +3963,7 @@ GOODREADS_SHELF_SOURCES = (
     "librarything_tsv",
     "hardcover_csv",
     "fable_csv",
+    "custom_csv",
     "legacy",
 )
 
@@ -4863,6 +4874,7 @@ def _execute_migration_script(con: sqlite3.Connection, script: str) -> None:
     if (
         "-- DYNAMIC_SHELF_ITEMS_MULTI_TRACKER_V37" in script
         or HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_MARKER in script
+        or CUSTOM_CSV_SHELF_SOURCE_MIGRATION_MARKER in script
     ):
         _widen_goodreads_shelf_items_multi_tracker_migration(con)
         return
