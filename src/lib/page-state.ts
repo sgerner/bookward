@@ -1570,7 +1570,50 @@ export type AppliedBookStatusDeltas<
   unfilteredDecisionOffset: number;
   filteredDiscoverOffset: number;
   queriedDecisionOffset: number;
+  unknownBookIds: number[];
 };
+
+export function retainActiveUndoDetachedBooks<
+  T extends { id: number; status: string },
+>(params: {
+  activeUndoBookIds: ReadonlySet<number>;
+  previousBooks: ReadonlyArray<readonly T[]>;
+  refreshedBooks: ReadonlyArray<readonly T[]>;
+  hydratedSaved?: boolean;
+  hydratedDecisions?: boolean;
+}): Map<number, T> {
+  const retained = new Map<number, T>();
+  if (params.activeUndoBookIds.size === 0) {
+    return retained;
+  }
+  const refreshedIds = new Set<number>();
+  for (const list of params.refreshedBooks) {
+    for (const book of list) {
+      refreshedIds.add(book.id);
+    }
+  }
+  const previousById = new Map<number, T>();
+  for (const list of params.previousBooks) {
+    for (const book of list) {
+      if (!params.activeUndoBookIds.has(book.id) || refreshedIds.has(book.id)) {
+        continue;
+      }
+      if (!previousById.has(book.id)) {
+        previousById.set(book.id, book);
+      }
+    }
+  }
+  for (const [id, book] of previousById.entries()) {
+    if (params.hydratedSaved && isShortlistBookStatus(book.status)) {
+      continue;
+    }
+    if (params.hydratedDecisions && isDecisionStatus(book.status)) {
+      continue;
+    }
+    retained.set(id, book);
+  }
+  return retained;
+}
 
 const isDecisionStatus = (status: string) =>
   status === "rejected" || status === "maybe_later";
@@ -1899,9 +1942,13 @@ export function applyBookStatusDeltas<
     queriedStatusPredicate(book.status) &&
     (!options.queriedDecisionMatcher || options.queriedDecisionMatcher(book));
 
+  const unknownBookIds: number[] = [];
   for (const [id, nextStatus] of statusById.entries()) {
     const known = knownById.get(id);
-    if (!known) continue;
+    if (!known) {
+      unknownBookIds.push(id);
+      continue;
+    }
     if (nextStatus === "read" || nextStatus === "new") {
       nextDetachedBooks.delete(id);
       continue;
@@ -2001,6 +2048,7 @@ export function applyBookStatusDeltas<
       ],
       queriedStatusPredicate,
     ),
+    unknownBookIds,
   };
 }
 

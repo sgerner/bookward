@@ -24,6 +24,7 @@ import {
   readUrlViewState,
   reconcilePagedBooks,
   resolveNeededHydrationTarget,
+  retainActiveUndoDetachedBooks,
   runPagedRecommendationsRequest,
   runReadingHistoryScoreIdBatches,
   shouldNavigateForWorkspaceReload,
@@ -3589,5 +3590,249 @@ describe("isOneTimeSourceCompleted", () => {
         last_status: "filtered:0",
       }),
     ).toBe(false);
+  });
+});
+
+describe("preserve active undo caches across refreshes", () => {
+  type TestBook = { id: number; status: string; title: string; score: number };
+
+  it("retains active-banner detached books across Discover refresh and keeps unhydrated Shortlist count accurate on undo", () => {
+    const shortlistedBook: TestBook = {
+      id: 10,
+      status: "saved",
+      title: "The Dispossessed",
+      score: 94,
+    };
+    const refreshedDiscover: TestBook[] = [
+      { id: 11, status: "recommended", title: "Left Hand of Darkness", score: 91 },
+    ];
+
+    const retainedDetached = retainActiveUndoDetachedBooks({
+      activeUndoBookIds: new Set([10]),
+      previousBooks: [[shortlistedBook]],
+      refreshedBooks: [refreshedDiscover],
+      hydratedSaved: false,
+      hydratedDecisions: false,
+    });
+    expect(retainedDetached.get(10)).toEqual(shortlistedBook);
+
+    const baselineShortlistIds = collectShortlistBookIds([
+      [],
+      refreshedDiscover,
+      [],
+      [],
+      [...retainedDetached.values()],
+    ]);
+    expect([...baselineShortlistIds]).toEqual([10]);
+
+    // Before undo: serverShortlistCount=6 includes book 10; effectiveBooks includes book 10 via detachedBooks.
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: false,
+        serverShortlistCount: 6,
+        baselineShortlistIds,
+        effectiveBooks: [...refreshedDiscover, ...retainedDetached.values()],
+      }),
+    ).toBe(6);
+
+    // After undo: book 10 returns to Discover as recommended and Shortlist count drops to 5.
+    const afterUndo = applyBookStatusDeltas(
+      {
+        serverBooks: refreshedDiscover,
+        serverShortlistBooks: [],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: retainedDetached,
+      },
+      [{ id: 10, status: "recommended" }],
+    );
+
+    expect(afterUndo.unknownBookIds).toEqual([]);
+    expect(afterUndo.serverBooks.map((book) => book.id)).toEqual([10, 11]);
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: false,
+        serverShortlistCount: 6,
+        baselineShortlistIds,
+        effectiveBooks: [
+          ...afterUndo.serverBooks,
+          ...afterUndo.detachedBooks.values(),
+        ],
+      }),
+    ).toBe(5);
+  });
+
+  it("restores undone books across Shortlist and Past Decisions refreshes and prefers fresh slice records", () => {
+    // Shortlist refresh after removing book 20 from shortlist (status -> recommended)
+    const removedFromShortlist: TestBook = {
+      id: 20,
+      status: "recommended",
+      title: "Piranesi",
+      score: 90,
+    };
+    const refreshedShortlist: TestBook[] = [
+      { id: 21, status: "saved", title: "Jonathan Strange", score: 88 },
+    ];
+    const retainedOnShortlist = retainActiveUndoDetachedBooks({
+      activeUndoBookIds: new Set([20]),
+      previousBooks: [[removedFromShortlist]],
+      refreshedBooks: [refreshedShortlist],
+      hydratedSaved: true,
+      hydratedDecisions: false,
+    });
+    expect(retainedOnShortlist.get(20)).toEqual(removedFromShortlist);
+
+    const restoredToShortlist = applyBookStatusDeltas(
+      {
+        serverBooks: [],
+        serverShortlistBooks: refreshedShortlist,
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: retainedOnShortlist,
+      },
+      [{ id: 20, status: "saved" }],
+    );
+    expect(restoredToShortlist.unknownBookIds).toEqual([]);
+    expect(
+      restoredToShortlist.serverShortlistBooks.map((book) => book.id),
+    ).toEqual([20, 21]);
+    expect(restoredToShortlist.detachedBooks.has(20)).toBe(false);
+
+    // Past Decisions refresh after shortlisting rejected book 30 (saved slice unhydrated)
+    const shortlistedFromDecisions: TestBook = {
+      id: 30,
+      status: "saved",
+      title: "A Memory Called Empire",
+      score: 86,
+    };
+    const refreshedDecisions: TestBook[] = [
+      { id: 31, status: "rejected", title: "Other Book", score: 70 },
+    ];
+    const retainedOnDecisions = retainActiveUndoDetachedBooks({
+      activeUndoBookIds: new Set([30]),
+      previousBooks: [[shortlistedFromDecisions]],
+      refreshedBooks: [refreshedDecisions],
+      hydratedSaved: false,
+      hydratedDecisions: true,
+    });
+    expect(retainedOnDecisions.get(30)).toEqual(shortlistedFromDecisions);
+    const baselineDecisionsShortlist = collectShortlistBookIds([
+      [],
+      [],
+      refreshedDecisions,
+      [],
+      [...retainedOnDecisions.values()],
+    ]);
+    const restoredToDecisions = applyBookStatusDeltas(
+      {
+        serverBooks: [],
+        serverShortlistBooks: [],
+        serverDecisions: refreshedDecisions,
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: retainedOnDecisions,
+      },
+      [{ id: 30, status: "rejected" }],
+    );
+    expect(restoredToDecisions.unknownBookIds).toEqual([]);
+    expect(restoredToDecisions.serverDecisions.map((book) => book.id)).toEqual([
+      30, 31,
+    ]);
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: false,
+        serverShortlistCount: 4,
+        baselineShortlistIds: baselineDecisionsShortlist,
+        effectiveBooks: [
+          ...restoredToDecisions.serverDecisions,
+          ...restoredToDecisions.detachedBooks.values(),
+        ],
+      }),
+    ).toBe(3);
+
+    // Edge case: prefer fresh refreshed slice record over retained detached entry
+    const staleDetached: TestBook = {
+      id: 40,
+      status: "saved",
+      title: "Old Title",
+      score: 75,
+    };
+    const freshFromServer: TestBook = {
+      id: 40,
+      status: "saved",
+      title: "Fresh Server Title",
+      score: 82,
+    };
+    const retainedWhenFreshPresent = retainActiveUndoDetachedBooks({
+      activeUndoBookIds: new Set([40]),
+      previousBooks: [[staleDetached]],
+      refreshedBooks: [[freshFromServer]],
+      hydratedSaved: false,
+      hydratedDecisions: false,
+    });
+    expect(retainedWhenFreshPresent.size).toBe(0);
+
+    // Authoritative hydrated saved slice drops omitted shortlist books
+    const retainedWhenHydratedSavedOmits = retainActiveUndoDetachedBooks({
+      activeUndoBookIds: new Set([40]),
+      previousBooks: [[staleDetached]],
+      refreshedBooks: [refreshedShortlist],
+      hydratedSaved: true,
+      hydratedDecisions: false,
+    });
+    expect(retainedWhenHydratedSavedOmits.size).toBe(0);
+  });
+
+  it("reports unknownBookIds from applyBookStatusDeltas when targets are absent from slices and fallbackSnapshots", () => {
+    const knownBook: TestBook = {
+      id: 50,
+      status: "saved",
+      title: "Known Book",
+      score: 80,
+    };
+    const fallbackBook: TestBook = {
+      id: 51,
+      status: "saved",
+      title: "Fallback Book",
+      score: 81,
+    };
+
+    const applied = applyBookStatusDeltas(
+      {
+        serverBooks: [],
+        serverShortlistBooks: [knownBook],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [
+        { id: 50, status: "recommended" },
+        { id: 51, status: "rejected" },
+        { id: 999, status: "saved" },
+        { id: 1000, status: "recommended" },
+      ],
+      {
+        fallbackSnapshots: new Map([[51, fallbackBook]]),
+      },
+    );
+
+    expect(applied.unknownBookIds).toEqual([999, 1000]);
+    expect(applied.serverBooks.map((book) => book.id)).toEqual([50]);
+    expect(applied.serverDecisions.map((book) => book.id)).toEqual([51]);
   });
 });
