@@ -2110,3 +2110,136 @@ def test_bulk_toggle_sources_recomputes_provenance_excludes_demo_and_queues_sing
         )
         assert too_many.status_code == 422
 
+
+def test_bulk_pause_reconciles_hidden_candidates_once_and_promotes_duplicates(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    from afterword_engine import main as main_module
+    from afterword_engine import quality as quality_module
+
+    _mock_public_dns(
+        monkeypatch,
+        {
+            "pause-one.example": "93.184.216.94",
+            "pause-two.example": "93.184.216.95",
+            "pause-three.example": "93.184.216.96",
+            "pause-stay.example": "93.184.216.97",
+        },
+    )
+    headers = authenticated_headers()
+
+    with TestClient(app) as client:
+        s1 = client.post(
+            "/api/sources",
+            headers=headers,
+            json={"name": "Pause One", "url": "https://pause-one.example/rss.xml"},
+        ).json()["id"]
+        s2 = client.post(
+            "/api/sources",
+            headers=headers,
+            json={"name": "Pause Two", "url": "https://pause-two.example/rss.xml"},
+        ).json()["id"]
+        s3 = client.post(
+            "/api/sources",
+            headers=headers,
+            json={"name": "Pause Three", "url": "https://pause-three.example/rss.xml"},
+        ).json()["id"]
+        s_stay = client.post(
+            "/api/sources",
+            headers=headers,
+            json={"name": "Pause Stay", "url": "https://pause-stay.example/rss.xml"},
+        ).json()["id"]
+
+        with transaction() as con:
+            w1_paused = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,normalized_key,status,score,source_id,source_url) "
+                    "VALUES('Shared Work','Author Dup','shared-work::author-dup','recommended',90,?,'https://pause-one.example/w1')",
+                    (s1,),
+                ).lastrowid
+            )
+            w1_stay = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,normalized_key,status,score,source_id,source_url) "
+                    "VALUES('Shared Work (Paperback)','Author Dup','shared-work-paperback::author-dup','recommended',84,?,'https://pause-stay.example/w1')",
+                    (s_stay,),
+                ).lastrowid
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.96,"
+                "provider='openlibrary',work_id='/works/OLBULK1',audit_version=?,audited_at='2026-06-01 00:00:00' "
+                "WHERE candidate_id=?",
+                (quality_module.QUALITY_VERSION, w1_paused),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',quality_score=0.85,"
+                "provider='openlibrary',work_id='/works/OLBULK1',audit_version=?,audited_at='2026-06-01 00:00:00' "
+                "WHERE candidate_id=?",
+                (quality_module.QUALITY_VERSION, w1_stay),
+            )
+            c2 = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,normalized_key,status,score,source_id,source_url) "
+                    "VALUES('Paused Book Two','Author Two','paused-book-two::author-two','recommended',80,?,'https://pause-two.example/b2')",
+                    (s2,),
+                ).lastrowid
+            )
+            c3 = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,normalized_key,status,score,source_id,source_url) "
+                    "VALUES('Paused Book Three','Author Three','paused-book-three::author-three','recommended',78,?,'https://pause-three.example/b3')",
+                    (s3,),
+                ).lastrowid
+            )
+            quality_module._dedupe_and_hide(con)
+
+        assert row("SELECT status FROM candidates WHERE id=?", (w1_paused,))["status"] == "recommended"
+        assert row("SELECT status FROM candidates WHERE id=?", (w1_stay,))["status"] == "hidden"
+
+        orig_reconcile = quality_module.reconcile_hidden_candidates
+        reconcile_calls = 0
+
+        def spy_reconcile(*args, **kwargs):
+            nonlocal reconcile_calls
+            reconcile_calls += 1
+            return orig_reconcile(*args, **kwargs)
+
+        monkeypatch.setattr(quality_module, "reconcile_hidden_candidates", spy_reconcile)
+        monkeypatch.setattr(main_module, "reconcile_hidden_candidates", spy_reconcile)
+
+        paused = client.put(
+            "/api/sources/bulk-toggle",
+            headers=headers,
+            json={"source_ids": [s1, s2, s3], "enabled": False},
+        )
+        assert paused.status_code == 200, paused.text
+        paused_body = paused.json()
+        assert paused_body["updated_count"] == 3
+        assert paused_body["demoted_candidates"] == 3
+        assert reconcile_calls == 1
+        assert row("SELECT status FROM candidates WHERE id=?", (w1_stay,))["status"] == "recommended"
+        assert (
+            json.loads(
+                row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (w1_stay,))[
+                    "flags_json"
+                ]
+            )
+            == []
+        )
+        assert row("SELECT status FROM candidates WHERE id=?", (w1_paused,))["status"] == "hidden"
+        assert row("SELECT status FROM candidates WHERE id=?", (c2,))["status"] == "new"
+        assert row("SELECT status FROM candidates WHERE id=?", (c3,))["status"] == "new"
+
+        reconcile_calls = 0
+        noop_pause = client.put(
+            "/api/sources/bulk-toggle",
+            headers=headers,
+            json={"source_ids": [s1, s2, s3], "enabled": False},
+        )
+        assert noop_pause.status_code == 200, noop_pause.text
+        noop_body = noop_pause.json()
+        assert noop_body["updated_count"] == 0
+        assert noop_body["demoted_candidates"] == 0
+        assert reconcile_calls == 0
+
+

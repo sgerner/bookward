@@ -1758,7 +1758,6 @@ def test_apple_books_outage_fallback_preserves_retry_status_and_upgrades_on_goog
 def test_quality_recovery_cooldown_is_isolated_per_profile_and_cleans_up_deleted_profiles(
     tmp_path, monkeypatch
 ):
-    import threading
     import time
     from afterword_engine import jobs as jobs_module
     from afterword_engine.tenancy import ProfileDeletedError, current_profile_id
