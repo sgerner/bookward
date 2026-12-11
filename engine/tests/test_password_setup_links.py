@@ -393,10 +393,14 @@ def test_setup_link_issuance_rejects_stale_password_state(tmp_path, monkeypatch)
     profiles.redeem_password_setup_token(
         invited["setup_link"]["token"], f"ValidPass-{uuid.uuid4().hex}"
     )
-    reset = profiles.issue_password_setup_link(account_id, purpose="reset")
+    profiles.issue_password_setup_link(account_id, purpose="reset")
     with pytest.raises(ValueError, match="Account password state changed"):
         profiles.issue_password_setup_link(account_id, purpose="invite")
 
-    profiles.redeem_password_setup_token(
-        reset["token"], f"ValidPass-{uuid.uuid4().hex}"
-    )
+    with profiles.auth_connect() as connection:
+        pending = connection.execute(
+            "SELECT purpose FROM password_setup_tokens "
+            "WHERE account_id=? AND used_at IS NULL AND revoked_at IS NULL",
+            (account_id,),
+        ).fetchall()
+    assert [token["purpose"] for token in pending] == ["reset"]
