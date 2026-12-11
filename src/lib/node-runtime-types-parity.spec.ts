@@ -208,7 +208,7 @@ describe("Node runtime and @types/node parity", () => {
     const dockerfileNodeMajors = [
       ...dockerfile.matchAll(/^FROM\s+(?:--platform=\S+\s+)?node:(\d+)\b/gm),
     ].map((match) => Number(match[1]));
-    expect(dockerfileNodeMajors).toEqual([24, 24]);
+    expect(dockerfileNodeMajors).toEqual([24, 24, 24]);
     const runtimeNodeMajor = dockerfileNodeMajors[0];
 
     const workflows = readWorkflowFiles();

@@ -150,6 +150,11 @@
   } from "#lib/reading-history-dates.js";
   import { applyRatingOverrides } from "#lib/reading-history-ratings.js";
   import {
+    MAX_READ_REVIEW_LENGTH,
+    REVIEW_LENGTH_VALIDATION_MESSAGE,
+    normalizeReadReview,
+  } from "#lib/reading-history-reviews.js";
+  import {
     formatReadContributors,
     matchesReadingHistorySearch,
   } from "#lib/reading-history-metadata.js";
@@ -248,12 +253,22 @@
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
   let readDateErrors = $state<Record<number, string>>({});
+  let readReviewDrafts = $state<Record<number, string>>({});
+  let readReviewErrors = $state<Record<number, string>>({});
+  let pendingReadReviewIds = $state<ReadonlySet<number>>(new Set());
 
   function clearReadDateError(id: number) {
     if (!(id in readDateErrors)) return;
     const nextErrors = { ...readDateErrors };
     delete nextErrors[id];
     readDateErrors = nextErrors;
+  }
+
+  function clearReadReviewError(id: number) {
+    if (!(id in readReviewErrors)) return;
+    const nextErrors = { ...readReviewErrors };
+    delete nextErrors[id];
+    readReviewErrors = nextErrors;
   }
 
   const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
@@ -337,6 +352,17 @@
       readDateDrafts = nextDrafts;
     }
     clearReadDateError(deletedId);
+    if (deletedId in readReviewDrafts) {
+      const nextReviewDrafts = { ...readReviewDrafts };
+      delete nextReviewDrafts[deletedId];
+      readReviewDrafts = nextReviewDrafts;
+    }
+    clearReadReviewError(deletedId);
+    if (pendingReadReviewIds.has(deletedId)) {
+      const nextPending = new Set(pendingReadReviewIds);
+      nextPending.delete(deletedId);
+      pendingReadReviewIds = nextPending;
+    }
     if (readingHistory.length !== beforeLen) {
       immediate = true;
       syncCacheSnapshot();
@@ -732,6 +758,120 @@
     }
   }
 
+  async function saveReadHistoryReview(
+    item: ReadingHistoryItem,
+    explicitReview?: string,
+  ) {
+    if (pendingReadReviewIds.has(item.id)) return;
+    const savedReview = item.review ?? "";
+    const hasDraft = Object.prototype.hasOwnProperty.call(
+      readReviewDrafts,
+      item.id,
+    );
+    const rawValue =
+      explicitReview !== undefined
+        ? explicitReview
+        : hasDraft
+          ? readReviewDrafts[item.id]
+          : savedReview;
+    const normalized = normalizeReadReview(rawValue);
+    if (normalized.length > MAX_READ_REVIEW_LENGTH) {
+      readReviewErrors = {
+        ...readReviewErrors,
+        [item.id]: REVIEW_LENGTH_VALIDATION_MESSAGE,
+      };
+      return;
+    }
+    if (explicitReview !== undefined && normalized === "" && savedReview === "") {
+      if (item.id in readReviewDrafts) {
+        const nextDrafts = { ...readReviewDrafts };
+        delete nextDrafts[item.id];
+        readReviewDrafts = nextDrafts;
+      }
+      clearReadReviewError(item.id);
+      return;
+    }
+    if (
+      explicitReview === undefined &&
+      normalized === savedReview &&
+      !readReviewErrors[item.id]
+    ) {
+      if (item.id in readReviewDrafts) {
+        const nextDrafts = { ...readReviewDrafts };
+        delete nextDrafts[item.id];
+        readReviewDrafts = nextDrafts;
+      }
+      clearReadReviewError(item.id);
+      return;
+    }
+    clearReadReviewError(item.id);
+    const nextPending = new Set(pendingReadReviewIds);
+    nextPending.add(item.id);
+    pendingReadReviewIds = nextPending;
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({ review: normalized }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        item?: { review?: string; source?: string };
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Personal review could not be saved."),
+        );
+      }
+      const committedReview =
+        typeof payload.item?.review === "string"
+          ? payload.item.review
+          : normalized;
+      const committedSource =
+        typeof payload.item?.source === "string" && payload.item.source
+          ? payload.item.source
+          : undefined;
+      readingHistory = readingHistory.map((entry) =>
+        entry.id === item.id
+          ? {
+              ...entry,
+              review: committedReview,
+              ...(committedSource ? { source: committedSource } : {}),
+            }
+          : entry,
+      );
+      if (item.id in readReviewDrafts) {
+        const nextDrafts = { ...readReviewDrafts };
+        delete nextDrafts[item.id];
+        readReviewDrafts = nextDrafts;
+      }
+      syncCacheSnapshot();
+      announceActionSuccess(
+        committedReview
+          ? `Saved personal review for ${item.title}.`
+          : `Cleared personal review for ${item.title}.`,
+      );
+    } catch (error) {
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Personal review could not be saved.",
+      );
+      readReviewErrors = {
+        ...readReviewErrors,
+        [item.id]: errorMessage,
+      };
+      announceActionError(errorMessage);
+    } finally {
+      const remainingPending = new Set(pendingReadReviewIds);
+      remainingPending.delete(item.id);
+      pendingReadReviewIds = remainingPending;
+    }
+  }
+
   $effect(() => {
     const nextCacheKey = cacheKey;
     const currentRefreshVersion = scoreRefreshVersion;
@@ -745,6 +885,9 @@
       readingHistory = entry.items;
       readDateDrafts = {};
       readDateErrors = {};
+      readReviewDrafts = {};
+      readReviewErrors = {};
+      pendingReadReviewIds = new Set();
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
       readingHistoryError = entry.error;
       expandedReadingDetails = [];
@@ -865,6 +1008,10 @@
     <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {#each visibleReadingHistory as item (item.id)}
         {@const contributors = formatReadContributors(item.author, item.additional_authors)}
+        {@const savedReview = item.review ?? ""}
+        {@const reviewDraft = readReviewDrafts[item.id] ?? savedReview}
+        {@const reviewPending = pendingReadReviewIds.has(item.id)}
+        {@const reviewUnchanged = normalizeReadReview(reviewDraft) === savedReview}
         <article class="card min-w-0 preset-tonal-success p-4">
           <div class="flex flex-wrap items-start gap-3">
             <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary"><BookOpen size={16} /></span>
@@ -1038,6 +1185,72 @@
                 <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Read date</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.read_at)}</dd></div>
                 <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Added to Bookward</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.created_at)}</dd></div>
               </dl>
+              <form
+                novalidate
+                class="mt-3 border-t border-surface-300-700/40 pt-3"
+                onsubmit={(event) => {
+                  event.preventDefault();
+                  void saveReadHistoryReview(item);
+                }}
+              >
+                <FormField
+                  id={`read-review-${item.id}`}
+                  label="Personal review"
+                  class="grid gap-2"
+                  labelClass="text-xs font-semibold text-surface-950-50"
+                  error={readReviewErrors[item.id]}
+                  errorRole="alert"
+                  errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                >
+                  {#snippet children(field)}
+                    <textarea
+                      {...field}
+                      rows="3"
+                      maxlength={MAX_READ_REVIEW_LENGTH}
+                      placeholder="Add a private note or review…"
+                      value={reviewDraft}
+                      readonly={reviewPending}
+                      aria-busy={reviewPending}
+                      oninput={(event) => {
+                        if (reviewPending) return;
+                        readReviewDrafts = {
+                          ...readReviewDrafts,
+                          [item.id]: (event.currentTarget as HTMLTextAreaElement).value,
+                        };
+                        clearReadReviewError(item.id);
+                      }}
+                      class="textarea w-full resize-y rounded-lg px-2.5 py-2 text-xs leading-5 preset-tonal-surface"
+                    ></textarea>
+                  {/snippet}
+                </FormField>
+                <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="submit"
+                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
+                    aria-label={`Save personal review for ${item.title}`}
+                    data-save-read-review={item.id}
+                    disabled={reviewUnchanged && !reviewPending}
+                    aria-disabled={reviewPending}
+                    aria-busy={reviewPending}
+                  >Save review</button>
+                  <button
+                    type="button"
+                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                    aria-label={`Clear personal review for ${item.title}`}
+                    data-clear-read-review={item.id}
+                    disabled={!savedReview && !reviewDraft && !reviewPending}
+                    aria-disabled={reviewPending}
+                    aria-busy={reviewPending}
+                    onclick={(event) => {
+                      if (reviewPending) {
+                        event.preventDefault();
+                        return;
+                      }
+                      void saveReadHistoryReview(item, "");
+                    }}
+                  >Clear</button>
+                </div>
+              </form>
               <div class="mt-3 border-t border-surface-300-700/40 pt-3 text-xs leading-5">
                 {#if item.algorithm_score !== null}
                   <p class="font-semibold text-surface-950-50">Current profile score: {item.algorithm_score.toFixed(1)} / 100</p>
@@ -1078,7 +1291,8 @@
 </section>
 
 <style>
-  section :global(input[id^="read-date-"][aria-invalid="true"]) {
+  section :global(input[id^="read-date-"][aria-invalid="true"]),
+  section :global(textarea[id^="read-review-"][aria-invalid="true"]) {
     --tw-ring-color: var(--color-error-500);
     border-color: var(--color-error-500);
   }

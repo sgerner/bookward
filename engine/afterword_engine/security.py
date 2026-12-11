@@ -22,7 +22,7 @@ from .http_bounds import (
 BLOCKED_HOSTS = {"localhost", "localhost.localdomain", "metadata.google.internal"}
 PINNED_MAX_CONNECT_ATTEMPTS = 4
 _ERROR_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
-_SAFE_SERVICE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/%+:@-]*$")
+SAFE_SERVICE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/%+:@-]*$")
 
 
 def _redact_single_url(raw: str) -> str:
@@ -251,7 +251,31 @@ async def validate_public_url_async(url: str, allow_http: bool = False) -> str:
     return await asyncio.to_thread(validate_public_url, url, allow_http=allow_http)
 
 
-def canonical_service_url(base_url: str, suffix: str = "") -> tuple[httpx.URL, str]:
+def looks_like_local_host(host: str) -> bool:
+    cleaned = str(host or "").strip().lower().strip("[]").rstrip(".")
+    if not cleaned:
+        return False
+    try:
+        addr = ipaddress.ip_address(cleaned)
+        if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+            return False
+        return bool(addr.is_loopback or addr.is_private)
+    except ValueError:
+        pass
+    if cleaned == "localhost" or cleaned.endswith(
+        (".localhost", ".local", ".internal", ".lan", ".home.arpa")
+    ):
+        return True
+    return "." not in cleaned
+
+
+def canonical_service_url(
+    base_url: str,
+    suffix: str = "",
+    *,
+    reject_percent_in_base_path: bool = False,
+    default_root_path: bool = False,
+) -> tuple[httpx.URL, str]:
     cleaned_base = str(base_url or "").strip().rstrip("/")
     parsed = urlparse(cleaned_base)
     try:
@@ -269,10 +293,16 @@ def canonical_service_url(base_url: str, suffix: str = "") -> tuple[httpx.URL, s
     ):
         raise ValueError("Service URL must be a plain HTTP(S) origin")
     base_path = parsed.path.rstrip("/")
-    if "\\" in base_path or any(seg in {".", ".."} for seg in base_path.split("/")):
+    if (
+        "\\" in base_path
+        or (reject_percent_in_base_path and "%" in base_path)
+        or any(seg in {".", ".."} for seg in base_path.split("/"))
+    ):
         raise ValueError("Service URL must be a plain HTTP(S) origin")
     full_path = f"{base_path}{suffix}"
-    if full_path and not _SAFE_SERVICE_PATH_RE.fullmatch(full_path):
+    if default_root_path:
+        full_path = full_path or "/"
+    if full_path and not SAFE_SERVICE_PATH_RE.fullmatch(full_path):
         raise ValueError("Service URL must be a plain HTTP(S) origin")
     scheme = parsed.scheme.lower()
     hostname = parsed.hostname.lower().rstrip(".")

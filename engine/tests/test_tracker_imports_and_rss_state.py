@@ -36,7 +36,6 @@ from afterword_engine.ingestion import (
 from afterword_engine.learning import (
     HISTORICAL_READ_SOURCES,
     _read_time,
-    attribute_read_outcomes,
     create_recommendation_run,
     record_event_in_connection,
 )

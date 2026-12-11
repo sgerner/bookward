@@ -48,9 +48,15 @@ jobs:
       - name: Unit tests
         env:
           BOOKWARD_REQUIRE_CLIENT_MANIFEST: "1"
+          BOOKWARD_VITEST_CACHE_MANIFEST: ${{ runner.temp }}/bookward-vitest-cache-manifest.txt
           DBUS_SESSION_BUS_ADDRESS: /dev/null
           DBUS_SYSTEM_BUS_ADDRESS: /dev/null
         run: npm test
+
+      - name: Prune unreferenced Vitest cache entries
+        env:
+          BOOKWARD_VITEST_CACHE_MANIFEST: ${{ runner.temp }}/bookward-vitest-cache-manifest.txt
+        run: node -e "import('./src/lib/components/svelte-dom-test-harness.ts').then(({ pruneVitestBundleCache }) => pruneVitestBundleCache())"
 
       - name: Save production build for integration smoke
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -91,6 +97,9 @@ jobs:
 
       - name: Verify build-system dependency group parity
         run: uv run --project engine python -c 'import pathlib, tomllib; d = tomllib.loads(pathlib.Path("engine/pyproject.toml").read_text(encoding="utf-8")); req, grp = d["build-system"]["requires"], d["dependency-groups"]["build"]; assert req == grp, f"build-system.requires ({req}) != dependency-groups.build ({grp})"'
+
+      - name: Python lint
+        run: uv run --project engine ruff check --config engine/pyproject.toml engine/afterword_engine engine/scripts engine/tests scripts
 
       - name: Engine tests
         run: uv run --project engine pytest -q -n auto --dist worksteal engine/tests
@@ -260,6 +269,20 @@ jobs:
           uv sync --project engine --no-dev --locked
       - name: Verify fresh-install web and engine flows
         run: uv run --project engine --no-dev --locked python scripts/community_smoke.py
+      - name: Verify WCAG reflow and top-layer overlays
+        id: reflow-audit
+        env:
+          DBUS_SESSION_BUS_ADDRESS: /dev/null
+          DBUS_SYSTEM_BUS_ADDRESS: /dev/null
+        run: uv run --project scripts/reflow-audit --locked python scripts/reflow_overlay_audit.py --screenshots-dir /tmp/reflow-audit-screenshots
+      - name: Upload reflow audit failure screenshots
+        if: failure() && steps.reflow-audit.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reflow-audit-screenshots
+          path: /tmp/reflow-audit-screenshots
+          if-no-files-found: ignore
+          retention-days: 7
 
   containers:
     name: Container builds
@@ -347,6 +370,7 @@ jobs:
             --health-retries=15 \
             -p 127.0.0.1:3000:3000 \
             -e ORIGIN=http://127.0.0.1:3000 \
+            -e AFTERWORD_PUBLIC_URL=http://127.0.0.1:3000 \
             -e ENGINE_URL=http://engine:8000 \
             -e "ENGINE_SERVICE_SECRET=$service_id" \
             -e ADDRESS_HEADER=x-forwarded-for \

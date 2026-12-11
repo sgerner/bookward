@@ -18,7 +18,9 @@ Run the same local checks enforced by `.github/workflows/ci.yml` before opening 
 # Frontend (npm test requires headless Chrome or Chromium; set CHROME_BIN=/path/to/chrome to override.
 # vite.config.ts routes specs across server, runes, chromium, and chromium-runes by filename suffix
 # and CHROMIUM_SPEC_FILES exceptions; run targeted specs with:
-# npx vitest run --project <server|runes|chromium|chromium-runes> <spec>)
+# npx vitest run --project <server|runes|chromium|chromium-runes> <spec>
+# Targeted local runs leave BOOKWARD_VITEST_CACHE_MANIFEST unset so unrelated cached Vitest
+# bundles stay warm; CI sets it during full npm test runs and prunes unreferenced entries afterward.)
 npm ci
 npm run check
 npm run build
@@ -27,6 +29,7 @@ BOOKWARD_REQUIRE_CLIENT_MANIFEST=1 npm test
 # Engine
 uv sync --project engine --extra dev --locked
 uv run --project engine python -c 'import pathlib, tomllib; d = tomllib.loads(pathlib.Path("engine/pyproject.toml").read_text(encoding="utf-8")); req, grp = d["build-system"]["requires"], d["dependency-groups"]["build"]; assert req == grp, f"build-system.requires ({req}) != dependency-groups.build ({grp})"'
+uv run --project engine ruff check --config engine/pyproject.toml engine/afterword_engine engine/scripts engine/tests scripts
 uv run --project engine pytest -q -n auto --dist worksteal engine/tests
 uv run --project engine python -m compileall -q engine/afterword_engine engine/scripts engine/tests scripts
 uv run --project engine mypy --config-file engine/pyproject.toml engine/afterword_engine
@@ -147,8 +150,9 @@ PY
 # First-run web/engine integration (requires npm run build)
 uv run --project engine python scripts/community_smoke.py
 
-# Browser reflow & top-layer overlay audit (requires npm run build and Python playwright)
-python3 scripts/reflow_overlay_audit.py
+# Browser reflow & top-layer overlay audit (requires npm run build and headless Chrome or Chromium;
+# set CHROME_BIN=/path/to/chrome to override)
+uv run --project scripts/reflow-audit --locked python scripts/reflow_overlay_audit.py
 
 # Container validation and disposable full-stack proxy/lockout smoke check
 # (omit BOOKWARD_SMOKE_FULL_STACK=1 for lightweight external/mock smoke checks)

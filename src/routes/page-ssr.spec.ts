@@ -3152,4 +3152,399 @@ describe("+page.svelte URL state & Read history initial render", () => {
     },
     30_000,
   );
+
+  it("SSR-hydrates ?source=<active_id> without unfiltered flashes and renders inline empty-state and paused/missing source recovery UI", async () => {
+    const activeSources = [
+      {
+        id: 14,
+        label: "Tor.com Sci-Fi",
+        url: "https://example.org/tor.xml",
+        kind: "web",
+        lifecycle: "permanent",
+        enabled: 1,
+        is_custom: 1,
+        last_scanned_at: "2026-06-01T10:00:00Z",
+        last_status: "ok",
+        filters: { include_genres: [], exclude_genres: [] },
+      },
+      {
+        id: 19,
+        label: "Paused Speculative Feed",
+        url: "https://example.org/paused.xml",
+        kind: "web",
+        lifecycle: "permanent",
+        enabled: 0,
+        is_custom: 1,
+        last_scanned_at: "2026-06-01T10:00:00Z",
+        last_status: "ok",
+        filters: { include_genres: [], exclude_genres: [] },
+      },
+    ];
+
+    // 1. Active source with books
+    mockPage.url = new URL("http://bookward.test/?source=14");
+    mockPage.shallow = null;
+    const activeData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        recommendation_run_id: "",
+        books: [],
+        hydrated: { discover: true, saved: false, decisions: false, history: false },
+        sources: activeSources,
+        discover_source_slice: {
+          source_id: 14,
+          items: [
+            {
+              id: 501,
+              recommendation_run_id: "run-src-14",
+              title: "Orbital Echo",
+              author: "A. Author",
+              cover_url: "",
+              source_url: "https://example.org/orbital-echo",
+              source_id: 14,
+              source_name: "Tor.com Sci-Fi",
+              source_enabled: true,
+              quality_status: "accepted",
+              published_on: "2025-02-01",
+              published_kind: "publication",
+              genres: ["Space Opera"],
+              series_label: null,
+              score: 91,
+              metadata_confidence: 0.9,
+              synopsis: "Sci-fi pick from Tor.com.",
+              explanation: ["Matches your sci-fi reads"],
+              reason: "Matches your sci-fi reads",
+              status: "recommended",
+            },
+          ],
+          has_more: false,
+          recommendation_run_id: "run-src-14",
+        },
+        discover_source_notice: null,
+      } as never,
+    } as never);
+    const activeSsr = render(Page, {
+      props: { data: activeData as never, form: null },
+    });
+    expect(activeSsr.body).toContain("Orbital Echo");
+    expect(activeSsr.body).toContain("Tor.com Sci-Fi");
+    expect(activeSsr.body).toContain("Clear source");
+    expect(activeSsr.body).not.toContain("Searching recommendations");
+    expect(activeSsr.body).not.toContain("No books match these filters");
+
+    // 2. Active source with empty slice shows inline Clear filters CTA
+    const emptySliceData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        recommendation_run_id: "",
+        books: [],
+        hydrated: { discover: true, saved: false, decisions: false, history: false },
+        sources: activeSources,
+        discover_source_slice: {
+          source_id: 14,
+          items: [],
+          has_more: false,
+          recommendation_run_id: "",
+        },
+        discover_source_notice: null,
+      } as never,
+    } as never);
+    const emptySsr = render(Page, {
+      props: { data: emptySliceData as never, form: null },
+    });
+    expect(emptySsr.body).toContain("No books match these filters");
+    expect(emptySsr.body).toContain("data-clear-filters");
+    expect(emptySsr.body).toContain("Clear filters");
+
+    // 3. Paused source renders warning InlineAlert with Manage sources + dismiss
+    mockPage.url = new URL("http://bookward.test/?source=19");
+    const pausedData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        recommendation_run_id: "",
+        books: [],
+        hydrated: { discover: true, saved: false, decisions: false, history: false },
+        sources: activeSources,
+        discover_source_slice: null,
+        discover_source_notice: {
+          reason: "paused",
+          source_id: 19,
+          label: "Paused Speculative Feed",
+        },
+      } as never,
+    } as never);
+    const pausedSsr = render(Page, {
+      props: { data: pausedData as never, form: null },
+    });
+    expect(pausedSsr.body).toContain('role="alert"');
+    expect(pausedSsr.body).toContain("Paused Speculative Feed");
+    expect(pausedSsr.body).toContain("Manage sources");
+    expect(pausedSsr.body).toContain("data-source-notice-dismiss");
+
+    // 4. Missing source renders warning InlineAlert without Manage sources
+    mockPage.url = new URL("http://bookward.test/?source=999");
+    const missingData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        recommendation_run_id: "",
+        books: [],
+        hydrated: { discover: true, saved: false, decisions: false, history: false },
+        sources: activeSources,
+        discover_source_slice: null,
+        discover_source_notice: {
+          reason: "missing",
+          source_id: 999,
+          label: null,
+        },
+      } as never,
+    } as never);
+    const missingSsr = render(Page, {
+      props: { data: missingData as never, form: null },
+    });
+    expect(missingSsr.body).toContain('role="alert"');
+    expect(missingSsr.body).toContain("That source is no longer available");
+    expect(missingSsr.body).not.toContain("data-source-notice-manage");
+  });
+
+  it(
+    "gates wrong-source cards immediately on source switch with 0ms fetch, recovers filtered empty states in one click, and normalizes paused ?source= links",
+    async () => {
+      const sources = [
+        {
+          id: 14,
+          label: "Tor.com Sci-Fi",
+          url: "https://example.org/tor.xml",
+          kind: "web",
+          lifecycle: "permanent",
+          enabled: 1,
+          is_custom: 1,
+          last_scanned_at: "2026-06-01T10:00:00Z",
+          last_status: "ok",
+          filters: { include_genres: [], exclude_genres: [] },
+        },
+        {
+          id: 22,
+          label: "London Review of Books",
+          url: "https://example.org/lrb.xml",
+          kind: "web",
+          lifecycle: "permanent",
+          enabled: 1,
+          is_custom: 1,
+          last_scanned_at: "2026-06-01T10:00:00Z",
+          last_status: "ok",
+          filters: { include_genres: [], exclude_genres: [] },
+        },
+        {
+          id: 19,
+          label: "Paused Speculative Feed",
+          url: "https://example.org/paused.xml",
+          kind: "web",
+          lifecycle: "permanent",
+          enabled: 0,
+          is_custom: 1,
+          last_scanned_at: "2026-06-01T10:00:00Z",
+          last_status: "ok",
+          filters: { include_genres: [], exclude_genres: [] },
+        },
+      ];
+      const makeBook = (id: number, title: string, sourceId: number, sourceName: string) => ({
+        id,
+        recommendation_run_id: `run-${sourceId}`,
+        title,
+        author: "A. Author",
+        cover_url: "",
+        source_url: `https://example.org/book-${id}`,
+        source_id: sourceId,
+        source_name: sourceName,
+        source_enabled: true,
+        quality_status: "accepted",
+        published_on: "2025-02-01",
+        published_kind: "publication",
+        genres: ["Space Opera"],
+        series_label: null,
+        score: 90,
+        metadata_confidence: 0.9,
+        synopsis: "Synopsis",
+        explanation: ["Reason"],
+        reason: "Reason",
+        status: "recommended",
+      });
+
+      const activeMountUrl = new URL("http://bookward.test/?source=14");
+      mockPage.url = activeMountUrl;
+      mockPage.shallow = null;
+      const domData = await load({
+        url: activeMountUrl,
+        data: {
+          ...createPageData(),
+          recommendation_run_id: "",
+          books: [],
+          hydrated: { discover: true, saved: false, decisions: false, history: false },
+          sources,
+          discover_source_slice: {
+            source_id: 14,
+            items: [makeBook(501, "Tor Source Book", 14, "Tor.com Sci-Fi")],
+            has_more: false,
+            recommendation_run_id: "run-14",
+          },
+          discover_source_notice: null,
+        } as never,
+      } as never);
+
+      const lrbBook = makeBook(602, "LRB Essay Collection", 22, "London Review of Books");
+      const allSourcesBook = makeBook(703, "All Sources Orbital Hit", 14, "Tor.com Sci-Fi");
+
+      const bundle = await compileSvelteClientBundle({
+        entryFile: "src/routes/__discover_source_hydration_entry.ts",
+        includeTailwindAndLayoutCss: false,
+        files: {
+          "src/routes/__discover_source_hydration_entry.ts": `
+            import { mount } from 'svelte';
+            import Page from './+page.svelte';
+            import { page } from '$app/state';
+
+            window.__recommendationFetches = [];
+            const lrbBook = ${JSON.stringify(lrbBook)};
+            const allSourcesBook = ${JSON.stringify(allSourcesBook)};
+
+            window.fetch = async (input) => {
+              const url = new URL(typeof input === 'string' ? input : input.toString(), window.location.origin);
+              if (url.pathname === '/api/recommendations') {
+                const sourceId = url.searchParams.get('source_id');
+                const search = url.searchParams.get('search') || '';
+                window.__recommendationFetches.push({
+                  sourceId,
+                  search,
+                  ts: performance.now(),
+                });
+                if (sourceId === '22' && !search) {
+                  await new Promise((resolve) => setTimeout(resolve, 120));
+                  return new Response(
+                    JSON.stringify({ items: [lrbBook], has_more: false, recommendation_run_id: 'run-22' }),
+                    { status: 200, headers: { 'content-type': 'application/json' } },
+                  );
+                }
+                if (sourceId === '22' && search === 'orbital') {
+                  return new Response(
+                    JSON.stringify({ items: [], has_more: false, recommendation_run_id: '' }),
+                    { status: 200, headers: { 'content-type': 'application/json' } },
+                  );
+                }
+                if (!sourceId && search === 'orbital') {
+                  return new Response(
+                    JSON.stringify({ items: [allSourcesBook], has_more: false, recommendation_run_id: 'run-all-search' }),
+                    { status: 200, headers: { 'content-type': 'application/json' } },
+                  );
+                }
+                return new Response(
+                  JSON.stringify({ items: [allSourcesBook], has_more: false, recommendation_run_id: 'run-unfiltered' }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+            };
+            navigator.sendBeacon = () => true;
+
+            const initialUrl = new URL('http://bookward.test/?source=14');
+            window.history.replaceState({}, '', initialUrl.toString());
+            page.url = initialUrl;
+            page.data = ${JSON.stringify(domData)};
+            mount(Page, {
+              target: document.getElementById('app'),
+              props: { data: page.data, form: null },
+            });
+          `,
+        },
+      });
+
+      const session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+      try {
+        await session.loadBundle(bundle);
+        const result = await session.evaluate<{
+          initialBookVisible: boolean;
+          fetchesOnMount: number;
+          midSwitchOldBookVisible: boolean;
+          midSwitchLoadingVisible: boolean;
+          midSwitchFetchFiredImmediately: boolean;
+          afterSwitchNewBookVisible: boolean;
+          emptyHasClearFilters: boolean;
+          emptyHasShowAllSources: boolean;
+          afterShowAllSourcesBookVisible: boolean;
+          afterShowAllSourcesSearchValue: string;
+        }>(`
+          (async () => {
+            await new Promise((r) => setTimeout(r, 40));
+            const initialBookVisible = document.body.textContent.includes('Tor Source Book');
+            const fetchesOnMount = window.__recommendationFetches.length;
+
+            // Switch Source dropdown from 14 -> 22
+            const sourceSelect = Array.from(document.querySelectorAll('select')).find((el) =>
+              Array.from(el.options).some((opt) => opt.textContent?.includes('London Review of Books')),
+            );
+            sourceSelect.value = '22';
+            sourceSelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+            // Check within 30ms (well under 180ms debounce): old card must be gone, loading shown, fetch already fired
+            await new Promise((r) => setTimeout(r, 30));
+            const midSwitchOldBookVisible = document.body.textContent.includes('Tor Source Book');
+            const midSwitchLoadingVisible = document.body.textContent.includes('Searching recommendations');
+            const midSwitchFetchFiredImmediately = window.__recommendationFetches.some(
+              (entry) => entry.sourceId === '22',
+            );
+
+            // Wait for 120ms delayed response to settle
+            await new Promise((r) => setTimeout(r, 150));
+            const afterSwitchNewBookVisible = document.body.textContent.includes('LRB Essay Collection');
+
+            // Type search 'orbital' while source 22 is active -> empty state with Clear filters + Show all sources
+            const searchInput = document.querySelector('input[aria-label="Search recommendations"]');
+            searchInput.value = 'orbital';
+            searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 260));
+
+            const emptyHasClearFilters = Boolean(document.querySelector('[data-clear-filters]'));
+            const emptyHasShowAllSources = Boolean(document.querySelector('[data-show-all-sources]'));
+
+            // Click Show all sources -> keeps search 'orbital' and loads matching book across all sources
+            document.querySelector('[data-show-all-sources]')?.click();
+            await new Promise((r) => setTimeout(r, 80));
+
+            const afterShowAllSourcesBookVisible = document.body.textContent.includes('All Sources Orbital Hit');
+            const afterShowAllSourcesSearchValue = searchInput.value;
+
+            return {
+              initialBookVisible,
+              fetchesOnMount,
+              midSwitchOldBookVisible,
+              midSwitchLoadingVisible,
+              midSwitchFetchFiredImmediately,
+              afterSwitchNewBookVisible,
+              emptyHasClearFilters,
+              emptyHasShowAllSources,
+              afterShowAllSourcesBookVisible,
+              afterShowAllSourcesSearchValue,
+            };
+          })()
+        `);
+
+        expect(result.initialBookVisible).toBe(true);
+        expect(result.fetchesOnMount).toBe(0);
+        expect(result.midSwitchOldBookVisible).toBe(false);
+        expect(result.midSwitchLoadingVisible).toBe(true);
+        expect(result.midSwitchFetchFiredImmediately).toBe(true);
+        expect(result.afterSwitchNewBookVisible).toBe(true);
+        expect(result.emptyHasClearFilters).toBe(true);
+        expect(result.emptyHasShowAllSources).toBe(true);
+        expect(result.afterShowAllSourcesBookVisible).toBe(true);
+        expect(result.afterShowAllSourcesSearchValue).toBe("orbital");
+      } finally {
+        await session.close();
+      }
+    },
+    30_000,
+  );
 });
