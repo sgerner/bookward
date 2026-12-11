@@ -55,6 +55,7 @@ from .auth_unlock import (
     unlock_account as unlock_account,
 )
 from .config import settings
+from .file_permissions import chmod_private_file
 from .password_hasher import (
     DUMMY_PASSWORD_HASH,
     PASSWORD_HASHER,
@@ -245,11 +246,27 @@ def auth_path() -> Path:
 
 def _restrict_auth_files(target: Path | None = None) -> None:
     path = target if target is not None else auth_path()
-    for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm"), Path(f"{path}-journal")):
-        try:
-            candidate.chmod(0o600)
-        except FileNotFoundError:
-            continue
+    for candidate in (
+        path,
+        Path(f"{path}-wal"),
+        Path(f"{path}-shm"),
+        Path(f"{path}-journal"),
+    ):
+        chmod_private_file(
+            candidate,
+            label=f"existing auth registry file {candidate}",
+            logger=LOGGER,
+            error_cls=PermissionError,
+            symlink_error_message="Auth registry file cannot be a symlink",
+            non_regular_error_message="Auth registry path must be a regular file",
+            access_error_message="Auth registry file is not readable",
+            ignore_missing_initial=True,
+            ignore_missing_post=(candidate != path),
+            require_private_mode=True,
+            unsafe_mode_error_message=(
+                "Auth registry file permissions must not grant group or other access"
+            ),
+        )
 
 
 def _vacuum_auth_registry() -> None:

@@ -148,17 +148,31 @@ _SAFE_DIRECTORY_LIST_ERRORS: frozenset[str] = frozenset(
         "The backup directory permissions could not be secured.",
     }
 )
-def _fchmod_private_fd(descriptor: int, *, label: str = "backup temporary file") -> None:
+def _fchmod_private_fd(
+    descriptor: int,
+    *,
+    label: str = "backup temporary file",
+    require_private_mode: bool = False,
+) -> None:
     fchmod_private_fd(
         descriptor,
         label=label,
         logger=LOGGER,
         error_cls=BackupError,
         invalid_file_message="The backup file path is invalid.",
+        require_private_mode=require_private_mode,
+        unsafe_mode_error_message=(
+            "The backup file permissions must not grant group or other access."
+        ),
     )
 
 
-def _chmod_private_file(target: Path, *, require_write: bool = False) -> None:
+def _chmod_private_file(
+    target: Path,
+    *,
+    require_write: bool = False,
+    require_private_mode: bool = False,
+) -> None:
     chmod_private_file(
         target,
         label=f"backup file {target.name}",
@@ -168,6 +182,10 @@ def _chmod_private_file(target: Path, *, require_write: bool = False) -> None:
         stat_error_message="The backup file could not be verified.",
         symlink_error_message="The backup file path cannot be a symlink.",
         access_error_message="The backup file permissions do not allow required access.",
+        require_private_mode=require_private_mode,
+        unsafe_mode_error_message=(
+            "The backup file permissions must not grant group or other access."
+        ),
     )
 
 
@@ -3284,9 +3302,15 @@ def _write_atomic_profile_key_file(key_path: Path, key_bytes: bytes) -> None:
     descriptor, tmp_name = tempfile.mkstemp(
         prefix=".bookward-key-journal-restore-", suffix=".tmp", dir=key_path.parent
     )
-    os.fchmod(descriptor, 0o600)
     tmp_path = Path(tmp_name)
+    descriptor_open = True
     try:
+        _fchmod_private_fd(
+            descriptor,
+            label="profile key temporary file",
+            require_private_mode=True,
+        )
+        descriptor_open = False
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(key_bytes)
             handle.flush()
@@ -3294,8 +3318,14 @@ def _write_atomic_profile_key_file(key_path: Path, key_bytes: bytes) -> None:
         if key_path.is_symlink():
             raise OSError("Secret key file cannot be a symlink")
         os.replace(tmp_path, key_path)
-        os.chmod(key_path, 0o600)
+        _chmod_private_file(
+            key_path,
+            require_write=False,
+            require_private_mode=True,
+        )
     except Exception:
+        if descriptor_open:
+            os.close(descriptor)
         tmp_path.unlink(missing_ok=True)
         raise
 
@@ -3395,7 +3425,7 @@ def clear_interrupted_restore_journal() -> bool:
                                         _write_atomic_profile_key_file(
                                             key_path, journal_key_bytes
                                         )
-                    except (sqlite3.Error, OSError) as exc:
+                    except (sqlite3.Error, OSError, BackupError) as exc:
                         raise BackupError(
                             "Could not safely update profile recovery state. The restore journal was retained."
                         ) from exc

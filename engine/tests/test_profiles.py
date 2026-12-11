@@ -1,6 +1,7 @@
 from pathlib import Path
 import asyncio
 from datetime import timedelta
+import errno
 import hashlib
 import logging
 import sqlite3
@@ -7281,3 +7282,184 @@ def test_api_token_expiration_presets_custom_bounds_zero_pbkdf2_eviction_and_rev
                 "SELECT revoked_at FROM api_tokens WHERE id=?", (default_tok["id"],)
             ).fetchone()
         assert stored_revoked is not None and stored_revoked["revoked_at"] is not None
+
+
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_restrict_auth_files_tolerates_host_mount_chmod_and_deduplicates(
+    tmp_path: Path, monkeypatch, caplog, err_code: int
+):
+    from afterword_engine import file_permissions
+
+    file_permissions.clear_chmod_warning_cache()
+    try:
+        auth_db = tmp_path / "afterword.db.auth.sqlite3"
+        wal_file = Path(f"{auth_db}-wal")
+        auth_db.write_bytes(b"auth-db")
+        wal_file.write_bytes(b"auth-wal")
+        auth_db.chmod(0o600)
+        wal_file.chmod(0o600)
+
+        real_chmod = Path.chmod
+        fail_chmod = True
+
+        def fake_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if self in (auth_db, wal_file) and fail_chmod:
+                raise OSError(err_code, "chmod blocked on mount")
+            return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "chmod", fake_chmod)
+        caplog.set_level(logging.WARNING, logger=profiles.LOGGER.name)
+
+        profiles._restrict_auth_files(auth_db)
+        profiles._restrict_auth_files(auth_db)
+        auth_warnings = [
+            rec
+            for rec in caplog.records
+            if "Could not restrict permissions on existing auth registry file"
+            in rec.getMessage()
+        ]
+        assert len(auth_warnings) == 2
+
+        # Successful chmod clears warning state so a subsequent failure warns again.
+        fail_chmod = False
+        profiles._restrict_auth_files(auth_db)
+        fail_chmod = True
+        profiles._restrict_auth_files(auth_db)
+        auth_warnings_after = [
+            rec
+            for rec in caplog.records
+            if "Could not restrict permissions on existing auth registry file"
+            in rec.getMessage()
+        ]
+        assert len(auth_warnings_after) == 4
+    finally:
+        file_permissions.clear_chmod_warning_cache()
+
+
+@pytest.mark.parametrize("unsafe_mode", [0o640, 0o644, 0o604, 0o660])
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_restrict_auth_files_rejects_unsafe_mode_when_chmod_denied(
+    tmp_path: Path, monkeypatch, unsafe_mode: int, err_code: int
+):
+    from afterword_engine import file_permissions
+
+    file_permissions.clear_chmod_warning_cache()
+    try:
+        auth_db = tmp_path / "unsafe.auth.sqlite3"
+        wal_file = Path(f"{auth_db}-wal")
+        auth_db.write_bytes(b"auth-db")
+        wal_file.write_bytes(b"auth-wal")
+
+        real_chmod = Path.chmod
+
+        def deny_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if self in (auth_db, wal_file):
+                raise OSError(err_code, "chmod blocked on mount")
+            return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        # Primary auth DB with group/other access must fail closed.
+        real_chmod(auth_db, unsafe_mode)
+        real_chmod(wal_file, 0o600)
+        monkeypatch.setattr(Path, "chmod", deny_chmod)
+        with pytest.raises(PermissionError, match="group or other access"):
+            profiles._restrict_auth_files(auth_db)
+
+        # Sidecar (-wal) with group/other access must also fail closed.
+        real_chmod(auth_db, 0o600)
+        real_chmod(wal_file, unsafe_mode)
+        with pytest.raises(PermissionError, match="group or other access"):
+            profiles._restrict_auth_files(auth_db)
+    finally:
+        file_permissions.clear_chmod_warning_cache()
+
+
+def test_restrict_auth_files_rejects_symlinks_non_regular_and_unreadable(
+    tmp_path: Path, monkeypatch
+):
+    import os
+    from afterword_engine import file_permissions
+
+    file_permissions.clear_chmod_warning_cache()
+    try:
+        real_target = tmp_path / "real.sqlite3"
+        real_target.write_bytes(b"auth")
+        symlink_auth = tmp_path / "symlink.auth.sqlite3"
+        symlink_auth.symlink_to(real_target)
+        with pytest.raises(PermissionError, match="cannot be a symlink"):
+            profiles._restrict_auth_files(symlink_auth)
+
+        dir_auth = tmp_path / "dir.auth.sqlite3"
+        dir_auth.mkdir()
+        with pytest.raises(PermissionError, match="must be a regular file"):
+            profiles._restrict_auth_files(dir_auth)
+
+        fifo_auth = tmp_path / "fifo.auth.sqlite3"
+        os.mkfifo(fifo_auth)
+        with pytest.raises(PermissionError, match="must be a regular file"):
+            profiles._restrict_auth_files(fifo_auth)
+
+        # Unreadable regular file must still fail even when chmod returns EPERM and mode is private.
+        unreadable = tmp_path / "unreadable.auth.sqlite3"
+        unreadable.write_bytes(b"auth")
+        unreadable.chmod(0o600)
+        real_chmod = Path.chmod
+
+        def fail_eperm(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if self == unreadable:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "chmod", fail_eperm)
+        monkeypatch.setattr(
+            os, "access", lambda path, mode: False if Path(path) == unreadable else True
+        )
+        with pytest.raises(PermissionError, match="not readable"):
+            profiles._restrict_auth_files(unreadable)
+    finally:
+        file_permissions.clear_chmod_warning_cache()
+
+
+def test_restrict_auth_files_skips_vanishing_sidecar_but_raises_on_vanishing_primary(
+    tmp_path: Path, monkeypatch
+):
+    from afterword_engine import file_permissions
+
+    file_permissions.clear_chmod_warning_cache()
+    try:
+        auth_db = tmp_path / "vanish.auth.sqlite3"
+        wal_path = Path(f"{auth_db}-wal")
+        journal_path = Path(f"{auth_db}-journal")
+        auth_db.write_bytes(b"auth")
+        wal_path.write_bytes(b"wal")
+        journal_path.write_bytes(b"journal")
+
+        real_chmod = Path.chmod
+
+        def vanish_sidecars_on_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if self in (wal_path, journal_path):
+                self.unlink()
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "chmod", vanish_sidecars_on_chmod)
+        profiles._restrict_auth_files(auth_db)
+        assert not wal_path.exists()
+        assert not journal_path.exists()
+
+        def vanish_primary_on_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if self == auth_db:
+                auth_db.unlink()
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "chmod", vanish_primary_on_chmod)
+        with pytest.raises(FileNotFoundError):
+            profiles._restrict_auth_files(auth_db)
+    finally:
+        file_permissions.clear_chmod_warning_cache()

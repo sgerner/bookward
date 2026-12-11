@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import json
 import logging
 import sqlite3
@@ -5933,3 +5934,291 @@ def test_unreadable_backup_directory_under_recovery_hold_sets_sanitized_last_err
     recovered_body = recovered_resp.json()
     assert recovered_body["last_error"] is None
     assert [item["id"] for item in recovered_body["backups"]] == [snap["id"]]
+
+
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_restore_auth_backup_tolerates_host_mount_chmod_errors(
+    tmp_path: Path, monkeypatch, err_code: int
+):
+    import os
+    from afterword_engine import file_permissions
+
+    file_permissions.clear_chmod_warning_cache()
+    try:
+        monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+        monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+        monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+        profiles.initialize_auth()
+        profiles.create_first_admin("owner", f"cred-{uuid.uuid4().hex}")
+        snapshot = backups.create_auth_backup()
+        later = profiles.create_account("later-user", f"cred-{uuid.uuid4().hex}")
+
+        real_chmod = Path.chmod
+
+        def fake_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if self.parent == tmp_path or tmp_path in self.parents:
+                raise OSError(err_code, "chmod blocked on host mount")
+            return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        def fake_fchmod(fd: int, mode: int):
+            raise OSError(err_code, "fchmod blocked on host mount")
+
+        monkeypatch.setattr(Path, "chmod", fake_chmod)
+        monkeypatch.setattr(os, "fchmod", fake_fchmod)
+
+        restored = backups.restore_auth_backup(snapshot["id"])
+        assert restored["restored"] is True
+        assert profiles.account_by_id(later["id"]) is None
+    finally:
+        file_permissions.clear_chmod_warning_cache()
+
+
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_write_atomic_profile_key_file_tolerates_host_mount_chmod_and_deduplicates(
+    tmp_path: Path, monkeypatch, caplog, err_code: int
+):
+    import os
+    from afterword_engine import file_permissions
+
+    file_permissions.clear_chmod_warning_cache()
+    try:
+        key_path = tmp_path / "secret.key"
+        key_bytes = Fernet.generate_key()
+
+        real_fchmod = os.fchmod
+        real_chmod = Path.chmod
+
+        def fake_fchmod(fd: int, mode: int):
+            raise OSError(err_code, "fchmod blocked on host mount")
+
+        def fake_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if self == key_path:
+                raise OSError(err_code, "chmod blocked on host mount")
+            return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(os, "fchmod", fake_fchmod)
+        monkeypatch.setattr(Path, "chmod", fake_chmod)
+        caplog.set_level(logging.WARNING, logger=backups.LOGGER.name)
+
+        backups._write_atomic_profile_key_file(key_path, key_bytes)
+        assert key_path.read_bytes() == key_bytes
+        assert stat.S_IMODE(key_path.stat().st_mode) & (stat.S_IRWXG | stat.S_IRWXO) == 0
+        # Both fchmod(tmp) and chmod(key_path) hit the exact same inode -> only 1 warning.
+        key_warnings = [
+            rec
+            for rec in caplog.records
+            if "Could not restrict permissions on" in rec.getMessage()
+        ]
+        assert len(key_warnings) == 1
+        monkeypatch.setattr(os, "fchmod", real_fchmod)
+    finally:
+        file_permissions.clear_chmod_warning_cache()
+
+
+@pytest.mark.parametrize("unsafe_mode", [0o640, 0o644, 0o604])
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_write_atomic_profile_key_file_rejects_unsafe_mode_when_chmod_denied(
+    tmp_path: Path, monkeypatch, unsafe_mode: int, err_code: int
+):
+    import os
+    from afterword_engine import file_permissions
+
+    file_permissions.clear_chmod_warning_cache()
+    try:
+        key_bytes = Fernet.generate_key()
+        real_fchmod = os.fchmod
+        real_chmod = Path.chmod
+
+        # 1. Temp file on a restricted mount with broader mode fails closed before writing/replacing.
+        key_path_fd = tmp_path / "unsafe-fd.key"
+
+        def broaden_and_deny_fchmod(fd: int, mode: int):
+            real_fchmod(fd, unsafe_mode)
+            raise OSError(err_code, "fchmod blocked on restricted mount")
+
+        monkeypatch.setattr(os, "fchmod", broaden_and_deny_fchmod)
+        with pytest.raises(backups.BackupError, match="group or other access"):
+            backups._write_atomic_profile_key_file(key_path_fd, key_bytes)
+        assert not key_path_fd.exists()
+        assert not list(tmp_path.glob(".bookward-key-journal-restore-*.tmp"))
+        monkeypatch.setattr(os, "fchmod", real_fchmod)
+
+        # 2. Resulting key file after replace with broader mode fails closed when chmod is denied.
+        key_path_post = tmp_path / "unsafe-post.key"
+
+        def broaden_and_deny_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if self == key_path_post:
+                real_chmod(self, unsafe_mode, follow_symlinks=follow_symlinks)
+                raise OSError(err_code, "chmod blocked on restricted mount")
+            return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "chmod", broaden_and_deny_chmod)
+        with pytest.raises(backups.BackupError, match="group or other access"):
+            backups._write_atomic_profile_key_file(key_path_post, key_bytes)
+    finally:
+        file_permissions.clear_chmod_warning_cache()
+
+
+def test_write_atomic_profile_key_file_rejects_symlinks_and_unreadable_file(
+    tmp_path: Path, monkeypatch
+):
+    import os
+    from afterword_engine import file_permissions
+
+    file_permissions.clear_chmod_warning_cache()
+    try:
+        real_file = tmp_path / "real.key"
+        real_file.write_bytes(Fernet.generate_key())
+        symlink_key = tmp_path / "symlink.key"
+        symlink_key.symlink_to(real_file)
+        with pytest.raises(OSError, match="cannot be a symlink"):
+            backups._write_atomic_profile_key_file(symlink_key, Fernet.generate_key())
+
+        # Symlink created between mkstemp and os.replace is also rejected.
+        race_key = tmp_path / "race.key"
+        real_fdopen = os.fdopen
+
+        def inject_symlink_fdopen(fd, *args, **kwargs):
+            race_key.symlink_to(real_file)
+            return real_fdopen(fd, *args, **kwargs)
+
+        monkeypatch.setattr(os, "fdopen", inject_symlink_fdopen)
+        with pytest.raises(OSError, match="cannot be a symlink"):
+            backups._write_atomic_profile_key_file(race_key, Fernet.generate_key())
+        monkeypatch.setattr(os, "fdopen", real_fdopen)
+
+        # Unreadable destination after tolerated chmod error raises BackupError.
+        unreadable_key = tmp_path / "unreadable.key"
+        real_chmod = Path.chmod
+
+        def fail_eperm(self: Path, mode: int, *, follow_symlinks: bool = True):
+            if self == unreadable_key:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "chmod", fail_eperm)
+        monkeypatch.setattr(
+            os, "access", lambda path, mode: False if Path(path) == unreadable_key else True
+        )
+        with pytest.raises(backups.BackupError, match="do not allow required access"):
+            backups._write_atomic_profile_key_file(unreadable_key, Fernet.generate_key())
+    finally:
+        file_permissions.clear_chmod_warning_cache()
+
+
+def test_clear_interrupted_restore_journal_tolerates_chmod_and_retains_journal_on_backup_error(
+    database, monkeypatch
+):
+    import os
+    from afterword_engine import file_permissions
+
+    file_permissions.clear_chmod_warning_cache()
+    try:
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO settings(key,value,secret) VALUES('embedding_api_key',?,1) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,secret=1",
+                (seal("journal-key-secret"),),
+            )
+        key_path = installation_key_path()
+        original_key = key_path.read_bytes()
+        backups._write_restore_journal(
+            Path("missing-safety.db"), Path("selected.db")
+        )
+        assert backups.has_restore_journal()
+
+        # Remove live key so clear_interrupted_restore_journal restores it from the journal.
+        key_path.unlink()
+
+        # 1. If _chmod_private_file raises BackupError, the restore journal MUST be retained.
+        def fail_chmod_backup_error(
+            target: Path,
+            *,
+            require_write: bool = False,
+            require_private_mode: bool = False,
+        ):
+            raise backups.BackupError("The backup file permissions do not allow required access.")
+
+        monkeypatch.setattr(backups, "_chmod_private_file", fail_chmod_backup_error)
+        with pytest.raises(backups.BackupError, match="restore journal was retained"):
+            backups.clear_interrupted_restore_journal()
+        assert backups.has_restore_journal()
+
+        # 2. If _fchmod_private_fd raises BackupError, the restore journal MUST also be retained.
+        monkeypatch.undo()
+        monkeypatch.setattr(settings, "db", str(database / "afterword.db"))
+        monkeypatch.setattr(settings, "backup_dir", "")
+        key_path.unlink(missing_ok=True)
+
+        real_fchmod_helper = backups._fchmod_private_fd
+
+        def fail_fchmod_backup_error(
+            descriptor: int,
+            *,
+            label: str = "backup temporary file",
+            require_private_mode: bool = False,
+        ):
+            if label == "profile key temporary file":
+                raise backups.BackupError("The backup file path is invalid.")
+            return real_fchmod_helper(
+                descriptor, label=label, require_private_mode=require_private_mode
+            )
+
+        monkeypatch.setattr(backups, "_fchmod_private_fd", fail_fchmod_backup_error)
+        with pytest.raises(backups.BackupError, match="restore journal was retained"):
+            backups.clear_interrupted_restore_journal()
+        assert backups.has_restore_journal()
+
+        # 3. If the recovery key temp file has an unsafe mode and fchmod is denied, fail closed and retain journal.
+        monkeypatch.undo()
+        monkeypatch.setattr(settings, "db", str(database / "afterword.db"))
+        monkeypatch.setattr(settings, "backup_dir", "")
+        key_path.unlink(missing_ok=True)
+        real_fchmod = os.fchmod
+
+        def broaden_and_deny_fchmod(fd: int, mode: int):
+            real_fchmod(fd, 0o644)
+            raise OSError(errno.EPERM, "Operation not permitted")
+
+        monkeypatch.setattr(os, "fchmod", broaden_and_deny_fchmod)
+        with pytest.raises(backups.BackupError, match="restore journal was retained"):
+            backups.clear_interrupted_restore_journal()
+        assert backups.has_restore_journal()
+        assert not key_path.exists()
+
+        # 4. Under tolerated EPERM on fchmod/chmod for an already-private key file, recovery succeeds and clears the journal.
+        monkeypatch.undo()
+        monkeypatch.setattr(settings, "db", str(database / "afterword.db"))
+        monkeypatch.setattr(settings, "backup_dir", "")
+        key_path.unlink(missing_ok=True)
+        real_chmod = Path.chmod
+
+        monkeypatch.setattr(
+            os,
+            "fchmod",
+            lambda fd, mode: (_ for _ in ()).throw(OSError(errno.EPERM, "Operation not permitted")),
+        )
+        monkeypatch.setattr(
+            Path,
+            "chmod",
+            lambda self, mode, *, follow_symlinks=True: (
+                (_ for _ in ()).throw(OSError(errno.EPERM, "Operation not permitted"))
+                if self == key_path
+                else real_chmod(self, mode, follow_symlinks=follow_symlinks)
+            ),
+        )
+
+        assert backups.clear_interrupted_restore_journal() is True
+        assert not backups.has_restore_journal()
+        assert key_path.read_bytes() == original_key
+    finally:
+        file_permissions.clear_chmod_warning_cache()
