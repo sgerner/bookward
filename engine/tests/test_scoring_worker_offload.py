@@ -27,7 +27,6 @@ from afterword_engine import (
 )
 from afterword_engine.config import settings
 from afterword_engine.database import (
-    JobClaimError,
     RestoreEpochError,
     bind_request_restore_epoch,
     connect,

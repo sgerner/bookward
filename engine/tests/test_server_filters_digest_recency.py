@@ -944,7 +944,6 @@ def test_digest_review_mints_personalized_run_and_replays_evidence(database):
     from afterword_engine.database import connect, rows
     from afterword_engine.decision_evidence import (
         load_decision_evidence,
-        verify_decision_evidence_replay,
     )
     from afterword_engine.main import tracked_recommendations
 
@@ -1213,6 +1212,89 @@ def test_overview_decision_archive_summarizes_visible_rows_beyond_the_page(datab
         ]
 
 
+def test_overview_decision_archive_preloads_enabled_cover_urls_without_per_row_connections(
+    database, monkeypatch
+):
+    from afterword_engine import database as db_module, main as main_module
+
+    def _seed_decisions(start_idx: int, end_idx: int) -> None:
+        with transaction() as con:
+            for idx in range(start_idx, end_idx + 1):
+                candidate_id = _seed_candidate(
+                    con,
+                    title=f"Cover Archive {idx:02d}",
+                    author=f"Cover Author {idx:02d}",
+                    score=float(100 - idx),
+                    genres=[f"Cover Genre {idx:02d}"],
+                    status="rejected",
+                )
+                if idx % 2 == 0:
+                    con.execute(
+                        "UPDATE candidates SET cover_url='' WHERE id=?",
+                        (candidate_id,),
+                    )
+                con.execute(
+                    "INSERT INTO feedback(candidate_id,action) VALUES(?,'reject')",
+                    (candidate_id,),
+                )
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM read_metadata")
+
+    orig_connect = db_module.connect
+
+    def _measure_overview_and_verify(client: TestClient, expected_count: int) -> dict[str, int]:
+        rec_response = client.get(
+            "/api/recommendations",
+            params={"status": "decisions", "limit": 24},
+        )
+        assert rec_response.status_code == 200
+        expected_decisions = [
+            (item["id"], item["cover_url"]) for item in rec_response.json()
+        ]
+        assert len(expected_decisions) == expected_count
+
+        connect_counts: dict[str, int] = {}
+        for mode, params in (
+            ("decisions", {"view": "decisions", "decision_limit": 24}),
+            ("full", {"decision_limit": 24}),
+        ):
+            count = 0
+
+            def _counting_connect():
+                nonlocal count
+                count += 1
+                return orig_connect()
+
+            monkeypatch.setattr(db_module, "connect", _counting_connect)
+            monkeypatch.setattr(main_module, "connect", _counting_connect)
+            try:
+                response = client.get("/api/overview", params=params)
+            finally:
+                monkeypatch.setattr(db_module, "connect", orig_connect)
+                monkeypatch.setattr(main_module, "connect", orig_connect)
+
+            assert response.status_code == 200
+            decisions = response.json()["decisions"]
+            assert [(item["id"], item["cover_url"]) for item in decisions] == expected_decisions
+            assert all("_enabled_cover_urls" not in item for item in decisions)
+            connect_counts[mode] = count
+        return connect_counts
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        _seed_decisions(1, 10)
+        counts_at_10 = _measure_overview_and_verify(client, 10)
+
+        _seed_decisions(11, 24)
+        counts_at_24 = _measure_overview_and_verify(client, 24)
+
+    assert counts_at_10["decisions"] == counts_at_24["decisions"]
+    assert counts_at_10["full"] == counts_at_24["full"]
+
+
 def test_digest_review_preserves_delivery_order_without_variety_notes_and_isolates_discover_seed(
     database, monkeypatch
 ):
@@ -1220,7 +1302,6 @@ def test_digest_review_preserves_delivery_order_without_variety_notes_and_isolat
     from afterword_engine.database import connect, rows
     from afterword_engine.decision_evidence import (
         load_decision_evidence,
-        verify_decision_evidence_replay,
     )
 
     monkeypatch.setattr(settings, "exploration_enabled", True)

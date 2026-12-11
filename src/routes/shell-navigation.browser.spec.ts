@@ -429,6 +429,254 @@ describe("shell navigation, reactive $app/state, root layout mounting, chunk ret
     expect((await session.getAxSummary(pastOptionSelector)).pressed).toBe("true");
   });
 
+  it("preserves login next and forced password transitions while enforcing signed-in cross-tab profile isolation", async () => {
+    const locationSpyPlugin: Plugin = {
+      name: "bookward-layout-location-spy",
+      enforce: "post",
+      transform(code, id) {
+        if (!id.endsWith("src/routes/+layout.svelte")) return null;
+        const rewritten = code
+          .replace(/window\.location\.replace\(/g, "window.__navSpy.replace(")
+          .replace(/window\.location\.reload\(/g, "window.__navSpy.reload(");
+        return rewritten === code ? null : { code: rewritten, map: null };
+      },
+    };
+
+    const profileBundle = await compileSvelteClientBundle({
+      entryFile: "src/routes/__virtual_profile_transitions_entry.svelte.ts",
+      plugins: [locationSpyPlugin],
+      files: {
+        "src/routes/__virtual_profile_probe_child.svelte": `
+          <script lang="ts">
+            let { data }: { data?: { user?: { profile_id?: string } | null } } = $props();
+          </script>
+          <div data-profile-probe>{data?.user?.profile_id ?? "unauthenticated"}</div>
+        `,
+        "src/routes/__virtual_profile_transitions_entry.svelte.ts": `
+          import { flushSync, mount } from "svelte";
+          import RootLayoutHost from "virtual:root-layout-host.svelte";
+          import ProfileProbeChild from "./__virtual_profile_probe_child.svelte";
+
+          type NavCall = { kind: "replace"; url: string } | { kind: "reload" };
+          type BroadcastPayload = { type?: string; profile_id?: string };
+
+          const navCalls: NavCall[] = [];
+          const receivedBroadcasts: BroadcastPayload[] = [];
+          const peerChannel = new BroadcastChannel("bookward-profile");
+          peerChannel.addEventListener("message", (event: MessageEvent<BroadcastPayload>) => {
+            receivedBroadcasts.push(event.data);
+          });
+
+          localStorage.setItem("bookward-active-profile", "profile-stale");
+          window.history.replaceState({}, "", "http://bookward.test/login?next=%2F%3Fview%3Dsaved");
+
+          const liveProps = $state<{
+            data: { user: { profile_id: string; must_change_password?: boolean } | null };
+          }>({
+            data: { user: null },
+          });
+
+          Object.assign(window, {
+            __navSpy: {
+              replace(url: string) {
+                navCalls.push({ kind: "replace", url });
+              },
+              reload() {
+                navCalls.push({ kind: "reload" });
+              },
+            },
+            __navCalls: navCalls,
+            __receivedBroadcasts: receivedBroadcasts,
+            __resetSpies() {
+              navCalls.length = 0;
+              receivedBroadcasts.length = 0;
+            },
+            __setRouteAndUser(
+              pathWithSearch: string,
+              user: { profile_id: string; must_change_password?: boolean } | null,
+            ) {
+              window.history.replaceState({}, "", "http://bookward.test" + pathWithSearch);
+              liveProps.data = { user };
+              flushSync();
+            },
+            __postPeerMessage(payload: BroadcastPayload) {
+              peerChannel.postMessage(payload);
+            },
+          });
+
+          mount(RootLayoutHost, {
+            target: document.getElementById("app")!,
+            props: {
+              component: ProfileProbeChild,
+              get componentProps() {
+                return { data: liveProps.data };
+              },
+              layoutData: {
+                theme: "cerberus",
+                themeColor: "#1e293b",
+                themeCss: "",
+              },
+            },
+          });
+          flushSync();
+        `,
+      },
+    });
+
+    const profileSession = await CdpBrowserSession.launch({ width: 1024, height: 768 });
+    try {
+      await profileSession.loadBundle(profileBundle);
+
+      // 1. Stale localStorage is cleared on unauthenticated /login?next=... and SPA login to /?view=saved preserves the target
+      const staleLoginResult = await profileSession.evaluate<{
+        clearedOnMount: string | null;
+        navCallsAfterMount: Array<{ kind: string; url?: string }>;
+        pathAfterLogin: string;
+        storedAfterLogin: string | null;
+        navCallsAfterLogin: Array<{ kind: string; url?: string }>;
+        broadcastsAfterLogin: Array<{ type?: string; profile_id?: string }>;
+      }>(`(async () => {
+        const clearedOnMount = localStorage.getItem("bookward-active-profile");
+        const navCallsAfterMount = [...window.__navCalls];
+        window.__resetSpies();
+        window.__setRouteAndUser("/?view=saved", { profile_id: "profile-alice", must_change_password: false });
+        await new Promise((r) => setTimeout(r, 40));
+        return {
+          clearedOnMount,
+          navCallsAfterMount,
+          pathAfterLogin: window.location.pathname + window.location.search,
+          storedAfterLogin: localStorage.getItem("bookward-active-profile"),
+          navCallsAfterLogin: [...window.__navCalls],
+          broadcastsAfterLogin: [...window.__receivedBroadcasts],
+        };
+      })()`);
+
+      expect(staleLoginResult).toEqual({
+        clearedOnMount: null,
+        navCallsAfterMount: [],
+        pathAfterLogin: "/?view=saved",
+        storedAfterLogin: "profile-alice",
+        navCallsAfterLogin: [],
+        broadcastsAfterLogin: [{ type: "profile", profile_id: "profile-alice" }],
+      });
+
+      // 2. Forced password change login preserves /account?force_password_change=1&next=%2Fadmin
+      const forcedPasswordResult = await profileSession.evaluate<{
+        clearedOnLogout: string | null;
+        pathAfterForcedLogin: string;
+        storedAfterForcedLogin: string | null;
+        navCallsAfterForcedLogin: Array<{ kind: string; url?: string }>;
+        broadcastsAfterForcedLogin: Array<{ type?: string; profile_id?: string }>;
+      }>(`(async () => {
+        window.__resetSpies();
+        window.__setRouteAndUser("/login?next=%2Fadmin", null);
+        const clearedOnLogout = localStorage.getItem("bookward-active-profile");
+        window.__resetSpies();
+        window.__setRouteAndUser("/account?force_password_change=1&next=%2Fadmin", {
+          profile_id: "profile-bob",
+          must_change_password: true,
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        return {
+          clearedOnLogout,
+          pathAfterForcedLogin: window.location.pathname + window.location.search,
+          storedAfterForcedLogin: localStorage.getItem("bookward-active-profile"),
+          navCallsAfterForcedLogin: [...window.__navCalls],
+          broadcastsAfterForcedLogin: [...window.__receivedBroadcasts],
+        };
+      })()`);
+
+      expect(forcedPasswordResult).toEqual({
+        clearedOnLogout: null,
+        pathAfterForcedLogin: "/account?force_password_change=1&next=%2Fadmin",
+        storedAfterForcedLogin: "profile-bob",
+        navCallsAfterForcedLogin: [],
+        broadcastsAfterForcedLogin: [{ type: "profile", profile_id: "profile-bob" }],
+      });
+
+      // 3. Unauthenticated /login?next=... ignores logout & malformed profile broadcasts, and reloads on valid profile broadcast
+      const unauthBroadcastResult = await profileSession.evaluate<{
+        navCallsAfterLogoutAndMalformed: Array<{ kind: string; url?: string }>;
+        pathStillPreserved: string;
+        navCallsAfterValidProfile: Array<{ kind: string; url?: string }>;
+      }>(`(async () => {
+        window.__setRouteAndUser("/login?next=%2F%3Fview%3Dsaved", null);
+        window.__resetSpies();
+        window.__postPeerMessage({ type: "logout" });
+        window.__postPeerMessage({ type: "profile" });
+        window.__postPeerMessage({ type: "profile", profile_id: "" });
+        await new Promise((r) => setTimeout(r, 900));
+        const navCallsAfterLogoutAndMalformed = [...window.__navCalls];
+        const pathStillPreserved = window.location.pathname + window.location.search;
+        window.__postPeerMessage({ type: "profile", profile_id: "profile-carol" });
+        await new Promise((r) => setTimeout(r, 40));
+        return {
+          navCallsAfterLogoutAndMalformed,
+          pathStillPreserved,
+          navCallsAfterValidProfile: [...window.__navCalls],
+        };
+      })()`);
+
+      expect(unauthBroadcastResult).toEqual({
+        navCallsAfterLogoutAndMalformed: [],
+        pathStillPreserved: "/login?next=%2F%3Fview%3Dsaved",
+        navCallsAfterValidProfile: [{ kind: "reload" }],
+      });
+
+      // 4. Signed-in tabs still replace('/') on same-tab switch, stale localStorage mismatch, and cross-tab profile broadcast, and replace('/login') on logout broadcast
+      const signedInResult = await profileSession.evaluate<{
+        sameTabSwitchCalls: Array<{ kind: string; url?: string }>;
+        staleStorageMismatchCalls: Array<{ kind: string; url?: string }>;
+        crossTabProfileCalls: Array<{ kind: string; url?: string }>;
+        crossTabLogoutCalls: Array<{ kind: string; url?: string }>;
+      }>(`(async () => {
+        window.__setRouteAndUser("/", { profile_id: "profile-alice", must_change_password: false });
+        window.__resetSpies();
+
+        // Same-tab cross-account switch while signed in
+        window.__setRouteAndUser("/?view=saved", { profile_id: "profile-bob", must_change_password: false });
+        const sameTabSwitchCalls = [...window.__navCalls];
+
+        // Reset cleanly to profile-alice, then simulate another tab overwriting localStorage
+        window.__setRouteAndUser("/login", null);
+        window.__setRouteAndUser("/", { profile_id: "profile-alice", must_change_password: false });
+        window.__resetSpies();
+        localStorage.setItem("bookward-active-profile", "profile-other");
+        window.__setRouteAndUser("/?view=saved", { profile_id: "profile-alice", must_change_password: false });
+        const staleStorageMismatchCalls = [...window.__navCalls];
+
+        // Cross-tab profile broadcast for a different account while signed in
+        localStorage.setItem("bookward-active-profile", "profile-alice");
+        window.__resetSpies();
+        window.__postPeerMessage({ type: "profile", profile_id: "profile-carol" });
+        await new Promise((r) => setTimeout(r, 40));
+        const crossTabProfileCalls = [...window.__navCalls];
+
+        // Cross-tab logout broadcast while signed in
+        window.__resetSpies();
+        window.__postPeerMessage({ type: "logout" });
+        await new Promise((r) => setTimeout(r, 900));
+        const crossTabLogoutCalls = [...window.__navCalls];
+
+        return {
+          sameTabSwitchCalls,
+          staleStorageMismatchCalls,
+          crossTabProfileCalls,
+          crossTabLogoutCalls,
+        };
+      })()`);
+
+      expect(signedInResult).toEqual({
+        sameTabSwitchCalls: [{ kind: "replace", url: "/" }],
+        staleStorageMismatchCalls: [{ kind: "replace", url: "/" }],
+        crossTabProfileCalls: [{ kind: "replace", url: "/" }],
+        crossTabLogoutCalls: [{ kind: "replace", url: "/login" }],
+      });
+    } finally {
+      await profileSession.close();
+    }
+  });
+
   it("supports forceReducedMotion: false in CdpBrowserSession without forcing prefers-reduced-motion", async () => {
     const motionBundle = await compileSvelteClientBundle({
       entryFile: "src/lib/__virtual_motion_probe.ts",
