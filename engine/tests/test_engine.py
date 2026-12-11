@@ -10631,4 +10631,3 @@ def test_toggle_association_source_enqueues_score_job_and_promotes_candidates(da
         disable_data = disable_resp.json()
         assert disable_data["enabled"] == 0
         assert disable_data["job_id"] is None
-

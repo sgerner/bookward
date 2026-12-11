@@ -503,4 +503,3 @@ def test_run_association_provider_persist_false_never_writes_sources_on_failure(
     assert row("SELECT * FROM sources WHERE url='association://google_books_ephemeral'") is None
     failed = row("SELECT status,error FROM association_runs WHERE provider='google_books_ephemeral'")
     assert failed == {"status": "failed", "error": "quota exceeded"}
-
