@@ -11738,17 +11738,20 @@ def _librarr_pending_window_modifier() -> str:
 
 
 def _recover_orphaned_librarr_imports() -> int:
+    expired_pending = "status=? AND datetime(updated_at) <= datetime('now', ?)"
+    pending_args = ("pending", _librarr_pending_window_modifier())
+    with connect() as con:
+        if not con.execute(
+            f"SELECT 1 FROM librarr_imports WHERE {expired_pending} LIMIT 1",
+            pending_args,
+        ).fetchone():
+            return 0
     with transaction() as con:
         cursor = con.execute(
             "UPDATE librarr_imports "
             "SET status=?, error=?, updated_at=CURRENT_TIMESTAMP "
-            "WHERE status=? AND datetime(updated_at) <= datetime('now', ?)",
-            (
-                "failed",
-                "Librarr wishlist import expired before engine startup",
-                "pending",
-                _librarr_pending_window_modifier(),
-            ),
+            f"WHERE {expired_pending}",
+            ("failed", "Librarr wishlist import expired before engine startup", *pending_args),
         )
         return int(cursor.rowcount or 0)
 
