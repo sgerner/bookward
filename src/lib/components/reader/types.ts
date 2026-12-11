@@ -260,4 +260,7 @@ export type OptimisticFactory = (
 export type SetPendingFn = (
   key: string,
   optimistic?: OptimisticFactory,
+  options?: {
+    fallbackSnapshots?: ReadonlyMap<number, PageBook>;
+  },
 ) => SubmitFunction;
