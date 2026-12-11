@@ -1153,6 +1153,64 @@ describe('reader-form-actions enhancers and reload policy', () => {
 			})
 		).toBe(false);
 
+		// 3e. csv-import / csv-import-preview use separate pending keys, mutually block, and preview does not reload or reset
+		const csvReload = vi.fn().mockResolvedValue(undefined);
+		const csvPreviewUpdate = vi.fn().mockResolvedValue(undefined);
+		const csvOnSuccess = vi.fn();
+		const csvSubmit = createPendingActionSubmit({
+			key: 'csv-import',
+			isPending,
+			setPending,
+			reloadWorkspace: csvReload,
+			onSuccess: csvOnSuccess,
+			announceError: () => {}
+		});
+		const inFlightCsvPreview = csvSubmit({
+			action: new URL('http://bookward.test/?/previewCsv'),
+			formData: new FormData(),
+			submitter: null
+		} as never);
+		expect(pendingKeys.has('csv-import-preview')).toBe(true);
+		expect(pendingKeys.has('csv-import')).toBe(false);
+		const cancelConcurrentCsvImport = vi.fn();
+		expect(
+			csvSubmit({
+				action: new URL('http://bookward.test/?/importCsv'),
+				formData: new FormData(),
+				submitter: null,
+				cancel: cancelConcurrentCsvImport
+			} as never)
+		).toBeUndefined();
+		expect(cancelConcurrentCsvImport).toHaveBeenCalledTimes(1);
+		await (inFlightCsvPreview as (arg: unknown) => Promise<void>)({
+			update: csvPreviewUpdate,
+			result: {
+				type: 'success',
+				status: 200,
+				data: { message: 'Detected Goodreads · 412 books ready.' }
+			}
+		});
+		expect(pendingKeys.has('csv-import-preview')).toBe(false);
+		expect(csvReload).not.toHaveBeenCalled();
+		expect(csvPreviewUpdate).toHaveBeenCalledWith({
+			reset: false,
+			navigate: false,
+			invalidateAll: false
+		});
+		expect(csvOnSuccess).toHaveBeenCalledWith(
+			expect.objectContaining({
+				key: 'csv-import-preview',
+				reloadedWorkspace: false
+			})
+		);
+		expect(shouldResetPendingForm('csv-import-preview')).toBe(false);
+		expect(
+			shouldReloadPendingAction({
+				key: 'csv-import-preview',
+				formData: new FormData()
+			})
+		).toBe(false);
+
 		// 4. createSourceEditSubmit: blocks aria-disabled="true" or isPending duplicate submits and recovers after error
 		const ariaDisabledSubmitter = {
 			getAttribute: (name: string) => (name === 'aria-disabled' ? 'true' : null)
