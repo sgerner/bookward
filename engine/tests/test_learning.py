@@ -26,7 +26,6 @@ from afterword_engine.interaction_personalization import (
 )
 from afterword_engine.main import (
     app,
-    overview_payload,
     recommendation_list,
     tracked_recommendations,
     tracked_recommendations_page,
@@ -4166,8 +4165,6 @@ def test_latest_preceding_impression_uses_composite_expression_index_and_bounds_
     from contextlib import contextmanager
     import afterword_engine.learning as learning_mod
     from afterword_engine.database import (
-        IMPRESSION_EFFECTIVE_US_SQL,
-        IMPRESSION_PRESENTED_US_SQL,
         connect,
     )
 
@@ -5634,7 +5631,6 @@ def verify_decision_evidence_replay_clean(target_run_id: str) -> bool:
     return bool(report["matches_archived"])
 
 def test_consecutive_actions_on_one_book_lifo_undo_reconciles_all_consumers(database):
-    from afterword_engine.decision_evidence import verify_decision_evidence_replay
     from afterword_engine.digest import digest_preview
     from afterword_engine.evaluation import load_rows
     from afterword_engine.impression_fatigue import load_unacted_visible_impression_counts
@@ -6392,7 +6388,7 @@ def test_successive_decisions_enforce_lifo_undo_order_bulk_sorting_and_profile_i
         assert all(r["candidate_id"] != cand_chain or r["label"] is None for r in load_rows(database))
 
         # Bulk-undo with oldest-first caller order across two multi-step books unwinds LIFO per book.
-        ba1 = client.post(
+        client.post(
             f"/api/recommendations/{cand_bulk_a}/feedback",
             json={"action": "save", "run_id": run_id},
         ).json()["decision_id"]

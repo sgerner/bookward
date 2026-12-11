@@ -15,6 +15,7 @@
     READ_DATE_INPUT_VALIDATION_MESSAGE,
     READ_DATE_UPDATE_VALIDATION_MESSAGE,
   } from "#lib/reading-history-dates.js";
+  import { MAX_READ_REVIEW_LENGTH } from "#lib/reading-history-reviews.js";
   import ToggleButtonGroup from "#lib/components/ToggleButtonGroup.svelte";
   import type {
     ActionResponseData,
@@ -134,6 +135,7 @@
   let markReadRating = $state<number | null>(0);
   let markReadHistorical = $state(untrack(() => Boolean(initialHistorical)));
   let markReadDate = $state("");
+  let markReadReview = $state("");
   let markReadDateInput = $state<HTMLInputElement | null>(null);
   let modalBody = $state<HTMLDivElement | null>(null);
   let previousBookId: number | null = untrack(() => book?.id ?? null);
@@ -150,6 +152,7 @@
   const readAtError = $derived(
     fieldErrors.read_at ?? (hasDateError ? error : ""),
   );
+  const reviewError = $derived(fieldErrors.review ?? "");
 
   function clearMarkReadDate() {
     if (pending) return;
@@ -184,6 +187,7 @@
       markReadRating = 0;
       markReadHistorical = nextHistorical;
       markReadDate = "";
+      markReadReview = "";
       fieldErrors = {};
     }
   });
@@ -234,7 +238,7 @@
     <form
       method="POST"
       action="?/markRead"
-      aria-describedby={!readAtError && error ? "mark-read-error" : undefined}
+      aria-describedby={!readAtError && !reviewError && error ? "mark-read-error" : undefined}
       use:enhance={submitMarkRead(book.id)}
       class="min-w-0 [@media(min-height:28rem)]:flex [@media(min-height:28rem)]:min-h-0 [@media(min-height:28rem)]:flex-1 [@media(min-height:28rem)]:flex-col"
     >
@@ -338,7 +342,7 @@
 
         <MarkReadErrorAlert
           id="mark-read-error"
-          message={readAtError ? "" : error}
+          message={readAtError || reviewError ? "" : error}
           transitionDuration={motionDuration(180)}
         />
 
@@ -354,6 +358,39 @@
             busy={pending || undefined}
           />
         </div>
+
+        <FormField
+          id="mark-read-review"
+          label="Personal review"
+          labelMeta="Optional"
+          class="mt-4 grid gap-2"
+          labelClass="text-sm font-semibold text-surface-950-50"
+          hint="Saved privately in your local reading history."
+          hintClass="text-xs text-surface-600-400"
+          error={reviewError}
+          errorRole="alert"
+        >
+          {#snippet children(field)}
+            <textarea
+              {...field}
+              name="review"
+              rows="3"
+              maxlength={MAX_READ_REVIEW_LENGTH}
+              placeholder="Add your thoughts on this book…"
+              readonly={pending}
+              aria-busy={pending || undefined}
+              oninput={() => {
+                if (fieldErrors.review) {
+                  const nextErrors = { ...fieldErrors };
+                  delete nextErrors.review;
+                  fieldErrors = nextErrors;
+                }
+              }}
+              bind:value={markReadReview}
+              class="textarea w-full resize-y rounded-xl px-3 py-2 text-sm leading-6 preset-tonal-surface"
+            ></textarea>
+          {/snippet}
+        </FormField>
       </div>
 
       <div class="flex shrink-0 flex-col-reverse gap-2 border-t border-surface-200-800/70 bg-surface-950/5 p-4 sm:flex-row sm:justify-end sm:px-6 sm:py-3.5">
@@ -377,7 +414,8 @@
 {/if}
 
 <style>
-  #mark-read-date[aria-invalid="true"] {
+  #mark-read-date[aria-invalid="true"],
+  #mark-read-review[aria-invalid="true"] {
     --tw-ring-color: var(--color-error-500);
     border-color: var(--color-error-500);
   }

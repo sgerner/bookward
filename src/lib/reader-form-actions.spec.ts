@@ -2322,4 +2322,160 @@ describe('Consolidated optimistic submit lifecycle parity', () => {
 			'commit'
 		]);
 	});
+
+	it('recovers focus via triage fallbacks in createSourceEditSubmit when a filtered edit unmounts the row, and preserves summary or manual focus otherwise', async () => {
+		const body = { tagName: 'BODY' };
+		const elements = new Map<string, ReturnType<typeof makeEl>>();
+		const doc = {
+			body,
+			activeElement: null as unknown,
+			querySelector: vi.fn((selector: string) => elements.get(selector) ?? null)
+		};
+		function makeEl(options: { tagName?: string; isConnected?: boolean; tabIndex?: number } = {}) {
+			const el = {
+				tagName: options.tagName ?? 'BUTTON',
+				isConnected: options.isConnected ?? true,
+				disabled: false,
+				tabIndex: options.tabIndex ?? 0,
+				getAttribute: () => null,
+				hasAttribute: (name: string) => name === 'tabindex' && (options.tabIndex ?? 0) < 0,
+				focus: vi.fn(() => {
+					doc.activeElement = el;
+				})
+			};
+			return el;
+		}
+
+		// 1. Detached row (e.g. URL/name edit clears Needs attention or misses search) -> focuses remaining switch, then [data-clear-source-filters]
+		const detachedSubmitter = makeEl({ isConnected: true });
+		const detachedSummary = makeEl({ tagName: 'SUMMARY', isConnected: true });
+		const details = {
+			tagName: 'DETAILS',
+			open: true,
+			querySelector: (sel: string) => (sel === 'summary' ? detachedSummary : null)
+		};
+		const formEl = {
+			ownerDocument: doc,
+			contains: (node: unknown) => node === detachedSubmitter,
+			closest: (sel: string) => (sel === 'details' ? details : null),
+			querySelector: (sel: string) =>
+				sel.includes('button[type="submit"]') ? detachedSubmitter : null
+		} as unknown as HTMLFormElement;
+
+		const remainingSwitch = makeEl({ isConnected: true });
+		const clearFiltersBtn = makeEl({ isConnected: true });
+		const searchInput = makeEl({ tagName: 'INPUT', isConnected: true });
+		elements.set('#sources-active-panel button[role="switch"]:not(:disabled)', remainingSwitch);
+		elements.set('[data-clear-source-filters]', clearFiltersBtn);
+		elements.set('#sources-search-input', searchInput);
+
+		const submit = createSourceEditSubmit({
+			sourceId: 42,
+			setPending: vi.fn(),
+			saveDraft: vi.fn(),
+			clearDraft: vi.fn(),
+			setOpen: (_id, open) => {
+				details.open = open;
+			},
+			announceError: vi.fn(),
+			onSuccess: vi.fn()
+		});
+
+		doc.activeElement = detachedSubmitter;
+		const runDetachedToSwitch = submit({
+			formData: new FormData(),
+			formElement: formEl,
+			submitter: detachedSubmitter as unknown as HTMLElement
+		} as never);
+		// Row unmounts on update
+		detachedSubmitter.isConnected = false;
+		detachedSummary.isConnected = false;
+		doc.activeElement = body;
+
+		await (runDetachedToSwitch as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { message: 'Source updated.' } }
+		});
+		expect(remainingSwitch.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(remainingSwitch);
+
+		// 2. Detached row with zero remaining switches -> focuses [data-clear-source-filters]
+		elements.delete('#sources-active-panel button[role="switch"]:not(:disabled)');
+		const detachedSubmitter2 = makeEl({ isConnected: true });
+		const detachedSummary2 = makeEl({ tagName: 'SUMMARY', isConnected: true });
+		const details2 = {
+			tagName: 'DETAILS',
+			open: true,
+			querySelector: (sel: string) => (sel === 'summary' ? detachedSummary2 : null)
+		};
+		const formEl2 = {
+			ownerDocument: doc,
+			contains: (node: unknown) => node === detachedSubmitter2,
+			closest: (sel: string) => (sel === 'details' ? details2 : null),
+			querySelector: (sel: string) =>
+				sel.includes('button[type="submit"]') ? detachedSubmitter2 : null
+		} as unknown as HTMLFormElement;
+
+		doc.activeElement = detachedSubmitter2;
+		const runDetachedToClear = submit({
+			formData: new FormData(),
+			formElement: formEl2,
+			submitter: detachedSubmitter2 as unknown as HTMLElement
+		} as never);
+		detachedSubmitter2.isConnected = false;
+		detachedSummary2.isConnected = false;
+		doc.activeElement = body;
+
+		await (runDetachedToClear as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { message: 'Source updated.' } }
+		});
+		expect(clearFiltersBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(clearFiltersBtn);
+
+		// 3. Connected row -> closes <details> and keeps summary focus ahead of triage fallbacks
+		const connectedSubmitter = makeEl({ isConnected: true });
+		const connectedSummary = makeEl({ tagName: 'SUMMARY', isConnected: true });
+		const connectedDetails = {
+			tagName: 'DETAILS',
+			open: true,
+			querySelector: (sel: string) => (sel === 'summary' ? connectedSummary : null)
+		};
+		Object.assign(connectedSubmitter, { parentElement: connectedDetails });
+		Object.assign(connectedSummary, { parentElement: connectedDetails });
+		const connectedForm = {
+			ownerDocument: doc,
+			contains: (node: unknown) => node === connectedSubmitter,
+			closest: (sel: string) => (sel === 'details' ? connectedDetails : null),
+			querySelector: (sel: string) =>
+				sel.includes('button[type="submit"]') ? connectedSubmitter : null
+		} as unknown as HTMLFormElement;
+
+		const connectedSubmit = createSourceEditSubmit({
+			sourceId: 42,
+			setPending: vi.fn(),
+			saveDraft: vi.fn(),
+			clearDraft: vi.fn(),
+			setOpen: (_id, open) => {
+				connectedDetails.open = open;
+			},
+			announceError: vi.fn(),
+			onSuccess: vi.fn()
+		});
+		doc.activeElement = connectedSubmitter;
+		const runConnected = connectedSubmit({
+			formData: new FormData(),
+			formElement: connectedForm,
+			submitter: connectedSubmitter as unknown as HTMLElement
+		} as never);
+		clearFiltersBtn.focus.mockClear();
+		doc.activeElement = body;
+		await (runConnected as (arg: unknown) => Promise<void>)({
+			update: vi.fn().mockResolvedValue(undefined),
+			result: { type: 'success', status: 200, data: { message: 'Source updated.' } }
+		});
+		expect(connectedSummary.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(clearFiltersBtn.focus).not.toHaveBeenCalled();
+		expect(doc.activeElement).toBe(connectedSummary);
+	});
 });

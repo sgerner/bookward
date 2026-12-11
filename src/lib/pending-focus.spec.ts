@@ -465,6 +465,105 @@ describe('pending-focus unit utilities (reusing modal-focus primitives)', () => 
 		});
 		expect(doc.activeElement).toBe(modalResultAdd);
 	});
+
+	it('recovers focus via SOURCE_TRIAGE_FALLBACK_SELECTORS for toggle-source-* and toggle-default when a filtered row unmounts', () => {
+		const doc = setupMockDoc();
+		const unmountedSwitch = new MockHTMLElement({ isConnected: false });
+		const remainingSwitch = new MockHTMLElement({ attrs: { role: 'switch' } });
+		const clearFiltersBtn = new MockHTMLElement({ attrs: { 'data-clear-source-filters': '' } });
+		const searchInput = new MockHTMLElement({ tagName: 'INPUT' });
+		const activeChip = new MockHTMLElement({ attrs: { 'aria-pressed': 'true' } });
+		const activeTab = new MockHTMLElement({ attrs: { role: 'tab', 'aria-selected': 'true' } });
+		const heading = new MockHTMLElement({ tagName: 'H1', attrs: { tabindex: '-1' } });
+
+		doc.elements.set('#sources-active-panel button[role="switch"]:not(:disabled)', remainingSwitch);
+		doc.elements.set('[data-clear-source-filters]', clearFiltersBtn);
+		doc.elements.set('#sources-search-input', searchInput);
+		doc.elements.set('[aria-label="Filter sources by status"] button[aria-pressed="true"]', activeChip);
+		doc.elements.set('[role="tab"][aria-selected="true"]', activeTab);
+		doc.elements.set('#sources-view-heading', heading);
+
+		// 1. toggle-source-* with another visible switch -> focuses remaining switch
+		doc.activeElement = doc.body;
+		reconcilePendingFocusAfterUpdate({
+			doc,
+			submitter: unmountedSwitch as unknown as Element,
+			hadFocus: true,
+			fallback: resolvePendingActionFallback('toggle-source-17')
+		});
+		expect(remainingSwitch.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(remainingSwitch);
+
+		// 2. toggle-default when zero sources remain under active filter -> focuses [data-clear-source-filters]
+		doc.elements.delete('#sources-active-panel button[role="switch"]:not(:disabled)');
+		doc.activeElement = doc.body;
+		reconcilePendingFocusAfterUpdate({
+			doc,
+			submitter: unmountedSwitch as unknown as Element,
+			hadFocus: true,
+			fallback: resolvePendingActionFallback('toggle-default')
+		});
+		expect(clearFiltersBtn.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(clearFiltersBtn);
+
+		// 3. No clear button -> falls back to #sources-search-input -> active chip -> active tab -> #sources-view-heading
+		doc.elements.delete('[data-clear-source-filters]');
+		doc.activeElement = doc.body;
+		reconcilePendingFocusAfterUpdate({
+			doc,
+			submitter: unmountedSwitch as unknown as Element,
+			hadFocus: true,
+			fallback: resolvePendingActionFallback('toggle-source-18')
+		});
+		expect(searchInput.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(searchInput);
+
+		doc.elements.delete('#sources-search-input');
+		doc.activeElement = doc.body;
+		reconcilePendingFocusAfterUpdate({
+			doc,
+			submitter: unmountedSwitch as unknown as Element,
+			hadFocus: true,
+			fallback: resolvePendingActionFallback('toggle-default')
+		});
+		expect(activeChip.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(activeChip);
+
+		doc.elements.delete('[aria-label="Filter sources by status"] button[aria-pressed="true"]');
+		doc.activeElement = doc.body;
+		reconcilePendingFocusAfterUpdate({
+			doc,
+			submitter: unmountedSwitch as unknown as Element,
+			hadFocus: true,
+			fallback: resolvePendingActionFallback('toggle-source-19')
+		});
+		expect(activeTab.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(activeTab);
+
+		doc.elements.delete('[role="tab"][aria-selected="true"]');
+		doc.activeElement = doc.body;
+		reconcilePendingFocusAfterUpdate({
+			doc,
+			submitter: unmountedSwitch as unknown as Element,
+			hadFocus: true,
+			fallback: resolvePendingActionFallback('toggle-default')
+		});
+		expect(heading.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(heading);
+
+		// 4. Manual focus shift before response finishes is preserved
+		const manualTarget = new MockHTMLElement();
+		doc.activeElement = manualTarget;
+		heading.focus.mockClear();
+		reconcilePendingFocusAfterUpdate({
+			doc,
+			submitter: unmountedSwitch as unknown as Element,
+			hadFocus: true,
+			fallback: resolvePendingActionFallback('toggle-source-20')
+		});
+		expect(heading.focus).not.toHaveBeenCalled();
+		expect(doc.activeElement).toBe(manualTarget);
+	});
 });
 
 describe('Pending focus, repeated keyboard activation, and failure recovery across shared dialogs and Reading History in real Chromium DOM', () => {

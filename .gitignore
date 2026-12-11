@@ -12,9 +12,12 @@ data/profiles/
 **/__pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
 *.egg-info/
 engine/.venv/
+scripts/reflow-audit/.venv/
 engine/.pytest_cache/
+engine/.ruff_cache/
 engine/**/__pycache__/
 engine/*.egg-info/
 
