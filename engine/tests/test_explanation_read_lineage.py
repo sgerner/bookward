@@ -20,14 +20,12 @@ from afterword_engine.database import (
     transaction,
 )
 from afterword_engine.decision_evidence import (
-    archive_served_exposures,
     build_decision_evidence,
     load_decision_evidence,
-    persist_run_evidence,
     purge_recommendation_evidence,
 )
 from afterword_engine.embeddings import vector_blob
-from afterword_engine.evidence_archive import pack_zlib_payload, read_zlib_json_mapping
+from afterword_engine.evidence_archive import pack_zlib_payload
 from afterword_engine.learning import create_recommendation_run
 from afterword_engine.main import _scrub_deleted_read_explanations_in_connection, app
 from afterword_engine.ranking import (

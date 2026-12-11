@@ -24,10 +24,9 @@ from afterword_engine.database import (
 from afterword_engine.decision_evidence import build_decision_evidence
 from afterword_engine.embeddings import get_embedder, resolve_embedding_target
 from afterword_engine.interaction_personalization import load_cached_candidate_vectors
-from afterword_engine.main import EngineSettings, app, overview_payload, safe_settings, tracked_recommendations
+from afterword_engine.main import EngineSettings, app, overview_payload, safe_settings
 from afterword_engine.scoring import cached_vectors, rebuild_all_embeddings, score_all
 from afterword_engine.scoring_evidence import (
-    SCORING_BATCH_SCHEMA_VERSION,
     build_scoring_batch_evidence,
     load_scoring_batch,
     persist_scoring_batch,
@@ -1995,7 +1994,7 @@ def test_module_separation_job_claim_cancellation_fencing_and_405_vector_ownersh
     from afterword_engine import backups as backups_module
     from afterword_engine import jobs as jobs_module
     from afterword_engine import profiles
-    from afterword_engine import rebuild_scheduling, scoring_batch_lineage
+    from afterword_engine import scoring_batch_lineage
     from afterword_engine.jobs import bind_job_claim, worker_loop
 
     profiles.initialize_auth()
@@ -2053,7 +2052,6 @@ def test_module_separation_job_claim_cancellation_fencing_and_405_vector_ownersh
     # 3) Verify #405 vector ownership: rebuild_all_embeddings preserves other models' caches and cleans orphans only for its own target;
     #    _prune_stale_embeddings refuses to delete other caches when active target vectors are absent.
     model_local = _DeterministicModelEmbedder("local", "hashing-768", [0.7, 0.2, 0.1])
-    model_other = _DeterministicModelEmbedder("fastembed", "BAAI/bge-small-en-v1.5", [0.2, 0.8, 0.1])
     monkeypatch.setattr("afterword_engine.scoring.get_embedder", lambda *_a, **_kw: model_local)
 
     with transaction() as con:
@@ -2784,7 +2782,6 @@ def test_lease_loss_during_rebuild_fences_vector_replacement_score_publication_a
 ):
     import threading
     import afterword_engine.scoring as scoring_module
-    from afterword_engine import jobs as jobs_module
     from afterword_engine import profiles
     from afterword_engine.jobs import active_job_claim, worker_loop
 

@@ -54,7 +54,6 @@ from .security import (
     PublicTarget,
     parse_allowed_hosts,
     resolve_pinned_target,
-    resolve_public_target_address,
     resolve_public_target_addresses,
     safe_error_message,
     sanitize_pinned_error_message,
