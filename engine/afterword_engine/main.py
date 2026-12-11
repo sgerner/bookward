@@ -102,7 +102,6 @@ from .embeddings import (
     embedding_target_fence_from_settings,
     embedding_target_fence_scope,
     get_embedder,
-    looks_like_local_embedding_host,
     normalize_embedding_url,
     resolve_embedding_target,
     sanitize_embedding_error,
@@ -146,6 +145,7 @@ from .http_bounds import (
     stream_json_async,
 )
 from .security import (
+    looks_like_local_host,
     parse_allowed_hosts,
     resolve_service_target_async,
     safe_error_message,
@@ -4006,7 +4006,7 @@ def _validate_embedding_service_url(url: str) -> str:
             host
             and host != "metadata.google.internal"
             and host not in allowed
-            and looks_like_local_embedding_host(host)
+            and looks_like_local_host(host)
             and "AFTERWORD_EMBEDDING_ALLOWED_HOSTS" not in msg
         ):
             raise ValueError(
