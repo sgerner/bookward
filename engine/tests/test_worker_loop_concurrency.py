@@ -213,6 +213,7 @@ def test_worker_loop_enforces_global_cap_and_round_robin_fairness(
 
     async def run() -> None:
         stop = asyncio.Event()
+        two_concurrent = asyncio.Event()
         active_total = 0
         peak_total = 0
         start_order: list[str] = []
@@ -226,7 +227,11 @@ def test_worker_loop_enforces_global_cap_and_round_robin_fairness(
             active_total += 1
             peak_total = max(peak_total, active_total)
             start_order.append(pid)
-            await asyncio.sleep(0.06)
+            if active_total >= 2:
+                two_concurrent.set()
+            if not two_concurrent.is_set():
+                await asyncio.wait_for(two_concurrent.wait(), timeout=5.0)
+            await asyncio.sleep(0.02)
             active_total -= 1
             completed += 1
             if completed >= total_jobs:
