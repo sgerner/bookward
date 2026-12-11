@@ -874,7 +874,7 @@ def test_clear_all_evidence_removes_scoring_batches_and_run_history(database):
             discovery_slate_metadata={},
             request_context={},
         )
-    run_id = create_recommendation_run([served], decision_evidence=evidence)
+    create_recommendation_run([served], decision_evidence=evidence)
     with transaction() as con:
         result = purge_recommendation_evidence(con, clear_all_evidence=True)
         assert result["runs_removed"] == 1

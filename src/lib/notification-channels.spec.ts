@@ -197,8 +197,8 @@ describe('split notification channels', () => {
 			decisions: [{ id: 8, decision_id: 22 }],
 			id: 8,
 			undo_id: 22,
-			message: '2 books added to your shortlist.',
-			undo_label: 'shortlisting 2 books'
+			message: '1 book added to your shortlist.',
+			undo_label: 'shortlisting this book'
 		});
 
 		channels.clearUndoKey('undo-22');
@@ -665,6 +665,73 @@ describe('split notification channels', () => {
 
 		nav.goHome();
 		expect(channels.getState().undoBanner).toBeNull();
+
+		channels.destroy();
+	});
+
+	it('rewrites bulk shortlist message and undo_label as items are narrowed by book or decision ID', () => {
+		const channels = createNotificationChannels();
+
+		channels.applyForm({
+			message: '3 books added to your shortlist.',
+			undo_decisions: [
+				{ id: 10, decision_id: 101 },
+				{ id: 11, decision_id: 102 },
+				{ id: 12, decision_id: 103 }
+			],
+			undo_label: 'shortlisting 3 books'
+		});
+
+		// Narrowing from 3 -> 2 via clearUndoDecision updates both message and undo_label.
+		channels.clearUndoDecision(101);
+		expect(channels.getState().undoBanner).toEqual({
+			key: 'undo-102-103',
+			decisions: [
+				{ id: 11, decision_id: 102 },
+				{ id: 12, decision_id: 103 }
+			],
+			id: undefined,
+			undo_id: undefined,
+			message: '2 books added to your shortlist.',
+			undo_label: 'shortlisting 2 books'
+		});
+
+		// Narrowing from 2 -> 1 via a newer action on book 11 updates copy to singular form.
+		channels.applyForm({
+			message: 'Returned to Discover.',
+			id: 11,
+			undo_id: 104,
+			undo_label: 'restoring this book'
+		});
+		const narrowedBulk = channels.getState().undoBanners.find((b) => b.key === 'undo-103');
+		expect(narrowedBulk).toEqual({
+			key: 'undo-103',
+			decisions: [{ id: 12, decision_id: 103 }],
+			id: 12,
+			undo_id: 103,
+			message: '1 book added to your shortlist.',
+			undo_label: 'shortlisting this book'
+		});
+
+		// Non-bulk custom copy is left untouched when narrowed.
+		channels.dismissUndo();
+		channels.applyForm({
+			message: 'Custom batch action applied.',
+			undo_decisions: [
+				{ id: 20, decision_id: 201 },
+				{ id: 21, decision_id: 202 }
+			],
+			undo_label: 'custom batch label'
+		});
+		channels.clearUndoDecision(201);
+		expect(channels.getState().undoBanner).toEqual({
+			key: 'undo-202',
+			decisions: [{ id: 21, decision_id: 202 }],
+			id: 21,
+			undo_id: 202,
+			message: 'Custom batch action applied.',
+			undo_label: 'custom batch label'
+		});
 
 		channels.destroy();
 	});

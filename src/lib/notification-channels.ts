@@ -52,6 +52,40 @@ function normalizeProfileId(profileId: string | null | undefined): string | unde
 	return trimmed ? trimmed : undefined;
 }
 
+const BULK_SHORTLIST_MESSAGE_PATTERN = /^\d+ books? added to your shortlist\.$/;
+const BULK_SHORTLIST_UNDO_LABEL_PATTERN = /^shortlisting \d+ books?$/;
+
+function formatNarrowedBulkBannerCopy(
+	banner: UndoBanner,
+	remainingCount: number
+): Pick<UndoBanner, 'message' | 'undo_label'> {
+	const message = BULK_SHORTLIST_MESSAGE_PATTERN.test(banner.message)
+		? `${remainingCount} book${remainingCount === 1 ? '' : 's'} added to your shortlist.`
+		: banner.message;
+	const undo_label =
+		banner.undo_label !== undefined && BULK_SHORTLIST_UNDO_LABEL_PATTERN.test(banner.undo_label)
+			? remainingCount === 1
+				? 'shortlisting this book'
+				: `shortlisting ${remainingCount} books`
+			: banner.undo_label;
+	return { message, undo_label };
+}
+
+function buildNarrowedBanner(banner: UndoBanner, remaining: UndoDecisionItem[]): UndoBanner | null {
+	if (!remaining.length) return null;
+	const single = remaining.length === 1 ? remaining[0] : undefined;
+	const copy = formatNarrowedBulkBannerCopy(banner, remaining.length);
+	return {
+		...banner,
+		key: `undo-${remaining.map((item) => item.decision_id).join('-')}`,
+		decisions: remaining,
+		id: single?.id,
+		undo_id: single?.decision_id,
+		message: copy.message,
+		undo_label: copy.undo_label
+	};
+}
+
 function narrowBannerExcludingBooks(
 	banner: UndoBanner,
 	excludedBookIds: ReadonlySet<number>
@@ -59,32 +93,20 @@ function narrowBannerExcludingBooks(
 	if (!banner.decisions.some((item) => excludedBookIds.has(item.id))) {
 		return banner;
 	}
-	const remaining = banner.decisions.filter((item) => !excludedBookIds.has(item.id));
-	if (!remaining.length) return null;
-	const single = remaining.length === 1 ? remaining[0] : undefined;
-	return {
-		...banner,
-		key: `undo-${remaining.map((item) => item.decision_id).join('-')}`,
-		decisions: remaining,
-		id: single?.id,
-		undo_id: single?.decision_id
-	};
+	return buildNarrowedBanner(
+		banner,
+		banner.decisions.filter((item) => !excludedBookIds.has(item.id))
+	);
 }
 
 function narrowBannerExcludingDecision(banner: UndoBanner, decisionId: number): UndoBanner | null {
 	if (!banner.decisions.some((item) => item.decision_id === decisionId)) {
 		return banner;
 	}
-	const remaining = banner.decisions.filter((item) => item.decision_id !== decisionId);
-	if (!remaining.length) return null;
-	const single = remaining.length === 1 ? remaining[0] : undefined;
-	return {
-		...banner,
-		key: `undo-${remaining.map((item) => item.decision_id).join('-')}`,
-		decisions: remaining,
-		id: single?.id,
-		undo_id: single?.decision_id
-	};
+	return buildNarrowedBanner(
+		banner,
+		banner.decisions.filter((item) => item.decision_id !== decisionId)
+	);
 }
 
 export function createNotificationChannels(

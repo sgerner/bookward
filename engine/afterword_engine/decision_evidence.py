@@ -29,7 +29,6 @@ from .embeddings import content_hash
 from .evidence_archive import (
     EvidenceLimitError as _EvidenceLimitError,
     MAX_FIELD_BYTES,
-    MAX_JSON_DEPTH,
     MAX_VECTOR_DIMENSIONS,
     RawJsonState as _RawJsonState,
     SUPPORTED_ARCHIVE_SCHEMA_VERSIONS as SUPPORTED_EVIDENCE_SCHEMA_VERSIONS,

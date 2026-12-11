@@ -354,7 +354,7 @@ def test_evaluation_and_reading_history_exclude_flagged_raw_isbn(database, flag)
             "isbn": DUNE_ISBN13,
         }
     ]
-    assert evaluation._match_candidates_by_read_id(reads, enriched) == {}
+    assert identity.match_candidates_by_read_id(reads, enriched) == {}
 
     # GET /api/reading-history endpoint
     with transaction() as con:
@@ -468,3 +468,53 @@ def test_evidence_archives_preserve_flags_json_and_accept_legacy_snapshots():
     )
     assert "flags_json" not in legacy_scoring_row
     assert identity.raw_isbn_disqualified(legacy_scoring_row) is False
+
+
+def test_match_candidates_by_read_id_skips_invalid_ids_and_preserves_candidate_order():
+    reads = [
+        {"title": "Dune", "author": "Frank Herbert", "isbn": DUNE_ISBN13},
+        {"id": None, "title": "Dune", "author": "Frank Herbert", "isbn": DUNE_ISBN13},
+        {"id": "not-an-int", "title": "Dune", "author": "Frank Herbert", "isbn": DUNE_ISBN13},
+        {"id": "7", "title": "Dune", "author": "Frank Herbert", "isbn": DUNE_ISBN13},
+    ]
+    candidates = [
+        {
+            "id": 101,
+            "title": "Dune",
+            "author": "Unknown Author",
+            "isbn13": "",
+            "isbn10": "",
+            "source_url": "",
+        },
+        {
+            "id": 102,
+            "title": "Unrelated Book",
+            "author": "Someone Else",
+            "isbn13": "",
+            "isbn10": "",
+            "source_url": "",
+        },
+        {
+            "id": 103,
+            "title": "Dune",
+            "author": "Frank Herbert",
+            "isbn13": DUNE_ISBN13,
+            "isbn10": "",
+            "source_url": "",
+        },
+        {
+            "id": 104,
+            "title": "Dune: Deluxe Edition",
+            "author": "Frank Herbert",
+            "isbn13": "",
+            "isbn10": "",
+            "source_url": "",
+        },
+    ]
+
+    matches = identity.match_candidates_by_read_id(reads, candidates)
+    assert list(matches.keys()) == [7]
+    assert [cand["id"] for cand in matches[7]] == [101, 103, 104]
+
+    assert identity.match_candidates_by_read_id([], candidates) == {}
+    assert identity.match_candidates_by_read_id(reads, []) == {}
