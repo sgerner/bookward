@@ -4,7 +4,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
-import ipaddress
 import json
 import os
 import re
@@ -185,23 +184,6 @@ def canonical_embedding_endpoint_key(
     return (scheme, hostname, resolved_port, base_path)
 
 
-def canonical_embedding_url(url: str, backend: str = "") -> str:
-    key = canonical_embedding_endpoint_key(url, backend)
-    if key is None:
-        return ""
-    scheme, hostname, port, base_path = key
-    try:
-        is_ipv6 = ipaddress.ip_address(hostname).version == 6
-    except ValueError:
-        is_ipv6 = False
-    authority_host = f"[{hostname}]" if is_ipv6 else hostname
-    default_port = 443 if scheme == "https" else 80
-    authority = (
-        authority_host if port == default_port else f"{authority_host}:{port}"
-    )
-    return urlunsplit((scheme, authority, base_path, "", ""))
-
-
 def _extract_error_detail_from_bytes(
     err_raw: bytes,
     *,
@@ -256,88 +238,6 @@ def _format_embedding_http_status_error(
                 detail = ""
         return f"HTTP {status_code}: {detail}" if detail else f"HTTP {status_code}"
     return "Embedding provider returned an unsuccessful response"
-
-
-async def _stream_embedding_json(
-    client: httpx.AsyncClient,
-    method: str,
-    url: httpx.URL,
-    *,
-    headers: dict[str, str],
-    json_body: dict[str, Any] | None = None,
-    extensions: dict[str, Any] | None = None,
-    max_bytes: int,
-    size_error: str,
-    public_request: httpx.Request | None = None,
-    api_key: str = "",
-    pinned_address: str = "",
-    logical_host: str = "",
-) -> Any:
-    request_kwargs: dict[str, Any] = {"headers": headers}
-    if json_body is not None:
-        request_kwargs["json"] = json_body
-    if extensions is not None:
-        request_kwargs["extensions"] = extensions
-
-    if stream_json_async is not _DEFAULT_STREAM_JSON_ASYNC:
-        extra_kwargs: dict[str, Any] = {}
-        if public_request is not None:
-            extra_kwargs["public_request"] = public_request
-        _response, payload = await stream_json_async(
-            client,
-            method,
-            url,
-            max_bytes=max_bytes,
-            size_error=size_error,
-            **request_kwargs,
-            **extra_kwargs,
-        )
-        return payload
-
-    request = client.build_request(method, url, **request_kwargs)
-    response = await client.send(request, stream=True)
-    try:
-        effective_request = (
-            public_request if public_request is not None else response.request
-        )
-        status_code = int(getattr(response, "status_code", 200))
-        if 300 <= status_code < 400 or getattr(response, "is_redirect", False):
-            raise ValueError("Redirects are not allowed for the embedding endpoint")
-        if status_code >= 400:
-            detail = ""
-            error_cap = min(max_bytes, ERROR_BODY_MAX_BYTES)
-            if error_cap > 0:
-                try:
-                    err_raw = await read_bounded_bytes_async(
-                        response,
-                        max_bytes=error_cap,
-                        allowed_content_types=JSON_CONTENT_TYPES,
-                        allow_missing_content_type=True,
-                    )
-                    detail = _extract_error_detail_from_bytes(
-                        err_raw,
-                        api_key=api_key,
-                        pinned_address=pinned_address,
-                        logical_host=logical_host,
-                    )
-                except Exception:
-                    detail = ""
-            msg = f"HTTP {status_code}: {detail}" if detail else f"HTTP {status_code}"
-            sanitized_response = httpx.Response(status_code, request=effective_request)
-            raise httpx.HTTPStatusError(
-                msg,
-                request=effective_request,
-                response=sanitized_response,
-            )
-        return await read_bounded_json_async(
-            response,
-            max_bytes=max_bytes,
-            allowed_content_types=JSON_CONTENT_TYPES,
-            allow_missing_content_type=True,
-            size_error=size_error,
-        )
-    finally:
-        await response.aclose()
 
 
 async def _consume_embedding_response(

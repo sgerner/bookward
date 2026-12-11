@@ -570,3 +570,116 @@ describe("SourcesView triage counts and list-panel toolbar layout", () => {
   });
 });
 
+describe("SourcesView Check a book history links and catalog match backfill", () => {
+  it("uses filter=read and filter=rejected query params on View in History links", () => {
+    const readRender = renderSourcesView({
+      bookCheck: {
+        candidate_id: 42,
+        candidate_status: "read",
+        title: "Dune",
+        author: "Frank Herbert",
+        description: "Set on Arrakis.",
+        cover_url: "",
+        genres: ["Science Fiction"],
+        score: 88,
+        verdict: "Strong match",
+        explanation: ["Matches your taste."],
+        has_reads: true,
+        library_status: "read",
+        library_rating: 5,
+      },
+    });
+    expect(readRender.body).toContain('href="/?view=decisions&amp;filter=read"');
+    expect(readRender.body).not.toContain("decision=read");
+
+    const rejectedRender = renderSourcesView({
+      bookCheck: {
+        candidate_id: 43,
+        candidate_status: "rejected",
+        title: "Children of Dune",
+        author: "Frank Herbert",
+        description: "Third novel in the Dune series.",
+        cover_url: "",
+        genres: ["Science Fiction"],
+        score: 41,
+        verdict: "Weak match",
+        explanation: ["Less aligned with recent reads."],
+        has_reads: true,
+        library_status: "rejected",
+        library_rating: null,
+      },
+    });
+    expect(rejectedRender.body).toContain('href="/?view=decisions&amp;filter=rejected"');
+    expect(rejectedRender.body).not.toContain("decision=rejected");
+  });
+
+  it("backfills candidate_id onto matching catalog search rows so external status overrides sync", () => {
+    const { body } = render(SourcesView, {
+      props: {
+        data: createReaderData([sampleSource]),
+        sources: [sampleSource],
+        profile: baseProfile,
+        formState: {
+          bookSearch: {
+            query: "Dune Messiah",
+            results: [
+              {
+                title: "Dune Messiah",
+                author: "Frank Herbert",
+                description: "Twelve years after Paul Atreides became Emperor.",
+                cover_url: "",
+                genres: ["Science Fiction"],
+                release_date: "1969-01-01",
+                date_kind: "year",
+                publish_year: 1969,
+                isbn13: "9780593098233",
+                isbn10: "",
+                provider: "openlibrary",
+                provider_id: "/works/OL893416W",
+                library_status: null,
+                library_rating: null,
+                candidate_id: null,
+              },
+            ],
+          },
+          bookCheck: {
+            candidate_id: 909,
+            candidate_status: "checked",
+            title: "Dune Messiah",
+            author: "Frank Herbert",
+            description: "Twelve years after Paul Atreides became Emperor.",
+            cover_url: "",
+            genres: ["Science Fiction"],
+            release_date: "1969-01-01",
+            date_kind: "year",
+            isbn13: "9780593098233",
+            isbn10: "",
+            score: 84,
+            verdict: "Strong match",
+            explanation: ["Continues the political intrigue of Dune."],
+            has_reads: true,
+            library_status: null,
+            library_rating: null,
+          },
+        },
+        activeView: "sources",
+        defaultSourceEnabled: true,
+        activeSourceCount: 1,
+        sourceEnabled: (source) => source.enabled === 1,
+        optimisticDefaultToggle: () => ({ commit: () => {}, rollback: () => {} }),
+        optimisticSourceToggle: () => ({ commit: () => {}, rollback: () => {} }),
+        setPending: () => () => {},
+        withPending: () => {},
+        isPending: () => false,
+        announceActionError: () => {},
+        onSourceEditSuccess: () => {},
+        candidateStatusOverrides: { 909: "saved" },
+        motionDuration: () => 0,
+        motionDelay: () => 0,
+      },
+    });
+
+    const savedBadges = body.match(/data-library-status="saved"/g) ?? [];
+    expect(savedBadges).toHaveLength(2);
+  });
+});

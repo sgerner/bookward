@@ -868,3 +868,123 @@ def test_v4_decision_record_with_hydrated_series_labels_replays_same_order(
         item["id"] for item in replay_decision_evidence(stripped)["pools"]["final"]
     ]
     assert stripped_ids != served_ids
+
+
+def test_v4_paginated_decision_record_replays_same_order_with_bounded_hydration(
+    tmp_path: Path, monkeypatch
+):
+    from afterword_engine.database import connect
+    from afterword_engine.decision_evidence import (
+        load_decision_evidence,
+        replay_decision_evidence,
+    )
+    from afterword_engine.discovery_slate import MAX_DISPLACEMENT
+    from afterword_engine.main import tracked_recommendations_page
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "slate-v4-paginated-replay.db"))
+    monkeypatch.setattr(settings, "exploration_enabled", False)
+    initialize()
+
+    with transaction() as con:
+        source_id = con.execute(
+            "SELECT id FROM sources WHERE is_default=1 LIMIT 1"
+        ).fetchone()[0]
+        con.execute("UPDATE candidates SET status='rejected'")
+        seeded: list[tuple[str, str, float, list[str] | None]] = [
+            # First page (0..7)
+            ("First Series Book 1", "Author A1", 100.0, ["series:Alpha Saga"]),
+            ("First Series Book 2", "Author A2", 99.8, ["series:Alpha Saga"]),
+            ("First Series Book 3", "Author A3", 99.6, ["series:Alpha Saga"]),
+            ("Standalone 1", "Author S1", 99.4, None),
+            ("Standalone 2", "Author S2", 99.2, None),
+            ("Standalone 3", "Author S3", 99.0, None),
+            ("Standalone 4", "Author S4", 98.8, None),
+            ("Standalone 5", "Author S5", 98.6, None),
+            # Second page (8..13) with a series cluster that requires swaps from 14..19
+            ("Second Series Book 1", "Author B1", 98.4, ["series:Beta Saga"]),
+            ("Second Series Book 2", "Author B2", 98.2, ["series:Beta Saga"]),
+            ("Second Series Book 3", "Author B3", 98.0, ["series:Beta Saga"]),
+            ("Standalone 6", "Author S6", 97.8, None),
+            ("Standalone 7", "Author S7", 97.6, None),
+            ("Standalone 8", "Author S8", 97.4, None),
+            # Lookahead displacement window (14..19)
+            ("Lookahead 1", "Author L1", 97.2, None),
+            ("Lookahead 2", "Author L2", 97.0, None),
+            ("Lookahead 3", "Author L3", 96.8, None),
+            ("Lookahead 4", "Author L4", 96.6, None),
+            ("Lookahead 5", "Author L5", 96.4, None),
+            ("Lookahead 6", "Author L6", 96.2, None),
+            # Tail beyond offset + limit + MAX_DISPLACEMENT (20..27)
+            *[
+                (
+                    f"Far Tail Book {idx}",
+                    f"Tail Author {idx}",
+                    round(95.0 - idx * 0.2, 3),
+                    ["series:Far Tail Saga"],
+                )
+                for idx in range(8)
+            ],
+        ]
+        ids: list[int] = []
+        for idx, (title, author, score, series_tags) in enumerate(seeded, start=1):
+            cid = int(
+                con.execute(
+                    "INSERT INTO candidates(title,author,score,status,source_id,normalized_key) "
+                    "VALUES(?,?,?,'recommended',?,?)",
+                    (title, author, score, source_id, f"v4-paged-replay-{idx}"),
+                ).lastrowid
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted',metadata_confidence=1 "
+                "WHERE candidate_id=?",
+                (cid,),
+            )
+            if series_tags:
+                con.execute(
+                    """INSERT INTO metadata_field_provenance(
+                        entity_type,entity_id,field,provider,source_payload
+                    ) VALUES('candidate',?,'genres','openlibrary',?)""",
+                    (cid, json.dumps({"payload": {"series_tags": series_tags}})),
+                )
+            ids.append(cid)
+
+    vectors = {cid: [0.0] * len(ids) for cid in ids}
+    for pos, cid in enumerate(ids):
+        vectors[cid][pos] = 1.0
+    monkeypatch.setattr(
+        "afterword_engine.main.load_cached_candidate_vectors",
+        lambda items, connection=None: vectors,
+    )
+
+    offset = 8
+    limit = 6
+    served, run_id, has_more = tracked_recommendations_page(
+        status="recommended", limit=limit, offset=offset
+    )
+    assert len(served) == limit
+    assert has_more is True
+    served_ids = [item["id"] for item in served]
+
+    # Compare against unbounded full-pool diversification to confirm exact page parity
+    full_served, _ = tracked_recommendations(
+        status="recommended", limit=None, offset=0, track_impressions=False
+    )
+    assert [item["id"] for item in full_served[offset : offset + limit]] == served_ids
+
+    with connect() as con:
+        evidence = load_decision_evidence(con, run_id)
+    assert evidence is not None
+    decision = evidence["decision"]
+    assert decision["policy"]["discovery_slate"]["policy_version"] == "discovery-slate-v4"
+    assert decision["policy"]["discovery_slate"]["slate_size"] == offset + limit
+
+    # Only the bounded hydration window (offset + limit + MAX_DISPLACEMENT) carries series_label
+    base = decision["pools"]["base"]
+    hydrated_ids = [item["id"] for item in base if "series_label" in item]
+    assert hydrated_ids == ids[: offset + limit + MAX_DISPLACEMENT]
+    assert all("series_label" not in item for item in base[offset + limit + MAX_DISPLACEMENT :])
+
+    replay = replay_decision_evidence(evidence)
+    assert replay["verification"]["matches_archived"] is True
+    replayed_ids = [item["id"] for item in replay["pools"]["final"]]
+    assert replayed_ids[offset : offset + limit] == served_ids

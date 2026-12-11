@@ -57,6 +57,11 @@ from .database import (
     rows,
     scheduler_fenced,
     transaction,
+    is_book_author_muted,
+    mute_author,
+    muted_author_keys,
+    muted_authors_list,
+    unmute_author,
     upsert_setting,
     upsert_settings,
     verify_restore_fence,
@@ -173,6 +178,7 @@ from .jobs import (
 )
 from .password_hasher import is_disconnect_signaled
 from .scoring import (
+    DORMANT_CHECK_STATUS,
     MANUAL_CHECK_SOURCE_KIND,
     UnresolvedIsbnError,
     annotate_catalog_matches_with_library_status,
@@ -229,6 +235,7 @@ from .digest import (
 from .decision_evidence import (
     POLICY_VERSION as DECISION_POLICY_VERSION,
     archive_recommendation_event,
+    build_decision_evidence,
     load_decision_evidence,
     purge_recommendation_evidence,
     retract_recommendation_outcome_evidence,
@@ -247,7 +254,6 @@ from .learning import (
     active_save_run_id_in_connection,
     active_save_run_ids_in_connection,
     create_recommendation_run,
-    build_decision_evidence,
     is_discovery_run_metadata,
     load_read_events_for_read_in_connection,
     reconcile_read_outcomes_in_connection,
@@ -278,6 +284,7 @@ from .interaction_personalization import (
     personalize_recommendations,
 )
 from .discovery_slate import (
+    MAX_DISPLACEMENT as DISCOVERY_SLATE_MAX_DISPLACEMENT,
     diversify_discovery_slate,
     empty_diagnostics as empty_discovery_slate_diagnostics,
 )
@@ -850,6 +857,23 @@ async def _verify_account_confirmation(
 def _require_enrollment_verification(account):
     if not identity_store.is_enrollment_verified(account.get("enrollment_verified_at")):
         raise HTTPException(401, "Confirm with single sign-on before adding a local password")
+
+
+async def _verify_admin_step_up(
+    admin: dict,
+    current_password: str,
+    request: Request,
+) -> None:
+    if current_password:
+        await _verify_account_confirmation(admin, current_password, request)
+        await asyncio.to_thread(
+            identity_store.mark_session_enrollment_verified,
+            request.headers.get("x-bookward-session"),
+        )
+        return
+    if _has_recent_authentication(admin):
+        return
+    raise HTTPException(401, "Confirm your identity to sign out user sessions")
 
 
 def _mark_private_no_store(response: Response) -> None:
@@ -1546,7 +1570,7 @@ def _finish_candidate_quality_batch_job(
     }
 
 
-def _prepare_candidate_quality_recovery_job() -> tuple[str, float, str]:
+def _prepare_candidate_quality_recovery_job() -> tuple[str | None, float, str]:
     profile_key = current_profile_id()
     now_ts = _recovery_clock()
     max_chain_age = (
@@ -1584,7 +1608,7 @@ def _prepare_candidate_quality_recovery_job() -> tuple[str, float, str]:
 
 
 def _finish_candidate_quality_recovery_job(
-    profile_key: str,
+    profile_key: str | None,
     started: float,
     quality: dict[str, Any],
 ) -> tuple[int, bool, str | None, str | None, str | None, list[dict[str, Any]]]:
@@ -1792,47 +1816,48 @@ async def handle_job(kind: str):
     if kind.startswith("association:"):
         provider_name = kind.partition(":")[2]
         provider_settings, reads = await asyncio.to_thread(_load_association_job_inputs)
+        assoc_provider: Any
         if provider_name == "openlibrary":
             if not provider_settings["openlibrary_enabled"]:
                 return {"skipped": "disabled", "provider": provider_name}
-            provider = OpenLibraryListProvider()
-            result = await run_association_provider(provider, reads)
+            assoc_provider = OpenLibraryListProvider()
+            assoc_result = await run_association_provider(assoc_provider, reads)
         elif provider_name == "librarything":
             if not provider_settings["librarything_enabled"]:
                 return {"skipped": "disabled", "provider": provider_name}
             api_key = config.get("association_librarything_api_key", "")
             if not api_key:
                 raise ValueError("LibraryThing API key is not configured")
-            provider = LibraryThingProvider(api_key)
-            result = await run_association_provider(provider, reads)
+            assoc_provider = LibraryThingProvider(api_key)
+            assoc_result = await run_association_provider(assoc_provider, reads)
         elif provider_name == "google_books":
             # Google results remain process-memory-only. The job records a
             # provider run and counts edges but never stores Google content.
-            provider = GoogleBooksAssociatedProvider(
+            assoc_provider = GoogleBooksAssociatedProvider(
                 config.get("association_google_books_api_key", "")
             )
-            result = await run_association_provider(provider, reads, persist=False)
+            assoc_result = await run_association_provider(assoc_provider, reads, persist=False)
         else:
             raise ValueError("Unknown association provider")
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
         return {
-            "run_id": result.id,
-            "provider": result.provider,
-            "status": result.status,
-            "seeds": result.seeds,
-            "edges": result.edges,
-            "persisted": result.persisted,
+            "run_id": assoc_result.id,
+            "provider": assoc_result.provider,
+            "status": assoc_result.status,
+            "seeds": assoc_result.seeds,
+            "edges": assoc_result.edges,
+            "persisted": assoc_result.persisted,
             "quality": quality,
         }
     if kind == "rebuild_embeddings":
         # Embedding vectors are model-specific. Rebuild the selected provider's
         # set first, then remove incompatible vectors only after success so an
         # unavailable remote provider cannot erase the previous cache.
-        result = None
+        rebuild_result: dict[str, Any] | None = None
         try:
             with embedding_target_fence_scope(embedding_fence):
-                result = await rebuild_all_embeddings(
+                rebuild_result = await rebuild_all_embeddings(
                     config.get("embedding_backend"),
                     config.get("embedding_model"),
                     config.get("embedding_url"),
@@ -1840,8 +1865,8 @@ async def handle_job(kind: str):
                 )
                 await run_fenced_write_stage(
                     _prune_stale_embeddings,
-                    result["backend"],
-                    result["model"],
+                    rebuild_result["backend"],
+                    rebuild_result["model"],
                 )
         except EmbeddingTargetSupersededError:
             followup_job_id = await run_fenced_write_stage(
@@ -1849,12 +1874,12 @@ async def handle_job(kind: str):
                 "rebuild_embeddings",
             )
             return {
-                "embeddings": result["embeddings"] if result else 0,
-                "scored": result["scored"] if result else 0,
+                "embeddings": rebuild_result["embeddings"] if rebuild_result else 0,
+                "scored": rebuild_result["scored"] if rebuild_result else 0,
                 "skipped": "superseded_embedding_target",
                 "followup_job_id": followup_job_id,
             }
-        return {"embeddings": result["embeddings"], "scored": result["scored"]}
+        return {"embeddings": rebuild_result["embeddings"], "scored": rebuild_result["scored"]}
     if kind == "score":
         try:
             with embedding_target_fence_scope(embedding_fence):
@@ -2275,7 +2300,17 @@ async def _engine_lifespan(app):
             shutdown_opml_resolver()
         return
     stop = asyncio.Event()
-    worker = asyncio.create_task(worker_loop(handle_job, stop))
+    worker_params = inspect.signature(worker_loop).parameters
+    worker_kwargs = (
+        {"max_concurrency": settings.worker_max_concurrency}
+        if "max_concurrency" in worker_params
+        or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD
+            for param in worker_params.values()
+        )
+        else {}
+    )
+    worker = asyncio.create_task(worker_loop(handle_job, stop, **worker_kwargs))
     scheduler = asyncio.create_task(source_scheduler_loop(stop))
     digest_scheduler = asyncio.create_task(digest_scheduler_loop(stop))
     goodreads_scheduler = asyncio.create_task(goodreads_rss_scheduler_loop(stop))
@@ -3024,7 +3059,7 @@ def auth_identities(request: Request):
 @app.post("/auth/reauth")
 async def auth_reauth(
     request: Request,
-    payload: SessionReauthIn | None = Body(default=None),
+    payload: Annotated[SessionReauthIn | None, Body()] = None,
 ):
     account = _principal(request)
     current_password = payload.current_password if payload is not None else ""
@@ -3055,7 +3090,7 @@ def auth_unlink_identity(identity_id: int, request: Request):
 @app.post("/auth/account/reset-history")
 async def auth_reset_history(
     request: Request,
-    payload: HistoryResetIn | None = Body(default=None),
+    payload: Annotated[HistoryResetIn | None, Body()] = None,
 ):
     account = _principal(request)
     if payload is None or payload.confirm != "RESET":
@@ -3085,7 +3120,7 @@ async def auth_reset_history(
 @app.delete("/auth/account")
 async def auth_delete_account(
     request: Request,
-    payload: AccountDeleteIn | None = Body(default=None),
+    payload: Annotated[AccountDeleteIn | None, Body()] = None,
 ):
     account = _principal(request)
     if payload is None or payload.confirm != "DELETE":
@@ -3222,6 +3257,83 @@ def admin_unlock_account(account_id: str, request: Request):
         raise HTTPException(404, str(exc)) from exc
 
 
+@app.get("/admin/accounts/{account_id}/sessions")
+def admin_list_account_sessions(account_id: str, request: Request):
+    admin = _require_admin(request)
+    target = identity_store.account_by_id(account_id)
+    if not target:
+        raise HTTPException(404, "Account not found")
+    current_token_hash = (
+        _session_token_hash(admin, request) if admin["id"] == account_id else None
+    )
+    return {
+        "account_id": account_id,
+        "sessions": identity_store.list_account_sessions(
+            account_id, current_token_hash=current_token_hash
+        ),
+    }
+
+
+@app.post("/admin/accounts/{account_id}/sessions/revoke-all")
+async def admin_revoke_all_sessions(
+    account_id: str,
+    request: Request,
+    payload: SessionReauthIn | None = Body(default=None),
+):
+    admin = _require_admin(request)
+    if admin["id"] == account_id:
+        raise HTTPException(400, "Use Account settings to manage your own sessions")
+    target = await asyncio.to_thread(identity_store.account_by_id, account_id)
+    if not target:
+        raise HTTPException(404, "Account not found")
+    current_password = payload.current_password if payload is not None else ""
+    await _verify_admin_step_up(admin, current_password, request)
+    try:
+        return await asyncio.to_thread(
+            identity_store.admin_revoke_all_account_sessions,
+            account_id,
+            actor_account_id=admin["id"],
+            actor_username=admin["username"],
+        )
+    except PermissionError as exc:
+        raise HTTPException(401, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.delete("/admin/accounts/{account_id}/sessions/{session_id}")
+async def admin_revoke_session(
+    account_id: str,
+    session_id: str,
+    request: Request,
+    payload: SessionReauthIn | None = Body(default=None),
+):
+    admin = _require_admin(request)
+    if admin["id"] == account_id:
+        raise HTTPException(400, "Use Account settings to manage your own sessions")
+    target = await asyncio.to_thread(identity_store.account_by_id, account_id)
+    if not target:
+        raise HTTPException(404, "Account not found")
+    current_password = payload.current_password if payload is not None else ""
+    await _verify_admin_step_up(admin, current_password, request)
+    try:
+        return await asyncio.to_thread(
+            identity_store.admin_revoke_account_session,
+            account_id,
+            session_id,
+            actor_account_id=admin["id"],
+            actor_username=admin["username"],
+        )
+    except PermissionError as exc:
+        raise HTTPException(401, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @app.put("/admin/accounts/{account_id}/status")
 def admin_set_account_status(account_id: str, payload: dict, request: Request):
     admin = _require_admin(request)
@@ -3347,7 +3459,7 @@ async def admin_set_account_role(
 async def admin_delete_account(
     account_id: str,
     request: Request,
-    payload: AdminAccountDeleteIn | None = Body(default=None),
+    payload: Annotated[AdminAccountDeleteIn | None, Body()] = None,
 ):
     admin = _require_admin(request)
     target = await asyncio.to_thread(identity_store.account_by_id, account_id)
@@ -3382,7 +3494,7 @@ async def admin_delete_account(
     accepted_confirms = {expected_confirm}
     if not target_has_local:
         accepted_confirms.add(target["username"])
-    if not submitted_confirm or submitted_confirm not in accepted_confirms:
+    if payload is None or not submitted_confirm or submitted_confirm not in accepted_confirms:
         raise HTTPException(
             400, f"Type {expected_confirm} to confirm deleting this account"
         )
@@ -3411,7 +3523,7 @@ async def admin_delete_account(
 async def oidc_start(
     request: Request,
     intent: Literal["login", "link", "enroll"] = "login",
-    prompt: str | None = Query(default=None, max_length=64),
+    prompt: Annotated[str | None, Query(max_length=64)] = None,
 ):
     account = getattr(request.state, "account", None)
     if intent == "link" and not account:
@@ -3435,7 +3547,7 @@ async def oidc_start(
                 str(exc.detail),
                 code="reauth_required",
             ) from exc
-    if intent == "enroll":
+    if intent == "enroll" and account is not None:
         methods = identity_store.auth_methods(account["id"])
         if not methods["oidc_identities"]:
             raise CodedHTTPException(
@@ -3453,7 +3565,7 @@ async def oidc_start(
     try:
         identity_store.create_oidc_transaction(
             state=state, csrf=csrf, nonce=nonce, verifier=verifier,
-            purpose=intent, account_id=account["id"] if session_bound else None,
+            purpose=intent, account_id=account["id"] if session_bound and account is not None else None,
             session_token=request.headers.get("x-bookward-session") if session_bound else None,
         )
     except RuntimeError as exc:
@@ -3475,9 +3587,12 @@ async def oidc_start(
 
 
 @app.get("/auth/oidc/callback")
-async def oidc_callback(request: Request, code: str = Query(min_length=1, max_length=4096),
-                        state: str = Query(min_length=1, max_length=256),
-                        x_oidc_state: str | None = Header(default=None, alias="X-OIDC-State")):
+async def oidc_callback(
+    request: Request,
+    code: Annotated[str, Query(min_length=1, max_length=4096)],
+    state: Annotated[str, Query(min_length=1, max_length=256)],
+    x_oidc_state: Annotated[str | None, Header(alias="X-OIDC-State")] = None,
+):
     transaction_record = identity_store.consume_oidc_transaction(
         state, x_oidc_state or "", request.headers.get("x-bookward-session")
     )
@@ -3627,7 +3742,7 @@ def make_identity_backup(request: Request):
 
 
 @app.post("/api/backups/create")
-def make_backup(payload: BackupCreateIn | None = Body(default=None)):
+def make_backup(payload: Annotated[BackupCreateIn | None, Body()] = None):
     try:
         confirmed = bool(
             payload and (payload.confirm_recovery_hold or payload.confirm_clear_hold)
@@ -4431,6 +4546,7 @@ def _load_candidate_provenance_series_tags(
             prov_rows = fetch(
                 "SELECT entity_id,source_payload FROM metadata_field_provenance "
                 f"WHERE entity_type='candidate' AND field='genres' AND entity_id IN ({placeholders}) "
+                "AND instr(source_payload, '\"series_tags\"') > 0 "
                 "ORDER BY id",
                 batch,
             )
@@ -4989,7 +5105,11 @@ def _replay_owned_seed_rerank(
             )
             if verified_src is None:
                 return None, None
-            return verified_src, load_decision_evidence(con, source_run_id)
+            return verified_src, load_decision_evidence(
+                con,
+                source_run_id,
+                include_vectors=False,
+            )
 
         if connection is not None:
             source_state, evidence = _load_from_con(connection)
@@ -6086,21 +6206,49 @@ def _complete_tracked_recommendations(
                     "digest_review" if recommended else "no_recommended_candidates"
                 )
             elif recommended:
-                _hydrate_recommendation_series_labels(
-                    recommended, connection=connection
-                )
-                if base_pool is not None:
-                    series_by_id = {
-                        int(item["id"]): item.get("series_label")
-                        for item in recommended
-                        if item.get("id") is not None
-                    }
-                    for base_item in base_pool:
-                        cid = base_item.get("id")
-                        if cid is not None and int(cid) in series_by_id:
-                            base_item["series_label"] = series_by_id[int(cid)]
+                if recommended_limit is not None and status is None and offset == 0:
+                    active_slate_size: int | None = min(
+                        len(recommended), max(0, int(recommended_limit))
+                    )
+                elif limit is None:
+                    active_slate_size = None
+                else:
+                    start = max(0, int(offset))
+                    page_limit = max(0, int(limit))
+                    if page_limit == 0 or start >= len(recommended):
+                        active_slate_size = 0
+                    else:
+                        active_slate_size = min(len(recommended), start + page_limit)
+                if active_slate_size is None:
+                    hydrate_window = recommended
+                elif active_slate_size == 0:
+                    hydrate_window = []
+                else:
+                    hydrate_window = recommended[
+                        : min(
+                            len(recommended),
+                            active_slate_size + DISCOVERY_SLATE_MAX_DISPLACEMENT,
+                        )
+                    ]
+                if hydrate_window:
+                    _hydrate_recommendation_series_labels(
+                        hydrate_window, connection=connection
+                    )
+                    if base_pool is not None:
+                        series_by_id = {
+                            int(item["id"]): item.get("series_label")
+                            for item in hydrate_window
+                            if item.get("id") is not None
+                        }
+                        for base_item in base_pool:
+                            cid = base_item.get("id")
+                            if cid is not None and int(cid) in series_by_id:
+                                base_item["series_label"] = series_by_id[int(cid)]
                 diversified, discovery_metadata = diversify_discovery_slate(
-                    recommended, cached_vectors, search=search
+                    recommended,
+                    cached_vectors,
+                    slate_size=active_slate_size,
+                    search=search,
                 )
                 # Sample the discovery pool before pagination so shortlist/imported
                 # candidates never inflate tail_size and paginated discovery slices
@@ -7170,13 +7318,13 @@ async def health():
 
 @app.get("/api/overview")
 def overview(
-    recommendation_limit: int | None = Query(default=None, ge=1, le=100),
-    decision_limit: int = Query(default=24, ge=1, le=24),
-    view: OverviewView | None = Query(default=None),
+    recommendation_limit: Annotated[int | None, Query(ge=1, le=100)] = None,
+    decision_limit: Annotated[int, Query(ge=1, le=24)] = 24,
+    view: Annotated[OverviewView | None, Query()] = None,
     filter: Annotated[str | None, Query(max_length=32)] = None,
-    track_recommendations: bool = Query(default=True),
-    track_impressions: bool = Query(default=True),
-    slice_only: bool = Query(default=False),
+    track_recommendations: Annotated[bool, Query()] = True,
+    track_impressions: Annotated[bool, Query()] = True,
+    slice_only: Annotated[bool, Query()] = False,
 ):
     return overview_payload(
         recommendation_limit=recommendation_limit,
@@ -7821,11 +7969,10 @@ def delete_reading_history_entry(
     """Delete one read entry, purge its per-read evidence/outcomes, and restore unmatched candidates."""
     if read_id <= 0:
         raise HTTPException(404, "Read entry not found")
-    has_payload = isinstance(payload, ReadingHistoryDeleteIn)
-    payload_has_target = has_payload and "target_status" in payload.model_fields_set
     if (
         target_status is not None
-        and payload_has_target
+        and payload is not None
+        and "target_status" in payload.model_fields_set
         and payload.target_status != target_status
     ):
         raise HTTPException(
@@ -7835,7 +7982,7 @@ def delete_reading_history_entry(
     effective_target: ReadingHistoryDeleteTarget = (
         target_status
         if target_status is not None
-        else (payload.target_status if has_payload else "discover")
+        else (payload.target_status if payload is not None else "discover")
     )
 
     updated_candidate_ids: list[int] = []
@@ -8664,7 +8811,10 @@ def _verify_rated_read_cache_generation(tenant_key: tuple[object, ...]) -> None:
     db_path = str(tenant_key[1]) if len(tenant_key) > 1 else None
     verify_restore_fence(db_path)
     if len(tenant_key) > 2 and db_path is not None:
-        expected_generation = int(tenant_key[2])  # type: ignore[arg-type]
+        raw_generation = tenant_key[2]
+        if not isinstance(raw_generation, (int, str)):
+            raise TypeError("Expected integer restore generation in rated-read cache key")
+        expected_generation = int(raw_generation)
         if profile_restore_generation(db_path) != expected_generation:
             raise RestoreEpochError(
                 "Profile restore generation changed during reading-history score calculation"
@@ -8714,6 +8864,7 @@ async def _cached_rated_read_profile(
     *,
     precomputed_keys: tuple[tuple[object, ...], str] | None = None,
 ) -> ReadProfile:
+    tenant_key: tuple[object, ...]
     if precomputed_keys is None:
         tenant_key, reads_state_key = await asyncio.to_thread(
             _compute_rated_read_cache_keys, rated_reads
@@ -9684,8 +9835,8 @@ def _recommendation_rows(
     )
     decision_statuses = {"rejected", "maybe_later"}
     shortlist_statuses = {"saved", "imported"}
-    is_decision_archive = bool(statuses) and set(statuses).issubset(decision_statuses)
-    is_shortlist_only = bool(statuses) and set(statuses).issubset(shortlist_statuses)
+    is_decision_archive = statuses is not None and set(statuses).issubset(decision_statuses)
+    is_shortlist_only = statuses is not None and set(statuses).issubset(shortlist_statuses)
     if is_decision_archive or is_shortlist_only:
         clauses = []
     else:
@@ -9699,8 +9850,8 @@ def _recommendation_rows(
             else ""
         )
         clauses = [
-            "c.status NOT IN ('rejected','maybe_later')" if keep_digest_duplicates
-            else "c.status NOT IN ('rejected','maybe_later','hidden')",
+            "c.status NOT IN ('rejected','maybe_later','checked')" if keep_digest_duplicates
+            else "c.status NOT IN ('rejected','maybe_later','hidden','checked')",
             "(c.status IN ('saved','imported') OR q.quality_status='accepted')",
             "("
             "c.status IN ('saved','imported') "
@@ -9745,7 +9896,7 @@ def _recommendation_rows(
         f"c.*,s.name source_name,s.url _source_feed_url,COALESCE(s.enabled, 0) source_enabled,"
         f"q.metadata_confidence,{projection}"
     )
-    if is_decision_archive:
+    if is_decision_archive and statuses is not None:
         query, params = _decision_archive_query(
             connection,
             statuses=statuses,
@@ -9800,6 +9951,11 @@ def _recommendation_rows(
         if not is_decision_archive and decision_index is None:
             decision_index = active_decision_identity_index(connection)
     visible_shortlist_ids = getattr(shortlisted_index, "visible_shortlist_ids", None)
+    muted_keys = (
+        frozenset()
+        if is_decision_archive or is_shortlist_only
+        else muted_author_keys(connection=connection)
+    )
     has_filters = bool(
         (search and search.strip()) or (genre and genre.strip()) or source_id is not None
     )
@@ -9828,6 +9984,12 @@ def _recommendation_rows(
                     visible.append(item)
             continue
         if not is_decision_archive:
+            if (
+                muted_keys
+                and item.get("status") in {"recommended", "new"}
+                and is_book_author_muted(item, muted_keys)
+            ):
+                continue
             eligible_source = eligible_sources.get(int(item["id"]))
             if eligible_source is None:
                 continue
@@ -9989,33 +10151,43 @@ def _format_recommendation_urls(items):
 
 
 def _hydrate_recommendation_series_labels(items, connection=None):
-    raw_genres_by_index: list[list[Any]] = []
+    pending: list[tuple[dict[str, Any], list[Any]]] = []
     missing_ids: list[int] = []
     for item in items:
         popped_raw = item.pop("_raw_genres", None)
-        raw_genres_by_index.append(
+        needs_series = "series_label" not in item or item["series_label"] == ""
+        if not needs_series:
+            continue
+        raw_genres = (
             popped_raw
             if isinstance(popped_raw, list)
             else _parse_json_list(item.get("genres"))
         )
-        needs_series = "series_label" not in item or item["series_label"] == ""
-        if needs_series and item.get("id") is not None:
+        pending.append((item, raw_genres))
+        if item.get("id") is not None:
             missing_ids.append(int(item["id"]))
+    if not pending:
+        return items
     provenance_series_map = (
         _load_candidate_provenance_series_tags(missing_ids, connection)
         if missing_ids
         else {}
     )
-    for item, raw_genres in zip(items, raw_genres_by_index, strict=True):
-        if "series_label" not in item or item["series_label"] == "":
-            prov_tags = (
-                provenance_series_map.get(int(item["id"]), [])
-                if item.get("id") is not None
-                else []
-            )
-            item["series_label"] = derive_series_label(
-                item.get("title"), [*raw_genres, *prov_tags]
-            )
+    for item, raw_genres in pending:
+        prov_tags = (
+            provenance_series_map.get(int(item["id"]), [])
+            if item.get("id") is not None
+            else []
+        )
+        if prov_tags or any(
+            isinstance(entry, dict)
+            or (isinstance(entry, str) and "series" in entry.lower())
+            for entry in raw_genres
+        ):
+            raw_subjects: list[Any] | None = [*raw_genres, *prov_tags]
+        else:
+            raw_subjects = None
+        item["series_label"] = derive_series_label(item.get("title"), raw_subjects)
     return items
 
 
@@ -10533,6 +10705,68 @@ def _is_candidate_restorable(candidate, *, con=None) -> bool:
     return True
 
 
+def _is_manual_check_only_candidate(candidate, *, con=None) -> bool:
+    candidate_dict = dict(candidate)
+    if bool(int(candidate_dict.get("source_enabled") or 0)):
+        return False
+    candidate_id = candidate_dict.get("id")
+    linked_candidate_id = (
+        int(candidate_id)
+        if candidate_id is not None and has_candidate_sources_table(con)
+        else None
+    )
+    if linked_candidate_id is not None:
+        enabled_by_id = _enabled_candidate_sources_by_id(
+            [linked_candidate_id], connection=con
+        )
+        if linked_candidate_id in enabled_by_id:
+            return False
+
+    source_kinds: set[str] = set()
+    source_id = candidate_dict.get("source_id")
+    if source_id is not None:
+        primary_source = (
+            con.execute(
+                "SELECT kind, enabled FROM sources WHERE id=?",
+                (int(source_id),),
+            ).fetchone()
+            if con is not None
+            else row(
+                "SELECT kind, enabled FROM sources WHERE id=?",
+                (int(source_id),),
+            )
+        )
+        if primary_source is not None:
+            if bool(int(primary_source["enabled"] or 0)):
+                return False
+            source_kinds.add(str(primary_source["kind"] or "").strip())
+
+    if linked_candidate_id is not None:
+        linked_sources = (
+            con.execute(
+                "SELECT s.kind, s.enabled "
+                "FROM candidate_sources cs "
+                "JOIN sources s ON s.id = cs.source_id "
+                "WHERE cs.candidate_id = ?",
+                (linked_candidate_id,),
+            ).fetchall()
+            if con is not None
+            else rows(
+                "SELECT s.kind, s.enabled "
+                "FROM candidate_sources cs "
+                "JOIN sources s ON s.id = cs.source_id "
+                "WHERE cs.candidate_id = ?",
+                (linked_candidate_id,),
+            )
+        )
+        for linked in linked_sources:
+            if bool(int(linked["enabled"] or 0)):
+                return False
+            source_kinds.add(str(linked["kind"] or "").strip())
+
+    return source_kinds == {MANUAL_CHECK_SOURCE_KIND}
+
+
 def _resolve_restore_target_status(
     candidate,
     *,
@@ -10541,11 +10775,11 @@ def _resolve_restore_target_status(
 ) -> str:
     has_positive_score = float(dict(candidate).get("score") or 0) > 0
     if previous_status in {"saved", "imported"}:
-        return (
-            "recommended"
-            if _is_candidate_restorable(candidate, con=con) and has_positive_score
-            else "new"
-        )
+        if _is_candidate_restorable(candidate, con=con) and has_positive_score:
+            return "recommended"
+        if _is_manual_check_only_candidate(candidate, con=con):
+            return DORMANT_CHECK_STATUS
+        return "new"
     _ensure_candidate_restorable(candidate, con=con)
     return "recommended" if has_positive_score else "new"
 
@@ -11566,7 +11800,7 @@ def _record_librarr_import_in_connection(
 
 @app.post("/api/recommendations/{candidate_id}/import")
 @fenced_async
-async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Body(default=None)):
+async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn | None, Body()] = None):
     run_id = payload.run_id if isinstance(payload, LibrarrImportIn) else None
     requested_media_type = (
         payload.media_type
@@ -11767,7 +12001,10 @@ async def import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Bo
 
 
 @app.get("/api/librarr/search")
-async def search_librarr(q: str = Query(min_length=2, max_length=200), media_type: str = Query(default="audiobook")):
+async def search_librarr(
+    q: Annotated[str, Query(min_length=2, max_length=200)],
+    media_type: Annotated[str, Query()] = "audiobook",
+):
     try:
         media = normalize_media_type(media_type)
         config = {**private_settings(), "librarr_allowed_hosts": settings.librarr_allowed_hosts}
@@ -11780,8 +12017,8 @@ async def search_librarr(q: str = Query(min_length=2, max_length=200), media_typ
 
 @app.get("/api/librarr/search/stream")
 async def stream_librarr_search(
-    q: str = Query(min_length=2, max_length=200),
-    media_type: str = Query(default="audiobook"),
+    q: Annotated[str, Query(min_length=2, max_length=200)],
+    media_type: Annotated[str, Query()] = "audiobook",
 ):
     client: httpx.AsyncClient | None = None
     upstream: httpx.Response | None = None
@@ -11914,7 +12151,7 @@ async def download_librarr(payload: LibrarrDownloadIn):
 
 
 @app.get("/api/librarr/handoffs")
-def list_librarr_handoffs(candidate_id: int | None = Query(default=None, gt=0)):
+def list_librarr_handoffs(candidate_id: Annotated[int | None, Query(gt=0)] = None):
     with connect() as con:
         handoffs: list[dict[str, Any]] = []
         if candidate_id is not None:
@@ -12052,12 +12289,12 @@ def _import_csv_and_enqueue_jobs(content: bytes) -> dict[str, Any]:
 
 
 @app.post("/api/import/csv")
-async def reading_csv(request: Request, file: UploadFile = File(...)):
+async def reading_csv(request: Request, file: Annotated[UploadFile, File()]):
     return await _import_csv_upload(file, request)
 
 
 @app.post("/api/import/goodreads/csv")
-async def goodreads_csv(request: Request, file: UploadFile = File(...)):
+async def goodreads_csv(request: Request, file: Annotated[UploadFile, File()]):
     return await _import_csv_upload(file, request)
 
 
@@ -12258,8 +12495,8 @@ class CheckBookIn(BaseModel):
 
 @app.get("/api/check-book/search")
 async def search_check_book(
-    q: str = Query(default="", max_length=300),
-    limit: int = Query(default=5, ge=1, le=5),
+    q: Annotated[str, Query(max_length=300)] = "",
+    limit: Annotated[int, Query(ge=1, le=5)] = 5,
 ):
     cleaned_query = " ".join(q.split()).strip()
     if not cleaned_query:
@@ -12509,6 +12746,7 @@ def add_source(payload: SourceIn):
             created = con.execute(
                 "SELECT * FROM sources WHERE id=?", (source_id,)
             ).fetchone()
+    job_id: str | None
     if reactivated and source_id is not None:
         _bump_source_scan_generation(source_id)
         job_id = enqueue_followup_job(f"source:{source_id}")
@@ -12652,7 +12890,7 @@ async def _import_opml_request(
                     raise HTTPException(400, "Choose an OPML file to import")
                 if hasattr(part, "read"):
                     buf = bytearray()
-                    while chunk := await part.read(256 * 1024):  # type: ignore[union-attr]
+                    while chunk := await part.read(256 * 1024):
                         buf.extend(chunk)
                         if len(buf) > OPML_MAX_BYTES:
                             raise HTTPException(413, "OPML file is larger than 2 MB")
@@ -12761,10 +12999,10 @@ def export_opml_sources():
 @app.post("/api/sources/opml", openapi_extra=_OPML_IMPORT_OPENAPI_EXTRA)
 async def import_opml(
     request: Request,
-    lifecycle: str | None = Query(default=None),
-    include_genres: list[str] | None = Query(default=None),
-    exclude_genres: list[str] | None = Query(default=None),
-    override_metadata: bool = Query(default=False),
+    lifecycle: Annotated[str | None, Query()] = None,
+    include_genres: Annotated[list[str] | None, Query()] = None,
+    exclude_genres: Annotated[list[str] | None, Query()] = None,
+    override_metadata: Annotated[bool, Query()] = False,
 ):
     return await _import_opml_request(
         request,
@@ -13922,7 +14160,9 @@ async def _resolve_llm_models_response(
 
     now = time.monotonic()
     cached = _MODELS_DEV_CACHE.get("providers") or []
-    if cached and now < float(_MODELS_DEV_CACHE.get("expires_at") or 0.0):
+    raw_expires_at = _MODELS_DEV_CACHE.get("expires_at")
+    expires_at = float(raw_expires_at) if isinstance(raw_expires_at, (int, float, str)) else 0.0
+    if cached and now < expires_at:
         return {"providers": cached, "cached": True}
     try:
         async with httpx.AsyncClient(
@@ -14678,8 +14918,8 @@ def preview_digest():
 
 @app.get("/api/digest/review")
 def digest_review(
-    period: str = Query(min_length=8, max_length=8),
-    track_impressions: bool = Query(default=True),
+    period: Annotated[str, Query(min_length=8, max_length=8)],
+    track_impressions: Annotated[bool, Query()] = True,
 ):
     """Return the candidate IDs and unread book cards for a digest period.
 
@@ -14748,7 +14988,7 @@ def digest_review(
 
 
 @app.get("/api/digest/deliveries")
-def digest_deliveries(limit: int = Query(default=20, ge=1, le=100)):
+def digest_deliveries(limit: Annotated[int, Query(ge=1, le=100)] = 20):
     return {"deliveries": rows(
         "SELECT id,period_key,channel,status,recipient,candidate_ids,attempts,error,created_at,updated_at,sent_at "
         "FROM notification_deliveries WHERE period_key NOT LIKE 'test-%' ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)
@@ -14758,7 +14998,7 @@ def digest_deliveries(limit: int = Query(default=20, ge=1, le=100)):
 @app.post("/api/digest/test")
 def test_digest(payload: DigestTestIn = DigestTestIn()):
     config = digest_config(private_settings())
-    channel = payload.channel
+    channel: str | None = payload.channel
     if channel is None:
         if len(config["channels"]) == 1:
             channel = config["channels"][0]
@@ -14874,16 +15114,17 @@ async def candidate_audit(
 ):
     """Queue a bounded incremental/full catalog audit, retry quarantined rows, or preview scope."""
 
-    has_payload = isinstance(payload, CandidateAuditIn)
-    effective_mode = mode if mode is not None else (payload.mode if has_payload else None)
-    effective_dry_run = bool(dry_run or (has_payload and payload.dry_run))
-    effective_count_only = bool(count_only or (has_payload and payload.count_only))
-    effective_retry = bool(retry or (has_payload and payload.retry))
+    effective_mode = (
+        mode if mode is not None else (payload.mode if payload is not None else None)
+    )
+    effective_dry_run = bool(dry_run or (payload is not None and payload.dry_run))
+    effective_count_only = bool(count_only or (payload is not None and payload.count_only))
+    effective_retry = bool(retry or (payload is not None and payload.retry))
     effective_retry_quarantined = bool(
-        retry_quarantined or (has_payload and payload.retry_quarantined)
+        retry_quarantined or (payload is not None and payload.retry_quarantined)
     )
     if effective_dry_run or effective_count_only:
-        payload_only_pending = payload.only_pending if has_payload else None
+        payload_only_pending = payload.only_pending if payload is not None else None
         effective_only_pending = (
             only_pending
             if only_pending is not None
@@ -14894,7 +15135,7 @@ async def candidate_audit(
             )
         )
         effective_limit = (
-            limit if limit is not None else (payload.limit if has_payload else None)
+            limit if limit is not None else (payload.limit if payload is not None else None)
         )
         return await audit_candidates(
             only_pending=effective_only_pending,
@@ -15043,14 +15284,18 @@ def run_associations(provider: str):
     return {"job_id": enqueue_job(f"association:{normalized}")}
 
 
+def _load_google_books_preview_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    return private_settings(), rows("SELECT * FROM reads ORDER BY id")
+
+
 @app.post("/api/associations/google_books/preview")
 async def preview_google_book_associations():
     """Return ephemeral Google associations without writing provider content."""
 
-    config = private_settings()
+    config, reads = await asyncio.to_thread(_load_google_books_preview_inputs)
     provider = GoogleBooksAssociatedProvider(config.get("association_google_books_api_key", ""))
     try:
-        associations = await provider.collect(rows("SELECT * FROM reads ORDER BY id"))
+        associations = await provider.collect(reads)
     except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
         raise HTTPException(502, f"Google Books preview failed: {safe_error_message(exc)}") from exc
     return {
@@ -15071,7 +15316,7 @@ async def preview_google_book_associations():
 
 
 @app.get("/api/associations/runs")
-def association_runs(limit: int = Query(default=20, ge=1, le=100)):
+def association_runs(limit: Annotated[int, Query(ge=1, le=100)] = 20):
     return {
         "runs": rows(
             "SELECT id,provider,status,seed_count,edge_count,error,started_at,finished_at "
@@ -15201,6 +15446,7 @@ def safe_settings(
         "digest": digest,
         "associations": safe_association_settings(connection, private),
         "llm_rerank": safe_llm_rerank_settings(connection, private),
+        "muted_authors": muted_authors_list(connection=connection, private=private),
         "unreadable_secrets": list(unreadable_secrets),
     }
     if include_api_tokens:
@@ -15256,6 +15502,32 @@ def delete_api_token(token_id: int):
 @app.post("/api/tokens/{token_id}/revoke")
 def revoke_api_token(token_id: int):
     return _revoke_api_token(token_id)
+
+class MutedAuthorIn(BaseModel):
+    author: str = Field(min_length=1, max_length=256)
+
+
+class MutedAuthorUnmuteIn(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+
+
+@app.post("/api/settings/muted-authors")
+def add_muted_author(payload: MutedAuthorIn):
+    try:
+        entry, updated, added = mute_author(payload.author)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"muted": entry, "added": added, "muted_authors": updated}
+
+
+@app.post("/api/settings/muted-authors/unmute")
+def remove_muted_author(payload: MutedAuthorUnmuteIn):
+    try:
+        removed_entry, updated, removed = unmute_author(payload.key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"removed": removed, "unmuted": removed_entry, "muted_authors": updated}
+
 
 @app.get("/api/settings")
 def get_settings():
@@ -15526,8 +15798,8 @@ READ_ONLY_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 
 def require_api_token(
     request: Request,
-    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
 ):
     """Authenticate the public API without accepting browser credentials.
 
@@ -15727,7 +15999,7 @@ def api_telemetry_events(payload: TelemetryBatchIn):
 
 
 @api_v1.post("/recommendations/{candidate_id}/import")
-async def api_import_librarr(candidate_id: int, payload: LibrarrImportIn | None = Body(default=None)):
+async def api_import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn | None, Body()] = None):
     return await import_librarr(candidate_id, payload)
 
 
@@ -15754,10 +16026,10 @@ def api_export_opml_sources():
 @api_v1.post("/sources/opml", openapi_extra=_OPML_IMPORT_OPENAPI_EXTRA)
 async def api_import_opml(
     request: Request,
-    lifecycle: str | None = Query(default=None),
-    include_genres: list[str] | None = Query(default=None),
-    exclude_genres: list[str] | None = Query(default=None),
-    override_metadata: bool = Query(default=False),
+    lifecycle: Annotated[str | None, Query()] = None,
+    include_genres: Annotated[list[str] | None, Query()] = None,
+    exclude_genres: Annotated[list[str] | None, Query()] = None,
+    override_metadata: Annotated[bool, Query()] = False,
 ):
     return await import_opml(
         request,
@@ -15814,7 +16086,7 @@ def api_association_settings():
 
 
 @api_v1.get("/associations/runs")
-def api_association_runs(limit: int = Query(default=20, ge=1, le=100)):
+def api_association_runs(limit: Annotated[int, Query(ge=1, le=100)] = 20):
     return association_runs(limit=limit)
 
 
@@ -15835,16 +16107,16 @@ def api_job(job_id: str):
 
 @api_v1.get("/librarr/search")
 async def api_librarr_search(
-    q: str = Query(min_length=2, max_length=200),
-    media_type: str = Query(default="audiobook"),
+    q: Annotated[str, Query(min_length=2, max_length=200)],
+    media_type: Annotated[str, Query()] = "audiobook",
 ):
     return await search_librarr(q=q, media_type=media_type)
 
 
 @api_v1.get("/librarr/search/stream")
 async def api_librarr_search_stream(
-    q: str = Query(min_length=2, max_length=200),
-    media_type: str = Query(default="audiobook"),
+    q: Annotated[str, Query(min_length=2, max_length=200)],
+    media_type: Annotated[str, Query()] = "audiobook",
 ):
     return await stream_librarr_search(q=q, media_type=media_type)
 

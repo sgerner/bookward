@@ -107,6 +107,9 @@ jobs:
       - name: Python compilation
         run: uv run --project engine python -m compileall -q engine/afterword_engine engine/scripts engine/tests scripts
 
+      - name: Python type check
+        run: uv run --project engine mypy --config-file engine/pyproject.toml engine/afterword_engine
+
       - name: Verify auth_admin CLI
         run: |
           uv run --project engine python -m afterword_engine.auth_admin --help >/dev/null
