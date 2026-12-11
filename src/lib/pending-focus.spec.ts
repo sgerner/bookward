@@ -588,10 +588,8 @@ describe('Pending focus, repeated keyboard activation, and failure recovery acro
 							captureReadHistoryDateFocus,
 							reconcileReadHistoryDateFocus
 						} from '#lib/pending-focus.js';
-						import {
-							createLogoutSubmit,
-							createMarkReadSubmit
-						} from '#lib/reader-form-actions.js';
+						import { createMarkReadSubmit } from '#lib/mark-read-form-action.js';
+						import { createLogoutSubmit } from '#lib/reader-form-actions.js';
 
 						// --- 1. Reading History state ---
 						let readingHistory = $state<ReadingHistoryItem[]>([

@@ -385,7 +385,13 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
 
     const lazyHelperPaths = [
       "src/lib/components/ModalDialog.svelte",
+      "src/lib/components/reader/RemoveReadModal.svelte",
       "src/lib/librarr-stream.ts",
+      "src/lib/librarr-waitlist-form-action.ts",
+      "src/lib/mark-read-form-action.ts",
+      "src/lib/source-edit-form-action.ts",
+      "src/lib/submitter-focus.ts",
+      "src/lib/reading-history-delete.ts",
       "src/lib/api-token-clipboard.ts",
       "src/lib/digest-ui.ts",
       "src/lib/llm-rerank.ts",
@@ -393,6 +399,17 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
       "src/lib/source-health.ts",
       "src/lib/models-catalog.ts",
     ];
+    const hasRemoveReadModalFile = existsSync(
+      join(rootDir, "src/lib/components/reader/RemoveReadModal.svelte"),
+    );
+    if (hasRemoveReadModalFile) {
+      expect(
+        dynamicModuleIds.some((id) =>
+          id.endsWith("src/lib/components/reader/RemoveReadModal.svelte"),
+        ),
+        "src/lib/components/reader/RemoveReadModal.svelte should be emitted in a dynamically imported chunk",
+      ).toBe(true);
+    }
     for (const helper of lazyHelperPaths) {
       expect(
         staticModuleIds.some((id) => id.endsWith(helper)),
@@ -411,6 +428,11 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
     expect(combinedInMemoryStaticJs).not.toContain("Backup & recovery");
     expect(combinedInMemoryStaticJs).not.toContain("mark-read-title");
     expect(combinedInMemoryStaticJs).not.toContain("librarr-search-title");
+    expect(combinedInMemoryStaticJs).not.toContain("createMarkReadSubmit");
+    expect(combinedInMemoryStaticJs).not.toContain("createLibrarrWaitlistSubmit");
+    expect(combinedInMemoryStaticJs).not.toContain("createSourceEditSubmit");
+    expect(combinedInMemoryStaticJs).not.toContain("preserveFocusAfterReadDeletion");
+    expect(combinedInMemoryStaticJs).not.toContain("remove-read-dialog");
     expect(combinedInMemoryStaticJs).not.toContain("/api/reading-history/scores");
     expect(combinedInMemoryStaticJs).not.toContain("Could not load models.dev catalog.");
 
@@ -469,6 +491,29 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
       }
     }
 
+    if (hasRemoveReadModalFile) {
+      const settingsViewKey = Object.keys(manifest).find((key) =>
+        key.endsWith("src/lib/components/reader/SettingsView.svelte"),
+      );
+      expect(settingsViewKey).toBeDefined();
+      expect(manifest[settingsViewKey!].dynamicImports ?? []).toContain(
+        "src/lib/components/reader/RemoveReadModal.svelte",
+      );
+      const settingsStaticKeys = new Set<string>();
+      const walkSettingsStatic = (key: string) => {
+        if (settingsStaticKeys.has(key) || !(key in manifest)) return;
+        settingsStaticKeys.add(key);
+        for (const imported of manifest[key].imports ?? []) walkSettingsStatic(imported);
+      };
+      walkSettingsStatic(settingsViewKey!);
+      expect(
+        [...settingsStaticKeys].some((key) =>
+          key.endsWith("src/lib/components/reader/RemoveReadModal.svelte"),
+        ),
+        "RemoveReadModal.svelte must not be in SettingsView.svelte static closure",
+      ).toBe(false);
+    }
+
     const combinedStaticJs = [...staticFiles]
       .map((rel) => readFileSync(join(clientDir, rel), "utf8"))
       .join("\n");
@@ -477,6 +522,11 @@ describe("universal +page.ts view preloading and SSR form rendering", () => {
     expect(combinedStaticJs).not.toContain("Backup & recovery");
     expect(combinedStaticJs).not.toContain("mark-read-title");
     expect(combinedStaticJs).not.toContain("librarr-search-title");
+    expect(combinedStaticJs).not.toContain("Librarr could not waitlist that book.");
+    expect(combinedStaticJs).not.toContain("Where should this book go?");
+    expect(combinedStaticJs).not.toContain("remove-read-dialog");
+    expect(combinedStaticJs).not.toContain("Could not remove this book from read history.");
+    expect(combinedStaticJs).not.toContain("Another read edition of this book is still in your history");
     expect(combinedStaticJs).not.toContain("/api/reading-history/scores");
     expect(combinedStaticJs).not.toContain("Could not load models.dev catalog.");
   });
@@ -1510,13 +1560,23 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
       name: "bookward-lazy-chunk-fault-injector",
       enforce: "post",
       transform(code, id) {
-        if (!id.endsWith("src/routes/+page.svelte")) return null;
-        const rewritten = code.replace(
-          /import\(\s*(['"])#lib\/components\/reader\/([A-Za-z0-9_]+)\.svelte\1\s*\)/g,
-          (_match, quote: string, chunkName: string) =>
-            `(typeof window !== "undefined" && typeof window.__loadReaderChunk === "function" ? window.__loadReaderChunk(${quote}${chunkName}${quote}, () => import(${quote}#lib/components/reader/${chunkName}.svelte${quote})) : import(${quote}#lib/components/reader/${chunkName}.svelte${quote}))`,
-        );
-        return rewritten === code ? null : { code: rewritten, map: null };
+        if (id.endsWith("src/routes/+page.svelte")) {
+          const rewritten = code.replace(
+            /import\(\s*(['"])#lib\/components\/reader\/([A-Za-z0-9_]+)\.svelte\1\s*\)/g,
+            (_match, quote: string, chunkName: string) =>
+              `(typeof window !== "undefined" && typeof window.__loadReaderChunk === "function" ? window.__loadReaderChunk(${quote}${chunkName}${quote}, () => import(${quote}#lib/components/reader/${chunkName}.svelte${quote})) : import(${quote}#lib/components/reader/${chunkName}.svelte${quote}))`,
+          );
+          return rewritten === code ? null : { code: rewritten, map: null };
+        }
+        if (id.endsWith("src/lib/components/reader/SettingsView.svelte")) {
+          const rewritten = code.replace(
+            /import\(\s*(['"])\.\/([A-Za-z0-9_]+)\.svelte\1\s*\)/g,
+            (_match, quote: string, chunkName: string) =>
+              `(typeof window !== "undefined" && typeof window.__loadReaderChunk === "function" ? window.__loadReaderChunk(${quote}${chunkName}${quote}, () => import(${quote}./${chunkName}.svelte${quote})) : import(${quote}./${chunkName}.svelte${quote}))`,
+          );
+          return rewritten === code ? null : { code: rewritten, map: null };
+        }
+        return null;
       },
     };
 
@@ -3524,6 +3584,80 @@ describe("rejected lazy chunk imports across Reading History, Librarr, and view 
     expect(librarrRecovered).toEqual({
       focusedResultAction: true,
       settledInsideDialog: true,
+    });
+  });
+
+  it("shows InlineAlert with retry and recovers when RemoveReadModal chunk fails from Settings Recent reads", async () => {
+    const outcome = await session.evaluate<{
+      unhandled: string[];
+      attemptsAfterFailure: number;
+      alertText: string | null;
+      focusedTriggerAfterFailure: string | null;
+      attemptsAfterRetry: number;
+      dialogOpenedAfterRetry: boolean;
+      alertClearedAfterRetry: boolean;
+      dialogTitle: string | null;
+    }>(`(async () => {
+      window.__resetTelemetry();
+      window.__setCustomFetch(null);
+      window.__remount('http://bookward.test/?view=settings', {
+        starterDemoRead: true,
+      });
+
+      for (let i = 0; i < 40 && !document.querySelector('[data-remove-read-trigger="recent-11"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      window.__armChunkFailure('RemoveReadModal', { count: 1 });
+      const trigger = document.querySelector('[data-remove-read-trigger="recent-11"]');
+      trigger.focus();
+      trigger.click();
+      window.__flush();
+
+      for (let i = 0; i < 40 && !document.querySelector('[data-remove-read-chunk-error] [role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      const alertText =
+        document.querySelector('[data-remove-read-chunk-error] [role="alert"]')?.textContent?.trim() ??
+        null;
+      const focusedTriggerAfterFailure =
+        document.activeElement?.getAttribute('data-remove-read-trigger') ?? null;
+      const attemptsAfterFailure = window.__chunkAttempts.RemoveReadModal ?? 0;
+
+      const retryBtn = document.querySelector('[data-remove-read-chunk-retry]');
+      retryBtn.focus();
+      retryBtn.click();
+      window.__flush();
+
+      for (let i = 0; i < 40 && !document.querySelector('dialog#remove-read-dialog[open]'); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      const dialog = document.querySelector('dialog#remove-read-dialog[open]');
+      return {
+        unhandled: [...window.__unhandledRejections],
+        attemptsAfterFailure,
+        alertText,
+        focusedTriggerAfterFailure,
+        attemptsAfterRetry: window.__chunkAttempts.RemoveReadModal ?? 0,
+        dialogOpenedAfterRetry: Boolean(dialog && dialog.matches(':modal')),
+        alertClearedAfterRetry: !document.querySelector('[data-remove-read-chunk-error]'),
+        dialogTitle: dialog?.querySelector('#remove-read-title')?.textContent?.trim() ?? null,
+      };
+    })()`);
+
+    expect(outcome).toEqual({
+      unhandled: [],
+      attemptsAfterFailure: 1,
+      alertText: "Remove from read dialog could not be loaded.",
+      focusedTriggerAfterFailure: "recent-11",
+      attemptsAfterRetry: 2,
+      dialogOpenedAfterRetry: true,
+      alertClearedAfterRetry: true,
+      dialogTitle: "Remove from read",
     });
   });
 });

@@ -660,7 +660,7 @@ describe('auth form progressive validation and landmarks in Chromium AXTree', ()
 						import AdminPage from '../routes/admin/+page.svelte';
 						import MarkReadModal from './components/reader/MarkReadModal.svelte';
 						import ReadingHistoryPanel from './components/reader/ReadingHistoryPanel.svelte';
-						import { createMarkReadSubmit } from './reader-form-actions.ts';
+						import { createMarkReadSubmit } from './mark-read-form-action.ts';
 
 						let activeRoute = $state<'login' | 'account' | 'admin' | 'reader-dates' | null>(null);
 						let routeData = $state<Record<string, unknown>>({});
@@ -2132,7 +2132,7 @@ describe('reader modals and reading history FormField accessibility in Chromium 
 						import ReadingHistoryPanel from './components/reader/ReadingHistoryPanel.svelte';
 						import MarkReadModal from './components/reader/MarkReadModal.svelte';
 						import LibrarrModal from './components/reader/LibrarrModal.svelte';
-						import { createMarkReadSubmit } from './reader-form-actions.ts';
+						import { createMarkReadSubmit } from './mark-read-form-action.ts';
 
 						let activeSurface = $state<'history' | 'markRead' | 'librarr' | null>(null);
 						const cacheKey = {};
