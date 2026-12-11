@@ -3837,11 +3837,27 @@ def _validate_quarter_star_rating(
     return int(canonical) if canonical.is_integer() else canonical
 
 
+MAX_READ_REVIEW_LENGTH = 10_000
+READ_REVIEW_MAX_LENGTH_ERROR = "Personal review must be 10,000 characters or fewer"
+
+
+def _validate_read_review(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Personal review must be a string or null")
+    cleaned = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(cleaned) > MAX_READ_REVIEW_LENGTH:
+        raise HTTPException(400, READ_REVIEW_MAX_LENGTH_ERROR)
+    return cleaned
+
+
 class MarkReadIn(BaseModel):
     rating: int | float | None = None
     historical: bool = False
     read_at: str | None = Field(default=None, max_length=64)
     timezone: str | None = Field(default=None, max_length=64)
+    review: str | None = None
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     session_id: str | None = Field(
         default=None,
@@ -3860,11 +3876,17 @@ class MarkReadIn(BaseModel):
     def validate_quarter_star_rating(cls, value: Any) -> int | float | None:
         return _validate_quarter_star_rating(value, blank_http_400=True)
 
+    @field_validator("review", mode="before")
+    @classmethod
+    def validate_review(cls, value: Any) -> str | None:
+        return _validate_read_review(value)
+
 
 class ReadingHistoryRatingIn(BaseModel):
     rating: int | float | None = None
     read_at: str | None = Field(default=None, max_length=64)
     timezone: str | None = Field(default=None, max_length=64)
+    review: str | None = None
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -3885,10 +3907,15 @@ class ReadingHistoryRatingIn(BaseModel):
             return value
         raise ValueError("Completion date must be a string (YYYY, YYYY-MM, or YYYY-MM-DD) or null")
 
+    @field_validator("review", mode="before")
+    @classmethod
+    def validate_review(cls, value: Any) -> str | None:
+        return _validate_read_review(value)
+
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadingHistoryRatingIn":
-        if not ({"rating", "read_at"} & self.model_fields_set):
-            raise ValueError("Provide rating or read_at to update")
+        if not ({"rating", "read_at", "review"} & self.model_fields_set):
+            raise ValueError("Provide rating, read_at, or review to update")
         return self
 
 
@@ -7325,7 +7352,7 @@ def reading_history():
             dict(item)
             for item in connection.execute(
                 "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
-                "openlibrary_work_id,additional_authors FROM reads "
+                "openlibrary_work_id,additional_authors,review FROM reads "
                 f"ORDER BY {READS_RECENT_ORDER_SQL}"
             ).fetchall()
         ]
@@ -7436,6 +7463,7 @@ def reading_history():
                     "read_at": raw["read_at"],
                     "source": raw["source"],
                     "created_at": raw["created_at"],
+                    "review": str(raw.get("review") or ""),
                     "rank_score": best_score,
                     "algorithm_score": None,
                     "algorithm_explanation": [],
@@ -7447,11 +7475,13 @@ def reading_history():
 
 @app.put("/api/reading-history/{read_id}")
 def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn):
-    """Set, change, or clear rating and/or completion date on an existing read entry."""
+    """Set, change, or clear rating, completion date, and/or personal review on an existing read entry."""
     if read_id <= 0:
         raise HTTPException(404, "Read entry not found")
     rating_updated = "rating" in payload.model_fields_set
     read_at_updated = "read_at" in payload.model_fields_set
+    review_updated = "review" in payload.model_fields_set
+    affects_scoring = rating_updated or read_at_updated
     normalized_read_at = (
         _normalize_read_at_input(payload.read_at, payload.timezone)
         if read_at_updated
@@ -7466,14 +7496,15 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             raise HTTPException(404, "Read entry not found")
         new_rating = payload.rating if rating_updated else existing["rating"]
         new_read_at = normalized_read_at if read_at_updated else existing["read_at"]
+        new_review = (payload.review or "") if review_updated else str(existing["review"] or "")
         new_source = str(existing["source"] or "manual")
         if new_source == "demo":
             new_source = "manual_history"
         elif read_at_updated and new_read_at is None and new_source == "manual":
             new_source = "manual_history"
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, source=? WHERE id=?",
-            (new_rating, new_read_at, new_source, read_id),
+            "UPDATE reads SET rating=?, read_at=?, source=?, review=? WHERE id=?",
+            (new_rating, new_read_at, new_source, new_review, read_id),
         )
         updated = dict(
             con.execute(
@@ -7481,18 +7512,22 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 (read_id,),
             ).fetchone()
         )
-        try:
-            reconcile_read_outcomes_in_connection(
-                con,
-                updated,
-                read_at_updated=read_at_updated,
-                rating_updated=rating_updated,
-                read_timezone=validated_iana_timezone(payload.timezone),
-            )
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-    clear_llm_rerank_cache(current_profile_id() or "legacy")
-    job_id = enqueue_followup_job("score")
+        if affects_scoring:
+            try:
+                reconcile_read_outcomes_in_connection(
+                    con,
+                    updated,
+                    read_at_updated=read_at_updated,
+                    rating_updated=rating_updated,
+                    read_timezone=validated_iana_timezone(payload.timezone),
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+    if affects_scoring:
+        clear_llm_rerank_cache(current_profile_id() or "legacy")
+        job_id = enqueue_followup_job("score")
+    else:
+        job_id = None
     raw_rating = updated.get("rating")
     normalized_rating = (
         int(raw_rating)
@@ -7509,6 +7544,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         "read_at": updated.get("read_at"),
         "source": updated.get("source") or "",
         "created_at": updated.get("created_at"),
+        "review": str(updated.get("review") or ""),
         "job_id": job_id,
     }
 
@@ -10251,6 +10287,8 @@ def _mark_candidate_read_in_connection(
     read_at: str | None = None,
     rating_provided: bool = False,
     read_at_provided: bool = False,
+    review: str | None = None,
+    review_provided: bool = False,
     strip_unverified_read_isbn: str = "",
 ):
     demo_existing = con.execute(
@@ -10295,9 +10333,9 @@ def _mark_candidate_read_in_connection(
         )
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
-            "openlibrary_work_id,openlibrary_lookup_attempted_at) "
+            "openlibrary_work_id,openlibrary_lookup_attempted_at,review) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -10307,6 +10345,7 @@ def _mark_candidate_read_in_connection(
                 target_source,
                 openlibrary_work_id,
                 openlibrary_work_id,
+                review or "",
             ),
         )
         read_row_id = int(cursor.lastrowid)
@@ -10336,18 +10375,24 @@ def _mark_candidate_read_in_connection(
         if read_at_provided and target_read_at is None and target_source == "manual":
             target_source = "manual_history"
         target_isbn = existing["isbn"] or (isbn13 or None)
+        target_review = (
+            (review or "")
+            if review_provided
+            else str(existing.get("review") or "")
+        )
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=? WHERE id=?",
+            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=? WHERE id=?",
             (
                 target_rating,
                 target_read_at,
                 target_isbn,
                 target_source,
+                target_review,
                 read_row_id,
             ),
         )
     read = con.execute(
-        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at "
+        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review "
         "FROM reads WHERE id=?",
         (read_row_id,),
     ).fetchone()
@@ -10359,7 +10404,7 @@ def _mark_candidate_read_in_connection(
             (openlibrary_work_id, read["id"]),
         )
         read = con.execute(
-            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at "
+            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review "
             "FROM reads WHERE id=?",
             (read["id"],),
         ).fetchone()
@@ -11174,6 +11219,8 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             read_at=normalized_read_at,
             rating_provided="rating" in payload.model_fields_set,
             read_at_provided="read_at" in payload.model_fields_set,
+            review=payload.review,
+            review_provided="review" in payload.model_fields_set,
             strip_unverified_read_isbn=(
                 unverified_quality_isbn13
                 if unverified_quality_isbn13 and not prior_read_had_quality_isbn
@@ -11233,6 +11280,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "read_at": read["read_at"],
         "source": read["source"],
         "created_at": read["created_at"],
+        "review": str(read["review"] or ""),
         "job_id": job_id,
         "read_work_identities_job_id": read_work_identities_job_id,
         "read_metadata_job_id": read_metadata_job_id,

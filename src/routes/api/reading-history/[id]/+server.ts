@@ -13,6 +13,7 @@ import {
   normalizeIanaTimeZone,
   parseReadAtUpdatePayload,
 } from "#lib/reading-history-dates.js";
+import { parseReadReviewPayload } from "#lib/reading-history-reviews.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 
 type ReadingHistoryRatingResponse = {
@@ -25,6 +26,7 @@ type ReadingHistoryRatingResponse = {
   read_at: string | null;
   source: string;
   created_at: string;
+  review?: string;
   job_id: string | null;
 };
 
@@ -64,13 +66,15 @@ export const PUT: RequestHandler = async ({ params, request }) => {
   const timezone = normalizeIanaTimeZone(record.timezone);
   const hasRating = Object.prototype.hasOwnProperty.call(record, "rating");
   const hasReadAt = Object.prototype.hasOwnProperty.call(record, "read_at");
-  if (!hasRating && !hasReadAt) {
+  const hasReview = Object.prototype.hasOwnProperty.call(record, "review");
+  if (!hasRating && !hasReadAt && !hasReview) {
     return Response.json({ message: RATING_VALIDATION_MESSAGE }, { status: 400 });
   }
 
   const payload: {
     rating?: number | null;
     read_at?: string | null;
+    review?: string;
     timezone?: string;
   } = {};
   if (hasRating) {
@@ -86,6 +90,13 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       return Response.json({ message: parsedReadAt.message }, { status: 400 });
     }
     payload.read_at = parsedReadAt.value;
+  }
+  if (hasReview) {
+    const parsedReview = parseReadReviewPayload(record.review);
+    if (!parsedReview.ok) {
+      return Response.json({ message: parsedReview.message }, { status: 400 });
+    }
+    payload.review = parsedReview.value;
   }
   if (timezone) payload.timezone = timezone;
 
