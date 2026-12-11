@@ -4055,7 +4055,3 @@ def test_read_identity_index_matching_rows_parity_order_and_guards():
         unknown_with_isbn_query,
         candidate_keys=book_row_identity_match_keys(unknown_with_isbn_query),
     ) == [row_known_for_unknown_query]
-
-
-
-

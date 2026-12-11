@@ -892,5 +892,3 @@ def test_check_book_library_status_avoids_per_row_read_identity_rebuilds(
     )
     assert [m["library_status"] for m in annotated_reads_only] == ["read", "read"]
     assert recorded_sizes == [len(all_reads)]
-
-
