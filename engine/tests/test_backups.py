@@ -1979,7 +1979,7 @@ def test_recovery_hold_lock_order_and_lifespan_legacy_active_gate(
     monkeypatch.setattr(main_mod, "initialize", real_init_db)
     profiles.initialize_auth()
     legacy_owner = profiles.create_first_admin("legacy-owner", f"lo-{uuid.uuid4().hex}")
-    second_admin = profiles.create_account(
+    profiles.create_account(
         "second-admin", f"sa-{uuid.uuid4().hex}", role="admin"
     )
     profiles.set_account_status(legacy_owner["id"], "disabled")

@@ -28,7 +28,6 @@ from .http_bounds import (
 from .security import (
     parse_allowed_hosts,
     pinned_stream_async,
-    redact_url,
     resolve_pinned_target_async,
     safe_error_message,
     sanitize_pinned_error_message,

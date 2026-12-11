@@ -4440,7 +4440,6 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
         verify_decision_evidence_replay,
     )
     from afterword_engine.database import (
-        EXPLANATION_READ_LINEAGE_INDEX_MIGRATION_VERSION,
         GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION,
         HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION,
         LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION,

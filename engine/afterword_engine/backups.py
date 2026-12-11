@@ -72,7 +72,6 @@ from .secrets import (
 from .security import safe_error_message
 from .snapshot_manifests import (
     BACKUP_TRIGGERS,
-    MANIFEST_MAX_BYTES,
     MANIFEST_TEMP_PREFIX,
     SAFETY_BACKUP_RETENTION_COUNT,
     collect_snapshot_counts as _collect_snapshot_counts,

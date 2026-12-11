@@ -1304,7 +1304,6 @@ def test_restore_tolerates_known_unreadable_secrets_across_7_retained_snapshots_
             backups.create_backup(trigger="scheduled" if idx % 2 == 0 else "manual")
             for idx in range(3)
         ]
-        all_snaps = [*only_unreadable_snaps, *mixed_snaps]
         assert len(backups.list_backups()) == 7
         for item in backups.list_backups():
             assert item["unreadable_secrets_count"] == 2

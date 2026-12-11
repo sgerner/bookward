@@ -1799,12 +1799,12 @@ def _work_match_keys(item) -> set[tuple[str, str, str]]:
     """
 
     keys: set[tuple[str, str, str]] = set()
-    for field in (
+    for field_name in (
         "openlibrary_work_id",
         "quality_openlibrary_work_id",
         "publication_work_id",
     ):
-        token = _extract_openlibrary_work_token(_row_value(item, field), allow_bare=True)
+        token = _extract_openlibrary_work_token(_row_value(item, field_name), allow_bare=True)
         if token:
             keys.add(("work", "openlibrary", token))
     quality_provider = (
@@ -1821,8 +1821,8 @@ def _work_match_keys(item) -> set[tuple[str, str, str]]:
     ).strip().casefold().replace(" ", "_")
 
     has_explicit_work_id = False
-    for field in ("quality_work_id", "work_id"):
-        raw = str(_row_value(item, field) or "").strip()
+    for field_name in ("quality_work_id", "work_id"):
+        raw = str(_row_value(item, field_name) or "").strip()
         if not raw or _OPEN_LIBRARY_EDITION.search(raw):
             continue
         has_explicit_work_id = True
@@ -2260,12 +2260,12 @@ def book_row_identity_match_keys(item) -> WorkIdentityIndex:
 def book_openlibrary_work_id(item) -> str:
     """Return a normalized Open Library work URL when the row has one."""
 
-    for field in (
+    for field_name in (
         "openlibrary_work_id",
         "quality_openlibrary_work_id",
         "publication_work_id",
     ):
-        token = _extract_openlibrary_work_token(_row_value(item, field), allow_bare=True)
+        token = _extract_openlibrary_work_token(_row_value(item, field_name), allow_bare=True)
         if token:
             return f"/works/{token}"
     provider = str(
@@ -2274,9 +2274,9 @@ def book_openlibrary_work_id(item) -> str:
         or _row_value(item, "provider")
         or ""
     ).strip().casefold().replace(" ", "_")
-    for field in ("quality_work_id", "work_id"):
+    for field_name in ("quality_work_id", "work_id"):
         token = _extract_openlibrary_work_token(
-            _row_value(item, field), allow_bare=(provider == "openlibrary")
+            _row_value(item, field_name), allow_bare=(provider == "openlibrary")
         )
         if token:
             return f"/works/{token}"

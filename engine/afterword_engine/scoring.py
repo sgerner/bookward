@@ -47,7 +47,7 @@ from .jobs import (
 )
 from .ranking import (
     calibrate_publication_era_with_profile,
-    rank_candidates,
+    rank_candidates,  # noqa: F401 - re-exported for callers/tests
     rank_candidates_with_profile,
 )
 from .read_profile import ReadProfile, prepare_read_profile
