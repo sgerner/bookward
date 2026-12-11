@@ -1,0 +1,12 @@
+[project]
+name = "bookward-reflow-audit"
+version = "0.1.0"
+description = "Isolated Playwright tooling environment for scripts/reflow_overlay_audit.py"
+requires-python = ">=3.12"
+dependencies = [
+  "playwright==1.65.3",
+]
+
+[tool.uv]
+package = false
+required-version = "~=0.13.0"

@@ -1,16 +1,13 @@
-import errno
 import functools
 import json
 import logging
 import os
 import re
 import sqlite3
-import stat
 import tempfile
 import threading
 import time
 import weakref
-from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -24,6 +21,12 @@ from .covers import (
     canonical_book_source_url,
     fallback_cover_url,
     is_weak_cover_url,
+)
+from .file_permissions import (
+    chmod_private_file,
+    clear_chmod_warning_inode,
+    is_tolerated_chmod_error,
+    record_chmod_warning_inode,
 )
 from .identity import ReadIdentityIndex, book_identity, book_identity_matches, normalize_key
 from .isbn import isbn_parts_from_amazon_url
@@ -77,40 +80,6 @@ METADATA_PROVENANCE_MAX_BYTES = 8192
 SEEDED_DEFAULT_SOURCES_KEY = "seeded_default_source_urls"
 RESTORE_EPOCH_KEY = "restore_epoch"
 RESTORE_QUIESCENCE_TIMEOUT_SECONDS = 5.0
-_MAX_CHMOD_WARNED_INODES = 4096
-_CHMOD_WARN_LOCK = threading.Lock()
-_CHMOD_WARNED_INODES: OrderedDict[tuple[int, int], None] = OrderedDict()
-_TOLERATED_CHMOD_ERRNOS: frozenset[int] = frozenset(
-    {
-        errno.EPERM,
-        errno.EACCES,
-        errno.ENOTSUP,
-        getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
-        errno.EROFS,
-    }
-)
-
-
-def _is_tolerated_chmod_error(exc: OSError) -> bool:
-    return isinstance(exc, PermissionError) or exc.errno in _TOLERATED_CHMOD_ERRNOS
-
-
-def _clear_chmod_warning_inode(identity: tuple[int, int]) -> None:
-    if not _CHMOD_WARNED_INODES:
-        return
-    with _CHMOD_WARN_LOCK:
-        _CHMOD_WARNED_INODES.pop(identity, None)
-
-
-def _record_chmod_warning_inode(identity: tuple[int, int]) -> bool:
-    with _CHMOD_WARN_LOCK:
-        if identity in _CHMOD_WARNED_INODES:
-            _CHMOD_WARNED_INODES.move_to_end(identity)
-            return False
-        if len(_CHMOD_WARNED_INODES) >= _MAX_CHMOD_WARNED_INODES:
-            _CHMOD_WARNED_INODES.popitem(last=False)
-        _CHMOD_WARNED_INODES[identity] = None
-        return True
 SECRET_SETTING_KEYS: frozenset[str] = frozenset(
     {
         "association_google_books_api_key",
@@ -156,6 +125,7 @@ SHELF_EVIDENCE_MATCH_INDEX_MIGRATION_VERSION = 39
 LLM_RERANK_SETTINGS_MIGRATION_VERSION = 40
 OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION = 43
 LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION = 47
+READS_REVIEW_MIGRATION_VERSION = 48
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2416,6 +2386,12 @@ MIGRATIONS = [
             ON librarr_imports(result_identity, status);
         """,
     ),
+    (
+        READS_REVIEW_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN review TEXT NOT NULL DEFAULT '';
+        """,
+    ),
 ]
 
 # Digest settings are stored in the same encrypted key/value store as the
@@ -2604,7 +2580,7 @@ def _write_tombstone_marker(db_path: Path, **fields) -> None:
     try:
         os.fchmod(descriptor, 0o600)
     except OSError as exc:
-        if not _is_tolerated_chmod_error(exc):
+        if not is_tolerated_chmod_error(exc):
             os.close(descriptor)
             Path(temp_name).unlink(missing_ok=True)
             raise
@@ -2617,14 +2593,20 @@ def _write_tombstone_marker(db_path: Path, **fields) -> None:
         os.replace(temporary, marker)
         try:
             marker.chmod(0o600)
+            try:
+                marker_stat = os.lstat(marker)
+            except OSError:
+                marker_stat = None
+            if marker_stat is not None:
+                clear_chmod_warning_inode((marker_stat.st_dev, marker_stat.st_ino))
         except OSError as exc:
-            if not _is_tolerated_chmod_error(exc) or marker.is_symlink() or not os.access(marker, os.R_OK):
+            if not is_tolerated_chmod_error(exc) or marker.is_symlink() or not os.access(marker, os.R_OK):
                 raise
             try:
                 marker_stat = os.lstat(marker)
             except OSError:
                 marker_stat = None
-            if marker_stat is None or _record_chmod_warning_inode((marker_stat.st_dev, marker_stat.st_ino)):
+            if marker_stat is None or record_chmod_warning_inode((marker_stat.st_dev, marker_stat.st_ino)):
                 LOGGER.warning(
                     "Could not restrict permissions on tombstone marker %s: %s",
                     marker.name,
@@ -3256,49 +3238,17 @@ def _restrict_database_files():
 
     db_path = profile_database_path()
     for path in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
-        try:
-            file_stat = os.lstat(path)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(file_stat.st_mode):
-            raise PermissionError("Database file cannot be a symlink")
-        if not stat.S_ISREG(file_stat.st_mode):
-            raise PermissionError("Database path must be a regular file")
-        identity = (file_stat.st_dev, file_stat.st_ino)
-        try:
-            path.chmod(0o600)
-            _clear_chmod_warning_inode(identity)
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            if not _is_tolerated_chmod_error(exc):
-                raise
-            try:
-                post_stat = os.lstat(path)
-            except FileNotFoundError:
-                if path != db_path:
-                    continue
-                raise
-            if stat.S_ISLNK(post_stat.st_mode) or not stat.S_ISREG(post_stat.st_mode):
-                raise PermissionError("Database file cannot be a symlink") from exc
-            if not os.access(path, os.R_OK):
-                raise PermissionError("Database file is not readable") from exc
-            try:
-                with path.open("rb"):
-                    pass
-            except FileNotFoundError:
-                if path != db_path:
-                    continue
-                raise
-            except OSError as read_exc:
-                raise PermissionError("Database file is not readable") from read_exc
-            warn_identity = (post_stat.st_dev, post_stat.st_ino)
-            if _record_chmod_warning_inode(warn_identity):
-                LOGGER.warning(
-                    "Could not restrict permissions on existing database file %s: %s",
-                    path,
-                    exc,
-                )
+        chmod_private_file(
+            path,
+            label=f"existing database file {path}",
+            logger=LOGGER,
+            error_cls=PermissionError,
+            symlink_error_message="Database file cannot be a symlink",
+            non_regular_error_message="Database path must be a regular file",
+            access_error_message="Database file is not readable",
+            ignore_missing_initial=True,
+            ignore_missing_post=(path != db_path),
+        )
 
 
 def _backfill_source_isbns(con):
@@ -5585,6 +5535,7 @@ def demote_orphaned_recommended_candidates(
     candidate_ids=None,
     *,
     source_id: int | None = None,
+    reconcile_hidden: bool = True,
 ) -> int:
     """Reset recommended rows that lack any remaining enabled owner and reconcile hidden editions."""
 
@@ -5613,7 +5564,8 @@ def demote_orphaned_recommended_candidates(
                 f"WHERE id IN ({marks}) AND status='recommended' AND {no_enabled_owner}",
                 batch,
             ).rowcount
-        reconcile_hidden_candidates(con)
+        if reconcile_hidden:
+            reconcile_hidden_candidates(con)
         return max(0, demoted)
     demoted = max(
         0,
@@ -5626,7 +5578,8 @@ def demote_orphaned_recommended_candidates(
             (int(source_id), int(source_id)),
         ).rowcount,
     )
-    reconcile_hidden_candidates(con)
+    if reconcile_hidden:
+        reconcile_hidden_candidates(con)
     return demoted
 
 

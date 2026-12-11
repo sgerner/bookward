@@ -32,16 +32,12 @@ import httpx
 
 from .catalog_guards import (
     _DERIVATIVE_CATEGORY_PATTERNS,
-    _DERIVATIVE_SUBJECT_PATTERN,
     _FOREIGN_TITLE_LANGUAGE_PATTERNS,
-    _IGNORED_LANGUAGE_CODES,
-    _LANGUAGE_CODE_ALIASES,
-    _ONLY_DERIVATIVE_SUBJECT_PATTERN,
     _non_latin_scripts,
     catalog_derivative_subjects_conflict,
     catalog_edition_markers,
     catalog_language_allowed,
-    catalog_language_codes,
+    catalog_language_codes,  # noqa: F401 - re-exported for callers/tests
     catalog_title_allowed,
 )
 from .config import settings
@@ -76,7 +72,6 @@ from .database import (
     promote_enabled_checked_candidates,
     private_setting,
     recompute_candidate_sources,
-    row,
     rows,
     transaction,
     upsert_settings,
@@ -95,7 +90,6 @@ from .identity import (
     _raw_isbn_disqualified,
     _title_for_catalog_query,
     _title_without_format_suffix,
-    book_author_identity_key,
     book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
     canonical_part,
@@ -103,7 +97,6 @@ from .identity import (
     normalize_key,
     extract_series_info,
 )
-import sqlite3
 from .isbn import canonical_isbn, isbn_parts, isbn_parts_from_source
 from .jobs import (
     QUALITY_RECOVERY_MANUAL_KEY,

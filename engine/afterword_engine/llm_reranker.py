@@ -49,6 +49,7 @@ from .ranking import insert_ranked_explanation
 from .security import (
     PINNED_MAX_CONNECT_ATTEMPTS,
     is_retryable_connect_error,
+    looks_like_local_host,
     parse_public_target,
     redact_url,
     resolve_public_target,
@@ -252,24 +253,6 @@ def _format_host_for_authority(host: str) -> str:
     except ValueError:
         return host
     return f"[{host}]" if parsed_ip.version == 6 else host
-
-
-def _looks_like_local_runtime_host(host: str) -> bool:
-    cleaned = str(host or "").strip().lower().strip("[]").rstrip(".")
-    if not cleaned:
-        return False
-    try:
-        addr = ipaddress.ip_address(cleaned)
-        if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
-            return False
-        return bool(addr.is_loopback or addr.is_private)
-    except ValueError:
-        pass
-    if cleaned == "localhost" or cleaned.endswith(
-        (".localhost", ".local", ".internal", ".lan", ".home.arpa")
-    ):
-        return True
-    return "." not in cleaned
 
 
 def _normalize_ollama_base_url(url: str) -> str:
@@ -596,7 +579,7 @@ def validate_llm_api_url(
             if (
                 adapter.allows_allowlisted_hosts
                 and adapter.mode in {"ollama", "openai-compatible"}
-                and _looks_like_local_runtime_host(requested_host)
+                and looks_like_local_host(requested_host)
             ):
                 raise ValueError(
                     f"{exc}; add trusted local runtime hosts to LLM_RERANK_ALLOWED_HOSTS"
@@ -2218,7 +2201,7 @@ def check_llm_rerank_offline_compatibility(
         )
         raw_scheme = (parsed_raw.scheme or "").lower() if parsed_raw else ""
         if raw_url and (
-            raw_scheme == "http" or _looks_like_local_runtime_host(raw_host)
+            raw_scheme == "http" or looks_like_local_host(raw_host)
         ):
             return {
                 "offline_compatible": False,
@@ -2329,7 +2312,7 @@ def check_llm_rerank_offline_compatibility(
             "message": "Link-local, multicast, and unspecified addresses are not permitted.",
         }
 
-    if _looks_like_local_runtime_host(requested_host):
+    if looks_like_local_host(requested_host):
         return {
             "offline_compatible": False,
             "compatible": False,
