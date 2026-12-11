@@ -8080,14 +8080,14 @@ def test_invalid_storygraph_rating_rolls_back_all_rows(database):
 
 def test_unsupported_csv_headers_name_supported_formats(database):
     expected = (
-        r"Goodreads.*StoryGraph.*BookWyrm.*Calibre.*Open Library.*OpenReads.*LibraryThing"
+        r"Goodreads.*StoryGraph.*BookWyrm.*Calibre.*Open Library.*OpenReads.*LibraryThing.*Title and Author"
     )
     payload = b"Heading,Writer,Rating\nSome Book,Someone,4\n"
     with pytest.raises(ValueError, match=expected):
         import_csv(payload)
-    unidentified_authors = b"Title,Authors,Publisher\nSome Book,Someone,Press\n"
+    missing_author = b"Title,Publisher\nSome Book,Press\n"
     with pytest.raises(ValueError, match=expected):
-        import_csv(unidentified_authors)
+        import_csv(missing_author)
     bad_tsv = b"Item\tCost\nNotebook\t12\n"
     with pytest.raises(ValueError, match=expected):
         import_csv(bad_tsv)

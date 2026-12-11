@@ -231,7 +231,7 @@ On a new install, open `/login` and choose a username, optional display name, an
 
 ### 4. Make it yours
 
-1. Open **Settings** and import a full CSV or TSV export from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, LibraryThing, Hardcover, or Fable. RSS is useful for incremental Goodreads refreshes, while a file export brings in your completed read history and syncs `to-read` and `currently-reading` shelf priors (kept outside Read History and Shortlist).
+1. Open **Settings** and import a full CSV or TSV export from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, LibraryThing, Hardcover, or Fable — or any custom CSV/TSV spreadsheet with `Title` and `Author` columns (plus optional `Rating`, `Status`, `Date Read`, and `ISBN` headers, or start from the **Download CSV template** button in **Settings**). RSS is useful for incremental Goodreads refreshes, while a file export brings in your completed read history and syncs `to-read` and `currently-reading` shelf priors (kept outside Read History and Shortlist).
 2. Open **Sources** and keep only the public lists you trust. Add your own permanent feeds or one-time imports when you find a good list.
 3. Review the explanation on each recommendation, then shortlist the books you want to keep.
 4. Optionally connect Librarr under **Settings** and choose ebook or audiobook as the default waitlist format.

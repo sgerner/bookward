@@ -13,6 +13,7 @@
     Compass,
     Copy,
     Database,
+    Download,
     ExternalLink,
     KeyRound,
     Library,
@@ -64,6 +65,7 @@
     clientFetchErrorMessage,
     payloadErrorMessage,
   } from "#lib/client-errors.js";
+  import { downloadCsvTemplate } from "#lib/csv-template.js";
   import {
     canRunDigestNow,
     canTestDigestChannel,
@@ -2094,19 +2096,45 @@
       >
     </div>
     <p class="mt-1 text-sm leading-6 text-surface-700-300">
-      Import completed books, ratings, and read dates from Goodreads, The StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, LibraryThing, Hardcover, or Fable exports, and sync <code>to-read</code> boosts and <code>currently-reading</code> shelf priors outside Read History and Shortlist. Bookward detects the format automatically, including plain-text <code>.txt</code> TSV exports.
+      Import completed books, ratings, and read dates from 9 built-in trackers or any custom CSV/TSV with <code>Title</code> and <code>Author</code> columns, and sync <code>to-read</code> boosts and <code>currently-reading</code> shelf priors outside Read History and Shortlist. Bookward detects built-in formats and common spreadsheet headers automatically, including plain-text <code>.txt</code> TSV exports.
     </p>
-    <label
-      class="mt-5 block min-w-0 text-sm font-medium text-surface-800-200"
-      >CSV or TSV export<input
-        class="input mt-2"
-        name="file"
-        type="file"
-        accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
-        onchange={handleCsvFileChange}
-        required
-      /></label
+    <div
+      class="mt-3.5 flex flex-wrap items-center gap-1.5 rounded-lg border border-surface-200-800 bg-surface-100-900/60 px-3 py-2"
+      data-testid="csv-recognized-columns"
     >
+      <span class="mr-1 text-xs font-medium text-surface-600-400"
+        >Recognized columns:</span
+      >
+      {#each ["Title", "Author", "Rating", "Status", "Date read", "ISBN"] as col (col)}
+        <code
+          class="rounded bg-primary-500/15 px-1.5 py-0.5 font-mono text-xs text-primary-700-300"
+          >{col}</code
+        >
+      {/each}
+    </div>
+    <div class="mt-4 min-w-0">
+      <label
+        class="block text-sm font-medium text-surface-800-200"
+        for="csv-import-file">CSV or TSV export</label
+      >
+      <div class="mt-2 flex flex-col gap-2.5 sm:flex-row sm:items-center">
+        <input
+          id="csv-import-file"
+          class="input min-w-0 flex-1"
+          name="file"
+          type="file"
+          accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
+          onchange={handleCsvFileChange}
+          required
+        />
+        <button
+          class="btn btn-reflow min-h-11 shrink-0 border border-surface-300-700 preset-tonal-surface"
+          type="button"
+          onclick={downloadCsvTemplate}
+          ><Download size={16} /> Download CSV template</button
+        >
+      </div>
+    </div>
     {#if activeCsvPreview}
       {@const previewIssues = combineCsvIssueRows(
         activeCsvPreview.skipReasons,
