@@ -643,4 +643,3 @@ def test_reading_history_parses_three_part_read_event_key_timezone(database):
         history = client.get("/api/reading-history").json()
         entry = next(item for item in history if item["id"] == read_id)
         assert entry["rank_score"] == pytest.approx(88.5)
-

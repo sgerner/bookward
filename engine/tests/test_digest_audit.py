@@ -1848,5 +1848,3 @@ def test_generic_webhook_pre_delivery_validation_rejects_private_http_and_unauth
         )
         assert res.status_code == 400, res.text
         assert "https" in res.text.lower()
-
-

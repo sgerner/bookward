@@ -1993,5 +1993,3 @@ def test_engine_lifespan_resets_orphaned_pending_librarr_imports_on_startup(data
         assert retried.status_code == 200
         assert retried.json() == {"id": 1, "status": "imported", "remote_id": "wl-after-restart"}
         assert sent_keys == [orphan_key]
-
-

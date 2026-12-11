@@ -7474,4 +7474,3 @@ def test_attribute_read_outcomes_drops_read_timezone_for_timestamp_precision_rea
     parsed = json.loads(ev["metadata"])
     assert parsed["time_precision"] == "timestamp"
     assert "read_timezone" not in parsed
-
