@@ -2499,7 +2499,9 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
         can_snapshot_live = (
             live.is_file() and _file_size(live) > 0 and live_hold is not True
         )
-        safety_backup = create_auth_backup(prune=False) if can_snapshot_live else None
+        safety_backup = (
+            _create_auth_backup_unlocked(prune=False) if can_snapshot_live else None
+        )
         # Persist account tombstones and pending auth-backup scrub obligations
         # before swapping auth.sqlite3 so an interrupted restore never loses
         # tombstone markers or leaves imported snapshots unscrubbed; live
