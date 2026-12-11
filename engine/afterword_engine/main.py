@@ -2275,13 +2275,13 @@ async def _engine_lifespan(app):
                 recovered = recover_orphaned_running_jobs()
             if recovered:
                 LOGGER.info(
-                    "Recovered %d orphaned running job(s) for profile %s during startup",
+                    "Recovered %d expired running job(s) for profile %s during startup",
                     recovered,
                     profile_id,
                 )
         except Exception:
             LOGGER.exception(
-                "Could not recover orphaned running jobs for profile %s during startup",
+                "Could not recover expired running jobs for profile %s during startup",
                 profile_id,
             )
     if not settings.enable_background_loops:
