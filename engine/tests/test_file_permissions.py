@@ -324,3 +324,114 @@ def test_restrict_database_files_skips_vanishing_sidecar_but_raises_on_vanishing
     monkeypatch.setattr(Path, "chmod", vanish_primary_on_chmod)
     with pytest.raises(FileNotFoundError):
         db_module._restrict_database_files()
+
+
+@pytest.mark.parametrize("private_mode", [0o600, 0o400])
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_chmod_private_file_require_private_mode_allows_already_private_file(
+    tmp_path: Path, monkeypatch, caplog, private_mode: int, err_code: int
+):
+    logger = logging.getLogger("test.file_permissions.private_ok")
+    target = tmp_path / "already-private.dat"
+    target.write_bytes(b"secret")
+    target.chmod(private_mode)
+
+    real_chmod = Path.chmod
+
+    def deny_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+        if self == target:
+            raise OSError(err_code, "chmod blocked on restricted mount")
+        return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "chmod", deny_chmod)
+    caplog.set_level(logging.WARNING, logger=logger.name)
+
+    file_permissions.chmod_private_file(
+        target,
+        label="private test file",
+        logger=logger,
+        require_private_mode=True,
+    )
+    assert len(caplog.records) == 1
+
+
+@pytest.mark.parametrize("unsafe_mode", [0o640, 0o644, 0o604, 0o660, 0o601])
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_chmod_private_file_require_private_mode_rejects_group_or_other_access(
+    tmp_path: Path, monkeypatch, caplog, unsafe_mode: int, err_code: int
+):
+    logger = logging.getLogger("test.file_permissions.private_reject")
+    target = tmp_path / "too-broad.dat"
+    target.write_bytes(b"secret")
+    target.chmod(unsafe_mode)
+
+    real_chmod = Path.chmod
+
+    def deny_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
+        if self == target:
+            raise OSError(err_code, "chmod blocked on restricted mount")
+        return real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "chmod", deny_chmod)
+    caplog.set_level(logging.WARNING, logger=logger.name)
+
+    with pytest.raises(PermissionError, match="must not grant group or other access"):
+        file_permissions.chmod_private_file(
+            target,
+            label="private test file",
+            logger=logger,
+            require_private_mode=True,
+            unsafe_mode_error_message="File permissions must not grant group or other access",
+        )
+    assert not caplog.records
+    assert len(file_permissions._CHMOD_WARNED_INODES) == 0
+
+
+def test_fchmod_private_fd_require_private_mode_allows_private_and_rejects_broad(
+    tmp_path: Path, monkeypatch, caplog
+):
+    logger = logging.getLogger("test.file_permissions.fchmod_private")
+    private_file = tmp_path / "private-fd.dat"
+    private_file.write_bytes(b"secret")
+    private_file.chmod(0o600)
+
+    broad_file = tmp_path / "broad-fd.dat"
+    broad_file.write_bytes(b"secret")
+    broad_file.chmod(0o640)
+
+    monkeypatch.setattr(
+        os,
+        "fchmod",
+        lambda fd, mode: (_ for _ in ()).throw(
+            OSError(errno.EPERM, "Operation not permitted")
+        ),
+    )
+    caplog.set_level(logging.WARNING, logger=logger.name)
+
+    with private_file.open("r+b") as handle:
+        file_permissions.fchmod_private_fd(
+            handle.fileno(),
+            label="private temp file",
+            logger=logger,
+            require_private_mode=True,
+            unsafe_mode_error_message="Temp file permissions must not grant group or other access",
+        )
+    assert len(caplog.records) == 1
+
+    with broad_file.open("r+b") as handle:
+        with pytest.raises(PermissionError, match="must not grant group or other access"):
+            file_permissions.fchmod_private_fd(
+                handle.fileno(),
+                label="broad temp file",
+                logger=logger,
+                require_private_mode=True,
+                unsafe_mode_error_message="Temp file permissions must not grant group or other access",
+            )
+    assert len(caplog.records) == 1
+
