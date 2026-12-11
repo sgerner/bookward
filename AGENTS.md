@@ -18,7 +18,9 @@ Run the same local checks enforced by `.github/workflows/ci.yml` before opening 
 # Frontend (npm test requires headless Chrome or Chromium; set CHROME_BIN=/path/to/chrome to override.
 # vite.config.ts routes specs across server, runes, chromium, and chromium-runes by filename suffix
 # and CHROMIUM_SPEC_FILES exceptions; run targeted specs with:
-# npx vitest run --project <server|runes|chromium|chromium-runes> <spec>)
+# npx vitest run --project <server|runes|chromium|chromium-runes> <spec>
+# Targeted local runs leave BOOKWARD_VITEST_CACHE_MANIFEST unset so unrelated cached Vitest
+# bundles stay warm; CI sets it during full npm test runs and prunes unreferenced entries afterward.)
 npm ci
 npm run check
 npm run build
