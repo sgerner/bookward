@@ -111,7 +111,6 @@ _LEGACY_AUTHOR_POLICY_VERSIONS = frozenset(
         "rating-kernel-recency-era-confidence-interaction-installation-slate-v2",
     }
 )
-_LEGACY_V1_V2_DECISION_POLICY_VERSIONS = _LEGACY_AUTHOR_POLICY_VERSIONS
 _LEGACY_DECISION_POLICY_VERSIONS = frozenset(
     {
         *_LEGACY_AUTHOR_POLICY_VERSIONS,
@@ -3051,13 +3050,8 @@ def archive_recommendation_outcome(
         return False
 
 
-# Backward-compatible aliases kept while `shelf_evidence_index` owns the indexing layer.
+# Backward-compatible alias kept while `shelf_evidence_index` owns the indexing layer.
 _candidate_has_shelf_evidence = candidate_has_shelf_evidence
-_batch_payload_has_any_shelf_evidence = batch_payload_shelf_candidate_ids
-_encode_shelf_match_key = encode_shelf_match_key
-_encode_shelf_candidate_key = encode_shelf_candidate_key
-_query_scoring_batch_shelf_matches = query_scoring_batch_shelf_matches
-_query_run_shelf_matches_table = query_run_shelf_matches_table
 
 
 def _iter_live_candidate_identities(connection, existing_tables: set[str], cols_fn):
