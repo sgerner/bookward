@@ -8,7 +8,6 @@ import tempfile
 import threading
 import time
 import weakref
-from collections import OrderedDict
 from collections.abc import Collection, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar

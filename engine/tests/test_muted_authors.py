@@ -3,7 +3,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from afterword_engine import database, digest, main
+from afterword_engine import database, digest
 from afterword_engine.database import (
     MUTED_AUTHORS_SETTING_KEY,
     connect,

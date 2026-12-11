@@ -35,7 +35,6 @@ from .database import (
     transaction,
     upsert_setting,
 )
-from .http_bounds import stream_bytes_async
 from .identity import (
     ReadIdentityIndex,
     WorkIdentityIndex,
