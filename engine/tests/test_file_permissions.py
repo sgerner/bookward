@@ -252,7 +252,6 @@ def test_warning_deduplication_shared_across_all_four_callers(
     monkeypatch.setattr(settings, "db", str(shared_file))
 
     real_chmod = Path.chmod
-    real_fchmod = os.fchmod
 
     def fake_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
         if self.parent == tmp_path:
