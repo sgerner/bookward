@@ -1960,12 +1960,19 @@ def test_engine_lifespan_resets_orphaned_pending_librarr_imports_on_startup(data
 
     with transaction() as con:
         con.execute(
-            "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) VALUES(1,?,'pending')",
+            "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,updated_at) VALUES(1,?,'pending', '2000-01-01 00:00:00')",
             (orphan_key,),
         )
         con.execute(
             "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id) VALUES(2,?,'complete','already-done')",
             (complete_key,),
+        )
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO librarr_imports(candidate_id,idempotency_key,status) "
+            "VALUES(2,?,?)",
+            ("fresh-foreign-attempt", "pending"),
         )
 
     sent_keys: list[str] = []
@@ -1980,11 +1987,17 @@ def test_engine_lifespan_resets_orphaned_pending_librarr_imports_on_startup(data
     with TestClient(app, headers=authenticated_headers()) as client:
         recovered = row("SELECT status,error FROM librarr_imports WHERE idempotency_key=?", (orphan_key,))
         assert recovered["status"] == "failed"
-        assert "restart" in (recovered["error"] or "").lower()
+        assert "expired" in (recovered["error"] or "").lower()
 
         untouched = row("SELECT status,remote_id FROM librarr_imports WHERE idempotency_key=?", (complete_key,))
         assert untouched["status"] == "complete"
         assert untouched["remote_id"] == "already-done"
+        fresh = row(
+            "SELECT status FROM librarr_imports WHERE idempotency_key=?",
+            ("fresh-foreign-attempt",),
+        )
+        assert fresh["status"] == "pending"
+
 
         retried = client.post(
             "/api/recommendations/1/import",

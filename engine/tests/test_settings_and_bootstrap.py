@@ -67,7 +67,7 @@ def test_all_typed_and_string_settings_fields_use_defaults_when_blank_or_whitesp
     blank_value: str,
 ) -> None:
     typed_names = _typed_field_names()
-    assert len(typed_names) == 32
+    assert len(typed_names) == 33
     assert set(TYPED_FIELD_PADDED_SAMPLES) == typed_names
 
     _clean_afterword_env(monkeypatch)

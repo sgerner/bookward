@@ -436,6 +436,16 @@ def _reap_abandoned_jobs() -> int:
             recovered += updated
     return recovered
 
+
+def recover_orphaned_running_jobs() -> int:
+    """Recover expired running job leases during engine startup."""
+
+    with database_lock().shared():
+        epoch = current_restore_epoch()
+        with bind_restore_epoch(epoch):
+            return _reap_abandoned_jobs()
+
+
 def enqueue_job(kind: str, dedupe: bool = False, *, connection=None):
     def _apply(con):
         if dedupe:

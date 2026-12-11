@@ -173,6 +173,7 @@ from .jobs import (
     QUALITY_RETRY_QUARANTINED_BEFORE_KEY,
     enqueue_job,
     fenced_write_transaction,
+    recover_orphaned_running_jobs,
     run_fenced_write_stage,
     verify_active_job_claim,
     worker_loop,
@@ -2316,6 +2317,21 @@ async def _engine_lifespan(app):
         except Exception:
             LOGGER.warning(
                 "Could not reset orphaned pending Librarr wishlist imports for profile %s during startup",
+                profile_id,
+            )
+    for profile_id in sorted(ready_profiles):
+        try:
+            with profile_scope(profile_id):
+                recovered = recover_orphaned_running_jobs()
+            if recovered:
+                LOGGER.info(
+                    "Recovered %d expired running job(s) for profile %s during startup",
+                    recovered,
+                    profile_id,
+                )
+        except Exception:
+            LOGGER.exception(
+                "Could not recover expired running jobs for profile %s during startup",
                 profile_id,
             )
     if not settings.enable_background_loops:
@@ -11722,18 +11738,15 @@ def _librarr_pending_window_modifier() -> str:
 
 
 def _recover_orphaned_librarr_imports() -> int:
-    with connect() as con:
-        has_pending = con.execute(
-            "SELECT 1 FROM librarr_imports WHERE status='pending' LIMIT 1"
-        ).fetchone()
-    if not has_pending:
-        return 0
     with transaction() as con:
         cursor = con.execute(
             "UPDATE librarr_imports "
-            "SET status='failed', error=?, updated_at=CURRENT_TIMESTAMP "
-            "WHERE status='pending'",
-            ("Librarr wishlist import was interrupted by an engine restart",),
+            "SET status="failed", error=?, updated_at=CURRENT_TIMESTAMP "
+            "WHERE status="pending" AND datetime(updated_at) <= datetime("now", ?)",
+            (
+                "Librarr wishlist import expired before engine startup",
+                _librarr_pending_window_modifier(),
+            ),
         )
         return int(cursor.rowcount or 0)
 
