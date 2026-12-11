@@ -5049,6 +5049,177 @@ describe("page actions", () => {
     });
   });
 
+  it("handles invalid audit mode, failed audit jobs, engine errors, and non-quarantined retry responses", async () => {
+    vi.useFakeTimers({ toNotFake: ["setImmediate", "clearImmediate"] });
+    const fetchMock = vi
+      .fn()
+      // 1. auditCatalog failed job with sanitized error
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ job_id: "audit-fail-1", mode: "incremental" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: "failed",
+            error: "Catalog provider timed out",
+            result: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 2. auditCatalog failed job with empty error -> fallback message
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ job_id: "audit-fail-2", mode: "full" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ status: "failed", error: "", result: null }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 3. retryCatalogAudit failed job with empty error -> fallback message
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ job_id: "retry-fail-1", mode: "full" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ status: "failed", error: null, result: null }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 4. auditCatalog engine HTTP error
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ detail: "Catalog audit is already running." }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 5. retryCatalogAudit engine HTTP error
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ detail: "Catalog audit service unavailable." }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 6. retryCatalogAudit non-quarantined pending patch sets can_retry: false
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ job_id: "99887766-retry-pending", mode: "incremental", remaining: 14 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ status: "queued", error: null, result: null }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ status: "queued", error: null, result: null }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const invalidForm = new FormData();
+    invalidForm.set("mode", "deep-scan");
+    const invalidResult = await actions.auditCatalog!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: invalidForm,
+      }),
+    } as never);
+    expect(invalidResult).toMatchObject({
+      status: 400,
+      data: { message: "Choose a valid catalog audit mode." },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const incForm = new FormData();
+    incForm.set("mode", "incremental");
+    const failedAuditWithDetailPromise = actions.auditCatalog!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: incForm,
+      }),
+    } as never);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(await failedAuditWithDetailPromise).toMatchObject({
+      status: 502,
+      data: { message: "Catalog provider timed out" },
+    });
+
+    const fullForm = new FormData();
+    fullForm.set("mode", "full");
+    const failedAuditFallbackPromise = actions.auditCatalog!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: fullForm,
+      }),
+    } as never);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(await failedAuditFallbackPromise).toMatchObject({
+      status: 502,
+      data: { message: "Full catalog audit failed." },
+    });
+
+    const failedRetryFallbackPromise = actions.retryCatalogAudit!({} as never);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(await failedRetryFallbackPromise).toMatchObject({
+      status: 502,
+      data: { message: "Catalog audit retry failed." },
+    });
+
+    const conflictForm = new FormData();
+    conflictForm.set("mode", "incremental");
+    const auditEngineError = await actions.auditCatalog!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: conflictForm,
+      }),
+    } as never);
+    expect(auditEngineError).toMatchObject({
+      status: 409,
+      data: { message: "Catalog audit is already running." },
+    });
+
+    const retryEngineError = await actions.retryCatalogAudit!({} as never);
+    expect(retryEngineError).toMatchObject({
+      status: 503,
+      data: { message: "Bookward's recommendation engine is unavailable." },
+    });
+
+    const pendingRetryPromise = actions.retryCatalogAudit!({} as never);
+    await vi.advanceTimersByTimeAsync(2 * 250);
+    await expect(pendingRetryPromise).resolves.toEqual({
+      message: "Catalog audit retry queued (99887766).",
+      job_id: "99887766-retry-pending",
+      pending: true,
+      reloadWorkspace: false,
+      delta: {
+        catalogAuditPatch: {
+          status: "queued",
+          active: true,
+          mode: "incremental",
+          remaining: 14,
+          job_id: "99887766-retry-pending",
+          last_error: null,
+          can_retry: false,
+        },
+      },
+    });
+  });
+
   it("exposes LLM reranker status, redacted errors, and attempt timestamps from overview", async () => {
     const overview = {
       recommendations: [],
