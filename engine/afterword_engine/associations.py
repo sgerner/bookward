@@ -23,7 +23,6 @@ from .database import (
     RestoreEpochError,
     normalize_key,
     row,
-    rows,
     transaction,
     upsert_candidate_source,
 )
@@ -299,7 +298,7 @@ def persist_associations(
             if not provider or not external_id:
                 continue
             if provider not in source_ids:
-                cursor = con.execute(
+                con.execute(
                     """INSERT OR IGNORE INTO sources(name,url,kind,enabled,is_default,lifecycle)
                     VALUES(?,?,?,?,?,?)""",
                     (

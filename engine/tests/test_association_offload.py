@@ -18,7 +18,6 @@ import pytest
 from afterword_engine import associations, main, profiles
 from afterword_engine.association_sources import common as assoc_common
 from afterword_engine.association_sources.librarything import (
-    LIBRARYTHING_PROVIDER,
     LibraryThingClient,
     librarything_requests_today,
 )
