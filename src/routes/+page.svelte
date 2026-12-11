@@ -779,7 +779,6 @@
       if (decisionFilter !== "read") decisionsLoadError = "";
       decisionsSearch = value;
     } else {
-      discoverLoadError = "";
       discoverSearch = value;
     }
   }
@@ -796,7 +795,6 @@
       decisionsLoadError = "";
       decisionsGenre = value;
     } else {
-      discoverLoadError = "";
       discoverGenre = value;
     }
   }
@@ -1138,7 +1136,10 @@
     hasActiveDiscoverFilter &&
       (filteredDiscoverPending ||
         (discoverLoading && filteredDiscoverLoadedKey !== activeDiscoverFilterKey) ||
-        (filteredDiscoverLoadedKey !== activeDiscoverFilterKey && !discoverLoadError)),
+        (filteredDiscoverLoadedKey !== activeDiscoverFilterKey &&
+          !discoverLoadError &&
+          discoverRunRetryMode !== "initial" &&
+          discoverRunRetryMode !== "refresh")),
   );
   const discoverBooks = $derived.by(() => {
     if (!hasActiveDiscoverFilter) return unfilteredDiscoverBooks;

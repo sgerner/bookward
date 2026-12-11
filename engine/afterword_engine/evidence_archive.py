@@ -25,6 +25,7 @@ MAX_JSON_DEPTH = 8
 MAX_VECTOR_DIMENSIONS = 8_192
 SUPPORTED_ARCHIVE_SCHEMA_VERSIONS = frozenset({1, 2})
 WORKER_YIELD_SECONDS = 0.0002
+_VECTOR_HASH_QUERY_CHUNK_SIZE = 400
 
 
 def worker_yield() -> None:
@@ -35,18 +36,20 @@ _ALLOWED_VECTOR_LINK_TABLES: dict[tuple[str, str], tuple[str, str]] = {
     ("recommendation_run_evidence_vectors", "run_id"): (
         "INSERT INTO recommendation_run_evidence_vectors("
         "run_id,entity_type,entity_id,artifact_hash) VALUES(?,?,?,?)",
-        "SELECT v.backend,v.model,v.dimensions,v.encoding,v.vector "
+        "SELECT r.entity_type,r.entity_id,r.artifact_hash,"
+        "v.backend,v.model,v.dimensions,v.encoding,v.vector "
         "FROM recommendation_run_evidence_vectors r "
         "JOIN recommendation_evidence_vectors v ON v.artifact_hash=r.artifact_hash "
-        "WHERE r.run_id=? AND r.entity_type=? AND r.entity_id=? AND r.artifact_hash=?",
+        "WHERE r.run_id=? AND r.artifact_hash IN ({marks})",
     ),
     ("scoring_batch_vectors", "batch_id"): (
         "INSERT INTO scoring_batch_vectors("
         "batch_id,entity_type,entity_id,artifact_hash) VALUES(?,?,?,?)",
-        "SELECT v.backend,v.model,v.dimensions,v.encoding,v.vector "
+        "SELECT r.entity_type,r.entity_id,r.artifact_hash,"
+        "v.backend,v.model,v.dimensions,v.encoding,v.vector "
         "FROM scoring_batch_vectors r "
         "JOIN recommendation_evidence_vectors v ON v.artifact_hash=r.artifact_hash "
-        "WHERE r.batch_id=? AND r.entity_type=? AND r.entity_id=? AND r.artifact_hash=?",
+        "WHERE r.batch_id=? AND r.artifact_hash IN ({marks})",
     ),
 }
 
@@ -666,8 +669,8 @@ def enforce_archive_quota(
     )
     existing_hashes: set[str] = set()
     ordered_hashes = list(unique_vector_bytes)
-    for start in range(0, len(ordered_hashes), 400):
-        batch_hashes = ordered_hashes[start : start + 400]
+    for start in range(0, len(ordered_hashes), _VECTOR_HASH_QUERY_CHUNK_SIZE):
+        batch_hashes = ordered_hashes[start : start + _VECTOR_HASH_QUERY_CHUNK_SIZE]
         marks = ",".join("?" for _ in batch_hashes)
         existing_hashes.update(
             str(row["artifact_hash"])
@@ -700,38 +703,86 @@ def persist_vector_artifacts(
     collision_label: str,
 ) -> None:
     insert_link_sql, _ = _ALLOWED_VECTOR_LINK_TABLES[(link_table, owner_column)]
-    in_worker = threading.current_thread() is not threading.main_thread()
-    for idx, (descriptor, raw, artifact_hash) in enumerate(vector_records):
-        if in_worker and idx and idx % 64 == 0:
-            time.sleep(WORKER_YIELD_SECONDS)
-        connection.execute(
-            "INSERT OR IGNORE INTO recommendation_evidence_vectors("
-            "artifact_hash,backend,model,dimensions,encoding,vector) "
-            "VALUES(?,?,?,?,?,?)",
-            (
-                artifact_hash,
-                descriptor["backend"],
-                descriptor["model"],
-                descriptor["dimensions"],
-                "float32-le",
-                raw,
-            ),
-        )
-        stored = connection.execute(
-            "SELECT vector FROM recommendation_evidence_vectors WHERE artifact_hash=?",
-            (artifact_hash,),
-        ).fetchone()
-        if stored is None or bytes(stored["vector"]) != raw:
-            raise ValueError(f"{collision_label} vector artifact hash collision")
-        connection.execute(
-            insert_link_sql,
+    unique_vectors: dict[str, tuple[Mapping[str, Any], bytes]] = {}
+    link_rows: list[tuple[str, Any, Any, str]] = []
+    for descriptor, raw, artifact_hash in vector_records:
+        existing_entry = unique_vectors.get(artifact_hash)
+        if existing_entry is not None:
+            if existing_entry[1] != raw:
+                raise ValueError(f"{collision_label} vector artifact hash collision")
+        else:
+            unique_vectors[artifact_hash] = (descriptor, raw)
+        link_rows.append(
             (
                 owner_id,
                 descriptor["entity_type"],
                 descriptor["entity_id"],
                 artifact_hash,
-            ),
+            )
         )
+    if not link_rows:
+        return
+
+    ordered_hashes = list(unique_vectors)
+    existing_hashes: set[str] = set()
+    for start in range(0, len(ordered_hashes), _VECTOR_HASH_QUERY_CHUNK_SIZE):
+        batch_hashes = ordered_hashes[start : start + _VECTOR_HASH_QUERY_CHUNK_SIZE]
+        marks = ",".join("?" for _ in batch_hashes)
+        for row in connection.execute(
+            "SELECT artifact_hash, vector FROM recommendation_evidence_vectors "
+            f"WHERE artifact_hash IN ({marks})",
+            batch_hashes,
+        ).fetchall():
+            stored_hash = str(row["artifact_hash"])
+            if bytes(row["vector"]) != unique_vectors[stored_hash][1]:
+                raise ValueError(f"{collision_label} vector artifact hash collision")
+            existing_hashes.add(stored_hash)
+
+    missing_hashes = [
+        artifact_hash
+        for artifact_hash in ordered_hashes
+        if artifact_hash not in existing_hashes
+    ]
+    if missing_hashes:
+        missing_rows = [
+            (
+                artifact_hash,
+                unique_vectors[artifact_hash][0]["backend"],
+                unique_vectors[artifact_hash][0]["model"],
+                unique_vectors[artifact_hash][0]["dimensions"],
+                "float32-le",
+                unique_vectors[artifact_hash][1],
+            )
+            for artifact_hash in missing_hashes
+        ]
+        cursor = connection.executemany(
+            "INSERT OR IGNORE INTO recommendation_evidence_vectors("
+            "artifact_hash,backend,model,dimensions,encoding,vector) "
+            "VALUES(?,?,?,?,?,?)",
+            missing_rows,
+        )
+        if cursor is None or cursor.rowcount != len(missing_rows):
+            verified_missing: set[str] = set()
+            for start in range(0, len(missing_hashes), _VECTOR_HASH_QUERY_CHUNK_SIZE):
+                batch_hashes = missing_hashes[
+                    start : start + _VECTOR_HASH_QUERY_CHUNK_SIZE
+                ]
+                marks = ",".join("?" for _ in batch_hashes)
+                for row in connection.execute(
+                    "SELECT artifact_hash, vector FROM recommendation_evidence_vectors "
+                    f"WHERE artifact_hash IN ({marks})",
+                    batch_hashes,
+                ).fetchall():
+                    stored_hash = str(row["artifact_hash"])
+                    if bytes(row["vector"]) != unique_vectors[stored_hash][1]:
+                        raise ValueError(
+                            f"{collision_label} vector artifact hash collision"
+                        )
+                    verified_missing.add(stored_hash)
+            if len(verified_missing) != len(missing_hashes):
+                raise ValueError(f"{collision_label} vector artifact hash collision")
+
+    connection.executemany(insert_link_sql, link_rows)
 
 
 def _capitalize_label(label: str) -> str:
@@ -776,35 +827,79 @@ def load_verified_vectors(
     owner_column: str,
     artifact_label: str,
 ) -> list[dict[str, Any]]:
-    _, select_linked_sql = _ALLOWED_VECTOR_LINK_TABLES[(link_table, owner_column)]
+    _, select_linked_batch_sql = _ALLOWED_VECTOR_LINK_TABLES[(link_table, owner_column)]
     label_cap = _capitalize_label(artifact_label)
-    vectors: list[dict[str, Any]] = []
+    parsed_descriptors: list[tuple[dict[str, Any], str, int, str]] = []
+    unique_hashes: list[str] = []
+    seen_hashes: set[str] = set()
     for descriptor in descriptors:
         if not isinstance(descriptor, dict):
             raise ValueError(f"{label_cap} vector manifest is invalid")
         artifact_hash = str(descriptor.get("artifact_hash") or "")
         entity_type = str(descriptor.get("entity_type") or "")
         entity_id = int(descriptor.get("entity_id") or 0)
-        linked = connection.execute(
-            select_linked_sql,
-            (owner_id, entity_type, entity_id, artifact_hash),
-        ).fetchone()
+        parsed_descriptors.append((descriptor, entity_type, entity_id, artifact_hash))
+        if artifact_hash not in seen_hashes:
+            seen_hashes.add(artifact_hash)
+            unique_hashes.append(artifact_hash)
+
+    linked_rows: dict[tuple[str, int, str], Any] = {}
+    for start in range(0, len(unique_hashes), _VECTOR_HASH_QUERY_CHUNK_SIZE):
+        batch_hashes = unique_hashes[start : start + _VECTOR_HASH_QUERY_CHUNK_SIZE]
+        marks = ",".join("?" for _ in batch_hashes)
+        for row in connection.execute(
+            select_linked_batch_sql.format(marks=marks),
+            (owner_id, *batch_hashes),
+        ).fetchall():
+            linked_rows[
+                (str(row["entity_type"]), int(row["entity_id"]), str(row["artifact_hash"]))
+            ] = row
+
+    verified_by_hash: dict[str, tuple[str, str, int, str, bytes, str, str]] = {}
+    vectors: list[dict[str, Any]] = []
+    for descriptor, entity_type, entity_id, artifact_hash in parsed_descriptors:
+        linked = linked_rows.get((entity_type, entity_id, artifact_hash))
         if linked is None:
             raise ValueError(f"{label_cap} vector artifact is missing")
-        raw = bytes(linked["vector"])
-        dimensions = int(linked["dimensions"])
-        expected_artifact_hash, expected_vector_sha256 = compute_vector_digests(
-            backend=str(linked["backend"]),
-            model=str(linked["model"]),
-            dimensions=dimensions,
-            raw=raw,
-            encoding=str(linked["encoding"]),
-        )
+        cached = verified_by_hash.get(artifact_hash)
+        if cached is None:
+            raw = bytes(linked["vector"])
+            dimensions = int(linked["dimensions"])
+            backend = str(linked["backend"])
+            model = str(linked["model"])
+            encoding = str(linked["encoding"])
+            expected_artifact_hash, expected_vector_sha256 = compute_vector_digests(
+                backend=backend,
+                model=model,
+                dimensions=dimensions,
+                raw=raw,
+                encoding=encoding,
+            )
+            cached = (
+                backend,
+                model,
+                dimensions,
+                encoding,
+                raw,
+                expected_artifact_hash,
+                expected_vector_sha256,
+            )
+            verified_by_hash[artifact_hash] = cached
+        else:
+            (
+                backend,
+                model,
+                dimensions,
+                encoding,
+                raw,
+                expected_artifact_hash,
+                expected_vector_sha256,
+            ) = cached
         if (
-            str(linked["encoding"]) != "float32-le"
+            encoding != "float32-le"
             or descriptor.get("encoding") != "float32-le"
-            or descriptor.get("backend") != str(linked["backend"])
-            or descriptor.get("model") != str(linked["model"])
+            or descriptor.get("backend") != backend
+            or descriptor.get("model") != model
             or int(descriptor.get("dimensions") or 0) != dimensions
             or len(raw) != dimensions * 4
             or expected_artifact_hash != artifact_hash
