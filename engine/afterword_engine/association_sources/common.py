@@ -9,6 +9,7 @@ import httpx
 
 from ..associations import record_association_request
 from ..identity import book_identity
+from ..jobs import run_fenced_write_stage
 from ..security import resolve_pinned_target_async, send_pinned_json_async
 
 
@@ -64,7 +65,11 @@ async def fetch_pinned_association_json(
             if on_response is not None:
                 on_response(response)
     except Exception:
-        record_association_request(provider, request_key, "error")
+        await run_fenced_write_stage(
+            record_association_request, provider, request_key, "error"
+        )
         raise
-    record_association_request(provider, request_key, "ok")
+    await run_fenced_write_stage(
+        record_association_request, provider, request_key, "ok"
+    )
     return payload, response.headers

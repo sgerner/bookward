@@ -67,6 +67,7 @@ import {
   type ApiTokenScope,
 } from "#lib/api-tokens.js";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
+import type { MutedAuthor } from "#lib/muted-authors.js";
 import {
   INVALID_LLM_RERANK_MODE_MESSAGE,
   parseLlmRerankMode,
@@ -191,6 +192,7 @@ type Overview = {
       last_used_at: string | null;
       revoked_at: string | null;
     }>;
+    muted_authors?: MutedAuthor[];
     unreadable_secrets?: string[];
   };
 };
@@ -548,6 +550,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           digest: defaultDigest,
           llm_rerank: toProfileLlmRerank(undefined),
           api_tokens: [],
+          muted_authors: [] as MutedAuthor[],
           unreadable_secrets: [] as string[],
         },
       };
@@ -793,6 +796,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       // restarted onto the API-token migration.
       api_tokens: Array.isArray(overview.settings.api_tokens)
         ? overview.settings.api_tokens
+        : [],
+      muted_authors: Array.isArray(overview.settings.muted_authors)
+        ? overview.settings.muted_authors.filter(
+            (entry): entry is MutedAuthor =>
+              Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
+          )
         : [],
       unreadable_secrets: Array.isArray(overview.settings.unreadable_secrets)
         ? overview.settings.unreadable_secrets
@@ -1631,6 +1640,92 @@ export const actions: Actions = {
         ...(parsedItems.some((item) => item.status !== "recommended")
           ? { undone_items: parsedItems }
           : {}),
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  muteAuthor: async ({ request }) => {
+    const data = await request.formData();
+    const author = z
+      .string()
+      .trim()
+      .min(1, "Author name is required.")
+      .max(256, "Author name is too long.")
+      .safeParse(data.get("author"));
+    if (!author.success) {
+      return fail(400, { message: "Author name is required." });
+    }
+    try {
+      const result = await engine<{
+        muted?: MutedAuthor;
+        added?: boolean;
+        muted_authors?: MutedAuthor[];
+      }>("/api/settings/muted-authors", {
+        method: "POST",
+        body: JSON.stringify({ author: author.data }),
+      });
+      const mutedAuthors = Array.isArray(result?.muted_authors)
+        ? result.muted_authors
+        : [];
+      const muted = result?.muted ?? {
+        key: author.data.toLowerCase(),
+        name: author.data,
+      };
+      return {
+        message: `Muted ${muted.name}. Hidden from Discover and weekly digests.`,
+        undo_muted_author: muted,
+        undo_label: `muting ${muted.name}`,
+        delta: {
+          profile: {
+            muted_authors: mutedAuthors,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  unmuteAuthor: async ({ request }) => {
+    const data = await request.formData();
+    const key = z
+      .string()
+      .trim()
+      .min(1, "Muted author key is required.")
+      .max(256, "Muted author key is too long.")
+      .safeParse(data.get("key"));
+    const fallbackName = z
+      .string()
+      .trim()
+      .max(256)
+      .catch("")
+      .parse(data.get("name"));
+    if (!key.success) {
+      return fail(400, { message: "Muted author key is required." });
+    }
+    try {
+      const result = await engine<{
+        removed?: boolean;
+        unmuted?: MutedAuthor | null;
+        muted_authors?: MutedAuthor[];
+      }>("/api/settings/muted-authors/unmute", {
+        method: "POST",
+        body: JSON.stringify({ key: key.data }),
+      });
+      const mutedAuthors = Array.isArray(result?.muted_authors)
+        ? result.muted_authors
+        : [];
+      const unmutedName = result?.unmuted?.name?.trim() || fallbackName;
+      return {
+        message: unmutedName
+          ? `Unmuted ${unmutedName}.`
+          : "Author unmuted.",
+        reloadWorkspace: true,
+        delta: {
+          profile: {
+            muted_authors: mutedAuthors,
+          },
+        },
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });

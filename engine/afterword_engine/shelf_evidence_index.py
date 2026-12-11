@@ -719,18 +719,6 @@ def batch_payload_shelf_match_rows_with_status(
     return sorted(rows_set), fully_indexed
 
 
-def batch_payload_shelf_match_rows(
-    batch_id: str,
-    payload: Mapping[str, Any],
-    *,
-    identity_cache: ShelfIdentityKeyCache | None = None,
-) -> list[tuple[str, str, str, str, int]]:
-    rows, _ = batch_payload_shelf_match_rows_with_status(
-        batch_id, payload, identity_cache=identity_cache
-    )
-    return rows
-
-
 def run_pools_shelf_match_rows_with_status(
     run_id: str,
     pools: Mapping[str, Any],
@@ -785,22 +773,6 @@ def run_pools_shelf_match_rows_with_status(
             for key_kind, match_key in entries:
                 rows_set.add((key_kind, match_key, prov, run_id))
     return sorted(rows_set), fully_indexed
-
-
-def run_pools_shelf_match_rows(
-    run_id: str,
-    pools: Mapping[str, Any],
-    *,
-    stage_delta_keys: frozenset[str] = DEFAULT_STAGE_DELTA_KEYS,
-    identity_cache: ShelfIdentityKeyCache | None = None,
-) -> list[tuple[str, str, str, str]]:
-    rows, _ = run_pools_shelf_match_rows_with_status(
-        run_id,
-        pools,
-        stage_delta_keys=stage_delta_keys,
-        identity_cache=identity_cache,
-    )
-    return rows
 
 
 def exposure_shelf_match_rows_with_status(

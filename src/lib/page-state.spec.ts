@@ -3591,6 +3591,78 @@ describe("isOneTimeSourceCompleted", () => {
       }),
     ).toBe(false);
   });
+
+  it("reconciles unknown DORMANT_CHECK_STATUS candidate shortlist deltas via fallbackSnapshots without polluting Discover", () => {
+    const dormantBook: TestBook = book(909, "checked");
+    const fallbackSnapshots = new Map<number, TestBook>([[909, dormantBook]]);
+    const baselineShortlistIds = new Set<number>();
+
+    // Unhydrated Shortlist with 11 existing server items; newly checked book 909 is absent from all slices.
+    const afterShortlist = applyBookStatusDeltas(
+      {
+        serverBooks: [book(1, "recommended")],
+        serverShortlistBooks: [],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [{ id: 909, status: "saved" }],
+      { fallbackSnapshots },
+    );
+
+    expect(afterShortlist.serverShortlistBooks.map((b) => [b.id, b.status])).toEqual([
+      [909, "saved"],
+    ]);
+    expect(afterShortlist.serverBooks.map((b) => b.id)).toEqual([1]);
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: false,
+        serverShortlistCount: 11,
+        baselineShortlistIds,
+        effectiveBooks: [
+          ...afterShortlist.serverBooks,
+          ...afterShortlist.serverShortlistBooks,
+        ],
+      }),
+    ).toBe(12);
+
+    // Removing or undoing back to dormant "checked" removes it from shortlist count and never inserts into Discover.
+    const afterUndo = applyBookStatusDeltas(
+      {
+        serverBooks: afterShortlist.serverBooks,
+        serverShortlistBooks: afterShortlist.serverShortlistBooks,
+        serverDecisions: afterShortlist.serverDecisions,
+        digestReviewBooks: afterShortlist.digestReviewBooks,
+        additionalDiscoverBooks: afterShortlist.additionalDiscoverBooks,
+        additionalDecisionBooks: afterShortlist.additionalDecisionBooks,
+        filteredDiscoverBooks: afterShortlist.filteredDiscoverBooks,
+        queriedDecisionBooks: afterShortlist.queriedDecisionBooks,
+        detachedBooks: afterShortlist.detachedBooks,
+      },
+      [{ id: 909, status: "checked" }],
+    );
+
+    expect(afterUndo.serverShortlistBooks.map((b) => [b.id, b.status])).toEqual([
+      [909, "checked"],
+    ]);
+    expect(afterUndo.serverBooks.map((b) => b.id)).toEqual([1]);
+    expect(afterUndo.detachedBooks.has(909)).toBe(false);
+    expect(
+      computeShortlistTotalCount({
+        hydratedSaved: false,
+        serverShortlistCount: 11,
+        baselineShortlistIds,
+        effectiveBooks: [
+          ...afterUndo.serverBooks,
+          ...afterUndo.serverShortlistBooks,
+        ],
+      }),
+    ).toBe(11);
+  });
 });
 
 describe("preserve active undo caches across refreshes", () => {

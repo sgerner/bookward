@@ -1453,6 +1453,18 @@ def test_ci_workflow_engine_compiles_all_python_trees_and_verifies_clis():
     )
     assert compile_cmd in agents_md
 
+    mypy_step = next(
+        (step for step in ci["jobs"]["engine"]["steps"] if step.get("name") == "Python type check"),
+        None,
+    )
+    assert mypy_step is not None
+    assert not mypy_step.get("continue-on-error", False)
+    mypy_cmd = mypy_step["run"].strip()
+    assert mypy_cmd == (
+        "uv run --project engine mypy --config-file engine/pyproject.toml engine/afterword_engine"
+    )
+    assert mypy_cmd in agents_md
+
     tracked_py = subprocess.run(
         ["git", "ls-files", "*.py"],
         cwd=REPO_ROOT,
