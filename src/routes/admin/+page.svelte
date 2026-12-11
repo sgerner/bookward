@@ -4,6 +4,7 @@
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import LogoutMenuForm from '#lib/components/LogoutMenuForm.svelte';
 	import ProfileField from '#lib/components/ProfileField.svelte';
+	import StatusRegion from '#lib/components/StatusRegion.svelte';
 	import { formatWaitDuration } from '#lib/lockout-ui.js';
 	import {
 		adminFormId,
@@ -51,12 +52,20 @@
 
 	let copiedUrl = $state('');
 	let copyError = $state('');
-	async function copySetupLink(linkUrl: string) {
+	let copyStatusMessage = $state('');
+	let copyStatusSeq = $state(0);
+	async function copySetupLink(linkUrl: string, linkType: 'invite' | 'reset') {
 		copyError = '';
 		try {
 			await navigator.clipboard.writeText(linkUrl);
 			copiedUrl = linkUrl;
+			copyStatusMessage =
+				linkType === 'reset'
+					? 'Reset link copied to clipboard.'
+					: 'Setup link copied to clipboard.';
+			copyStatusSeq += 1;
 		} catch {
+			copyStatusMessage = '';
 			copyError = 'Could not copy automatically. Select the link field and copy it manually.';
 		}
 	}
@@ -160,6 +169,12 @@
 
 <a href="#main-content" class="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:btn focus:preset-filled-primary-500">Skip to content</a>
 <main id="main-content" tabindex="-1" class="mx-auto max-w-4xl px-4 py-10 sm:px-6">
+	<StatusRegion
+		message={copyStatusMessage}
+		immediate
+		announceOnMount
+		contextKey={String(copyStatusSeq)}
+	/>
 	<div class="flex flex-wrap items-center justify-between gap-3">
 		<a href="/" class="inline-flex min-h-11 items-center text-primary-600-400">← Bookward</a>
 		<LogoutMenuForm
@@ -205,7 +220,7 @@
 					<button
 						type="button"
 						class="btn btn-sm btn-reflow preset-filled-primary-500"
-						onclick={() => copySetupLink(createdSetupLink.url)}
+						onclick={() => copySetupLink(createdSetupLink.url, createdSetupLink.purpose)}
 					>
 						{#if copiedUrl === createdSetupLink.url}
 							<Check size={15} aria-hidden="true" /> Copied
@@ -593,7 +608,7 @@
 									<button
 										type="button"
 										class="btn btn-sm btn-reflow preset-filled-primary-500"
-										onclick={() => copySetupLink(rowSetupLink.url)}
+										onclick={() => copySetupLink(rowSetupLink.url, rowSetupLink.purpose)}
 									>
 										{#if copiedUrl === rowSetupLink.url}
 											<Check size={15} aria-hidden="true" /> Copied
