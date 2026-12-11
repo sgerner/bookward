@@ -27,7 +27,15 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import xml.etree.ElementTree as ET
 import feedparser
 import httpx
-from bs4 import BeautifulSoup, Tag
+from bs4 import (
+    BeautifulSoup,
+    Comment,
+    Declaration,
+    Doctype,
+    NavigableString,
+    ProcessingInstruction,
+    Tag,
+)
 from .catalog_guards import (
     catalog_derivative_subjects_conflict,
     catalog_language_allowed,
@@ -11501,6 +11509,77 @@ async def scan_source(source):
 
 
 _PASTED_ISBN_RE = re.compile(r"\b(?:97[89][-\s]?)?\d{1,5}[-\s]?\d{1,7}[-\s]?\d{1,7}[-\s]?[\dXx]\b")
+_PASTED_HTML_TAG_RE = re.compile(
+    r"</?(?:a|abbr|address|article|aside|b|blockquote|body|br|caption|cite|code|dd|del|details|dfn|div|dl|dt|em|fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hr|html|i|img|ins|kbd|li|main|mark|nav|noscript|ol|p|pre|q|s|script|section|small|span|strong|style|sub|summary|sup|table|tbody|td|tfoot|th|thead|time|title|tr|u|ul)\b[^>]*>",
+    re.IGNORECASE,
+)
+_PASTED_HTML_BLOCK_TAGS = frozenset(
+    {
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "dd",
+        "details",
+        "div",
+        "dl",
+        "dt",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "li",
+        "main",
+        "nav",
+        "ol",
+        "p",
+        "pre",
+        "section",
+        "summary",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "tr",
+        "ul",
+    }
+)
+_PASTED_HTML_INLINE_TAGS = frozenset(
+    {
+        "a",
+        "abbr",
+        "b",
+        "cite",
+        "code",
+        "del",
+        "dfn",
+        "em",
+        "i",
+        "ins",
+        "kbd",
+        "mark",
+        "q",
+        "s",
+        "small",
+        "span",
+        "strong",
+        "sub",
+        "sup",
+        "time",
+        "u",
+    }
+)
 _PASTED_MD_LINK_RE = re.compile(r"\[([^\[\]]+)\]\(([^()\s]+)\)")
 _PASTED_TRAILING_YEAR_RE = re.compile(r",\s*(?:19|20)\d{2}\s*$")
 _PASTED_PAREN_SERIES_RE = re.compile(
@@ -11689,6 +11768,134 @@ _PASTED_BY_ROLE_CLAUSE_RE = re.compile(
 )
 
 
+def _extract_pasted_html_text(text: str) -> str:
+    if "<" not in text or ">" not in text or not _PASTED_HTML_TAG_RE.search(text):
+        return text
+    soup = BeautifulSoup(text, "html.parser")
+    for tag in soup.find_all(["script", "style"]):
+        tag.decompose()
+    chunks: list[str] = []
+
+    def _walk(node, *, in_inline: bool = False) -> None:
+        if isinstance(node, Tag):
+            name = (node.name or "").lower()
+            if name in ("script", "style"):
+                return
+            if name == "br":
+                chunks.append("\n")
+                return
+            is_block = name in _PASTED_HTML_BLOCK_TAGS
+            next_inline = in_inline or (name in _PASTED_HTML_INLINE_TAGS)
+            if is_block:
+                chunks.append("\n")
+                next_inline = False
+            for child in node.children:
+                _walk(child, in_inline=next_inline)
+            if is_block:
+                chunks.append("\n")
+        elif isinstance(node, NavigableString) and not isinstance(
+            node, (Comment, Declaration, Doctype, ProcessingInstruction)
+        ):
+            val = str(node)
+            if in_inline and ("\n" in val or "\r" in val):
+                val = re.sub(r"[\r\n]+", " ", val)
+            chunks.append(val)
+
+    _walk(soup)
+    return "".join(chunks)
+
+
+def _is_valid_pasted_isbn_token(token: str) -> bool:
+    compact = re.sub(r"[-\s]", "", token)
+    if len(compact) == 13:
+        return compact.isdigit() and compact.startswith(("978", "979"))
+    if len(compact) == 10:
+        return compact[:9].isdigit() and (compact[9].isdigit() or compact[9] in "Xx")
+    return False
+
+
+def _find_pasted_isbn_label_start(text: str, isbn_start: int, min_pos: int) -> int:
+    pos = isbn_start
+    while pos > min_pos and text[pos - 1].isspace():
+        pos -= 1
+    if pos > min_pos and text[pos - 1] in ":#":
+        pos -= 1
+        while pos > min_pos and text[pos - 1].isspace():
+            pos -= 1
+    if pos - 2 >= min_pos and text[pos - 2 : pos] in ("10", "13"):
+        suffix_start = pos - 2
+        if suffix_start > min_pos and (
+            text[suffix_start - 1] == "-" or text[suffix_start - 1].isspace()
+        ):
+            suffix_start -= 1
+        if (
+            suffix_start - 4 >= min_pos
+            and text[suffix_start - 4 : suffix_start].lower() == "isbn"
+        ):
+            label_start = suffix_start - 4
+            if label_start == 0 or not (
+                text[label_start - 1].isalnum() or text[label_start - 1] == "_"
+            ):
+                return label_start
+    if pos - 4 >= min_pos and text[pos - 4 : pos].lower() == "isbn":
+        label_start = pos - 4
+        if label_start == 0 or not (
+            text[label_start - 1].isalnum() or text[label_start - 1] == "_"
+        ):
+            return label_start
+    return isbn_start
+
+
+def _strip_pasted_punct_before_closers(text: str) -> str:
+    out: list[str] = []
+    for ch in text:
+        if ch in ".)]":
+            idx = len(out)
+            while idx > 0 and out[idx - 1].isspace():
+                idx -= 1
+            punct_idx = idx
+            while punct_idx > 0 and out[punct_idx - 1] in ",;:":
+                punct_idx -= 1
+            if punct_idx < idx:
+                del out[punct_idx:]
+        out.append(ch)
+    return "".join(out)
+
+
+def _strip_pasted_isbn(text: str) -> tuple[str, str]:
+    isbn_val = ""
+    parts: list[str] = []
+    last_pos = 0
+    for match in _PASTED_ISBN_RE.finditer(text):
+        token = match.group(0)
+        if not _is_valid_pasted_isbn_token(token):
+            continue
+        if not isbn_val:
+            isbn_val = token
+        span_start = _find_pasted_isbn_label_start(text, match.start(), last_pos)
+        parts.append(text[last_pos:span_start])
+        last_pos = match.end()
+    if not isbn_val:
+        return text, ""
+    parts.append(text[last_pos:])
+    cleaned = "".join(parts)
+    cleaned = re.sub(r"\([\s,;:\-–—|.]*\)", "", cleaned)
+    cleaned = re.sub(r"\[[\s,;:\-–—|.]*\]", "", cleaned)
+    cleaned = re.sub(r"([(\[])\s*[,;:]+\s*", r"\1", cleaned)
+    cleaned = _strip_pasted_punct_before_closers(cleaned)
+    cleaned = " ".join(cleaned.split()).strip(" ,;:|–—-")
+    if not cleaned.strip(" .,:;|–—-"):
+        return "", isbn_val
+    return cleaned, isbn_val
+
+
+def _normalize_pasted_author_and_rest(raw_author_part: str) -> tuple[str, str]:
+    cleaned_part, _ = _strip_pasted_isbn(raw_author_part)
+    author, rest = _split_author_and_rest(cleaned_part)
+    author = _PASTED_BY_ROLE_CLAUSE_RE.sub("", author).strip(" ,;")
+    return author, rest
+
+
 def _parse_pasted_line_by(line: str) -> tuple[str, str, str] | None:
     lower = line.lower()
     for marker in (", by ", " by "):
@@ -11711,21 +11918,33 @@ def _parse_pasted_line_by(line: str) -> tuple[str, str, str] | None:
                 continue
             author_part = line[pos + len(marker) :].strip()
             if title and author_part:
-                author, rest = _split_author_and_rest(author_part)
-                author = _PASTED_BY_ROLE_CLAUSE_RE.sub("", author).strip(" ,;")
+                author, rest = _normalize_pasted_author_and_rest(author_part)
                 if author:
                     return title, author, rest
     return None
 
 
-def _parse_pasted_line_sep(line: str) -> tuple[str, str] | None:
+def _parse_pasted_line_sep(line: str) -> tuple[str, str, str] | None:
     for sep in (" — ", " – ", " - ", " | "):
-        pos = line.find(sep)
-        if pos > 0:
+        candidates: list[int] = []
+        search_start = 1
+        while True:
+            pos = line.find(sep, search_start)
+            if pos == -1:
+                break
+            if (
+                _paren_depth_before(line, pos) == 0
+                and _find_author_sentence_period(line, pos) == -1
+            ):
+                candidates.append(pos)
+            search_start = pos + 1
+        for pos in reversed(candidates):
             title = line[:pos].strip()
-            author = line[pos + len(sep) :].strip()
-            if title and author:
-                return title, author
+            author_part = line[pos + len(sep) :].strip()
+            if title and author_part:
+                author, rest = _normalize_pasted_author_and_rest(author_part)
+                if author:
+                    return title, author, rest
     return None
 
 
@@ -11799,9 +12018,7 @@ def parse_pasted_book_list_detailed(
             "truncated": False,
         }
 
-    if "<" in text and ">" in text:
-        soup = BeautifulSoup(text, "html.parser")
-        text = soup.get_text("\n")
+    text = _extract_pasted_html_text(text)
 
     numbered_lines: list[tuple[int, str]] = []
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
@@ -11892,19 +12109,31 @@ def parse_pasted_book_list_detailed(
             index += 1
             continue
 
-        isbn_match = _PASTED_ISBN_RE.search(line)
-        isbn_val = isbn_match.group(0) if isbn_match else ""
+        line, isbn_val = _strip_pasted_isbn(line)
+        if not line:
+            record_skip(line_no, raw_line, "No book title or author found on this line")
+            index += 1
+            continue
 
         # Two-line format: "Title" followed by "By Author"
         if index + 1 < len(numbered_lines):
             _next_line_no, next_raw = numbered_lines[index + 1]
             next_line = _strip_pasted_markdown_links(_strip_pasted_line_prefix(next_raw))
+            next_line, next_isbn_val = _strip_pasted_isbn(next_line)
             if (
                 next_line.lower().startswith("by ")
                 and len(line) <= 180
                 and _parse_pasted_line_by(line) is None
             ):
-                add_item(line_no, f"{raw_line} / {next_raw}", line, next_line[3:].strip(), isbn=isbn_val)
+                author, rest = _normalize_pasted_author_and_rest(next_line[3:].strip())
+                add_item(
+                    line_no,
+                    f"{raw_line} / {next_raw}",
+                    line,
+                    author,
+                    description=rest,
+                    isbn=isbn_val or next_isbn_val,
+                )
                 index += 2
                 continue
 
@@ -11919,8 +12148,8 @@ def parse_pasted_book_list_detailed(
         # "Title — Author" / "Title - Author" / "Title | Author"
         sep_parsed = _parse_pasted_line_sep(line)
         if sep_parsed is not None:
-            title, author = sep_parsed
-            add_item(line_no, raw_line, title, author, isbn=isbn_val)
+            title, author, rest = sep_parsed
+            add_item(line_no, raw_line, title, author, description=rest, isbn=isbn_val)
             index += 1
             continue
 
