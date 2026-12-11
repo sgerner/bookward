@@ -1564,7 +1564,7 @@ def _finish_candidate_quality_batch_job(
     }
 
 
-def _prepare_candidate_quality_recovery_job() -> tuple[str, float, str]:
+def _prepare_candidate_quality_recovery_job() -> tuple[str | None, float, str]:
     profile_key = current_profile_id()
     now_ts = _recovery_clock()
     max_chain_age = (
@@ -1602,7 +1602,7 @@ def _prepare_candidate_quality_recovery_job() -> tuple[str, float, str]:
 
 
 def _finish_candidate_quality_recovery_job(
-    profile_key: str,
+    profile_key: str | None,
     started: float,
     quality: dict[str, Any],
 ) -> tuple[int, bool, str | None, str | None, str | None, list[dict[str, Any]]]:
@@ -1810,47 +1810,48 @@ async def handle_job(kind: str):
     if kind.startswith("association:"):
         provider_name = kind.partition(":")[2]
         provider_settings, reads = await asyncio.to_thread(_load_association_job_inputs)
+        assoc_provider: Any
         if provider_name == "openlibrary":
             if not provider_settings["openlibrary_enabled"]:
                 return {"skipped": "disabled", "provider": provider_name}
-            provider = OpenLibraryListProvider()
-            result = await run_association_provider(provider, reads)
+            assoc_provider = OpenLibraryListProvider()
+            assoc_result = await run_association_provider(assoc_provider, reads)
         elif provider_name == "librarything":
             if not provider_settings["librarything_enabled"]:
                 return {"skipped": "disabled", "provider": provider_name}
             api_key = config.get("association_librarything_api_key", "")
             if not api_key:
                 raise ValueError("LibraryThing API key is not configured")
-            provider = LibraryThingProvider(api_key)
-            result = await run_association_provider(provider, reads)
+            assoc_provider = LibraryThingProvider(api_key)
+            assoc_result = await run_association_provider(assoc_provider, reads)
         elif provider_name == "google_books":
             # Google results remain process-memory-only. The job records a
             # provider run and counts edges but never stores Google content.
-            provider = GoogleBooksAssociatedProvider(
+            assoc_provider = GoogleBooksAssociatedProvider(
                 config.get("association_google_books_api_key", "")
             )
-            result = await run_association_provider(provider, reads, persist=False)
+            assoc_result = await run_association_provider(assoc_provider, reads, persist=False)
         else:
             raise ValueError("Unknown association provider")
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
         return {
-            "run_id": result.id,
-            "provider": result.provider,
-            "status": result.status,
-            "seeds": result.seeds,
-            "edges": result.edges,
-            "persisted": result.persisted,
+            "run_id": assoc_result.id,
+            "provider": assoc_result.provider,
+            "status": assoc_result.status,
+            "seeds": assoc_result.seeds,
+            "edges": assoc_result.edges,
+            "persisted": assoc_result.persisted,
             "quality": quality,
         }
     if kind == "rebuild_embeddings":
         # Embedding vectors are model-specific. Rebuild the selected provider's
         # set first, then remove incompatible vectors only after success so an
         # unavailable remote provider cannot erase the previous cache.
-        result = None
+        rebuild_result: dict[str, Any] | None = None
         try:
             with embedding_target_fence_scope(embedding_fence):
-                result = await rebuild_all_embeddings(
+                rebuild_result = await rebuild_all_embeddings(
                     config.get("embedding_backend"),
                     config.get("embedding_model"),
                     config.get("embedding_url"),
@@ -1858,8 +1859,8 @@ async def handle_job(kind: str):
                 )
                 await run_fenced_write_stage(
                     _prune_stale_embeddings,
-                    result["backend"],
-                    result["model"],
+                    rebuild_result["backend"],
+                    rebuild_result["model"],
                 )
         except EmbeddingTargetSupersededError:
             followup_job_id = await run_fenced_write_stage(
@@ -1867,12 +1868,12 @@ async def handle_job(kind: str):
                 "rebuild_embeddings",
             )
             return {
-                "embeddings": result["embeddings"] if result else 0,
-                "scored": result["scored"] if result else 0,
+                "embeddings": rebuild_result["embeddings"] if rebuild_result else 0,
+                "scored": rebuild_result["scored"] if rebuild_result else 0,
                 "skipped": "superseded_embedding_target",
                 "followup_job_id": followup_job_id,
             }
-        return {"embeddings": result["embeddings"], "scored": result["scored"]}
+        return {"embeddings": rebuild_result["embeddings"], "scored": rebuild_result["scored"]}
     if kind == "score":
         try:
             with embedding_target_fence_scope(embedding_fence):
@@ -3477,7 +3478,7 @@ async def admin_delete_account(
     accepted_confirms = {expected_confirm}
     if not target_has_local:
         accepted_confirms.add(target["username"])
-    if not submitted_confirm or submitted_confirm not in accepted_confirms:
+    if payload is None or not submitted_confirm or submitted_confirm not in accepted_confirms:
         raise HTTPException(
             400, f"Type {expected_confirm} to confirm deleting this account"
         )
@@ -3530,7 +3531,7 @@ async def oidc_start(
                 str(exc.detail),
                 code="reauth_required",
             ) from exc
-    if intent == "enroll":
+    if intent == "enroll" and account is not None:
         methods = identity_store.auth_methods(account["id"])
         if not methods["oidc_identities"]:
             raise CodedHTTPException(
@@ -3548,7 +3549,7 @@ async def oidc_start(
     try:
         identity_store.create_oidc_transaction(
             state=state, csrf=csrf, nonce=nonce, verifier=verifier,
-            purpose=intent, account_id=account["id"] if session_bound else None,
+            purpose=intent, account_id=account["id"] if session_bound and account is not None else None,
             session_token=request.headers.get("x-bookward-session") if session_bound else None,
         )
     except RuntimeError as exc:
@@ -7949,11 +7950,10 @@ def delete_reading_history_entry(
     """Delete one read entry, purge its per-read evidence/outcomes, and restore unmatched candidates."""
     if read_id <= 0:
         raise HTTPException(404, "Read entry not found")
-    has_payload = isinstance(payload, ReadingHistoryDeleteIn)
-    payload_has_target = has_payload and "target_status" in payload.model_fields_set
     if (
         target_status is not None
-        and payload_has_target
+        and payload is not None
+        and "target_status" in payload.model_fields_set
         and payload.target_status != target_status
     ):
         raise HTTPException(
@@ -7963,7 +7963,7 @@ def delete_reading_history_entry(
     effective_target: ReadingHistoryDeleteTarget = (
         target_status
         if target_status is not None
-        else (payload.target_status if has_payload else "discover")
+        else (payload.target_status if payload is not None else "discover")
     )
 
     updated_candidate_ids: list[int] = []
@@ -8792,7 +8792,10 @@ def _verify_rated_read_cache_generation(tenant_key: tuple[object, ...]) -> None:
     db_path = str(tenant_key[1]) if len(tenant_key) > 1 else None
     verify_restore_fence(db_path)
     if len(tenant_key) > 2 and db_path is not None:
-        expected_generation = int(tenant_key[2])  # type: ignore[arg-type]
+        raw_generation = tenant_key[2]
+        if not isinstance(raw_generation, (int, str)):
+            raise TypeError("Expected integer restore generation in rated-read cache key")
+        expected_generation = int(raw_generation)
         if profile_restore_generation(db_path) != expected_generation:
             raise RestoreEpochError(
                 "Profile restore generation changed during reading-history score calculation"
@@ -8842,6 +8845,7 @@ async def _cached_rated_read_profile(
     *,
     precomputed_keys: tuple[tuple[object, ...], str] | None = None,
 ) -> ReadProfile:
+    tenant_key: tuple[object, ...]
     if precomputed_keys is None:
         tenant_key, reads_state_key = await asyncio.to_thread(
             _compute_rated_read_cache_keys, rated_reads
@@ -9812,8 +9816,8 @@ def _recommendation_rows(
     )
     decision_statuses = {"rejected", "maybe_later"}
     shortlist_statuses = {"saved", "imported"}
-    is_decision_archive = bool(statuses) and set(statuses).issubset(decision_statuses)
-    is_shortlist_only = bool(statuses) and set(statuses).issubset(shortlist_statuses)
+    is_decision_archive = statuses is not None and set(statuses).issubset(decision_statuses)
+    is_shortlist_only = statuses is not None and set(statuses).issubset(shortlist_statuses)
     if is_decision_archive or is_shortlist_only:
         clauses = []
     else:
@@ -9873,7 +9877,7 @@ def _recommendation_rows(
         f"c.*,s.name source_name,s.url _source_feed_url,COALESCE(s.enabled, 0) source_enabled,"
         f"q.metadata_confidence,{projection}"
     )
-    if is_decision_archive:
+    if is_decision_archive and statuses is not None:
         query, params = _decision_archive_query(
             connection,
             statuses=statuses,
@@ -12647,6 +12651,7 @@ def add_source(payload: SourceIn):
             created = con.execute(
                 "SELECT * FROM sources WHERE id=?", (source_id,)
             ).fetchone()
+    job_id: str | None
     if reactivated and source_id is not None:
         _bump_source_scan_generation(source_id)
         job_id = enqueue_followup_job(f"source:{source_id}")
@@ -12790,7 +12795,7 @@ async def _import_opml_request(
                     raise HTTPException(400, "Choose an OPML file to import")
                 if hasattr(part, "read"):
                     buf = bytearray()
-                    while chunk := await part.read(256 * 1024):  # type: ignore[union-attr]
+                    while chunk := await part.read(256 * 1024):
                         buf.extend(chunk)
                         if len(buf) > OPML_MAX_BYTES:
                             raise HTTPException(413, "OPML file is larger than 2 MB")
@@ -14060,7 +14065,9 @@ async def _resolve_llm_models_response(
 
     now = time.monotonic()
     cached = _MODELS_DEV_CACHE.get("providers") or []
-    if cached and now < float(_MODELS_DEV_CACHE.get("expires_at") or 0.0):
+    raw_expires_at = _MODELS_DEV_CACHE.get("expires_at")
+    expires_at = float(raw_expires_at) if isinstance(raw_expires_at, (int, float, str)) else 0.0
+    if cached and now < expires_at:
         return {"providers": cached, "cached": True}
     try:
         async with httpx.AsyncClient(
@@ -14896,7 +14903,7 @@ def digest_deliveries(limit: int = Query(default=20, ge=1, le=100)):
 @app.post("/api/digest/test")
 def test_digest(payload: DigestTestIn = DigestTestIn()):
     config = digest_config(private_settings())
-    channel = payload.channel
+    channel: str | None = payload.channel
     if channel is None:
         if len(config["channels"]) == 1:
             channel = config["channels"][0]
@@ -15012,16 +15019,17 @@ async def candidate_audit(
 ):
     """Queue a bounded incremental/full catalog audit, retry quarantined rows, or preview scope."""
 
-    has_payload = isinstance(payload, CandidateAuditIn)
-    effective_mode = mode if mode is not None else (payload.mode if has_payload else None)
-    effective_dry_run = bool(dry_run or (has_payload and payload.dry_run))
-    effective_count_only = bool(count_only or (has_payload and payload.count_only))
-    effective_retry = bool(retry or (has_payload and payload.retry))
+    effective_mode = (
+        mode if mode is not None else (payload.mode if payload is not None else None)
+    )
+    effective_dry_run = bool(dry_run or (payload is not None and payload.dry_run))
+    effective_count_only = bool(count_only or (payload is not None and payload.count_only))
+    effective_retry = bool(retry or (payload is not None and payload.retry))
     effective_retry_quarantined = bool(
-        retry_quarantined or (has_payload and payload.retry_quarantined)
+        retry_quarantined or (payload is not None and payload.retry_quarantined)
     )
     if effective_dry_run or effective_count_only:
-        payload_only_pending = payload.only_pending if has_payload else None
+        payload_only_pending = payload.only_pending if payload is not None else None
         effective_only_pending = (
             only_pending
             if only_pending is not None
@@ -15032,7 +15040,7 @@ async def candidate_audit(
             )
         )
         effective_limit = (
-            limit if limit is not None else (payload.limit if has_payload else None)
+            limit if limit is not None else (payload.limit if payload is not None else None)
         )
         return await audit_candidates(
             only_pending=effective_only_pending,

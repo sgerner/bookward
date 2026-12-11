@@ -21,7 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 local-model = ["sentence-transformers==6.3.0"]
-dev = ["pytest==9.2.0", "pytest-xdist==3.8.0", "respx==0.23.1", "ruff==0.17.6"]
+dev = ["mypy==2.4.1", "pytest==9.2.0", "pytest-xdist==3.8.0", "respx==0.23.1", "ruff==0.17.6"]
 
 [tool.ruff]
 target-version = "py312"
@@ -41,3 +41,44 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["afterword_engine"]
+
+[tool.mypy]
+python_version = "3.12"
+warn_unused_ignores = true
+ignore_missing_imports = true
+
+# Phased ratcheting allowlist for uncleaned legacy modules.
+# Do not add new modules here; remove entries as modules are cleaned.
+[[tool.mypy.overrides]]
+module = [
+  "afterword_engine.association_sources.google_books",
+  "afterword_engine.association_sources.librarything",
+  "afterword_engine.associations",
+  "afterword_engine.backups",
+  "afterword_engine.covers",
+  "afterword_engine.database",
+  "afterword_engine.decision_evidence",
+  "afterword_engine.digest",
+  "afterword_engine.discovery_slate",
+  "afterword_engine.evaluation",
+  "afterword_engine.event_reversals",
+  "afterword_engine.evidence_archive",
+  "afterword_engine.identity",
+  "afterword_engine.ingestion",
+  "afterword_engine.interaction_personalization",
+  "afterword_engine.learning",
+  "afterword_engine.llm_reranker",
+  "afterword_engine.profiles",
+  "afterword_engine.publication_era_signal",
+  "afterword_engine.publication_year_metadata",
+  "afterword_engine.quality",
+  "afterword_engine.read_dates",
+  "afterword_engine.read_profile",
+  "afterword_engine.registry_keys",
+  "afterword_engine.scoring",
+  "afterword_engine.scoring_evidence",
+  "afterword_engine.secret_migration",
+  "afterword_engine.shelf_evidence_index",
+  "afterword_engine.subjects",
+]
+ignore_errors = true
