@@ -379,6 +379,25 @@ function validateEngineRuntimeAndCiBackupConfig(
 	return errors;
 }
 
+function validateCiSmokeWebConfig(ciWorkflowSource: string): string[] {
+	const errors: string[] = [];
+	const webRunMatch =
+		/docker run -d(?:(?!docker run\b)[\s\S])*?--name bookward-smoke-web[\s\S]*?bookward:ci/.exec(
+			ciWorkflowSource,
+		);
+	if (!webRunMatch) {
+		errors.push('ci.yml must boot bookward-smoke-web from bookward:ci');
+	} else if (
+		!/-e\s+AFTERWORD_PUBLIC_URL=http:\/\/127\.0\.0\.1:3000(?:\s|\\|$)/.test(webRunMatch[0])
+	) {
+		errors.push(
+			'ci.yml bookward-smoke-web must pass -e AFTERWORD_PUBLIC_URL=http://127.0.0.1:3000',
+		);
+	}
+
+	return errors;
+}
+
 const REQUIRED_DOCKERIGNORE_RULES = [
 	'backups',
 	'**/.env*',
@@ -1298,4 +1317,18 @@ describe('engine Docker build configuration (./engine)', () => {
 			);
 		},
 	);
+
+	it('passes AFTERWORD_PUBLIC_URL=http://127.0.0.1:3000 to bookward-smoke-web in ci.yml', () => {
+		const ciWorkflowSource = readFileSync(ciWorkflowPath, 'utf8');
+		expect(validateCiSmokeWebConfig(ciWorkflowSource)).toEqual([]);
+
+		const withoutWebPublicUrl = ciWorkflowSource.replace(
+			'            -e AFTERWORD_PUBLIC_URL=http://127.0.0.1:3000 \\\n            -e ENGINE_URL=http://engine:8000 \\',
+			'            -e ENGINE_URL=http://engine:8000 \\',
+		);
+		expect(withoutWebPublicUrl).not.toBe(ciWorkflowSource);
+		expect(validateCiSmokeWebConfig(withoutWebPublicUrl)).toContain(
+			'ci.yml bookward-smoke-web must pass -e AFTERWORD_PUBLIC_URL=http://127.0.0.1:3000',
+		);
+	});
 });
