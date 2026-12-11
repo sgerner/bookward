@@ -69,6 +69,7 @@ from .database import (
     connect,
     fenced_async,
     persist_metadata_field_provenance,
+    promote_enabled_checked_candidates,
     private_setting,
     recompute_candidate_sources,
     rows,
@@ -2682,7 +2683,7 @@ def _due_candidate_quality_page_rows(
 
     where_clauses = [
         "c.id>?",
-        "c.status!='rejected'",
+        "c.status NOT IN ('rejected','checked')",
         "COALESCE(q.quality_status,'')!='rejected'",
         "(s.enabled=1 OR c.status IN ('saved','imported'))",
     ]
@@ -2757,7 +2758,7 @@ def _scan_due_candidate_quality(
         "AND q.audit_version='legacy-pending-audit-v1'"
     )
     direct_where = (
-        "c.status!='rejected' "
+        "c.status NOT IN ('rejected','checked') "
         "AND (s.enabled=1 OR c.status IN ('saved','imported')) "
         "AND COALESCE(q.audit_version,'')!='builtin-curated-v1' "
         "AND (COALESCE(q.quality_status,'pending')='pending' "
@@ -4479,6 +4480,7 @@ def _dedupe_and_hide(
         resolve_eligible_candidate_sources,
     )
 
+    promote_enabled_checked_candidates(con)
     has_cs = has_candidate_sources_table(con)
     has_source_expr = (
         "CASE WHEN s.id IS NOT NULL OR EXISTS ("

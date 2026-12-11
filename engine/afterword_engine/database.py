@@ -5125,6 +5125,7 @@ def initialize(*, seed_demo: bool = True):
                 con.execute("UPDATE candidates SET cover_url=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (fallback_cover_url(item["title"], item["author"], item.get("cover_url", ""), item.get("source_url", "")), current["id"]))
         _backfill_source_isbns(con)
         _repair_legacy_pasted_source_urls(con)
+        promote_enabled_checked_candidates(con)
     _restrict_database_files()
 
 
@@ -5290,6 +5291,56 @@ def _repair_legacy_pasted_source_urls(con: sqlite3.Connection) -> int:
     )
     recompute_candidate_sources(con, affected_ids)
     return len(affected_ids)
+
+
+def promote_enabled_checked_candidates(con: sqlite3.Connection) -> int:
+    """Promote dormant checked candidates linked to an enabled discovery source to 'new'."""
+
+    has_cs = (
+        con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='candidate_sources'"
+        ).fetchone()
+        is not None
+    )
+    cs_enabled_clause = (
+        "OR EXISTS ("
+        "SELECT 1 FROM candidate_sources cs "
+        "JOIN sources s2 ON s2.id = cs.source_id "
+        "WHERE cs.candidate_id = candidates.id AND s2.enabled = 1"
+        ")"
+        if has_cs
+        else ""
+    )
+    promoted_rows = con.execute(
+        f"""SELECT id FROM candidates
+        WHERE status='checked'
+          AND (
+              EXISTS (
+                  SELECT 1 FROM sources s
+                  WHERE s.id = candidates.source_id AND s.enabled = 1
+              )
+              {cs_enabled_clause}
+          )"""
+    ).fetchall()
+    promoted_ids = [int(item["id"]) for item in promoted_rows]
+    if not promoted_ids:
+        return 0
+    for start in range(0, len(promoted_ids), 500):
+        batch = promoted_ids[start : start + 500]
+        marks = ",".join("?" for _ in batch)
+        con.execute(
+            f"""UPDATE candidates
+            SET status='new',
+                score=0,
+                explanation='[]',
+                score_batch_id=NULL,
+                updated_at=CURRENT_TIMESTAMP
+            WHERE status='checked' AND id IN ({marks})""",
+            batch,
+        )
+    if has_cs:
+        recompute_candidate_sources(con, promoted_ids)
+    return len(promoted_ids)
 
 
 def recompute_candidate_sources(

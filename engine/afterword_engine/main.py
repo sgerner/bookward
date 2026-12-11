@@ -173,6 +173,7 @@ from .jobs import (
 )
 from .password_hasher import is_disconnect_signaled
 from .scoring import (
+    DORMANT_CHECK_STATUS,
     MANUAL_CHECK_SOURCE_KIND,
     UnresolvedIsbnError,
     annotate_catalog_matches_with_library_status,
@@ -9841,8 +9842,8 @@ def _recommendation_rows(
             else ""
         )
         clauses = [
-            "c.status NOT IN ('rejected','maybe_later')" if keep_digest_duplicates
-            else "c.status NOT IN ('rejected','maybe_later','hidden')",
+            "c.status NOT IN ('rejected','maybe_later','checked')" if keep_digest_duplicates
+            else "c.status NOT IN ('rejected','maybe_later','hidden','checked')",
             "(c.status IN ('saved','imported') OR q.quality_status='accepted')",
             "("
             "c.status IN ('saved','imported') "
@@ -10685,6 +10686,64 @@ def _is_candidate_restorable(candidate, *, con=None) -> bool:
     return True
 
 
+def _is_manual_check_only_candidate(candidate, *, con=None) -> bool:
+    candidate_dict = dict(candidate)
+    if bool(int(candidate_dict.get("source_enabled") or 0)):
+        return False
+    candidate_id = candidate_dict.get("id")
+    has_cs = candidate_id is not None and has_candidate_sources_table(con)
+    if has_cs:
+        enabled_by_id = _enabled_candidate_sources_by_id(
+            [int(candidate_id)], connection=con
+        )
+        if int(candidate_id) in enabled_by_id:
+            return False
+
+    source_kinds: set[str] = set()
+    source_id = candidate_dict.get("source_id")
+    if source_id is not None:
+        primary_source = (
+            con.execute(
+                "SELECT kind, enabled FROM sources WHERE id=?",
+                (int(source_id),),
+            ).fetchone()
+            if con is not None
+            else row(
+                "SELECT kind, enabled FROM sources WHERE id=?",
+                (int(source_id),),
+            )
+        )
+        if primary_source is not None:
+            if bool(int(primary_source["enabled"] or 0)):
+                return False
+            source_kinds.add(str(primary_source["kind"] or "").strip())
+
+    if has_cs:
+        linked_sources = (
+            con.execute(
+                "SELECT s.kind, s.enabled "
+                "FROM candidate_sources cs "
+                "JOIN sources s ON s.id = cs.source_id "
+                "WHERE cs.candidate_id = ?",
+                (int(candidate_id),),
+            ).fetchall()
+            if con is not None
+            else rows(
+                "SELECT s.kind, s.enabled "
+                "FROM candidate_sources cs "
+                "JOIN sources s ON s.id = cs.source_id "
+                "WHERE cs.candidate_id = ?",
+                (int(candidate_id),),
+            )
+        )
+        for linked in linked_sources:
+            if bool(int(linked["enabled"] or 0)):
+                return False
+            source_kinds.add(str(linked["kind"] or "").strip())
+
+    return source_kinds == {MANUAL_CHECK_SOURCE_KIND}
+
+
 def _resolve_restore_target_status(
     candidate,
     *,
@@ -10693,11 +10752,11 @@ def _resolve_restore_target_status(
 ) -> str:
     has_positive_score = float(dict(candidate).get("score") or 0) > 0
     if previous_status in {"saved", "imported"}:
-        return (
-            "recommended"
-            if _is_candidate_restorable(candidate, con=con) and has_positive_score
-            else "new"
-        )
+        if _is_candidate_restorable(candidate, con=con) and has_positive_score:
+            return "recommended"
+        if _is_manual_check_only_candidate(candidate, con=con):
+            return DORMANT_CHECK_STATUS
+        return "new"
     _ensure_candidate_restorable(candidate, con=con)
     return "recommended" if has_positive_score else "new"
 
