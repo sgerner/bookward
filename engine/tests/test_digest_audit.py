@@ -373,6 +373,238 @@ def test_kill_switch_rejects_changed_webhook_host_and_invalid_email(tmp_path, mo
     assert row("SELECT value FROM settings WHERE key='digest_email_to'")["value"] == "reader@example.com"
 
 
+def test_disabling_schedule_and_unchecking_channels_skip_unchanged_host_checks(tmp_path, monkeypatch):
+    import socket
+    from fastapi.testclient import TestClient
+    from afterword_engine.main import app
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "disable-dns-outage.db"))
+    monkeypatch.setattr(settings, "smtp_allowed_hosts", "mail.internal")
+    dns_available = True
+
+    def fake_getaddrinfo(host, *args, **kwargs):
+        if host == "mail.internal":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", 587))]
+        if not dns_available:
+            raise socket.gaierror("temporary DNS outage")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("162.159.135.42", 443))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    initialize()
+
+    client = TestClient(app)
+    headers = _auth_headers(client)
+    valid_webhook = "https://discord.com/api/webhooks/123/valid-hook"
+    email_fields = {
+        "email_to": "reader@example.com",
+        "email_from": "bookward@example.com",
+        "smtp_host": "mail.internal",
+    }
+
+    active = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": True,
+            "channels": ["discord", "email"],
+            "app_url": "https://books.example.com",
+            "discord_webhook_url": valid_webhook,
+            **email_fields,
+        },
+    )
+    assert active.status_code == 200
+
+    # Simulate allowlist removal breaking SMTP while Discord DNS is still healthy:
+    # unchecking email while keeping Discord active succeeds and preserves smtp_host.
+    monkeypatch.setattr(settings, "smtp_allowed_hosts", "")
+    uncheck_email_while_active = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": True,
+            "channels": ["discord"],
+            **email_fields,
+        },
+    )
+    assert uncheck_email_while_active.status_code == 200
+    assert uncheck_email_while_active.json()["digest"]["enabled"] is True
+    assert uncheck_email_while_active.json()["digest"]["channels"] == ["discord"]
+    assert uncheck_email_while_active.json()["digest"]["smtp_host"] == "mail.internal"
+
+    # Re-enable both channels with allowlist restored, then simulate both a DNS outage
+    # (breaking Discord) and allowlist removal (breaking SMTP).
+    monkeypatch.setattr(settings, "smtp_allowed_hosts", "mail.internal")
+    re_enabled = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": True,
+            "channels": ["discord", "email"],
+            **email_fields,
+        },
+    )
+    assert re_enabled.status_code == 200
+
+    dns_available = False
+    monkeypatch.setattr(settings, "smtp_allowed_hosts", "")
+
+    # Active channel saves must still reject hosts failing live DNS/allowlist checks.
+    active_discord = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": True,
+            "channels": ["discord"],
+            **email_fields,
+        },
+    )
+    assert active_discord.status_code == 400
+
+    active_email = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": True,
+            "channels": ["email"],
+            **email_fields,
+        },
+    )
+    assert active_email.status_code == 400
+
+    # Editing webhook URL or SMTP host while disabling schedule must still reject.
+    edited_webhook = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": ["discord", "email"],
+            "discord_webhook_url": "https://discord.com/api/webhooks/999/other-hook",
+            **email_fields,
+        },
+    )
+    assert edited_webhook.status_code == 400
+
+    edited_smtp = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": ["discord", "email"],
+            **email_fields,
+            "smtp_host": "smtp.other.example",
+        },
+    )
+    assert edited_smtp.status_code == 400
+
+    # Kill-switch disable (enabled=True -> False) succeeds with unchanged credentials preserved.
+    disable_schedule = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": ["discord", "email"],
+            **email_fields,
+        },
+    )
+    assert disable_schedule.status_code == 200
+    assert disable_schedule.json()["digest"]["enabled"] is False
+    assert disable_schedule.json()["digest"]["discord_webhook_set"] is True
+    assert disable_schedule.json()["digest"]["smtp_host"] == "mail.internal"
+
+    # Unchecking Discord while keeping email fails while email's SMTP host is disallowed,
+    # whereas unchecking both channels succeeds without deleting saved credentials.
+    uncheck_discord_only = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": ["email"],
+            **email_fields,
+        },
+    )
+    assert uncheck_discord_only.status_code == 400
+
+    uncheck_all = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": [],
+            **email_fields,
+        },
+    )
+    assert uncheck_all.status_code == 200
+    assert uncheck_all.json()["digest"]["channels"] == []
+    assert uncheck_all.json()["digest"]["discord_webhook_set"] is True
+    assert uncheck_all.json()["digest"]["smtp_host"] == "mail.internal"
+
+    # Editing an unchecked channel's host still validates and rejects failing hosts.
+    edited_unchecked_smtp = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": [],
+            **email_fields,
+            "smtp_host": "127.0.0.1",
+        },
+    )
+    assert edited_unchecked_smtp.status_code == 400
+
+    edited_unchecked_webhook = client.put(
+        "/api/digest/settings",
+        headers=headers,
+        json={
+            "enabled": False,
+            "channels": [],
+            "discord_webhook_url": "https://discord.com/api/webhooks/456/new-hook",
+            **email_fields,
+        },
+    )
+    assert edited_unchecked_webhook.status_code == 400
+
+    # Test endpoints and delivery helpers still enforce live DNS and allowlist checks.
+    test_discord = client.post("/api/digest/test", headers=headers, json={"channel": "discord"})
+    assert test_discord.status_code == 400
+    test_email = client.post("/api/digest/test", headers=headers, json={"channel": "email"})
+    assert test_email.status_code == 400
+
+    with pytest.raises(ValueError):
+        asyncio.run(digest._send_discord({"discord_webhook_url": valid_webhook}, {"content": "hi"}))
+    with pytest.raises(ValueError):
+        asyncio.run(
+            digest._send_email(
+                {
+                    "smtp_host": "mail.internal",
+                    "smtp_port": 587,
+                    "smtp_security": "starttls",
+                    "email_to": "reader@example.com",
+                    "email_from": "bookward@example.com",
+                },
+                "Subject",
+                "Body",
+            )
+        )
+
+    # Without previous config, validate_digest_config still validates every non-empty host.
+    base = {
+        "enabled": False,
+        "channels": [],
+        "day": 1,
+        "time": "09:00",
+        "timezone": "UTC",
+        "minimum_score": 80,
+        "maximum_books": 5,
+        "only_new": True,
+        "app_url": "https://books.example.com",
+        "smtp_security": "starttls",
+    }
+    with pytest.raises(ValueError):
+        digest.validate_digest_config({**base, "discord_webhook_url": valid_webhook})
+    with pytest.raises(ValueError):
+        digest.validate_digest_config({**base, "smtp_host": "mail.internal"})
+
+
 def test_stored_non_discord_webhook_is_refused_at_delivery_time(tmp_path, monkeypatch):
     import socket
 
