@@ -2854,11 +2854,12 @@ describe("WCAG 1.4.4 resize text and 1.4.12 text spacing reflow", () => {
             const [, , form] = Array.from(dialog.children);
             const [body] = Array.from(form.children);
             const nestedScrollCount = Array.from(dialog.querySelectorAll('*')).filter((el) => {
+              if (el.tagName === 'TEXTAREA') return false;
               const oy = getComputedStyle(el).overflowY;
               return oy === 'auto' || oy === 'scroll';
             }).length;
             const controls = Array.from(
-              dialog.querySelectorAll('button, input:not([type="hidden"]), select'),
+              dialog.querySelectorAll('button, input:not([type="hidden"]), select, textarea'),
             );
             const horizontallyClippedControls = controls.filter((el) => {
               const r = el.getBoundingClientRect();

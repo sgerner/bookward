@@ -3,7 +3,6 @@
 import argparse
 import getpass
 import logging
-import os
 import sys
 
 from .auth_unlock import (

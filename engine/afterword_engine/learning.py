@@ -40,8 +40,7 @@ from .decision_evidence import (
     archive_recommendation_outcome,
     archive_served_exposures,
     persist_run_evidence,
-    purge_recommendation_evidence,
-    build_decision_evidence,
+    build_decision_evidence,  # noqa: F401 - re-exported for callers/tests
 )
 from .identity import (
     CANDIDATE_QUALITY_IDENTITY_FIELDS,

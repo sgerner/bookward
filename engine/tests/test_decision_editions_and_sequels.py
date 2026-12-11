@@ -10,7 +10,6 @@ from auth_helpers import authenticated_headers
 from afterword_engine import profiles
 from afterword_engine.config import settings
 from afterword_engine.database import initialize, normalize_key, row, transaction
-from afterword_engine.decision_evidence import purge_recommendation_evidence
 from afterword_engine.digest import _candidate_rows
 from afterword_engine.identity import (
     WorkIdentityIndex,
@@ -365,7 +364,7 @@ def test_malformed_quarantined_foreign_and_derivative_decisions_do_not_suppress_
             provider="openlibrary",
         )
         # Non-Latin script edition (maybe_later)
-        cyrillic_id = _insert_candidate(
+        _insert_candidate(
             con,
             title="Дюна",
             author="Frank Herbert",
@@ -385,7 +384,7 @@ def test_malformed_quarantined_foreign_and_derivative_decisions_do_not_suppress_
             flags=["catalog_unmatched", "catalog_foreign_language"],
         )
         # Derivative summary / box set editions (maybe_later / rejected)
-        summary_id = _insert_candidate(
+        _insert_candidate(
             con,
             title="Summary of Dune",
             author="Frank Herbert",
@@ -1207,6 +1206,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION,
         LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION,
         MIGRATIONS,
+        READS_REVIEW_MIGRATION_VERSION,
         rows,
     )
     from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
@@ -1217,6 +1217,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         GOODREADS_RSS_STATE_REPAIR_MIGRATION_VERSION
         < HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION
         < LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION
+        < READS_REVIEW_MIGRATION_VERSION
         < CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION
         == MIGRATIONS[-1][0]
         == len(MIGRATIONS)

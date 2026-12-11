@@ -195,9 +195,6 @@ def _current_reference_report(reference: Any) -> dict[str, Any]:
             for stage, rows in stages.items()
         }
         base_ids = [str(row.get("id")) for row in stages["base"] if row.get("id") is not None]
-        personalized_ids = [
-            str(row.get("id")) for row in stages["personalized"] if row.get("id") is not None
-        ]
         final_ids = [str(row.get("id")) for row in stages["final"] if row.get("id") is not None]
 
         adjusted = []

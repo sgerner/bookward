@@ -232,10 +232,10 @@ def test_http_upload_accepts_custom_csv_and_rejects_unrelated_csv_with_400(datab
         assert "Title and Author" in SUPPORTED_IMPORT_FORMATS_ERROR
 
 
-def test_migration_48_upgrades_existing_v47_profile_database_for_custom_csv_shelves(
+def test_migration_49_upgrades_existing_v48_profile_database_for_custom_csv_shelves(
     tmp_path: Path, monkeypatch
 ):
-    db_path = tmp_path / "legacy_v47.db"
+    db_path = tmp_path / "legacy_v48.db"
     monkeypatch.setattr(settings, "db", str(db_path))
 
     con = sqlite3.connect(db_path)
@@ -251,7 +251,7 @@ def test_migration_48_upgrades_existing_v47_profile_database_for_custom_csv_shel
             _execute_migration_script(con, script)
             con.execute("INSERT INTO schema_migrations(version) VALUES(?)", (version,))
 
-        # Simulate a real pre-v48 goodreads_shelf_items table without custom_csv.
+        # Simulate a real pre-v49 goodreads_shelf_items table without custom_csv.
         con.execute("DROP TABLE goodreads_shelf_items")
         con.execute(
             """

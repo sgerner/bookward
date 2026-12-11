@@ -3903,7 +3903,7 @@ def test_multi_provider_source_scoped_stale_shelf_deletion_preserves_other_provi
     import zlib
 
     import numpy as np
-    from afterword_engine.database import connect, transaction
+    from afterword_engine.database import transaction
     from afterword_engine.decision_evidence import archive_served_exposures, persist_run_evidence
     from afterword_engine.embeddings import content_hash, vector_blob
     from afterword_engine.ingestion import purge_deleted_shelf_evidence
