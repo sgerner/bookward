@@ -1649,6 +1649,108 @@ def test_auth_backup_scrub_corrupt_snapshot_respects_recovery_hold_and_scrubs_he
     assert backups.identity_backup_status()["last_error"] is None
 
 
+def test_offline_auth_restore_succeeds_under_hold_with_pending_scrub_and_corrupt_snapshot(
+    identity_store, capsys
+):
+    from afterword_engine import auth_admin
+
+    survivor = profiles.create_account(
+        "survivorrestorehold",
+        _fake_cred("survivor-restore-hold"),
+        "Survivor Restore Hold",
+    )
+    erased = profiles.create_account(
+        "erasedrestorehold",
+        _fake_cred("erased-restore-hold"),
+        "Erased Restore Hold",
+    )
+    with profile_scope(erased["profile_id"]):
+        initialize(seed_demo=False)
+
+    pre_snapshot = backups.create_auth_backup()
+    auth_dir = backups.auth_backup_directory()
+    healthy_path = auth_dir / f"{pre_snapshot['id']}.sqlite3"
+    corrupt_path = auth_dir / "bookward-auth-20260101T000000Z-deadbeef.sqlite3"
+    corrupt_path.write_bytes(b"not a valid sqlite database")
+
+    with profiles.auth_connect() as con:
+        con.execute(
+            "INSERT INTO auth_meta(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (backups.AUTH_BACKUP_HOLD_KEY, "2026-01-01T00:00:00Z"),
+        )
+        con.commit()
+    assert backups.auth_recovery_hold_active() is True
+
+    summary = profiles.delete_account(erased["id"], actor_account_id=identity_store["id"])
+    assert summary["deleted"] is True
+    assert corrupt_path.is_file()
+    assert backups.has_pending_auth_backup_scrubs() is True
+    assert database.read_tombstone_marker(erased["profile_id"])["scrub_pending"] is True
+
+    # Non-restore backups still retry pending scrubs and fail while hold defers corrupt removal.
+    with pytest.raises(backups.BackupError, match="(?i)recovery hold"):
+        backups.create_auth_backup()
+
+    # Direct restore_auth_backup succeeds despite pending scrub + corrupt snapshot under hold.
+    later_one = profiles.create_account(
+        "laterrestoreone", _fake_cred("later-restore-one"), "Later Restore One"
+    )
+    before_direct_ids = {p.stem for p in auth_dir.glob("bookward-auth-*.sqlite3")}
+    result = backups.restore_auth_backup(pre_snapshot["id"])
+    assert result["restored"] is True
+
+    after_direct_ids = {p.stem for p in auth_dir.glob("bookward-auth-*.sqlite3")}
+    direct_safety_ids = after_direct_ids - before_direct_ids
+    assert len(direct_safety_ids) == 1
+    direct_safety_path = auth_dir / f"{next(iter(direct_safety_ids))}.sqlite3"
+    assert b"laterrestoreone" in direct_safety_path.read_bytes()
+    assert profiles.account_by_id(later_one["id"]) is None
+    assert profiles.account_by_id(survivor["id"]) is not None
+    assert profiles.account_by_id(erased["id"]) is None
+    assert backups.auth_recovery_hold_active() is True
+    assert corrupt_path.is_file()
+    assert backups.has_pending_auth_backup_scrubs() is True
+    assert database.read_tombstone_marker(erased["profile_id"])["scrub_pending"] is True
+
+    # CLI auth_admin restore also succeeds under the same hold/pending-scrub conditions.
+    later_two = profiles.create_account(
+        "laterrestoretwo", _fake_cred("later-restore-two"), "Later Restore Two"
+    )
+    before_cli_ids = {p.stem for p in auth_dir.glob("bookward-auth-*.sqlite3")}
+    auth_admin.main(["restore", pre_snapshot["id"], "--confirm"])
+    assert "Identity registry restored." in capsys.readouterr().out
+
+    after_cli_ids = {p.stem for p in auth_dir.glob("bookward-auth-*.sqlite3")}
+    cli_safety_ids = after_cli_ids - before_cli_ids
+    assert len(cli_safety_ids) == 1
+    cli_safety_path = auth_dir / f"{next(iter(cli_safety_ids))}.sqlite3"
+    assert b"laterrestoretwo" in cli_safety_path.read_bytes()
+    assert profiles.account_by_id(later_two["id"]) is None
+    assert profiles.account_by_id(survivor["id"]) is not None
+    assert profiles.account_by_id(erased["id"]) is None
+    assert backups.auth_recovery_hold_active() is True
+    assert corrupt_path.is_file()
+    assert backups.has_pending_auth_backup_scrubs() is True
+    assert database.read_tombstone_marker(erased["profile_id"])["scrub_pending"] is True
+
+    # Releasing the hold via auth_admin allows pending scrubs to finish and remove the corrupt snapshot.
+    auth_admin.main(["release-hold", "auth-registry", "--confirm"])
+    assert "Released recovery hold for auth-registry." in capsys.readouterr().out
+    assert backups.auth_recovery_hold_active() is False
+
+    retried = backups.retry_pending_auth_backup_scrubs()
+    assert retried == 1
+    assert not corrupt_path.exists()
+    assert healthy_path.is_file()
+    assert direct_safety_path.is_file()
+    assert cli_safety_path.is_file()
+    assert backups.has_pending_auth_backup_scrubs() is False
+    assert database.read_tombstone_marker(erased["profile_id"])["scrub_pending"] is False
+    for snap_file in auth_dir.glob("bookward-auth-*.sqlite3"):
+        assert b"erasedrestorehold" not in snap_file.read_bytes()
+
+
 def test_interrupted_self_delete_cleans_restore_journal_key_and_completes_via_scheduler(
     identity_store, monkeypatch
 ):

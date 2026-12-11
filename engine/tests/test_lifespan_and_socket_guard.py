@@ -18,7 +18,7 @@ from afterword_engine import main as main_module
 from afterword_engine import profiles
 from afterword_engine.api_tokens import generate_api_token, legacy_hash_api_token
 from afterword_engine.config import Settings, settings
-from afterword_engine.covers import METADATA_NORMALIZATION_VERSION, OPEN_LIBRARY_SEARCH
+from afterword_engine.covers import OPEN_LIBRARY_SEARCH
 from afterword_engine.database import connect, initialize, transaction
 from afterword_engine.main import app
 from afterword_engine.quality import QUALITY_VERSION, audit_candidates

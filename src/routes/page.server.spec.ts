@@ -5049,6 +5049,177 @@ describe("page actions", () => {
     });
   });
 
+  it("handles invalid audit mode, failed audit jobs, engine errors, and non-quarantined retry responses", async () => {
+    vi.useFakeTimers({ toNotFake: ["setImmediate", "clearImmediate"] });
+    const fetchMock = vi
+      .fn()
+      // 1. auditCatalog failed job with sanitized error
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ job_id: "audit-fail-1", mode: "incremental" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            status: "failed",
+            error: "Catalog provider timed out",
+            result: null,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 2. auditCatalog failed job with empty error -> fallback message
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ job_id: "audit-fail-2", mode: "full" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ status: "failed", error: "", result: null }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 3. retryCatalogAudit failed job with empty error -> fallback message
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ job_id: "retry-fail-1", mode: "full" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ status: "failed", error: null, result: null }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 4. auditCatalog engine HTTP error
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ detail: "Catalog audit is already running." }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 5. retryCatalogAudit engine HTTP error
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ detail: "Catalog audit service unavailable." }),
+          { status: 503, headers: { "content-type": "application/json" } },
+        ),
+      )
+      // 6. retryCatalogAudit non-quarantined pending patch sets can_retry: false
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ job_id: "99887766-retry-pending", mode: "incremental", remaining: 14 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ status: "queued", error: null, result: null }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ status: "queued", error: null, result: null }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const invalidForm = new FormData();
+    invalidForm.set("mode", "deep-scan");
+    const invalidResult = await actions.auditCatalog!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: invalidForm,
+      }),
+    } as never);
+    expect(invalidResult).toMatchObject({
+      status: 400,
+      data: { message: "Choose a valid catalog audit mode." },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const incForm = new FormData();
+    incForm.set("mode", "incremental");
+    const failedAuditWithDetailPromise = actions.auditCatalog!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: incForm,
+      }),
+    } as never);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(await failedAuditWithDetailPromise).toMatchObject({
+      status: 502,
+      data: { message: "Catalog provider timed out" },
+    });
+
+    const fullForm = new FormData();
+    fullForm.set("mode", "full");
+    const failedAuditFallbackPromise = actions.auditCatalog!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: fullForm,
+      }),
+    } as never);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(await failedAuditFallbackPromise).toMatchObject({
+      status: 502,
+      data: { message: "Full catalog audit failed." },
+    });
+
+    const failedRetryFallbackPromise = actions.retryCatalogAudit!({} as never);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(await failedRetryFallbackPromise).toMatchObject({
+      status: 502,
+      data: { message: "Catalog audit retry failed." },
+    });
+
+    const conflictForm = new FormData();
+    conflictForm.set("mode", "incremental");
+    const auditEngineError = await actions.auditCatalog!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: conflictForm,
+      }),
+    } as never);
+    expect(auditEngineError).toMatchObject({
+      status: 409,
+      data: { message: "Catalog audit is already running." },
+    });
+
+    const retryEngineError = await actions.retryCatalogAudit!({} as never);
+    expect(retryEngineError).toMatchObject({
+      status: 503,
+      data: { message: "Bookward's recommendation engine is unavailable." },
+    });
+
+    const pendingRetryPromise = actions.retryCatalogAudit!({} as never);
+    await vi.advanceTimersByTimeAsync(2 * 250);
+    await expect(pendingRetryPromise).resolves.toEqual({
+      message: "Catalog audit retry queued (99887766).",
+      job_id: "99887766-retry-pending",
+      pending: true,
+      reloadWorkspace: false,
+      delta: {
+        catalogAuditPatch: {
+          status: "queued",
+          active: true,
+          mode: "incremental",
+          remaining: 14,
+          job_id: "99887766-retry-pending",
+          last_error: null,
+          can_retry: false,
+        },
+      },
+    });
+  });
+
   it("exposes LLM reranker status, redacted errors, and attempt timestamps from overview", async () => {
     const overview = {
       recommendations: [],
@@ -8219,6 +8390,252 @@ describe("page actions", () => {
       recommendation_run_id: "",
       published_on: "2024-03-01",
     });
+  });
+
+  it("hydrates ?source=<active_id> on SSR using an untracked sources overview in parallel with source-scoped recommendations", async () => {
+    const requestedPaths: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const parsed = new URL(typeof input === "string" ? input : input.toString());
+      const pathWithQuery = `${parsed.pathname}${parsed.search}`;
+      requestedPaths.push(pathWithQuery);
+      if (parsed.pathname === "/api/recommendations") {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 501,
+              title: "Orbital Echo",
+              author: "A. Author",
+              description: "From Tor.com Sci-Fi",
+              cover_url: "",
+              source_url: "https://example.org/orbital-echo",
+              release_date: "2025-02-01",
+              date_kind: "publication",
+              genres: ["Space Opera"],
+              score: 91,
+              explanation: ["Matches your sci-fi reads"],
+              status: "recommended",
+              source_id: 14,
+              source_name: "Tor.com Sci-Fi",
+              source_enabled: true,
+              quality_status: "accepted",
+            },
+          ]),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-has-more": "true",
+              "x-bookward-recommendation-run": "run-source-14",
+            },
+          },
+        );
+      }
+      if (parsed.pathname === "/api/overview") {
+        return new Response(
+          JSON.stringify({
+            hydrated: { discover: false, saved: false, decisions: false, history: false },
+            recommendations: [],
+            decisions: [],
+            history: [],
+            sources: [
+              {
+                id: 1,
+                name: "Bookward demo books",
+                url: "",
+                kind: "builtin",
+                lifecycle: "permanent",
+                enabled: 1,
+                is_default: 1,
+                filters: { include_genres: [], exclude_genres: [] },
+              },
+              {
+                id: 14,
+                name: "Tor.com Sci-Fi",
+                url: "https://example.org/tor.xml",
+                kind: "web",
+                lifecycle: "permanent",
+                enabled: 1,
+                is_default: 0,
+                filters: { include_genres: [], exclude_genres: [] },
+              },
+            ],
+            settings: {
+              embedding_backend: "local",
+              embedding_model: "hashing-768",
+              embedding_url: "",
+              embedding_api_key_set: false,
+              librarr_url: "",
+              librarr_api_key_set: false,
+              librarr_media_type: "audiobook",
+              digest: {},
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch path: ${pathWithQuery}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = (await load({
+      url: new URL("http://afterword.test/?source=14"),
+      locals: { user: null },
+    } as never)) as {
+      books: unknown[];
+      recommendation_run_id: string;
+      hydrated: { discover: boolean };
+      discover_source_slice: {
+        source_id: number;
+        items: Array<{ id: number; title: string; recommendation_run_id: string }>;
+        has_more: boolean;
+        recommendation_run_id: string;
+      } | null;
+      discover_source_notice: unknown;
+    };
+
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/recommendations?status=recommended&source_id=14&limit=24&offset=0",
+    ]);
+    expect(result.books).toEqual([]);
+    expect(result.recommendation_run_id).toBe("");
+    expect(result.hydrated.discover).toBe(true);
+    expect(result.discover_source_notice).toBeNull();
+    expect(result.discover_source_slice).toMatchObject({
+      source_id: 14,
+      has_more: true,
+      recommendation_run_id: "run-source-14",
+    });
+    expect(result.discover_source_slice?.items).toHaveLength(1);
+    expect(result.discover_source_slice?.items[0]).toMatchObject({
+      id: 501,
+      title: "Orbital Echo",
+      recommendation_run_id: "run-source-14",
+    });
+  });
+
+  it("returns discover_source_notice for paused, paused-default, and missing ?source= links while leaving digest mode untouched", async () => {
+    const overviewPayload = {
+      hydrated: { discover: false, saved: false, decisions: false, history: false },
+      recommendations: [],
+      decisions: [],
+      history: [],
+      sources: [
+        {
+          id: 1,
+          name: "Bookward demo books",
+          url: "",
+          kind: "builtin",
+          lifecycle: "permanent",
+          enabled: 0,
+          is_default: 1,
+          filters: { include_genres: [], exclude_genres: [] },
+        },
+        {
+          id: 19,
+          name: "Paused Speculative Feed",
+          url: "https://example.org/paused.xml",
+          kind: "web",
+          lifecycle: "permanent",
+          enabled: 0,
+          is_default: 0,
+          filters: { include_genres: [], exclude_genres: [] },
+        },
+      ],
+      settings: {
+        embedding_backend: "local",
+        embedding_model: "hashing-768",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "audiobook",
+        digest: {},
+      },
+    };
+    const requestedPaths: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const parsed = new URL(typeof input === "string" ? input : input.toString());
+        requestedPaths.push(`${parsed.pathname}${parsed.search}`);
+        if (parsed.pathname === "/api/overview") {
+          return new Response(JSON.stringify(overviewPayload), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (parsed.pathname === "/api/recommendations") {
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (parsed.pathname === "/api/digest/preview") {
+          return new Response(JSON.stringify({ items: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        throw new Error(`Unexpected fetch path: ${parsed.pathname}${parsed.search}`);
+      }),
+    );
+
+    const paused = (await load({
+      url: new URL("http://afterword.test/?source=19"),
+      locals: { user: null },
+    } as never)) as {
+      discover_source_slice: unknown;
+      discover_source_notice: unknown;
+    };
+    expect(paused.discover_source_slice).toBeNull();
+    expect(paused.discover_source_notice).toEqual({
+      reason: "paused",
+      source_id: 19,
+      label: "Paused Speculative Feed",
+    });
+
+    const pausedDefault = (await load({
+      url: new URL("http://afterword.test/?source=1"),
+      locals: { user: null },
+    } as never)) as {
+      discover_source_slice: unknown;
+      discover_source_notice: unknown;
+    };
+    expect(pausedDefault.discover_source_slice).toBeNull();
+    expect(pausedDefault.discover_source_notice).toEqual({
+      reason: "paused",
+      source_id: 1,
+      label: "Bookward demo books",
+    });
+
+    const missing = (await load({
+      url: new URL("http://afterword.test/?source=999"),
+      locals: { user: null },
+    } as never)) as {
+      discover_source_slice: unknown;
+      discover_source_notice: unknown;
+    };
+    expect(missing.discover_source_slice).toBeNull();
+    expect(missing.discover_source_notice).toEqual({
+      reason: "missing",
+      source_id: 999,
+      label: null,
+    });
+
+    requestedPaths.length = 0;
+    const digestWithSource = (await load({
+      url: new URL("http://afterword.test/?view=discover&digest=1&source=19"),
+      locals: { user: null },
+    } as never)) as {
+      discover_source_slice: unknown;
+      discover_source_notice: unknown;
+    };
+    expect(digestWithSource.discover_source_slice).toBeNull();
+    expect(digestWithSource.discover_source_notice).toBeNull();
+    expect(
+      requestedPaths.some((path) => path.includes("/api/recommendations")),
+    ).toBe(false);
   });
 
   it("forwards view and filter to /api/overview, preserves Settings side-request degradation and fatal 503s, and supports Discover digest_period", async () => {

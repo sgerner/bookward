@@ -13,7 +13,7 @@ from auth_helpers import authenticated_headers
 from afterword_engine import profiles
 from afterword_engine.config import settings
 from afterword_engine.database import MIGRATIONS, initialize, normalize_key, row, rows, transaction
-from afterword_engine.decision_evidence import build_decision_evidence, persist_run_evidence
+from afterword_engine.decision_evidence import build_decision_evidence
 from afterword_engine.digest import digest_preview
 from afterword_engine.embeddings import content_hash, vector_blob
 from afterword_engine.impression_fatigue import (
@@ -5651,7 +5651,7 @@ def test_cross_state_restore_undo_paused_source_and_eager_rescore(database, monk
     assert len(eager_rescore_calls) == 1
     assert row("SELECT status FROM candidates WHERE id=?", (bulk_dismissed_id,))["status"] == "hidden"
     assert row("SELECT status FROM candidates WHERE id=?", (bulk_superior_hidden_id,))["status"] == "recommended"
-    bulk_decision_id = int(res_bulk.json()["decisions"][0]["decision_id"])
+    int(res_bulk.json()["decisions"][0]["decision_id"])
 
     res_bulk_undo = client.post(
         "/api/recommendations/bulk-undo",

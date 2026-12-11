@@ -1979,7 +1979,7 @@ def test_recovery_hold_lock_order_and_lifespan_legacy_active_gate(
     monkeypatch.setattr(main_mod, "initialize", real_init_db)
     profiles.initialize_auth()
     legacy_owner = profiles.create_first_admin("legacy-owner", f"lo-{uuid.uuid4().hex}")
-    second_admin = profiles.create_account(
+    profiles.create_account(
         "second-admin", f"sa-{uuid.uuid4().hex}", role="admin"
     )
     profiles.set_account_status(legacy_owner["id"], "disabled")
@@ -5566,7 +5566,7 @@ def test_host_owned_backup_mount_tolerates_chmod_errors_across_endpoints(
     database, monkeypatch, caplog, chmod_errno
 ):
     import os
-    from afterword_engine import secret_migration, snapshot_manifests
+    from afterword_engine import file_permissions
 
     mount_dir = database / f"host-backups-{chmod_errno}"
     mount_dir.mkdir(mode=0o775)
@@ -5583,9 +5583,7 @@ def test_host_owned_backup_mount_tolerates_chmod_errors_across_endpoints(
             ("mounted_integration_token", seal("tok")),
         )
 
-    backups._CHMOD_WARNED_INODES.clear()
-    secret_migration._CHMOD_WARNED_INODES.clear()
-    snapshot_manifests._CHMOD_WARNED_INODES.clear()
+    file_permissions.clear_chmod_warning_cache()
 
     real_os_chmod = os.chmod
     real_path_chmod = Path.chmod
@@ -5739,7 +5737,9 @@ def test_database_and_wal_chmod_eperm_succeeds_and_deduplicates_per_inode(
     wal_file = Path(f"{settings.db}-wal").resolve()
     assert wal_file.exists()
 
-    db_module._CHMOD_WARNED_INODES.clear()
+    from afterword_engine import file_permissions
+
+    file_permissions.clear_chmod_warning_cache()
     real_path_chmod = Path.chmod
     chmod_calls = {db_file: 0, wal_file: 0}
 

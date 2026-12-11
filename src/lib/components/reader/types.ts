@@ -306,6 +306,7 @@ export type ReadingHistoryItem = {
   read_at: string | null;
   source: string;
   created_at: string;
+  review?: string;
   rank_score: number | null;
   algorithm_score: number | null;
   algorithm_explanation: string[];
