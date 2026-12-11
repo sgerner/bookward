@@ -12972,8 +12972,9 @@ def bulk_toggle_sources(payload: SourceBulkToggleIn):
                 for sid in changed_ids:
                     recompute_candidate_sources(con, source_id=sid)
                     demoted_candidates += demote_orphaned_recommended_candidates(
-                        con, source_id=sid
+                        con, source_id=sid, reconcile_hidden=False
                     )
+                reconcile_hidden_candidates(con)
             else:
                 for source in changed_sources:
                     sid = int(source["id"])
