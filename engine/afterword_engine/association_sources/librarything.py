@@ -10,6 +10,7 @@ instead of relying on the API's debugging-only title field.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 import json
@@ -28,6 +29,7 @@ from ..config import settings
 from ..database import rows
 from ..identity import ReadIdentityIndex, book_identity
 from ..isbn import normalize_isbn_identifier
+from ..jobs import run_fenced_write_stage
 from .openlibrary import OpenLibraryClient
 from .common import (
     DEFAULT_USER_AGENT,
@@ -123,10 +125,12 @@ class LibraryThingClient:
             "v": "1",
         }
         cache_key = "recommendations?" + urlencode(sorted(query.items()))
-        cached = self.cache.get(LIBRARYTHING_PROVIDER, cache_key)
+        cached = await run_fenced_write_stage(
+            self.cache.get, LIBRARYTHING_PROVIDER, cache_key
+        )
         if cached is not None:
             return cached if isinstance(cached, Mapping) else {}
-        if librarything_requests_today() >= self.daily_limit:
+        if await asyncio.to_thread(librarything_requests_today) >= self.daily_limit:
             raise RuntimeError("LibraryThing daily request limit reached")
         await self.rate_limiter.wait()
         payload, _ = await fetch_pinned_association_json(
@@ -141,7 +145,8 @@ class LibraryThingClient:
             require_mapping=True,
         )
         normalized_payload = dict(payload)
-        self.cache.put(
+        await run_fenced_write_stage(
+            self.cache.put,
             LIBRARYTHING_PROVIDER,
             cache_key,
             normalized_payload,

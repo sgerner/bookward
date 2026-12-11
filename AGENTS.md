@@ -32,6 +32,7 @@ uv run --project engine python -c 'import pathlib, tomllib; d = tomllib.loads(pa
 uv run --project engine ruff check --config engine/pyproject.toml engine/afterword_engine engine/scripts engine/tests scripts
 uv run --project engine pytest -q -n auto --dist worksteal engine/tests
 uv run --project engine python -m compileall -q engine/afterword_engine engine/scripts engine/tests scripts
+uv run --project engine mypy --config-file engine/pyproject.toml engine/afterword_engine
 uv run --project engine python -m afterword_engine.auth_admin --help >/dev/null
 uv run --project engine python - <<'PY'
 import os, subprocess, sys, tempfile, uuid
