@@ -10710,12 +10710,16 @@ def _is_manual_check_only_candidate(candidate, *, con=None) -> bool:
     if bool(int(candidate_dict.get("source_enabled") or 0)):
         return False
     candidate_id = candidate_dict.get("id")
-    has_cs = candidate_id is not None and has_candidate_sources_table(con)
-    if has_cs:
+    linked_candidate_id = (
+        int(candidate_id)
+        if candidate_id is not None and has_candidate_sources_table(con)
+        else None
+    )
+    if linked_candidate_id is not None:
         enabled_by_id = _enabled_candidate_sources_by_id(
-            [int(candidate_id)], connection=con
+            [linked_candidate_id], connection=con
         )
-        if int(candidate_id) in enabled_by_id:
+        if linked_candidate_id in enabled_by_id:
             return False
 
     source_kinds: set[str] = set()
@@ -10737,14 +10741,14 @@ def _is_manual_check_only_candidate(candidate, *, con=None) -> bool:
                 return False
             source_kinds.add(str(primary_source["kind"] or "").strip())
 
-    if has_cs:
+    if linked_candidate_id is not None:
         linked_sources = (
             con.execute(
                 "SELECT s.kind, s.enabled "
                 "FROM candidate_sources cs "
                 "JOIN sources s ON s.id = cs.source_id "
                 "WHERE cs.candidate_id = ?",
-                (int(candidate_id),),
+                (linked_candidate_id,),
             ).fetchall()
             if con is not None
             else rows(
@@ -10752,7 +10756,7 @@ def _is_manual_check_only_candidate(candidate, *, con=None) -> bool:
                 "FROM candidate_sources cs "
                 "JOIN sources s ON s.id = cs.source_id "
                 "WHERE cs.candidate_id = ?",
-                (int(candidate_id),),
+                (linked_candidate_id,),
             )
         )
         for linked in linked_sources:
