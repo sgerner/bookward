@@ -25,6 +25,7 @@ from ..associations import (
 from ..config import settings
 from ..identity import ReadIdentityIndex, book_identity
 from ..isbn import isbn_parts, normalize_isbn_identifier
+from ..jobs import run_fenced_write_stage
 from .common import (
     DEFAULT_USER_AGENT,
     clean as _clean,
@@ -188,7 +189,9 @@ class OpenLibraryClient:
             raise ValueError("Open Library path must be relative")
         params = dict(params or {})
         cache_key = self._cache_key(path, params)
-        cached = self.cache.get(OPEN_LIBRARY_LISTS_PROVIDER, cache_key)
+        cached = await run_fenced_write_stage(
+            self.cache.get, OPEN_LIBRARY_LISTS_PROVIDER, cache_key
+        )
         if cached is not None:
             return cached
         await self.rate_limiter.wait()
@@ -208,7 +211,8 @@ class OpenLibraryClient:
             user_agent=user_agent,
             require_mapping=False,
         )
-        self.cache.put(
+        await run_fenced_write_stage(
+            self.cache.put,
             OPEN_LIBRARY_LISTS_PROVIDER,
             cache_key,
             payload,

@@ -26,6 +26,8 @@
     Trash,
     TriangleAlert,
     Upload,
+    VolumeX,
+    X,
   } from "@lucide/svelte";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
@@ -1599,6 +1601,7 @@
           timeStyle: "short",
         });
   }
+  const mutedAuthors = $derived(profile.muted_authors ?? []);
 </script>
 
 <section class="mb-6 min-w-0 max-w-2xl">
@@ -4021,6 +4024,67 @@
         Import a Goodreads history to start tuning your
         recommendations.
       </p>{/if}
+  </section>
+  <section
+    id="muted-authors-settings"
+    aria-labelledby="settings-muted-authors-heading"
+    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+  >
+    <div class="mb-4 flex items-start gap-3">
+      <span class="grid size-10 shrink-0 place-items-center preset-tonal-error" aria-hidden="true">
+        <VolumeX size={19} />
+      </span>
+      <div class="min-w-0 flex-1">
+        <div class="flex flex-wrap items-center gap-3">
+          <h2 id="settings-muted-authors-heading" class="text-lg font-semibold text-surface-950-50">
+            Muted authors
+          </h2>
+          <span class={`badge ${mutedAuthors.length > 0 ? "preset-tonal-warning" : "preset-tonal-surface"}`}>
+            {mutedAuthors.length > 0 ? `${mutedAuthors.length} muted` : "None muted"}
+          </span>
+        </div>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">
+          Books by muted authors are hidden from Discover and weekly digests. Your shortlist and history are unaffected.
+        </p>
+      </div>
+    </div>
+    {#if mutedAuthors.length > 0}
+      <ul class="flex flex-wrap gap-2" aria-label="Muted authors" data-muted-authors-list>
+        {#each mutedAuthors as author (author.key)}
+          <li class="inline-flex max-w-full items-center gap-1 rounded-full border border-surface-300-700 preset-tonal-surface pl-3 pr-1 py-1 text-sm text-surface-950-50">
+            <span class="text-reflow">{author.name}</span>
+            <form
+              method="POST"
+              action="?/unmuteAuthor"
+              class="inline-flex"
+              use:enhance={setPending(`unmute-author-${author.key}`)}
+            >
+              <ProfileField profileId={data.user?.profile_id} view={activeView} />
+              <input type="hidden" name="key" value={author.key} />
+              <input type="hidden" name="name" value={author.name} />
+              <button
+                type="submit"
+                data-unmute-author={author.key}
+                class="btn-icon btn-icon-sm focus-ring min-h-8 min-w-8 rounded-full preset-tonal-surface hover:preset-tonal-error"
+                aria-label={`Unmute ${author.name}`}
+                aria-busy={isPending(`unmute-author-${author.key}`)}
+                disabled={restoreFenced || isPending(`unmute-author-${author.key}`)}
+              >
+                {#if isPending(`unmute-author-${author.key}`)}
+                  <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                {:else}
+                  <X size={14} aria-hidden="true" />
+                {/if}
+              </button>
+            </form>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="text-sm text-surface-700-300" data-muted-authors-empty>
+        No authors muted yet. Open <strong>More options</strong> on any Discover book card to mute an author.
+      </p>
+    {/if}
   </section>
   </div>
 </section>

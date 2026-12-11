@@ -892,3 +892,386 @@ def test_check_book_library_status_avoids_per_row_read_identity_rebuilds(
     )
     assert [m["library_status"] for m in annotated_reads_only] == ["read", "read"]
     assert recorded_sizes == [len(all_reads)]
+
+
+def test_checked_candidate_promoted_by_enabled_feed_into_discover(tmp_path, monkeypatch):
+    from afterword_engine.ingestion import _persist_scanned_candidate_items
+    from afterword_engine.main import _recommendation_rows
+    from afterword_engine.quality import _due_candidate_quality_breakdown
+    from afterword_engine.scoring import score_all
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return items
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("The Left Hand of Darkness", "Ursula K. Le Guin", 5),
+            )
+            feed_cur = con.execute(
+                "INSERT INTO sources(name, url, kind, enabled, is_default) "
+                "VALUES('Sci-Fi RSS', 'https://feeds.example/scifi.rss', 'web', 1, 0)"
+            )
+            feed_id = int(feed_cur.lastrowid)
+            saved_cur = con.execute(
+                "INSERT INTO candidates(title, author, description, genres, source_id, status, score, normalized_key) "
+                "VALUES(?, ?, ?, ?, ?, 'saved', 91.0, ?)",
+                (
+                    "A Wizard of Earthsea",
+                    "Ursula K. Le Guin",
+                    "A young mage learns the balance of magic.",
+                    '["fantasy"]',
+                    feed_id,
+                    "a wizard of earthsea::ursula k le guin",
+                ),
+            )
+            saved_id = int(saved_cur.lastrowid)
+
+        checked_resp = client.post(
+            "/api/check-book",
+            json={
+                "title": "The Lathe of Heaven",
+                "author": "Ursula K. Le Guin",
+                "description": "A man whose dreams alter reality.",
+                "genres": ["science fiction"],
+            },
+        )
+        assert checked_resp.status_code == 200, checked_resp.text
+        checked_id = checked_resp.json()["candidate_id"]
+        assert checked_resp.json()["candidate_status"] == "checked"
+        assert float(row("SELECT score FROM candidates WHERE id=?", (checked_id,))["score"]) > 0
+
+        # Enabled feed later scans both the checked book and an already-saved book
+        with transaction() as con:
+            source_row = con.execute("SELECT * FROM sources WHERE id=?", (feed_id,)).fetchone()
+            _persist_scanned_candidate_items(
+                con,
+                source_row,
+                [
+                    {
+                        "title": "The Lathe of Heaven",
+                        "author": "Ursula K. Le Guin",
+                        "description": "A man whose dreams alter reality.",
+                        "genres": ["science fiction"],
+                        "source_url": "https://feeds.example/lathe-of-heaven",
+                    },
+                    {
+                        "title": "A Wizard of Earthsea",
+                        "author": "Ursula K. Le Guin",
+                        "description": "A young mage learns the balance of magic.",
+                        "genres": ["fantasy"],
+                        "source_url": "https://feeds.example/earthsea",
+                    },
+                ],
+            )
+
+        promoted = row(
+            "SELECT status, score, explanation, source_id FROM candidates WHERE id=?",
+            (checked_id,),
+        )
+        assert promoted["status"] == "new"
+        assert float(promoted["score"]) == 0.0
+        assert promoted["explanation"] == "[]"
+        assert int(promoted["source_id"]) == feed_id
+
+        # Never overwrite non-checked statuses like 'saved'
+        saved_after = row("SELECT status, score FROM candidates WHERE id=?", (saved_id,))
+        assert saved_after["status"] == "saved"
+        assert float(saved_after["score"]) == 91.0
+
+        # Promoted 'new' candidate is now eligible for quality audit
+        assert _due_candidate_quality_breakdown()[0] >= 1
+
+        # After passing quality audit, score_all scores it and surfaces it in Discover
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO candidate_quality(candidate_id, quality_status, quality_score, audit_version, flags_json) "
+                "VALUES(?, 'accepted', 0.95, 'test-v1', '[]') "
+                "ON CONFLICT(candidate_id) DO UPDATE SET quality_status='accepted', quality_score=0.95",
+                (checked_id,),
+            )
+
+        asyncio.run(score_all())
+
+        scored = row("SELECT status, score FROM candidates WHERE id=?", (checked_id,))
+        assert scored["status"] == "recommended"
+        assert float(scored["score"]) > 0
+
+        discover_rows = _recommendation_rows(statuses=("recommended",))
+        assert checked_id in {int(item["id"]) for item in discover_rows}
+
+
+def test_blackholed_checked_candidate_repaired_and_excluded_from_all_and_audits(
+    tmp_path, monkeypatch
+):
+    from afterword_engine.main import _recommendation_rows
+    from afterword_engine.quality import (
+        _due_candidate_quality_breakdown,
+        reconcile_hidden_candidates,
+    )
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        feed_cur = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) "
+            "VALUES('Enabled Feed', 'https://feeds.example/enabled.rss', 'web', 1, 0)"
+        )
+        feed_id = int(feed_cur.lastrowid)
+        manual_cur = con.execute(
+            "INSERT INTO sources(name, url, kind, enabled, is_default) "
+            "VALUES('Manual check', 'manual-check://', 'manual_check', 0, 0)"
+        )
+        manual_id = int(manual_cur.lastrowid)
+
+        # Simulate a pre-existing blackholed checked row with an enabled primary source
+        blackholed_cur = con.execute(
+            "INSERT INTO candidates(title, author, source_id, status, score, explanation, normalized_key) "
+            "VALUES('Blackholed Book', 'Author A', ?, 'checked', 72.5, '[\"old\"]', 'k-blackholed')",
+            (feed_id,),
+        )
+        blackholed_id = int(blackholed_cur.lastrowid)
+        con.execute(
+            "INSERT INTO candidate_quality(candidate_id, quality_status, quality_score, audit_version, flags_json) "
+            "VALUES(?, 'accepted', 0.9, 'test-v1', '[]') "
+            "ON CONFLICT(candidate_id) DO UPDATE SET quality_status='accepted', quality_score=0.9, audit_version='test-v1', flags_json='[]'",
+            (blackholed_id,),
+        )
+
+        # Simulate an unpromoted checked row linked to an enabled source without quality row
+        unaudited_cur = con.execute(
+            "INSERT INTO candidates(title, author, source_id, status, score, normalized_key) "
+            "VALUES('Unaudited Checked', 'Author B', ?, 'checked', 65.0, 'k-unaudited')",
+            (feed_id,),
+        )
+        unaudited_id = int(unaudited_cur.lastrowid)
+
+        # Dormant manual_check-only row (must remain 'checked')
+        dormant_cur = con.execute(
+            "INSERT INTO candidates(title, author, source_id, status, score, normalized_key) "
+            "VALUES('Dormant Manual', 'Author C', ?, 'checked', 60.0, 'k-dormant')",
+            (manual_id,),
+        )
+        dormant_id = int(dormant_cur.lastrowid)
+
+    # Unfiltered status='all' (statuses=None) must NEVER return status='checked' rows
+    all_rows_before = _recommendation_rows(statuses=None)
+    all_ids_before = {int(item["id"]) for item in all_rows_before}
+    assert blackholed_id not in all_ids_before
+    assert unaudited_id not in all_ids_before
+    assert dormant_id not in all_ids_before
+
+    # Quality audit selector must skip c.status='checked' even if source is enabled
+    assert _due_candidate_quality_breakdown()[0] == 0
+
+    # Startup initialize() repairs already-blackholed rows linked to enabled sources
+    initialize(seed_demo=False)
+    for repaired_id in (blackholed_id, unaudited_id):
+        repaired = row("SELECT status, score, explanation FROM candidates WHERE id=?", (repaired_id,))
+        assert repaired["status"] == "new"
+        assert float(repaired["score"]) == 0.0
+        assert repaired["explanation"] == "[]"
+    assert row("SELECT status FROM candidates WHERE id=?", (dormant_id,))["status"] == "checked"
+
+    # Reconciliation also promotes a checked row linked to an enabled source via candidate_sources
+    with transaction() as con:
+        cs_cur = con.execute(
+            "INSERT INTO candidates(title, author, source_id, status, score, normalized_key) "
+            "VALUES('CS Linked Checked', 'Author D', ?, 'checked', 55.0, 'k-cs-checked')",
+            (manual_id,),
+        )
+        cs_checked_id = int(cs_cur.lastrowid)
+        con.execute(
+            "INSERT INTO candidate_sources(candidate_id, source_id, source_url) VALUES(?, ?, ?)",
+            (cs_checked_id, feed_id, "https://feeds.example/cs-checked"),
+        )
+        reconcile_hidden_candidates(con)
+
+    cs_after = row("SELECT status, score, source_id FROM candidates WHERE id=?", (cs_checked_id,))
+    assert cs_after["status"] == "new"
+    assert float(cs_after["score"]) == 0.0
+    assert int(cs_after["source_id"]) == feed_id
+
+
+def test_check_book_reuses_discover_candidate_for_alternate_edition_and_preserves_attribution(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return items
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) VALUES(?, ?, ?, 'manual')",
+                ("The Name of the Rose", "Umberto Eco", 5),
+            )
+            feed_cur = con.execute(
+                "INSERT INTO sources(name, url, kind, enabled, is_default) "
+                "VALUES('Literary Feed', 'https://feeds.example/lit.rss', 'web', 1, 0)"
+            )
+            feed_id = int(feed_cur.lastrowid)
+            cand_cur = con.execute(
+                "INSERT INTO candidates(title, author, description, genres, source_id, isbn13, status, score, explanation, normalized_key) "
+                "VALUES(?, ?, ?, ?, ?, ?, 'recommended', 88.5, '[\"Strong match\"]', ?)",
+                (
+                    "The Shadow of the Wind",
+                    "Carlos Ruiz Zafon",
+                    "A boy discovers a forgotten book in Barcelona.",
+                    '["mystery", "historical fiction"]',
+                    feed_id,
+                    "9780143034902",
+                    "the shadow of the wind::carlos ruiz zafon",
+                ),
+            )
+            discover_id = int(cand_cur.lastrowid)
+            con.execute(
+                "INSERT INTO candidate_quality(candidate_id, quality_status, quality_score, audit_version, openlibrary_work_id, flags_json) "
+                "VALUES(?, 'accepted', 0.95, 'test-v1', '/works/OL12345W', '[]') "
+                "ON CONFLICT(candidate_id) DO UPDATE SET quality_status='accepted', quality_score=0.95, audit_version='test-v1', openlibrary_work_id='/works/OL12345W', flags_json='[]'",
+                (discover_id,),
+            )
+            con.execute(
+                "INSERT INTO recommendation_runs(id, policy, policy_version, session_id, candidate_count, metadata) "
+                "VALUES('run-discover-001', 'hybrid', 'v1', 'sess-1', 1, '{\"status\":\"recommended\"}')"
+            )
+            con.execute(
+                "INSERT INTO recommendation_impressions(run_id, candidate_id, rank, score, propensity, visible_at) "
+                "VALUES('run-discover-001', ?, 1, 88.5, 1.0, CURRENT_TIMESTAMP)",
+                (discover_id,),
+            )
+
+        before_count = row("SELECT COUNT(*) AS count FROM candidates")["count"]
+
+        # Check an alternate edition (subtitled title + different ISBN, same work identity)
+        resp = client.post(
+            "/api/check-book",
+            json={
+                "title": "The Shadow of the Wind: A Novel",
+                "author": "Carlos Ruiz Zafon",
+                "isbn13": "9780143126393",
+                "openlibrary_work_id": "/works/OL12345W",
+                "description": "A boy discovers a forgotten book in Barcelona.",
+                "genres": ["mystery"],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["candidate_id"] == discover_id
+        assert data["matched_candidate_id"] == discover_id
+        assert data["candidate_status"] == "recommended"
+        assert data["library_status"] is None
+        assert row("SELECT COUNT(*) AS count FROM candidates")["count"] == before_count
+
+        # Original positive Discover score must not be overwritten
+        stored = row("SELECT status, score FROM candidates WHERE id=?", (discover_id,))
+        assert stored["status"] == "recommended"
+        assert float(stored["score"]) == 88.5
+
+        # Shortlisting from the Check a book panel (without explicit run_id) logs save on discover_id
+        # and preserves attribution to the original Discover run_id without hiding the row.
+        save_resp = client.post(
+            f"/api/recommendations/{discover_id}/feedback",
+            json={"action": "save"},
+        )
+        assert save_resp.status_code == 200, save_resp.text
+        assert save_resp.json()["status"] == "saved"
+        assert row("SELECT status FROM candidates WHERE id=?", (discover_id,))["status"] == "saved"
+        assert row("SELECT COUNT(*) AS count FROM candidates WHERE status='hidden'")["count"] == 0
+
+        outcome = row(
+            "SELECT i.candidate_id, i.run_id, e.event_type "
+            "FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id = o.impression_id "
+            "JOIN recommendation_events e ON e.id = o.event_id "
+            "WHERE e.candidate_id = ? "
+            "ORDER BY o.id DESC LIMIT 1",
+            (discover_id,),
+        )
+        assert outcome is not None
+        assert int(outcome["candidate_id"]) == discover_id
+        assert outcome["run_id"] == "run-discover-001"
+        assert outcome["event_type"] == "save"
+
+
+def test_shortlisted_manual_check_only_book_restores_to_checked(tmp_path, monkeypatch):
+    from afterword_engine.main import _recommendation_rows
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    async def fake_enrich(items, **_kwargs):
+        return items
+
+    monkeypatch.setattr("afterword_engine.ingestion.enrich_book_metadata", fake_enrich)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        checked = client.post(
+            "/api/check-book",
+            json={
+                "title": "Manual Only Book",
+                "author": "Solo Author",
+                "description": "A book checked manually without any feed.",
+                "genres": ["fiction"],
+            },
+        )
+        assert checked.status_code == 200, checked.text
+        cid = checked.json()["candidate_id"]
+        assert row("SELECT status FROM candidates WHERE id=?", (cid,))["status"] == "checked"
+
+        # Shortlist the manual_check-only book
+        save_resp = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save"},
+        )
+        assert save_resp.status_code == 200, save_resp.text
+        assert save_resp.json()["status"] == "saved"
+
+        # Remove from Shortlist (restore) -> returns to 'checked', NOT 'new'
+        restore_resp = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "restore"},
+        )
+        assert restore_resp.status_code == 200, restore_resp.text
+        assert restore_resp.json()["status"] == "checked"
+        assert row("SELECT status FROM candidates WHERE id=?", (cid,))["status"] == "checked"
+
+        # Must stay out of Discover and unfiltered status='all'
+        assert cid not in {int(item["id"]) for item in _recommendation_rows(statuses=None)}
+        all_resp = client.get("/api/recommendations", params={"status": "all"})
+        assert all_resp.status_code == 200
+        all_payload = all_resp.json()
+        all_items = all_payload if isinstance(all_payload, list) else all_payload.get("items", [])
+        assert cid not in {int(item["id"]) for item in all_items}
+
+        # Bulk restore also returns manual_check-only shortlisted item to 'checked'
+        resave_resp = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save"},
+        )
+        assert resave_resp.status_code == 200, resave_resp.text
+        bulk_restore = client.post(
+            "/api/recommendations/bulk-feedback",
+            json={"ids": [cid], "action": "restore"},
+        )
+        assert bulk_restore.status_code == 200, bulk_restore.text
+        assert row("SELECT status FROM candidates WHERE id=?", (cid,))["status"] == "checked"
+
+
+def test_checked_status_in_shared_inactive_and_non_discovery_constants():
+    from afterword_engine import evaluation, learning, run_metadata
+
+    assert "checked" in learning.INACTIVE_CANDIDATE_STATUSES
+    assert "checked" in evaluation.INACTIVE_CANDIDATE_STATUSES
+    assert "checked" in run_metadata.NON_DISCOVERY_ITEM_STATUSES

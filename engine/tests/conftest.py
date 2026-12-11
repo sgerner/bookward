@@ -1,10 +1,11 @@
-"""Shared offline defaults, lightweight KDF fixtures, and socket guard for engine tests."""
+"""Shared offline defaults, DB isolation, lightweight KDF fixtures, and socket guard for engine tests."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterator
 import ipaddress
+from pathlib import Path
 import secrets
 import socket
 import sys
@@ -92,6 +93,17 @@ def _format_target(target: Any) -> str:
     if isinstance(target, tuple) and len(target) >= 2:
         return f"{target[0]}:{target[1]}"
     return repr(target)
+
+
+@pytest.fixture(autouse=True)
+def isolate_database_paths(tmp_path: Path) -> Iterator[None]:
+    """Isolate SQLite and backup paths per test without altering Settings defaults."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.delenv("AFTERWORD_DB", raising=False)
+        mp.delenv("AFTERWORD_BACKUP_DIR", raising=False)
+        mp.setattr(settings, "db", str(tmp_path / "afterword.db"))
+        mp.setattr(settings, "backup_dir", "")
+        yield
 
 
 @pytest.fixture(autouse=True)

@@ -10738,6 +10738,16 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
         source_priority_cache[sid] = prio
         return prio
 
+    scanning_source_prio = (
+        _priority_for_source_id(int(source["id"]))
+        if source["id"] is not None
+        else None
+    )
+    promote_checked = bool(
+        scanning_source_prio[0] == 1
+        if scanning_source_prio is not None
+        else bool(source["enabled"] if "enabled" in source.keys() else 1)
+    )
     default_source_url = (
         ""
         if str(source["url"] or "").startswith("pasted://")
@@ -10927,6 +10937,10 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             genres=CASE WHEN excluded.genres!='[]' THEN excluded.genres ELSE genres END,
             isbn13=CASE WHEN isbn13='' AND excluded.isbn13!='' THEN excluded.isbn13 ELSE isbn13 END,
             isbn10=CASE WHEN isbn10='' AND excluded.isbn10!='' THEN excluded.isbn10 ELSE isbn10 END,
+            status=CASE WHEN ?=1 AND status='checked' THEN 'new' ELSE status END,
+            score=CASE WHEN ?=1 AND status='checked' THEN 0 ELSE score END,
+            explanation=CASE WHEN ?=1 AND status='checked' THEN '[]' ELSE explanation END,
+            score_batch_id=CASE WHEN ?=1 AND status='checked' THEN NULL ELSE score_batch_id END,
             updated_at=CURRENT_TIMESTAMP""",
             (
                 item["title"],
@@ -10945,6 +10959,10 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                 int(allow_cover_update),
                 int(allow_release_update),
                 int(allow_release_update),
+                int(promote_checked),
+                int(promote_checked),
+                int(promote_checked),
+                int(promote_checked),
             ),
         )
         candidate = con.execute(

@@ -19,9 +19,15 @@ export type UndoDecisionItem = {
 	decision_id: number;
 };
 
+export type UndoMutedAuthor = {
+	key: string;
+	name: string;
+};
+
 export type UndoBanner = {
 	key: string;
 	decisions: UndoDecisionItem[];
+	mutedAuthor?: UndoMutedAuthor;
 	id?: number;
 	undo_id?: number;
 	message: string;
@@ -43,6 +49,7 @@ export type NotificationFormPayload = {
 	id?: number;
 	undo_id?: number;
 	undo_decisions?: UndoDecisionItem[];
+	undo_muted_author?: UndoMutedAuthor;
 	undo_label?: string;
 	profileId?: string;
 } | null | undefined;
@@ -265,6 +272,25 @@ export function createNotificationChannels(
 					const pruned = undoBanners
 						.map((banner) => narrowBannerExcludingBooks(banner, touchedBookIds))
 						.filter((banner): banner is UndoBanner => banner !== null);
+					undoBanners = [nextBanner, ...pruned].slice(0, maxUndoBanners);
+					announcedUndo = nextBanner;
+					emit();
+					return;
+				}
+				const mutedAuthorKey = form.undo_muted_author?.key?.trim();
+				const mutedAuthorName = form.undo_muted_author?.name?.trim();
+				if (mutedAuthorKey && mutedAuthorName) {
+					const resolvedProfileId = formProfileId ?? activeProfileId;
+					const bannerKey = `undo-mute-${mutedAuthorKey}`;
+					const nextBanner: UndoBanner = {
+						key: bannerKey,
+						decisions: [],
+						mutedAuthor: { key: mutedAuthorKey, name: mutedAuthorName },
+						message: form.message.trim(),
+						undo_label: form.undo_label,
+						...(resolvedProfileId ? { profileId: resolvedProfileId } : {})
+					};
+					const pruned = undoBanners.filter((banner) => banner.key !== bannerKey);
 					undoBanners = [nextBanner, ...pruned].slice(0, maxUndoBanners);
 					announcedUndo = nextBanner;
 					emit();
