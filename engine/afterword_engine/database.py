@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -28,7 +28,16 @@ from .file_permissions import (
     is_tolerated_chmod_error,
     record_chmod_warning_inode,
 )
-from .identity import ReadIdentityIndex, book_identity, book_identity_matches, normalize_key
+from .identity import (
+    ReadIdentityIndex,
+    _folded_author_match_key,
+    book_author_display_map,
+    book_author_identity_keys,
+    book_identity,
+    book_identity_matches,
+    book_row_author_identity_keys_readonly,
+    normalize_key,
+)
 from .isbn import isbn_parts_from_amazon_url
 from .secret_diagnostics import decode_setting_value, diagnose_private_settings
 from .overlap_migration import (
@@ -5707,6 +5716,206 @@ def upsert_settings(
         _upsert_settings_on_connection(
             con, values, include_updated_at=include_updated_at
         )
+
+MUTED_AUTHORS_SETTING_KEY = "muted_authors"
+
+
+def normalize_muted_author_entry(
+    name: object,
+    key: object = None,
+) -> dict[str, str] | None:
+    """Normalize an author name/key into a canonical Latin-folded {key, name} entry."""
+
+    raw_name = str(name or "").strip()
+    raw_key = str(key or "").strip()
+    display_map = book_author_display_map(raw_name) if raw_name else {}
+    explicit_keys = {
+        _folded_author_match_key(k) or k
+        for k in (book_author_identity_keys(raw_key) if raw_key else set())
+    }
+    if raw_key and not explicit_keys:
+        folded = _folded_author_match_key(raw_key)
+        if folded:
+            explicit_keys.add(folded)
+
+    if display_map:
+        folded_pairs = [
+            (_folded_author_match_key(candidate_key) or candidate_key, candidate_name or raw_name)
+            for candidate_key, candidate_name in display_map.items()
+        ]
+        if explicit_keys:
+            for candidate_key, candidate_name in folded_pairs:
+                if candidate_key in explicit_keys:
+                    return {"key": candidate_key, "name": candidate_name}
+        first_key, first_name = folded_pairs[0]
+        if first_key:
+            return {"key": first_key, "name": first_name}
+
+    fallback_key = (
+        next(iter(sorted(explicit_keys)))
+        if explicit_keys
+        else _folded_author_match_key(raw_key or raw_name)
+    )
+    if not fallback_key:
+        return None
+    return {"key": fallback_key, "name": raw_name or raw_key or fallback_key}
+
+
+def parse_muted_authors(raw: object) -> list[dict[str, str]]:
+    """Parse stored muted_authors JSON into a deduplicated list of {key, name} dicts."""
+
+    if raw is None or raw == "":
+        return []
+    parsed: object = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return []
+    if not isinstance(parsed, list):
+        return []
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in parsed:
+        if isinstance(item, Mapping):
+            entry = normalize_muted_author_entry(item.get("name"), item.get("key"))
+        elif isinstance(item, str):
+            entry = normalize_muted_author_entry(item)
+        else:
+            entry = None
+        if not entry or entry["key"] in seen:
+            continue
+        seen.add(entry["key"])
+        result.append(entry)
+    return result
+
+
+def muted_authors_list(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> list[dict[str, str]]:
+    """Return the profile's muted authors list from the settings table."""
+
+    if private is not None:
+        raw = private.get(MUTED_AUTHORS_SETTING_KEY, "")
+    else:
+        try:
+            if connection is not None:
+                found = connection.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (MUTED_AUTHORS_SETTING_KEY,),
+                ).fetchone()
+                raw = (
+                    found["value"]
+                    if isinstance(found, Mapping)
+                    else (found[0] if found else "")
+                )
+            else:
+                found = row(
+                    "SELECT value FROM settings WHERE key=?",
+                    (MUTED_AUTHORS_SETTING_KEY,),
+                )
+                raw = found["value"] if found else ""
+        except sqlite3.OperationalError:
+            return []
+    return parse_muted_authors(raw)
+
+
+def muted_author_keys(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> frozenset[str]:
+    """Return the set of Latin-folded muted author keys for fast read-time checks."""
+
+    return frozenset(
+        item["key"]
+        for item in muted_authors_list(connection=connection, private=private)
+    )
+
+
+def is_book_author_muted(item: Mapping[str, object], muted_keys: Collection[str]) -> bool:
+    """Return True if any contributor on the book row matches a muted author key."""
+
+    if not muted_keys:
+        return False
+    return any(
+        (_folded_author_match_key(key) or key) in muted_keys
+        for key in book_row_author_identity_keys_readonly(item)
+    )
+
+
+def mute_author(
+    name: str,
+    *,
+    key: str | None = None,
+    connection=None,
+) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+    """Append a normalized {key, name} entry to settings.muted_authors atomically."""
+
+    entry = normalize_muted_author_entry(name, key=key)
+    if entry is None:
+        raise ValueError("Author name is required.")
+
+    def _apply(con) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+        current = muted_authors_list(connection=con)
+        for existing in current:
+            if existing["key"] == entry["key"]:
+                return existing, current, False
+        updated = [*current, entry]
+        upsert_setting(
+            MUTED_AUTHORS_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def unmute_author(
+    key: str,
+    *,
+    connection=None,
+) -> tuple[dict[str, str] | None, list[dict[str, str]], bool]:
+    """Remove a muted author entry by key (or author name) from settings.muted_authors."""
+
+    raw_key = str(key or "").strip()
+    if not raw_key:
+        raise ValueError("Muted author key is required.")
+    target_keys = {raw_key.casefold()}
+    normalized = normalize_muted_author_entry(raw_key, key=raw_key)
+    if normalized:
+        target_keys.add(normalized["key"])
+    folded = _folded_author_match_key(raw_key)
+    if folded:
+        target_keys.add(folded)
+
+    def _apply(con) -> tuple[dict[str, str] | None, list[dict[str, str]], bool]:
+        current = muted_authors_list(connection=con)
+        removed_entry: dict[str, str] | None = None
+        updated: list[dict[str, str]] = []
+        for item in current:
+            if removed_entry is None and item["key"] in target_keys:
+                removed_entry = item
+                continue
+            updated.append(item)
+        if removed_entry is None:
+            return None, current, False
+        upsert_setting(
+            MUTED_AUTHORS_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return removed_entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
 
 def row(query: str, params=()):
     with connect() as con:
