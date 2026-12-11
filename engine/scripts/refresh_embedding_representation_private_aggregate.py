@@ -35,7 +35,7 @@ def refresh(
         if not path.is_file():
             raise FileNotFoundError(path)
     strict_amendment = json.loads(strict_amendment_path.read_text())
-    method_amendment = json.loads(method_amendment_path.read_text())
+    json.loads(method_amendment_path.read_text())
     if (aggregate.get("experiment") != "embedding-representation-track2-strict-v2"
             or aggregate.get("strict_v2_amendment_sha256") != study.sha256_file(strict_amendment_path)
             or aggregate.get("metadata_method_amendment_sha256") != study.sha256_file(method_amendment_path)

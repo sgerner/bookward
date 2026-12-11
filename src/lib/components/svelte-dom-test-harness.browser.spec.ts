@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
 	cpSync,
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	rmSync,
@@ -17,8 +18,10 @@ import {
 	createTestBuildPlugins,
 	DEFAULT_TEST_BUNDLE_CACHE_SUBDIR,
 	getLucideExportRegistry,
+	pruneVitestBundleCache,
 	resolveTestBundleCacheDir,
 	rewriteLucideModuleImports,
+	VITEST_CACHE_MANIFEST_ENV_VAR,
 	type SvelteCompileCacheEvent,
 } from './svelte-dom-test-harness';
 
@@ -500,5 +503,115 @@ describe('svelte-dom-test-harness Lucide subpath resolution and atomic bundle ca
 		// Deleting a resolved on-disk input invalidates the cached bundle instead of serving stale JS
 		rmSync(probeAbsPath, { force: true });
 		await expect(buildProbeBundle(worker2CacheDir, 'Hello', false)).rejects.toThrow();
+	});
+
+	it('prunes unreferenced bundles, transforms, and lucide registries while retaining active entries and removing empty shard directories', async () => {
+		const cacheDir = makeTempCacheDir('bookward-prune-cache-');
+		const manifestDir = makeTempCacheDir('bookward-prune-manifest-');
+		const outsideDir = makeTempCacheDir('bookward-prune-outside-');
+		const manifestPath = join(manifestDir, 'active-cache-files.txt');
+		const outsideSentinel = join(outsideDir, 'must-not-delete.json');
+		writeFileSync(outsideSentinel, '{"keep":true}\n', 'utf8');
+
+		// Seed stale entries across bundles/, transforms/, and lucide-exports-*.json
+		const staleBundleShard = join(cacheDir, 'bundles', 'zz');
+		const staleTransformShard = join(cacheDir, 'transforms', 'yy');
+		mkdirSync(staleBundleShard, { recursive: true });
+		mkdirSync(staleTransformShard, { recursive: true });
+		const staleBundleFile = join(staleBundleShard, 'zz-obsolete-bundle.json');
+		const staleTransformFile = join(staleTransformShard, 'yy-obsolete-transform.json');
+		const staleLucideFile = join(cacheDir, 'lucide-exports-obsolete.json');
+		writeFileSync(staleBundleFile, '{}', 'utf8');
+		writeFileSync(staleTransformFile, '{}', 'utf8');
+		writeFileSync(staleLucideFile, '{}', 'utf8');
+
+		const probeName = `__tmp_prune_probe_${randomUUID().slice(0, 8)}.svelte`;
+		const probeAbsPath = join(process.cwd(), 'src/lib/components', probeName);
+		tempRepoFiles.push(probeAbsPath);
+		writeFileSync(
+			probeAbsPath,
+			`<script lang="ts">import { BookOpen } from '@lucide/svelte'; let { label = 'ok' }: { label?: string } = $props();</script><p><BookOpen />{label}</p>\n`,
+			'utf8',
+		);
+
+		const previousManifestEnv = process.env[VITEST_CACHE_MANIFEST_ENV_VAR];
+		try {
+			// Targeted local run (manifest env unset) does not prune unrelated entries
+			delete process.env[VITEST_CACHE_MANIFEST_ENV_VAR];
+			expect(pruneVitestBundleCache({ cacheDir })).toEqual({
+				cacheDir,
+				manifestPath: null,
+				pruned: false,
+				keptFiles: 0,
+				deletedFiles: 0,
+				removedDirs: 0,
+			});
+			expect(existsSync(staleBundleFile)).toBe(true);
+			expect(existsSync(staleTransformFile)).toBe(true);
+			expect(existsSync(staleLucideFile)).toBe(true);
+
+			// Full tracked run records lucide registry, transforms, and assembled bundle entries
+			process.env[VITEST_CACHE_MANIFEST_ENV_VAR] = manifestPath;
+			await compileSvelteClientBundle({
+				cacheDir,
+				entryFile: 'src/lib/components/__virtual_prune_entry.ts',
+				files: {
+					'src/lib/components/__virtual_prune_entry.ts': `
+						import { mount } from 'svelte';
+						import Probe from './${probeName}';
+						mount(Probe, { target: document.getElementById('app')!, props: { label: 'active' } });
+					`,
+				},
+			});
+
+			// Also append out-of-cache and nonexistent paths to ensure pruning ignores them safely
+			writeFileSync(
+				manifestPath,
+				`${outsideSentinel}\n${join(cacheDir, 'bundles/00/does-not-exist.json')}\n`,
+				{ encoding: 'utf8', flag: 'a' },
+			);
+
+			const activeBeforePrune = collectFilesRecursive(cacheDir).filter(
+				(file) =>
+					file !== staleBundleFile &&
+					file !== staleTransformFile &&
+					file !== staleLucideFile,
+			);
+			expect(activeBeforePrune.some((f) => f.includes('/bundles/'))).toBe(true);
+			expect(activeBeforePrune.some((f) => f.includes('/transforms/'))).toBe(true);
+			expect(activeBeforePrune.some((f) => f.includes('/lucide-exports-'))).toBe(true);
+
+			const result = pruneVitestBundleCache({ cacheDir });
+			expect(result.pruned).toBe(true);
+			expect(result.deletedFiles).toBe(3);
+			expect(result.keptFiles).toBe(activeBeforePrune.length);
+			expect(result.removedDirs).toBeGreaterThanOrEqual(2);
+
+			// Stale entries and empty shard directories are removed; manifest is cleaned up
+			expect(existsSync(staleBundleFile)).toBe(false);
+			expect(existsSync(staleTransformFile)).toBe(false);
+			expect(existsSync(staleLucideFile)).toBe(false);
+			expect(existsSync(staleBundleShard)).toBe(false);
+			expect(existsSync(staleTransformShard)).toBe(false);
+			expect(existsSync(manifestPath)).toBe(false);
+
+			// Active entries and out-of-cache sentinel remain intact
+			expect(collectFilesRecursive(cacheDir)).toEqual(activeBeforePrune);
+			expect(existsSync(outsideSentinel)).toBe(true);
+
+			// Missing manifest is a safe no-op and never wipes the cache
+			const missingResult = pruneVitestBundleCache({
+				cacheDir,
+				manifestPath: join(manifestDir, 'missing-manifest.txt'),
+			});
+			expect(missingResult.pruned).toBe(false);
+			expect(collectFilesRecursive(cacheDir)).toEqual(activeBeforePrune);
+		} finally {
+			if (previousManifestEnv === undefined) {
+				delete process.env[VITEST_CACHE_MANIFEST_ENV_VAR];
+			} else {
+				process.env[VITEST_CACHE_MANIFEST_ENV_VAR] = previousManifestEnv;
+			}
+		}
 	});
 });
