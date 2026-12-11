@@ -32,7 +32,7 @@
     canonicalIsbn,
     looksLikeIsbnQuery,
   } from "#lib/reading-history-metadata.js";
-  import { createSourceEditSubmit } from "#lib/reader-form-actions.js";
+  import { createSourceEditSubmit } from "#lib/source-edit-form-action.js";
   import {
     formatSourceFilterStatus,
     formatSourceScanStatus,

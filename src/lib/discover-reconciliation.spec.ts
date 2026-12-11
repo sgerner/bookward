@@ -20,8 +20,8 @@ import {
   type BookStatusDelta,
   type WorkspaceBookSlices,
 } from "./page-state.js";
+import { createMarkReadSubmit } from "./mark-read-form-action.js";
 import {
-  createMarkReadSubmit,
   createPendingActionSubmit,
   createUndoDecisionSubmit,
   type ActionResultLike,

@@ -46,8 +46,12 @@
     type LibrarrHandoffRecord,
   } from "#lib/librarr.js";
   import { formatLibrarrSearchStatus } from "#lib/live-status.js";
-  import { createLibrarrWaitlistSubmit } from "#lib/reader-form-actions.js";
-  import type { MediaType } from "./types.js";
+  import { createLibrarrWaitlistSubmit } from "#lib/librarr-waitlist-form-action.js";
+  import type {
+    ActionResponseData,
+    MediaType,
+    OptimisticChange,
+  } from "./types.js";
 
   let {
     open,
@@ -62,6 +66,13 @@
     getRunId,
     isPending = undefined,
     submitLibrarrWaitlist = undefined,
+    getEpoch = undefined,
+    setPending = undefined,
+    startOptimisticWaitlist = undefined,
+    flushTelemetry = undefined,
+    onBeforeWaitlistReload = undefined,
+    reloadWorkspace = undefined,
+    onWaitlistSuccess = undefined,
     recordBookEvent,
     announceActionSuccess,
     onBookImported,
@@ -89,6 +100,16 @@
         onClose?: () => void;
       },
     ) => SubmitFunction;
+    getEpoch?: () => number;
+    setPending?: (key: string, pending: boolean) => void;
+    startOptimisticWaitlist?: (formData: FormData) => OptimisticChange | void;
+    flushTelemetry?: () => Promise<void> | void;
+    onBeforeWaitlistReload?: () => void;
+    reloadWorkspace?: () => Promise<void>;
+    onWaitlistSuccess?: (
+      bookId: number,
+      responseData?: ActionResponseData,
+    ) => void;
     recordBookEvent: (
       candidateId: number,
       eventType: "librarr_search",
@@ -211,20 +232,49 @@
     if (submitLibrarrWaitlist) {
       return submitLibrarrWaitlist(bookId, callbacks);
     }
-    return createLibrarrWaitlistSubmit<{
-      delta?: { books?: Array<{ id?: unknown; status?: unknown }> };
-    }>({
+    const expectedEpoch = getEpoch?.();
+    return createLibrarrWaitlistSubmit<ActionResponseData>({
       bookId,
-      isPending: () => localWaitlistPending,
-      setError: callbacks.setError,
-      announceToast: (message) => {
-        announceActionSuccess(message);
+      isPending: isPending ?? (() => localWaitlistPending),
+      setError: (message) => {
+        if (expectedEpoch !== undefined && getEpoch && getEpoch() !== expectedEpoch) {
+          return;
+        }
+        callbacks.setError(message);
       },
-      onClose: closeModal,
-      setPending: (_key, pending) => {
-        localWaitlistPending = pending;
+      announceToast: (message, { appliedByFormUpdate }) => {
+        if (expectedEpoch !== undefined && getEpoch && getEpoch() !== expectedEpoch) {
+          return;
+        }
+        if (!appliedByFormUpdate || !onWaitlistSuccess) {
+          announceActionSuccess(message);
+        }
       },
+      onClose: () => {
+        if (expectedEpoch !== undefined && getEpoch && getEpoch() !== expectedEpoch) {
+          return;
+        }
+        closeModal();
+      },
+      setPending: (key, pending) => {
+        if (setPending) {
+          setPending(key, pending);
+        } else {
+          localWaitlistPending = pending;
+        }
+      },
+      startOptimistic: startOptimisticWaitlist,
+      flushTelemetry,
+      onBeforeReload: onBeforeWaitlistReload,
+      reloadWorkspace,
       onSuccess: (responseData) => {
+        if (expectedEpoch !== undefined && getEpoch && getEpoch() !== expectedEpoch) {
+          return;
+        }
+        if (onWaitlistSuccess) {
+          onWaitlistSuccess(bookId, responseData);
+          return;
+        }
         const updated = responseData?.delta?.books?.[0];
         onBookImported?.(updated ?? { id: bookId, status: "imported" });
       },
