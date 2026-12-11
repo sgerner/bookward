@@ -1595,6 +1595,8 @@ def _safe_has_recovery_hold(profile_id: str) -> bool:
 
 
 def accounts_list():
+    from .database import is_profile_tombstoned
+
     now_dt = utc_now()
     cutoff_dt = now_dt - LOGIN_LOCKOUT_WINDOW
     cutoff = iso(cutoff_dt)
@@ -1612,6 +1614,44 @@ def accounts_list():
             "WHERE used_at IS NULL AND revoked_at IS NULL "
             "ORDER BY COALESCE(julianday(created_at), 0.0) DESC,rowid DESC"
         ).fetchall()
+        session_rows = con.execute(
+            "SELECT s.account_id,s.session_id,s.auth_version,s.last_seen_at,"
+            "s.idle_expires_at,s.absolute_expires_at,s.revoked_at,"
+            "a.auth_version AS current_auth_version,a.status AS account_status,"
+            "a.profile_id,p.status AS profile_status "
+            "FROM auth_sessions s "
+            "JOIN accounts a ON a.id=s.account_id "
+            "JOIN profiles p ON p.id=a.profile_id"
+        ).fetchall()
+    active_sessions_by_account: dict[str, int] = defaultdict(int)
+    last_active_by_account: dict[str, tuple[datetime, str]] = {}
+    tombstoned_by_profile: dict[str, bool] = {}
+    for session_row in session_rows:
+        acct_id = str(session_row["account_id"])
+        raw_last_seen = session_row["last_seen_at"]
+        parsed_last_seen = _parse_session_timestamp(raw_last_seen)
+        if parsed_last_seen is not None:
+            existing_last = last_active_by_account.get(acct_id)
+            if existing_last is None or parsed_last_seen > existing_last[0]:
+                last_active_by_account[acct_id] = (parsed_last_seen, str(raw_last_seen))
+        if (
+            session_row["revoked_at"] is not None
+            or not session_row["session_id"]
+            or session_row["auth_version"] != session_row["current_auth_version"]
+            or session_row["account_status"] != "active"
+            or session_row["profile_status"] != "active"
+        ):
+            continue
+        if not _session_timestamp_active(session_row["idle_expires_at"], now_dt):
+            continue
+        if not _session_timestamp_active(session_row["absolute_expires_at"], now_dt):
+            continue
+        prof_id = str(session_row["profile_id"])
+        if prof_id not in tombstoned_by_profile:
+            tombstoned_by_profile[prof_id] = is_profile_tombstoned(prof_id)
+        if tombstoned_by_profile[prof_id]:
+            continue
+        active_sessions_by_account[acct_id] += 1
     pending_setup_by_account: dict[str, dict] = {}
     for token_row in setup_token_rows:
         acct_id = str(token_row["account_id"])
@@ -1663,12 +1703,16 @@ def accounts_list():
                 if not any(rem_key in locked_remote_keys for _, rem_key in sess_entries):
                     locked_count += 1
         item["has_password"] = row["password_hash"] is not None
+        acct_id = str(item["id"])
         item["recent_failed_attempts"] = total_by_user.get(uname, 0)
         item["locked_bucket_count"] = locked_count
         item["lockout_retry_after_seconds"] = max_retry_after
         item["has_restore_journal"] = _safe_has_restore_journal(str(item["profile_id"]))
         item["has_recovery_hold"] = _safe_has_recovery_hold(str(item["profile_id"]))
-        item["pending_setup_link"] = pending_setup_by_account.get(str(item["id"]))
+        item["pending_setup_link"] = pending_setup_by_account.get(acct_id)
+        item["active_session_count"] = active_sessions_by_account.get(acct_id, 0)
+        last_active_entry = last_active_by_account.get(acct_id)
+        item["last_active_at"] = last_active_entry[1] if last_active_entry is not None else None
         result.append(item)
     return result
 
@@ -2082,16 +2126,21 @@ def resolve_session(raw: str | None):
         return account
 
 
-def _session_timestamp_active(raw_expiry: str | None, now: datetime) -> bool:
-    if not raw_expiry:
-        return False
+def _parse_session_timestamp(raw_timestamp: str | None) -> datetime | None:
+    if not raw_timestamp:
+        return None
     try:
-        parsed = datetime.fromisoformat(str(raw_expiry))
+        parsed = datetime.fromisoformat(str(raw_timestamp))
     except ValueError:
-        return False
+        return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
-    return now < parsed
+    return parsed
+
+
+def _session_timestamp_active(raw_expiry: str | None, now: datetime) -> bool:
+    parsed = _parse_session_timestamp(raw_expiry)
+    return parsed is not None and now < parsed
 
 
 def list_account_sessions(account_id: str, *, current_token_hash: str | None = None) -> list[dict]:
@@ -2208,6 +2257,118 @@ def revoke_other_sessions(account_id: str, *, current_token_hash: str) -> int:
         int(active_count),
     )
     return int(active_count)
+
+
+def admin_revoke_account_session(
+    account_id: str,
+    session_id: str,
+    *,
+    actor_account_id: str,
+    actor_username: str,
+) -> dict:
+    if not actor_account_id:
+        raise PermissionError("Authentication required.")
+    if account_id == actor_account_id:
+        raise ValueError("Use Account settings to manage your own sessions.")
+    clean_id = (session_id or "").strip()
+    if not clean_id or len(clean_id) > 128 or any(ord(ch) < 32 for ch in clean_id):
+        raise LookupError("Session not found.")
+    now = iso(utc_now())
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        target_account = con.execute(
+            "SELECT id,username FROM accounts WHERE id=?",
+            (account_id,),
+        ).fetchone()
+        if not target_account:
+            con.rollback()
+            raise LookupError("Account not found")
+        target_session = con.execute(
+            "SELECT client_label FROM auth_sessions "
+            "WHERE account_id=? AND session_id=?",
+            (account_id, clean_id),
+        ).fetchone()
+        if not target_session:
+            con.rollback()
+            raise LookupError("Session not found.")
+        con.execute(
+            "UPDATE auth_sessions SET revoked_at=COALESCE(revoked_at,?) "
+            "WHERE account_id=? AND session_id=?",
+            (now, account_id, clean_id),
+        )
+        con.commit()
+    client_label = normalize_client_label(target_session["client_label"])
+    LOGGER.info(
+        "audit action=admin_revoke_session actor_id=%s actor_username=%s target_id=%s target_username=%s session_id=%s client=%s",
+        _sanitize_log_field(actor_account_id),
+        _sanitize_log_field(actor_username),
+        _sanitize_log_field(account_id),
+        _sanitize_log_field(str(target_account["username"])),
+        _sanitize_log_field(clean_id),
+        _sanitize_log_field(client_label),
+    )
+    return {
+        "revoked": True,
+        "account_id": account_id,
+        "session_id": clean_id,
+        "client_label": client_label,
+    }
+
+
+def admin_revoke_all_account_sessions(
+    account_id: str,
+    *,
+    actor_account_id: str,
+    actor_username: str,
+) -> dict:
+    if not actor_account_id:
+        raise PermissionError("Authentication required.")
+    if account_id == actor_account_id:
+        raise ValueError("Use Account settings to manage your own sessions.")
+    now_dt = utc_now()
+    now = iso(now_dt)
+    with auth_connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        target_account = con.execute(
+            "SELECT id,username,auth_version,status FROM accounts WHERE id=?",
+            (account_id,),
+        ).fetchone()
+        if not target_account:
+            con.rollback()
+            raise LookupError("Account not found")
+        candidates = con.execute(
+            "SELECT session_id,idle_expires_at,absolute_expires_at,auth_version "
+            "FROM auth_sessions WHERE account_id=? AND revoked_at IS NULL",
+            (account_id,),
+        ).fetchall()
+        active_count = sum(
+            1
+            for item in candidates
+            if item["session_id"]
+            and target_account["status"] == "active"
+            and item["auth_version"] == target_account["auth_version"]
+            and _session_timestamp_active(item["idle_expires_at"], now_dt)
+            and _session_timestamp_active(item["absolute_expires_at"], now_dt)
+        )
+        con.execute(
+            "UPDATE auth_sessions SET revoked_at=? "
+            "WHERE account_id=? AND revoked_at IS NULL",
+            (now, account_id),
+        )
+        con.commit()
+    LOGGER.info(
+        "audit action=admin_revoke_all_sessions actor_id=%s actor_username=%s target_id=%s target_username=%s revoked_count=%d",
+        _sanitize_log_field(actor_account_id),
+        _sanitize_log_field(actor_username),
+        _sanitize_log_field(account_id),
+        _sanitize_log_field(str(target_account["username"])),
+        int(active_count),
+    )
+    return {
+        "revoked": True,
+        "account_id": account_id,
+        "revoked_count": int(active_count),
+    }
 
 
 def mark_session_enrollment_verified(raw: str | None) -> bool:

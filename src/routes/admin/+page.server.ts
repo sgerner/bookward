@@ -34,6 +34,8 @@ type Account = {
 	has_restore_journal?: boolean;
 	has_recovery_hold?: boolean;
 	pending_setup_link?: PendingSetupLink | null;
+	active_session_count?: number;
+	last_active_at?: string | null;
 };
 type UnattachedFencedProfile = {
 	profile_id: string;
@@ -102,6 +104,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 	let rawIdentityBackup: IdentityBackupStatus | null;
 	let methods: {
 		password_enabled: boolean;
+		oidc_identities?: Array<{ id: number }>;
 		enrollment_verified?: boolean;
 		recent_auth_verified?: boolean;
 	};
@@ -115,6 +118,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 			engine<IdentityBackupStatus>('/admin/auth-backups').catch(() => null),
 			engine<{
 				password_enabled: boolean;
+				oidc_identities?: Array<{ id: number }>;
 				enrollment_verified?: boolean;
 				recent_auth_verified?: boolean;
 			}>('/auth/identities').catch(() => ({
@@ -144,6 +148,15 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 			...account,
 			username: hasLocal ? account.username : '',
 			has_local_username: hasLocal,
+			active_session_count:
+				typeof account.active_session_count === 'number' &&
+				Number.isFinite(account.active_session_count)
+					? Math.max(0, Math.trunc(account.active_session_count))
+					: 0,
+			last_active_at:
+				typeof account.last_active_at === 'string' && account.last_active_at.trim()
+					? account.last_active_at
+					: null,
 			...(typeof account.has_recovery_hold === 'boolean'
 				? { has_recovery_hold: Boolean(account.has_recovery_hold) }
 				: {})
@@ -161,6 +174,8 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		: [];
 	const enrollmentVerified = Boolean(methods.enrollment_verified);
 	const recentAuthVerified = Boolean(methods.recent_auth_verified ?? enrollmentVerified);
+	const hasOidcIdentity =
+		Array.isArray(methods.oidc_identities) && methods.oidc_identities.length > 0;
 	return {
 		accounts,
 		...(unattached_fenced_profiles.length > 0 ? { unattached_fenced_profiles } : {}),
@@ -168,6 +183,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 		current_user_id: locals.user.id,
 		identityBackup,
 		password_enabled: methods.password_enabled,
+		has_oidc_identity: hasOidcIdentity,
 		enrollment_verified: enrollmentVerified,
 		recent_auth_verified: recentAuthVerified,
 		enrollConfirmed: url?.searchParams.get('enroll') === '1',
@@ -569,6 +585,152 @@ export const actions: Actions = {
 				updated.role === 'admin'
 					? `${label} is now an administrator.`
 					: `${label} is now a reader.`
+		};
+	},
+	confirmReauth: async (event) => {
+		const form = await event.request.formData();
+		const account_id = String(form.get('account_id') || '').trim();
+		const formId = account_id ? `confirmReauth-${account_id}` : 'confirmReauth';
+		const rawPassword = form.get('current_password');
+		const fieldErrors: Record<string, string> = {};
+		if (typeof rawPassword !== 'string' || !rawPassword) {
+			fieldErrors.current_password = 'Enter your current password.';
+		}
+		const outcome = await runPasswordConfirmedAction({
+			event,
+			form,
+			formId,
+			requireCurrentPassword: true,
+			fieldErrors,
+			validationMessage: (errors) =>
+				errors.current_password ?? 'Identity could not be confirmed.',
+			fallbackMessage: 'Identity could not be confirmed.',
+			execute: (current_password) =>
+				engine('/auth/reauth', {
+					method: 'POST',
+					body: JSON.stringify({ current_password })
+				})
+		});
+		if (!outcome.ok) return outcome.failure;
+		return {
+			formId,
+			...(account_id ? { accountId: account_id } : {}),
+			recentAuthVerified: true as const,
+			message: 'Password confirmed for the next 10 minutes.'
+		};
+	},
+	revokeUserSession: async (event) => {
+		const { request, locals } = event;
+		const form = await request.formData();
+		const account_id = String(form.get('account_id') || '').trim();
+		const session_id = String(form.get('session_id') || '').trim();
+		const formId = account_id ? `revokeUserSession-${account_id}` : 'revokeUserSession';
+		if (!account_id) {
+			return fail(400, {
+				formId,
+				message: 'Choose a valid account.',
+				error: true as const,
+				fieldErrors: {}
+			});
+		}
+		if (account_id === locals?.user?.id) {
+			return fail(400, {
+				formId,
+				message: 'Use Account settings to manage your own sessions.',
+				error: true as const,
+				fieldErrors: {}
+			});
+		}
+		if (!session_id || session_id.length > 128 || !/^[A-Za-z0-9_-]+$/.test(session_id)) {
+			return fail(400, {
+				formId,
+				message: 'Choose a valid active session.',
+				error: true as const,
+				fieldErrors: {}
+			});
+		}
+		const outcome = await runPasswordConfirmedAction({
+			event,
+			form,
+			formId,
+			requireCurrentPassword: true,
+			fallbackMessage: 'Session could not be signed out.',
+			execute: (current_password) =>
+				engine<{
+					revoked?: boolean;
+					account_id?: string;
+					session_id?: string;
+					client_label?: string;
+				}>(
+					`/admin/accounts/${encodeURIComponent(account_id)}/sessions/${encodeURIComponent(session_id)}`,
+					{
+						method: 'DELETE',
+						body: JSON.stringify(current_password ? { current_password } : {})
+					}
+				)
+		});
+		if (!outcome.ok) return outcome.failure;
+		const clientLabel = outcome.data?.client_label?.trim();
+		return {
+			formId,
+			accountId: account_id,
+			revokedSessionId: session_id,
+			message: clientLabel ? `Signed out ${clientLabel}.` : 'Session signed out.'
+		};
+	},
+	revokeAllUserSessions: async (event) => {
+		const { request, locals } = event;
+		const form = await request.formData();
+		const account_id = String(form.get('account_id') || '').trim();
+		const formId = account_id
+			? `revokeAllUserSessions-${account_id}`
+			: 'revokeAllUserSessions';
+		if (!account_id) {
+			return fail(400, {
+				formId,
+				message: 'Choose a valid account.',
+				error: true as const,
+				fieldErrors: {}
+			});
+		}
+		if (account_id === locals?.user?.id) {
+			return fail(400, {
+				formId,
+				message: 'Use Account settings to manage your own sessions.',
+				error: true as const,
+				fieldErrors: {}
+			});
+		}
+		const outcome = await runPasswordConfirmedAction({
+			event,
+			form,
+			formId,
+			requireCurrentPassword: true,
+			fallbackMessage: 'Active sessions could not be signed out.',
+			execute: (current_password) =>
+				engine<{
+					revoked?: boolean;
+					account_id?: string;
+					revoked_count?: number;
+				}>(`/admin/accounts/${encodeURIComponent(account_id)}/sessions/revoke-all`, {
+					method: 'POST',
+					body: JSON.stringify(current_password ? { current_password } : {})
+				})
+		});
+		if (!outcome.ok) return outcome.failure;
+		const count = typeof outcome.data?.revoked_count === 'number' ? outcome.data.revoked_count : 0;
+		const message =
+			count === 1
+				? 'Signed out 1 active session.'
+				: count > 1
+					? `Signed out ${count} active sessions.`
+					: 'All active sessions signed out.';
+		return {
+			formId,
+			accountId: account_id,
+			revokedAll: true as const,
+			revokedCount: count,
+			message
 		};
 	},
 	createAuthBackup: async ({ setHeaders }) => {

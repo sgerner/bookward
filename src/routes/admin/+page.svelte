@@ -3,6 +3,7 @@
 	import FormField from '#lib/components/FormField.svelte';
 	import InlineAlert from '#lib/components/InlineAlert.svelte';
 	import LogoutMenuForm from '#lib/components/LogoutMenuForm.svelte';
+	import PasswordActionAlert from '#lib/components/PasswordActionAlert.svelte';
 	import ProfileField from '#lib/components/ProfileField.svelte';
 	import StatusRegion from '#lib/components/StatusRegion.svelte';
 	import { formatWaitDuration } from '#lib/lockout-ui.js';
@@ -19,14 +20,46 @@
 	import { buildAccountOidcStartHref, resolveEnrollAlert } from '#lib/oidc-account-state.js';
 	import { createLogoutSubmit } from '#lib/reader-form-actions.js';
 	import type { ActionData, PageData } from './$types';
+	type AdminAccountItem = Omit<
+		PageData['accounts'][number],
+		'active_session_count' | 'last_active_at'
+	> & {
+		active_session_count?: number;
+		last_active_at?: string | null;
+	};
 	type AdminPageData = Omit<
 		PageData,
-		'enrollment_verified' | 'recent_auth_verified' | 'enrollConfirmed' | 'enrollError'
+		| 'accounts'
+		| 'enrollment_verified'
+		| 'recent_auth_verified'
+		| 'has_oidc_identity'
+		| 'enrollConfirmed'
+		| 'enrollError'
 	> & {
+		accounts: AdminAccountItem[];
 		enrollment_verified?: PageData['enrollment_verified'];
 		recent_auth_verified?: PageData['recent_auth_verified'];
+		has_oidc_identity?: PageData['has_oidc_identity'];
 		enrollConfirmed?: PageData['enrollConfirmed'];
 		enrollError?: PageData['enrollError'];
+	};
+	type AdminAccountSession = {
+		session_id: string;
+		client_label: string;
+		auth_method: 'password' | 'oidc';
+		ip_prefix: string;
+		created_at: string;
+		last_seen_at: string;
+		idle_expires_at: string;
+		absolute_expires_at: string;
+		is_current?: boolean;
+	};
+	type AccountSessionsDrawer = {
+		open: boolean;
+		loading: boolean;
+		loaded: boolean;
+		error: string;
+		sessions: AdminAccountSession[];
 	};
 	let { data, form: serverForm }: { data: AdminPageData; form: ActionData } = $props();
 	let hookForm = $state<{ base: ActionData; state: NonNullable<StructuredFormState> } | null>(null);
@@ -34,9 +67,119 @@
 	const setHookFormError = (next: NonNullable<StructuredFormState> | null) => {
 		hookForm = next ? { base: serverForm, state: next } : null;
 	};
+	let sessionDrawers = $state<Record<string, AccountSessionsDrawer>>({});
+	let stepUpOverride = $state<{ base: boolean; value: boolean } | null>(null);
+	const serverRecentAuthVerified = $derived(
+		Boolean(data.recent_auth_verified ?? data.enrollment_verified)
+	);
+	const recentAuthVerified = $derived(
+		stepUpOverride && stepUpOverride.base === serverRecentAuthVerified
+			? stepUpOverride.value
+			: serverRecentAuthVerified
+	);
+
+	function sessionAuthMethodLabel(method: string): string {
+		return method === 'oidc' ? 'Single sign-on' : 'Password';
+	}
+
+	async function loadAccountSessions(accountId: string) {
+		const existing = sessionDrawers[accountId];
+		sessionDrawers[accountId] = {
+			open: true,
+			loading: true,
+			loaded: existing?.loaded ?? false,
+			error: '',
+			sessions: existing?.sessions ?? []
+		};
+		try {
+			const response = await fetch(
+				`/api/admin/accounts/${encodeURIComponent(accountId)}/sessions`,
+				{
+					headers: data.user?.profile_id
+						? { 'x-bookward-profile': data.user.profile_id }
+						: undefined
+				}
+			);
+			const payload = (await response.json().catch(() => null)) as {
+				sessions?: AdminAccountSession[];
+				message?: string;
+				detail?: string;
+			} | null;
+			if (!response.ok) {
+				const message =
+					payload?.message || payload?.detail || 'Active sessions could not be loaded.';
+				sessionDrawers[accountId] = {
+					...sessionDrawers[accountId],
+					loading: false,
+					error: message
+				};
+				return;
+			}
+			sessionDrawers[accountId] = {
+				...sessionDrawers[accountId],
+				loading: false,
+				loaded: true,
+				error: '',
+				sessions: Array.isArray(payload?.sessions) ? payload.sessions : []
+			};
+		} catch {
+			sessionDrawers[accountId] = {
+				...sessionDrawers[accountId],
+				loading: false,
+				error: 'Active sessions could not be loaded.'
+			};
+		}
+	}
+
+	function toggleAccountSessions(accountId: string) {
+		const existing = sessionDrawers[accountId];
+		if (existing?.open) {
+			sessionDrawers[accountId] = { ...existing, open: false };
+			return;
+		}
+		void loadAccountSessions(accountId);
+	}
+
 	const adminEnhanceOptions: EnhanceValidatedFormOptions = {
 		formId: adminFormId,
-		setFormError: setHookFormError
+		setFormError: setHookFormError,
+		onResult: (result) => {
+			if (result.type === 'success' && result.data && typeof result.data === 'object') {
+				const payload = result.data as Record<string, unknown>;
+				if (payload.recentAuthVerified === true) {
+					stepUpOverride = { base: serverRecentAuthVerified, value: true };
+				}
+				const targetAccountId =
+					typeof payload.accountId === 'string' ? payload.accountId : '';
+				if (targetAccountId && sessionDrawers[targetAccountId]) {
+					if (typeof payload.revokedSessionId === 'string') {
+						const removedId = payload.revokedSessionId;
+						sessionDrawers[targetAccountId] = {
+							...sessionDrawers[targetAccountId],
+							sessions: sessionDrawers[targetAccountId].sessions.filter(
+								(item) => item.session_id !== removedId
+							)
+						};
+						void loadAccountSessions(targetAccountId);
+					} else if (payload.revokedAll === true) {
+						sessionDrawers[targetAccountId] = {
+							...sessionDrawers[targetAccountId],
+							sessions: []
+						};
+						void loadAccountSessions(targetAccountId);
+					}
+				}
+			} else if (result.type === 'failure' && result.status === 401) {
+				const payload = (result.data ?? {}) as Record<string, unknown>;
+				const failedFormId = typeof payload.formId === 'string' ? payload.formId : '';
+				if (
+					failedFormId.startsWith('revokeUserSession-') ||
+					failedFormId.startsWith('revokeAllUserSessions-')
+				) {
+					stepUpOverride = { base: serverRecentAuthVerified, value: false };
+				}
+			}
+		}
 	};
 	const backupTime = new Intl.DateTimeFormat('en', {
 		dateStyle: 'medium',
@@ -86,9 +229,6 @@
 	}
 
 	const createdSetupLink = $derived(formSetupLink(form, 'create'));
-	const recentAuthVerified = $derived(
-		Boolean(data.recent_auth_verified ?? data.enrollment_verified)
-	);
 
 	let logoutPending = $state(false);
 	let logoutError = $state('');
@@ -130,7 +270,10 @@
 					(form.formId === `resetPassword-${account.id}` ||
 						form.formId === `generateSetupLink-${account.id}` ||
 						form.formId === `revokeSetupLink-${account.id}` ||
-						form.formId === `deleteAccount-${account.id}`))
+						form.formId === `deleteAccount-${account.id}` ||
+						form.formId === `revokeUserSession-${account.id}` ||
+						form.formId === `revokeAllUserSessions-${account.id}` ||
+						form.formId === `confirmReauth-${account.id}`))
 		);
 		if (renderedInRow) return undefined;
 		return typeof form.message === 'string' && form.message.trim() ? form.message.trim() : undefined;
@@ -358,6 +501,19 @@
 			{@const deleteRateLimited = Boolean(
 				form && form.formId === deleteFormId && 'rateLimited' in form && form.rateLimited
 			)}
+			{@const revokeSessionFormId = `revokeUserSession-${account.id}`}
+			{@const revokeAllFormId = `revokeAllUserSessions-${account.id}`}
+			{@const confirmReauthFormId = `confirmReauth-${account.id}`}
+			{@const activeSessionCount = account.active_session_count ?? 0}
+			{@const sessionsDrawer = sessionDrawers[account.id]}
+			{@const sessionsPanelId = `sessions-panel-${account.id}`}
+			{@const sessionsOpen = Boolean(
+				sessionsDrawer?.open ||
+					(account.id !== data.current_user_id &&
+						(form?.formId === revokeSessionFormId ||
+							form?.formId === revokeAllFormId ||
+							form?.formId === confirmReauthFormId))
+			)}
 			<article class="min-w-0 rounded-2xl border border-surface-300-700 p-5" aria-labelledby={accountHeadingId}>
 				<div class="flex min-w-0 flex-wrap items-start justify-between gap-4">
 					<div class="min-w-0">
@@ -381,7 +537,7 @@
 							{/if}
 						</div>
 						<p class="text-reflow text-sm text-surface-700-300">
-							{loginLabel} <span aria-hidden="true">·</span> {account.role} <span aria-hidden="true">·</span> {account.status}{#if account.profile_id}{' '}<span aria-hidden="true">·</span> Profile ID: {account.profile_id}{/if}{#if failedCount > 0}{' '}<span aria-hidden="true">·</span> {failedCount} recent failed sign-in attempt{failedCount === 1 ? '' : 's'}{/if}
+							{loginLabel} <span aria-hidden="true">·</span> {account.role} <span aria-hidden="true">·</span> {account.status}{#if account.profile_id}{' '}<span aria-hidden="true">·</span> Profile ID: {account.profile_id}{/if}{' '}<span aria-hidden="true">·</span> {activeSessionCount} {activeSessionCount === 1 ? 'active session' : 'active sessions'}{' '}<span aria-hidden="true">·</span> {#if account.last_active_at}Last active {formatUtcTime(account.last_active_at)}{:else}Never signed in{/if}{#if failedCount > 0}{' '}<span aria-hidden="true">·</span> {failedCount} recent failed sign-in attempt{failedCount === 1 ? '' : 's'}{/if}
 						</p>
 						{#if account.has_recovery_hold}
 							<p class="url-reflow mt-1.5 font-mono text-xs text-surface-600-400 select-all">
@@ -390,6 +546,18 @@
 						{/if}
 					</div>
 					<div class="flex min-w-0 max-w-full flex-wrap items-start gap-2">
+						{#if account.id !== data.current_user_id}
+							<button
+								type="button"
+								class="btn btn-sm btn-reflow {sessionsOpen ? 'preset-tonal-primary' : 'preset-tonal-surface'}"
+								aria-expanded={sessionsOpen}
+								aria-controls={sessionsPanelId}
+								aria-label={`Sessions (${activeSessionCount}) for ${headingLabel}`}
+								onclick={() => toggleAccountSessions(account.id)}
+							>
+								Sessions ({activeSessionCount})
+							</button>
+						{/if}
 						<form method="POST" action="?/unlock" use:enhanceValidatedForm={adminEnhanceOptions} class="min-w-0 max-w-full">
 							<ProfileField profileId={data.user?.profile_id} />
 							<input type="hidden" name="account_id" value={account.id} />
@@ -555,6 +723,172 @@
 					<p class="mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, roleFormId)}</p>
 				{/if}
 				{#if account.id !== data.current_user_id}
+					{#if sessionsOpen}
+						<div
+							id={sessionsPanelId}
+							class="mt-4 grid min-w-0 gap-3 border-t border-surface-300-700/40 pt-4"
+							role="region"
+							aria-label={`Active sessions for ${headingLabel}`}
+						>
+							{#if formSuccessBanner(form, confirmReauthFormId)}
+								<p class="text-reflow rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, confirmReauthFormId)}</p>
+							{/if}
+							{#if formSuccessBanner(form, revokeSessionFormId)}
+								<p class="text-reflow rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, revokeSessionFormId)}</p>
+							{/if}
+							{#if formSuccessBanner(form, revokeAllFormId)}
+								<p class="text-reflow rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, revokeAllFormId)}</p>
+							{/if}
+							{#if formErrorBanner(form, revokeSessionFormId)}
+								<p class="text-reflow rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, revokeSessionFormId)}</p>
+							{/if}
+							{#if formErrorBanner(form, revokeAllFormId)}
+								<p class="text-reflow rounded-xl p-3 text-sm preset-tonal-error" role="alert">{formErrorBanner(form, revokeAllFormId)}</p>
+							{/if}
+
+							{#if recentAuthVerified}
+								<div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
+									<p class="text-reflow text-xs text-surface-700-300">
+										Recent authentication active for 10 minutes
+									</p>
+									{#if (sessionsDrawer?.sessions.length ?? 0) > 0 || (!sessionsDrawer?.loaded && activeSessionCount > 0)}
+										<form method="POST" action="?/revokeAllUserSessions" use:enhanceValidatedForm={adminEnhanceOptions} class="min-w-0 max-w-full">
+											<ProfileField profileId={data.user?.profile_id} />
+											<input type="hidden" name="account_id" value={account.id} />
+											<button
+												class="btn btn-sm btn-reflow preset-tonal-error"
+												type="submit"
+												aria-label={`Sign out all sessions for ${headingLabel}`}
+											>
+												Sign out all sessions
+											</button>
+										</form>
+									{/if}
+								</div>
+							{:else if data.password_enabled !== false}
+								<form
+									method="POST"
+									action="?/confirmReauth"
+									use:enhanceValidatedForm={adminEnhanceOptions}
+									class="grid min-w-0 gap-3 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3"
+								>
+									<ProfileField profileId={data.user?.profile_id} />
+									<input type="hidden" name="account_id" value={account.id} />
+									<p class="text-reflow text-xs text-surface-700-300">
+										Confirm your password once to sign out user sessions for the next 10 minutes.
+									</p>
+									<div class="flex min-w-0 flex-wrap items-end gap-2">
+										<FormField
+											id={`reauth-password-${account.id}`}
+											label="Your password"
+											srLabel={`to sign out sessions for ${headingLabel}`}
+											error={fieldError(form, confirmReauthFormId, 'current_password')}
+											class="grid min-w-0 flex-1 gap-1"
+											labelClass="text-reflow block text-xs font-medium text-surface-800-200"
+											errorClass="text-reflow text-xs font-medium leading-5 text-error-600-400"
+										>
+											{#snippet children(field)}
+												<input
+													{...field}
+													class="input min-w-0 text-sm"
+													type="password"
+													name="current_password"
+													autocomplete="current-password"
+													required
+												/>
+											{/snippet}
+										</FormField>
+										<button
+											class="btn btn-sm btn-reflow preset-tonal-primary"
+											type="submit"
+											aria-label={`Confirm password to sign out sessions for ${headingLabel}`}
+										>
+											Confirm password
+										</button>
+										{#if data.has_oidc_identity}
+											<a
+												class="btn btn-sm btn-reflow preset-tonal-surface"
+												href={buildAccountOidcStartHref('enroll', data.user?.profile_id ?? '', { next: '/admin' })}
+											>
+												Confirm with SSO
+											</a>
+										{/if}
+									</div>
+									<PasswordActionAlert {form} formId={confirmReauthFormId} />
+								</form>
+							{:else}
+								<div class="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-surface-300-700 bg-surface-50-900 p-3">
+									<p class="text-reflow text-xs text-surface-700-300">
+										Confirm with single sign-on within 10 minutes before signing out user sessions.
+									</p>
+									<a
+										class="btn btn-sm btn-reflow preset-tonal-primary"
+										href={buildAccountOidcStartHref('enroll', data.user?.profile_id ?? '', { next: '/admin' })}
+									>
+										Confirm with SSO
+									</a>
+								</div>
+							{/if}
+
+							{#if sessionsDrawer?.loading}
+								<p class="text-reflow text-xs text-surface-700-300" role="status">
+									Loading active sessions…
+								</p>
+							{:else if sessionsDrawer?.error}
+								<div class="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-xl p-3 text-sm preset-tonal-error" role="alert">
+									<span class="text-reflow">{sessionsDrawer.error}</span>
+									<button
+										type="button"
+										class="btn btn-sm btn-reflow preset-tonal-surface"
+										aria-label={`Retry loading sessions for ${headingLabel}`}
+										onclick={() => void loadAccountSessions(account.id)}
+									>
+										Retry
+									</button>
+								</div>
+							{:else if sessionsDrawer?.loaded}
+								{#if sessionsDrawer.sessions.length > 0}
+									<div class="grid min-w-0 gap-2">
+										{#each sessionsDrawer.sessions as session (session.session_id)}
+											<div class="flex min-w-0 flex-wrap items-start justify-between gap-3 rounded-xl border border-surface-300-700/60 bg-surface-100-800/70 px-4 py-3">
+												<div class="grid min-w-0 gap-0.5">
+													<p class="text-reflow text-sm font-semibold">{session.client_label}</p>
+													<p class="text-reflow text-xs text-surface-700-300">
+														{sessionAuthMethodLabel(session.auth_method)}{#if session.ip_prefix}{' '}<span aria-hidden="true">·</span> Network <code class="url-reflow font-mono text-xs">{session.ip_prefix}</code>{/if}
+													</p>
+													<p class="text-reflow text-xs text-surface-600-400">
+														Signed in {formatUtcTime(session.created_at)} <span aria-hidden="true">·</span> Last active {formatUtcTime(session.last_seen_at)}
+													</p>
+												</div>
+												<form
+													method="POST"
+													action="?/revokeUserSession"
+													use:enhanceValidatedForm={adminEnhanceOptions}
+													class="min-w-0 max-w-full self-start sm:self-center"
+												>
+													<ProfileField profileId={data.user?.profile_id} />
+													<input type="hidden" name="account_id" value={account.id} />
+													<input type="hidden" name="session_id" value={session.session_id} />
+													<button
+														class="btn btn-sm btn-reflow preset-tonal-error"
+														type="submit"
+														disabled={!recentAuthVerified}
+														aria-label={`Sign out ${session.client_label} for ${headingLabel}`}
+													>
+														Sign out
+													</button>
+												</form>
+											</div>
+										{/each}
+									</div>
+								{:else}
+									<p class="text-reflow text-xs text-surface-700-300">
+										No active sessions for this account.
+									</p>
+								{/if}
+							{/if}
+						</div>
+					{/if}
 					{#if formSuccessBanner(form, resetFormId)}
 						<p class="text-reflow mt-3 rounded-xl p-3 text-sm preset-tonal-success" role="status">{formSuccessBanner(form, resetFormId)}</p>
 					{/if}

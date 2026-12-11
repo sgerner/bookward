@@ -1435,4 +1435,158 @@ describe('admin page load and actions', () => {
 			}
 		}
 	});
+
+	it('passes active_session_count and last_active_at from /admin/accounts and handles session revocation and step-up actions', async () => {
+		engine
+			.mockResolvedValueOnce({
+				accounts: [
+					{
+						id: 'admin-1',
+						profile_id: 'legacy',
+						username: 'owner',
+						display_name: 'Owner',
+						role: 'admin',
+						status: 'active',
+						active_session_count: 1,
+						last_active_at: '2026-12-09T08:45:00+00:00'
+					},
+					{
+						id: 'acct-maya',
+						profile_id: 'prof-maya',
+						username: 'maya',
+						display_name: 'Maya Chen',
+						role: 'user',
+						status: 'active',
+						active_session_count: 3,
+						last_active_at: '2026-12-09T08:30:00+00:00'
+					}
+				]
+			})
+			.mockResolvedValueOnce({ enabled: true, interval_hours: 24, backups: [] })
+			.mockResolvedValueOnce({
+				password_enabled: true,
+				oidc_identities: [{ id: 7 }],
+				recent_auth_verified: false
+			});
+
+		const loaded = (await load({
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } }
+		} as never)) as PageData;
+		expect(loaded.accounts[0]).toMatchObject({
+			active_session_count: 1,
+			last_active_at: '2026-12-09T08:45:00+00:00'
+		});
+		expect(loaded.accounts[1]).toMatchObject({
+			active_session_count: 3,
+			last_active_at: '2026-12-09T08:30:00+00:00'
+		});
+		expect(loaded.has_oidc_identity).toBe(true);
+		expect(loaded.recent_auth_verified).toBe(false);
+
+		// Step-up reauth confirmation via POST /auth/reauth
+		const adminCred = makeLongInput();
+		engine.mockResolvedValueOnce({ verified: true, recent_auth_verified: true });
+		const reauthRes = await actions.confirmReauth!({
+			request: makeRequest({ account_id: 'acct-maya', current_password: adminCred }),
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } }
+		} as never);
+		expect(engine).toHaveBeenLastCalledWith('/auth/reauth', {
+			method: 'POST',
+			body: JSON.stringify({ current_password: adminCred })
+		});
+		expect(reauthRes).toEqual({
+			formId: 'confirmReauth-acct-maya',
+			accountId: 'acct-maya',
+			recentAuthVerified: true,
+			message: 'Password confirmed for the next 10 minutes.'
+		});
+		assertNoPasswordEcho(reauthRes, adminCred);
+
+		// Self-lockout guard on revokeUserSession and revokeAllUserSessions
+		const selfRevokeOne = await actions.revokeUserSession!({
+			request: makeRequest({ account_id: 'admin-1', session_id: 'sess-self' }),
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } }
+		} as never);
+		expect(selfRevokeOne).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'revokeUserSession-admin-1',
+				error: true,
+				message: 'Use Account settings to manage your own sessions.'
+			}
+		});
+		const selfRevokeAll = await actions.revokeAllUserSessions!({
+			request: makeRequest({ account_id: 'admin-1' }),
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } }
+		} as never);
+		expect(selfRevokeAll).toMatchObject({
+			status: 400,
+			data: {
+				formId: 'revokeAllUserSessions-admin-1',
+				error: true,
+				message: 'Use Account settings to manage your own sessions.'
+			}
+		});
+
+		// Revoke single device session
+		engine.mockResolvedValueOnce({
+			revoked: true,
+			account_id: 'acct-maya',
+			session_id: 'sess-mac',
+			client_label: 'Chrome on macOS'
+		});
+		const revokedOne = await actions.revokeUserSession!({
+			request: makeRequest({ account_id: 'acct-maya', session_id: 'sess-mac' }),
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } }
+		} as never);
+		expect(engine).toHaveBeenLastCalledWith('/admin/accounts/acct-maya/sessions/sess-mac', {
+			method: 'DELETE',
+			body: '{}'
+		});
+		expect(revokedOne).toEqual({
+			formId: 'revokeUserSession-acct-maya',
+			accountId: 'acct-maya',
+			revokedSessionId: 'sess-mac',
+			message: 'Signed out Chrome on macOS.'
+		});
+
+		// Revoke all sessions
+		engine.mockResolvedValueOnce({
+			revoked: true,
+			account_id: 'acct-maya',
+			revoked_count: 2
+		});
+		const revokedAll = await actions.revokeAllUserSessions!({
+			request: makeRequest({ account_id: 'acct-maya' }),
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } }
+		} as never);
+		expect(engine).toHaveBeenLastCalledWith('/admin/accounts/acct-maya/sessions/revoke-all', {
+			method: 'POST',
+			body: '{}'
+		});
+		expect(revokedAll).toEqual({
+			formId: 'revokeAllUserSessions-acct-maya',
+			accountId: 'acct-maya',
+			revokedAll: true,
+			revokedCount: 2,
+			message: 'Signed out 2 active sessions.'
+		});
+
+		// Unconfirmed 401 propagates cleanly
+		engine.mockRejectedValueOnce(
+			new EngineError('Confirm your identity to sign out user sessions', 401)
+		);
+		const unconfirmed = await actions.revokeAllUserSessions!({
+			request: makeRequest({ account_id: 'acct-maya' }),
+			locals: { user: { id: 'admin-1', role: 'admin', profile_id: 'legacy' } }
+		} as never);
+		expect(unconfirmed).toMatchObject({
+			status: 401,
+			data: {
+				formId: 'revokeAllUserSessions-acct-maya',
+				error: true,
+				message: 'Confirm your identity to sign out user sessions'
+			}
+		});
+	});
 });
