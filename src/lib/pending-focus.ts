@@ -319,3 +319,94 @@ export function reconcileReadHistoryDateFocus(params: {
 		preventScroll: true
 	});
 }
+
+export type ReadHistoryReviewFocusKind = 'input' | 'save' | 'clear';
+
+export function captureReadHistoryReviewFocus(
+	doc: PendingFocusDocumentLike | null | undefined,
+	itemId: number
+): ReadHistoryReviewFocusKind | null {
+	if (!doc || !doc.activeElement) return null;
+	const input = doc.querySelector(`#read-review-${itemId}`);
+	if (input && doc.activeElement === input) return 'input';
+	const saveButton = doc.querySelector(`[data-save-read-review="${itemId}"]`);
+	if (saveButton && doc.activeElement === saveButton) return 'save';
+	const clearButton = doc.querySelector(`[data-clear-read-review="${itemId}"]`);
+	if (clearButton && doc.activeElement === clearButton) return 'clear';
+	return null;
+}
+
+export function buildReadHistoryReviewFocusFallbacks(params: {
+	itemId: number;
+	nextFocusId?: number | null;
+}): string[] {
+	const { itemId, nextFocusId = null } = params;
+	const targets: string[] = [];
+	if (nextFocusId !== null && nextFocusId !== itemId) {
+		targets.push(`#read-review-${nextFocusId}`, `#read-date-${nextFocusId}`);
+	}
+	targets.push(
+		`textarea[id^="read-review-"]:not(#read-review-${itemId})`,
+		`input[id^="read-date-"]:not(#read-date-${itemId})`,
+		'#reading-history-source-filter',
+		'#reading-history-rating-filter',
+		'[aria-label="Filter and sort read books"] select',
+		'[aria-label="History filters"] button[aria-pressed="true"]',
+		'[aria-label="Filter history"] button[aria-pressed="true"]',
+		'[data-view-heading]'
+	);
+	return targets;
+}
+
+export function reconcileReadHistoryReviewFocus(params: {
+	doc: PendingFocusDocumentLike | null | undefined;
+	itemId: number;
+	targetKind: ReadHistoryReviewFocusKind | null;
+	fallback?: FocusTarget | readonly FocusTarget[];
+}): void {
+	const { doc, itemId, targetKind, fallback } = params;
+	if (!doc || !targetKind) return;
+
+	const inputSelector = `#read-review-${itemId}`;
+	const saveSelector = `[data-save-read-review="${itemId}"]`;
+	const clearSelector = `[data-clear-read-review="${itemId}"]`;
+
+	const primarySelector =
+		targetKind === 'input'
+			? inputSelector
+			: targetKind === 'save'
+				? saveSelector
+				: clearSelector;
+	const fallbackSelectors: FocusTarget[] =
+		targetKind === 'input'
+			? [saveSelector, clearSelector]
+			: targetKind === 'save'
+				? [inputSelector, clearSelector]
+				: [inputSelector, saveSelector];
+
+	const primary = doc.querySelector<HTMLElement>(primarySelector);
+	const reviewInput = doc.querySelector<HTMLElement>(inputSelector);
+	const active = doc.activeElement;
+
+	if (primary && active === primary && isFocusableTarget(primary)) {
+		return;
+	}
+
+	if (active && !isDocumentFocusLost(doc, active)) {
+		return;
+	}
+
+	const summaryFallback: FocusTarget = () =>
+		(reviewInput ?? primary)?.closest?.('details')?.querySelector<HTMLElement>('summary') ?? null;
+
+	const candidates: FocusTarget[] = [primary, ...fallbackSelectors, summaryFallback];
+	if (Array.isArray(fallback)) {
+		candidates.push(...fallback);
+	} else if (fallback !== undefined) {
+		candidates.push(fallback as FocusTarget);
+	}
+
+	resolveFocusTarget(candidates, doc as unknown as ParentNode)?.focus({
+		preventScroll: true
+	});
+}

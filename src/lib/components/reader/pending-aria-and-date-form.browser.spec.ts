@@ -12,37 +12,64 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 					<script lang="ts">
 						import LibrarrModal from './LibrarrModal.svelte';
 						import ReadingHistoryPanel from './ReadingHistoryPanel.svelte';
+						import { getOrCreateReadingHistoryCacheEntry } from './shared-rating-session.js';
 
 						let librarrOpen = $state(true);
 						let searchTrigger = $state(1);
-						const cacheKey = {};
+						const initialCacheKey = {};
+						let cacheKey = $state.raw<object>(initialCacheKey);
 						const sessionKey = {};
+						let panelMounted = $state(true);
 						const book = { id: 77, title: 'Piranesi', author: 'Susanna Clarke' };
 
 						let lastError = $state('');
 						let lastSuccess = $state('');
+						let announcements = $state<Array<{ type: 'success' | 'error'; msg: string }>>([]);
 						(window as unknown as Record<string, unknown>).__getAnnouncements = () => ({
 							lastError,
 							lastSuccess,
+							announcements: [...announcements],
 						});
+						(window as unknown as Record<string, unknown>).__panelControls = {
+							getInitialCacheKey: () => initialCacheKey,
+							getCurrentCacheKey: () => cacheKey,
+							switchCacheKey: () => {
+								const nextKey = {};
+								cacheKey = nextKey;
+								return nextKey;
+							},
+							setPanelMounted: (mounted: boolean) => {
+								panelMounted = mounted;
+							},
+							getCachedItems: (key: object) => getOrCreateReadingHistoryCacheEntry(key).items,
+							clearAnnouncements: () => {
+								lastError = '';
+								lastSuccess = '';
+								announcements = [];
+							},
+						};
 					</script>
 
 					<main>
-						<ReadingHistoryPanel
-							{cacheKey}
-							{sessionKey}
-							isOpen={true}
-							serverHistory={[]}
-							decisionsSearch=""
-							browserTimeZone="UTC"
-							profileHeaders={{}}
-							announceActionSuccess={(msg) => {
-								lastSuccess = msg;
-							}}
-							announceActionError={(msg) => {
-								lastError = msg;
-							}}
-						/>
+						{#if panelMounted}
+							<ReadingHistoryPanel
+								{cacheKey}
+								{sessionKey}
+								isOpen={true}
+								serverHistory={[]}
+								decisionsSearch=""
+								browserTimeZone="UTC"
+								profileHeaders={{}}
+								announceActionSuccess={(msg) => {
+									lastSuccess = msg;
+									announcements = [...announcements, { type: 'success', msg }];
+								}}
+								announceActionError={(msg) => {
+									lastError = msg;
+									announcements = [...announcements, { type: 'error', msg }];
+								}}
+							/>
+						{/if}
 
 						<LibrarrModal
 							bind:open={librarrOpen}
@@ -69,12 +96,17 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 
 					const putRequests: Array<{ url: string; body: unknown }> = [];
 					const downloadRequests: Array<{ url: string; body: unknown }> = [];
-					let resolvePut: ((ok: boolean) => void) | null = null;
+					const pendingPuts: Array<(ok: boolean) => void> = [];
+					let historyFetchCount = 0;
 
 					(window as unknown as Record<string, unknown>).__readerHarness = {
 						getPutRequests: () => putRequests,
 						getDownloadRequests: () => downloadRequests,
-						resolvePut: (ok = true) => resolvePut?.(ok),
+						getPendingPutCount: () => pendingPuts.length,
+						resolvePut: (ok = true, index = 0) => {
+							const resolver = pendingPuts.splice(index, 1)[0];
+							resolver?.(ok);
+						},
 					};
 
 					window.fetch = async (input, init) => {
@@ -119,7 +151,9 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 						}
 						if (url.includes('/api/reading-history/scores')) {
 							return new Response(
-								JSON.stringify({ scores: [{ id: 4, algorithm_score: 91.2 }] }),
+								JSON.stringify({
+									scores: [{ id: 4, algorithm_score: 91.2, algorithm_explanation: [], metadata_confidence: null }],
+								}),
 								{ status: 200, headers: { 'content-type': 'application/json' } },
 							);
 						}
@@ -127,7 +161,7 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 							const parsedBody = init?.body ? JSON.parse(String(init.body)) : null;
 							putRequests.push({ url, body: parsedBody });
 							const ok = await new Promise<boolean>((r) => {
-								resolvePut = r;
+								pendingPuts.push(r);
 							});
 							if (!ok) {
 								return new Response(JSON.stringify({ message: 'Date save failed.' }), {
@@ -135,24 +169,34 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 									headers: { 'content-type': 'application/json' },
 								});
 							}
+							const itemPatch: Record<string, unknown> = { id: 4, source: 'manual' };
+							if (parsedBody && 'read_at' in parsedBody) {
+								itemPatch.read_at = parsedBody.read_at ?? null;
+							}
+							if (parsedBody && 'review' in parsedBody) {
+								itemPatch.review = parsedBody.review ?? '';
+							}
 							return new Response(
 								JSON.stringify({
-									item: { id: 4, read_at: parsedBody?.read_at ?? null, source: 'manual' },
+									item: itemPatch,
 								}),
 								{ status: 200, headers: { 'content-type': 'application/json' } },
 							);
 						}
 						if (url.includes('/api/reading-history')) {
+							historyFetchCount += 1;
+							const isSecondProfile = historyFetchCount > 1;
 							return new Response(
 								JSON.stringify({
 									items: [
 										{
 											id: 4,
-											title: 'The Left Hand of Darkness',
+											title: isSecondProfile ? 'The Dispossessed' : 'The Left Hand of Darkness',
 											author: 'Ursula K. Le Guin',
 											rating: 5,
 											source: 'manual',
 											read_at: '2026-03-15',
+											review: isSecondProfile ? 'Profile B review' : '',
 											created_at: '2026-03-15T00:00:00Z',
 											algorithm_score: 91.2,
 											algorithm_explanation: [],
@@ -439,5 +483,244 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 			`document.activeElement?.id ?? ''`
 		);
 		expect(afterSettleActiveId).toBe('read-date-4');
+	});
+
+	it('recovers focus to #read-review-${id} when Save review or Clear disables, handles validation and manual Tab, and isolates stale responses across cacheKey switches and unmount', async () => {
+		// Open Reading details so the personal review form is visible
+		await session.evaluate(`
+			(async () => {
+				const summary = document.querySelector('article details > summary');
+				summary.click();
+				window.__flush();
+				await new Promise((r) => setTimeout(r, 15));
+			})()
+		`);
+
+		// 1. Synchronous clear of an unsaved draft from Clear button moves focus to #read-review-4
+		const afterUnsavedClear = await session.evaluate<{
+			activeId: string;
+			clearDisabled: boolean;
+			value: string;
+		}>(`
+			(async () => {
+				const textarea = document.getElementById('read-review-4');
+				textarea.value = 'Unsaved draft note';
+				textarea.dispatchEvent(new Event('input', { bubbles: true }));
+				window.__flush();
+				const clearBtn = document.querySelector('[data-clear-read-review="4"]');
+				clearBtn.focus();
+				clearBtn.click();
+				await new Promise((r) => setTimeout(r, 25));
+				window.__flush();
+				return {
+					activeId: document.activeElement?.id ?? '',
+					clearDisabled: clearBtn.disabled,
+					value: textarea.value,
+				};
+			})()
+		`);
+		expect(afterUnsavedClear).toEqual({
+			activeId: 'read-review-4',
+			clearDisabled: true,
+			value: ''
+		});
+
+		// 2. Length validation error moves focus to #read-review-4 with aria-invalid="true"
+		const afterValidationError = await session.evaluate<{
+			activeId: string;
+			ariaInvalid: string | null;
+		}>(`
+			(async () => {
+				const textarea = document.getElementById('read-review-4');
+				textarea.value = 'a'.repeat(10001);
+				textarea.dispatchEvent(new Event('input', { bubbles: true }));
+				window.__flush();
+				const saveBtn = document.querySelector('[data-save-read-review="4"]');
+				saveBtn.focus();
+				saveBtn.click();
+				await new Promise((r) => setTimeout(r, 25));
+				window.__flush();
+				return {
+					activeId: document.activeElement?.id ?? '',
+					ariaInvalid: textarea.getAttribute('aria-invalid'),
+				};
+			})()
+		`);
+		expect(afterValidationError).toEqual({
+			activeId: 'read-review-4',
+			ariaInvalid: 'true'
+		});
+
+		// 3. Saving review from Save review button moves focus to #read-review-4 when Save review disables
+		const afterSaveFocus = await session.evaluate<{
+			activeId: string;
+			saveDisabled: boolean;
+			value: string;
+		}>(`
+			(async () => {
+				const textarea = document.getElementById('read-review-4');
+				textarea.value = 'Brilliant winter worldbuilding.';
+				textarea.dispatchEvent(new Event('input', { bubbles: true }));
+				window.__flush();
+				const saveBtn = document.querySelector('[data-save-read-review="4"]');
+				saveBtn.focus();
+				saveBtn.click();
+				await new Promise((r) => setTimeout(r, 20));
+				window.__readerHarness.resolvePut(true);
+				await new Promise((r) => setTimeout(r, 30));
+				window.__flush();
+				return {
+					activeId: document.activeElement?.id ?? '',
+					saveDisabled: saveBtn.disabled,
+					value: textarea.value,
+				};
+			})()
+		`);
+		expect(afterSaveFocus).toEqual({
+			activeId: 'read-review-4',
+			saveDisabled: true,
+			value: 'Brilliant winter worldbuilding.'
+		});
+
+		// 4. Clearing a saved review from Clear button moves focus to #read-review-4 when Clear disables
+		const afterClearFocus = await session.evaluate<{
+			activeId: string;
+			clearDisabled: boolean;
+			value: string;
+		}>(`
+			(async () => {
+				const clearBtn = document.querySelector('[data-clear-read-review="4"]');
+				clearBtn.focus();
+				clearBtn.click();
+				await new Promise((r) => setTimeout(r, 20));
+				window.__readerHarness.resolvePut(true);
+				await new Promise((r) => setTimeout(r, 30));
+				window.__flush();
+				const textarea = document.getElementById('read-review-4');
+				return {
+					activeId: document.activeElement?.id ?? '',
+					clearDisabled: clearBtn.disabled,
+					value: textarea.value,
+				};
+			})()
+		`);
+		expect(afterClearFocus).toEqual({
+			activeId: 'read-review-4',
+			clearDisabled: true,
+			value: ''
+		});
+
+		// 5. Manual Tab to another focusable control while review save is in flight is respected
+		const afterManualMove = await session.evaluate<{
+			activeId: string;
+		}>(`
+			(async () => {
+				const textarea = document.getElementById('read-review-4');
+				textarea.value = 'Manual tab test review';
+				textarea.dispatchEvent(new Event('input', { bubbles: true }));
+				window.__flush();
+				const saveBtn = document.querySelector('[data-save-read-review="4"]');
+				saveBtn.focus();
+				saveBtn.click();
+				await new Promise((r) => setTimeout(r, 20));
+				// User manually moves focus to #read-date-4 while request is in flight
+				document.getElementById('read-date-4').focus();
+				window.__readerHarness.resolvePut(true);
+				await new Promise((r) => setTimeout(r, 30));
+				window.__flush();
+				return {
+					activeId: document.activeElement?.id ?? '',
+				};
+			})()
+		`);
+		expect(afterManualMove).toEqual({
+			activeId: 'read-date-4'
+		});
+
+		// 6. Stale response after cacheKey switch ignores new profile state, announcements, and pendingReadReviewIds
+		const afterProfileSwitch = await session.evaluate<{
+			newProfileReview: string;
+			newProfileStillBusy: string | null;
+			announcementsCount: number;
+			oldProfileCachedReview: string;
+			newProfileCachedReview: string;
+		}>(`
+			(async () => {
+				const oldKey = window.__panelControls.getInitialCacheKey();
+				const textarea = document.getElementById('read-review-4');
+				textarea.value = 'Stale Profile A review';
+				textarea.dispatchEvent(new Event('input', { bubbles: true }));
+				window.__flush();
+				const saveBtn = document.querySelector('[data-save-read-review="4"]');
+				saveBtn.focus();
+				saveBtn.click();
+				await new Promise((r) => setTimeout(r, 20));
+
+				// Switch profile (new cacheKey) while Profile A's PUT is still in flight
+				window.__panelControls.clearAnnouncements();
+				const newKey = window.__panelControls.switchCacheKey();
+				window.__flush();
+				for (let i = 0; i < 50; i++) {
+					if ((document.querySelector('article h2')?.textContent ?? '') === 'The Dispossessed') break;
+					await new Promise((r) => setTimeout(r, 15));
+				}
+
+				// Expand details on Profile B and start a review save for the SAME item.id = 4
+				document.querySelector('article details > summary').click();
+				window.__flush();
+				const profileBTextarea = document.getElementById('read-review-4');
+				profileBTextarea.value = 'Profile B pending edit';
+				profileBTextarea.dispatchEvent(new Event('input', { bubbles: true }));
+				window.__flush();
+				document.querySelector('[data-save-read-review="4"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+
+				// Resolve the STALE Profile A PUT (index 0) while Profile B's PUT (index 1) is still pending
+				window.__readerHarness.resolvePut(true, 0);
+				await new Promise((r) => setTimeout(r, 30));
+				window.__flush();
+
+				const result = {
+					newProfileReview: document.getElementById('read-review-4').value,
+					newProfileStillBusy: document.getElementById('read-review-4').getAttribute('aria-busy'),
+					announcementsCount: window.__getAnnouncements().announcements.length,
+					oldProfileCachedReview: window.__panelControls.getCachedItems(oldKey)[0]?.review ?? '',
+					newProfileCachedReview: window.__panelControls.getCachedItems(newKey)[0]?.review ?? '',
+				};
+
+				// Now unmount panel while Profile B's PUT is still in flight, then resolve Profile B's PUT
+				window.__panelControls.setPanelMounted(false);
+				window.__flush();
+				window.__readerHarness.resolvePut(true, 0);
+				await new Promise((r) => setTimeout(r, 30));
+				window.__flush();
+				return result;
+			})()
+		`);
+		expect(afterProfileSwitch).toEqual({
+			newProfileReview: 'Profile B pending edit',
+			newProfileStillBusy: 'true',
+			announcementsCount: 0,
+			oldProfileCachedReview: 'Stale Profile A review',
+			newProfileCachedReview: 'Profile B review'
+		});
+
+		// 7. After unmount, resolving Profile B's in-flight PUT patched Profile B's cache entry without announcing
+		const afterUnmount = await session.evaluate<{
+			announcementsCount: number;
+			newProfileCachedReview: string;
+		}>(`
+			(() => {
+				const newKey = window.__panelControls.getCurrentCacheKey();
+				return {
+					announcementsCount: window.__getAnnouncements().announcements.length,
+					newProfileCachedReview: window.__panelControls.getCachedItems(newKey)[0]?.review ?? '',
+				};
+			})()
+		`);
+		expect(afterUnmount).toEqual({
+			announcementsCount: 0,
+			newProfileCachedReview: 'Profile B pending edit'
+		});
 	});
 });
