@@ -148,7 +148,7 @@ def test_shortlist_hydrates_active_save_run_id_and_attributes_librarr_import(dat
         limit=10,
         offset=0,
     )
-    run_2 = create_recommendation_run(
+    create_recommendation_run(
         [{"id": target_id, "score": 91.0, "status": "recommended", "propensity": 1.0}],
         status="recommended",
         limit=10,

@@ -521,6 +521,55 @@ describe("SourcesView pasted list import banners", () => {
   });
 });
 
+describe("SourcesView triage counts and list-panel toolbar layout", () => {
+  it("includes Bookward demo books in the Permanent tab count so it matches the All status chip", () => {
+    const secondPermanent: PageSource = {
+      ...sampleSource,
+      id: 18,
+      name: "Locus Forthcoming",
+      label: "Locus Forthcoming",
+      url: "https://locus.example/rss.xml",
+      enabled: 0,
+    };
+    const { body } = renderSourcesView(null, [sampleSource, secondPermanent]);
+
+    // 2 permanent custom sources + 1 Bookward demo books = 3
+    expect(body).toMatch(
+      /id="sources-panel-tab-permanent"[\s\S]*?Permanent[\s\S]*?<span[^>]*segmented-tab-count[^>]*>3<\/span>/,
+    );
+    expect(body).toMatch(
+      /aria-label="Filter sources by status"[\s\S]*?<span>All<\/span>\s*<span[^>]*>3<\/span>/,
+    );
+  });
+
+  it("mounts the search and status filter toolbar inside #sources-active-panel below SegmentedTabs and omits it on Import", () => {
+    const permanentRender = renderSourcesView(null, [sampleSource]);
+    const tablistIdx = permanentRender.body.indexOf('aria-label="Sources sections"');
+    const panelIdx = permanentRender.body.indexOf('id="sources-active-panel"');
+    const searchIdx = permanentRender.body.indexOf('id="sources-search-input"');
+    const chipsIdx = permanentRender.body.indexOf('aria-label="Filter sources by status"');
+
+    expect(tablistIdx).toBeGreaterThan(-1);
+    expect(panelIdx).toBeGreaterThan(tablistIdx);
+    expect(searchIdx).toBeGreaterThan(panelIdx);
+    expect(chipsIdx).toBeGreaterThan(panelIdx);
+
+    const importRender = renderSourcesView(
+      {
+        opmlImport: {
+          imported: 1,
+          duplicates: 0,
+          skipped: 0,
+          skipReasons: [],
+        },
+      },
+      [sampleSource],
+    );
+    expect(importRender.body).not.toContain('id="sources-search-input"');
+    expect(importRender.body).not.toContain('aria-label="Filter sources by status"');
+  });
+});
+
 describe("SourcesView Check a book history links and catalog match backfill", () => {
   it("uses filter=read and filter=rejected query params on View in History links", () => {
     const readRender = renderSourcesView({
@@ -634,4 +683,3 @@ describe("SourcesView Check a book history links and catalog match backfill", ()
     expect(savedBadges).toHaveLength(2);
   });
 });
-

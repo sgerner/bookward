@@ -540,6 +540,94 @@ def test_scan_source_and_associations_promote_highest_weight_enabled_non_associa
     }
 
 
+def test_demote_orphaned_recommended_candidates_reconcile_hidden_flag(
+    database, monkeypatch: pytest.MonkeyPatch
+):
+    from afterword_engine import quality as quality_module
+
+    orig_reconcile = quality_module.reconcile_hidden_candidates
+    reconcile_calls = 0
+
+    def spy_reconcile(*args, **kwargs):
+        nonlocal reconcile_calls
+        reconcile_calls += 1
+        return orig_reconcile(*args, **kwargs)
+
+    monkeypatch.setattr(quality_module, "reconcile_hidden_candidates", spy_reconcile)
+
+    with transaction() as con:
+        with pytest.raises(ValueError, match="Specify candidate_ids or source_id"):
+            demote_orphaned_recommended_candidates(con)
+        with pytest.raises(ValueError, match="Specify candidate_ids or source_id"):
+            demote_orphaned_recommended_candidates(con, reconcile_hidden=False)
+        assert reconcile_calls == 0
+
+        disabled_s1 = int(
+            con.execute(
+                "INSERT INTO sources(name,url,enabled) VALUES('Disabled One','https://example.com/d1',0) RETURNING id"
+            ).fetchone()[0]
+        )
+        disabled_s2 = int(
+            con.execute(
+                "INSERT INTO sources(name,url,enabled) VALUES('Disabled Two','https://example.com/d2',0) RETURNING id"
+            ).fetchone()[0]
+        )
+        c1 = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,source_id,status,score,normalized_key) "
+                "VALUES('Orphan One','Author One',?,'recommended',80,'orphan-one::author-one') RETURNING id",
+                (disabled_s1,),
+            ).fetchone()[0]
+        )
+        c2 = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,source_id,status,score,normalized_key) "
+                "VALUES('Orphan Two','Author Two',?,'recommended',79,'orphan-two::author-two') RETURNING id",
+                (disabled_s1,),
+            ).fetchone()[0]
+        )
+        c3 = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,source_id,status,score,normalized_key) "
+                "VALUES('Orphan Three','Author Three',?,'recommended',78,'orphan-three::author-three') RETURNING id",
+                (disabled_s2,),
+            ).fetchone()[0]
+        )
+        c4 = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,source_id,status,score,normalized_key) "
+                "VALUES('Orphan Four','Author Four',?,'recommended',77,'orphan-four::author-four') RETURNING id",
+                (disabled_s2,),
+            ).fetchone()[0]
+        )
+
+        # Opting out skips reconcile_hidden_candidates for both source_id and candidate_ids paths.
+        assert (
+            demote_orphaned_recommended_candidates(
+                con, source_id=disabled_s1, reconcile_hidden=False
+            )
+            == 2
+        )
+        assert reconcile_calls == 0
+        assert (
+            demote_orphaned_recommended_candidates(con, [c3], reconcile_hidden=False)
+            == 1
+        )
+        assert reconcile_calls == 0
+
+        # Default reconcile_hidden=True preserves reconciliation for both paths.
+        assert demote_orphaned_recommended_candidates(con, [c4]) == 1
+        assert reconcile_calls == 1
+        con.execute("UPDATE candidates SET status='recommended', score=80 WHERE id=?", (c1,))
+        assert demote_orphaned_recommended_candidates(con, source_id=disabled_s1) == 1
+        assert reconcile_calls == 2
+
+    for cid in (c1, c2, c3, c4):
+        cand = row("SELECT status, score FROM candidates WHERE id=?", (cid,))
+        assert cand["status"] == "new"
+        assert cand["score"] == 0
+
+
 def test_dedupe_and_hide_ranks_enabled_ahead_of_disabled_and_ignores_sourceless_rows(database):
     with transaction() as con:
         disabled_sid = con.execute(

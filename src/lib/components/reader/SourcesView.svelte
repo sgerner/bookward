@@ -634,9 +634,7 @@
         ? sortedPastedSources
         : sortedPermanentSources,
   );
-  const includeDefaultInChipCounts = $derived(
-    activePanel === "permanent" || activePanel === "import",
-  );
+  const includeDefaultInChipCounts = $derived(activePanel === "permanent");
 
   function countForStatusChip(chip: SourceStatusFilter): number {
     const matchingCustom = activeTriagePool.filter(
@@ -700,57 +698,36 @@
     });
   });
 
-  function ensureListPanelForTriage(
-    nextQuery: string,
-    nextStatus: SourceStatusFilter,
-  ) {
-    if (activePanel !== "import") return;
-    const permanentMatches =
-      permanentSources.some((source) =>
-        sourceMatchesFilters(source, nextQuery, nextStatus),
-      ) ||
-      (matchesSourceSearch(defaultDemoSearchTarget, nextQuery) &&
-        matchesSourceStatusFilter(
-          { enabled: defaultSourceEnabled },
-          nextStatus,
-        ));
-    if (permanentMatches) {
-      activePanel = "permanent";
-    } else if (
-      oneTimeSources.some((source) =>
-        sourceMatchesFilters(source, nextQuery, nextStatus),
-      )
-    ) {
-      activePanel = "one_time";
-    } else if (
-      pastedSources.some((source) =>
-        sourceMatchesFilters(source, nextQuery, nextStatus),
-      )
-    ) {
-      activePanel = "pasted";
-    } else {
-      activePanel = "permanent";
-    }
-  }
-
   function updateSourceSearch(nextValue: string, immediate = false) {
     filterStatusImmediate = immediate;
     sourceSearch = nextValue;
-    if (normalizeSourceSearchQuery(nextValue)) {
-      ensureListPanelForTriage(nextValue, statusFilter);
+  }
+
+  async function clearSourceSearch() {
+    updateSourceSearch("", true);
+    await tick();
+    if (typeof document !== "undefined") {
+      document
+        .getElementById("sources-search-input")
+        ?.focus({ preventScroll: true });
     }
   }
 
   function selectStatusFilter(nextFilter: SourceStatusFilter) {
     filterStatusImmediate = true;
     statusFilter = nextFilter;
-    ensureListPanelForTriage(sourceSearch, nextFilter);
   }
 
-  function clearSourceFilters() {
+  async function clearSourceFilters() {
     filterStatusImmediate = true;
     sourceSearch = "";
     statusFilter = "all";
+    await tick();
+    if (typeof document !== "undefined") {
+      document
+        .getElementById("sources-search-input")
+        ?.focus({ preventScroll: true });
+    }
   }
 
   function formatOpmlSummary(
@@ -830,7 +807,7 @@
     {
       value: "permanent" as const,
       label: "Permanent",
-      count: permanentSources.length,
+      count: permanentSources.length + 1,
     },
     {
       value: "one_time" as const,
@@ -1791,56 +1768,6 @@
       </form>
     </div>
   </div>
-
-  {#if activePanel !== "import"}
-  <div class="flex min-w-0 flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-    <div class="relative flex min-w-0 flex-1 items-center gap-1.5">
-      <label for="sources-search-input" class="sr-only">Search sources</label>
-      <Search
-        size={16}
-        aria-hidden="true"
-        class="pointer-events-none absolute left-3 text-surface-600-400"
-      />
-      <input
-        id="sources-search-input"
-        type="search"
-        value={sourceSearch}
-        oninput={(event) => updateSourceSearch(event.currentTarget.value)}
-        class="input min-h-11 w-full min-w-0 max-w-full pl-9 text-sm"
-        aria-label="Search sources"
-        placeholder="Search sources by name or URL"
-      />
-      {#if sourceSearch}
-        <button
-          type="button"
-          class="btn btn-icon btn-sm min-h-9 min-w-9 shrink-0 preset-tonal-surface"
-          aria-label="Clear source search"
-          onclick={() => updateSourceSearch("", true)}
-        >
-          <X size={15} />
-        </button>
-      {/if}
-    </div>
-
-    <div
-      class="flex min-w-0 flex-wrap items-center gap-1.5"
-      role="group"
-      aria-label="Filter sources by status"
-    >
-      {#each statusChips as chip (chip.value)}
-        <button
-          type="button"
-          class={`btn btn-sm btn-reflow min-h-9 ${statusFilter === chip.value ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
-          aria-pressed={statusFilter === chip.value}
-          onclick={() => selectStatusFilter(chip.value)}
-        >
-          <span>{chip.label}</span>
-          <span class="text-xs opacity-80">{chip.count}</span>
-        </button>
-      {/each}
-    </div>
-  </div>
-  {/if}
 </section>
 
 <StatusRegion
@@ -1886,12 +1813,66 @@
   tabindex="0"
   class="min-w-0"
 >
-  {#key activePanel}
-    <div
-      in:fly={{ y: 10, duration: motionDuration(240) }}
-      out:fade={{ duration: motionDuration(110) }}
-      class="card min-w-0 preset-tonal-surface p-4 sm:p-6"
-    >
+  <div class="card min-w-0 preset-tonal-surface p-4 sm:p-6">
+    {#if activePanel !== "import"}
+      <div
+        role="group"
+        aria-label="Search and filter sources"
+        class="mb-4 flex min-w-0 flex-col gap-3 border-b border-surface-200-800 pb-4 lg:flex-row lg:items-center lg:justify-between"
+      >
+        <div class="relative flex min-w-0 flex-1 items-center gap-1.5">
+          <label for="sources-search-input" class="sr-only">Search sources</label>
+          <Search
+            size={16}
+            aria-hidden="true"
+            class="pointer-events-none absolute left-3 text-surface-600-400"
+          />
+          <input
+            id="sources-search-input"
+            type="search"
+            value={sourceSearch}
+            oninput={(event) => updateSourceSearch(event.currentTarget.value)}
+            class="input min-h-11 w-full min-w-0 max-w-full pl-9 text-sm"
+            aria-label="Search sources"
+            placeholder="Search sources by name or URL"
+          />
+          {#if sourceSearch}
+            <button
+              type="button"
+              class="btn btn-icon btn-sm min-h-9 min-w-9 shrink-0 preset-tonal-surface"
+              aria-label="Clear source search"
+              onclick={() => void clearSourceSearch()}
+            >
+              <X size={15} />
+            </button>
+          {/if}
+        </div>
+
+        <div
+          class="flex min-w-0 flex-wrap items-center gap-1.5"
+          role="group"
+          aria-label="Filter sources by status"
+        >
+          {#each statusChips as chip (chip.value)}
+            <button
+              type="button"
+              class={`btn btn-sm btn-reflow min-h-9 ${statusFilter === chip.value ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+              aria-pressed={statusFilter === chip.value}
+              onclick={() => selectStatusFilter(chip.value)}
+            >
+              <span>{chip.label}</span>
+              <span class="text-xs opacity-80">{chip.count}</span>
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/if}
+    {#key activePanel}
+      <div
+        in:fly={{ y: 10, duration: motionDuration(240) }}
+        out:fade={{ duration: motionDuration(110) }}
+        class="min-w-0"
+      >
       {#if activePanel === "import"}
         <div
           class={`mx-auto transition-[max-width] duration-200 ${importMode === "check" && (bookSearchResults.length > 0 || activeBookCheck) ? "max-w-5xl" : "max-w-2xl"}`}
@@ -2836,8 +2817,9 @@
                 {#if hasActiveSourceFilter}
                   <button
                     type="button"
+                    data-clear-source-filters
                     class="btn btn-sm btn-reflow min-h-9 mt-3 preset-tonal-secondary"
-                    onclick={clearSourceFilters}
+                    onclick={() => void clearSourceFilters()}
                   >Clear filters</button>
                 {/if}
               </div>
@@ -2854,8 +2836,9 @@
                 <p class="text-sm text-surface-600-400">No one-time imports match these filters.</p>
                 <button
                   type="button"
+                  data-clear-source-filters
                   class="btn btn-sm btn-reflow min-h-9 mt-3 preset-tonal-secondary"
-                  onclick={clearSourceFilters}
+                  onclick={() => void clearSourceFilters()}
                 >Clear filters</button>
               </div>
             {:else}
@@ -2883,8 +2866,9 @@
                 <p class="text-sm text-surface-600-400">No pasted lists match these filters.</p>
                 <button
                   type="button"
+                  data-clear-source-filters
                   class="btn btn-sm btn-reflow min-h-9 mt-3 preset-tonal-secondary"
-                  onclick={clearSourceFilters}
+                  onclick={() => void clearSourceFilters()}
                 >Clear filters</button>
               </div>
             {:else}
@@ -2903,6 +2887,7 @@
           {/if}
         </section>
       {/if}
-    </div>
-  {/key}
+      </div>
+    {/key}
+  </div>
 </div>
