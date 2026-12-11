@@ -10477,3 +10477,158 @@ def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_a
             == 200
         )
         assert row("SELECT id FROM reads WHERE id=?", (read_id,)) is None
+
+
+def test_reconcile_post_audit_sources_handles_association_states(database):
+    from afterword_engine.main import _reconcile_post_audit_sources
+
+    with transaction() as con:
+        assoc_id = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,is_default,lifecycle,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES('Association · demo','association://demo','association',1,0,'permanent','ok:1',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+        ).lastrowid
+        cand_id = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,genres,normalized_key) "
+            "VALUES('Assoc Book','Assoc Author',?,'new','[\"Fantasy\"]','assoc book assoc author')",
+            (assoc_id,),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='quarantine', "
+            "flags_json='[\"catalog_provider_unavailable\"]' WHERE candidate_id=?",
+            (cand_id,),
+        )
+
+    changed = _reconcile_post_audit_sources()
+    assert any(item["id"] == assoc_id and item["last_status"] == "deferred:1" for item in changed)
+    assert row("SELECT last_status FROM sources WHERE id=?", (assoc_id,)) == {
+        "last_status": "deferred:1"
+    }
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='quarantine', flags_json='[\"unverified_book\"]' "
+            "WHERE candidate_id=?",
+            (cand_id,),
+        )
+    changed = _reconcile_post_audit_sources()
+    assert any(item["id"] == assoc_id and item["last_status"] == "unverified:0" for item in changed)
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE sources SET filters=? WHERE id=?",
+            ('{"include_genres":["Science Fiction"],"exclude_genres":[]}', assoc_id),
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', flags_json='[]', "
+            "metadata_version=1, metadata_checked_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
+            (cand_id,),
+        )
+    changed = _reconcile_post_audit_sources()
+    assert any(item["id"] == assoc_id and item["last_status"] == "filtered:0" for item in changed)
+
+    with transaction() as con:
+        con.execute(
+            "UPDATE sources SET filters='' WHERE id=?",
+            (assoc_id,),
+        )
+    changed = _reconcile_post_audit_sources()
+    assert any(item["id"] == assoc_id and item["last_status"] == "ok:1" for item in changed)
+
+
+def test_association_job_returns_serialized_sources_with_health(database, monkeypatch):
+    from afterword_engine.associations import Association
+    from afterword_engine.main import handle_job, upsert_setting
+
+    class FakeOpenLibraryProvider:
+        provider = "openlibrary_lists"
+
+        async def collect(self, _reads):
+            return [
+                Association(
+                    provider=self.provider,
+                    seed_read_id=1,
+                    external_id="/works/OLJOB1",
+                    title="Job Association Book",
+                    author="Job Author",
+                    source_url="https://openlibrary.org/works/OLJOB1",
+                )
+            ]
+
+    async def fake_audit_candidates(*, only_pending=True, limit=None):
+        with transaction() as con:
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='accepted', flags_json='[]', "
+                "metadata_version=1, metadata_checked_at=CURRENT_TIMESTAMP"
+            )
+        return {"audited": 1, "accepted": 1, "quarantined": 0, "remaining": 0}
+
+    upsert_setting("association_openlibrary_enabled", "1")
+    monkeypatch.setattr("afterword_engine.main.OpenLibraryListProvider", FakeOpenLibraryProvider)
+    monkeypatch.setattr("afterword_engine.main.audit_candidates", fake_audit_candidates)
+
+    result = asyncio.run(handle_job("association:openlibrary"))
+    assert result["persisted"] == 1
+    assert isinstance(result["sources"], list)
+    assoc_entries = [
+        item for item in result["sources"] if item.get("url") == "association://openlibrary_lists"
+    ]
+    assert len(assoc_entries) == 1
+    assert assoc_entries[0]["kind"] == "association"
+    assert assoc_entries[0]["last_status"] == "ok:1"
+    assert assoc_entries[0]["last_scanned_at"] is not None
+    assert assoc_entries[0]["last_attempted_at"] is not None
+
+
+def test_toggle_association_source_enqueues_score_job_and_promotes_candidates(database):
+    from afterword_engine.main import handle_job
+
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM jobs")
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) "
+            "VALUES('Loved Fantasy','Seed Author',5,'manual')"
+        )
+        assoc_id = con.execute(
+            "INSERT INTO sources(name,url,kind,enabled,is_default,lifecycle,last_status,last_scanned_at,last_attempted_at) "
+            "VALUES('Association · openlibrary_lists','association://openlibrary_lists','association',0,0,'permanent','ok:1',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+        ).lastrowid
+        cand_id = con.execute(
+            "INSERT INTO candidates(title,author,source_id,status,genres,normalized_key) "
+            "VALUES('Assoc Fantasy Discovery','New Author',?,'new','[\"Fantasy\"]','assoc fantasy discovery new author')",
+            (assoc_id,),
+        ).lastrowid
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='accepted', flags_json='[]', "
+            "metadata_version=1, metadata_checked_at=CURRENT_TIMESTAMP WHERE candidate_id=?",
+            (cand_id,),
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # Clear any demo rows seeded during lifespan while preserving our test records.
+        with transaction() as con:
+            con.execute("DELETE FROM candidates WHERE id!=?", (cand_id,))
+            con.execute("DELETE FROM jobs")
+
+        enable_resp = client.put(f"/api/sources/{assoc_id}/toggle")
+        assert enable_resp.status_code == 200
+        enable_data = enable_resp.json()
+        assert enable_data["enabled"] == 1
+        assert enable_data["job_id"] is not None
+        assert row("SELECT kind FROM jobs WHERE id=?", (enable_data["job_id"],)) == {
+            "kind": "score"
+        }
+
+        score_result = asyncio.run(handle_job("score"))
+        assert score_result["scored"] >= 1
+        assert row("SELECT status FROM candidates WHERE id=?", (cand_id,)) == {
+            "status": "recommended"
+        }
+
+        disable_resp = client.put(f"/api/sources/{assoc_id}/toggle")
+        assert disable_resp.status_code == 200
+        disable_data = disable_resp.json()
+        assert disable_data["enabled"] == 0
+        assert disable_data["job_id"] is None
+

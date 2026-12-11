@@ -1316,13 +1316,13 @@ def _load_association_job_inputs() -> tuple[dict[str, Any], list[dict[str, Any]]
 
 
 def _reconcile_post_audit_sources() -> list[dict[str, Any]]:
-    """Reconcile web source health after candidate quality audits or metadata refreshes."""
+    """Reconcile web, pasted, and association source health after candidate quality audits or metadata refreshes."""
 
     reference_time = datetime.now(UTC)
     changed_sources: list[dict[str, Any]] = []
     with transaction() as con:
         target_sources = con.execute(
-            "SELECT * FROM sources WHERE kind IN ('web', 'pasted') "
+            "SELECT * FROM sources WHERE kind IN ('web', 'pasted', 'association') "
             "AND (last_status LIKE 'ok:%' OR last_status IN ('unverified:0','filtered:0') "
             "OR last_status LIKE 'deferred:%') ORDER BY id ASC"
         ).fetchall()
@@ -1841,6 +1841,11 @@ async def handle_job(kind: str):
             raise ValueError("Unknown association provider")
         quality = await audit_candidates(only_pending=True, limit=QUALITY_AUDIT_BATCH_SIZE)
         await asyncio.to_thread(_enqueue_post_audit_jobs)
+        updated_sources = await asyncio.to_thread(
+            rows,
+            "SELECT * FROM sources WHERE is_default=0 AND kind!=? ORDER BY id ASC",
+            (MANUAL_CHECK_SOURCE_KIND,),
+        )
         return {
             "run_id": assoc_result.id,
             "provider": assoc_result.provider,
@@ -1849,6 +1854,7 @@ async def handle_job(kind: str):
             "edges": assoc_result.edges,
             "persisted": assoc_result.persisted,
             "quality": quality,
+            "sources": [_serialize_source(item) for item in updated_sources],
         }
     if kind == "rebuild_embeddings":
         # Embedding vectors are model-specific. Rebuild the selected provider's
@@ -13062,6 +13068,8 @@ def _toggle_source_row(con, source_id: int, source) -> tuple[bool, int, int, int
 def _source_toggle_job_id(
     source_id: int, source, became_enabled: bool, purged_demo: int
 ) -> str | None:
+    if became_enabled and source["kind"] == "association":
+        return enqueue_followup_job("score")
     if became_enabled and source["kind"] not in {"builtin", "association"}:
         if _completed_one_time_snapshot(source):
             return enqueue_followup_job("score")
@@ -13231,7 +13239,9 @@ def toggle_source(source_id:int):
         updated_source = con.execute(
             "SELECT * FROM sources WHERE id=?", (source_id,)
         ).fetchone()
-    if became_enabled and source["kind"] not in {"builtin", "association"}:
+    if became_enabled and source["kind"] == "association":
+        job_id = enqueue_followup_job("score")
+    elif became_enabled and source["kind"] not in {"builtin", "association"}:
         if _completed_one_time_snapshot(source):
             job_id = enqueue_followup_job("score")
         else:

@@ -1687,4 +1687,77 @@ describe('job-tracker', () => {
 
 		tracker.destroy();
 	});
+
+	it('applies settled sources in place when an association:* job completes', async () => {
+		const ASSOC_UUID = '990e8400-e29b-41d4-a716-446655440009';
+		const deltas: Array<Record<string, unknown>> = [];
+		const discoverRefreshes: Array<{ resetPagination?: boolean } | undefined> = [];
+
+		const fetchMock = vi.fn().mockResolvedValueOnce(
+			Response.json({
+				id: ASSOC_UUID,
+				kind: 'association:openlibrary',
+				status: 'complete',
+				progress: 1,
+				result: {
+					provider: 'openlibrary_lists',
+					persisted: 3,
+					sources: [
+						{
+							id: 77,
+							name: 'Association · openlibrary_lists',
+							url: 'association://openlibrary_lists',
+							kind: 'association',
+							enabled: 1,
+							lifecycle: 'permanent',
+							last_status: 'ok:3',
+							last_scanned_at: '2026-12-10T12:00:00Z',
+							last_attempted_at: '2026-12-10T12:00:00Z'
+						}
+					]
+				},
+				error: null
+			})
+		);
+
+		let coordinator!: ReturnType<typeof createActionJobCoordinator>;
+		const tracker = createJobTracker({
+			fetchImpl: fetchMock as unknown as typeof fetch,
+			onSettled: async (batch) => {
+				await coordinator.handleSettledBatch(batch);
+			}
+		});
+		coordinator = createActionJobCoordinator({
+			getActiveView: () => 'discover',
+			getTrackerState: () => tracker.getState(),
+			applyDelta: (delta) => {
+				deltas.push(delta as Record<string, unknown>);
+			},
+			refreshDiscoverWorkspace: async (options) => {
+				discoverRefreshes.push(options);
+			}
+		});
+
+		const seq = coordinator.recordAction('association-run');
+		tracker.track({
+			jobIds: [ASSOC_UUID],
+			actionKey: 'association-run',
+			trackedSeq: seq
+		});
+
+		await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+
+		const upserts = deltas.filter((d) => 'sourceUpsert' in d).map((d) => d.sourceUpsert);
+		expect(upserts).toEqual([
+			expect.objectContaining({
+				id: 77,
+				kind: 'association',
+				last_status: 'ok:3',
+				last_scanned_at: '2026-12-10T12:00:00Z'
+			})
+		]);
+		expect(discoverRefreshes).toHaveLength(1);
+
+		tracker.destroy();
+	});
 });
