@@ -637,21 +637,6 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                     "WHERE candidate_id=?",
                     (QUALITY_VERSION, METADATA_NORMALIZATION_VERSION, fresh_now, cid),
                 )
-                # Pre-insert an unowned running job from another healthy worker; neither startup
-                # nor SIGTERM shutdown may reclaim it before its 300-second lease expires.
-                con.execute(
-                    "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts) "
-                    "VALUES(?,?,?,?,?,?,?)",
-                    (
-                        foreign_job_id,
-                        "rebuild_embeddings",
-                        "running",
-                        fresh_now,
-                        fresh_now,
-                        "foreign-worker-lease",
-                        1,
-                    ),
-                )
 
             assert main_module.candidate_metadata_refresh_remaining() == 0
             assert main_module.read_metadata_refresh_remaining() == 0
@@ -747,6 +732,23 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
                     f"Active score job never reached mock embedding endpoint:\n{output}"
                 )
 
+            # Insert an unowned running job after startup; SIGTERM shutdown must only
+            # requeue this worker's own lease and leave the foreign lease untouched.
+            with profile_scope("legacy"), transaction() as con:
+                con.execute(
+                    "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (
+                        foreign_job_id,
+                        "rebuild_embeddings",
+                        "running",
+                        fresh_now,
+                        fresh_now,
+                        "foreign-worker-lease",
+                        1,
+                    ),
+                )
+
             sigterm_sent_at = time.monotonic()
             proc.send_signal(signal.SIGTERM)
             exit_code = proc.wait(timeout=10.0)
@@ -802,3 +804,258 @@ def test_uvicorn_sigterm_during_active_score_exits_zero_and_requeues_without_tou
         sync_detail = client.get(f"/api/v1/jobs/{sync_id}", headers=auth_headers)
         assert sync_detail.status_code == 200
         assert sync_detail.json()["status"] == "queued"
+
+
+def test_lifespan_recovers_orphaned_running_jobs_across_profiles_on_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from datetime import UTC, datetime
+
+    from afterword_engine.jobs import JOB_MAX_ATTEMPTS, QUALITY_RECOVERY_MANUAL_KEY
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "startup-recovery.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    profiles.initialize_auth()
+    profiles.create_first_admin("owner", "owner-password-with-enough-length")
+    alice = profiles.create_account("alice", "alice-password-with-enough-length")
+
+    fresh_now = datetime.now(UTC).isoformat()
+
+    with profile_scope("legacy"):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            con.execute(
+                "INSERT INTO settings(key,value) VALUES(?,?)",
+                (QUALITY_RECOVERY_MANUAL_KEY, "1"),
+            )
+            # Fresh running job well within JOB_LEASE_SECONDS -> should requeue immediately, keeping attempts.
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "legacy-fresh-sync",
+                    "sync",
+                    "running",
+                    fresh_now,
+                    fresh_now,
+                    "dead-worker-1",
+                    2,
+                    "2026-12-01 00:00:01",
+                ),
+            )
+            # Exhausted candidate_quality_recovery job -> should fail and clear QUALITY_RECOVERY_MANUAL_KEY.
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "legacy-exhausted-recovery",
+                    "candidate_quality_recovery",
+                    "running",
+                    fresh_now,
+                    fresh_now,
+                    "dead-worker-2",
+                    JOB_MAX_ATTEMPTS,
+                    "2026-12-01 00:00:02",
+                ),
+            )
+            # Running rebuild_embeddings & score jobs covered by a queued rebuild_embeddings job -> coalesce.
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "legacy-running-rebuild",
+                    "rebuild_embeddings",
+                    "running",
+                    fresh_now,
+                    fresh_now,
+                    "dead-worker-3",
+                    1,
+                    "2026-12-01 00:00:03",
+                ),
+            )
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "legacy-running-score",
+                    "score",
+                    "running",
+                    fresh_now,
+                    fresh_now,
+                    "dead-worker-4",
+                    1,
+                    "2026-12-01 00:00:04",
+                ),
+            )
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "legacy-queued-rebuild",
+                    "rebuild_embeddings",
+                    "queued",
+                    None,
+                    None,
+                    None,
+                    0,
+                    "2026-12-01 00:00:05",
+                ),
+            )
+
+    with profile_scope(alice["profile_id"]):
+        initialize(seed_demo=False)
+        with transaction() as con:
+            # Fresh running job on secondary account profile -> should requeue immediately.
+            con.execute(
+                "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "alice-fresh-score",
+                    "score",
+                    "running",
+                    fresh_now,
+                    fresh_now,
+                    "dead-worker-alice",
+                    1,
+                    "2026-12-01 00:00:01",
+                ),
+            )
+
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+
+        with profile_scope("legacy"), connect() as con:
+            sync_row = con.execute(
+                "SELECT status,started_at,heartbeat_at,lease_token,attempts FROM jobs WHERE id=?",
+                ("legacy-fresh-sync",),
+            ).fetchone()
+            exhausted_row = con.execute(
+                "SELECT status,error,finished_at,heartbeat_at,lease_token,attempts FROM jobs WHERE id=?",
+                ("legacy-exhausted-recovery",),
+            ).fetchone()
+            manual_flag = con.execute(
+                "SELECT value FROM settings WHERE key=?",
+                (QUALITY_RECOVERY_MANUAL_KEY,),
+            ).fetchone()
+            rebuild_row = con.execute(
+                "SELECT status,progress,result,error,finished_at,heartbeat_at,lease_token FROM jobs WHERE id=?",
+                ("legacy-running-rebuild",),
+            ).fetchone()
+            score_row = con.execute(
+                "SELECT status,progress,result,error,finished_at,heartbeat_at,lease_token FROM jobs WHERE id=?",
+                ("legacy-running-score",),
+            ).fetchone()
+            queued_rebuild_row = con.execute(
+                "SELECT status FROM jobs WHERE id=?",
+                ("legacy-queued-rebuild",),
+            ).fetchone()
+
+        assert sync_row["status"] == "queued"
+        assert sync_row["started_at"] is None
+        assert sync_row["heartbeat_at"] is None
+        assert sync_row["lease_token"] is None
+        assert sync_row["attempts"] == 2
+
+        assert exhausted_row["status"] == "failed"
+        assert exhausted_row["error"] == "Job interrupted by engine restart after maximum attempts"
+        assert exhausted_row["finished_at"] is not None
+        assert exhausted_row["heartbeat_at"] is None
+        assert exhausted_row["lease_token"] is None
+        assert exhausted_row["attempts"] == JOB_MAX_ATTEMPTS
+        assert manual_flag["value"] == ""
+
+        assert rebuild_row["status"] == "complete"
+        assert rebuild_row["progress"] == 1
+        assert rebuild_row["error"] is None
+        assert rebuild_row["finished_at"] is not None
+        assert rebuild_row["heartbeat_at"] is None
+        assert rebuild_row["lease_token"] is None
+        assert json.loads(rebuild_row["result"]) == {
+            "embeddings": 0,
+            "scored": 0,
+            "skipped": "superseded_by_queued_job",
+            "followup_job_id": "legacy-queued-rebuild",
+        }
+
+        assert score_row["status"] == "complete"
+        assert score_row["progress"] == 1
+        assert score_row["error"] is None
+        assert score_row["finished_at"] is not None
+        assert score_row["heartbeat_at"] is None
+        assert score_row["lease_token"] is None
+        assert json.loads(score_row["result"]) == {
+            "scored": 0,
+            "digest_job_id": None,
+            "skipped": "superseded_by_queued_job",
+            "followup_job_id": "legacy-queued-rebuild",
+        }
+
+        assert queued_rebuild_row["status"] == "queued"
+
+        with profile_scope(alice["profile_id"]), connect() as con:
+            alice_row = con.execute(
+                "SELECT status,started_at,heartbeat_at,lease_token,attempts FROM jobs WHERE id=?",
+                ("alice-fresh-score",),
+            ).fetchone()
+
+        assert alice_row["status"] == "queued"
+        assert alice_row["started_at"] is None
+        assert alice_row["heartbeat_at"] is None
+        assert alice_row["lease_token"] is None
+        assert alice_row["attempts"] == 1
+
+
+def test_lifespan_isolates_profile_error_during_orphaned_job_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime
+
+    from afterword_engine.tenancy import current_profile_id
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "startup-recovery-error.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    profiles.initialize_auth()
+    profiles.create_first_admin("owner", "owner-password-with-enough-length")
+    alice = profiles.create_account("alice", "alice-password-with-enough-length")
+
+    fresh_now = datetime.now(UTC).isoformat()
+    for pid, job_id in (("legacy", "legacy-stuck"), (alice["profile_id"], "alice-stuck")):
+        with profile_scope(pid):
+            initialize(seed_demo=False)
+            with transaction() as con:
+                con.execute(
+                    "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (job_id, "sync", "running", fresh_now, fresh_now, f"lease-{pid}", 1),
+                )
+
+    original_recover = main_module.recover_orphaned_running_jobs
+
+    def flaky_recover() -> int:
+        if current_profile_id() == "legacy":
+            raise RuntimeError("simulated recovery failure")
+        return original_recover()
+
+    monkeypatch.setattr(main_module, "recover_orphaned_running_jobs", flaky_recover)
+
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+
+    with profile_scope("legacy"), connect() as con:
+        legacy_row = con.execute(
+            "SELECT status FROM jobs WHERE id=?", ("legacy-stuck",)
+        ).fetchone()
+    with profile_scope(alice["profile_id"]), connect() as con:
+        alice_row = con.execute(
+            "SELECT status,lease_token FROM jobs WHERE id=?", ("alice-stuck",)
+        ).fetchone()
+
+    assert legacy_row["status"] == "running"
+    assert alice_row["status"] == "queued"
+    assert alice_row["lease_token"] is None
+

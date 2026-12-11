@@ -167,6 +167,7 @@ from .jobs import (
     QUALITY_RETRY_QUARANTINED_BEFORE_KEY,
     enqueue_job,
     fenced_write_transaction,
+    recover_orphaned_running_jobs,
     run_fenced_write_stage,
     verify_active_job_claim,
     worker_loop,
@@ -2268,6 +2269,21 @@ async def _engine_lifespan(app):
                 # A broken profile must not prevent the rest of the installation
                 # from serving. Its worker retries initialization with backoff.
                 LOGGER.exception("Could not initialize profile %s during startup", profile_id)
+    for profile_id in sorted(ready_profiles):
+        try:
+            with profile_scope(profile_id):
+                recovered = recover_orphaned_running_jobs()
+            if recovered:
+                LOGGER.info(
+                    "Recovered %d orphaned running job(s) for profile %s during startup",
+                    recovered,
+                    profile_id,
+                )
+        except Exception:
+            LOGGER.exception(
+                "Could not recover orphaned running jobs for profile %s during startup",
+                profile_id,
+            )
     if not settings.enable_background_loops:
         try:
             yield

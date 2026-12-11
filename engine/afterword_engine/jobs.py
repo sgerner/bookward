@@ -435,6 +435,71 @@ def _reap_abandoned_jobs() -> int:
             recovered += updated
     return recovered
 
+
+def recover_orphaned_running_jobs() -> int:
+    """Recover all running jobs left behind by a previous engine process."""
+
+    with database_lock().shared():
+        epoch = current_restore_epoch()
+        with bind_restore_epoch(epoch):
+            orphaned = rows(
+                "SELECT id,kind,lease_token,attempts FROM jobs "
+                "WHERE status='running' ORDER BY created_at ASC, rowid ASC"
+            )
+            if not orphaned:
+                return 0
+
+            recovered = 0
+            with transaction() as con:
+                for item in orphaned:
+                    if int(item["attempts"] or 0) >= JOB_MAX_ATTEMPTS:
+                        updated = con.execute(
+                            "UPDATE jobs SET status='failed',error=?,finished_at=?,"
+                            "heartbeat_at=NULL,lease_token=NULL "
+                            "WHERE id=? AND status='running' AND lease_token IS ?",
+                            (
+                                "Job interrupted by engine restart after maximum attempts",
+                                now(),
+                                item["id"],
+                                item["lease_token"],
+                            ),
+                        ).rowcount
+                        if (
+                            updated
+                            and str(item["kind"] or "") == "candidate_quality_recovery"
+                        ):
+                            upsert_settings(
+                                {QUALITY_RECOVERY_MANUAL_KEY: ""}, connection=con
+                            )
+                    else:
+                        skip_payload = _coalesced_skip_payload_if_queued(
+                            con,
+                            job_id=str(item["id"]),
+                            kind=str(item["kind"] or ""),
+                        )
+                        if skip_payload is not None:
+                            updated = con.execute(
+                                "UPDATE jobs SET status='complete',progress=1,result=?,error=NULL,"
+                                "finished_at=?,heartbeat_at=NULL,lease_token=NULL "
+                                "WHERE id=? AND status='running' AND lease_token IS ?",
+                                (
+                                    skip_payload,
+                                    now(),
+                                    item["id"],
+                                    item["lease_token"],
+                                ),
+                            ).rowcount
+                        else:
+                            updated = con.execute(
+                                "UPDATE jobs SET status='queued',started_at=NULL,"
+                                "heartbeat_at=NULL,lease_token=NULL "
+                                "WHERE id=? AND status='running' AND lease_token IS ?",
+                                (item["id"], item["lease_token"]),
+                            ).rowcount
+                    recovered += updated
+            return recovered
+
+
 def enqueue_job(kind: str, dedupe: bool = False, *, connection=None):
     def _apply(con):
         if dedupe:
