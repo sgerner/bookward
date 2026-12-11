@@ -208,12 +208,23 @@ def validate_digest_config(config: dict, *, previous: dict | None = None) -> Non
         or any(c in app_url for c in "\r\n")
     ):
         raise ValueError("Digest app URL must use HTTP or HTTPS")
+    prev_webhook = (
+        str(previous.get("discord_webhook_url") or "").strip()
+        if previous is not None
+        else None
+    )
+    prev_smtp_host = (
+        str(previous.get("smtp_host") or "").strip()
+        if previous is not None
+        else None
+    )
     webhook = str(config.get("discord_webhook_url") or "").strip()
     if "discord" in channels_to_validate:
         validate_digest_channel_credentials(config, "discord")
-    elif webhook:
-        # Validate any non-empty webhook regardless of enabled or previous state
-        # so manual test/run actions cannot reach an unverified host.
+    elif webhook and (previous is None or webhook != prev_webhook):
+        # Validate newly provided or edited webhooks so operators cannot save
+        # an unverified host, while allowing unchanged saved credentials when
+        # disabling the schedule or channel during DNS/allowlist failures.
         validate_discord_webhook_url(webhook)
     if config.get("smtp_security") not in SMTP_SECURITY:
         raise ValueError("SMTP security must be none, starttls, or ssl")
@@ -225,7 +236,7 @@ def validate_digest_config(config: dict, *, previous: dict | None = None) -> Non
             if raw_email and not _valid_email(raw_email):
                 raise ValueError(f"Valid {label.replace('_', ' ')} is required when email is enabled")
         raw_smtp_host = str(config.get("smtp_host") or "").strip()
-        if raw_smtp_host:
+        if raw_smtp_host and (previous is None or raw_smtp_host != prev_smtp_host):
             validate_smtp_host(raw_smtp_host)
     raw_webhook_format = str(config.get("webhook_format") or "json").strip().lower()
     if raw_webhook_format not in WEBHOOK_FORMATS:
