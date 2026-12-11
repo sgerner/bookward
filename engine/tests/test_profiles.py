@@ -7463,4 +7463,3 @@ def test_restrict_auth_files_skips_vanishing_sidecar_but_raises_on_vanishing_pri
             profiles._restrict_auth_files(auth_db)
     finally:
         file_permissions.clear_chmod_warning_cache()
-

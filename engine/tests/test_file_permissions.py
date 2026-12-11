@@ -434,4 +434,3 @@ def test_fchmod_private_fd_require_private_mode_allows_private_and_rejects_broad
                 unsafe_mode_error_message="Temp file permissions must not grant group or other access",
             )
     assert len(caplog.records) == 1
-

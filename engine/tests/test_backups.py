@@ -6222,4 +6222,3 @@ def test_clear_interrupted_restore_journal_tolerates_chmod_and_retains_journal_o
         assert key_path.read_bytes() == original_key
     finally:
         file_permissions.clear_chmod_warning_cache()
-

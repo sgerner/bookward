@@ -516,4 +516,3 @@ def test_prune_auth_registry_tolerates_host_mount_chmod_errors(
             auth_retention.prune_auth_registry(now=now_dt)
     finally:
         file_permissions.clear_chmod_warning_cache()
-

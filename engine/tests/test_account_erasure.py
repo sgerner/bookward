@@ -3405,4 +3405,3 @@ def test_delete_account_tolerates_host_mount_chmod_errors(
         assert profiles.authenticate_api_token(token) is None
     finally:
         file_permissions.clear_chmod_warning_cache()
-
