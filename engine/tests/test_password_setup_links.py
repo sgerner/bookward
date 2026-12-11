@@ -293,7 +293,7 @@ def test_expired_token_and_concurrent_single_use_redemption(tmp_path, monkeypatc
     assert exc_info.value.code == "expired"
 
     # Issue a fresh link and race two concurrent redemptions.
-    fresh = profiles.issue_password_setup_link(invited["id"], purpose="reset")
+    fresh = profiles.issue_password_setup_link(invited["id"], purpose="invite")
     fresh_token = fresh["token"]
     barrier = threading.Barrier(2)
     results: list[tuple[str, str]] = []
@@ -381,3 +381,22 @@ def test_uvicorn_access_log_redacts_setup_link_tokens(caplog):
     assert "secret-token_123" not in "\n".join(messages)
     assert "/auth/setup-link/[redacted]?next=%2F" in messages[0]
     assert "/api/health" in messages[1]
+
+
+def test_setup_link_issuance_rejects_stale_password_state(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    invited = profiles.create_account("pending", password=None, role="user")
+    account_id = invited["id"]
+    with pytest.raises(ValueError, match="Account password state changed"):
+        profiles.issue_password_setup_link(account_id, purpose="reset")
+
+    profiles.redeem_password_setup_token(
+        invited["setup_link"]["token"], f"ValidPass-{uuid.uuid4().hex}"
+    )
+    reset = profiles.issue_password_setup_link(account_id, purpose="reset")
+    with pytest.raises(ValueError, match="Account password state changed"):
+        profiles.issue_password_setup_link(account_id, purpose="invite")
+
+    profiles.redeem_password_setup_token(
+        reset["token"], f"ValidPass-{uuid.uuid4().hex}"
+    )

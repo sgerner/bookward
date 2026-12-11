@@ -2323,9 +2323,9 @@ def _classify_setup_token_row(row, now_dt: datetime) -> tuple[Literal["invalid",
 def issue_password_setup_link(
     account_id: str,
     *,
-    purpose: Literal["invite", "reset"] | None = None,
+    purpose: Literal["invite", "reset"],
 ) -> dict:
-    if purpose is not None and purpose not in {"invite", "reset"}:
+    if purpose not in {"invite", "reset"}:
         raise ValueError("Invalid setup link purpose.")
     now_dt = utc_now()
     now_iso = iso(now_dt)
@@ -2346,17 +2346,15 @@ def issue_password_setup_link(
                 raise ValueError(
                     "SSO-only accounts must choose a local username before a password link can be created."
                 )
-            effective_purpose: Literal["invite", "reset"] = (
-                purpose
-                if purpose is not None
-                else ("reset" if current["password_hash"] is not None else "invite")
-            )
+            expected_purpose = "reset" if current["password_hash"] is not None else "invite"
+            if purpose != expected_purpose:
+                raise ValueError("Account password state changed. Request a new setup link.")
             con.execute(
                 "UPDATE password_setup_tokens SET revoked_at=? "
                 "WHERE account_id=? AND used_at IS NULL AND revoked_at IS NULL",
                 (now_iso, account_id),
             )
-            if effective_purpose == "reset":
+            if purpose == "reset":
                 con.execute(
                     "UPDATE accounts SET auth_version=auth_version+1,updated_at=CURRENT_TIMESTAMP "
                     "WHERE id=? AND status='active'",
@@ -2370,7 +2368,7 @@ def issue_password_setup_link(
             con.execute(
                 "INSERT INTO password_setup_tokens(token_hash,account_id,purpose,expires_at,created_at) "
                 "VALUES(?,?,?,?,?)",
-                (token_hash, account_id, effective_purpose, expires_at, now_iso),
+                (token_hash, account_id, purpose, expires_at, now_iso),
             )
             con.commit()
         except Exception:
@@ -2381,13 +2379,13 @@ def issue_password_setup_link(
     LOGGER.info(
         "audit action=issue_setup_link account_id=%s purpose=%s",
         _sanitize_log_field(account_id),
-        _sanitize_log_field(effective_purpose),
+        _sanitize_log_field(purpose),
     )
     return {
         "account_id": str(current["id"]),
         "username": str(current["username"]),
         "display_name": str(current["display_name"]),
-        "purpose": effective_purpose,
+        "purpose": purpose,
         "token": raw_token,
         "expires_at": expires_at,
     }

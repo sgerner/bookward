@@ -5534,6 +5534,7 @@ def demote_orphaned_recommended_candidates(
     candidate_ids=None,
     *,
     source_id: int | None = None,
+    reconcile_hidden: bool = True,
 ) -> int:
     """Reset recommended rows that lack any remaining enabled owner and reconcile hidden editions."""
 
@@ -5562,7 +5563,8 @@ def demote_orphaned_recommended_candidates(
                 f"WHERE id IN ({marks}) AND status='recommended' AND {no_enabled_owner}",
                 batch,
             ).rowcount
-        reconcile_hidden_candidates(con)
+        if reconcile_hidden:
+            reconcile_hidden_candidates(con)
         return max(0, demoted)
     demoted = max(
         0,
@@ -5575,7 +5577,8 @@ def demote_orphaned_recommended_candidates(
             (int(source_id), int(source_id)),
         ).rowcount,
     )
-    reconcile_hidden_candidates(con)
+    if reconcile_hidden:
+        reconcile_hidden_candidates(con)
     return demoted
 
 

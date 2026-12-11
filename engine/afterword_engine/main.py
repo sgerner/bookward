@@ -3210,6 +3210,7 @@ async def admin_issue_setup_link(
         return await asyncio.to_thread(
             identity_store.issue_password_setup_link,
             account_id,
+            purpose="reset" if target_has_password else "invite",
         )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -13001,8 +13002,9 @@ def bulk_toggle_sources(payload: SourceBulkToggleIn):
                 for sid in changed_ids:
                     recompute_candidate_sources(con, source_id=sid)
                     demoted_candidates += demote_orphaned_recommended_candidates(
-                        con, source_id=sid
+                        con, source_id=sid, reconcile_hidden=False
                     )
+                reconcile_hidden_candidates(con)
             else:
                 for source in changed_sources:
                     sid = int(source["id"])
