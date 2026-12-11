@@ -7,8 +7,10 @@
 
 	let { children, data }: LayoutProps = $props();
 	let profileChannel: BroadcastChannel | null = null;
+	let lastProfileId: string | null = null;
 	function storedProfile() { try { return localStorage.getItem('bookward-active-profile'); } catch { return null; } }
 	function saveProfile(value: string) { try { localStorage.setItem('bookward-active-profile', value); } catch { /* Profile checks still run through the server session. */ } }
+	function clearProfile() { try { localStorage.removeItem('bookward-active-profile'); } catch { /* Profile checks still run through the server session. */ } }
 
 	onMount(() => {
 		const cleanupAppearance = initAppearance();
@@ -16,8 +18,18 @@
 		profileChannel = channel;
 		const profileId = () => data.user?.profile_id ?? null;
 		const onProfile = (event: MessageEvent<{ type?: string; profile_id?: string }>) => {
-			if (event.data?.type === 'logout') window.setTimeout(() => window.location.replace('/login'), 800);
-			else if (event.data?.type === 'profile' && event.data.profile_id !== profileId()) window.location.replace('/');
+			const current = profileId();
+			if (event.data?.type === 'logout') {
+				if (current) window.setTimeout(() => window.location.replace('/login'), 800);
+			} else if (
+				event.data?.type === 'profile' &&
+				typeof event.data.profile_id === 'string' &&
+				event.data.profile_id.length > 0 &&
+				event.data.profile_id !== current
+			) {
+				if (current) window.location.replace('/');
+				else window.location.reload();
+			}
 		};
 		channel?.addEventListener('message', onProfile);
 		const addProfileToForm = (event: Event) => {
@@ -28,7 +40,8 @@
 			event.target.append(field);
 		};
 		const broadcastLogout = () => {
-			try { localStorage.removeItem('bookward-active-profile'); } catch { /* Profile checks still run through the server session. */ }
+			lastProfileId = null;
+			clearProfile();
 			channel?.postMessage({ type: 'logout' });
 		};
 		document.addEventListener('submit', addProfileToForm, true);
@@ -42,16 +55,25 @@
 			cleanupAppearance();
 			channel?.removeEventListener('message', onProfile);
 			channel?.close();
+			if (profileChannel === channel) profileChannel = null;
 			document.removeEventListener('submit', addProfileToForm, true);
 			window.removeEventListener('bookward:logout', broadcastLogout);
 		};
 	});
 	$effect(() => {
-		const current = data.user?.profile_id;
-		if (!current || typeof localStorage === 'undefined') return;
-		const stored = storedProfile();
-		if (stored && stored !== current) window.location.replace('/');
-		saveProfile(current);
+		const current = data.user?.profile_id ?? null;
+		if (!current) {
+			lastProfileId = null;
+			if (typeof localStorage !== 'undefined') clearProfile();
+			return;
+		}
+		const stored = typeof localStorage !== 'undefined' ? storedProfile() : null;
+		if (lastProfileId !== null && (lastProfileId !== current || (stored !== null && stored !== lastProfileId))) {
+			window.location.replace('/');
+			return;
+		}
+		lastProfileId = current;
+		if (typeof localStorage !== 'undefined') saveProfile(current);
 		profileChannel?.postMessage({ type: 'profile', profile_id: current });
 	});
 </script>
