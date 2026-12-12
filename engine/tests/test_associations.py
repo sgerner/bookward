@@ -637,3 +637,332 @@ def test_lifespan_startup_preserves_running_associations(tmp_path: Path, monkeyp
             assert reconciled["status"] == "running"
             assert not reconciled["error"]
             assert reconciled["finished_at"] is None
+
+
+def test_worker_cancellation_reconciles_association_run(database, monkeypatch):
+    from afterword_engine import jobs as jobs_module, profiles
+
+    profiles.initialize_auth()
+    monkeypatch.setattr(jobs_module, "JOB_STOP_GRACE_SECONDS", 0.0)
+    monkeypatch.setattr(jobs_module, "JOB_REAPER_SECONDS", 3600)
+
+    started = asyncio.Event()
+
+    class HangingOpenLibraryProvider:
+        provider = "openlibrary_lists"
+
+        async def collect(self, _reads):
+            started.set()
+            await asyncio.Future()
+
+    job_id = jobs_module.enqueue_job("association:openlibrary")
+
+    async def _run():
+        stop = asyncio.Event()
+
+        async def handler(kind: str):
+            assert kind == "association:openlibrary"
+            return await run_association_provider(HangingOpenLibraryProvider(), [])
+
+        worker = asyncio.create_task(
+            jobs_module.worker_loop(handler, stop, max_concurrency=1)
+        )
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5.0)
+            stop.set()
+            await asyncio.wait_for(worker, timeout=5.0)
+        finally:
+            if not worker.done():
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(_run())
+
+    job = row("SELECT status,attempts FROM jobs WHERE id=?", (job_id,))
+    assert job == {"status": "queued", "attempts": 0}
+    reconciled = row(
+        "SELECT status,error,finished_at FROM association_runs WHERE provider='openlibrary_lists'"
+    )
+    assert reconciled is not None
+    assert reconciled["status"] == "failed"
+    assert reconciled["error"] == "Interrupted before completion"
+    assert reconciled["finished_at"] is not None
+
+
+def test_aborted_and_failed_job_cleanup_reconciles_association_runs(database):
+    from afterword_engine import jobs as jobs_module
+    from afterword_engine.database import RestoreEpochError, current_restore_epoch
+
+    epoch = current_restore_epoch()
+    now_iso = jobs_module.now()
+
+    with transaction() as con:
+        # 1. _requeue_aborted_job: reconciles openlibrary_lists and preserves non-empty error
+        con.execute(
+            "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts) "
+            "VALUES('job-ol','association:openlibrary','running',?,?, 'lease-ol', 1)",
+            (now_iso, now_iso),
+        )
+        con.execute(
+            "INSERT INTO association_runs(id,provider,status,seed_count) "
+            "VALUES('run-ol-blank','openlibrary_lists','running',1)"
+        )
+        con.execute(
+            "INSERT INTO association_runs(id,provider,status,seed_count,error) "
+            "VALUES('run-ol-existing','openlibrary_lists','running',1,'Existing provider error')"
+        )
+        # 2. _expire_aborted_job (max attempts): reconciles librarything_multirecommendations
+        con.execute(
+            "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts) "
+            "VALUES('job-lt','association:librarything','running',?,?, 'lease-lt', ?)",
+            (now_iso, now_iso, jobs_module.JOB_MAX_ATTEMPTS),
+        )
+        con.execute(
+            "INSERT INTO association_runs(id,provider,status,seed_count) "
+            "VALUES('run-lt','librarything_multirecommendations','running',1)"
+        )
+        # 3. _fail_claimed_job: reconciles google_books_associated with job failure error
+        con.execute(
+            "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts) "
+            "VALUES('job-gb','association:google_books','running',?,?, 'lease-gb', 1)",
+            (now_iso, now_iso),
+        )
+        con.execute(
+            "INSERT INTO association_runs(id,provider,status,seed_count) "
+            "VALUES('run-gb','google_books_associated','running',1)"
+        )
+
+    # Restore-epoch fence rejects stale epoch without modifying association_runs.
+    with pytest.raises(RestoreEpochError):
+        jobs_module._requeue_aborted_job("legacy", "job-ol", "lease-ol", epoch + 1)
+    assert (
+        row("SELECT status FROM association_runs WHERE id='run-ol-blank'")["status"]
+        == "running"
+    )
+
+    assert jobs_module._requeue_aborted_job("legacy", "job-ol", "lease-ol", epoch) is True
+    assert jobs_module._expire_aborted_job("legacy", "job-lt", "lease-lt", epoch) is True
+    assert (
+        jobs_module._fail_claimed_job(
+            "legacy", "job-gb", "lease-gb", epoch, "Provider request failed"
+        )
+        is True
+    )
+
+    ol_blank = row(
+        "SELECT status,error,finished_at FROM association_runs WHERE id='run-ol-blank'"
+    )
+    assert ol_blank["status"] == "failed"
+    assert ol_blank["error"] == "Interrupted before completion"
+    assert ol_blank["finished_at"] is not None
+
+    ol_existing = row(
+        "SELECT status,error,finished_at FROM association_runs WHERE id='run-ol-existing'"
+    )
+    assert ol_existing["status"] == "failed"
+    assert ol_existing["error"] == "Existing provider error"
+    assert ol_existing["finished_at"] is not None
+
+    lt_run = row(
+        "SELECT status,error,finished_at FROM association_runs WHERE id='run-lt'"
+    )
+    assert lt_run["status"] == "failed"
+    assert lt_run["error"] == "Job lease expired after maximum attempts"
+    assert lt_run["finished_at"] is not None
+
+    gb_run = row(
+        "SELECT status,error,finished_at FROM association_runs WHERE id='run-gb'"
+    )
+    assert gb_run["status"] == "failed"
+    assert gb_run["error"] == "Provider request failed"
+    assert gb_run["finished_at"] is not None
+
+
+def test_reap_abandoned_jobs_reconciles_expired_and_stale_association_runs(database):
+    from datetime import UTC, datetime, timedelta
+
+    from afterword_engine import jobs as jobs_module
+
+    stale_ts = (
+        datetime.now(UTC) - timedelta(seconds=jobs_module.JOB_LEASE_SECONDS + 60)
+    ).isoformat()
+    fresh_ts = datetime.now(UTC).isoformat()
+
+    with transaction() as con:
+        # Expired openlibrary job with a fresh association_runs row -> reconciled on reap
+        con.execute(
+            "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts) "
+            "VALUES('job-ol-expired','association:openlibrary','running',?,?, 'lease-1', 1)",
+            (stale_ts, stale_ts),
+        )
+        con.execute(
+            "INSERT INTO association_runs(id,provider,status,seed_count) "
+            "VALUES('run-ol-expired','openlibrary_lists','running',2)"
+        )
+        # Active google_books job renewing heartbeats past JOB_LEASE_SECONDS -> untouched
+        con.execute(
+            "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts) "
+            "VALUES('job-gb-active','association:google_books','running',?,?, 'lease-2', 1)",
+            (stale_ts, fresh_ts),
+        )
+        con.execute(
+            "INSERT INTO association_runs(id,provider,status,seed_count,started_at) "
+            "VALUES('run-gb-active','google_books_associated','running',2,?)",
+            (stale_ts,),
+        )
+        # Pre-existing stale orphan with no jobs row -> reconciled via stale_before
+        con.execute(
+            "INSERT INTO association_runs(id,provider,status,seed_count,started_at) "
+            "VALUES('run-lt-stale','librarything_multirecommendations','running',2,?)",
+            (stale_ts,),
+        )
+        # Fresh running row without a jobs row -> untouched until JOB_LEASE_SECONDS elapses
+        con.execute(
+            "INSERT INTO association_runs(id,provider,status,seed_count,started_at) "
+            "VALUES('run-lt-fresh','librarything_multirecommendations','running',2,?)",
+            (fresh_ts,),
+        )
+
+    assert jobs_module._reap_abandoned_jobs() == 1
+
+    ol_run = row(
+        "SELECT status,error,finished_at FROM association_runs WHERE id='run-ol-expired'"
+    )
+    assert ol_run["status"] == "failed"
+    assert ol_run["error"] == "Interrupted before completion"
+    assert ol_run["finished_at"] is not None
+
+    gb_run = row(
+        "SELECT status,error,finished_at FROM association_runs WHERE id='run-gb-active'"
+    )
+    assert gb_run["status"] == "running"
+    assert not gb_run["error"]
+    assert gb_run["finished_at"] is None
+
+    lt_stale = row(
+        "SELECT status,error,finished_at FROM association_runs WHERE id='run-lt-stale'"
+    )
+    assert lt_stale["status"] == "failed"
+    assert lt_stale["error"] == "Interrupted before completion"
+    assert lt_stale["finished_at"] is not None
+
+    lt_fresh = row(
+        "SELECT status,error,finished_at FROM association_runs WHERE id='run-lt-fresh'"
+    )
+    assert lt_fresh["status"] == "running"
+    assert not lt_fresh["error"]
+    assert lt_fresh["finished_at"] is None
+
+
+def test_lifespan_startup_reconciles_expired_and_stale_association_runs(
+    tmp_path: Path, monkeypatch
+):
+    from datetime import UTC, datetime, timedelta
+
+    from fastapi.testclient import TestClient
+
+    from afterword_engine import jobs as jobs_module, profiles
+    from afterword_engine.main import app
+    from afterword_engine.tenancy import profile_scope
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    profiles.initialize_auth()
+    profiles.create_first_admin("owner", "owner-password-with-enough-length")
+    alice = profiles.create_account("alice", "alice-password-with-enough-length")
+
+    stale_ts = (
+        datetime.now(UTC) - timedelta(seconds=jobs_module.JOB_LEASE_SECONDS + 60)
+    ).isoformat()
+
+    for pid in ("legacy", alice["profile_id"]):
+        with profile_scope(pid):
+            initialize(seed_demo=False)
+            with transaction() as con:
+                con.execute(
+                    "INSERT INTO jobs(id,kind,status,started_at,heartbeat_at,lease_token,attempts) "
+                    "VALUES(?,'association:openlibrary','running',?,?, 'lease-crash', 1)",
+                    (f"{pid}-crash-job", stale_ts, stale_ts),
+                )
+                con.execute(
+                    "INSERT INTO association_runs(id,provider,status,seed_count) "
+                    "VALUES(?,'openlibrary_lists','running',2)",
+                    (f"{pid}-crash-run",),
+                )
+                con.execute(
+                    "INSERT INTO association_runs(id,provider,status,seed_count,started_at) "
+                    "VALUES(?,'librarything_multirecommendations','running',2,?)",
+                    (f"{pid}-stale-run", stale_ts),
+                )
+                con.execute(
+                    "INSERT INTO association_runs(id,provider,status,seed_count) "
+                    "VALUES(?,'google_books_associated','running',2)",
+                    (f"{pid}-fresh-run",),
+                )
+
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+
+    for pid in ("legacy", alice["profile_id"]):
+        with profile_scope(pid):
+            crash_job = row("SELECT status FROM jobs WHERE id=?", (f"{pid}-crash-job",))
+            assert crash_job == {"status": "queued"}
+
+            crash_run = row(
+                "SELECT status,error,finished_at FROM association_runs WHERE id=?",
+                (f"{pid}-crash-run",),
+            )
+            assert crash_run["status"] == "failed"
+            assert crash_run["error"] == "Interrupted before completion"
+            assert crash_run["finished_at"] is not None
+
+            stale_run = row(
+                "SELECT status,error,finished_at FROM association_runs WHERE id=?",
+                (f"{pid}-stale-run",),
+            )
+            assert stale_run["status"] == "failed"
+            assert stale_run["error"] == "Interrupted before completion"
+            assert stale_run["finished_at"] is not None
+
+            fresh_run = row(
+                "SELECT status,error,finished_at FROM association_runs WHERE id=?",
+                (f"{pid}-fresh-run",),
+            )
+            assert fresh_run["status"] == "running"
+            assert not fresh_run["error"]
+            assert fresh_run["finished_at"] is None
+
+
+def test_reconciled_interrupted_association_run_qualifies_for_retention_pruning(database):
+    from datetime import UTC, datetime, timedelta
+
+    from afterword_engine import jobs as jobs_module
+    from afterword_engine.maintenance import (
+        ASSOCIATION_RUNS_RETENTION_DAYS,
+        prune_operational_tables,
+    )
+
+    stale_ts = (
+        datetime.now(UTC) - timedelta(seconds=jobs_module.JOB_LEASE_SECONDS + 60)
+    ).isoformat()
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO association_runs(id,provider,status,seed_count,started_at) "
+            "VALUES('run-prune-me','openlibrary_lists','running',1,?)",
+            (stale_ts,),
+        )
+
+    assert jobs_module._reap_abandoned_jobs() == 0
+    reconciled = row(
+        "SELECT status,finished_at FROM association_runs WHERE id='run-prune-me'"
+    )
+    assert reconciled is not None
+    assert reconciled["status"] == "failed"
+    assert reconciled["finished_at"] is not None
+
+    with transaction() as con:
+        stats = prune_operational_tables(
+            con,
+            now=datetime.now(UTC) + timedelta(days=ASSOCIATION_RUNS_RETENTION_DAYS + 1),
+        )
+    assert stats["pruned_association_runs"] == 1
+    assert row("SELECT id FROM association_runs WHERE id='run-prune-me'") is None
