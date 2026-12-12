@@ -65,6 +65,8 @@ describe("URL view state helpers", () => {
       decisionFilter: "all",
       digestMode: false,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
 
     expect(
@@ -76,6 +78,8 @@ describe("URL view state helpers", () => {
       decisionFilter: "read",
       digestMode: false,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
 
     expect(
@@ -87,6 +91,8 @@ describe("URL view state helpers", () => {
       decisionFilter: "maybe_later",
       digestMode: false,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
 
     expect(
@@ -98,6 +104,8 @@ describe("URL view state helpers", () => {
       decisionFilter: "all",
       digestMode: true,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
   });
 
@@ -110,12 +118,16 @@ describe("URL view state helpers", () => {
       decisionFilter: "all",
       digestMode: false,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
     expect(readUrlViewState(staleUrl, true)).toEqual({
       view: "discover",
       decisionFilter: "all",
       digestMode: true,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
   });
 
@@ -156,6 +168,8 @@ describe("URL view state helpers", () => {
       decisionFilter: "all",
       digestMode: true,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
 
     const emptyPeriodUrl = new URL(
@@ -166,6 +180,8 @@ describe("URL view state helpers", () => {
       decisionFilter: "all",
       digestMode: false,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
   });
 
@@ -321,6 +337,8 @@ describe("URL view state helpers", () => {
         decisionFilter: expected.filter,
         digestMode: false,
         discoverSourceId: null,
+        similarToRead: null,
+        similarToCandidate: null,
       });
     }
     expect(pushCount).toBe(8);
@@ -339,6 +357,8 @@ describe("URL view state helpers", () => {
         decisionFilter: expected.filter,
         digestMode: false,
         discoverSourceId: null,
+        similarToRead: null,
+        similarToCandidate: null,
       });
     }
     expect(popCount).toBe(16);
@@ -378,6 +398,8 @@ describe("URL view state helpers", () => {
       decisionFilter: "all",
       digestMode: true,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
 
     controller.go("saved");
@@ -391,6 +413,8 @@ describe("URL view state helpers", () => {
       decisionFilter: "all",
       digestMode: true,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
     // Browser refresh on Shortlist preserves active digest review state.
     expect(readUrlViewState(historyStack[historyIndex], true)).toEqual({
@@ -398,6 +422,8 @@ describe("URL view state helpers", () => {
       decisionFilter: "all",
       digestMode: true,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
 
     controller.go("decisions");
@@ -410,6 +436,8 @@ describe("URL view state helpers", () => {
       decisionFilter: "maybe_later",
       digestMode: true,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
 
     controller.go("settings");
@@ -434,6 +462,8 @@ describe("URL view state helpers", () => {
       decisionFilter: "all",
       digestMode: false,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
 
     // Browser Back restores digestMode from ?view=discover&digest=1&digest_period=2026-W40.
@@ -444,6 +474,8 @@ describe("URL view state helpers", () => {
       decisionFilter: "all",
       digestMode: true,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
   });
 
@@ -898,6 +930,8 @@ describe("batched reading-history score buffering and sorting", () => {
       decisionFilter: "all",
       digestMode: false,
       discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
     });
     expect(currentUrl.pathname + currentUrl.search).toBe("/");
     expect(resetCalls).toBe(1);
@@ -922,6 +956,8 @@ describe("batched reading-history score buffering and sorting", () => {
       decisionFilter: "all",
       digestMode: false,
       discoverSourceId: 14,
+      similarToRead: null,
+      similarToCandidate: null,
     });
 
     // Non-positive, non-numeric, or non-discover source params are ignored.
@@ -985,6 +1021,8 @@ describe("batched reading-history score buffering and sorting", () => {
       decisionFilter: "all",
       digestMode: false,
       discoverSourceId: 14,
+      similarToRead: null,
+      similarToCandidate: null,
     });
 
     controller.selectDiscoverSource(null);
@@ -1027,6 +1065,8 @@ describe("batched reading-history score buffering and sorting", () => {
       decisionFilter: "all",
       digestMode: false,
       discoverSourceId: 14,
+      similarToRead: null,
+      similarToCandidate: null,
     });
 
     // Changing Source while already on Discover preserves active search and genre filters.
@@ -1037,6 +1077,161 @@ describe("batched reading-history score buffering and sorting", () => {
     expect(discoverSearch).toBe("cosmos");
     expect(discoverGenre).toBe("Science Fiction");
     expect(state.discoverSourceId).toBe(22);
+  });
+
+  it("parses, serializes, and navigates Discover similar-books deep links and isolates Digest mode", async () => {
+    expect(
+      readUrlViewState(new URL("http://bookward.test/?similar_to_read=42")),
+    ).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: 42,
+      similarToCandidate: null,
+    });
+
+    expect(
+      readUrlViewState(
+        new URL("http://bookward.test/?similar_to_candidate=99"),
+      ),
+    ).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: 99,
+    });
+
+    // Invalid, non-discover, digest-mode, or conflicting dual params are ignored.
+    for (const raw of [
+      "http://bookward.test/?similar_to_read=0",
+      "http://bookward.test/?similar_to_candidate=-5",
+      "http://bookward.test/?view=saved&similar_to_read=42",
+      "http://bookward.test/?view=discover&digest=1&similar_to_read=42",
+      "http://bookward.test/?similar_to_read=42&similar_to_candidate=99",
+    ]) {
+      const parsed = readUrlViewState(new URL(raw));
+      expect(parsed.similarToRead).toBeNull();
+      expect(parsed.similarToCandidate).toBeNull();
+    }
+
+    const readSimilarUrl = buildViewUrl(
+      new URL("http://bookward.test/?view=decisions&filter=read"),
+      {
+        view: "discover",
+        similarToRead: 42,
+      },
+    );
+    expect(readSimilarUrl.pathname + readSimilarUrl.search).toBe(
+      "/?similar_to_read=42",
+    );
+
+    const candSimilarUrl = buildViewUrl(readSimilarUrl, {
+      view: "discover",
+      similarToCandidate: 99,
+    });
+    expect(candSimilarUrl.pathname + candSimilarUrl.search).toBe(
+      "/?similar_to_candidate=99",
+    );
+
+    // Entering Digest mode strips similarity params.
+    const digestFromSimilar = buildViewUrl(candSimilarUrl, {
+      view: "discover",
+      digestMode: true,
+    });
+    expect(digestFromSimilar.pathname + digestFromSimilar.search).toBe(
+      "/?view=discover&digest=1",
+    );
+
+    const paramsRead = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 8,
+      offset: 0,
+      similarToRead: 42,
+    });
+    expect(paramsRead.get("similar_to_read")).toBe("42");
+    expect(paramsRead.get("similar_to_candidate")).toBeNull();
+
+    const paramsCand = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 8,
+      offset: 0,
+      similarToCandidate: 99,
+    });
+    expect(paramsCand.get("similar_to_candidate")).toBe("99");
+    expect(paramsCand.get("similar_to_read")).toBeNull();
+
+    // selectDiscoverSimilar navigates from History to Discover, clears stale filters, and switches anchors.
+    let currentUrl = new URL("http://bookward.test/?view=decisions&filter=read");
+    let state: UrlViewState = readUrlViewState(currentUrl);
+    let resetCalls = 0;
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => currentUrl,
+      pushUrl: (nextUrl) => {
+        currentUrl = nextUrl;
+      },
+      onResetDiscoverFilters: () => {
+        resetCalls += 1;
+      },
+    });
+
+    controller.selectDiscoverSimilar({ entityType: "read", entityId: 42 });
+    expect(resetCalls).toBe(1);
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?similar_to_read=42",
+    );
+    expect(state.view).toBe("discover");
+    expect(state.similarToRead).toBe(42);
+    expect(state.similarToCandidate).toBeNull();
+
+    controller.selectDiscoverSimilar({ entityType: "candidate", entityId: 99 });
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?similar_to_candidate=99",
+    );
+    expect(state.similarToRead).toBeNull();
+    expect(state.similarToCandidate).toBe(99);
+
+    controller.selectDiscoverSimilar(null);
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.similarToRead).toBeNull();
+    expect(state.similarToCandidate).toBeNull();
+
+    // fetchRecommendationsPage preserves similar_anchor metadata from JSON response.
+    const mockFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          items: [book(7)],
+          has_more: false,
+          similar_anchor: {
+            entity_type: "read",
+            entity_id: 42,
+            title: "Piranesi",
+            author: "Susanna Clarke",
+            cache_status: "cached",
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const page = await fetchRecommendationsPage<TestBook>({
+      query: { status: "recommended", limit: 8, offset: 0, similarToRead: 42 },
+      fetchFn: mockFetch as unknown as typeof fetch,
+    });
+    expect(page.items).toHaveLength(1);
+    expect(page.similarAnchor).toEqual({
+      entity_type: "read",
+      entity_id: 42,
+      title: "Piranesi",
+      author: "Susanna Clarke",
+      cache_status: "cached",
+    });
   });
 });
 

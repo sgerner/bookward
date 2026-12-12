@@ -56,6 +56,7 @@ import {
 import {
   toPageBook,
   toRecommendationsPage,
+  type SimilarAnchor,
   type UpstreamRecommendationsPage,
 } from "#lib/server/recommendations.js";
 import { hasCachedFormData, requestFormData } from "#lib/server/request-context.js";
@@ -403,15 +404,51 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     !isDigestThresholdPreview
       ? readDiscoverSourceId(url.searchParams.get("source"))
       : null;
+  const requestedSimilarToRead =
+    activeView === "discover" &&
+    !hasDigestReviewOnDiscover &&
+    !isDigestThresholdPreview
+      ? readDiscoverSourceId(url.searchParams.get("similar_to_read"))
+      : null;
+  const requestedSimilarToCandidate =
+    activeView === "discover" &&
+    !hasDigestReviewOnDiscover &&
+    !isDigestThresholdPreview &&
+    requestedSimilarToRead === null
+      ? readDiscoverSourceId(url.searchParams.get("similar_to_candidate"))
+      : null;
+  const hasRequestedSimilarFilter =
+    requestedSimilarToRead !== null || requestedSimilarToCandidate !== null;
   const discoverSourceSliceRequest =
-    requestedDiscoverSourceId !== null
+    requestedDiscoverSourceId !== null && !hasRequestedSimilarFilter
       ? engineWithHeaders<UpstreamRecommendationsPage>(
           `/api/recommendations?status=recommended&source_id=${requestedDiscoverSourceId}&limit=24&offset=0`,
         ).catch(() => null)
       : Promise.resolve(null);
+  const discoverSimilarSliceRequest = hasRequestedSimilarFilter
+    ? (() => {
+        const params = new URLSearchParams({
+          status: "recommended",
+          limit: "24",
+          offset: "0",
+        });
+        if (requestedDiscoverSourceId !== null) {
+          params.set("source_id", String(requestedDiscoverSourceId));
+        }
+        if (requestedSimilarToRead !== null) {
+          params.set("similar_to_read", String(requestedSimilarToRead));
+        } else if (requestedSimilarToCandidate !== null) {
+          params.set("similar_to_candidate", String(requestedSimilarToCandidate));
+        }
+        return engineWithHeaders<UpstreamRecommendationsPage>(
+          `/api/recommendations?${params.toString()}`,
+        ).catch(() => null);
+      })()
+    : Promise.resolve(null);
   const shouldTrackDiscoverRun =
     activeView === "discover" &&
     requestedDiscoverSourceId === null &&
+    !hasRequestedSimilarFilter &&
     !hasDigestReviewOnDiscover &&
     !isDigestThresholdPreview &&
     !isDataRequest &&
@@ -512,6 +549,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         decision_slice: null,
         discover_source_slice: null,
         discover_source_notice: null,
+        discover_similar_slice: null,
         history: [],
         readCount: 0,
         shortlistCount: 0,
@@ -573,6 +611,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     rawDigestPreview,
     rawDecisionSlice,
     rawDiscoverSourceSlice,
+    rawDiscoverSimilarSlice,
   ] = await Promise.all([
     backupStatusRequest,
     catalogQualityRequest,
@@ -580,6 +619,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     digestPreviewRequest,
     decisionSliceRequest,
     discoverSourceSliceRequest,
+    discoverSimilarSliceRequest,
   ]);
   const backupStatus: BackupStatus | null = rawBackupStatus
     ? {
@@ -686,6 +726,29 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       };
     }
   }
+  let discoverSimilarSlice: {
+    similar_to_read: number | null;
+    similar_to_candidate: number | null;
+    source_id: number | null;
+    items: typeof books;
+    has_more: boolean;
+    similar_anchor: SimilarAnchor | null;
+  } | null = null;
+  if (hasRequestedSimilarFilter && rawDiscoverSimilarSlice) {
+    const mappedSimilarSlice = toRecommendationsPage({
+      data: rawDiscoverSimilarSlice.data,
+      headers: rawDiscoverSimilarSlice.headers,
+      limit: 24,
+    });
+    discoverSimilarSlice = {
+      similar_to_read: requestedSimilarToRead,
+      similar_to_candidate: requestedSimilarToCandidate,
+      source_id: discoverSourceNotice ? null : requestedDiscoverSourceId,
+      items: mappedSimilarSlice.items,
+      has_more: mappedSimilarSlice.has_more,
+      similar_anchor: mappedSimilarSlice.similar_anchor ?? null,
+    };
+  }
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
   let digestReviewIds: number[] = [];
   let digestReviewBooks: typeof books = [];
@@ -751,6 +814,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     decision_slice: decisionSlice,
     discover_source_slice: discoverSourceSlice,
     discover_source_notice: discoverSourceNotice,
+    discover_similar_slice: discoverSimilarSlice,
     history: mappedOverview.history,
     readCount: mappedOverview.readCount,
     shortlistCount: mappedOverview.shortlistCount,

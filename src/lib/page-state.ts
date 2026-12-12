@@ -26,11 +26,26 @@ export type ReadingHistorySort =
   | "title"
   | "author";
 
+export type SimilarAnchor = {
+  entity_type: "read" | "candidate";
+  entity_id: number;
+  title: string;
+  author: string;
+  cache_status: "cached" | "uncached" | "not_found";
+};
+
+export type DiscoverSimilarSelection = {
+  entityType: "read" | "candidate";
+  entityId: number;
+};
+
 export type UrlViewState = {
   view: View;
   decisionFilter: DecisionFilter;
   digestMode: boolean;
   discoverSourceId?: number | null;
+  similarToRead?: number | null;
+  similarToCandidate?: number | null;
 };
 
 export type UrlLike = {
@@ -261,7 +276,11 @@ export const readDiscoverSourceId = readSourceId;
 export function readUrlViewState(
   url: UrlLike,
   digestReviewRequested = false,
-): UrlViewState & { discoverSourceId: number | null } {
+): UrlViewState & {
+  discoverSourceId: number | null;
+  similarToRead: number | null;
+  similarToCandidate: number | null;
+} {
   const view = readView(url.searchParams.get("view"));
   const decisionFilter =
     view === "decisions"
@@ -277,11 +296,27 @@ export function readUrlViewState(
     view === "discover" && !digestMode
       ? readSourceId(url.searchParams.get("source"))
       : null;
+  const parsedSimilarToRead =
+    view === "discover" && !digestMode
+      ? readSourceId(url.searchParams.get("similar_to_read"))
+      : null;
+  const parsedSimilarToCandidate =
+    view === "discover" && !digestMode
+      ? readSourceId(url.searchParams.get("similar_to_candidate"))
+      : null;
+  const bothSimilarProvided =
+    parsedSimilarToRead !== null && parsedSimilarToCandidate !== null;
+  const rawSimilarToRead = bothSimilarProvided ? null : parsedSimilarToRead;
+  const rawSimilarToCandidate = bothSimilarProvided
+    ? null
+    : parsedSimilarToCandidate;
   return {
     view,
     decisionFilter,
     digestMode,
     discoverSourceId,
+    similarToRead: rawSimilarToRead,
+    similarToCandidate: rawSimilarToCandidate,
   };
 }
 
@@ -292,6 +327,8 @@ export function buildViewUrl(
     decisionFilter?: DecisionFilter;
     digestMode?: boolean;
     discoverSourceId?: number | null;
+    similarToRead?: number | null;
+    similarToCandidate?: number | null;
     clearDigestPeriod?: boolean;
   },
 ): URL {
@@ -337,6 +374,34 @@ export function buildViewUrl(
     url.searchParams.set("source", String(discoverSourceId));
   } else {
     url.searchParams.delete("source");
+  }
+
+  const similarToRead =
+    next.view === "discover" &&
+    !digestMode &&
+    typeof next.similarToRead === "number" &&
+    Number.isSafeInteger(next.similarToRead) &&
+    next.similarToRead > 0
+      ? next.similarToRead
+      : null;
+  const similarToCandidate =
+    next.view === "discover" &&
+    !digestMode &&
+    similarToRead === null &&
+    typeof next.similarToCandidate === "number" &&
+    Number.isSafeInteger(next.similarToCandidate) &&
+    next.similarToCandidate > 0
+      ? next.similarToCandidate
+      : null;
+  if (similarToRead !== null) {
+    url.searchParams.set("similar_to_read", String(similarToRead));
+    url.searchParams.delete("similar_to_candidate");
+  } else if (similarToCandidate !== null) {
+    url.searchParams.set("similar_to_candidate", String(similarToCandidate));
+    url.searchParams.delete("similar_to_read");
+  } else {
+    url.searchParams.delete("similar_to_read");
+    url.searchParams.delete("similar_to_candidate");
   }
   return url;
 }
@@ -405,6 +470,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
   decisionFilter: DecisionFilter;
   digestMode: boolean;
   discoverSourceId?: number | null;
+  similarToRead?: number | null;
+  similarToCandidate?: number | null;
   preserveDigestPeriod?: boolean;
 }): URL {
   return buildViewUrl(params.baseUrl, {
@@ -412,6 +479,8 @@ export function buildActiveWorkspaceReloadUrl(params: {
     decisionFilter: params.decisionFilter,
     digestMode: params.digestMode,
     discoverSourceId: params.discoverSourceId,
+    similarToRead: params.similarToRead,
+    similarToCandidate: params.similarToCandidate,
     clearDigestPeriod: !params.preserveDigestPeriod,
   });
 }
@@ -481,6 +550,17 @@ export function createUrlNavigationController(
       if ((previous.discoverSourceId ?? null) !== nextUrlState.discoverSourceId) {
         options.setState({ discoverSourceId: nextUrlState.discoverSourceId });
       }
+      if ((previous.similarToRead ?? null) !== nextUrlState.similarToRead) {
+        options.setState({ similarToRead: nextUrlState.similarToRead });
+      }
+      if (
+        (previous.similarToCandidate ?? null) !==
+        nextUrlState.similarToCandidate
+      ) {
+        options.setState({
+          similarToCandidate: nextUrlState.similarToCandidate,
+        });
+      }
     },
 
     selectDiscoverSource(nextSourceId: number | null) {
@@ -493,6 +573,12 @@ export function createUrlNavigationController(
       const current = options.getState();
       const viewChanged = current.view !== "discover";
       const exitingDigest = current.digestMode;
+      const preservedSimilarToRead =
+        !viewChanged && !exitingDigest ? (current.similarToRead ?? null) : null;
+      const preservedSimilarToCandidate =
+        !viewChanged && !exitingDigest && preservedSimilarToRead === null
+          ? (current.similarToCandidate ?? null)
+          : null;
       options.onViewEvaluated?.("discover", {
         viewChanged,
         source: "navigate",
@@ -505,6 +591,8 @@ export function createUrlNavigationController(
         decisionFilter: "all",
         digestMode: false,
         discoverSourceId: normalizedSourceId,
+        similarToRead: preservedSimilarToRead,
+        similarToCandidate: preservedSimilarToCandidate,
       });
       if (viewChanged) {
         options.onViewChange?.("discover", current.view);
@@ -519,6 +607,70 @@ export function createUrlNavigationController(
           decisionFilter: "all",
           digestMode: false,
           discoverSourceId: normalizedSourceId,
+          similarToRead: preservedSimilarToRead,
+          similarToCandidate: preservedSimilarToCandidate,
+          clearDigestPeriod: true,
+        });
+        if (!isSameNavigationUrl(currentUrl, nextUrl)) {
+          options.pushUrl(nextUrl);
+        }
+        if (viewChanged) {
+          options.scrollToTop?.();
+        }
+      }
+    },
+
+    selectDiscoverSimilar(next: DiscoverSimilarSelection | null) {
+      const normalizedId =
+        next &&
+        typeof next.entityId === "number" &&
+        Number.isSafeInteger(next.entityId) &&
+        next.entityId > 0
+          ? next.entityId
+          : null;
+      const nextSimilarToRead =
+        normalizedId !== null && next?.entityType === "read"
+          ? normalizedId
+          : null;
+      const nextSimilarToCandidate =
+        normalizedId !== null && next?.entityType === "candidate"
+          ? normalizedId
+          : null;
+      const current = options.getState();
+      const viewChanged = current.view !== "discover";
+      const exitingDigest = current.digestMode;
+      const preservedSourceId =
+        !viewChanged && !exitingDigest ? (current.discoverSourceId ?? null) : null;
+      options.onViewEvaluated?.("discover", {
+        viewChanged,
+        source: "navigate",
+      });
+      if (viewChanged) {
+        options.onResetDiscoverFilters?.();
+      }
+      options.setState({
+        view: "discover",
+        decisionFilter: "all",
+        digestMode: false,
+        discoverSourceId: preservedSourceId,
+        similarToRead: nextSimilarToRead,
+        similarToCandidate: nextSimilarToCandidate,
+      });
+      if (viewChanged) {
+        options.onViewChange?.("discover", current.view);
+      }
+      if (exitingDigest) {
+        options.onExitDigestMode?.();
+      }
+      const currentUrl = options.getCurrentLocationUrl();
+      if (currentUrl) {
+        const nextUrl = buildViewUrl(currentUrl, {
+          view: "discover",
+          decisionFilter: "all",
+          digestMode: false,
+          discoverSourceId: preservedSourceId,
+          similarToRead: nextSimilarToRead,
+          similarToCandidate: nextSimilarToCandidate,
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -600,6 +752,14 @@ export function createUrlNavigationController(
             view === "discover" && !keepDigestMode
               ? (current.discoverSourceId ?? null)
               : null,
+          similarToRead:
+            view === "discover" && !keepDigestMode
+              ? (current.similarToRead ?? null)
+              : null,
+          similarToCandidate:
+            view === "discover" && !keepDigestMode
+              ? (current.similarToCandidate ?? null)
+              : null,
           clearDigestPeriod: !keepDigestMode,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -623,6 +783,8 @@ export function createUrlNavigationController(
         decisionFilter: "all",
         digestMode: false,
         discoverSourceId: null,
+        similarToRead: null,
+        similarToCandidate: null,
       });
       options.onResetDiscoverFilters?.();
       if (viewChanged) {
@@ -750,12 +912,15 @@ export type PagedRecommendationsQuery = {
   search?: string;
   genre?: string;
   sourceId?: number | null;
+  similarToRead?: number | null;
+  similarToCandidate?: number | null;
 };
 
 export type PagedRecommendationsResult<T> = {
   items: T[];
   hasMore: boolean;
   recommendationRunId: string;
+  similarAnchor?: SimilarAnchor | null;
 };
 
 export type PagedRecommendationsOutcome<T> =
@@ -764,6 +929,7 @@ export type PagedRecommendationsOutcome<T> =
       items: T[];
       hasMore: boolean;
       recommendationRunId: string;
+      similarAnchor?: SimilarAnchor | null;
     }
   | { status: "aborted" }
   | { status: "stale" }
@@ -803,7 +969,59 @@ export function buildRecommendationsSearchParams(
   ) {
     params.set("source_id", String(query.sourceId));
   }
+  if (
+    typeof query.similarToRead === "number" &&
+    Number.isSafeInteger(query.similarToRead) &&
+    query.similarToRead > 0
+  ) {
+    params.set("similar_to_read", String(query.similarToRead));
+  } else if (
+    typeof query.similarToCandidate === "number" &&
+    Number.isSafeInteger(query.similarToCandidate) &&
+    query.similarToCandidate > 0
+  ) {
+    params.set("similar_to_candidate", String(query.similarToCandidate));
+  }
   return params;
+}
+
+function parseClientSimilarAnchor(raw: unknown): SimilarAnchor | null {
+  let candidate: unknown = raw;
+  if (typeof candidate === "string") {
+    const trimmed = candidate.trim();
+    if (!trimmed) return null;
+    try {
+      candidate = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!candidate || typeof candidate !== "object") return null;
+  const obj = candidate as Record<string, unknown>;
+  const entityType =
+    obj.entity_type === "read" || obj.entity_type === "candidate"
+      ? obj.entity_type
+      : null;
+  const entityId =
+    typeof obj.entity_id === "number" &&
+    Number.isSafeInteger(obj.entity_id) &&
+    obj.entity_id > 0
+      ? obj.entity_id
+      : null;
+  const cacheStatus =
+    obj.cache_status === "cached" ||
+    obj.cache_status === "uncached" ||
+    obj.cache_status === "not_found"
+      ? obj.cache_status
+      : null;
+  if (!entityType || entityId === null || !cacheStatus) return null;
+  return {
+    entity_type: entityType,
+    entity_id: entityId,
+    title: typeof obj.title === "string" ? obj.title : "",
+    author: typeof obj.author === "string" ? obj.author : "",
+    cache_status: cacheStatus,
+  };
 }
 
 export async function fetchRecommendationsPage<T>(params: {
@@ -839,6 +1057,7 @@ export async function fetchRecommendationsPage<T>(params: {
     items?: T[];
     has_more?: unknown;
     recommendation_run_id?: unknown;
+    similar_anchor?: unknown;
     message?: unknown;
     detail?: unknown;
   };
@@ -908,10 +1127,16 @@ export async function fetchRecommendationsPage<T>(params: {
         : headerRunId && SEED_RUN_ID_PATTERN.test(headerRunId)
           ? headerRunId
           : "";
+  const similarAnchor =
+    parseClientSimilarAnchor(payload.similar_anchor) ??
+    parseClientSimilarAnchor(
+      response.headers?.get?.("x-bookward-similar-anchor"),
+    );
   return {
     items,
     hasMore,
     recommendationRunId,
+    ...(similarAnchor ? { similarAnchor } : {}),
   };
 }
 
@@ -956,6 +1181,7 @@ export async function runPagedRecommendationsRequest<T>(params: {
       items: result.items,
       hasMore: result.hasMore,
       recommendationRunId: result.recommendationRunId,
+      ...(result.similarAnchor ? { similarAnchor: result.similarAnchor } : {}),
     };
   } catch (error) {
     if (

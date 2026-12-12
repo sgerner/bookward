@@ -1,0 +1,335 @@
+import json
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+from auth_helpers import authenticated_headers
+
+from afterword_engine import embeddings, main
+from afterword_engine.database import initialize, normalize_key, transaction
+
+
+def _insert_source(con, name: str, url: str) -> int:
+    cur = con.execute(
+        "INSERT INTO sources(name, url, enabled, kind, is_default) VALUES (?, ?, 1, 'rss', 0)",
+        (name, url),
+    )
+    return int(cur.lastrowid)
+
+
+def _insert_candidate(
+    con,
+    *,
+    title: str,
+    author: str,
+    source_id: int,
+    score: float,
+    status: str = "recommended",
+    genres: list[str] | None = None,
+    description: str = "",
+) -> int:
+    cur = con.execute(
+        "INSERT INTO candidates(title, author, description, source_id, genres, score, status, normalized_key) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            title,
+            author,
+            description,
+            source_id,
+            json.dumps(genres or []),
+            score,
+            status,
+            normalize_key(title, author) + f"::{source_id}::{score}",
+        ),
+    )
+    cid = int(cur.lastrowid)
+    con.execute(
+        "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+        (cid,),
+    )
+    return cid
+
+
+def _insert_read(con, *, title: str, author: str, rating: float = 5.0) -> int:
+    cur = con.execute(
+        "INSERT INTO reads(title, author, rating, source) VALUES (?, ?, ?, 'manual')",
+        (title, author, rating),
+    )
+    return int(cur.lastrowid)
+
+
+def _insert_embedding(
+    con,
+    *,
+    entity_type: str,
+    entity_id: int,
+    vector: list[float],
+    backend: str = "local",
+    model: str = "hashing-768",
+) -> None:
+    arr = np.asarray(vector, dtype=np.float32)
+    con.execute(
+        "INSERT OR REPLACE INTO embeddings(entity_type, entity_id, backend, model, vector, dimensions, content_hash) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (entity_type, entity_id, backend, model, arr.tobytes(), int(arr.size), "hash-1"),
+    )
+
+
+def _set_embedding_target(con, *, backend: str = "local", model: str = "hashing-768") -> None:
+    con.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('embedding_backend', ?)",
+        (backend,),
+    )
+    con.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('embedding_model', ?)",
+        (model,),
+    )
+
+
+def test_similar_to_read_ranks_by_cosine_similarity_with_score_tiebreaker_and_no_mutation(
+    monkeypatch,
+):
+    initialize(seed_demo=False)
+    monkeypatch.setattr(
+        embeddings,
+        "get_embedder",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("embedder must not be called")),
+    )
+
+    with transaction() as con:
+        _set_embedding_target(con, backend="local", model="hashing-768")
+        source_id = _insert_source(con, "Speculative Feed", "https://example.com/spec.xml")
+        read_id = _insert_read(con, title="Piranesi", author="Susanna Clarke")
+        _insert_embedding(con, entity_type="read", entity_id=read_id, vector=[1.0, 0.0, 0.0, 0.0])
+
+        # Base score ordering would be: far (99) > tie_high (80) > close (50) > tie_low (40)
+        # Cosine similarity ordering should be: close (1.0) > tie_high (0.707, score 80) > tie_low (0.707, score 40) > far (0.0)
+        close_id = _insert_candidate(
+            con,
+            title="The Tide-Keeper's House",
+            author="Eleanor Vance",
+            source_id=source_id,
+            score=50.0,
+            genres=["Fantasy"],
+        )
+        tie_low_id = _insert_candidate(
+            con,
+            title="Letters from the Pale Cloister",
+            author="Miriam Solis",
+            source_id=source_id,
+            score=40.0,
+            genres=["Fantasy"],
+        )
+        tie_high_id = _insert_candidate(
+            con,
+            title="The Cartographer of Glass",
+            author="Julian Thorne",
+            source_id=source_id,
+            score=80.0,
+            genres=["Literary Fiction"],
+        )
+        far_id = _insert_candidate(
+            con,
+            title="Orbital Mechanics Primer",
+            author="A. Scientist",
+            source_id=source_id,
+            score=99.0,
+            genres=["Science"],
+        )
+        uncached_candidate_id = _insert_candidate(
+            con,
+            title="Uncached Unread Book",
+            author="Someone New",
+            source_id=source_id,
+            score=95.0,
+            genres=["Fantasy"],
+        )
+        _insert_embedding(con, entity_type="candidate", entity_id=close_id, vector=[2.0, 0.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=tie_low_id, vector=[1.0, 1.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=tie_high_id, vector=[1.0, 1.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=far_id, vector=[0.0, 1.0, 0.0, 0.0])
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        # Base ordering unaffected
+        base_res = client.get("/api/recommendations?status=recommended&limit=10", headers=headers)
+        assert base_res.status_code == 200
+        assert "X-Bookward-Similar-Anchor" not in base_res.headers
+        assert [item["id"] for item in base_res.json()][:5] == [
+            far_id,
+            uncached_candidate_id,
+            tie_high_id,
+            close_id,
+            tie_low_id,
+        ]
+
+        # Similarity ordering
+        res = client.get(
+            f"/api/recommendations?status=recommended&similar_to_read={read_id}&limit=10",
+            headers=headers,
+        )
+        assert res.status_code == 200
+        assert res.headers["X-Bookward-Has-More"] == "false"
+        anchor = json.loads(res.headers["X-Bookward-Similar-Anchor"])
+        assert anchor == {
+            "entity_type": "read",
+            "entity_id": read_id,
+            "title": "Piranesi",
+            "author": "Susanna Clarke",
+            "cache_status": "cached",
+        }
+        items = res.json()
+        assert [item["id"] for item in items] == [close_id, tie_high_id, tie_low_id, far_id]
+        # Persisted scores are preserved and not overwritten
+        assert [item["score"] for item in items] == [50.0, 80.0, 40.0, 99.0]
+
+        # Pagination works cleanly
+        page1 = client.get(
+            f"/api/recommendations?status=recommended&similar_to_read={read_id}&limit=2&offset=0",
+            headers=headers,
+        )
+        assert page1.status_code == 200
+        assert page1.headers["X-Bookward-Has-More"] == "true"
+        assert [item["id"] for item in page1.json()] == [close_id, tie_high_id]
+
+        page2 = client.get(
+            f"/api/recommendations?status=recommended&similar_to_read={read_id}&limit=2&offset=2",
+            headers=headers,
+        )
+        assert page2.status_code == 200
+        assert page2.headers["X-Bookward-Has-More"] == "false"
+        assert [item["id"] for item in page2.json()] == [tie_low_id, far_id]
+
+
+def test_similar_to_candidate_excludes_anchor_and_duplicates_and_combines_filters():
+    initialize(seed_demo=False)
+    with transaction() as con:
+        _set_embedding_target(con, backend="local", model="hashing-768")
+        source_a = _insert_source(con, "Feed A", "https://example.com/a.xml")
+        source_b = _insert_source(con, "Feed B", "https://example.com/b.xml")
+
+        anchor_id = _insert_candidate(
+            con,
+            title="The Starless Sea",
+            author="Erin Morgenstern",
+            source_id=source_a,
+            score=90.0,
+            status="recommended",
+            genres=["Fantasy"],
+        )
+        # Duplicate work edition (subtitle/edition variant) that should be excluded by work identity
+        dup_id = _insert_candidate(
+            con,
+            title="The Starless Sea: A Novel",
+            author="Erin Morgenstern",
+            source_id=source_b,
+            score=85.0,
+            status="recommended",
+            genres=["Fantasy"],
+        )
+        match_a = _insert_candidate(
+            con,
+            title="The Night Circus",
+            author="Erin Morgenstern",
+            source_id=source_a,
+            score=70.0,
+            genres=["Fantasy"],
+        )
+        match_b = _insert_candidate(
+            con,
+            title="The Ten Thousand Doors of January",
+            author="Alix E. Harrow",
+            source_id=source_b,
+            score=75.0,
+            genres=["Historical Fantasy"],
+        )
+        _insert_embedding(con, entity_type="candidate", entity_id=anchor_id, vector=[1.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=dup_id, vector=[1.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=match_a, vector=[0.9, 0.1, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=match_b, vector=[0.8, 0.2, 0.0])
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        res = client.get(
+            f"/api/recommendations?status=recommended&similar_to_candidate={anchor_id}&limit=10",
+            headers=headers,
+        )
+        assert res.status_code == 200
+        ids = [item["id"] for item in res.json()]
+        assert anchor_id not in ids
+        assert dup_id not in ids
+        assert ids == [match_a, match_b]
+
+        # Combine with source_id filter
+        res_src = client.get(
+            f"/api/recommendations?status=recommended&similar_to_candidate={anchor_id}&source_id={source_b}",
+            headers=headers,
+        )
+        assert res_src.status_code == 200
+        assert [item["id"] for item in res_src.json()] == [match_b]
+
+        # Combine with search and genre
+        res_search = client.get(
+            f"/api/recommendations?status=recommended&similar_to_candidate={anchor_id}&search=January&genre=Historical+Fantasy",
+            headers=headers,
+        )
+        assert res_search.status_code == 200
+        assert [item["id"] for item in res_search.json()] == [match_b]
+
+
+def test_similar_filter_rejects_both_params_with_400_and_handles_uncached_anchor():
+    initialize(seed_demo=False)
+    with transaction() as con:
+        _set_embedding_target(con, backend="local", model="hashing-768")
+        source_id = _insert_source(con, "Feed", "https://example.com/feed.xml")
+        read_id = _insert_read(con, title="Brand New Read", author="New Author")
+        cand_id = _insert_candidate(
+            con,
+            title="Cached Candidate",
+            author="Author B",
+            source_id=source_id,
+            score=80.0,
+        )
+        _insert_embedding(con, entity_type="candidate", entity_id=cand_id, vector=[1.0, 0.0])
+        # Store vector for read_id under a DIFFERENT model so active model is uncached
+        _insert_embedding(
+            con,
+            entity_type="read",
+            entity_id=read_id,
+            vector=[1.0, 0.0],
+            backend="local",
+            model="different-model",
+        )
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        bad = client.get(
+            f"/api/recommendations?status=recommended&similar_to_read={read_id}&similar_to_candidate={cand_id}",
+            headers=headers,
+        )
+        assert bad.status_code == 400
+
+        uncached = client.get(
+            f"/api/recommendations?status=recommended&similar_to_read={read_id}",
+            headers=headers,
+        )
+        assert uncached.status_code == 200
+        assert uncached.json() == []
+        assert uncached.headers["X-Bookward-Has-More"] == "false"
+        anchor = json.loads(uncached.headers["X-Bookward-Similar-Anchor"])
+        assert anchor == {
+            "entity_type": "read",
+            "entity_id": read_id,
+            "title": "Brand New Read",
+            "author": "New Author",
+            "cache_status": "uncached",
+        }
+
+        missing = client.get(
+            "/api/recommendations?status=recommended&similar_to_read=999999",
+            headers=headers,
+        )
+        assert missing.status_code == 200
+        assert missing.json() == []
+        missing_anchor = json.loads(missing.headers["X-Bookward-Similar-Anchor"])
+        assert missing_anchor["cache_status"] == "not_found"
