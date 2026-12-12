@@ -21,21 +21,16 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .database import (
-    _ACTIVE_JOB_CLAIM,
     JobClaimError,
     RestoreEpochError,
-    bind_restore_epoch,
-    connect,
-    database_lock,
     normalize_key,
-    profile_restore_generation,
     row,
     transaction,
     upsert_candidate_source,
 )
 from .identity import book_identity
 from .isbn import isbn_parts
-from .jobs import active_job_claim, run_fenced_write_stage
+from .jobs import run_fenced_write_stage
 from .security import safe_error_message
 from .tenancy import ProfileDeletedError
 
@@ -300,60 +295,9 @@ def finish_association_run(
 ) -> None:
     with transaction() as con:
         con.execute(
-            "UPDATE association_runs SET status=?,edge_count=?,error=?,finished_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE association_runs SET status=?,edge_count=?,error=?,finished_at=CURRENT_TIMESTAMP WHERE id=? AND status='running'",
             (status, edge_count, error[:1000] if error else None, run_id),
         )
-
-
-def reconcile_interrupted_association_runs(
-    *, error: str = _INTERRUPTED_ASSOCIATION_RUN_ERROR
-) -> int:
-    """Mark orphaned running association runs as failed with a terminal timestamp."""
-
-    with connect() as con:
-        if not con.execute(
-            "SELECT 1 FROM association_runs WHERE status='running' LIMIT 1"
-        ).fetchone():
-            return 0
-    message = (error or _INTERRUPTED_ASSOCIATION_RUN_ERROR)[:1000]
-    with transaction() as con:
-        updated = con.execute(
-            """
-            UPDATE association_runs
-            SET status='failed',
-                error=COALESCE(NULLIF(error, ''), ?),
-                finished_at=COALESCE(finished_at, CURRENT_TIMESTAMP)
-            WHERE status='running'
-            """,
-            (message,),
-        ).rowcount
-    return max(0, int(updated or 0))
-
-
-def _finish_cancelled_association_run(run_id: str, error: str) -> None:
-    claim = active_job_claim()
-    lock = database_lock()
-    if lock.is_deleted or lock.is_restoring():
-        return
-    with lock.try_shared(allow_during_quiesce=False) as acquired:
-        if not acquired:
-            return
-        if claim is None:
-            finish_association_run(run_id, status="failed", error=error)
-            return
-        if (
-            claim.generation is not None
-            and profile_restore_generation(claim.db_path) != claim.generation
-        ):
-            raise RestoreEpochError(
-                "Profile restore generation changed during cancellation cleanup"
-            )
-        claim_token = _ACTIVE_JOB_CLAIM.set(None)
-        try:
-            with bind_restore_epoch(claim.epoch):
-                finish_association_run(run_id, status="failed", error=error)
-        finally:
-            _ACTIVE_JOB_CLAIM.reset(claim_token)
 
 
 def record_association_request(provider: str, request_key: str, status: str) -> None:
@@ -563,10 +507,11 @@ async def run_association_provider(
         )
     except asyncio.CancelledError:
         try:
-            await asyncio.to_thread(
-                _finish_cancelled_association_run,
+            await run_fenced_write_stage(
+                finish_association_run,
                 run_id,
-                _INTERRUPTED_ASSOCIATION_RUN_ERROR,
+                status="failed",
+                error=_INTERRUPTED_ASSOCIATION_RUN_ERROR,
             )
         except (Exception, asyncio.CancelledError):
             LOGGER.debug(

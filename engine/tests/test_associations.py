@@ -534,7 +534,7 @@ def test_run_association_provider_marks_cancelled_run_failed(database):
     assert row("SELECT * FROM sources WHERE url='association://cancelled_demo'") is None
 
 
-def test_run_association_provider_marks_worker_cancelled_run_failed(database):
+def test_run_association_provider_cancellation_preserves_cancelled_job_fence(database):
     from afterword_engine.jobs import bind_job_claim
 
     started = asyncio.Event()
@@ -561,9 +561,9 @@ def test_run_association_provider_marks_worker_cancelled_run_failed(database):
         "SELECT status,error,finished_at FROM association_runs WHERE provider='worker_cancelled_demo'"
     )
     assert cancelled is not None
-    assert cancelled["status"] == "failed"
-    assert cancelled["error"] == "Interrupted before completion"
-    assert cancelled["finished_at"] is not None
+    assert cancelled["status"] == "running"
+    assert not cancelled["error"]
+    assert cancelled["finished_at"] is None
 
 
 @pytest.mark.parametrize(
@@ -603,42 +603,7 @@ def test_run_association_provider_cancellation_guards_finish_errors(
     asyncio.run(_run())
 
 
-def test_reconcile_interrupted_association_runs_only_updates_running_rows(database):
-    from afterword_engine.associations import reconcile_interrupted_association_runs
-
-    with transaction() as con:
-        con.execute(
-            "INSERT INTO association_runs(id,provider,status,seed_count,edge_count,error,finished_at) "
-            "VALUES('run-orphaned','openlibrary_lists','running',3,0,NULL,NULL), "
-            "      ('run-complete','openlibrary_lists','complete',3,5,NULL,'2026-01-01 00:00:00'), "
-            "      ('run-failed','librarything','failed',2,0,'upstream 503','2026-01-02 00:00:00')"
-        )
-
-    assert reconcile_interrupted_association_runs() == 1
-    assert reconcile_interrupted_association_runs() == 0
-
-    orphaned = row("SELECT status,error,finished_at FROM association_runs WHERE id='run-orphaned'")
-    assert orphaned is not None
-    assert orphaned["status"] == "failed"
-    assert orphaned["error"] == "Interrupted before completion"
-    assert orphaned["finished_at"] is not None
-
-    complete = row("SELECT status,error,finished_at FROM association_runs WHERE id='run-complete'")
-    assert complete == {
-        "status": "complete",
-        "error": None,
-        "finished_at": "2026-01-01 00:00:00",
-    }
-
-    failed = row("SELECT status,error,finished_at FROM association_runs WHERE id='run-failed'")
-    assert failed == {
-        "status": "failed",
-        "error": "upstream 503",
-        "finished_at": "2026-01-02 00:00:00",
-    }
-
-
-def test_lifespan_startup_reconciles_orphaned_association_runs(tmp_path: Path, monkeypatch):
+def test_lifespan_startup_preserves_running_associations(tmp_path: Path, monkeypatch):
     from fastapi.testclient import TestClient
 
     from afterword_engine import profiles
@@ -650,7 +615,7 @@ def test_lifespan_startup_reconciles_orphaned_association_runs(tmp_path: Path, m
     profiles.create_first_admin("owner", "owner-password-with-enough-length")
     alice = profiles.create_account("alice", "alice-password-with-enough-length")
 
-    for pid, run_id in (("legacy", "legacy-orphan-run"), (alice["profile_id"], "alice-orphan-run")):
+    for pid, run_id in (("legacy", "legacy-live-run"), (alice["profile_id"], "alice-live-run")):
         with profile_scope(pid):
             initialize(seed_demo=False)
             with transaction() as con:
@@ -662,14 +627,13 @@ def test_lifespan_startup_reconciles_orphaned_association_runs(tmp_path: Path, m
     with TestClient(app) as client:
         assert client.get("/api/health").status_code == 200
 
-    for pid, run_id in (("legacy", "legacy-orphan-run"), (alice["profile_id"], "alice-orphan-run")):
+    for pid, run_id in (("legacy", "legacy-live-run"), (alice["profile_id"], "alice-live-run")):
         with profile_scope(pid):
             reconciled = row(
                 "SELECT status,error,finished_at FROM association_runs WHERE id=?",
                 (run_id,),
             )
             assert reconciled is not None
-            assert reconciled["status"] == "failed"
-            assert reconciled["error"] == "Interrupted before completion"
-            assert reconciled["finished_at"] is not None
-
+            assert reconciled["status"] == "running"
+            assert not reconciled["error"]
+            assert reconciled["finished_at"] is None

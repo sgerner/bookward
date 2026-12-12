@@ -6326,4 +6326,3 @@ def test_stage_restored_database_handles_legacy_association_runs_schema(
             check.close()
     finally:
         staged.unlink(missing_ok=True)
-

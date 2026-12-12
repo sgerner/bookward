@@ -289,10 +289,7 @@ from .discovery_slate import (
     diversify_discovery_slate,
     empty_diagnostics as empty_discovery_slate_diagnostics,
 )
-from .associations import (
-    reconcile_interrupted_association_runs,
-    run_association_provider,
-)
+from .associations import run_association_provider
 from .association_sources.openlibrary import OpenLibraryListProvider
 from .association_sources.librarything import LibraryThingProvider
 from .association_sources.google_books import GoogleBooksAssociatedProvider
@@ -2335,21 +2332,6 @@ async def _engine_lifespan(app):
         except Exception:
             LOGGER.exception(
                 "Could not recover expired running jobs for profile %s during startup",
-                profile_id,
-            )
-    for profile_id in sorted(ready_profiles):
-        try:
-            with profile_scope(profile_id):
-                reconciled = reconcile_interrupted_association_runs()
-            if reconciled:
-                LOGGER.info(
-                    "Reconciled %d interrupted association run(s) for profile %s during startup",
-                    reconciled,
-                    profile_id,
-                )
-        except Exception:
-            LOGGER.warning(
-                "Could not reconcile interrupted association runs for profile %s during startup",
                 profile_id,
             )
     if not settings.enable_background_loops:
