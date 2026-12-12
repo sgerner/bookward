@@ -118,7 +118,7 @@
 
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, BookOpen, ChevronDown, RefreshCw, Trash } from "@lucide/svelte";
+  import { ArrowRight, BookOpen, ChevronDown, RefreshCw, Sparkles, Trash } from "@lucide/svelte";
   import FormField from "#lib/components/FormField.svelte";
   import { focusFirstInvalidControl } from "#lib/form-errors.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
@@ -190,6 +190,7 @@
     onHistoryItemRated,
     onHistoryItemDateChanged,
     onRequestRemoveRead,
+    onFindSimilar,
     beginScoreMutation,
     onScoreJobQueued,
   }: {
@@ -216,6 +217,7 @@
       opener: HTMLElement;
       modalComponent: typeof RemoveReadModal;
     }) => void;
+    onFindSimilar?: (book: { id: number; title: string; author: string }) => void;
     beginScoreMutation?: (actionKey: string) => {
       seq: number;
       finish: () => void;
@@ -1207,20 +1209,38 @@
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
               </p>
             {/if}
-            {#if onRequestRemoveRead}
-              <div class="flex flex-wrap items-center justify-end pt-0.5">
-                <button
-                  type="button"
-                  data-remove-read-trigger={`history-${item.id}`}
-                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-error"
-                  aria-label={`Remove from read: ${item.title} by ${contributors}`}
-                  onclick={(event) =>
-                    onRequestRemoveRead({
-                      item: {
+            {#if onFindSimilar || onRequestRemoveRead}
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                {#if onFindSimilar}
+                  <button
+                    type="button"
+                    data-find-similar-read={item.id}
+                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
+                    aria-label={`Find similar books to ${item.title} by ${contributors}`}
+                    onclick={() =>
+                      onFindSimilar({
                         id: item.id,
                         title: item.title,
-                        author: contributors,
-                        source: item.source,
+                        author: item.author,
+                      })}
+                  >
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>Find similar</span>
+                  </button>
+                {/if}
+                {#if onRequestRemoveRead}
+                  <button
+                    type="button"
+                    data-remove-read-trigger={`history-${item.id}`}
+                    class="btn btn-xs btn-reflow ml-auto min-h-9 preset-tonal-error"
+                    aria-label={`Remove from read: ${item.title} by ${contributors}`}
+                    onclick={(event) =>
+                      onRequestRemoveRead({
+                        item: {
+                          id: item.id,
+                          title: item.title,
+                          author: contributors,
+                          source: item.source,
                       },
                       surface: "history",
                       listIds: visibleReadingHistory.map((entry) => entry.id),
@@ -1230,6 +1250,7 @@
                 >
                   <Trash size={13} /> Remove from read
                 </button>
+                {/if}
               </div>
             {/if}
           </div>

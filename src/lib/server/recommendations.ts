@@ -390,10 +390,19 @@ export function toPageBook(book: Recommendation): PageBook {
   };
 }
 
+export type SimilarAnchor = {
+  entity_type: "read" | "candidate";
+  entity_id: number;
+  title: string;
+  author: string;
+  cache_status: "cached" | "uncached" | "not_found";
+};
+
 export type RecommendationsPagePayload = {
   items: PageBook[];
   has_more: boolean;
   recommendation_run_id: string;
+  similar_anchor?: SimilarAnchor | null;
 };
 
 export type UpstreamRecommendationsPage =
@@ -402,7 +411,47 @@ export type UpstreamRecommendationsPage =
       items?: Recommendation[];
       has_more?: boolean;
       recommendation_run_id?: string;
+      similar_anchor?: SimilarAnchor | null;
     };
+
+export function parseSimilarAnchor(raw: unknown): SimilarAnchor | null {
+  let candidate: unknown = raw;
+  if (typeof candidate === "string") {
+    const trimmed = candidate.trim();
+    if (!trimmed) return null;
+    try {
+      candidate = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!candidate || typeof candidate !== "object") return null;
+  const obj = candidate as Record<string, unknown>;
+  const entityType =
+    obj.entity_type === "read" || obj.entity_type === "candidate"
+      ? obj.entity_type
+      : null;
+  const entityId =
+    typeof obj.entity_id === "number" &&
+    Number.isSafeInteger(obj.entity_id) &&
+    obj.entity_id > 0
+      ? obj.entity_id
+      : null;
+  const cacheStatus =
+    obj.cache_status === "cached" ||
+    obj.cache_status === "uncached" ||
+    obj.cache_status === "not_found"
+      ? obj.cache_status
+      : null;
+  if (!entityType || entityId === null || !cacheStatus) return null;
+  return {
+    entity_type: entityType,
+    entity_id: entityId,
+    title: typeof obj.title === "string" ? obj.title : "",
+    author: typeof obj.author === "string" ? obj.author : "",
+    cache_status: cacheStatus,
+  };
+}
 
 export function toRecommendationsPage(options: {
   data: UpstreamRecommendationsPage;
@@ -427,6 +476,9 @@ export function toRecommendationsPage(options: {
           : rawItems.length >= limit;
   const headerRunId = headers.get("x-bookward-recommendation-run")?.trim() ?? "";
   const envelopeRunId = isEnvelope ? (data.recommendation_run_id?.trim() ?? "") : "";
+  const similarAnchor =
+    parseSimilarAnchor(headers.get("x-bookward-similar-anchor")) ??
+    (isEnvelope ? parseSimilarAnchor(data.similar_anchor) : null);
   const sliced = rawItems.slice(0, limit);
   const hasEligibleExposure = sliced.some((item) => item.status === "recommended");
   const fallbackRunId = hasEligibleExposure ? headerRunId || envelopeRunId : "";
@@ -449,5 +501,6 @@ export function toRecommendationsPage(options: {
     items,
     has_more: hasMore,
     recommendation_run_id: recommendationRunId,
+    ...(similarAnchor ? { similar_anchor: similarAnchor } : {}),
   };
 }

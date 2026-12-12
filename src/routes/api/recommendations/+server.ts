@@ -6,33 +6,49 @@ import {
 } from "#lib/server/recommendations.js";
 import { z } from "zod";
 
-const querySchema = z.object({
-  status: z.enum([
-    "recommended",
-    "saved",
-    "imported",
-    "all",
-    "decisions",
-    "rejected",
-    "maybe_later",
-  ]).default("recommended"),
-  limit: z.coerce.number().int().min(1).max(24).default(8),
-  offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
-  seed_run_id: z
-    .string()
-    .trim()
-    .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/)
-    .optional(),
-  search: z.string().trim().max(200).optional(),
-  genre: z.string().trim().max(100).optional(),
-  source_id: z
-    .string()
-    .trim()
-    .regex(/^[1-9]\d*$/)
-    .transform((value) => Number(value))
-    .pipe(z.number().int().positive().safe())
-    .optional(),
-});
+const positiveIdSchema = z
+  .string()
+  .trim()
+  .regex(/^[1-9]\d*$/)
+  .transform((value) => Number(value))
+  .pipe(z.number().int().positive().safe());
+
+const querySchema = z
+  .object({
+    status: z
+      .enum([
+        "recommended",
+        "saved",
+        "imported",
+        "all",
+        "decisions",
+        "rejected",
+        "maybe_later",
+      ])
+      .default("recommended"),
+    limit: z.coerce.number().int().min(1).max(24).default(8),
+    offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
+    seed_run_id: z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/)
+      .optional(),
+    search: z.string().trim().max(200).optional(),
+    genre: z.string().trim().max(100).optional(),
+    source_id: positiveIdSchema.optional(),
+    similar_to_read: positiveIdSchema.optional(),
+    similar_to_candidate: positiveIdSchema.optional(),
+  })
+  .refine(
+    (data) =>
+      !(
+        data.similar_to_read !== undefined &&
+        data.similar_to_candidate !== undefined
+      ),
+    {
+      message: "Choose either similar_to_read or similar_to_candidate, not both.",
+    },
+  );
 
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : "Recommendations could not be loaded.";
 
@@ -50,6 +66,12 @@ export const GET: RequestHandler = async ({ url }) => {
   if (parsed.data.genre) params.set("genre", parsed.data.genre);
   if (parsed.data.source_id !== undefined) {
     params.set("source_id", String(parsed.data.source_id));
+  }
+  if (parsed.data.similar_to_read !== undefined) {
+    params.set("similar_to_read", String(parsed.data.similar_to_read));
+  }
+  if (parsed.data.similar_to_candidate !== undefined) {
+    params.set("similar_to_candidate", String(parsed.data.similar_to_candidate));
   }
   try {
     const { data, headers } = await engineWithHeaders<UpstreamRecommendationsPage>(
@@ -76,6 +98,10 @@ export const GET: RequestHandler = async ({ url }) => {
         "X-Bookward-Recommendation-Run",
         page.recommendation_run_id,
       );
+    }
+    const upstreamSimilarAnchor = headers.get("x-bookward-similar-anchor")?.trim();
+    if (upstreamSimilarAnchor) {
+      responseHeaders.set("X-Bookward-Similar-Anchor", upstreamSimilarAnchor);
     }
     return Response.json(page, { headers: responseHeaders });
   } catch (error) {
