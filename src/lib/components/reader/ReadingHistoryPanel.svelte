@@ -132,9 +132,12 @@
   } from "#lib/page-state.js";
   import {
     buildReadHistoryDateFocusFallbacks,
+    buildReadHistoryReviewFocusFallbacks,
     captureReadHistoryDateFocus,
+    captureReadHistoryReviewFocus,
     captureRetryFocusContext,
     reconcileReadHistoryDateFocus,
+    reconcileReadHistoryReviewFocus,
     reconcileRetryFocusAfterUpdate,
   } from "#lib/pending-focus.js";
   import {
@@ -164,6 +167,7 @@
     getOrCreateReadingHistoryCacheEntry,
     getSharedDateSession,
     getSharedRatingSession,
+    markCachedReadingHistoryReview,
     notifyCachedReadingHistoryItems,
   } from "./shared-rating-session.js";
   import type { RemoveReadBookItem } from "./types.js";
@@ -775,11 +779,38 @@
           ? readReviewDrafts[item.id]
           : savedReview;
     const normalized = normalizeReadReview(rawValue);
+    const doc = typeof document !== "undefined" ? document : null;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const focusTargetKind = captureReadHistoryReviewFocus(doc, item.id);
+    const listIds = visibleReadingHistory.map((entry) => entry.id);
+    const idx = listIds.indexOf(item.id);
+    const nextFocusId =
+      idx >= 0
+        ? (listIds[idx + 1] ?? listIds[idx - 1] ?? null)
+        : (listIds.find((id) => id !== item.id) ?? null);
+    const focusFallbacks = buildReadHistoryReviewFocusFallbacks({
+      itemId: item.id,
+      nextFocusId,
+    });
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
     if (normalized.length > MAX_READ_REVIEW_LENGTH) {
       readReviewErrors = {
         ...readReviewErrors,
         [item.id]: REVIEW_LENGTH_VALIDATION_MESSAGE,
       };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      if (isStale()) return;
+      const fieldContainer = doc?.querySelector(
+        `[data-read-review-field="${item.id}"]`,
+      ) as HTMLFormElement | null;
+      if (!focusFirstInvalidControl(fieldContainer)) {
+        doc?.getElementById(`read-review-${item.id}`)?.focus({ preventScroll: true });
+      }
       return;
     }
     if (explicitReview !== undefined && normalized === "" && savedReview === "") {
@@ -789,6 +820,17 @@
         readReviewDrafts = nextDrafts;
       }
       clearReadReviewError(item.id);
+      if (focusTargetKind) {
+        ensureReadHistoryItemVisible(item.id);
+        await tick();
+        if (isStale()) return;
+        reconcileReadHistoryReviewFocus({
+          doc,
+          itemId: item.id,
+          targetKind: focusTargetKind,
+          fallback: focusFallbacks,
+        });
+      }
       return;
     }
     if (
@@ -802,6 +844,17 @@
         readReviewDrafts = nextDrafts;
       }
       clearReadReviewError(item.id);
+      if (focusTargetKind) {
+        ensureReadHistoryItemVisible(item.id);
+        await tick();
+        if (isStale()) return;
+        reconcileReadHistoryReviewFocus({
+          doc,
+          itemId: item.id,
+          targetKind: focusTargetKind,
+          fallback: focusFallbacks,
+        });
+      }
       return;
     }
     clearReadReviewError(item.id);
@@ -835,6 +888,11 @@
         typeof payload.item?.source === "string" && payload.item.source
           ? payload.item.source
           : undefined;
+      markCachedReadingHistoryReview(requestCacheKey, item.id, {
+        review: committedReview,
+        ...(committedSource ? { source: committedSource } : {}),
+      });
+      if (isStale()) return;
       readingHistory = readingHistory.map((entry) =>
         entry.id === item.id
           ? {
@@ -856,6 +914,7 @@
           : `Cleared personal review for ${item.title}.`,
       );
     } catch (error) {
+      if (isStale()) return;
       const errorMessage = clientFetchErrorMessage(
         error,
         "Personal review could not be saved.",
@@ -866,9 +925,23 @@
       };
       announceActionError(errorMessage);
     } finally {
-      const remainingPending = new Set(pendingReadReviewIds);
-      remainingPending.delete(item.id);
-      pendingReadReviewIds = remainingPending;
+      if (!isStale()) {
+        const remainingPending = new Set(pendingReadReviewIds);
+        remainingPending.delete(item.id);
+        pendingReadReviewIds = remainingPending;
+        if (focusTargetKind) {
+          ensureReadHistoryItemVisible(item.id);
+          await tick();
+          if (!isStale()) {
+            reconcileReadHistoryReviewFocus({
+              doc,
+              itemId: item.id,
+              targetKind: focusTargetKind,
+              fallback: focusFallbacks,
+            });
+          }
+        }
+      }
     }
   }
 
@@ -1187,6 +1260,7 @@
               </dl>
               <form
                 novalidate
+                data-read-review-field={item.id}
                 class="mt-3 border-t border-surface-300-700/40 pt-3"
                 onsubmit={(event) => {
                   event.preventDefault();

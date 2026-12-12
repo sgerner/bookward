@@ -143,6 +143,39 @@ export function markCachedReadingHistoryDate(
   notifyCachedReadingHistoryItems(cacheKey);
 }
 
+export type ReviewOverridePatch = {
+  review: string;
+  source?: string;
+};
+
+export function markCachedReadingHistoryReview(
+  cacheKey: object,
+  id: number,
+  patch: ReviewOverridePatch,
+) {
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry || entry.items.length === 0) return;
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    if (item.id !== id) continue;
+    const currentReview = item.review ?? "";
+    const nextSource = patch.source !== undefined ? patch.source : item.source;
+    if (currentReview === patch.review && item.source === nextSource) continue;
+    if (!nextItems) {
+      nextItems = entry.items.slice();
+    }
+    nextItems[i] = {
+      ...item,
+      review: patch.review,
+      ...(patch.source !== undefined ? { source: patch.source } : {}),
+    };
+  }
+  if (!nextItems) return;
+  entry.items = nextItems;
+  notifyCachedReadingHistoryItems(cacheKey);
+}
+
 export function markCachedReadingHistoryScoreRefreshNeeded(cacheKey: object) {
   const entry = readingHistoryCache.get(cacheKey);
   if (!entry || entry.state !== "ready" || entry.isPanelMounted) return;
