@@ -1743,13 +1743,13 @@ export function createDiscoverSessionController<
     if (retryMode === "refresh") {
       return startOrRefreshRun(true);
     }
-    if (
-      retryMode === "initial" ||
-      (!getActiveRunId(slices, ctx) && !isSessionInitialized(slices, ctx))
-    ) {
+    if (retryMode === "initial") {
       return startOrRefreshRun(false);
     }
     if (ctx.hasActiveFilter) {
+      if (retryMode === "filtered") {
+        return reloadFiltered();
+      }
       if (
         retryMode === "filtered-pagination" ||
         retryMode === "pagination" ||
@@ -1759,6 +1759,9 @@ export function createDiscoverSessionController<
         return loadMore();
       }
       return reloadFiltered();
+    }
+    if (!getActiveRunId(slices, ctx) && !isSessionInitialized(slices, ctx)) {
+      return startOrRefreshRun(false);
     }
     return loadMore();
   }

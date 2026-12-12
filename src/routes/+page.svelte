@@ -552,12 +552,17 @@
       () =>
         Boolean(data.recommendation_run_id) ||
         (initialHydrated.discover &&
+          initialDiscoverSourceId === null &&
           !initialHydratedDiscoverFilteredSlice &&
           !data.discover_source_notice &&
           !initialSplitBooks.discoverBooks.some(
             (book) => book.status === "recommended",
           ) &&
-          !data.recommendations_has_more),
+          !data.recommendations_has_more &&
+          !(
+            typeof data.recommendedCandidateCount === "number" &&
+            data.recommendedCandidateCount > 0
+          )),
     ),
   );
   const discoverSessionInitialized = $derived(
@@ -6652,8 +6657,11 @@
       previousDiscoverFilterSimilarKey !== selectedSimilarKey;
     previousDiscoverFilterSourceId = selectedSourceId;
     previousDiscoverFilterSimilarKey = selectedSimilarKey;
-    if (loadedKey === key) return;
     if (discoverSession.getInFlightFilterKey() === key) return;
+    if (loadedKey === key) {
+      filteredDiscoverPending = false;
+      return;
+    }
     filteredDiscoverPending = true;
     discoverLoadError = "";
     const delay =
