@@ -265,3 +265,131 @@ def test_muted_authors_http_endpoints_and_settings_roundtrip(tmp_path, monkeypat
         assert unmute_body["removed"] is True
         assert unmute_body["unmuted"] == {"key": "jose saramago", "name": "José Saramago"}
         assert unmute_body["muted_authors"] == []
+
+
+def test_inverted_author_names_match_bidirectionally_and_self_heal():
+    assert normalize_muted_author_entry("Atkinson, Kate") == {
+        "key": "kate atkinson",
+        "name": "Atkinson, Kate",
+    }
+    assert normalize_muted_author_entry("Kate Atkinson") == {
+        "key": "kate atkinson",
+        "name": "Kate Atkinson",
+    }
+    assert normalize_muted_author_entry("Le Guin, Ursula K.") == {
+        "key": "ursula k le guin",
+        "name": "Le Guin, Ursula K.",
+    }
+    assert normalize_muted_author_entry("Ursula K. Le Guin") == {
+        "key": "ursula k le guin",
+        "name": "Ursula K. Le Guin",
+    }
+
+    # Previously saved inverted entries self-heal on read to canonical First Last keys.
+    healed = parse_muted_authors(
+        json.dumps(
+            [
+                {"key": "atkinson kate", "name": "Atkinson, Kate"},
+                {"key": "le guin ursula k", "name": "Le Guin, Ursula K."},
+            ]
+        )
+    )
+    assert healed == [
+        {"key": "kate atkinson", "name": "Atkinson, Kate"},
+        {"key": "ursula k le guin", "name": "Le Guin, Ursula K."},
+    ]
+
+    # Bidirectional matching in is_book_author_muted.
+    assert is_book_author_muted({"author": "Atkinson, Kate"}, {"kate atkinson"})
+    assert is_book_author_muted({"author": "Kate Atkinson"}, {"kate atkinson"})
+    assert is_book_author_muted({"author": "Le Guin, Ursula K."}, {"ursula k le guin"})
+    assert is_book_author_muted({"author": "Ursula K. Le Guin"}, {"ursula k le guin"})
+    assert not is_book_author_muted({"author": "Morton, Kate"}, {"kate atkinson"})
+
+
+def test_inverted_author_names_filtered_bidirectionally_in_discover_and_digest(
+    isolated_db,
+):
+    with database.transaction() as con:
+        atkinson_inverted = _insert_candidate(
+            con,
+            title="Life After Life",
+            author="Atkinson, Kate",
+            status="recommended",
+            score=92.0,
+        )
+        atkinson_direct = _insert_candidate(
+            con,
+            title="Transcription",
+            author="Kate Atkinson",
+            status="recommended",
+            score=91.0,
+        )
+        leguin_inverted = _insert_candidate(
+            con,
+            title="The Dispossessed",
+            author="Le Guin, Ursula K.",
+            status="recommended",
+            score=90.0,
+        )
+        leguin_direct = _insert_candidate(
+            con,
+            title="The Left Hand of Darkness",
+            author="Ursula K. Le Guin",
+            status="recommended",
+            score=89.0,
+        )
+        visible_id = _insert_candidate(
+            con,
+            title="Piranesi",
+            author="Susanna Clarke",
+            status="recommended",
+            score=85.0,
+        )
+
+    # Muting "Kate Atkinson" hides both "Atkinson, Kate" and "Kate Atkinson",
+    # and muting "Le Guin, Ursula K." hides both "Ursula K. Le Guin" and "Le Guin, Ursula K.".
+    mute_author("Kate Atkinson")
+    mute_author("Le Guin, Ursula K.")
+
+    with connect() as con:
+        discover_ids = {
+            row["id"] for row in _recommendation_rows(con, statuses=("recommended",))
+        }
+    assert atkinson_inverted not in discover_ids
+    assert atkinson_direct not in discover_ids
+    assert leguin_inverted not in discover_ids
+    assert leguin_direct not in discover_ids
+    assert visible_id in discover_ids
+
+    preview = digest.digest_preview({"minimum_score": 50, "maximum_books": 10})
+    preview_ids = {item["id"] for item in preview["items"]}
+    assert atkinson_inverted not in preview_ids
+    assert atkinson_direct not in preview_ids
+    assert leguin_inverted not in preview_ids
+    assert leguin_direct not in preview_ids
+    assert visible_id in preview_ids
+
+    # Reverse direction: mute "Atkinson, Kate" and "Ursula K. Le Guin".
+    unmute_author("kate atkinson")
+    unmute_author("ursula k le guin")
+    mute_author("Atkinson, Kate")
+    mute_author("Ursula K. Le Guin")
+
+    with connect() as con:
+        discover_ids_rev = {
+            row["id"] for row in _recommendation_rows(con, statuses=("recommended",))
+        }
+    assert atkinson_inverted not in discover_ids_rev
+    assert atkinson_direct not in discover_ids_rev
+    assert leguin_inverted not in discover_ids_rev
+    assert leguin_direct not in discover_ids_rev
+    assert visible_id in discover_ids_rev
+
+    preview_rev = digest.digest_preview({"minimum_score": 50, "maximum_books": 10})
+    preview_ids_rev = {item["id"] for item in preview_rev["items"]}
+    assert atkinson_inverted not in preview_ids_rev
+    assert atkinson_direct not in preview_ids_rev
+    assert leguin_inverted not in preview_ids_rev
+    assert leguin_direct not in preview_ids_rev
+    assert visible_id in preview_ids_rev

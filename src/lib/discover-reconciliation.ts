@@ -1,4 +1,5 @@
 import { clientFetchErrorMessage } from "./client-errors.js";
+import { isAuthorMuted } from "./muted-authors.js";
 import {
   appendPagedBooks,
   applyBookStatusDeltas,
@@ -14,9 +15,109 @@ import {
 export type ReconcilableBook = {
   id: number;
   status: string;
+  author?: string | null;
   score?: number;
   recommendation_run_id?: string;
 };
+
+export type ReconcileDiscoverMutedAuthorsParams<T extends ReconcilableBook> = {
+  workspaceDiscoverBooks: readonly T[];
+  additionalDiscoverBooks: readonly T[];
+  filteredDiscoverBooks: readonly T[];
+  unfilteredDiscoverOffset: number;
+  filteredDiscoverOffset: number;
+  filteredDiscoverLoadedKey: string;
+  mutedKeys: ReadonlySet<string>;
+};
+
+export type ReconcileDiscoverMutedAuthorsResult<T extends ReconcilableBook> = {
+  workspaceDiscoverBooks: T[];
+  additionalDiscoverBooks: T[];
+  filteredDiscoverBooks: T[];
+  unfilteredDiscoverOffset: number;
+  filteredDiscoverOffset: number;
+  removedUnfilteredCount: number;
+  removedFilteredCount: number;
+  didPrune: boolean;
+};
+
+export function reconcileDiscoverMutedAuthors<T extends ReconcilableBook>(
+  params: ReconcileDiscoverMutedAuthorsParams<T>,
+): ReconcileDiscoverMutedAuthorsResult<T> {
+  const {
+    workspaceDiscoverBooks,
+    additionalDiscoverBooks,
+    filteredDiscoverBooks,
+    unfilteredDiscoverOffset,
+    filteredDiscoverOffset,
+    filteredDiscoverLoadedKey,
+    mutedKeys,
+  } = params;
+  if (mutedKeys.size === 0) {
+    return {
+      workspaceDiscoverBooks: [...workspaceDiscoverBooks],
+      additionalDiscoverBooks: [...additionalDiscoverBooks],
+      filteredDiscoverBooks: [...filteredDiscoverBooks],
+      unfilteredDiscoverOffset,
+      filteredDiscoverOffset,
+      removedUnfilteredCount: 0,
+      removedFilteredCount: 0,
+      didPrune: false,
+    };
+  }
+  const shouldPrune = (book: T) =>
+    book.status === "recommended" && isAuthorMuted(book.author, mutedKeys);
+
+  const removedUnfilteredIds = new Set<number>();
+  const nextWorkspaceDiscoverBooks: T[] = [];
+  for (const book of workspaceDiscoverBooks) {
+    if (shouldPrune(book)) {
+      removedUnfilteredIds.add(book.id);
+    } else {
+      nextWorkspaceDiscoverBooks.push(book);
+    }
+  }
+  const nextAdditionalDiscoverBooks: T[] = [];
+  for (const book of additionalDiscoverBooks) {
+    if (shouldPrune(book)) {
+      removedUnfilteredIds.add(book.id);
+    } else {
+      nextAdditionalDiscoverBooks.push(book);
+    }
+  }
+
+  const removedFilteredIds = new Set<number>();
+  const nextFilteredDiscoverBooks: T[] = [];
+  for (const book of filteredDiscoverBooks) {
+    if (shouldPrune(book)) {
+      removedFilteredIds.add(book.id);
+    } else {
+      nextFilteredDiscoverBooks.push(book);
+    }
+  }
+
+  const removedUnfilteredCount = removedUnfilteredIds.size;
+  const removedFilteredCount = removedFilteredIds.size;
+  const nextUnfilteredDiscoverOffset = Math.max(
+    0,
+    unfilteredDiscoverOffset - removedUnfilteredCount,
+  );
+  const nextFilteredDiscoverOffset =
+    filteredDiscoverLoadedKey !== ""
+      ? Math.max(0, filteredDiscoverOffset - removedFilteredCount)
+      : filteredDiscoverOffset;
+
+  return {
+    workspaceDiscoverBooks: nextWorkspaceDiscoverBooks,
+    additionalDiscoverBooks: nextAdditionalDiscoverBooks,
+    filteredDiscoverBooks: nextFilteredDiscoverBooks,
+    unfilteredDiscoverOffset: nextUnfilteredDiscoverOffset,
+    filteredDiscoverOffset: nextFilteredDiscoverOffset,
+    removedUnfilteredCount,
+    removedFilteredCount,
+    didPrune: removedUnfilteredCount > 0 || removedFilteredCount > 0,
+  };
+}
 
 export type DiscoverRunRetryMode =
   | "none"
