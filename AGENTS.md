@@ -16,7 +16,6 @@ Run the same local checks enforced by `.github/workflows/ci.yml` before opening 
 
 Run the checks in [CI](.github/workflows/ci.yml). For focused work, use `npm run check`, targeted Vitest projects, and `uv run --project engine pytest` as appropriate. Browser tests require Chrome or Chromium (`CHROME_BIN` overrides detection); full-stack and container smoke checks require Docker. See CI for the complete verification commands and environment.
 
-
 ## Frontend checks and accessibility
 
 - `npm run check` fails on TypeScript errors and Svelte compiler, accessibility (`a11y_*`), or CSS (`css_*`) warnings. This matches CI and the web Docker build.
