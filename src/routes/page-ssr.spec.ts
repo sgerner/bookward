@@ -3561,4 +3561,179 @@ describe("+page.svelte URL state & Read history initial render", () => {
     },
     30_000,
   );
+
+  it(
+    "starts an unfiltered Discover run when clearing a source filter after a failed SSR source slice fetch",
+    async () => {
+      const sources = [
+        {
+          id: 14,
+          label: "Tor.com Sci-Fi",
+          url: "https://example.org/tor.xml",
+          kind: "web",
+          lifecycle: "permanent",
+          enabled: 1,
+          is_custom: 1,
+          last_scanned_at: "2026-06-01T10:00:00Z",
+          last_status: "ok",
+          filters: { include_genres: [], exclude_genres: [] },
+        },
+      ];
+      const unfilteredBook = {
+        id: 801,
+        recommendation_run_id: "run-unfiltered-recovered",
+        title: "Recovered Unfiltered Novel",
+        author: "B. Author",
+        cover_url: "",
+        source_url: "https://example.org/book-801",
+        source_id: 14,
+        source_name: "Tor.com Sci-Fi",
+        source_enabled: true,
+        quality_status: "accepted",
+        published_on: "2025-03-01",
+        published_kind: "publication",
+        genres: ["Space Opera"],
+        series_label: null,
+        score: 92,
+        metadata_confidence: 0.9,
+        synopsis: "Unfiltered recovery pick.",
+        explanation: ["Matches your reading history"],
+        reason: "Matches your reading history",
+        status: "recommended",
+      };
+
+      const mountUrl = new URL("http://bookward.test/?source=14");
+      mockPage.url = mountUrl;
+      mockPage.shallow = null;
+      const domData = await load({
+        url: mountUrl,
+        data: {
+          ...createPageData(),
+          recommendation_run_id: "",
+          books: [],
+          recommendations_has_more: false,
+          recommendedCandidateCount: 0,
+          hydrated: { discover: true, saved: false, decisions: false, history: false },
+          sources,
+          discover_source_slice: null,
+          discover_source_notice: null,
+        } as never,
+      } as never);
+
+      const bundle = await compileSvelteClientBundle({
+        entryFile: "src/routes/__discover_source_failed_ssr_entry.ts",
+        includeTailwindAndLayoutCss: false,
+        files: {
+          "src/routes/__discover_source_failed_ssr_entry.ts": `
+            import { mount } from 'svelte';
+            import Page from './+page.svelte';
+            import { page } from '$app/state';
+
+            window.__recommendationFetches = [];
+            const unfilteredBook = ${JSON.stringify(unfilteredBook)};
+
+            window.fetch = async (input) => {
+              const url = new URL(typeof input === 'string' ? input : input.toString(), window.location.origin);
+              if (url.pathname === '/api/recommendations') {
+                const sourceId = url.searchParams.get('source_id');
+                window.__recommendationFetches.push({
+                  sourceId,
+                  search: url.searchParams.get('search') || '',
+                  offset: url.searchParams.get('offset') || '0',
+                });
+                if (sourceId === '14') {
+                  return new Response(
+                    JSON.stringify({ detail: 'Source slice temporarily unavailable' }),
+                    { status: 503, headers: { 'content-type': 'application/json' } },
+                  );
+                }
+                return new Response(
+                  JSON.stringify({
+                    items: [unfilteredBook],
+                    has_more: false,
+                    recommendation_run_id: 'run-unfiltered-recovered',
+                  }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+            };
+            navigator.sendBeacon = () => true;
+
+            const initialUrl = new URL('http://bookward.test/?source=14');
+            window.history.replaceState({}, '', initialUrl.toString());
+            page.url = initialUrl;
+            page.data = ${JSON.stringify(domData)};
+            mount(Page, {
+              target: document.getElementById('app'),
+              props: { data: page.data, form: null },
+            });
+          `,
+        },
+      });
+
+      const session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+      try {
+        await session.loadBundle(bundle);
+        const result = await session.evaluate<{
+          hadUnfilteredBeforeClear: boolean;
+          sawSourceError: boolean;
+          sawRecoveredBook: boolean;
+          sawCaughtUpEmpty: boolean;
+          unfilteredFetchesAfterClear: number;
+        }>(`
+          (async () => {
+            const deadline = Date.now() + 4000;
+            while (
+              Date.now() < deadline &&
+              !(document.body.textContent || '').includes('Source slice temporarily unavailable')
+            ) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+            const sawSourceError = (document.body.textContent || '').includes(
+              'Source slice temporarily unavailable',
+            );
+            const hadUnfilteredBeforeClear = window.__recommendationFetches.some(
+              (entry) => !entry.sourceId,
+            );
+
+            // Clear the source filter via the source selector (reset to All sources)
+            const sourceSelect = Array.from(document.querySelectorAll('select')).find((el) =>
+              Array.from(el.options).some((opt) => opt.textContent?.includes('Tor.com Sci-Fi')),
+            );
+            sourceSelect.value = '';
+            sourceSelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+            const recoveryDeadline = Date.now() + 4000;
+            while (
+              Date.now() < recoveryDeadline &&
+              !(document.body.textContent || '').includes('Recovered Unfiltered Novel')
+            ) {
+              await new Promise((r) => setTimeout(r, 20));
+            }
+
+            const textAfterClear = document.body.textContent || '';
+            return {
+              hadUnfilteredBeforeClear,
+              sawSourceError,
+              sawRecoveredBook: textAfterClear.includes('Recovered Unfiltered Novel'),
+              sawCaughtUpEmpty: textAfterClear.includes('You are all caught up'),
+              unfilteredFetchesAfterClear: window.__recommendationFetches.filter(
+                (entry) => !entry.sourceId,
+              ).length,
+            };
+          })()
+        `);
+
+        expect(result.sawSourceError).toBe(true);
+        expect(result.hadUnfilteredBeforeClear).toBe(false);
+        expect(result.unfilteredFetchesAfterClear).toBe(1);
+        expect(result.sawRecoveredBook).toBe(true);
+        expect(result.sawCaughtUpEmpty).toBe(false);
+      } finally {
+        await session.close();
+      }
+    },
+    30_000,
+  );
 });
