@@ -2006,3 +2006,264 @@ def test_engine_lifespan_resets_orphaned_pending_librarr_imports_on_startup(data
         assert retried.status_code == 200
         assert retried.json() == {"id": 1, "status": "imported", "remote_id": "wl-after-restart"}
         assert sent_keys == [orphan_key]
+
+
+@respx.mock
+def test_waitlist_import_accepts_checked_candidates_across_internal_and_v1_endpoints(database):
+    from afterword_engine.scoring import DORMANT_CHECK_STATUS, _ensure_manual_check_source
+
+    _configure_librarr()
+    with transaction() as con:
+        manual_source_id = _ensure_manual_check_source(con)
+        checked_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,normalized_key,status,score) "
+                "VALUES(?,'Checked Orbit','Ada Writer','checked-orbit-1',?,62.0)",
+                (manual_source_id, DORMANT_CHECK_STATUS),
+            ).lastrowid
+        )
+        dup_checked_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,normalized_key,status,score) "
+                "VALUES(?,'  Checked Orbit ','Ada Writer','checked-orbit-dup',?,62.0)",
+                (manual_source_id, DORMANT_CHECK_STATUS),
+            ).lastrowid
+        )
+        checked_v1_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,normalized_key,status,score) "
+                "VALUES(?,'Checked Signal','Ben Author','checked-signal-1',?,64.0)",
+                (manual_source_id, DORMANT_CHECK_STATUS),
+            ).lastrowid
+        )
+        dup_checked_v1_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,normalized_key,status,score) "
+                "VALUES(?,'  Checked Signal ','Ben Author','checked-signal-dup',?,64.0)",
+                (manual_source_id, DORMANT_CHECK_STATUS),
+            ).lastrowid
+        )
+
+    calls: list[dict] = []
+
+    def handle_wishlist(request: httpx.Request) -> httpx.Response:
+        calls.append({"idempotency_key": request.headers.get("idempotency-key", "")})
+        return httpx.Response(200, json={"id": f"wl-checked-{len(calls)}"})
+
+    respx.post("http://librarr:5050/api/wishlist").mock(side_effect=handle_wishlist)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        token = client.post(
+            "/api/settings/api-tokens",
+            json={"name": "Checked Waitlist", "scope": "read_write"},
+        ).json()["token"]
+        v1_headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. First-time waitlist import of a 'checked' candidate via internal endpoint.
+        first_internal = client.post(
+            f"/api/recommendations/{checked_id}/import",
+            json={"media_type": "ebook"},
+        )
+        assert first_internal.status_code == 200
+        assert first_internal.json() == {"id": checked_id, "status": "imported", "remote_id": "wl-checked-1"}
+        assert row("SELECT status FROM candidates WHERE id=?", (checked_id,))["status"] == "imported"
+        assert len(calls) == 1
+        assert (
+            row(
+                "SELECT COUNT(*) count FROM recommendation_events "
+                "WHERE candidate_id=? AND event_type='librarr_import'",
+                (checked_id,),
+            )["count"]
+            == 1
+        )
+
+        # 2. Duplicate completed waitlist key for a 'checked' candidate transitions it to 'imported' without upstream calls.
+        dup_internal = client.post(
+            f"/api/recommendations/{dup_checked_id}/import",
+            json={"media_type": "ebook"},
+        )
+        assert dup_internal.status_code == 200
+        assert dup_internal.json() == {
+            "id": dup_checked_id,
+            "status": "imported",
+            "remote_id": "wl-checked-1",
+            "duplicate": True,
+        }
+        assert row("SELECT status FROM candidates WHERE id=?", (dup_checked_id,))["status"] == "imported"
+        assert len(calls) == 1
+
+        # 3. First-time and duplicate waitlist import of 'checked' candidates via /api/v1 endpoint.
+        first_v1 = client.post(
+            f"/api/v1/recommendations/{checked_v1_id}/import",
+            headers=v1_headers,
+            json={"media_type": "audiobook"},
+        )
+        assert first_v1.status_code == 200
+        assert first_v1.json() == {"id": checked_v1_id, "status": "imported", "remote_id": "wl-checked-2"}
+        assert row("SELECT status FROM candidates WHERE id=?", (checked_v1_id,))["status"] == "imported"
+        assert len(calls) == 2
+
+        dup_v1 = client.post(
+            f"/api/v1/recommendations/{dup_checked_v1_id}/import",
+            headers=v1_headers,
+            json={"media_type": "audiobook"},
+        )
+        assert dup_v1.status_code == 200
+        assert dup_v1.json() == {
+            "id": dup_checked_v1_id,
+            "status": "imported",
+            "remote_id": "wl-checked-2",
+            "duplicate": True,
+        }
+        assert row("SELECT status FROM candidates WHERE id=?", (dup_checked_v1_id,))["status"] == "imported"
+        assert len(calls) == 2
+
+        # 4. Non-eligible statuses still return HTTP 409 without hitting Librarr.
+        for rejected_status in ("dismissed", "maybe_later", "new", "read"):
+            with transaction() as con:
+                con.execute("UPDATE candidates SET status=? WHERE id=3", (rejected_status,))
+            resp = client.post("/api/recommendations/3/import", json={"media_type": "ebook"})
+            assert resp.status_code == 409
+            resp_v1 = client.post(
+                "/api/v1/recommendations/3/import",
+                headers=v1_headers,
+                json={"media_type": "ebook"},
+            )
+            assert resp_v1.status_code == 409
+        assert len(calls) == 2
+
+
+@respx.mock
+def test_waitlist_import_checked_candidate_concurrent_status_change_races(database):
+    from afterword_engine.scoring import DORMANT_CHECK_STATUS, _ensure_manual_check_source
+
+    _configure_librarr()
+    with transaction() as con:
+        manual_source_id = _ensure_manual_check_source(con)
+        checked_read_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,normalized_key,status,score) "
+                "VALUES(?,'Race Read Book','Race Author A','race-read-1',?,55.0)",
+                (manual_source_id, DORMANT_CHECK_STATUS),
+            ).lastrowid
+        )
+        checked_dismissed_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,normalized_key,status,score) "
+                "VALUES(?,'Race Dismissed Book','Race Author B','race-dismissed-1',?,55.0)",
+                (manual_source_id, DORMANT_CHECK_STATUS),
+            ).lastrowid
+        )
+        saved_manual_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,normalized_key,status,score) "
+                "VALUES(?,'Race Saved Manual','Race Author C','race-saved-1','saved',55.0)",
+                (manual_source_id,),
+            ).lastrowid
+        )
+        imported_manual_id = int(
+            con.execute(
+                "INSERT INTO candidates(source_id,title,author,normalized_key,status,score) "
+                "VALUES(?,'Race Imported Manual','Race Author D','race-imported-1','imported',55.0)",
+                (manual_source_id,),
+            ).lastrowid
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        token = client.post(
+            "/api/settings/api-tokens",
+            json={"name": "Checked Race", "scope": "read_write"},
+        ).json()["token"]
+        v1_headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. Checked candidate concurrently marked 'read' while wishlist request is in flight:
+        #    preserves 'read' and records librarr_imports='complete'.
+        def mark_read_during_inflight(request: httpx.Request) -> httpx.Response:
+            with transaction() as con:
+                con.execute("UPDATE candidates SET status='read' WHERE id=?", (checked_read_id,))
+            return httpx.Response(200, json={"id": "wl-race-read"})
+
+        respx.post("http://librarr:5050/api/wishlist").mock(side_effect=mark_read_during_inflight)
+        raced_read = client.post(
+            f"/api/recommendations/{checked_read_id}/import",
+            json={"media_type": "ebook"},
+        )
+        assert raced_read.status_code == 200
+        assert raced_read.json() == {"id": checked_read_id, "status": "read", "remote_id": "wl-race-read"}
+        assert row("SELECT status FROM candidates WHERE id=?", (checked_read_id,))["status"] == "read"
+        assert row("SELECT status FROM librarr_imports WHERE remote_id='wl-race-read'")["status"] == "complete"
+
+        # 2. Checked candidate concurrently marked 'dismissed' while wishlist request is in flight (via /api/v1):
+        #    preserves 'dismissed' and records librarr_imports='complete'.
+        def mark_dismissed_during_inflight(request: httpx.Request) -> httpx.Response:
+            with transaction() as con:
+                con.execute("UPDATE candidates SET status='dismissed' WHERE id=?", (checked_dismissed_id,))
+            return httpx.Response(200, json={"id": "wl-race-dismissed"})
+
+        respx.post("http://librarr:5050/api/wishlist").mock(side_effect=mark_dismissed_during_inflight)
+        raced_dismissed = client.post(
+            f"/api/v1/recommendations/{checked_dismissed_id}/import",
+            headers=v1_headers,
+            json={"media_type": "ebook"},
+        )
+        assert raced_dismissed.status_code == 200
+        assert raced_dismissed.json() == {
+            "id": checked_dismissed_id,
+            "status": "dismissed",
+            "remote_id": "wl-race-dismissed",
+        }
+        assert row("SELECT status FROM candidates WHERE id=?", (checked_dismissed_id,))["status"] == "dismissed"
+        assert row("SELECT status FROM librarr_imports WHERE remote_id='wl-race-dismissed'")["status"] == "complete"
+
+        # 3. Saved manual-check candidate concurrently restored back to 'checked' while wishlist request is in flight:
+        #    eligible_completion_statuses ('saved', 'imported') excludes 'checked' and preserves the restore.
+        def restore_saved_to_checked_during_inflight(request: httpx.Request) -> httpx.Response:
+            with transaction() as con:
+                con.execute(
+                    "UPDATE candidates SET status=? WHERE id=?",
+                    (DORMANT_CHECK_STATUS, saved_manual_id),
+                )
+            return httpx.Response(200, json={"id": "wl-race-restore-saved"})
+
+        respx.post("http://librarr:5050/api/wishlist").mock(side_effect=restore_saved_to_checked_during_inflight)
+        raced_saved = client.post(
+            f"/api/recommendations/{saved_manual_id}/import",
+            json={"media_type": "ebook"},
+        )
+        assert raced_saved.status_code == 200
+        assert raced_saved.json() == {
+            "id": saved_manual_id,
+            "status": DORMANT_CHECK_STATUS,
+            "remote_id": "wl-race-restore-saved",
+        }
+        assert row("SELECT status FROM candidates WHERE id=?", (saved_manual_id,))["status"] == DORMANT_CHECK_STATUS
+        assert row("SELECT status FROM librarr_imports WHERE remote_id='wl-race-restore-saved'")["status"] == "complete"
+
+        # 4. Imported manual-check candidate concurrently restored back to 'checked' while wishlist request is in flight:
+        #    eligible_completion_statuses ('saved', 'imported') excludes 'checked' and preserves the restore.
+        def restore_imported_to_checked_during_inflight(request: httpx.Request) -> httpx.Response:
+            with transaction() as con:
+                con.execute(
+                    "UPDATE candidates SET status=? WHERE id=?",
+                    (DORMANT_CHECK_STATUS, imported_manual_id),
+                )
+            return httpx.Response(200, json={"id": "wl-race-restore-imported"})
+
+        respx.post("http://librarr:5050/api/wishlist").mock(side_effect=restore_imported_to_checked_during_inflight)
+        raced_imported = client.post(
+            f"/api/v1/recommendations/{imported_manual_id}/import",
+            headers=v1_headers,
+            json={"media_type": "audiobook"},
+        )
+        assert raced_imported.status_code == 200
+        assert raced_imported.json() == {
+            "id": imported_manual_id,
+            "status": DORMANT_CHECK_STATUS,
+            "remote_id": "wl-race-restore-imported",
+        }
+        assert row("SELECT status FROM candidates WHERE id=?", (imported_manual_id,))["status"] == DORMANT_CHECK_STATUS
+        assert (
+            row("SELECT status FROM librarr_imports WHERE remote_id='wl-race-restore-imported'")["status"]
+            == "complete"
+        )
+

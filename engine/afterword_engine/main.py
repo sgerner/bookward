@@ -12165,7 +12165,7 @@ async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn |
             validate_candidate_run_id(con, candidate_id, run_id)
         except ValueError as exc:
             raise HTTPException(400, safe_error_message(exc)) from exc
-    if candidate["status"] not in {"recommended", "saved", "imported", "read"}:
+    if candidate["status"] not in {DORMANT_CHECK_STATUS, "recommended", "saved", "imported", "read"}:
         raise HTTPException(409, "Shortlist this book before importing it")
     config = private_settings()
     raw_librarr_url = str(config.get("librarr_url") or "").strip()
@@ -12194,7 +12194,7 @@ async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn |
     already_complete = bool(existing_attempt and existing_attempt["status"] == "complete")
     wishlist_target = None
     if not already_complete:
-        if candidate["status"] not in {"recommended", "saved", "imported"}:
+        if candidate["status"] not in {DORMANT_CHECK_STATUS, "recommended", "saved", "imported"}:
             raise HTTPException(409, "Shortlist this book before importing it")
         try:
             wishlist_target = await resolve_service_target_async(
@@ -12215,7 +12215,7 @@ async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn |
         if not current_before:
             raise HTTPException(404, "Recommendation not found")
         claimed_status = str(current_before["status"])
-        if claimed_status not in {"recommended", "saved", "imported", "read"}:
+        if claimed_status not in {DORMANT_CHECK_STATUS, "recommended", "saved", "imported", "read"}:
             raise HTTPException(409, "Shortlist this book before importing it")
         attempt = con.execute(
             "SELECT status, remote_id, "
@@ -12225,12 +12225,12 @@ async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn |
         ).fetchone()
         if attempt and attempt["status"] == "complete":
             current_status = claimed_status
-            if current_status in {"recommended", "saved", "imported"}:
+            if current_status in {DORMANT_CHECK_STATUS, "recommended", "saved", "imported"}:
                 if current_status != "imported":
                     con.execute(
                         "UPDATE candidates SET status='imported',updated_at=CURRENT_TIMESTAMP "
-                        "WHERE id=? AND status IN ('recommended','saved','imported')",
-                        (candidate_id,),
+                        "WHERE id=? AND status IN (?,'recommended','saved','imported')",
+                        (candidate_id, DORMANT_CHECK_STATUS),
                     )
                 current_status = "imported"
                 _record_librarr_import_in_connection(
@@ -12246,7 +12246,7 @@ async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn |
                 "remote_id": attempt["remote_id"],
                 "duplicate": True,
             }
-        if claimed_status not in {"recommended", "saved", "imported"}:
+        if claimed_status not in {DORMANT_CHECK_STATUS, "recommended", "saved", "imported"}:
             raise HTTPException(409, "Shortlist this book before importing it")
         if attempt and attempt["status"] == "pending" and attempt["pending_active"]:
             raise HTTPException(409, "This book is already being imported")
@@ -12318,11 +12318,16 @@ async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn |
             except ValueError:
                 data = {}
         remote_id = str(data.get("id", "imported"))
-        eligible_completion_statuses = (
-            ("recommended", "saved", "imported")
-            if claimed_status == "recommended"
-            else ("saved", "imported")
-        )
+        if claimed_status == DORMANT_CHECK_STATUS:
+            eligible_completion_statuses: tuple[str, ...] = (
+                DORMANT_CHECK_STATUS,
+                "saved",
+                "imported",
+            )
+        elif claimed_status == "recommended":
+            eligible_completion_statuses = ("recommended", "saved", "imported")
+        else:
+            eligible_completion_statuses = ("saved", "imported")
         with transaction() as con:
             con.execute(
                 "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id,media_type,handoff_kind,result_identity,result_title,error) "
