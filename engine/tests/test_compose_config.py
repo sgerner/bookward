@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_PATH = REPO_ROOT / "compose.yaml"
 COMPOSE_GPU_PATH = REPO_ROOT / "compose.gpu.yaml"
 DOTENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
-AGENTS_DOC_PATH = REPO_ROOT / "AGENTS.md"
+AGENTS_DOC_PATH = REPO_ROOT / "docs/agent-verification.md"
 README_DOC_PATH = REPO_ROOT / "README.md"
 WEB_DOCKERFILE_PATH = REPO_ROOT / "Dockerfile"
 ENGINE_DOCKERFILE_PATH = REPO_ROOT / "engine" / "Dockerfile"
@@ -160,7 +160,7 @@ def test_dotenv_example_and_readme_document_host_port():
     assert "`AFTERWORD_PUBLIC_URL`" in host_port_rows[0]
 
 
-@pytest.mark.parametrize("doc_path", [AGENTS_DOC_PATH, README_DOC_PATH], ids=["AGENTS.md", "README.md"])
+@pytest.mark.parametrize("doc_path", [AGENTS_DOC_PATH, README_DOC_PATH], ids=["agent-verification.md", "README.md"])
 def test_smoke_docs_isolate_dotenv_port_and_auth_overrides(doc_path: Path):
     doc_text = doc_path.read_text(encoding="utf-8")
     smoke_lines = _extract_smoke_section(doc_text)

@@ -48,7 +48,7 @@ function extractFirstTildeFence(markdownSource: string, sectionHeading: string):
     if (!inFence && line.startsWith("## ") && line.trim() !== sectionHeading) {
       break;
     }
-    if (line.startsWith("~~~")) {
+    if (line.startsWith("~~~") || line.startsWith("```")) {
       if (!inFence) {
         inFence = true;
         continue;
@@ -473,7 +473,7 @@ describe("CI web build-before-test workflow and client manifest guardrails", () 
   it("runs npm run build ahead of BOOKWARD_REQUIRE_CLIENT_MANIFEST=1 npm test in ci.yml, publish.yml, AGENTS.md, and README.md", () => {
     const ciSource = readRepoFile(".github/workflows/ci.yml");
     const publishSource = readRepoFile(".github/workflows/publish.yml");
-    const agentsSource = readRepoFile("AGENTS.md");
+    const agentsSource = readRepoFile("docs/agent-verification.md");
     const readmeSource = readRepoFile("README.md");
     const dockerfileSource = readRepoFile("Dockerfile");
     const pageLoadSpecSource = readRepoFile("src/routes/page-load.spec.ts");
@@ -516,7 +516,7 @@ describe("CI web build-before-test workflow and client manifest guardrails", () 
     const live = {
       ciSource: readRepoFile(".github/workflows/ci.yml"),
       publishSource: readRepoFile(".github/workflows/publish.yml"),
-      agentsSource: readRepoFile("AGENTS.md"),
+      agentsSource: readRepoFile("docs/agent-verification.md"),
       readmeSource: readRepoFile("README.md"),
       dockerfileSource: readRepoFile("Dockerfile"),
       pageLoadSpecSource: readRepoFile("src/routes/page-load.spec.ts"),
