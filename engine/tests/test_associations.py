@@ -503,3 +503,137 @@ def test_run_association_provider_persist_false_never_writes_sources_on_failure(
     assert row("SELECT * FROM sources WHERE url='association://google_books_ephemeral'") is None
     failed = row("SELECT status,error FROM association_runs WHERE provider='google_books_ephemeral'")
     assert failed == {"status": "failed", "error": "quota exceeded"}
+
+
+def test_run_association_provider_marks_cancelled_run_failed(database):
+    started = asyncio.Event()
+
+    class HangingProvider:
+        provider = "cancelled_demo"
+
+        async def collect(self, _reads):
+            started.set()
+            await asyncio.Future()
+
+    async def _run():
+        task = asyncio.create_task(run_association_provider(HangingProvider(), []))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run())
+
+    cancelled = row(
+        "SELECT status,error,finished_at FROM association_runs WHERE provider='cancelled_demo'"
+    )
+    assert cancelled is not None
+    assert cancelled["status"] == "failed"
+    assert cancelled["error"] == "Interrupted before completion"
+    assert cancelled["finished_at"] is not None
+    assert row("SELECT * FROM sources WHERE url='association://cancelled_demo'") is None
+
+
+def test_run_association_provider_cancellation_preserves_cancelled_job_fence(database):
+    from afterword_engine.jobs import bind_job_claim
+
+    started = asyncio.Event()
+
+    class HangingProvider:
+        provider = "worker_cancelled_demo"
+
+        async def collect(self, _reads):
+            started.set()
+            await asyncio.Future()
+
+    async def _run():
+        with bind_job_claim("job-assoc-1", "lease-assoc-1") as claim:
+            task = asyncio.create_task(run_association_provider(HangingProvider(), []))
+            await started.wait()
+            claim.mark_cancelled()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(_run())
+
+    cancelled = row(
+        "SELECT status,error,finished_at FROM association_runs WHERE provider='worker_cancelled_demo'"
+    )
+    assert cancelled is not None
+    assert cancelled["status"] == "running"
+    assert not cancelled["error"]
+    assert cancelled["finished_at"] is None
+
+
+@pytest.mark.parametrize(
+    "cleanup_error_factory",
+    [
+        lambda: __import__("afterword_engine.database", fromlist=["RestoreEpochError"]).RestoreEpochError("epoch changed"),
+        lambda: __import__("afterword_engine.tenancy", fromlist=["ProfileDeletedError"]).ProfileDeletedError("profile deleted"),
+        lambda: __import__("sqlite3").OperationalError("database is locked"),
+    ],
+)
+def test_run_association_provider_cancellation_guards_finish_errors(
+    database, monkeypatch, cleanup_error_factory
+):
+    from afterword_engine import associations as associations_module
+
+    started = asyncio.Event()
+
+    class HangingProvider:
+        provider = "guarded_cancel_demo"
+
+        async def collect(self, _reads):
+            started.set()
+            await asyncio.Future()
+
+    def failing_finish(*_args, **_kwargs):
+        raise cleanup_error_factory()
+
+    monkeypatch.setattr(associations_module, "finish_association_run", failing_finish)
+
+    async def _run():
+        task = asyncio.create_task(run_association_provider(HangingProvider(), []))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run())
+
+
+def test_lifespan_startup_preserves_running_associations(tmp_path: Path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from afterword_engine import profiles
+    from afterword_engine.main import app
+    from afterword_engine.tenancy import profile_scope
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    profiles.initialize_auth()
+    profiles.create_first_admin("owner", "owner-password-with-enough-length")
+    alice = profiles.create_account("alice", "alice-password-with-enough-length")
+
+    for pid, run_id in (("legacy", "legacy-live-run"), (alice["profile_id"], "alice-live-run")):
+        with profile_scope(pid):
+            initialize(seed_demo=False)
+            with transaction() as con:
+                con.execute(
+                    "INSERT INTO association_runs(id,provider,status,seed_count) VALUES(?,?,?,?)",
+                    (run_id, "openlibrary_lists", "running", 2),
+                )
+
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+
+    for pid, run_id in (("legacy", "legacy-live-run"), (alice["profile_id"], "alice-live-run")):
+        with profile_scope(pid):
+            reconciled = row(
+                "SELECT status,error,finished_at FROM association_runs WHERE id=?",
+                (run_id,),
+            )
+            assert reconciled is not None
+            assert reconciled["status"] == "running"
+            assert not reconciled["error"]
+            assert reconciled["finished_at"] is None

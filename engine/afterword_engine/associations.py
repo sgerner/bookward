@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 import json
+import logging
 import re
 import time
 from typing import Any, Protocol
@@ -34,7 +35,9 @@ from .security import safe_error_message
 from .tenancy import ProfileDeletedError
 
 
+LOGGER = logging.getLogger(__name__)
 OPEN_LIBRARY_LISTS_PROVIDER = "openlibrary_lists"
+_INTERRUPTED_ASSOCIATION_RUN_ERROR = "Interrupted before completion"
 
 _ASSOCIATION_ERROR_FALLBACK = "The request could not be completed."
 _ASSOCIATION_TOKEN_RE = re.compile(r"\bbkw_[A-Za-z0-9_-]+")
@@ -292,7 +295,7 @@ def finish_association_run(
 ) -> None:
     with transaction() as con:
         con.execute(
-            "UPDATE association_runs SET status=?,edge_count=?,error=?,finished_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE association_runs SET status=?,edge_count=?,error=?,finished_at=CURRENT_TIMESTAMP WHERE id=? AND status='running'",
             (status, edge_count, error[:1000] if error else None, run_id),
         )
 
@@ -502,6 +505,21 @@ async def run_association_provider(
             if persist
             else 0
         )
+    except asyncio.CancelledError:
+        try:
+            await run_fenced_write_stage(
+                finish_association_run,
+                run_id,
+                status="failed",
+                error=_INTERRUPTED_ASSOCIATION_RUN_ERROR,
+            )
+        except (Exception, asyncio.CancelledError):
+            LOGGER.debug(
+                "Could not mark cancelled association run %s as failed",
+                run_id,
+                exc_info=True,
+            )
+        raise
     except (RestoreEpochError, JobClaimError, ProfileDeletedError):
         raise
     except Exception as exc:

@@ -6222,3 +6222,107 @@ def test_clear_interrupted_restore_journal_tolerates_chmod_and_retains_journal_o
         assert key_path.read_bytes() == original_key
     finally:
         file_permissions.clear_chmod_warning_cache()
+
+
+def test_stage_restored_database_reconciles_running_association_runs(
+    database, tmp_path: Path
+):
+    import shutil
+
+    snapshot = tmp_path / "running_assoc_snapshot.sqlite3"
+    with db_module.transaction() as con:
+        con.execute(
+            "INSERT INTO association_runs(id,provider,status,seed_count,edge_count,error,finished_at) "
+            "VALUES('assoc-running','openlibrary_lists','running',4,0,NULL,NULL), "
+            "      ('assoc-complete','openlibrary_lists','complete',4,3,NULL,'2026-01-01 00:00:00'), "
+            "      ('assoc-failed','librarything','failed',2,0,'boom','2026-01-02 00:00:00')"
+        )
+    shutil.copy2(settings.db, snapshot)
+
+    staged, _ = backups._stage_restored_database(
+        snapshot,
+        tmp_path,
+        minimum_epoch=1,
+        migrate=False,
+    )
+    try:
+        con = sqlite3.connect(staged)
+        con.row_factory = sqlite3.Row
+        try:
+            running = dict(
+                con.execute(
+                    "SELECT status,error,finished_at FROM association_runs WHERE id='assoc-running'"
+                ).fetchone()
+            )
+            assert running["status"] == "failed"
+            assert running["error"] == "Interrupted before backup restore"
+            assert running["finished_at"] is not None
+
+            complete = dict(
+                con.execute(
+                    "SELECT status,error,finished_at FROM association_runs WHERE id='assoc-complete'"
+                ).fetchone()
+            )
+            assert complete == {
+                "status": "complete",
+                "error": None,
+                "finished_at": "2026-01-01 00:00:00",
+            }
+
+            failed = dict(
+                con.execute(
+                    "SELECT status,error,finished_at FROM association_runs WHERE id='assoc-failed'"
+                ).fetchone()
+            )
+            assert failed == {
+                "status": "failed",
+                "error": "boom",
+                "finished_at": "2026-01-02 00:00:00",
+            }
+        finally:
+            con.close()
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def test_stage_restored_database_handles_legacy_association_runs_schema(
+    database, tmp_path: Path
+):
+    legacy_snapshot = tmp_path / "legacy_assoc_schema.sqlite3"
+    con = sqlite3.connect(legacy_snapshot)
+    try:
+        con.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+        con.execute("INSERT INTO schema_migrations(version) VALUES(7)")
+        con.execute(
+            "CREATE TABLE association_runs ("
+            "id TEXT PRIMARY KEY, provider TEXT NOT NULL, status TEXT NOT NULL)"
+        )
+        con.execute(
+            "INSERT INTO association_runs(id,provider,status) "
+            "VALUES('legacy-running','openlibrary_lists','running'), "
+            "      ('legacy-complete','openlibrary_lists','complete')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    staged, _ = backups._stage_restored_database(
+        legacy_snapshot,
+        tmp_path,
+        minimum_epoch=1,
+        migrate=False,
+    )
+    try:
+        check = sqlite3.connect(staged)
+        try:
+            rows_map = dict(
+                check.execute("SELECT id,status FROM association_runs").fetchall()
+            )
+            assert rows_map == {
+                "legacy-running": "failed",
+                "legacy-complete": "complete",
+            }
+        finally:
+            check.close()
+    finally:
+        staged.unlink(missing_ok=True)
