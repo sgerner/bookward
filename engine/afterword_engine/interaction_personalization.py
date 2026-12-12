@@ -14,32 +14,13 @@ import sqlite3
 import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from contextlib import nullcontext
 from datetime import UTC, datetime
-from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
 from .config import settings
 from .database import rows
-
-
-@lru_cache(maxsize=1)
-def _blas_controller():
-    try:
-        from threadpoolctl import ThreadpoolController
-
-        return ThreadpoolController()
-    except Exception:
-        return None
-
-
-def _single_thread_blas():
-    controller = _blas_controller()
-    if controller is None:
-        return nullcontext()
-    return controller.limit(limits=1, user_api="blas")
 from .embeddings import content_hash, resolve_embedding_target
 from .event_reversals import (
     effective_event_datetime,
@@ -60,7 +41,7 @@ from .identity import (
     book_row_author_identity_keys_readonly,
     book_row_slate_author_keys_readonly,
 )
-from .ranking import insert_ranked_explanation
+from .ranking import _single_thread_blas, insert_ranked_explanation
 from .scoring import document
 from .subjects import (
     NOISE_SUBJECTS,

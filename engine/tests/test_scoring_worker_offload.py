@@ -18,6 +18,7 @@ from afterword_engine import (
     backups,
     database as db_module,
     ingestion,
+    interaction_personalization,
     jobs,
     main,
     profiles,
@@ -2079,3 +2080,275 @@ def test_concurrent_csv_import_thread_background_scoring_and_reading_history_bur
             )
 
     asyncio.run(run())
+
+
+class _FakeBlasController:
+    def __init__(
+        self,
+        *,
+        initial_threads: int = 8,
+        fail_on_limit: bool = False,
+        fail_on_enter: bool = False,
+    ) -> None:
+        self.initial_threads = initial_threads
+        self.active_threads = initial_threads
+        self.fail_on_limit = fail_on_limit
+        self.fail_on_enter = fail_on_enter
+        self.limit_calls: list[tuple[int | None, str | None]] = []
+        self.enter_calls = 0
+        self.exit_calls = 0
+
+    def limit(self, *, limits: int | None = None, user_api: str | None = None):
+        self.limit_calls.append((limits, user_api))
+        if self.fail_on_limit:
+            raise RuntimeError("simulated controller.limit failure")
+        controller = self
+
+        class _Limiter:
+            def __enter__(self):
+                if controller.fail_on_enter:
+                    raise RuntimeError("simulated limiter.__enter__ failure")
+                controller.enter_calls += 1
+                if limits is not None:
+                    controller.active_threads = limits
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                controller.exit_calls += 1
+                controller.active_threads = controller.initial_threads
+                return False
+
+        return _Limiter()
+
+
+def test_shared_single_thread_blas_guard_synchronizes_overlapping_threads(monkeypatch):
+    assert interaction_personalization._single_thread_blas is ranking._single_thread_blas
+
+    controller = _FakeBlasController(initial_threads=8)
+    monkeypatch.setattr(ranking, "_blas_controller", lambda: controller)
+    monkeypatch.setattr(ranking, "_BLAS_LIMIT_DEPTH", 0)
+    monkeypatch.setattr(ranking, "_BLAS_LIMIT_CONTEXT", None)
+
+    both_inside = threading.Barrier(2, timeout=5.0)
+    first_exited = threading.Event()
+    observations: dict[str, object] = {}
+    errors: list[BaseException] = []
+
+    def ranking_worker() -> None:
+        try:
+            with ranking._single_thread_blas():
+                both_inside.wait()
+                observations["ranking_threads_overlap"] = controller.active_threads
+                observations["ranking_depth_overlap"] = ranking._BLAS_LIMIT_DEPTH
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+        finally:
+            first_exited.set()
+
+    def personalization_worker() -> None:
+        try:
+            with interaction_personalization._single_thread_blas():
+                both_inside.wait()
+                observations["personalization_threads_overlap"] = (
+                    controller.active_threads
+                )
+                assert first_exited.wait(timeout=5.0)
+                observations["threads_after_first_exit"] = controller.active_threads
+                observations["exit_calls_after_first_exit"] = controller.exit_calls
+                observations["depth_after_first_exit"] = ranking._BLAS_LIMIT_DEPTH
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    t1 = threading.Thread(target=ranking_worker)
+    t2 = threading.Thread(target=personalization_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert not errors
+    assert not t1.is_alive() and not t2.is_alive()
+    assert observations == {
+        "ranking_threads_overlap": 1,
+        "ranking_depth_overlap": 2,
+        "personalization_threads_overlap": 1,
+        "threads_after_first_exit": 1,
+        "exit_calls_after_first_exit": 0,
+        "depth_after_first_exit": 1,
+    }
+    assert controller.limit_calls == [(1, "blas")]
+    assert controller.enter_calls == 1
+    assert controller.exit_calls == 1
+    assert controller.active_threads == 8
+    assert ranking._BLAS_LIMIT_DEPTH == 0
+    assert ranking._BLAS_LIMIT_CONTEXT is None
+
+
+def test_shared_single_thread_blas_guard_with_real_controller():
+    controller = ranking._blas_controller()
+    if controller is None:
+        pytest.skip("threadpoolctl controller unavailable")
+
+    def _blas_thread_counts() -> list[int]:
+        return [
+            int(info["num_threads"])
+            for info in controller.info()
+            if info.get("user_api") == "blas"
+        ]
+
+    before = _blas_thread_counts()
+    if not before:
+        pytest.skip("no BLAS runtime reported by threadpoolctl")
+
+    both_inside = threading.Barrier(2, timeout=5.0)
+    first_exited = threading.Event()
+    observed_while_second_active: list[int] = []
+    errors: list[BaseException] = []
+
+    def worker_a() -> None:
+        try:
+            with ranking._single_thread_blas():
+                both_inside.wait()
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+        finally:
+            first_exited.set()
+
+    def worker_b() -> None:
+        try:
+            with interaction_personalization._single_thread_blas():
+                both_inside.wait()
+                assert first_exited.wait(timeout=5.0)
+                observed_while_second_active.extend(_blas_thread_counts())
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker_a)
+    t2 = threading.Thread(target=worker_b)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert not errors
+    assert observed_while_second_active == [1] * len(before)
+    assert _blas_thread_counts() == before
+    assert ranking._BLAS_LIMIT_DEPTH == 0
+    assert ranking._BLAS_LIMIT_CONTEXT is None
+
+
+def test_single_thread_blas_guard_edge_cases(monkeypatch):
+    monkeypatch.setattr(ranking, "_BLAS_LIMIT_DEPTH", 0)
+    monkeypatch.setattr(ranking, "_BLAS_LIMIT_CONTEXT", None)
+
+    # 1. None controller acts as a no-op without modifying counters or context.
+    monkeypatch.setattr(ranking, "_blas_controller", lambda: None)
+    with ranking._single_thread_blas():
+        assert ranking._BLAS_LIMIT_DEPTH == 0
+        assert ranking._BLAS_LIMIT_CONTEXT is None
+    assert ranking._BLAS_LIMIT_DEPTH == 0
+    assert ranking._BLAS_LIMIT_CONTEXT is None
+
+    # 2. Nested calls on the same thread work without deadlock and restore once.
+    controller = _FakeBlasController(initial_threads=4)
+    monkeypatch.setattr(ranking, "_blas_controller", lambda: controller)
+    with ranking._single_thread_blas():
+        assert controller.active_threads == 1
+        assert ranking._BLAS_LIMIT_DEPTH == 1
+        with interaction_personalization._single_thread_blas():
+            assert controller.active_threads == 1
+            assert ranking._BLAS_LIMIT_DEPTH == 2
+            assert controller.enter_calls == 1
+            assert controller.exit_calls == 0
+        assert controller.active_threads == 1
+        assert ranking._BLAS_LIMIT_DEPTH == 1
+        assert controller.exit_calls == 0
+    assert controller.active_threads == 4
+    assert controller.enter_calls == 1
+    assert controller.exit_calls == 1
+    assert ranking._BLAS_LIMIT_DEPTH == 0
+    assert ranking._BLAS_LIMIT_CONTEXT is None
+
+    # 3. Exception inside the block restores the limit cleanly on exit.
+    with pytest.raises(ValueError, match="boom"):
+        with ranking._single_thread_blas():
+            assert controller.active_threads == 1
+            assert ranking._BLAS_LIMIT_DEPTH == 1
+            raise ValueError("boom")
+    assert controller.active_threads == 4
+    assert controller.enter_calls == 2
+    assert controller.exit_calls == 2
+    assert ranking._BLAS_LIMIT_DEPTH == 0
+    assert ranking._BLAS_LIMIT_CONTEXT is None
+
+    # 4. Concurrent thread error does not restore early while peer is active.
+    both_inside = threading.Barrier(2, timeout=5.0)
+    failing_exited = threading.Event()
+    peer_observations: dict[str, int] = {}
+    peer_errors: list[BaseException] = []
+
+    def failing_worker() -> None:
+        try:
+            with ranking._single_thread_blas():
+                both_inside.wait()
+                raise RuntimeError("worker failed")
+        except RuntimeError:
+            pass
+        finally:
+            failing_exited.set()
+
+    def healthy_worker() -> None:
+        try:
+            with interaction_personalization._single_thread_blas():
+                both_inside.wait()
+                assert failing_exited.wait(timeout=5.0)
+                peer_observations["threads"] = controller.active_threads
+                peer_observations["depth"] = ranking._BLAS_LIMIT_DEPTH
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            peer_errors.append(exc)
+
+    tf = threading.Thread(target=failing_worker)
+    th = threading.Thread(target=healthy_worker)
+    tf.start()
+    th.start()
+    tf.join(timeout=5.0)
+    th.join(timeout=5.0)
+    assert not peer_errors
+    assert peer_observations == {"threads": 1, "depth": 1}
+    assert controller.active_threads == 4
+    assert ranking._BLAS_LIMIT_DEPTH == 0
+    assert ranking._BLAS_LIMIT_CONTEXT is None
+
+    # 5. Entry failure in controller.limit or __enter__ does not leak depth/context.
+    failing_limit = _FakeBlasController(initial_threads=4, fail_on_limit=True)
+    monkeypatch.setattr(ranking, "_blas_controller", lambda: failing_limit)
+    with pytest.raises(RuntimeError, match="simulated controller.limit failure"):
+        with ranking._single_thread_blas():
+            pytest.fail("body should not execute when controller.limit fails")
+    assert ranking._BLAS_LIMIT_DEPTH == 0
+    assert ranking._BLAS_LIMIT_CONTEXT is None
+    assert failing_limit.exit_calls == 0
+
+    failing_enter = _FakeBlasController(initial_threads=4, fail_on_enter=True)
+    monkeypatch.setattr(ranking, "_blas_controller", lambda: failing_enter)
+    with pytest.raises(RuntimeError, match="simulated limiter.__enter__ failure"):
+        with ranking._single_thread_blas():
+            pytest.fail("body should not execute when limiter.__enter__ fails")
+    assert ranking._BLAS_LIMIT_DEPTH == 0
+    assert ranking._BLAS_LIMIT_CONTEXT is None
+    assert failing_enter.exit_calls == 0
+
+
+def test_engine_dockerfile_pins_blas_and_omp_threads():
+    dockerfile_path = Path(__file__).resolve().parents[1] / "Dockerfile"
+    text = dockerfile_path.read_text(encoding="utf-8")
+    runtime_stage = text.split("AS runtime", maxsplit=1)[1]
+    env_lines = [
+        line.strip()
+        for line in runtime_stage.splitlines()
+        if line.strip().startswith("ENV ")
+    ]
+    assert env_lines
+    env_tokens = " ".join(env_lines).split()
+    assert "OPENBLAS_NUM_THREADS=1" in env_tokens
+    assert "OMP_NUM_THREADS=1" in env_tokens
