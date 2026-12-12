@@ -1,5 +1,7 @@
 # Agent verification reference
 
+## Local verification checks
+
 ```bash
 # Frontend (npm test requires headless Chrome or Chromium; set CHROME_BIN=/path/to/chrome to override.
 # vite.config.ts routes specs across server, runes, chromium, and chromium-runes by filename suffix
