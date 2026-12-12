@@ -164,6 +164,7 @@ function createSessionHarness(options: {
     activeView: options.activeView ?? "discover",
     search: "",
     genre: "",
+    sourceId: null as number | null,
     digestRequested: false,
     ssrRunId: options.ssrRunId ?? "",
     workspaceBooks: [...(options.workspaceBooks ?? [])],
@@ -219,9 +220,11 @@ function createSessionHarness(options: {
   };
 
   const hasActiveFilter = () =>
-    Boolean(state.search.trim() || state.genre.trim());
+    Boolean(state.search.trim() || state.genre.trim() || state.sourceId !== null);
   const activeFilterKey = () =>
-    `${state.search.trim().toLowerCase()}::${state.genre.trim().toLowerCase()}`;
+    state.sourceId !== null
+      ? `${state.search.trim().toLowerCase()}::${state.genre.trim().toLowerCase()}::${state.sourceId}`
+      : `${state.search.trim().toLowerCase()}::${state.genre.trim().toLowerCase()}`;
 
   const getDiscoverViewBooks = (): TestBook[] => {
     if (hasActiveFilter()) {
@@ -271,6 +274,7 @@ function createSessionHarness(options: {
       activeFilterKey: activeFilterKey(),
       search: state.search,
       genre: state.genre,
+      sourceId: state.sourceId,
       digestRequested: state.digestRequested,
       ssrRunId: state.ssrRunId,
     }),
@@ -3285,5 +3289,132 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
       "/api/recommendations?status=recommended&limit=8&offset=8&seed_run_id=run-filtered-dup-seed&search=dune",
       "/api/recommendations?status=recommended&limit=8&offset=16&seed_run_id=run-filtered-dup-seed&search=dune",
     ]);
+  });
+
+  it("prioritizes filtered and filtered-pagination retry modes on uninitialized source-link sessions while keeping initial and unfiltered retries scoped to startOrRefreshRun(false)", async () => {
+    const requestedUrls: string[] = [];
+    let shouldFail = true;
+
+    const fetchFn = ((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      requestedUrls.push(`${url.pathname}${url.search}`);
+      if (shouldFail) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: "Temporary source failure" }), {
+            status: 503,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+      const sourceId = url.searchParams.get("source_id");
+      const search = url.searchParams.get("search") ?? "";
+      if (sourceId && offset > 0) {
+        return Promise.resolve(
+          Response.json({
+            items: [makeBook(802, "recommended", "run-source-7")],
+            has_more: false,
+            recommendation_run_id: "run-source-7",
+          }),
+        );
+      }
+      if (sourceId || search) {
+        return Promise.resolve(
+          Response.json({
+            items: [makeBook(801, "recommended", "run-source-7")],
+            has_more: true,
+            recommendation_run_id: "run-source-7",
+          }),
+        );
+      }
+      return Promise.resolve(
+        Response.json({
+          items: [makeBook(901, "recommended", "run-unfiltered-1")],
+          has_more: false,
+          recommendation_run_id: "run-unfiltered-1",
+        }),
+      );
+    }) as unknown as typeof fetch;
+
+    const harness = createSessionHarness({
+      activeView: "discover",
+      ssrRunId: "",
+      workspaceBooks: [],
+      fetchFn,
+    });
+
+    // Simulate opening /?source=7 where no unfiltered run has been initialized yet.
+    expect(harness.getActiveRunId()).toBe("");
+    expect(harness.state.discoverSessionInitializedOverride).toBe(false);
+    harness.state.sourceId = 7;
+    harness.state.search = "orbit";
+
+    // 1. Filtered search fails -> retryMode="filtered" -> retry() must call reloadFiltered(), NOT startOrRefreshRun(false).
+    shouldFail = true;
+    await harness.controller.reloadFiltered();
+    expect(harness.state.discoverRunRetryMode).toBe("filtered");
+    expect(harness.state.discoverLoadError).toBe("Temporary source failure");
+    expect(harness.state.filteredDiscoverPending).toBe(false);
+
+    shouldFail = false;
+    await harness.controller.retry();
+    expect(requestedUrls.at(-1)).toBe(
+      "/api/recommendations?status=recommended&limit=8&offset=0&search=orbit&source_id=7",
+    );
+    expect(harness.state.discoverLoadError).toBe("");
+    expect(harness.state.discoverRunRetryMode).toBe("none");
+    expect(harness.state.filteredDiscoverPending).toBe(false);
+    expect(harness.state.filteredDiscoverBooks.map((b) => b.id)).toEqual([801]);
+    expect(harness.state.discoverSessionInitializedOverride).toBe(false);
+    expect(harness.getActiveRunId()).toBe("");
+
+    // 2. Filtered pagination fails while unfiltered session is still uninitialized -> retryMode="filtered-pagination" -> retry() must call loadMore().
+    harness.state.discoverVisibleCount = 8;
+    shouldFail = true;
+    await harness.controller.loadMore();
+    expect(harness.state.discoverRunRetryMode).toBe("filtered-pagination");
+    expect(harness.state.discoverLoadError).toBe("Temporary source failure");
+
+    shouldFail = false;
+    await harness.controller.retry();
+    expect(requestedUrls.at(-1)).toBe(
+      "/api/recommendations?status=recommended&limit=8&offset=1&seed_run_id=run-source-7&search=orbit&source_id=7",
+    );
+    expect(harness.state.discoverLoadError).toBe("");
+    expect(harness.state.discoverRunRetryMode).toBe("none");
+    expect(harness.state.filteredDiscoverPending).toBe(false);
+    expect(harness.state.filteredDiscoverBooks.map((b) => b.id)).toEqual([
+      801, 802,
+    ]);
+    expect(harness.state.discoverSessionInitializedOverride).toBe(false);
+
+    // 3. Explicit retryMode="initial" still routes to startOrRefreshRun(false) even when filters are active.
+    shouldFail = true;
+    await harness.controller.startOrRefreshRun(false);
+    expect(harness.state.discoverRunRetryMode).toBe("initial");
+
+    shouldFail = false;
+    await harness.controller.retry();
+    expect(requestedUrls.at(-1)).toBe(
+      "/api/recommendations?status=recommended&limit=24&offset=0",
+    );
+    expect(harness.state.discoverSessionInitializedOverride).toBe(true);
+    expect(harness.getActiveRunId()).toBe("run-unfiltered-1");
+
+    // 4. Unfiltered session with no active run and uninitialized state still routes retry() to startOrRefreshRun(false).
+    const unfilteredHarness = createSessionHarness({
+      activeView: "discover",
+      ssrRunId: "",
+      workspaceBooks: [],
+      fetchFn,
+    });
+    requestedUrls.length = 0;
+    shouldFail = false;
+    await unfilteredHarness.controller.retry();
+    expect(requestedUrls).toEqual([
+      "/api/recommendations?status=recommended&limit=24&offset=0",
+    ]);
+    expect(unfilteredHarness.state.discoverSessionInitializedOverride).toBe(true);
+    expect(unfilteredHarness.getActiveRunId()).toBe("run-unfiltered-1");
   });
 });
