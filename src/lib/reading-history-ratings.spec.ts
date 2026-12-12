@@ -21,6 +21,7 @@ import {
   getOrCreateReadingHistoryCacheEntry,
   markCachedReadingHistoryDate,
   markCachedReadingHistoryRating,
+  markCachedReadingHistoryReview,
   markCachedReadingHistorySource,
   subscribeCachedReadingHistoryItems,
 } from "./components/reader/shared-rating-session";
@@ -1125,6 +1126,45 @@ describe("reading history controller & cache unchanged notifications", () => {
     });
     expect(listener).toHaveBeenCalledTimes(3);
 
+    // Review patches skip unchanged/absent values and isolate distinct cache keys.
+    const otherCacheKey = {};
+    const otherEntry = getOrCreateReadingHistoryCacheEntry(otherCacheKey);
+    const otherInitialItems = [
+      {
+        ...entry.items[0],
+        review: "Other profile review",
+      },
+    ];
+    otherEntry.items = otherInitialItems;
+    const otherListener = vi.fn();
+    const unsubscribeOther = subscribeCachedReadingHistoryItems(otherCacheKey, otherListener);
+    otherListener.mockClear();
+
+    markCachedReadingHistoryReview(cacheKey, 999, { review: "Ignored" });
+    markCachedReadingHistoryReview(cacheKey, 10, { review: "" });
+    expect(listener).toHaveBeenCalledTimes(3);
+
+    markCachedReadingHistoryReview(cacheKey, 10, {
+      review: "A haunting, atmospheric novel.",
+      source: "manual",
+    });
+    expect(listener).toHaveBeenCalledTimes(4);
+    expect(entry.items[0]).toMatchObject({
+      review: "A haunting, atmospheric novel.",
+      source: "manual",
+    });
+    expect(otherListener).not.toHaveBeenCalled();
+    expect(otherEntry.items).toBe(otherInitialItems);
+    expect(otherEntry.items[0].review).toBe("Other profile review");
+
+    // Repeating the same review + source emits nothing.
+    markCachedReadingHistoryReview(cacheKey, 10, {
+      review: "A haunting, atmospheric novel.",
+      source: "manual",
+    });
+    expect(listener).toHaveBeenCalledTimes(4);
+
+    unsubscribeOther();
     unsubscribe();
   });
 });
