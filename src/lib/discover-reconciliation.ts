@@ -6,6 +6,7 @@ import {
   runPagedRecommendationsRequest,
   type BookStatusDelta,
   type PagedRecommendationsOutcome,
+  type SimilarAnchor,
   type SliceRecommendationRunIds,
   type WorkspaceBookSlices,
 } from "./page-state.js";
@@ -434,6 +435,8 @@ export type DiscoverSessionContext = {
   search: string;
   genre: string;
   sourceId?: number | null;
+  similarToRead?: number | null;
+  similarToCandidate?: number | null;
   digestRequested: boolean;
   digestVisible?: boolean;
   ssrRunId: string;
@@ -488,6 +491,7 @@ export type DiscoverSessionStatePatch<T extends ReconcilableBook> = {
   filteredDiscoverHasMore: boolean;
   filteredDiscoverLoadedKey: string;
   filteredDiscoverPending: boolean;
+  discoverSimilarAnchor: SimilarAnchor | null;
   unfilteredDecisionOffset: number;
   queriedDecisionOffset: number;
   discoverVisibleCount: number;
@@ -531,6 +535,8 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     searchQuery: string,
     selectedGenre: string,
     selectedSourceId?: number | null,
+    selectedSimilarToRead?: number | null,
+    selectedSimilarToCandidate?: number | null,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1130,6 +1136,8 @@ export function createDiscoverSessionController<
     searchQuery: string,
     selectedGenre: string,
     selectedSourceId: number | null = null,
+    selectedSimilarToRead: number | null = null,
+    selectedSimilarToCandidate: number | null = null,
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1142,11 +1150,29 @@ export function createDiscoverSessionController<
       selectedSourceId > 0
         ? selectedSourceId
         : null;
+    const normalizedSimilarToRead =
+      typeof selectedSimilarToRead === "number" &&
+      Number.isSafeInteger(selectedSimilarToRead) &&
+      selectedSimilarToRead > 0
+        ? selectedSimilarToRead
+        : null;
+    const normalizedSimilarToCandidate =
+      normalizedSimilarToRead === null &&
+      typeof selectedSimilarToCandidate === "number" &&
+      Number.isSafeInteger(selectedSimilarToCandidate) &&
+      selectedSimilarToCandidate > 0
+        ? selectedSimilarToCandidate
+        : null;
+    const hasSimilarityFilter =
+      normalizedSimilarToRead !== null || normalizedSimilarToCandidate !== null;
     // Reset continuation seed whenever starting a new filtered slate, and do
-    // not inherit the unfiltered Discover run seed when scoping to a source so
-    // paginated offsets never mix slates across sources.
+    // not inherit the unfiltered Discover run seed when scoping to a source or
+    // similarity anchor so paginated offsets never mix slates.
     filteredContinuationSeed = "";
-    const seedRunId = normalizedSourceId !== null ? "" : getActiveRunId(slices, ctx);
+    const seedRunId =
+      normalizedSourceId !== null || hasSimilarityFilter
+        ? ""
+        : getActiveRunId(slices, ctx);
     inFlightFilterKey = key;
 
     try {
@@ -1159,6 +1185,12 @@ export function createDiscoverSessionController<
           search: searchQuery,
           genre: selectedGenre,
           ...(normalizedSourceId !== null ? { sourceId: normalizedSourceId } : {}),
+          ...(normalizedSimilarToRead !== null
+            ? { similarToRead: normalizedSimilarToRead }
+            : {}),
+          ...(normalizedSimilarToCandidate !== null
+            ? { similarToCandidate: normalizedSimilarToCandidate }
+            : {}),
         },
         headers: ctx.headers,
         fallbackError,
@@ -1263,6 +1295,9 @@ export function createDiscoverSessionController<
             filteredDiscoverHasMore: result.items.length > 0 && result.hasMore,
             filteredDiscoverLoadedKey: key,
             filteredDiscoverPending: false,
+            ...(hasSimilarityFilter
+              ? { discoverSimilarAnchor: result.similarAnchor ?? null }
+              : {}),
             discoverRunRetryMode: "none",
             discoverVisibleCount: pageSize,
             ...(latestCtx.activeView === "discover"
@@ -1306,6 +1341,8 @@ export function createDiscoverSessionController<
       ctx.search.trim(),
       ctx.genre.trim(),
       ctx.sourceId ?? null,
+      ctx.similarToRead ?? null,
+      ctx.similarToCandidate ?? null,
     );
   }
 
@@ -1361,8 +1398,24 @@ export function createDiscoverSessionController<
       ctx.sourceId > 0
         ? ctx.sourceId
         : null;
+    const normalizedSimilarToRead =
+      typeof ctx.similarToRead === "number" &&
+      Number.isSafeInteger(ctx.similarToRead) &&
+      ctx.similarToRead > 0
+        ? ctx.similarToRead
+        : null;
+    const normalizedSimilarToCandidate =
+      normalizedSimilarToRead === null &&
+      typeof ctx.similarToCandidate === "number" &&
+      Number.isSafeInteger(ctx.similarToCandidate) &&
+      ctx.similarToCandidate > 0
+        ? ctx.similarToCandidate
+        : null;
+    const hasSimilarityFilter =
+      normalizedSimilarToRead !== null || normalizedSimilarToCandidate !== null;
     const seedRunId = filteredMode
-      ? filteredContinuationSeed || (normalizedSourceId !== null ? "" : expectedRunId)
+      ? filteredContinuationSeed ||
+        (normalizedSourceId !== null || hasSimilarityFilter ? "" : expectedRunId)
       : expectedRunId;
     const requestSeq = ++sessionClock;
     const offset = filteredMode
@@ -1381,6 +1434,12 @@ export function createDiscoverSessionController<
               genre: ctx.genre.trim(),
               ...(normalizedSourceId !== null
                 ? { sourceId: normalizedSourceId }
+                : {}),
+              ...(normalizedSimilarToRead !== null
+                ? { similarToRead: normalizedSimilarToRead }
+                : {}),
+              ...(normalizedSimilarToCandidate !== null
+                ? { similarToCandidate: normalizedSimilarToCandidate }
                 : {}),
             }
           : {}),
