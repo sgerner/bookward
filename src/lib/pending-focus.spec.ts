@@ -3,12 +3,15 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
 	buildReadHistoryDateFocusFallbacks,
+	buildReadHistoryReviewFocusFallbacks,
 	captureReadHistoryDateFocus,
+	captureReadHistoryReviewFocus,
 	captureRetryFocusContext,
 	isDocumentFocusLost,
 	parkRetryFocusTarget,
 	reconcilePendingFocusAfterUpdate,
 	reconcileReadHistoryDateFocus,
+	reconcileReadHistoryReviewFocus,
 	reconcileRetryFocusAfterUpdate,
 	resolvePendingActionFallback,
 	type PendingFocusDocumentLike
@@ -342,6 +345,110 @@ describe('pending-focus unit utilities (reusing modal-focus primitives)', () => 
 		});
 		expect(sourceFilterSelect.focus).toHaveBeenCalledWith({ preventScroll: true });
 		expect(doc.activeElement).toBe(sourceFilterSelect);
+	});
+
+	it('reconciles Read History review focus across disabled Save/Clear buttons, manual Tab moves, closed <details>, and unmounted cards', () => {
+		const doc = setupMockDoc();
+		const details = new MockHTMLElement({ tagName: 'DETAILS', open: true, tabIndex: -1 });
+		const summary = new MockHTMLElement({ tagName: 'SUMMARY', parentElement: details });
+		details.querySelector = (sel: string) => (sel === 'summary' ? summary : null);
+
+		const reviewInput = new MockHTMLElement({ tagName: 'TEXTAREA', parentElement: details });
+		const saveBtn = new MockHTMLElement({ tagName: 'BUTTON', parentElement: details });
+		const clearBtn = new MockHTMLElement({ tagName: 'BUTTON', parentElement: details });
+		doc.elements.set('#read-review-42', reviewInput);
+		doc.elements.set('[data-save-read-review="42"]', saveBtn);
+		doc.elements.set('[data-clear-read-review="42"]', clearBtn);
+
+		// 1. Captures Save review focus and recovers to #read-review-42 when Save disables
+		doc.activeElement = saveBtn;
+		expect(captureReadHistoryReviewFocus(doc, 42)).toBe('save');
+
+		saveBtn.disabled = true;
+		saveBtn.attrs.set('disabled', '');
+		doc.activeElement = doc.body;
+		reconcileReadHistoryReviewFocus({
+			doc,
+			itemId: 42,
+			targetKind: 'save'
+		});
+		expect(reviewInput.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(reviewInput);
+
+		// 2. Captures Clear focus and recovers to #read-review-42 when Clear disables
+		doc.activeElement = clearBtn;
+		expect(captureReadHistoryReviewFocus(doc, 42)).toBe('clear');
+
+		clearBtn.disabled = true;
+		clearBtn.attrs.set('disabled', '');
+		doc.activeElement = doc.body;
+		reviewInput.focus.mockClear();
+		reconcileReadHistoryReviewFocus({
+			doc,
+			itemId: 42,
+			targetKind: 'clear'
+		});
+		expect(reviewInput.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(reviewInput);
+
+		// 3. Preserves manual Tab to another focusable control while in flight
+		const otherControl = new MockHTMLElement({ tagName: 'INPUT' });
+		doc.activeElement = otherControl;
+		reviewInput.focus.mockClear();
+		reconcileReadHistoryReviewFocus({
+			doc,
+			itemId: 42,
+			targetKind: 'save'
+		});
+		expect(reviewInput.focus).not.toHaveBeenCalled();
+		expect(doc.activeElement).toBe(otherControl);
+
+		// 4. Closed <details> falls back to card <summary>
+		details.open = false;
+		doc.activeElement = doc.body;
+		reconcileReadHistoryReviewFocus({
+			doc,
+			itemId: 42,
+			targetKind: 'save'
+		});
+		expect(summary.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(summary);
+
+		// 5. Unmounted card falls back to adjacent card, filters, then heading
+		doc.elements.delete('#read-review-42');
+		doc.elements.delete('[data-save-read-review="42"]');
+		doc.elements.delete('[data-clear-read-review="42"]');
+		const fallbacks = buildReadHistoryReviewFocusFallbacks({ itemId: 42, nextFocusId: 77 });
+		expect(fallbacks).toContain('#read-review-77');
+		expect(fallbacks).toContain('#read-date-77');
+		expect(fallbacks).toContain('#reading-history-source-filter');
+		expect(fallbacks).toContain('#reading-history-rating-filter');
+		expect(fallbacks.at(-1)).toBe('[data-view-heading]');
+
+		const adjacentDateInput = new MockHTMLElement({ tagName: 'INPUT' });
+		doc.elements.set('#read-date-77', adjacentDateInput);
+		doc.activeElement = doc.body;
+		reconcileReadHistoryReviewFocus({
+			doc,
+			itemId: 42,
+			targetKind: 'clear',
+			fallback: fallbacks
+		});
+		expect(adjacentDateInput.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(adjacentDateInput);
+
+		doc.elements.delete('#read-date-77');
+		const ratingFilterSelect = new MockHTMLElement({ tagName: 'SELECT' });
+		doc.elements.set('#reading-history-rating-filter', ratingFilterSelect);
+		doc.activeElement = doc.body;
+		reconcileReadHistoryReviewFocus({
+			doc,
+			itemId: 42,
+			targetKind: 'input',
+			fallback: buildReadHistoryReviewFocusFallbacks({ itemId: 42, nextFocusId: null })
+		});
+		expect(ratingFilterSelect.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(ratingFilterSelect);
 	});
 
 	it('restores retry focus to remounted retry button on failure, moves to loaded content on recovery, respects manual Tab, and contains modal scope', () => {
