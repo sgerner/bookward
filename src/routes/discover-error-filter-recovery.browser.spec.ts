@@ -7,8 +7,15 @@ import {
 describe("Discover run errors stay intact during filter edits and resume after retry", () => {
   let session: CdpBrowserSession;
   const recommendationsRequests: string[] = [];
-  let scenario: "refresh" | "initial" | "filtered" = "refresh";
+  let scenario:
+    | "refresh"
+    | "initial"
+    | "filtered"
+    | "source-filtered-retry"
+    | "source-ssr-failed" = "refresh";
   let unfilteredAttempt = 0;
+  let sourceSearchAttempt = 0;
+  let sourcePaginationAttempt = 0;
 
   async function waitForCondition(expression: string, label: string) {
     const ok = await session.evaluate<boolean>(`(async () => {
@@ -207,7 +214,10 @@ describe("Discover run errors stay intact during filter edits and resume after r
           const liveData = $state({ value: buildReaderData() });
           let activeMount: Record<string, unknown> | null = null;
 
-          function mountReader(overrides: Record<string, unknown> = {}) {
+          function mountReader(
+            overrides: Record<string, unknown> = {},
+            mountUrl = "http://bookward.test/?view=discover",
+          ) {
             const target = document.getElementById("app")!;
             if (activeMount) {
               unmount(activeMount);
@@ -215,9 +225,9 @@ describe("Discover run errors stay intact during filter edits and resume after r
             }
             target.innerHTML = "";
             liveData.value = buildReaderData(overrides);
-            window.history.replaceState({}, "", "http://bookward.test/?view=discover");
+            window.history.replaceState({}, "", mountUrl);
             setHarnessPage({
-              url: new URL("http://bookward.test/?view=discover"),
+              url: new URL(mountUrl),
               status: 200,
               error: null,
               form: null,
@@ -282,7 +292,147 @@ describe("Discover run errors stay intact during filter edits and resume after r
             recommendationsRequests.push(fullPath);
             const search = req.url.searchParams.get("search") ?? "";
             const genre = req.url.searchParams.get("genre") ?? "";
-            const isFiltered = Boolean(search || genre);
+            const sourceId = req.url.searchParams.get("source_id") ?? "";
+            const offset = Number(req.url.searchParams.get("offset") ?? "0");
+            const isFiltered = Boolean(search || genre || sourceId);
+
+            if (scenario === "source-filtered-retry") {
+              if (!isFiltered) {
+                return {
+                  status: 200,
+                  headers: {
+                    "x-bookward-has-more": "false",
+                    "x-bookward-recommendation-run": "run-unexpected-unfiltered",
+                  },
+                  body: JSON.stringify({
+                    items: [
+                      makeBook(999, "Unexpected Unfiltered Book", {
+                        runId: "run-unexpected-unfiltered",
+                      }),
+                    ],
+                    has_more: false,
+                    recommendation_run_id: "run-unexpected-unfiltered",
+                  }),
+                };
+              }
+              if (search.toLowerCase() === "orbit") {
+                if (offset === 0) {
+                  sourceSearchAttempt += 1;
+                  if (sourceSearchAttempt === 1) {
+                    return {
+                      status: 503,
+                      body: JSON.stringify({
+                        detail: "Source search temporarily unavailable",
+                      }),
+                    };
+                  }
+                  return {
+                    status: 200,
+                    headers: {
+                      "x-bookward-has-more": "true",
+                      "x-bookward-recommendation-run": "run-source-search-1",
+                    },
+                    body: JSON.stringify({
+                      items: [
+                        makeBook(410, "Orbital Source Result Page 1", {
+                          runId: "run-source-search-1",
+                        }),
+                      ],
+                      has_more: true,
+                      recommendation_run_id: "run-source-search-1",
+                    }),
+                  };
+                }
+                return {
+                  status: 200,
+                  headers: {
+                    "x-bookward-has-more": "false",
+                    "x-bookward-recommendation-run": "run-source-search-1",
+                  },
+                  body: JSON.stringify({
+                    items: [
+                      makeBook(411, "Orbital Source Result Page 2", {
+                        runId: "run-source-search-1",
+                      }),
+                    ],
+                    has_more: false,
+                    recommendation_run_id: "run-source-search-1",
+                  }),
+                };
+              }
+              if (sourceId === "7" && offset > 0) {
+                sourcePaginationAttempt += 1;
+                if (sourcePaginationAttempt === 1) {
+                  return {
+                    status: 503,
+                    body: JSON.stringify({
+                      detail: "Source pagination temporarily unavailable",
+                    }),
+                  };
+                }
+                if (offset === 1) {
+                  return {
+                    status: 200,
+                    headers: {
+                      "x-bookward-has-more": "true",
+                      "x-bookward-recommendation-run": "run-source-7",
+                    },
+                    body: JSON.stringify({
+                      items: [
+                        makeBook(402, "Source Slice Page 2", {
+                          runId: "run-source-7",
+                        }),
+                      ],
+                      has_more: true,
+                      recommendation_run_id: "run-source-7",
+                    }),
+                  };
+                }
+                return {
+                  status: 200,
+                  headers: {
+                    "x-bookward-has-more": "false",
+                    "x-bookward-recommendation-run": "run-source-7",
+                  },
+                  body: JSON.stringify({
+                    items: [
+                      makeBook(403, "Source Slice Page 3", {
+                        runId: "run-source-7",
+                      }),
+                    ],
+                    has_more: false,
+                    recommendation_run_id: "run-source-7",
+                  }),
+                };
+              }
+            }
+
+            if (scenario === "source-ssr-failed") {
+              if (sourceId === "7") {
+                return {
+                  status: 503,
+                  body: JSON.stringify({
+                    detail: "SSR source slice fetch failed",
+                  }),
+                };
+              }
+              return {
+                status: 200,
+                headers: {
+                  "x-bookward-has-more": "false",
+                  "x-bookward-recommendation-run": "run-unfiltered-after-clear",
+                },
+                body: JSON.stringify({
+                  items: [
+                    makeBook(501, "Unfiltered Book After Clearing Source", {
+                      runId: "run-unfiltered-after-clear",
+                    }),
+                  ],
+                  has_more: false,
+                  recommendation_run_id: "run-unfiltered-after-clear",
+                }),
+              };
+            }
 
             if (!isFiltered) {
               unfilteredAttempt += 1;
@@ -651,5 +801,199 @@ describe("Discover run errors stay intact during filter edits and resume after r
       `(document.body.textContent || "").includes("Filtered search failed")`,
     );
     expect(errorAfterNewKey).toBe(false);
+  });
+
+  it("retries failed filtered pagination and filtered search on /?source=<id> without getting stuck in loading", async () => {
+    scenario = "source-filtered-retry";
+    unfilteredAttempt = 0;
+    sourceSearchAttempt = 0;
+    sourcePaginationAttempt = 0;
+    recommendationsRequests.length = 0;
+
+    const initialSourceBook = makeBook(401, "Source Slice Page 1", {
+      runId: "run-source-7",
+    });
+
+    await session.evaluate(`(() => {
+      window.__mountReader(
+        {
+          recommendation_run_id: "",
+          books: [],
+          recommendations_has_more: false,
+          discover_source_slice: {
+            source_id: 7,
+            items: [${JSON.stringify(initialSourceBook)}],
+            has_more: true,
+            recommendation_run_id: "run-source-7",
+          },
+          discover_source_notice: null,
+        },
+        "http://bookward.test/?source=7",
+      );
+    })()`);
+
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-book-card="401"]'))`,
+      "SSR hydrated source card 401",
+    );
+
+    // 1. Trigger filtered pagination (via Load more button if sentinel has not already intersected) -> fails with 503.
+    await session.evaluate(`(() => {
+      const btn = document.querySelector('[data-pagination-footer] button');
+      if (btn && (btn.textContent || "").includes("Load more")) {
+        btn.click();
+      }
+    })()`);
+
+    await waitForCondition(
+      `(document.body.textContent || "").includes("Source pagination temporarily unavailable")`,
+      "filtered pagination error banner",
+    );
+
+    // Click Try again -> must retry filtered pagination (source_id=7&offset=1), clear loading, and render card 402.
+    await session.evaluate(`(() => {
+      const retryBtn = document.querySelector('[data-discover-footer-retry], [data-empty-view-retry="discover"], [data-pagination-footer] button');
+      retryBtn.click();
+    })()`);
+
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-book-card="402"]'))`,
+      "filtered pagination card 402 after Try again",
+    );
+
+    expect(
+      recommendationsRequests.some((url) => !url.includes("source_id=7")),
+    ).toBe(false);
+    expect(
+      await session.evaluate<boolean>(
+        `(document.body.textContent || "").includes("Searching recommendations")`,
+      ),
+    ).toBe(false);
+
+    // Subsequent Load more still works after Try again succeeds (click if sentinel has not already loaded card 403).
+    await session.evaluate(`(() => {
+      const btn = document.querySelector('[data-pagination-footer] button');
+      if (btn && (btn.textContent || "").includes("Load more")) {
+        btn.click();
+      }
+    })()`);
+
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-book-card="403"]'))`,
+      "filtered pagination card 403 after second Load more",
+    );
+
+    // 2. Run a filtered search on /?source=7 -> fails with 503.
+    await session.evaluate(`(() => {
+      const searchInput = document.querySelector('input[aria-label="Search recommendations"]');
+      searchInput.value = "orbit";
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+
+    await waitForCondition(
+      `(document.body.textContent || "").includes("Source search temporarily unavailable")`,
+      "filtered search error banner",
+    );
+
+    // Click Try again -> must retry filtered search (source_id=7&search=orbit), clear loading, and render card 410.
+    await session.evaluate(`(() => {
+      const retryBtn = document.querySelector('[data-empty-view-retry="discover"], [data-discover-footer-retry], [data-pagination-footer] button');
+      retryBtn.click();
+    })()`);
+
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-book-card="410"]'))`,
+      "filtered search card 410 after Try again",
+    );
+
+    expect(
+      recommendationsRequests.some((url) => !url.includes("source_id=7")),
+    ).toBe(false);
+    expect(
+      await session.evaluate<boolean>(
+        `(document.body.textContent || "").includes("Searching recommendations")`,
+      ),
+    ).toBe(false);
+
+    // Load more works for the recovered filtered search as well.
+    await session.evaluate(`(() => {
+      const btn = document.querySelector('[data-pagination-footer] button');
+      if (btn && (btn.textContent || "").includes("Load more")) {
+        btn.click();
+      }
+    })()`);
+
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-book-card="411"]'))`,
+      "filtered search card 411 after Load more",
+    );
+  });
+
+  it("starts an unfiltered Discover run when clearing the source filter after a failed SSR source fetch", async () => {
+    scenario = "source-ssr-failed";
+    unfilteredAttempt = 0;
+    recommendationsRequests.length = 0;
+
+    await session.evaluate(`(() => {
+      window.__mountReader(
+        {
+          recommendation_run_id: "",
+          books: [],
+          recommendations_has_more: false,
+          recommendedCandidateCount: 0,
+          discover_source_slice: null,
+          discover_source_notice: null,
+        },
+        "http://bookward.test/?source=7",
+      );
+    })()`);
+
+    await waitForCondition(
+      `(document.body.textContent || "").includes("SSR source slice fetch failed")`,
+      "client source fetch error after failed SSR source slice",
+    );
+
+    // While source filter is active, no unfiltered run should have been triggered.
+    expect(
+      recommendationsRequests.every((url) => url.includes("source_id=7")),
+    ).toBe(true);
+
+    // Clear the source filter via the Clear source button (or source select).
+    await session.evaluate(`(() => {
+      const clearBtn = Array.from(document.querySelectorAll("button")).find((el) =>
+        (el.textContent || "").includes("Clear source"),
+      );
+      if (clearBtn) {
+        clearBtn.click();
+        return;
+      }
+      const sourceSelect = Array.from(document.querySelectorAll("select")).find((el) =>
+        Array.from(el.options).some((opt) => opt.textContent?.includes("Speculative Review")),
+      );
+      sourceSelect.value = "";
+      sourceSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+
+    await waitForCondition(
+      `Boolean(document.querySelector('[data-book-card="501"]'))`,
+      "unfiltered book 501 after clearing source filter",
+    );
+
+    const stateAfterClear = await session.evaluate<{
+      hasBook: boolean;
+      hasCaughtUp: boolean;
+    }>(`(() => {
+      const text = document.body.textContent || "";
+      return {
+        hasBook: text.includes("Unfiltered Book After Clearing Source"),
+        hasCaughtUp: text.includes("You are all caught up"),
+      };
+    })()`);
+
+    expect(stateAfterClear.hasBook).toBe(true);
+    expect(stateAfterClear.hasCaughtUp).toBe(false);
+    expect(
+      recommendationsRequests.some((url) => !url.includes("source_id=")),
+    ).toBe(true);
   });
 });
