@@ -1412,7 +1412,7 @@ def test_ci_setup_uv_steps_match_dockerfile_pin_and_pyproject_bounds():
 
 def test_ci_workflow_engine_compiles_all_python_trees_and_verifies_clis():
     ci = _load_workflow(CI_WORKFLOW_PATH)
-    agents_md = AGENTS_DOC_PATH.read_text(encoding="utf-8")
+    agents_md = (REPO_ROOT / "docs/agent-verification.md").read_text(encoding="utf-8")
     pyproject = tomllib.loads(ENGINE_PYPROJECT_PATH.read_text(encoding="utf-8"))
 
     # Keep playwright out of engine dependencies while compiling and importing root scripts/.
@@ -1523,7 +1523,7 @@ def test_ci_workflow_engine_compiles_all_python_trees_and_verifies_clis():
 
 def test_ci_smoke_job_runs_locked_reflow_audit_and_matches_agents_and_dependabot():
     ci = _load_workflow(CI_WORKFLOW_PATH)
-    agents_md = AGENTS_DOC_PATH.read_text(encoding="utf-8")
+    agents_md = (REPO_ROOT / "docs/agent-verification.md").read_text(encoding="utf-8")
     dependabot = _load_workflow(DEPENDABOT_CONFIG_PATH)
     engine_pyproject = _load_toml(ENGINE_PYPROJECT_PATH)
     reflow_pyproject = _load_toml(REFLOW_AUDIT_PYPROJECT_PATH)

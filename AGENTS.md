@@ -14,7 +14,7 @@ Guidelines for coding agents working in the Bookward repository.
 
 Run the same local checks enforced by `.github/workflows/ci.yml` before opening a pull request:
 
-Run the checks in [CI](.github/workflows/ci.yml). For focused work, use `npm run check`, targeted Vitest projects, and `uv run --project engine pytest` as appropriate. Browser tests require Chrome or Chromium (`CHROME_BIN` overrides detection); full-stack and container smoke checks require Docker. See CI for the complete verification commands and environment.
+Run the checks in [CI](.github/workflows/ci.yml). For focused work, use `npm run check`, targeted Vitest projects, and `uv run --project engine pytest` as appropriate. Browser tests require Chrome or Chromium (`CHROME_BIN` overrides detection); full-stack and container smoke checks require Docker. See [agent verification](docs/agent-verification.md) for complete commands and environment.
 
 ## Frontend checks and accessibility
 
