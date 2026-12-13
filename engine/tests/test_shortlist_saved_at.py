@@ -53,7 +53,8 @@ def test_saved_at_projection_and_undone_feedback_exclusion():
                 (cand_undone, "2025-09-01 12:00:00", "2025-09-01T12:05:00Z"),
             )
 
-            # 2. Saved book whose only save row was undone -> falls back to c.updated_at
+            # 2. Saved book whose only save row was undone -> falls back to c.created_at,
+            #    not c.updated_at (later edits such as note saves must not move it)
             cand_fallback_updated = _insert_candidate(
                 con,
                 title="Piranesi Test",
@@ -67,7 +68,7 @@ def test_saved_at_projection_and_undone_feedback_exclusion():
                 (cand_fallback_updated, "2025-10-01 00:00:00", "2025-10-01T00:05:00Z"),
             )
 
-            # 3. Imported book with no save feedback and blank updated_at -> falls back to c.created_at
+            # 3. Imported book with no save feedback -> falls back to c.created_at
             cand_imported = _insert_candidate(
                 con,
                 title="Station Eleven Test",
@@ -93,7 +94,7 @@ def test_saved_at_projection_and_undone_feedback_exclusion():
         saved_by_id = {item["id"]: item for item in saved_resp.json()}
 
         assert saved_by_id[cand_undone]["saved_at"] == "2025-03-01T10:15:00Z"
-        assert saved_by_id[cand_fallback_updated]["saved_at"] == "2025-04-12T14:20:00Z"
+        assert saved_by_id[cand_fallback_updated]["saved_at"] == "2025-01-02T00:00:00Z"
         assert saved_by_id[cand_imported]["saved_at"] == "2025-05-20T16:45:00Z"
 
         for cid in (cand_undone, cand_fallback_updated, cand_imported):
@@ -104,7 +105,7 @@ def test_saved_at_projection_and_undone_feedback_exclusion():
         assert overview_resp.status_code == 200
         overview_recs = {item["id"]: item for item in overview_resp.json()["recommendations"]}
         assert overview_recs[cand_undone]["saved_at"] == "2025-03-01T10:15:00Z"
-        assert overview_recs[cand_fallback_updated]["saved_at"] == "2025-04-12T14:20:00Z"
+        assert overview_recs[cand_fallback_updated]["saved_at"] == "2025-01-02T00:00:00Z"
         assert overview_recs[cand_imported]["saved_at"] == "2025-05-20T16:45:00Z"
         if cand_recommended in overview_recs:
             assert overview_recs[cand_recommended].get("saved_at") is None

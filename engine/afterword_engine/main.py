@@ -10352,7 +10352,6 @@ def _recommendation_rows(
         "NULLIF(TRIM((SELECT f.created_at FROM feedback f "
         f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} AND f.action='save' "
         "ORDER BY f.id DESC LIMIT 1)), ''),"
-        "NULLIF(TRIM(c.updated_at), ''),"
         "NULLIF(TRIM(c.created_at), '')"
         ") ELSE NULL END saved_at"
     )

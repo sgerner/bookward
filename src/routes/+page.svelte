@@ -5275,8 +5275,13 @@
       !isBookRestorable(existing)
         ? "new"
         : status;
+    // Re-saving a book that is already shortlisted keeps its original saved date.
     const optimisticSavedAt =
-      targetStatus === "saved" ? new Date().toISOString() : undefined;
+      targetStatus === "saved"
+        ? existing?.status === "saved" && existing.saved_at
+          ? existing.saved_at
+          : new Date().toISOString()
+        : undefined;
     return optimisticBookStatus(id, targetStatus, true, optimisticSavedAt);
   }
 
@@ -5322,6 +5327,57 @@
             undoBookSnapshots.delete(entry.id);
           }
           if (changed) bookStatusOverrides = next;
+          // The server delta was already applied via applyActionDelta before
+          // this commit, using any stale saved_at override still present at
+          // that point. For a book undo returns to the shortlist, explicitly
+          // restore its pre-decision saved date in the slices and drop the
+          // stale override so it cannot mask that date.
+          const serverDeltaById = new Map<number, BookStatusDelta>();
+          for (const serverEntry of serverBooksDelta) {
+            if (
+              Number.isInteger(serverEntry.id) &&
+              serverEntry.id > 0 &&
+              serverEntry.status
+            ) {
+              serverDeltaById.set(serverEntry.id, serverEntry);
+            }
+          }
+          const savedAtPatches: BookStatusDelta[] = [];
+          const fallbackMap = new Map<number, PageBook>();
+          for (const entry of entries) {
+            if (entry.snapshot) fallbackMap.set(entry.id, entry.snapshot);
+            const keepsSavedAt =
+              entry.restoredStatus === "saved" || entry.restoredStatus === "imported";
+            if (!keepsSavedAt) continue;
+            const serverEntry = serverDeltaById.get(entry.id);
+            if (serverEntry?.status !== "saved" && serverEntry?.status !== "imported") {
+              continue;
+            }
+            if (bookSavedAtOverrides[entry.id] !== undefined) {
+              const nextSavedAt = { ...bookSavedAtOverrides };
+              delete nextSavedAt[entry.id];
+              bookSavedAtOverrides = nextSavedAt;
+            }
+            if (serverEntry.saved_at === undefined && entry.snapshot) {
+              savedAtPatches.push({
+                id: entry.id,
+                status: serverEntry.status,
+                saved_at: entry.snapshot.saved_at ?? null,
+              });
+            }
+          }
+          if (savedAtPatches.length > 0) {
+            const sliceRunIds = new Map<number, SliceRecommendationRunIds>();
+            for (const entry of entries) {
+              if (entry.undoSnapshot) {
+                sliceRunIds.set(entry.id, entry.undoSnapshot.sliceRunIds);
+              }
+            }
+            commitBookStatusDeltas(savedAtPatches, fallbackMap, {
+              sliceRunIds,
+              skipRefill: true,
+            });
+          }
           return;
         }
         const pendingCommits: BookStatusDelta[] = [];
@@ -5329,7 +5385,19 @@
         for (const entry of entries) {
           if (entry.snapshot) fallbackMap.set(entry.id, entry.snapshot);
           if (bookStatusOverrides[entry.id] === entry.restoredStatus) {
-            pendingCommits.push({ id: entry.id, status: entry.restoredStatus });
+            // Undo returns a shortlisted book to its pre-decision saved date.
+            const keepsSavedAt =
+              entry.restoredStatus === "saved" || entry.restoredStatus === "imported";
+            pendingCommits.push({
+              id: entry.id,
+              status: entry.restoredStatus,
+              ...(keepsSavedAt ? { saved_at: entry.snapshot?.saved_at ?? null } : {}),
+            });
+            if (keepsSavedAt && bookSavedAtOverrides[entry.id] !== undefined) {
+              const nextSavedAt = { ...bookSavedAtOverrides };
+              delete nextSavedAt[entry.id];
+              bookSavedAtOverrides = nextSavedAt;
+            }
           }
         }
         if (pendingCommits.length > 0) {
