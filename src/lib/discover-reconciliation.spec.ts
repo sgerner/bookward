@@ -3417,4 +3417,114 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     expect(unfilteredHarness.state.discoverSessionInitializedOverride).toBe(true);
     expect(unfilteredHarness.getActiveRunId()).toBe("run-unfiltered-1");
   });
+
+  it("forwards repeated exclude_genre query params on filtered Discover fetches and pagination", async () => {
+    const requestedUrls: string[] = [];
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      const parsed = new URL(url, "http://bookward.test");
+      const offset = Number(parsed.searchParams.get("offset") ?? "0");
+      if (offset === 0) {
+        return new Response(
+          JSON.stringify({
+            items: [makeBook(901, "recommended", "run-excl-1")],
+            has_more: true,
+            recommendation_run_id: "run-excl-1",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          items: [makeBook(902, "recommended", "run-excl-1")],
+          has_more: false,
+          recommendation_run_id: "run-excl-1",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const excludeGenres = ["Romance", "Young Adult"];
+    let filteredBooks: TestBook[] = [];
+    let filteredOffset = 0;
+    let filteredHasMore = false;
+    let filteredLoadedKey = "";
+    let discoverVisibleCount = 8;
+
+    const controller = createDiscoverSessionController<TestBook>({
+      pageSize: 8,
+      initialLimit: 24,
+      fetchFn,
+      getContext: () => ({
+        profileId: "profile-a",
+        headers: { "x-bookward-profile": "profile-a" },
+        activeView: "discover",
+        hasActiveFilter: true,
+        activeFilterKey: "::::romance|young adult",
+        search: "",
+        genre: "",
+        excludeGenres,
+        sourceId: null,
+        digestRequested: false,
+        ssrRunId: "",
+      }),
+      getSlices: () => ({
+        workspaceBooks: [],
+        workspaceDecisions: [],
+        workspaceDigestBooks: undefined,
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: filteredBooks,
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+        unfilteredDiscoverOffset: 0,
+        unfilteredDiscoverHasMore: false,
+        filteredDiscoverOffset: filteredOffset,
+        filteredDiscoverHasMore: filteredHasMore,
+        filteredDiscoverLoadedKey: filteredLoadedKey,
+        unfilteredDecisionOffset: 0,
+        queriedDecisionOffset: 0,
+        discoverVisibleCount,
+        discoverViewCount: filteredBooks.length,
+        activeRunIdOverride: null,
+        discoverSessionInitializedOverride: false,
+        discoverLoading: false,
+        filteredDiscoverPending: false,
+        bookStatusOverrides: {},
+        pendingOverrideIds: new Set(),
+        queriedDecisionApiStatus: "decisions",
+        hasLoadedQueriedDecisions: false,
+      }),
+      applyState: (patch) => {
+        if (patch.filteredDiscoverBooks !== undefined) {
+          filteredBooks = patch.filteredDiscoverBooks;
+        }
+        if (patch.filteredDiscoverOffset !== undefined) {
+          filteredOffset = patch.filteredDiscoverOffset;
+        }
+        if (patch.filteredDiscoverHasMore !== undefined) {
+          filteredHasMore = patch.filteredDiscoverHasMore;
+        }
+        if (patch.filteredDiscoverLoadedKey !== undefined) {
+          filteredLoadedKey = patch.filteredDiscoverLoadedKey;
+        }
+        if (patch.discoverVisibleCount !== undefined) {
+          discoverVisibleCount = patch.discoverVisibleCount;
+        }
+      },
+    });
+
+    await controller.reloadFiltered();
+    expect(requestedUrls[0]).toBe(
+      "/api/recommendations?status=recommended&limit=8&offset=0&exclude_genre=Romance&exclude_genre=Young+Adult",
+    );
+    expect(filteredBooks.map((book) => book.id)).toEqual([901]);
+
+    await controller.loadMore();
+    expect(requestedUrls[1]).toBe(
+      "/api/recommendations?status=recommended&limit=8&offset=1&seed_run_id=run-excl-1&exclude_genre=Romance&exclude_genre=Young+Adult",
+    );
+    expect(filteredBooks.map((book) => book.id)).toEqual([901, 902]);
+  });
 });

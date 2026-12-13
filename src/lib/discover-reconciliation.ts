@@ -434,6 +434,7 @@ export type DiscoverSessionContext = {
   activeFilterKey: string;
   search: string;
   genre: string;
+  excludeGenres?: readonly string[];
   sourceId?: number | null;
   similarToRead?: number | null;
   similarToCandidate?: number | null;
@@ -537,6 +538,7 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedSourceId?: number | null,
     selectedSimilarToRead?: number | null,
     selectedSimilarToCandidate?: number | null,
+    selectedExcludeGenres?: readonly string[],
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1138,6 +1140,7 @@ export function createDiscoverSessionController<
     selectedSourceId: number | null = null,
     selectedSimilarToRead: number | null = null,
     selectedSimilarToCandidate: number | null = null,
+    selectedExcludeGenres: readonly string[] = [],
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1184,6 +1187,9 @@ export function createDiscoverSessionController<
           ...(seedRunId ? { seedRunId } : {}),
           search: searchQuery,
           genre: selectedGenre,
+          ...(selectedExcludeGenres.length > 0
+            ? { excludeGenres: selectedExcludeGenres }
+            : {}),
           ...(normalizedSourceId !== null ? { sourceId: normalizedSourceId } : {}),
           ...(normalizedSimilarToRead !== null
             ? { similarToRead: normalizedSimilarToRead }
@@ -1343,6 +1349,7 @@ export function createDiscoverSessionController<
       ctx.sourceId ?? null,
       ctx.similarToRead ?? null,
       ctx.similarToCandidate ?? null,
+      ctx.excludeGenres ?? [],
     );
   }
 
@@ -1432,6 +1439,9 @@ export function createDiscoverSessionController<
           ? {
               search: ctx.search.trim(),
               genre: ctx.genre.trim(),
+              ...((ctx.excludeGenres?.length ?? 0) > 0
+                ? { excludeGenres: ctx.excludeGenres }
+                : {}),
               ...(normalizedSourceId !== null
                 ? { sourceId: normalizedSourceId }
                 : {}),

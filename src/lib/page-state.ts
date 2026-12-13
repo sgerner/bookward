@@ -39,6 +39,9 @@ export type DiscoverSimilarSelection = {
   entityId: number;
 };
 
+export const MAX_EXCLUDE_GENRES = 20;
+export const MAX_EXCLUDE_GENRE_LENGTH = 100;
+
 export type UrlViewState = {
   view: View;
   decisionFilter: DecisionFilter;
@@ -46,6 +49,9 @@ export type UrlViewState = {
   discoverSourceId?: number | null;
   similarToRead?: number | null;
   similarToCandidate?: number | null;
+  excludeGenres?: string[];
+  discoverExcludedGenres?: string[];
+  savedExcludedGenres?: string[];
 };
 
 export type UrlLike = {
@@ -55,6 +61,7 @@ export type UrlLike = {
   hash: string;
   searchParams: {
     get(name: string): string | null;
+    getAll?(name: string): string[];
     has(name: string): boolean;
   };
 };
@@ -273,6 +280,51 @@ export function readSourceId(value: string | null): number | null {
 
 export const readDiscoverSourceId = readSourceId;
 
+export function normalizeExcludeGenres(
+  values: readonly string[] | null | undefined,
+): string[] {
+  if (!values || values.length === 0) return [];
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const raw of values) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > MAX_EXCLUDE_GENRE_LENGTH) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleaned.push(trimmed);
+    if (cleaned.length >= MAX_EXCLUDE_GENRES) break;
+  }
+  return cleaned;
+}
+
+export function readExcludeGenres(searchParams: UrlLike["searchParams"]): string[] {
+  const rawValues =
+    typeof searchParams.getAll === "function"
+      ? searchParams.getAll("exclude_genre")
+      : (() => {
+          const single = searchParams.get("exclude_genre");
+          return single !== null ? [single] : [];
+        })();
+  return normalizeExcludeGenres(rawValues);
+}
+
+function areGenreListsEqual(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): boolean {
+  const a = left ?? [];
+  const b = right ?? [];
+  if (a.length !== b.length) return false;
+  for (let idx = 0; idx < a.length; idx += 1) {
+    if (a[idx].trim().toLowerCase() !== b[idx].trim().toLowerCase()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function readUrlViewState(
   url: UrlLike,
   digestReviewRequested = false,
@@ -280,6 +332,7 @@ export function readUrlViewState(
   discoverSourceId: number | null;
   similarToRead: number | null;
   similarToCandidate: number | null;
+  excludeGenres?: string[];
 } {
   const view = readView(url.searchParams.get("view"));
   const decisionFilter =
@@ -310,6 +363,10 @@ export function readUrlViewState(
   const rawSimilarToCandidate = bothSimilarProvided
     ? null
     : parsedSimilarToCandidate;
+  const excludeGenres =
+    (view === "discover" && !digestMode) || view === "saved"
+      ? readExcludeGenres(url.searchParams)
+      : [];
   return {
     view,
     decisionFilter,
@@ -317,6 +374,7 @@ export function readUrlViewState(
     discoverSourceId,
     similarToRead: rawSimilarToRead,
     similarToCandidate: rawSimilarToCandidate,
+    ...(excludeGenres.length > 0 ? { excludeGenres } : {}),
   };
 }
 
@@ -329,6 +387,7 @@ export function buildViewUrl(
     discoverSourceId?: number | null;
     similarToRead?: number | null;
     similarToCandidate?: number | null;
+    excludeGenres?: readonly string[];
     clearDigestPeriod?: boolean;
   },
 ): URL {
@@ -402,6 +461,13 @@ export function buildViewUrl(
   } else {
     url.searchParams.delete("similar_to_read");
     url.searchParams.delete("similar_to_candidate");
+  }
+
+  url.searchParams.delete("exclude_genre");
+  if ((next.view === "discover" && !digestMode) || next.view === "saved") {
+    for (const genre of normalizeExcludeGenres(next.excludeGenres)) {
+      url.searchParams.append("exclude_genre", genre);
+    }
   }
   return url;
 }
@@ -561,6 +627,26 @@ export function createUrlNavigationController(
           similarToCandidate: nextUrlState.similarToCandidate,
         });
       }
+      const nextExcludedGenres = nextUrlState.excludeGenres ?? [];
+      if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
+        const previousExcluded =
+          previous.discoverExcludedGenres ?? previous.excludeGenres ?? [];
+        if (!areGenreListsEqual(previousExcluded, nextExcludedGenres)) {
+          options.setState({
+            discoverExcludedGenres: nextExcludedGenres,
+            excludeGenres: nextExcludedGenres,
+          });
+        }
+      } else if (nextUrlState.view === "saved") {
+        const previousExcluded =
+          previous.savedExcludedGenres ?? previous.excludeGenres ?? [];
+        if (!areGenreListsEqual(previousExcluded, nextExcludedGenres)) {
+          options.setState({
+            savedExcludedGenres: nextExcludedGenres,
+            excludeGenres: nextExcludedGenres,
+          });
+        }
+      }
     },
 
     selectDiscoverSource(nextSourceId: number | null) {
@@ -579,6 +665,12 @@ export function createUrlNavigationController(
         !viewChanged && !exitingDigest && preservedSimilarToRead === null
           ? (current.similarToCandidate ?? null)
           : null;
+      const preservedExcludedGenres =
+        !viewChanged && !exitingDigest
+          ? normalizeExcludeGenres(
+              current.discoverExcludedGenres ?? current.excludeGenres,
+            )
+          : [];
       options.onViewEvaluated?.("discover", {
         viewChanged,
         source: "navigate",
@@ -609,6 +701,7 @@ export function createUrlNavigationController(
           discoverSourceId: normalizedSourceId,
           similarToRead: preservedSimilarToRead,
           similarToCandidate: preservedSimilarToCandidate,
+          excludeGenres: preservedExcludedGenres,
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -641,6 +734,12 @@ export function createUrlNavigationController(
       const exitingDigest = current.digestMode;
       const preservedSourceId =
         !viewChanged && !exitingDigest ? (current.discoverSourceId ?? null) : null;
+      const preservedExcludedGenres =
+        !viewChanged && !exitingDigest
+          ? normalizeExcludeGenres(
+              current.discoverExcludedGenres ?? current.excludeGenres,
+            )
+          : [];
       options.onViewEvaluated?.("discover", {
         viewChanged,
         source: "navigate",
@@ -671,6 +770,7 @@ export function createUrlNavigationController(
           discoverSourceId: preservedSourceId,
           similarToRead: nextSimilarToRead,
           similarToCandidate: nextSimilarToCandidate,
+          excludeGenres: preservedExcludedGenres,
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -760,6 +860,12 @@ export function createUrlNavigationController(
             view === "discover" && !keepDigestMode
               ? (current.similarToCandidate ?? null)
               : null,
+          excludeGenres:
+            view === "discover" && !keepDigestMode
+              ? (current.discoverExcludedGenres ?? [])
+              : view === "saved"
+                ? (current.savedExcludedGenres ?? [])
+                : [],
           clearDigestPeriod: !keepDigestMode,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -785,6 +891,10 @@ export function createUrlNavigationController(
         discoverSourceId: null,
         similarToRead: null,
         similarToCandidate: null,
+        ...(current.discoverExcludedGenres !== undefined
+          ? { discoverExcludedGenres: [] }
+          : {}),
+        ...(current.excludeGenres !== undefined ? { excludeGenres: [] } : {}),
       });
       options.onResetDiscoverFilters?.();
       if (viewChanged) {
@@ -911,6 +1021,7 @@ export type PagedRecommendationsQuery = {
   seedRunId?: string;
   search?: string;
   genre?: string;
+  excludeGenres?: readonly string[];
   sourceId?: number | null;
   similarToRead?: number | null;
   similarToCandidate?: number | null;
@@ -962,6 +1073,9 @@ export function buildRecommendationsSearchParams(
   if (search) params.set("search", search);
   const genre = query.genre?.trim();
   if (genre) params.set("genre", genre);
+  for (const excluded of normalizeExcludeGenres(query.excludeGenres)) {
+    params.append("exclude_genre", excluded);
+  }
   if (
     typeof query.sourceId === "number" &&
     Number.isSafeInteger(query.sourceId) &&

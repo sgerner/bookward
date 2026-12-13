@@ -4103,3 +4103,113 @@ describe("preserve active undo caches across refreshes", () => {
     expect(applied.serverDecisions.map((book) => book.id)).toEqual([51]);
   });
 });
+
+describe("genre exclusion URL state and query serialization", () => {
+  it("parses, deduplicates, and round-trips repeated exclude_genre params for Discover and Shortlist", () => {
+    const discoverUrl = new URL(
+      "http://bookward.test/?exclude_genre=Romance&exclude_genre=%20romance%20&exclude_genre=Young+Adult&exclude_genre=",
+    );
+    expect(readUrlViewState(discoverUrl)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      excludeGenres: ["Romance", "Young Adult"],
+    });
+
+    const rebuiltDiscover = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      excludeGenres: ["Romance", "romance", "Young Adult", "  "],
+    });
+    expect(rebuiltDiscover.pathname + rebuiltDiscover.search).toBe(
+      "/?exclude_genre=Romance&exclude_genre=Young+Adult",
+    );
+
+    const shortlistUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      excludeGenres: ["Horror", "Thriller"],
+    });
+    expect(shortlistUrl.pathname + shortlistUrl.search).toBe(
+      "/?view=saved&exclude_genre=Horror&exclude_genre=Thriller",
+    );
+    expect(readUrlViewState(shortlistUrl)).toEqual({
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      excludeGenres: ["Horror", "Thriller"],
+    });
+
+    // Digest mode and non-Discover/Shortlist views drop exclude_genre.
+    const digestUrl = new URL(
+      "http://bookward.test/?view=discover&digest=1&exclude_genre=Romance",
+    );
+    expect(readUrlViewState(digestUrl).excludeGenres).toBeUndefined();
+    const decisionsUrl = buildViewUrl(shortlistUrl, {
+      view: "decisions",
+      decisionFilter: "rejected",
+      excludeGenres: ["Horror"],
+    });
+    expect(decisionsUrl.pathname + decisionsUrl.search).toBe(
+      "/?view=decisions&filter=rejected",
+    );
+  });
+
+  it("serializes repeated exclude_genre values in buildRecommendationsSearchParams", () => {
+    const params = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      genre: "Science Fiction",
+      excludeGenres: ["Romance", "romance", "Young Adult", "   "],
+    });
+    expect(params.get("genre")).toBe("Science Fiction");
+    expect(params.getAll("exclude_genre")).toEqual(["Romance", "Young Adult"]);
+  });
+
+  it("preserves per-view exclude_genre state across Discover and Shortlist navigation and clears Discover exclusions on goHome", () => {
+    let currentUrl = new URL("http://bookward.test/?exclude_genre=Romance");
+    let state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      discoverExcludedGenres: ["Romance"],
+      savedExcludedGenres: ["Horror"],
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL(currentUrl.href),
+      pushUrl: (nextUrl) => {
+        currentUrl = new URL(nextUrl.href);
+      },
+    });
+
+    controller.go("saved");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?view=saved&exclude_genre=Horror",
+    );
+
+    controller.go("discover");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?exclude_genre=Romance",
+    );
+
+    controller.goHome();
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverExcludedGenres).toEqual([]);
+    expect(state.savedExcludedGenres).toEqual(["Horror"]);
+  });
+});
+
