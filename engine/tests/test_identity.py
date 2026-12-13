@@ -4157,3 +4157,38 @@ def test_started_series_index_matching_and_conservative_single_word_guard():
         series_label=None,
     ) == (False, None)
 
+
+def test_derive_series_metadata_from_label_roundtrips_all_formats():
+    from afterword_engine.identity import derive_series_metadata_from_label
+
+    named_vol = derive_series_metadata_from_label("The Expanse #2")
+    assert named_vol.series_label == "The Expanse #2"
+    assert named_vol.series_name == "The Expanse"
+    assert named_vol.series_volume == "2"
+    assert named_vol.is_standalone is False
+
+    vol_only = derive_series_metadata_from_label("Vol. 2")
+    assert vol_only.series_label == "Vol. 2"
+    assert vol_only.series_name is None
+    assert vol_only.series_volume == "2"
+    assert vol_only.is_standalone is False
+
+    book_only = derive_series_metadata_from_label("Book 3")
+    assert book_only.series_label == "Book 3"
+    assert book_only.series_name is None
+    assert book_only.series_volume == "3"
+    assert book_only.is_standalone is False
+
+    named_only = derive_series_metadata_from_label("Alex Stern")
+    assert named_only.series_label == "Alex Stern"
+    assert named_only.series_name == "Alex Stern"
+    assert named_only.series_volume is None
+    assert named_only.is_standalone is False
+
+    standalone = derive_series_metadata_from_label(None)
+    assert standalone.series_label is None
+    assert standalone.series_name is None
+    assert standalone.series_volume is None
+    assert standalone.is_standalone is True
+
+

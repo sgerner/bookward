@@ -662,6 +662,14 @@ _GENERIC_VOLUME_ONLY_RE = re.compile(
     r"^(?:book|vol\.?|volume|part)\s+[0-9ivxlcdm]+(?:\.[0-9]+)?$",
     re.IGNORECASE,
 )
+_LABEL_GENERIC_VOLUME_RE = re.compile(
+    r"^(?:Book|Vol\.)\s+([0-9ivxlcdm]+(?:\.[0-9]+)?)$",
+    re.IGNORECASE,
+)
+_LABEL_NAMED_VOLUME_RE = re.compile(
+    r"^(.+?)\s+#([0-9ivxlcdm]+(?:\.[0-9]+)?)$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -670,6 +678,41 @@ class DerivedSeriesMetadata:
     series_name: str | None
     series_volume: str | None
     is_standalone: bool
+
+
+def derive_series_metadata_from_label(series_label: object) -> DerivedSeriesMetadata:
+    """Parse structured series metadata from an already-derived `series_label` string."""
+
+    clean = str(series_label).strip() if isinstance(series_label, str) else ""
+    if not clean:
+        return DerivedSeriesMetadata(
+            series_label=None,
+            series_name=None,
+            series_volume=None,
+            is_standalone=True,
+        )
+    generic_match = _LABEL_GENERIC_VOLUME_RE.fullmatch(clean)
+    if generic_match:
+        return DerivedSeriesMetadata(
+            series_label=clean,
+            series_name=None,
+            series_volume=generic_match.group(1),
+            is_standalone=False,
+        )
+    named_match = _LABEL_NAMED_VOLUME_RE.fullmatch(clean)
+    if named_match:
+        return DerivedSeriesMetadata(
+            series_label=clean,
+            series_name=named_match.group(1).strip() or None,
+            series_volume=named_match.group(2),
+            is_standalone=False,
+        )
+    return DerivedSeriesMetadata(
+        series_label=clean,
+        series_name=clean,
+        series_volume=None,
+        is_standalone=False,
+    )
 
 
 def derive_series_metadata(title: object, raw_subjects: object = None) -> DerivedSeriesMetadata:

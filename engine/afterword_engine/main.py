@@ -347,7 +347,8 @@ from .identity import (
     book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
     candidate_quality_identity_projection,
-    derive_series_metadata,
+    derive_series_label,
+    derive_series_metadata_from_label,
     match_candidates_by_read_id,
     read_metadata_identity_hash,
 )
@@ -4778,7 +4779,9 @@ def _matches_recommendation_filter(
             is_standalone = bool(item["is_standalone"])
             is_continuation = bool(item["series_continuation"])
         else:
-            meta = derive_series_metadata(item.get("title"), series_sources)
+            meta = derive_series_metadata_from_label(
+                derive_series_label(item.get("title"), series_sources)
+            )
             is_standalone = meta.is_standalone
             if started_series is not None:
                 is_continuation, _ = started_series.match_candidate(
@@ -4797,7 +4800,9 @@ def _matches_recommendation_filter(
             series_label = item["series_label"] or ""
             series_name = item.get("series_name") or ""
         else:
-            meta = derive_series_metadata(item.get("title"), series_sources)
+            meta = derive_series_metadata_from_label(
+                derive_series_label(item.get("title"), series_sources)
+            )
             series_label = meta.series_label or ""
             series_name = meta.series_name or ""
         haystack = (
@@ -4822,8 +4827,11 @@ def _format_recommendation_item(
         formatted["source_filter_eligible"] = bool(formatted["source_filter_eligible"])
     raw_genres = _parse_json_list(formatted.get("genres"))
     series_inputs = [*raw_genres, *(provenance_series_tags or ())]
-    meta = derive_series_metadata(formatted.get("title"), series_inputs)
-    formatted["series_label"] = formatted.get("series_label") or meta.series_label
+    series_label = formatted.get("series_label") or derive_series_label(
+        formatted.get("title"), series_inputs
+    )
+    meta = derive_series_metadata_from_label(series_label)
+    formatted["series_label"] = series_label
     formatted["series_name"] = (
         formatted["series_name"] if "series_name" in formatted else meta.series_name
     )
@@ -4833,7 +4841,7 @@ def _format_recommendation_item(
     formatted["is_standalone"] = (
         bool(formatted["is_standalone"])
         if "is_standalone" in formatted
-        else (formatted["series_label"] is None and meta.is_standalone)
+        else meta.is_standalone
     )
     if started_series is not None:
         is_cont, context = started_series.match_candidate(
@@ -10830,20 +10838,22 @@ def _hydrate_recommendation_series_labels(
     missing_ids: list[int] = []
     for item in items:
         popped_raw = item.pop("_raw_genres", None)
-        needs_series = (
-            "series_label" not in item
-            or item["series_label"] == ""
-            or "is_standalone" not in item
-            or "series_name" not in item
-            or "series_volume" not in item
-            or (started_series is not None and "series_continuation" not in item)
-        )
-        if not needs_series:
-            if started_series is not None and "series_continuation" not in item:
+        if "series_label" in item and item["series_label"] != "":
+            existing_label = item["series_label"]
+            if (
+                "series_name" not in item
+                or "series_volume" not in item
+                or "is_standalone" not in item
+            ):
+                meta = derive_series_metadata_from_label(existing_label)
+                item.setdefault("series_name", meta.series_name)
+                item.setdefault("series_volume", meta.series_volume)
+                item.setdefault("is_standalone", meta.is_standalone)
+            if started_series is not None:
                 is_cont, context = started_series.match_candidate(
                     item,
                     series_name=item.get("series_name"),
-                    series_label=item.get("series_label"),
+                    series_label=existing_label,
                 )
                 item["series_continuation"] = is_cont
                 item["series_context"] = context
@@ -10880,24 +10890,16 @@ def _hydrate_recommendation_series_labels(
             raw_subjects: list[Any] | None = [*raw_genres, *prov_tags]
         else:
             raw_subjects = None
-        meta = derive_series_metadata(item.get("title"), raw_subjects)
-        existing_label = item.get("series_label")
-        series_label = (
-            existing_label
-            if isinstance(existing_label, str) and existing_label.strip()
-            else meta.series_label
-        )
-        series_name = meta.series_name
-        series_volume = meta.series_volume
-        is_standalone = series_label is None and meta.is_standalone
+        series_label = derive_series_label(item.get("title"), raw_subjects)
+        meta = derive_series_metadata_from_label(series_label)
         item["series_label"] = series_label
-        item["series_name"] = series_name
-        item["series_volume"] = series_volume
-        item["is_standalone"] = is_standalone
+        item["series_name"] = meta.series_name
+        item["series_volume"] = meta.series_volume
+        item["is_standalone"] = meta.is_standalone
         if started_series is not None:
             is_cont, context = started_series.match_candidate(
                 item,
-                series_name=series_name,
+                series_name=meta.series_name,
                 series_label=series_label,
             )
             item["series_continuation"] = is_cont
