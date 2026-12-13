@@ -4,7 +4,9 @@ import {
   appendPagedBooks,
   applyBookStatusDeltas,
   fetchRecommendationsPage,
+  normalizeBookLength,
   runPagedRecommendationsRequest,
+  type BookLengthBucket,
   type BookStatusDelta,
   type PagedRecommendationsOutcome,
   type SimilarAnchor,
@@ -570,6 +572,7 @@ export type DiscoverSessionContext = {
   activeFilterKey: string;
   search: string;
   genre: string;
+  length?: BookLengthBucket;
   excludeGenres?: readonly string[];
   sourceId?: number | null;
   similarToRead?: number | null;
@@ -679,6 +682,7 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedExcludeGenres?: readonly string[],
     selectedPublishedAfter?: number | null,
     selectedPublishedBefore?: number | null,
+    selectedLength?: BookLengthBucket,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1283,6 +1287,7 @@ export function createDiscoverSessionController<
     selectedExcludeGenres: readonly string[] = [],
     selectedPublishedAfter: number | null = null,
     selectedPublishedBefore: number | null = null,
+    selectedLength: BookLengthBucket = "",
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1329,6 +1334,9 @@ export function createDiscoverSessionController<
           ...(seedRunId ? { seedRunId } : {}),
           search: searchQuery,
           genre: selectedGenre,
+          ...(normalizeBookLength(selectedLength)
+            ? { length: normalizeBookLength(selectedLength) }
+            : {}),
           ...(selectedExcludeGenres.length > 0
             ? { excludeGenres: selectedExcludeGenres }
             : {}),
@@ -1500,6 +1508,7 @@ export function createDiscoverSessionController<
       ctx.excludeGenres ?? [],
       ctx.publishedAfter ?? null,
       ctx.publishedBefore ?? null,
+      ctx.length ?? "",
     );
   }
 
@@ -1589,6 +1598,9 @@ export function createDiscoverSessionController<
           ? {
               search: ctx.search.trim(),
               genre: ctx.genre.trim(),
+              ...(normalizeBookLength(ctx.length)
+                ? { length: normalizeBookLength(ctx.length) }
+                : {}),
               ...((ctx.excludeGenres?.length ?? 0) > 0
                 ? { excludeGenres: ctx.excludeGenres }
                 : {}),

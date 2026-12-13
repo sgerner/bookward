@@ -50,6 +50,7 @@ from .covers import (
     _publication_date,
     is_weak_cover_url,
     metadata_client,
+    parse_page_count,
     resolve_book_metadata,
     resolve_openlibrary_work_metadata,
     safe_cover_url,
@@ -2872,6 +2873,16 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
     existing["rating"] = merged_rating
     existing["read_at"] = merged_read_at
     existing["review"] = merged_review
+    incoming_page_count = parse_page_count(incoming.get("page_count"))
+    existing_page_count = parse_page_count(existing.get("page_count"))
+    if incoming_page_count is not None and (
+        existing_page_count is None
+        or (existing_day is not None and incoming_day is not None and incoming_day >= existing_day)
+        or (incoming_day is not None and existing_day is None)
+    ):
+        existing["page_count"] = incoming_page_count
+    else:
+        existing["page_count"] = existing_page_count
     if incoming.get("additional_authors"):
         existing["additional_authors"] = incoming["additional_authors"]
     if incoming.get("allow_isbn_update") and incoming.get("isbn"):
@@ -3809,6 +3820,15 @@ def _parse_csv_import(
             raw_read_keys.append((title, author))
             work_key = _csv_read_work_key(title, author)
             review = _combine_csv_review_and_notes(review_raw, private_notes_raw)
+            page_count = parse_page_count(
+                _first_present(
+                    row_map,
+                    "number of pages",
+                    "num_pages",
+                    "pages",
+                    "page_count",
+                )
+            )
             entry = {
                 "title": title,
                 "author": author,
@@ -3819,6 +3839,7 @@ def _parse_csv_import(
                 "openlibrary_work_id": openlibrary_work_id,
                 "source": source,
                 "review": review,
+                "page_count": page_count,
             }
             if work_key in parsed_reads:
                 duplicates_merged += 1
@@ -4739,7 +4760,23 @@ class ExistingReadReconciler:
         for raw_row in values:
             raw_openlibrary_work_id: object = ""
             raw_review: object = ""
-            if len(raw_row) == 10:
+            raw_page_count: object = None
+            if len(raw_row) == 11:
+                (
+                    title,
+                    author,
+                    additional_authors,
+                    raw_rating,
+                    raw_read_at,
+                    raw_isbn,
+                    source,
+                    raw_allow_isbn_update,
+                    raw_openlibrary_work_id,
+                    raw_review,
+                    raw_page_count,
+                ) = raw_row
+                allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
+            elif len(raw_row) == 10:
                 (
                     title,
                     author,
@@ -4752,7 +4789,7 @@ class ExistingReadReconciler:
                     raw_openlibrary_work_id,
                     raw_review,
                 ) = raw_row
-                allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
+                allow_isbn_update = bool(raw_allow_isbn_update)
             elif len(raw_row) == 9:
                 (
                     title,
@@ -4815,6 +4852,7 @@ class ExistingReadReconciler:
                 {"openlibrary_work_id": raw_openlibrary_work_id}
             )
             review = normalize_read_review(raw_review, truncate=True)
+            page_count = parse_page_count(raw_page_count)
             incoming = {
                 "title": title,
                 "author": author,
@@ -4825,6 +4863,7 @@ class ExistingReadReconciler:
                 "openlibrary_work_id": openlibrary_work_id,
                 "source": source,
                 "review": review,
+                "page_count": page_count,
             }
             shelf_delete_keys.append((str(title), str(author)))
             self._touched_items.append(incoming)
@@ -4836,9 +4875,9 @@ class ExistingReadReconciler:
                 cursor = self.con.execute(
                     "INSERT INTO reads("
                     "title,author,additional_authors,rating,read_at,isbn,source,"
-                    "openlibrary_work_id,openlibrary_lookup_attempted_at,review"
+                    "openlibrary_work_id,openlibrary_lookup_attempted_at,review,page_count"
                     ") VALUES(?,?,?,?,?,?,?,?,"
-                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?)",
+                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?)",
                     (
                         title,
                         author,
@@ -4850,6 +4889,7 @@ class ExistingReadReconciler:
                         openlibrary_work_id,
                         openlibrary_work_id,
                         review,
+                        page_count,
                     ),
                 )
                 inserted = {
@@ -4867,6 +4907,7 @@ class ExistingReadReconciler:
                         self._default_created_at if openlibrary_work_id else None
                     ),
                     "review": review,
+                    "page_count": page_count,
                 }
                 projected = self._project_row(inserted)
                 idx = self._matcher.add(projected)
@@ -4976,9 +5017,19 @@ class ExistingReadReconciler:
             else:
                 target_review = review
 
+            existing_page_count = parse_page_count(matched.get("page_count"))
+            if page_count is None:
+                target_page_count = existing_page_count
+            elif existing_page_count is None:
+                target_page_count = page_count
+            elif older_than_prior_batch or older_dated_variant:
+                target_page_count = existing_page_count
+            else:
+                target_page_count = page_count
+
             self.con.execute(
                 "UPDATE reads SET additional_authors=?,rating=?,read_at=?,"
-                "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=?,review=? "
+                "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=?,review=?,page_count=? "
                 "WHERE id=?",
                 (
                     target_additional,
@@ -4988,6 +5039,7 @@ class ExistingReadReconciler:
                     target_lookup_at,
                     target_isbn,
                     target_review,
+                    target_page_count,
                     read_id,
                 ),
             )
@@ -5012,6 +5064,7 @@ class ExistingReadReconciler:
                 openlibrary_lookup_attempted_at=target_lookup_at,
                 isbn=target_isbn,
                 review=target_review,
+                page_count=target_page_count,
             )
             projected = self._project_row(updated)
             self.items[match_idx] = projected
@@ -6943,7 +6996,36 @@ def _upsert_imported_reads(
 
     normalized_rows: list[tuple] = []
     for raw_item in read_rows:
-        if len(raw_item) == 10:
+        if len(raw_item) == 11:
+            (
+                title,
+                author,
+                additional_authors,
+                rating,
+                read_at,
+                isbn,
+                source,
+                allow_isbn_update,
+                openlibrary_work_id,
+                review,
+                page_count,
+            ) = raw_item
+            normalized_rows.append(
+                (
+                    title,
+                    author,
+                    additional_authors or "",
+                    rating,
+                    read_at or None,
+                    isbn or None,
+                    source,
+                    bool(allow_isbn_update),
+                    book_openlibrary_work_id({"openlibrary_work_id": openlibrary_work_id}),
+                    normalize_read_review(review, truncate=True),
+                    parse_page_count(page_count),
+                )
+            )
+        elif len(raw_item) == 10:
             (
                 title,
                 author,
@@ -7293,6 +7375,7 @@ def _persist_imported_history(
                         bool(entry.get("allow_isbn_update")),
                         entry.get("openlibrary_work_id") or "",
                         entry.get("review") or "",
+                        entry.get("page_count"),
                     )
                     for entry in parsed_read_entries
                 ],
@@ -9567,6 +9650,9 @@ async def enrich_book_metadata(items, *, feed_url: str | Iterable[str] = ""):
                     + normalize_subjects(metadata.get("genres", []), limit=METADATA_GENRE_LIMIT),
                     limit=METADATA_GENRE_LIMIT,
                 )
+                resolved_page_count = parse_page_count(metadata.get("page_count"))
+                if parse_page_count(enriched.get("page_count")) is None and resolved_page_count is not None:
+                    enriched["page_count"] = resolved_page_count
                 enriched["_metadata_provider"] = metadata.get("provider", "")
                 enriched["_metadata_provider_id"] = metadata.get("provider_id", "")
                 enriched["_metadata_work_id"] = metadata.get("work_id", "")
@@ -10593,6 +10679,11 @@ def _persist_missing_candidate_metadata(
             description_changed = bool(description and (not previous.get("description") or description_upgrade))
             release_changed = bool(release_date and not previous.get("release_date"))
             genres_changed = len(genres) > len(previous_genres)
+            incoming_page_count = parse_page_count(item.get("page_count"))
+            page_count_changed = bool(
+                incoming_page_count is not None
+                and parse_page_count(previous.get("page_count")) is None
+            )
             if description_changed or cover_changed or release_changed or genres_changed:
                 changed_ids.add(int(item["id"]))
             con.execute(
@@ -10602,6 +10693,7 @@ def _persist_missing_candidate_metadata(
                 release_date=COALESCE(release_date, ?),
                 date_kind=CASE WHEN release_date IS NULL AND ? IS NOT NULL THEN ? ELSE date_kind END,
                 genres=CASE WHEN ?!='[]' THEN ? ELSE genres END,
+                page_count=CASE WHEN ?=1 THEN COALESCE(page_count, ?) ELSE page_count END,
                 updated_at=CURRENT_TIMESTAMP WHERE id=?""",
                 (
                     description,
@@ -10614,6 +10706,8 @@ def _persist_missing_candidate_metadata(
                     date_kind,
                     genres_json,
                     genres_json,
+                    int(page_count_changed),
+                    incoming_page_count,
                     item["id"],
                 ),
             )
@@ -11003,9 +11097,10 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                 )
             )
         )
+        incoming_page_count = parse_page_count(item.get("page_count"))
         con.execute(
-            """INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,release_date,date_kind,genres,isbn13,isbn10,normalized_key)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(normalized_key) DO UPDATE SET
+            """INSERT INTO candidates(title,author,description,cover_url,source_url,source_id,release_date,date_kind,genres,isbn13,isbn10,page_count,normalized_key)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(normalized_key) DO UPDATE SET
             description=CASE WHEN ?=1 THEN excluded.description ELSE description END,
             cover_url=CASE WHEN ?=1 THEN excluded.cover_url ELSE cover_url END,
             source_url=CASE
@@ -11020,6 +11115,7 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
             genres=CASE WHEN excluded.genres!='[]' THEN excluded.genres ELSE genres END,
             isbn13=CASE WHEN isbn13='' AND excluded.isbn13!='' THEN excluded.isbn13 ELSE isbn13 END,
             isbn10=CASE WHEN isbn10='' AND excluded.isbn10!='' THEN excluded.isbn10 ELSE isbn10 END,
+            page_count=COALESCE(page_count, excluded.page_count),
             status=CASE WHEN ?=1 AND status='checked' THEN 'new' ELSE status END,
             score=CASE WHEN ?=1 AND status='checked' THEN 0 ELSE score END,
             explanation=CASE WHEN ?=1 AND status='checked' THEN '[]' ELSE explanation END,
@@ -11037,6 +11133,7 @@ def _persist_scanned_candidate_items(con, source, batch_items, *, checked_at: st
                 genres_json,
                 isbn13,
                 isbn10,
+                incoming_page_count,
                 key,
                 int(allow_description_update),
                 int(allow_cover_update),

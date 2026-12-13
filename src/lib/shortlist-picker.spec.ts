@@ -111,6 +111,46 @@ describe("sortShortlistBooks", () => {
       "Undated Low Score",
     ]);
   });
+
+  it("sorts shortest first, places null/missing page counts last, and breaks ties by score desc then title asc", () => {
+    const withPages = [
+      { id: 1, title: "Dune", author: "Frank Herbert", score: 92, page_count: 688 },
+      { id: 2, title: "Piranesi", author: "Susanna Clarke", score: 95, page_count: 245 },
+      { id: 3, title: "A Psalm for the Wild-Built", author: "Becky Chambers", score: 90, page_count: 160 },
+      { id: 4, title: "All Systems Red", author: "Martha Wells", score: 90, page_count: 160 },
+      { id: 5, title: "Elder Race", author: "Adrian Tchaikovsky", score: 96, page_count: 160 },
+      { id: 6, title: "Mystery Null High", author: "Author A", score: 99, page_count: null },
+      { id: 7, title: "Alpha Unknown", author: "Author B", score: 85, page_count: undefined },
+      { id: 8, title: "Zero Pages", author: "Author C", score: 85, page_count: 0 },
+    ];
+    expect(sortShortlistBooks(withPages, "shortest").map((b) => b.title)).toEqual([
+      "Elder Race", // 160 pages, score 96
+      "A Psalm for the Wild-Built", // 160 pages, score 90, title A P...
+      "All Systems Red", // 160 pages, score 90, title Al...
+      "Piranesi", // 245 pages
+      "Dune", // 688 pages
+      "Mystery Null High", // null, score 99
+      "Alpha Unknown", // undefined, score 85, title A...
+      "Zero Pages", // non-positive treated as unknown, score 85, title Z...
+    ]);
+  });
+
+  it("sorts longest first, places null/missing page counts last, and breaks ties by score desc then title asc", () => {
+    const withPages = [
+      { id: 1, title: "Dune", author: "Frank Herbert", score: 92, page_count: 688 },
+      { id: 2, title: "The Way of Kings", author: "Brandon Sanderson", score: 89, page_count: 688 },
+      { id: 3, title: "Piranesi", author: "Susanna Clarke", score: 95, page_count: 245 },
+      { id: 4, title: "Unknown High", author: "Author A", score: 99, page_count: null },
+      { id: 5, title: "Unknown Low", author: "Author B", score: 70, page_count: undefined },
+    ];
+    expect(sortShortlistBooks(withPages, "longest").map((b) => b.title)).toEqual([
+      "Dune", // 688 pages, score 92
+      "The Way of Kings", // 688 pages, score 89
+      "Piranesi", // 245 pages
+      "Unknown High", // null, score 99
+      "Unknown Low", // undefined, score 70
+    ]);
+  });
 });
 
 describe("formatSavedWaitTime", () => {

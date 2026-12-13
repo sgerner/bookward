@@ -4,6 +4,8 @@ export type ShortlistSort =
   | "newest_saved"
   | "published_newest"
   | "published_oldest"
+  | "shortest"
+  | "longest"
   | "title"
   | "author";
 
@@ -13,7 +15,14 @@ export type ShortlistSortableBook = {
   score: number;
   saved_at?: string | null;
   published_on?: string | null;
+  page_count?: number | null;
 };
+
+function normalizePageCount(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0
+    ? value
+    : null;
+}
 
 const SQLITE_UTC_TIMESTAMP =
   /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/;
@@ -105,6 +114,18 @@ export function sortShortlistBooks<T extends ShortlistSortableBook>(
       }
       if (leftKey !== null && rightKey === null) return -1;
       if (leftKey === null && rightKey !== null) return 1;
+      return right.score - left.score || left.title.localeCompare(right.title);
+    }
+    if (sort === "shortest" || sort === "longest") {
+      const leftPages = normalizePageCount(left.page_count);
+      const rightPages = normalizePageCount(right.page_count);
+      if (leftPages !== null && rightPages !== null && leftPages !== rightPages) {
+        return sort === "shortest"
+          ? leftPages - rightPages
+          : rightPages - leftPages;
+      }
+      if (leftPages !== null && rightPages === null) return -1;
+      if (leftPages === null && rightPages !== null) return 1;
       return right.score - left.score || left.title.localeCompare(right.title);
     }
     return right.score - left.score || left.title.localeCompare(right.title);

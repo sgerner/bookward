@@ -61,6 +61,7 @@ from .covers import (
     _utc_now,
     is_weak_cover_url,
     metadata_client,
+    parse_page_count,
     safe_cover_url,
 )
 from .database import (
@@ -610,6 +611,7 @@ def _provider_match(
     cover_url: str = "",
     genres: list[str] | None = None,
     series_tags: list[str] | None = None,
+    page_count: int | None = None,
     source_payload: object = None,
     identifier_evidence: str = "not_applicable",
     identifier_verified: bool = False,
@@ -704,6 +706,7 @@ def _provider_match(
         "cover_url": cover_url,
         "genres": normalized_genres,
         "series_tags": normalized_series_tags,
+        "page_count": parse_page_count(page_count),
         "genres_provider": provider if (normalized_genres or normalized_series_tags) else "",
         "genres_provider_id": provider_id if (normalized_genres or normalized_series_tags) else "",
         "cover_provider": provider if cover_url else "",
@@ -858,7 +861,7 @@ async def _open_library_match(
         ("isbn" if isbn else "title"): isbn or query_title[:500],
         **({} if isbn else {"author": author[:300]}),
         "limit": CATALOG_LIMIT,
-        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13,edition_key,language",
+        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13,edition_key,language,number_of_pages_median",
     }
     fetched = await _fetch_catalog_json(
         client,
@@ -934,6 +937,7 @@ async def _open_library_match(
         )
         genres = _catalog_genres(doc.get("subject"), limit=METADATA_GENRE_LIMIT)
         series_tags = extract_series_subjects(doc.get("subject"))
+        page_count = parse_page_count(doc.get("number_of_pages_median"))
         source_payload: dict[str, Any] = {
             "key": provider_id,
             "title": _clean_metadata_text(doc.get("title"), 500),
@@ -948,6 +952,8 @@ async def _open_library_match(
         }
         if series_tags:
             source_payload["series_tags"] = series_tags
+        if page_count is not None:
+            source_payload["page_count"] = page_count
         match = _provider_match(
             provider="openlibrary",
             provider_id=provider_id,
@@ -968,6 +974,7 @@ async def _open_library_match(
             cover_url=safe_cover_url(cover),
             genres=genres,
             series_tags=series_tags,
+            page_count=page_count,
             source_payload=source_payload,
             identifier_evidence=doc_evidence,
             identifier_verified=doc_verified,
@@ -1078,7 +1085,8 @@ async def _google_books_match(
         raw_release_date = _text(info.get("publishedDate"), 32)
         _parsed_release_date, release_date_kind = _publication_date(raw_release_date)
         release_date = raw_release_date if release_date_kind else ""
-        source_payload = {
+        page_count = parse_page_count(info.get("pageCount"))
+        source_payload: dict[str, Any] = {
             "id": provider_id,
             "title": _clean_metadata_text(info.get("title"), 500),
             "authors": [_clean_metadata_text(value, 300) for value in authors if value],
@@ -1089,6 +1097,8 @@ async def _google_books_match(
             "publication_date_source_field": "publishedDate" if release_date else "",
             "cover_url": image,
         }
+        if page_count is not None:
+            source_payload["page_count"] = page_count
         match = _provider_match(
             provider="google_books",
             provider_id=provider_id,
@@ -1107,6 +1117,7 @@ async def _google_books_match(
             release_date_source_field="publishedDate" if release_date else "",
             cover_url=image,
             genres=genres,
+            page_count=page_count,
             source_payload=source_payload,
             identifier_evidence=doc_evidence,
             identifier_verified=doc_verified,
@@ -1843,6 +1854,21 @@ async def resolve_catalog_match(
             default=None,
         )
 
+        page_count_record = next(
+            (
+                record
+                for record in metadata_records
+                if parse_page_count(record.get("page_count")) is not None
+                and not (has_isbn_verified and record.get("identifier_evidence") == "mismatch")
+            ),
+            None,
+        )
+        resolved_page_count = (
+            parse_page_count(page_count_record.get("page_count"))
+            if page_count_record
+            else None
+        )
+
         result = dict(identity_record)
         if primary_unavailable and result.get("provider") == "apple_books":
             result["primary_provider_unavailable"] = True
@@ -1852,6 +1878,7 @@ async def resolve_catalog_match(
             "isbn10": resolved_isbn10,
             "isbn_verified": isbn_verified,
             "identifier_mismatch": identifier_mismatch,
+            "page_count": resolved_page_count,
             "description": description,
             "description_kind": description_record.get("description_kind", "") if description_record else "",
             "description_source_field": description_record.get("description_source_field", "") if description_record else "",
@@ -3419,6 +3446,15 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
             next_author = resolved_author_candidate
             next_normalized_key = proposed_key
 
+    existing_page_count = parse_page_count(candidate.get("page_count"))
+    incoming_page_count = parse_page_count(result.get("page_count"))
+    store_page_count = bool(
+        incoming_page_count is not None and existing_page_count is None
+    )
+    next_page_count = (
+        incoming_page_count if store_page_count else existing_page_count
+    )
+
     cleared_fields: list[str] = []
     if store_description and not next_description and existing_description:
         cleared_fields.append("description")
@@ -3456,12 +3492,15 @@ def _plan_store_result(con, candidate: dict[str, Any], result: dict[str, Any]) -
         "store_author": store_author,
         "next_author": next_author,
         "next_normalized_key": next_normalized_key,
+        "store_page_count": store_page_count,
+        "next_page_count": next_page_count,
         "any_candidate_change": bool(
             store_description
             or store_cover
             or store_release_date
             or store_genres
             or store_author
+            or store_page_count
         ),
         "cleared_fields": cleared_fields,
     }
@@ -3797,6 +3836,8 @@ def _store_result(
     store_author = bool(plan.get("store_author"))
     next_author = str(plan.get("next_author") or candidate.get("author") or "")
     next_normalized_key = str(plan.get("next_normalized_key") or "")
+    store_page_count = bool(plan.get("store_page_count"))
+    next_page_count = plan.get("next_page_count")
     if any_candidate_change:
         con.execute(
             """UPDATE candidates SET
@@ -3807,6 +3848,7 @@ def _store_result(
                 release_date=CASE WHEN ?=1 THEN ? ELSE release_date END,
                 date_kind=CASE WHEN ?=1 THEN ? ELSE date_kind END,
                 genres=CASE WHEN ?=1 THEN ? ELSE genres END,
+                page_count=CASE WHEN ?=1 THEN ? ELSE page_count END,
                 updated_at=CURRENT_TIMESTAMP WHERE id=?""",
             (
                 int(store_author), next_author,
@@ -3816,6 +3858,7 @@ def _store_result(
                 int(store_release_date), next_release_date,
                 int(store_release_date), next_release_date_kind,
                 int(store_genres), genres_json,
+                int(store_page_count), next_page_count,
                 candidate_id,
             ),
         )

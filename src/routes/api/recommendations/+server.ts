@@ -76,6 +76,13 @@ const querySchema = z
       })
       .default([]),
     source_id: positiveIdSchema.optional(),
+    length: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.trim().toLowerCase() || undefined
+          : value,
+      z.enum(["short", "medium", "long"]).optional(),
+    ),
     similar_to_read: positiveIdSchema.optional(),
     similar_to_candidate: positiveIdSchema.optional(),
     published_after: publicationYearSchema.optional(),
@@ -136,6 +143,9 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.source_id !== undefined) {
     params.set("source_id", String(parsed.data.source_id));
+  }
+  if (parsed.data.length) {
+    params.set("length", parsed.data.length);
   }
   if (parsed.data.similar_to_read !== undefined) {
     params.set("similar_to_read", String(parsed.data.similar_to_read));

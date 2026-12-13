@@ -39,6 +39,35 @@ export type DiscoverSimilarSelection = {
   entityId: number;
 };
 
+export type BookLengthBucket = "" | "short" | "medium" | "long";
+
+export function normalizeBookLength(value: unknown): BookLengthBucket {
+  if (typeof value !== "string") return "";
+  const normalized = value.trim().toLowerCase();
+  if (
+    normalized === "short" ||
+    normalized === "medium" ||
+    normalized === "long"
+  ) {
+    return normalized;
+  }
+  return "";
+}
+
+export function matchesBookLength(
+  pageCount: number | null | undefined,
+  length: BookLengthBucket,
+): boolean {
+  const normalized = normalizeBookLength(length);
+  if (!normalized) return true;
+  if (typeof pageCount !== "number" || !Number.isFinite(pageCount) || pageCount <= 0) {
+    return false;
+  }
+  if (normalized === "short") return pageCount < 300;
+  if (normalized === "medium") return pageCount >= 300 && pageCount <= 499;
+  return pageCount >= 500;
+}
+
 export const MAX_EXCLUDE_GENRES = 20;
 export const MAX_EXCLUDE_GENRE_LENGTH = 100;
 export const MIN_PUBLICATION_YEAR = 1000;
@@ -1180,6 +1209,7 @@ export type PagedRecommendationsQuery = {
   seedRunId?: string;
   search?: string;
   genre?: string;
+  length?: BookLengthBucket;
   excludeGenres?: readonly string[];
   sourceId?: number | null;
   similarToRead?: number | null;
@@ -1234,6 +1264,8 @@ export function buildRecommendationsSearchParams(
   if (search) params.set("search", search);
   const genre = query.genre?.trim();
   if (genre) params.set("genre", genre);
+  const length = normalizeBookLength(query.length);
+  if (length) params.set("length", length);
   for (const excluded of normalizeExcludeGenres(query.excludeGenres)) {
     params.append("exclude_genre", excluded);
   }
