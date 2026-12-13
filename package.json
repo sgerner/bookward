@@ -29,7 +29,7 @@
 	"devDependencies": {
 		"@types/node": "24.19.4",
 		"@sveltejs/adapter-node": "6.0.7",
-		"@sveltejs/kit": "3.5.1",
+		"@sveltejs/kit": "3.5.2",
 		"@sveltejs/vite-plugin-svelte": "7.3.3",
 		"@tailwindcss/node": "4.3.5",
 		"@tailwindcss/vite": "4.3.5",
