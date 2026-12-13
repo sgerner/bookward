@@ -100,6 +100,14 @@
     checkLibrarrHostGuidance,
     normalizedLibrarrEndpointKey,
   } from "#lib/librarr.js";
+  import {
+    EXTERNAL_LINK_STARTERS,
+    MAX_EXTERNAL_LINK_LABEL_LENGTH,
+    MAX_EXTERNAL_LINK_TEMPLATES,
+    MAX_EXTERNAL_LINK_URL_LENGTH,
+    type ExternalLinkStarter,
+    type ExternalLinkTemplate,
+  } from "#lib/external-links.js";
   import { formatLlmCatalogStatus } from "#lib/live-status.js";
   import type { DecisionFilter, View } from "#lib/page-state.js";
   import type RemoveReadModalType from "./RemoveReadModal.svelte";
@@ -235,6 +243,58 @@
   } = $props();
 
   const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
+  const savedExternalLinks = $derived<ExternalLinkTemplate[]>(
+    Array.isArray(profile.external_link_templates)
+      ? profile.external_link_templates
+      : [],
+  );
+  let externalLinkLabelDraft = $state(
+    untrack(() => formState?.externalLinkLabel ?? ""),
+  );
+  let externalLinkUrlDraft = $state(
+    untrack(() => formState?.externalLinkUrl ?? ""),
+  );
+  let externalLinkFormError = $state(
+    untrack(() => formState?.externalLinkFormError ?? ""),
+  );
+  let lastExternalLinkSessionKey: object | null = untrack(() => sessionKey);
+
+  $effect(() => {
+    const currentKey = sessionKey;
+    if (lastExternalLinkSessionKey !== currentKey) {
+      lastExternalLinkSessionKey = currentKey;
+      externalLinkLabelDraft = "";
+      externalLinkUrlDraft = "";
+      externalLinkFormError = "";
+    }
+  });
+
+  function applyExternalLinkStarter(starter: ExternalLinkStarter) {
+    externalLinkLabelDraft = starter.label;
+    externalLinkUrlDraft = starter.url_template;
+    externalLinkFormError = "";
+  }
+
+  const submitAddExternalLink: Parameters<typeof enhance>[1] = (input) => {
+    externalLinkFormError = "";
+    const inner = setPending("external-links-add")(input);
+    return async (result) => {
+      if (typeof inner === "function") {
+        await inner(result);
+      }
+      if (result.result.type === "success") {
+        externalLinkLabelDraft = "";
+        externalLinkUrlDraft = "";
+        externalLinkFormError = "";
+      } else if (result.result.type === "failure") {
+        const data = result.result.data as
+          | { externalLinkFormError?: string; message?: string }
+          | undefined;
+        externalLinkFormError =
+          data?.externalLinkFormError ?? data?.message ?? "";
+      }
+    };
+  };
   let RemoveReadModalComponent = $state<typeof RemoveReadModalType | null>(null);
   let removeReadModalPromise: Promise<typeof RemoveReadModalType> | null = null;
   let removeReadChunkLoadingId = $state<number | null>(null);
@@ -2649,6 +2709,223 @@
       >Disconnect Librarr</button>
     {/if}
   </form>
+  <section
+    id="external-links-settings"
+    aria-labelledby="settings-external-links-heading"
+    tabindex="-1"
+    in:fly={{
+      y: 12,
+      duration: motionDuration(300),
+      delay: motionDelay(2),
+    }}
+    class="card scroll-mt-4 preset-tonal-surface p-5 sm:p-6"
+  >
+    <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex min-w-0 flex-wrap items-center gap-3">
+        <span
+          class="grid size-10 shrink-0 place-items-center preset-tonal-primary"
+          ><Link2 size={19} aria-hidden="true" /></span
+        >
+        <h2
+          id="settings-external-links-heading"
+          class="text-reflow text-lg font-semibold text-surface-950-50"
+        >
+          External library links
+        </h2>
+      </div>
+      <span
+        class={`badge shrink-0 ${savedExternalLinks.length > 0 ? "preset-tonal-success" : "preset-tonal-surface"}`}
+      >
+        {savedExternalLinks.length > 0
+          ? `${savedExternalLinks.length} / ${MAX_EXTERNAL_LINK_TEMPLATES} configured`
+          : "Not configured"}
+      </span>
+    </div>
+    <p class="mt-1 text-sm leading-6 text-surface-700-300">
+      Add up to {MAX_EXTERNAL_LINK_TEMPLATES} HTTPS catalog or bookstore search
+      links to open directly from book cards. Bookward expands placeholders
+      locally in your browser and never contacts external sites.
+    </p>
+    {#if savedExternalLinks.length > 0}
+      <ul
+        class="mt-5 grid gap-2.5"
+        aria-label="Saved external library links"
+        data-external-links-list
+      >
+        {#each savedExternalLinks as link (link.id)}
+          <li
+            data-external-link-row={link.id}
+            class="flex flex-wrap items-center justify-between gap-3 rounded-container border border-surface-300-700/40 bg-surface-100-900/40 p-3"
+          >
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-sm font-semibold text-surface-950-50"
+                  >{link.label}</span
+                >
+                <span
+                  class={`badge badge-sm ${link.enabled ? "preset-tonal-success" : "preset-tonal-surface"}`}
+                >
+                  {link.enabled ? "Enabled" : "Disabled"}
+                </span>
+              </div>
+              <p
+                class="mt-1 break-all font-mono text-xs text-surface-600-400"
+              >
+                {link.url_template}
+              </p>
+            </div>
+            <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+              <form
+                method="POST"
+                action="?/configureExternalLinks"
+                aria-label={`${link.enabled ? "Disable" : "Enable"} ${link.label}`}
+                use:enhance={setPending(`external-links-toggle-${link.id}`)}
+              >
+                <ProfileField
+                  profileId={data.user?.profile_id}
+                  view={activeView}
+                />
+                <input type="hidden" name="operation" value="toggle" />
+                <input type="hidden" name="id" value={link.id} />
+                <input
+                  type="hidden"
+                  name="enabled"
+                  value={link.enabled ? "false" : "true"}
+                />
+                <button
+                  type="submit"
+                  data-external-link-toggle={link.id}
+                  class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                  aria-pressed={link.enabled}
+                  aria-label={`${link.enabled ? "Disable" : "Enable"} ${link.label}`}
+                  aria-disabled={isPending(`external-links-toggle-${link.id}`)}
+                  aria-busy={isPending(`external-links-toggle-${link.id}`)}
+                >
+                  {link.enabled ? "Disable" : "Enable"}
+                </button>
+              </form>
+              <form
+                method="POST"
+                action="?/configureExternalLinks"
+                aria-label={`Delete ${link.label}`}
+                use:enhance={setPending(`external-links-delete-${link.id}`)}
+              >
+                <ProfileField
+                  profileId={data.user?.profile_id}
+                  view={activeView}
+                />
+                <input type="hidden" name="operation" value="delete" />
+                <input type="hidden" name="id" value={link.id} />
+                <button
+                  type="submit"
+                  data-external-link-delete={link.id}
+                  class="btn btn-icon btn-xs min-h-9 min-w-9 preset-tonal-error"
+                  aria-label={`Delete ${link.label}`}
+                  title={`Delete ${link.label}`}
+                  aria-disabled={isPending(`external-links-delete-${link.id}`)}
+                  aria-busy={isPending(`external-links-delete-${link.id}`)}
+                >
+                  <Trash size={14} aria-hidden="true" />
+                </button>
+              </form>
+            </div>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    <div class="mt-5">
+      <p class="text-xs font-medium text-surface-700-300">
+        Starter templates (pre-fills the form below)
+      </p>
+      <div class="mt-2 flex flex-wrap gap-2">
+        {#each EXTERNAL_LINK_STARTERS as starter (starter.id)}
+          <button
+            type="button"
+            data-external-link-starter={starter.id}
+            class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+            onclick={() => applyExternalLinkStarter(starter)}
+          >
+            <ExternalLink size={13} aria-hidden="true" />
+            <span>{starter.label}</span>
+          </button>
+        {/each}
+      </div>
+    </div>
+    <form
+      method="POST"
+      action="?/configureExternalLinks"
+      aria-label="Add external library link"
+      novalidate
+      class="mt-5 border-t border-surface-300-700/40 pt-4"
+      use:enhance={submitAddExternalLink}
+    >
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+      <input type="hidden" name="operation" value="add" />
+      <label
+        class="block text-sm font-medium text-surface-800-200"
+        >Label<input
+          class="input mt-2"
+          name="label"
+          type="text"
+          maxlength={MAX_EXTERNAL_LINK_LABEL_LENGTH}
+          bind:value={externalLinkLabelDraft}
+          oninput={() => {
+            externalLinkFormError = "";
+          }}
+          placeholder="Local Public Library"
+          disabled={savedExternalLinks.length >= MAX_EXTERNAL_LINK_TEMPLATES}
+        /></label
+      >
+      <label
+        class="mt-4 block text-sm font-medium text-surface-800-200"
+        >HTTPS URL template<input
+          class="input mt-2 font-mono text-xs"
+          name="urlTemplate"
+          type="url"
+          maxlength={MAX_EXTERNAL_LINK_URL_LENGTH}
+          bind:value={externalLinkUrlDraft}
+          oninput={() => {
+            externalLinkFormError = "";
+          }}
+          placeholder="https://catalog.example.org/search?q=&#123;query&#125;"
+          disabled={savedExternalLinks.length >= MAX_EXTERNAL_LINK_TEMPLATES}
+        /></label
+      >
+      <p class="mt-2 text-xs leading-5 text-surface-600-400">
+        Supported placeholders:
+        <code class="font-mono">&#123;isbn&#125;</code>,
+        <code class="font-mono">&#123;isbn13&#125;</code>,
+        <code class="font-mono">&#123;isbn10&#125;</code>,
+        <code class="font-mono">&#123;title&#125;</code>,
+        <code class="font-mono">&#123;author&#125;</code>,
+        <code class="font-mono">&#123;query&#125;</code>.
+        ISBN-only links are hidden on books without an ISBN.
+      </p>
+      <InlineAlert
+        message={externalLinkFormError}
+        size="sm"
+        class="mt-3"
+      />
+      <button
+        type="submit"
+        data-external-link-add
+        class="btn btn-reflow mt-4 min-h-11 w-full preset-filled-primary-500"
+        disabled={savedExternalLinks.length >= MAX_EXTERNAL_LINK_TEMPLATES}
+        aria-disabled={isPending("external-links-add") ||
+          savedExternalLinks.length >= MAX_EXTERNAL_LINK_TEMPLATES}
+        aria-busy={isPending("external-links-add")}
+      >
+        {#if isPending("external-links-add")}
+          <RefreshCw size={16} class="animate-spin" aria-hidden="true" />
+        {:else}
+          <Link2 size={16} aria-hidden="true" />
+        {/if}
+        {savedExternalLinks.length >= MAX_EXTERNAL_LINK_TEMPLATES
+          ? `Maximum of ${MAX_EXTERNAL_LINK_TEMPLATES} links reached`
+          : "Add external link"}
+      </button>
+    </form>
+  </section>
   <section
     aria-labelledby="settings-embeddings-heading"
     in:fly={{

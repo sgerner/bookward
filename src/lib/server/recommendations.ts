@@ -20,6 +20,8 @@ export type Recommendation = {
   source_enabled?: boolean;
   source_filter_eligible?: boolean;
   quality_status?: string | null;
+  isbn13?: string | null;
+  isbn10?: string | null;
   note?: string;
 };
 
@@ -45,6 +47,8 @@ export type PageBook = {
   explanation: string[];
   reason: string;
   status: string;
+  isbn13?: string | null;
+  isbn10?: string | null;
   note: string;
   saved_at?: string | null;
 };
@@ -391,6 +395,16 @@ export function toPageBook(book: Recommendation): PageBook {
     explanation: [...book.explanation],
     reason: book.explanation.join(" · "),
     status: book.status,
+    ...(typeof book.isbn13 === "string"
+      ? { isbn13: book.isbn13.trim() || null }
+      : book.isbn13 === null
+        ? { isbn13: null }
+        : {}),
+    ...(typeof book.isbn10 === "string"
+      ? { isbn10: book.isbn10.trim() || null }
+      : book.isbn10 === null
+        ? { isbn10: null }
+        : {}),
     note: typeof book.note === "string" ? book.note : "",
     ...(typeof book.saved_at === "string"
       ? { saved_at: book.saved_at.trim() || null }

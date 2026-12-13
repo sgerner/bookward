@@ -104,7 +104,9 @@ describe("recommendations endpoint", () => {
     );
     expect(response.headers.get("X-Bookward-Has-More")).toBe("false");
     expect(response.headers.get("X-Bookward-Recommendation-Run")).toBe("run-page-2");
-    expect(Object.keys(payload.items[0]).sort()).toEqual(PAGE_BOOK_KEYS);
+    expect(Object.keys(payload.items[0]).sort()).toEqual(
+      [...PAGE_BOOK_KEYS, "isbn10", "isbn13"].sort(),
+    );
     expect(payload).toEqual({
       items: [
         {
@@ -128,6 +130,8 @@ describe("recommendations endpoint", () => {
           explanation: ["A good match"],
           reason: "A good match",
           status: "recommended",
+          isbn13: "9780000000007",
+          isbn10: "0000000007",
           note: "",
         },
       ],

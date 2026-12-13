@@ -1,5 +1,6 @@
 import type { SubmitFunction } from "$app/forms";
 import type { BackupStatus } from "#lib/backup-status.js";
+import type { ExternalLinkTemplate } from "#lib/external-links.js";
 import type { MutedAuthor } from "#lib/muted-authors.js";
 import type {
   CatalogAuditStatus,
@@ -25,10 +26,11 @@ export type PageSource = ReaderPageData["sources"][number];
 export type PageHistoryItem = ReaderPageData["history"][number];
 export type PageProfile = Omit<
   ReaderPageData["profile"],
-  "default_source_id" | "muted_authors"
+  "default_source_id" | "muted_authors" | "external_link_templates"
 > & {
   default_source_id?: number | null;
   muted_authors?: MutedAuthor[];
+  external_link_templates?: ExternalLinkTemplate[];
 };
 export type PageBackupStatus = BackupStatus;
 export type ApiTokenEntry = PageProfile["api_tokens"][number];
@@ -170,6 +172,9 @@ export type FormState =
         }>;
       };
       pastedSourceAppendErrorId?: number;
+      externalLinkFormError?: string;
+      externalLinkLabel?: string;
+      externalLinkUrl?: string;
       bookSearch?: {
         query: string;
         results: CatalogSearchResult[];

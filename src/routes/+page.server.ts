@@ -6,6 +6,11 @@ import {
   type CatalogQuality,
 } from "#lib/catalog-quality.js";
 import {
+  normalizeExternalLinkTemplates,
+  validateExternalLinkTemplate,
+  type ExternalLinkTemplate,
+} from "#lib/external-links.js";
+import {
   SESSION_COOKIE,
   sessionCookieDeleteOptions,
 } from "#lib/server/cookies.js";
@@ -194,6 +199,7 @@ type Overview = {
       revoked_at: string | null;
     }>;
     muted_authors?: MutedAuthor[];
+    external_link_templates?: ExternalLinkTemplate[];
     unreadable_secrets?: string[];
   };
 };
@@ -598,6 +604,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           llm_rerank: toProfileLlmRerank(undefined),
           api_tokens: [],
           muted_authors: [] as MutedAuthor[],
+          external_link_templates: [] as ExternalLinkTemplate[],
           unreadable_secrets: [] as string[],
         },
       };
@@ -876,6 +883,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
               Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
           )
         : [],
+      external_link_templates: normalizeExternalLinkTemplates(
+        overview.settings.external_link_templates,
+      ),
       unreadable_secrets: Array.isArray(overview.settings.unreadable_secrets)
         ? overview.settings.unreadable_secrets
         : [],
@@ -3815,6 +3825,124 @@ export const actions: Actions = {
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
     }
+  },
+  configureExternalLinks: async ({ request }) => {
+    const data = await request.formData();
+    const operation = String(data.get("operation") ?? "")
+      .trim()
+      .toLowerCase();
+
+    if (operation === "add") {
+      const rawLabel = data.get("label");
+      const rawUrl = data.get("urlTemplate") ?? data.get("url_template");
+      const submittedLabel = typeof rawLabel === "string" ? rawLabel : "";
+      const submittedUrl = typeof rawUrl === "string" ? rawUrl : "";
+      const check = validateExternalLinkTemplate(submittedLabel, submittedUrl);
+      if (!check.ok) {
+        return fail(400, {
+          message: check.error,
+          externalLinkFormError: check.error,
+          externalLinkLabel: submittedLabel,
+          externalLinkUrl: submittedUrl,
+        });
+      }
+      try {
+        const saved = await engine<{
+          template?: ExternalLinkTemplate | null;
+          external_link_templates?: ExternalLinkTemplate[];
+        }>("/api/settings/external-links", {
+          method: "POST",
+          body: JSON.stringify({
+            operation: "add",
+            label: check.label,
+            url_template: check.url_template,
+          }),
+        });
+        const templates = normalizeExternalLinkTemplates(
+          saved?.external_link_templates ?? [],
+        );
+        const addedLabel = saved?.template?.label ?? check.label;
+        return {
+          message: `Added ${addedLabel} lookup link.`,
+          delta: {
+            profile: {
+              external_link_templates: templates,
+            },
+          },
+        };
+      } catch (error) {
+        const errMessage = message(error);
+        return fail(engineStatus(error), {
+          message: errMessage,
+          externalLinkFormError: errMessage,
+          externalLinkLabel: submittedLabel,
+          externalLinkUrl: submittedUrl,
+        });
+      }
+    }
+
+    if (operation === "toggle" || operation === "delete") {
+      const templateId = String(
+        data.get("id") ?? data.get("templateId") ?? "",
+      ).trim();
+      if (!templateId) {
+        return fail(400, {
+          message: "External link template ID is required.",
+        });
+      }
+      const payload: Record<string, unknown> = {
+        operation,
+        id: templateId,
+      };
+      if (operation === "toggle") {
+        const rawEnabled = data.get("enabled");
+        if (typeof rawEnabled === "string") {
+          const normalizedEnabled = rawEnabled.trim().toLowerCase();
+          if (normalizedEnabled === "true") {
+            payload.enabled = true;
+          } else if (normalizedEnabled === "false") {
+            payload.enabled = false;
+          }
+        }
+      }
+      try {
+        const saved = await engine<{
+          template?: ExternalLinkTemplate | null;
+          external_link_templates?: ExternalLinkTemplate[];
+        }>("/api/settings/external-links", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        const templates = normalizeExternalLinkTemplates(
+          saved?.external_link_templates ?? [],
+        );
+        const affected = saved?.template;
+        const feedback =
+          operation === "toggle"
+            ? affected
+              ? `${affected.enabled ? "Enabled" : "Disabled"} ${affected.label}.`
+              : "External library links updated."
+            : affected
+              ? `Deleted ${affected.label}.`
+              : templates.length === 0
+                ? "External library links cleared."
+                : "External library links updated.";
+        return {
+          message: feedback,
+          delta: {
+            profile: {
+              external_link_templates: templates,
+            },
+          },
+        };
+      } catch (error) {
+        return fail(engineStatus(error), { message: message(error) });
+      }
+    }
+
+    return fail(400, {
+      message: "Choose a valid external link action (add, toggle, or delete).",
+    });
   },
   testLibrar: async ({ request }) => {
     const data = await request.formData();

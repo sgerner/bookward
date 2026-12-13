@@ -43,6 +43,7 @@
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
   import LogoutMenuForm from "#lib/components/LogoutMenuForm.svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
+  import ExternalLookupControl from "#lib/components/reader/ExternalLookupControl.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import ThemePicker from "#lib/components/ThemePicker.svelte";
@@ -461,7 +462,7 @@
   let settingsChunkLoading = $state(false);
   let settingsChunkError = $state("");
   let pendingSettingsSectionId = $state<
-    "librarr-settings" | "csv-import-settings" | null
+    "librarr-settings" | "external-links-settings" | "csv-import-settings" | null
   >(null);
   let readingHistoryChunkLoading = $state(false);
   let readingHistoryChunkError = $state("");
@@ -542,7 +543,7 @@
   let measuredSynopses = $state(new Set<number>());
   let overflowingSynopses = $state(new Set<number>());
   let openReadMenuId = $state<number | null>(null);
-  let pendingSettingsAnchorId = $state<"librarr-settings" | "csv-import-settings" | null>(null);
+  let pendingSettingsAnchorId = $state<"librarr-settings" | "external-links-settings" | "csv-import-settings" | null>(null);
   const DISCOVER_PAGE_SIZE = 8;
   const DECISION_PAGE_SIZE = 24;
   const FILTER_DEBOUNCE_MS = 180;
@@ -2095,6 +2096,9 @@
   const configuredLibrarrMediaType = $derived(
     librarrMediaTypeOverride ?? workspaceProfile.librarr_media_type,
   );
+  const externalLinkTemplates = $derived(
+    workspaceProfile.external_link_templates ?? [],
+  );
   const hasMoreDiscoverBooks = $derived(
     activeView === "discover" &&
       !digestVisible &&
@@ -2697,7 +2701,7 @@
   function requestSettingsView(
     options: {
       clearError?: boolean;
-      focusSectionId?: "librarr-settings" | "csv-import-settings";
+      focusSectionId?: "librarr-settings" | "external-links-settings" | "csv-import-settings";
       retryFocusContext?: RetryFocusContext | null;
     } = {},
   ) {
@@ -3177,7 +3181,7 @@
     await goto(refreshUrl, { replace: true, reset: false, refreshAll: true });
   }
   async function jumpToSettingsSection(
-    sectionId: "librarr-settings" | "csv-import-settings",
+    sectionId: "librarr-settings" | "external-links-settings" | "csv-import-settings",
   ) {
     go("settings");
     await requestSettingsView({
@@ -3187,6 +3191,9 @@
   }
   async function goToLibrarrSettings() {
     await jumpToSettingsSection("librarr-settings");
+  }
+  async function goToExternalLinksSettings() {
+    await jumpToSettingsSection("external-links-settings");
   }
   async function goToCsvImportSettings() {
     await jumpToSettingsSection("csv-import-settings");
@@ -8775,6 +8782,12 @@
                       {#if librarrChunkLoadingBookId === spotlightBook.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr
                     </button>
                   {/if}
+                  <ExternalLookupControl
+                    book={spotlightBook}
+                    templates={externalLinkTemplates}
+                    controlId={`spotlight-${spotlightBook.id}`}
+                    onManageLinks={goToExternalLinksSettings}
+                  />
                 </div>
               </div>
             </div>
@@ -9083,6 +9096,12 @@
                           author: book.author,
                         })}
                     ><Sparkles size={15} aria-hidden="true" /> Find similar</button>
+                    <ExternalLookupControl
+                      book={book}
+                      templates={externalLinkTemplates}
+                      controlId={`discover-${book.id}`}
+                      onManageLinks={goToExternalLinksSettings}
+                    />
                     <PopoverDialog
                       bind:open={() => openReadMenuId === book.id, (next) => {
                         if (next) openReadMenuId = book.id;
@@ -9181,6 +9200,13 @@
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
                     </form>
+                    <ExternalLookupControl
+                      book={book}
+                      templates={externalLinkTemplates}
+                      controlId={`shortlist-${book.id}`}
+                      onManageLinks={goToExternalLinksSettings}
+                      class="ml-auto"
+                    />
                   {:else if book.status === "maybe_later"}
                     <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
@@ -9203,6 +9229,12 @@
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
                     </form>
+                    <ExternalLookupControl
+                      book={book}
+                      templates={externalLinkTemplates}
+                      controlId={`later-${book.id}`}
+                      onManageLinks={goToExternalLinksSettings}
+                    />
                     {#if !isBookRestorable(book)}
                       <p class="w-full text-xs leading-5 text-surface-700-300">
                         {disabledRestoreMessage(book)}
@@ -9226,6 +9258,12 @@
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
                     </form>
+                    <ExternalLookupControl
+                      book={book}
+                      templates={externalLinkTemplates}
+                      controlId={`rejected-${book.id}`}
+                      onManageLinks={goToExternalLinksSettings}
+                    />
                     {#if !isBookRestorable(book)}
                       <p class="w-full text-xs leading-5 text-surface-700-300">
                         {disabledRestoreMessage(book)}
@@ -9431,6 +9469,8 @@
                 title: book.title,
                 author: book.author,
               })}
+            {externalLinkTemplates}
+            onManageExternalLinks={goToExternalLinksSettings}
             beginScoreMutation={beginReaderScoreMutation}
             onScoreJobQueued={handleReaderScoreJobQueued}
           />

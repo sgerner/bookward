@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from urllib.parse import quote, urlsplit
 from .config import settings
 from .covers import (
     METADATA_NORMALIZATION_VERSION,
@@ -5936,6 +5937,339 @@ def unmute_author(
             connection=con,
         )
         return removed_entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+EXTERNAL_LINK_TEMPLATES_SETTING_KEY = "external_link_templates"
+MAX_EXTERNAL_LINK_TEMPLATES = 8
+MAX_EXTERNAL_LINK_LABEL_LENGTH = 60
+MAX_EXTERNAL_LINK_URL_LENGTH = 500
+MAX_EXTERNAL_LINK_ID_LENGTH = 64
+SUPPORTED_EXTERNAL_LINK_PLACEHOLDERS = (
+    "isbn",
+    "isbn13",
+    "isbn10",
+    "title",
+    "author",
+    "query",
+)
+_EXTERNAL_LINK_SAMPLE_VALUES: dict[str, str] = {
+    "isbn": "9780143127741",
+    "isbn13": "9780143127741",
+    "isbn10": "0143127748",
+    "title": "Piranesi",
+    "author": "Susanna Clarke",
+    "query": "Piranesi Susanna Clarke",
+}
+_EXTERNAL_LINK_ID_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
+_EXTERNAL_LINK_WHITESPACE_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+
+
+def _normalize_external_link_id(raw_id: object, label: str, index: int) -> str:
+    candidate = str(raw_id or "").strip().lower()
+    if candidate:
+        cleaned = _EXTERNAL_LINK_ID_SAFE_RE.sub("-", candidate).strip("-_")
+        if cleaned:
+            return cleaned[:MAX_EXTERNAL_LINK_ID_LENGTH]
+    slug = _EXTERNAL_LINK_ID_SAFE_RE.sub("-", label.strip().lower()).strip("-_")
+    if slug:
+        return slug[:MAX_EXTERNAL_LINK_ID_LENGTH]
+    return f"link-{index + 1}"
+
+
+def validate_external_link_template(
+    entry: Mapping[str, object],
+    *,
+    index: int = 0,
+) -> dict[str, object]:
+    """Validate and normalize a single external link template entry."""
+
+    label = str(entry.get("label") or "").strip()
+    if not label:
+        raise ValueError("Enter a label for each external link template.")
+    if len(label) > MAX_EXTERNAL_LINK_LABEL_LENGTH:
+        raise ValueError(
+            f"Link label must be {MAX_EXTERNAL_LINK_LABEL_LENGTH} characters or fewer."
+        )
+
+    url_template = str(entry.get("url_template") or "").strip()
+    if not url_template:
+        raise ValueError(
+            "Enter an https:// URL template containing at least one placeholder such as {isbn}, {title}, {author}, or {query}."
+        )
+    if len(url_template) > MAX_EXTERNAL_LINK_URL_LENGTH:
+        raise ValueError(
+            f"URL template must be {MAX_EXTERNAL_LINK_URL_LENGTH} characters or fewer."
+        )
+    if _EXTERNAL_LINK_WHITESPACE_RE.search(url_template):
+        raise ValueError(
+            "URL template must not contain spaces or control characters. Use placeholders like {title} or {query} instead."
+        )
+    lowered = url_template.lower()
+    if not lowered.startswith("https://"):
+        raise ValueError(
+            "URL template must start with https:// (http, javascript, and data URLs are not allowed)."
+        )
+
+    has_placeholder = any(
+        f"{{{token}}}" in url_template
+        for token in SUPPORTED_EXTERNAL_LINK_PLACEHOLDERS
+    )
+    if not has_placeholder:
+        raise ValueError(
+            "URL template must include at least one supported placeholder: {isbn}, {isbn13}, {isbn10}, {title}, {author}, or {query}."
+        )
+
+    sample_url = url_template
+    for token, sample in _EXTERNAL_LINK_SAMPLE_VALUES.items():
+        sample_url = sample_url.replace(f"{{{token}}}", quote(sample, safe=""))
+
+    try:
+        parsed = urlsplit(sample_url)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(
+            "Enter a valid https:// URL template (for example, https://search.worldcat.org/search?q={query})."
+        ) from exc
+
+    if parsed.scheme != "https":
+        raise ValueError("URL template must use the https:// scheme.")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(
+            "URL template must not include embedded credentials (username or password)."
+        )
+    if not parsed.hostname or "." not in parsed.hostname:
+        raise ValueError(
+            "Enter a valid https:// URL template with a full domain name."
+        )
+
+    enabled_raw = entry.get("enabled", True)
+    enabled = (
+        bool(enabled_raw)
+        if isinstance(enabled_raw, bool)
+        else str(enabled_raw).strip().lower() not in {"0", "false", "no", "off", ""}
+    )
+
+    return {
+        "id": _normalize_external_link_id(entry.get("id"), label, index),
+        "label": label,
+        "url_template": url_template,
+        "enabled": enabled,
+    }
+
+
+def parse_external_link_templates(raw: object) -> list[dict[str, object]]:
+    """Parse stored external_link_templates JSON into validated template dicts."""
+
+    if raw is None or raw == "":
+        return []
+    parsed: object = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return []
+    if not isinstance(parsed, list):
+        return []
+    result: list[dict[str, object]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(parsed):
+        if len(result) >= MAX_EXTERNAL_LINK_TEMPLATES:
+            break
+        if not isinstance(item, Mapping):
+            continue
+        try:
+            normalized = validate_external_link_template(item, index=idx)
+        except ValueError:
+            continue
+        base_id = str(normalized["id"])
+        unique_id = base_id
+        suffix = 2
+        while unique_id in seen_ids:
+            trim_len = MAX_EXTERNAL_LINK_ID_LENGTH - len(f"-{suffix}")
+            unique_id = f"{base_id[:trim_len]}-{suffix}"
+            suffix += 1
+        normalized["id"] = unique_id
+        seen_ids.add(unique_id)
+        result.append(normalized)
+    return result
+
+
+def external_link_templates_list(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> list[dict[str, object]]:
+    """Return the profile's saved external link templates from the settings table."""
+
+    if private is not None:
+        raw = private.get(EXTERNAL_LINK_TEMPLATES_SETTING_KEY, "")
+    else:
+        try:
+            if connection is not None:
+                found = connection.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (EXTERNAL_LINK_TEMPLATES_SETTING_KEY,),
+                ).fetchone()
+                raw = (
+                    found["value"]
+                    if isinstance(found, Mapping)
+                    else (found[0] if found else "")
+                )
+            else:
+                found = row(
+                    "SELECT value FROM settings WHERE key=?",
+                    (EXTERNAL_LINK_TEMPLATES_SETTING_KEY,),
+                )
+                raw = found["value"] if found else ""
+        except sqlite3.OperationalError:
+            return []
+    return parse_external_link_templates(raw)
+
+
+def save_external_link_templates(
+    templates: Collection[Mapping[str, object]],
+    *,
+    connection=None,
+) -> list[dict[str, object]]:
+    """Validate and save up to 8 profile-scoped external link templates."""
+
+    items = list(templates)
+    if len(items) > MAX_EXTERNAL_LINK_TEMPLATES:
+        raise ValueError(
+            f"You can save at most {MAX_EXTERNAL_LINK_TEMPLATES} external link templates."
+        )
+    normalized_list: list[dict[str, object]] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(items):
+        normalized = validate_external_link_template(item, index=idx)
+        base_id = str(normalized["id"])
+        unique_id = base_id
+        suffix = 2
+        while unique_id in seen_ids:
+            trim_len = MAX_EXTERNAL_LINK_ID_LENGTH - len(f"-{suffix}")
+            unique_id = f"{base_id[:trim_len]}-{suffix}"
+            suffix += 1
+        normalized["id"] = unique_id
+        seen_ids.add(unique_id)
+        normalized_list.append(normalized)
+
+    payload = json.dumps(normalized_list, separators=(",", ":"))
+    if connection is not None:
+        upsert_setting(
+            EXTERNAL_LINK_TEMPLATES_SETTING_KEY,
+            payload,
+            connection=connection,
+        )
+        return normalized_list
+    with transaction() as con:
+        upsert_setting(
+            EXTERNAL_LINK_TEMPLATES_SETTING_KEY,
+            payload,
+            connection=con,
+        )
+    return normalized_list
+
+
+def mutate_external_link_templates(
+    operation: str,
+    *,
+    template_id: str | None = None,
+    label: str | None = None,
+    url_template: str | None = None,
+    enabled: bool | None = None,
+    connection=None,
+) -> tuple[dict[str, object] | None, list[dict[str, object]], bool]:
+    """Apply a single external link mutation (add, toggle, delete) atomically against current profile state."""
+
+    op = str(operation or "").strip().lower()
+    if op not in {"add", "toggle", "delete"}:
+        raise ValueError(
+            "Unsupported external link operation. Use add, toggle, or delete."
+        )
+
+    if op == "add":
+        candidate = validate_external_link_template(
+            {
+                "id": template_id or "",
+                "label": label or "",
+                "url_template": url_template or "",
+                "enabled": True if enabled is None else enabled,
+            }
+        )
+    else:
+        target_id = str(template_id or "").strip()
+        if not target_id:
+            raise ValueError("External link template ID is required.")
+
+    def _apply(
+        con,
+    ) -> tuple[dict[str, object] | None, list[dict[str, object]], bool]:
+        current = external_link_templates_list(connection=con)
+        if op == "add":
+            if len(current) >= MAX_EXTERNAL_LINK_TEMPLATES:
+                raise ValueError(
+                    f"You can save at most {MAX_EXTERNAL_LINK_TEMPLATES} external link templates."
+                )
+            existing_ids = {str(item["id"]) for item in current}
+            base_id = str(candidate["id"])
+            unique_id = base_id
+            suffix = 2
+            while unique_id in existing_ids:
+                trim_len = MAX_EXTERNAL_LINK_ID_LENGTH - len(f"-{suffix}")
+                unique_id = f"{base_id[:trim_len]}-{suffix}"
+                suffix += 1
+            added = {**candidate, "id": unique_id}
+            updated = [*current, added]
+            upsert_setting(
+                EXTERNAL_LINK_TEMPLATES_SETTING_KEY,
+                json.dumps(updated, separators=(",", ":")),
+                connection=con,
+            )
+            return added, updated, True
+
+        if op == "toggle":
+            toggled: dict[str, object] | None = None
+            updated = []
+            for item in current:
+                if toggled is None and str(item["id"]) == target_id:
+                    next_enabled = (
+                        not bool(item["enabled"])
+                        if enabled is None
+                        else bool(enabled)
+                    )
+                    toggled = {**item, "enabled": next_enabled}
+                    updated.append(toggled)
+                else:
+                    updated.append(item)
+            if toggled is None:
+                return None, current, False
+            upsert_setting(
+                EXTERNAL_LINK_TEMPLATES_SETTING_KEY,
+                json.dumps(updated, separators=(",", ":")),
+                connection=con,
+            )
+            return toggled, updated, True
+
+        # op == "delete"
+        removed: dict[str, object] | None = None
+        updated = []
+        for item in current:
+            if removed is None and str(item["id"]) == target_id:
+                removed = item
+                continue
+            updated.append(item)
+        if removed is None:
+            return None, current, False
+        upsert_setting(
+            EXTERNAL_LINK_TEMPLATES_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return removed, updated, True
 
     if connection is not None:
         return _apply(connection)
