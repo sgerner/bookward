@@ -110,6 +110,12 @@ type Overview = {
     release_date: string | null;
     date_kind: string;
     genres: string[];
+    series_label?: string | null;
+    series_name?: string | null;
+    series_volume?: string | null;
+    is_standalone?: boolean;
+    series_continuation?: boolean;
+    series_context?: string | null;
     score: number;
     metadata_confidence: number;
     explanation: string[];

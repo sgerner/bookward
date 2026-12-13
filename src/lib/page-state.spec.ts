@@ -4384,5 +4384,122 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(state.discoverExcludedGenres).toEqual([]);
     expect(state.savedExcludedGenres).toEqual(["Horror"]);
   });
+
+  it("round-trips series query param for Discover and Shortlist and omits default all", () => {
+    const startedDiscover = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      seriesMode: "started_series",
+    });
+    expect(startedDiscover.pathname + startedDiscover.search).toBe(
+      "/?series=started_series",
+    );
+    expect(readUrlViewState(startedDiscover)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      seriesMode: "started_series",
+    });
+
+    const standaloneShortlist = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      seriesMode: "standalone",
+    });
+    expect(standaloneShortlist.pathname + standaloneShortlist.search).toBe(
+      "/?view=saved&series=standalone",
+    );
+    expect(readUrlViewState(standaloneShortlist)).toEqual({
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      seriesMode: "standalone",
+    });
+
+    const resetAll = buildViewUrl(startedDiscover, {
+      view: "discover",
+      seriesMode: "all",
+    });
+    expect(resetAll.pathname + resetAll.search).toBe("/");
+    expect(readUrlViewState(resetAll).seriesMode).toBeUndefined();
+
+    // Digest mode and non-Discover/Shortlist views drop series param.
+    expect(
+      readUrlViewState(
+        new URL("http://bookward.test/?view=discover&digest=1&series=standalone"),
+      ).seriesMode,
+    ).toBeUndefined();
+    const decisionsUrl = buildViewUrl(standaloneShortlist, {
+      view: "decisions",
+      decisionFilter: "rejected",
+      seriesMode: "standalone",
+    });
+    expect(decisionsUrl.pathname + decisionsUrl.search).toBe(
+      "/?view=decisions&filter=rejected",
+    );
+  });
+
+  it("serializes series_mode in buildRecommendationsSearchParams only when non-default", () => {
+    const startedParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      seriesMode: "started_series",
+    });
+    expect(startedParams.get("series_mode")).toBe("started_series");
+
+    const defaultParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      seriesMode: "all",
+    });
+    expect(defaultParams.has("series_mode")).toBe(false);
+  });
+
+  it("preserves per-view seriesMode across Discover and Shortlist navigation and clears Discover seriesMode on goHome", () => {
+    let currentUrl = new URL("http://bookward.test/?series=started_series");
+    let state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      discoverSeriesMode: "started_series",
+      savedSeriesMode: "standalone",
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL(currentUrl.href),
+      pushUrl: (nextUrl) => {
+        currentUrl = new URL(nextUrl.href);
+      },
+    });
+
+    controller.go("saved");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?view=saved&series=standalone",
+    );
+
+    controller.go("discover");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?series=started_series",
+    );
+
+    controller.goHome();
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverSeriesMode).toBe("all");
+    expect(state.savedSeriesMode).toBe("standalone");
+  });
 });
 

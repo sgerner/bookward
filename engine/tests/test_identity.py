@@ -4064,3 +4064,96 @@ def test_read_identity_index_matching_rows_parity_order_and_guards():
         unknown_with_isbn_query,
         candidate_keys=book_row_identity_match_keys(unknown_with_isbn_query),
     ) == [row_known_for_unknown_query]
+
+
+def test_derive_series_metadata_and_canonical_series_key():
+    from afterword_engine.identity import canonical_series_key, derive_series_metadata
+
+    numbered = derive_series_metadata("Dune Messiah (Dune, #2)", ["Science Fiction"])
+    assert numbered.series_label == "Dune #2"
+    assert numbered.series_name == "Dune"
+    assert numbered.series_volume == "2"
+    assert numbered.is_standalone is False
+    assert canonical_series_key(numbered.series_name) == "dune"
+
+    the_series = derive_series_metadata(
+        "Artificial Condition (The Murderbot Diaries, #2)",
+        ["Science Fiction"],
+    )
+    assert the_series.series_label == "The Murderbot Diaries #2"
+    assert the_series.series_name == "The Murderbot Diaries"
+    assert the_series.series_volume == "2"
+    assert the_series.is_standalone is False
+    assert canonical_series_key(the_series.series_name) == "the murderbot diaries"
+    assert canonical_series_key(series_label="The Murderbot Diaries #2") == "the murderbot diaries"
+
+    tag_only = derive_series_metadata("Hell Bent", ["Fantasy", "series:alex_stern"])
+    assert tag_only.series_label == "Alex Stern"
+    assert tag_only.series_name == "Alex Stern"
+    assert tag_only.series_volume is None
+    assert tag_only.is_standalone is False
+
+    standalone = derive_series_metadata("Piranesi", ["Fantasy", "Literary Fiction"])
+    assert standalone.series_label is None
+    assert standalone.series_name is None
+    assert standalone.series_volume is None
+    assert standalone.is_standalone is True
+
+
+def test_started_series_index_matching_and_conservative_single_word_guard():
+    from afterword_engine.identity import StartedSeriesIndex
+
+    index = StartedSeriesIndex.from_reads(
+        [
+            {"title": "All Systems Red (The Murderbot Diaries, #1)", "author": "Martha Wells"},
+            {"title": "Rogue Protocol (The Murderbot Diaries, #3)", "author": "Martha Wells"},
+            {"title": "Dune", "author": "Frank Herbert"},
+            {"title": "Foundation (Foundation, #1)", "author": "Isaac Asimov"},
+        ]
+    )
+
+    # Multi-word series matches and reports highest read volume (#3).
+    is_cont, context = index.match_candidate(
+        {"title": "Exit Strategy (The Murderbot Diaries, #4)", "author": "Martha Wells"},
+        series_name="The Murderbot Diaries",
+        series_label="The Murderbot Diaries #4",
+    )
+    assert is_cont is True
+    assert context == "Continues The Murderbot Diaries (read #3)"
+
+    # Eponymous Book 1 fallback: bare read "Dune" by Frank Herbert matches "Dune Messiah (Dune, #2)".
+    dune_cont, dune_context = index.match_candidate(
+        {"title": "Dune Messiah (Dune, #2)", "author": "Frank Herbert"},
+        series_name="Dune",
+        series_label="Dune #2",
+    )
+    assert dune_cont is True
+    assert dune_context == "Continues Dune"
+
+    # Eponymous Book 1 fallback requires author overlap.
+    assert index.match_candidate(
+        {"title": "Sandstorms (Dune, #2)", "author": "Unrelated Writer"},
+        series_name="Dune",
+        series_label="Dune #2",
+    ) == (False, None)
+
+    # Explicit single-word series also requires author overlap to avoid false positives.
+    assert index.match_candidate(
+        {"title": "Foundation and Empire (Foundation, #2)", "author": "Isaac Asimov"},
+        series_name="Foundation",
+        series_label="Foundation #2",
+    ) == (True, "Continues Foundation (read #1)")
+
+    assert index.match_candidate(
+        {"title": "City of Stone (Foundation, #2)", "author": "Different Author"},
+        series_name="Foundation",
+        series_label="Foundation #2",
+    ) == (False, None)
+
+    # Standalone candidate never matches started series.
+    assert index.match_candidate(
+        {"title": "Piranesi", "author": "Susanna Clarke"},
+        series_name=None,
+        series_label=None,
+    ) == (False, None)
+

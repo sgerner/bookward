@@ -34,3 +34,55 @@ describe("toPageBook saved_at forwarding", () => {
     expect(toPageBook(makeRecommendation({ saved_at: "   " })).saved_at).toBeNull();
   });
 });
+
+describe("toPageBook structured series metadata", () => {
+  it("forwards structured series fields and continuity badge context from the engine", () => {
+    const pageBook = toPageBook(
+      makeRecommendation({
+        title: "Dune Messiah (Dune, #2)",
+        author: "Frank Herbert",
+        series_label: "Dune #2",
+        series_name: "Dune",
+        series_volume: "2",
+        is_standalone: false,
+        series_continuation: true,
+        series_context: "Continues Dune (read #1)",
+      }),
+    );
+
+    expect(pageBook.series_label).toBe("Dune #2");
+    expect(pageBook.series_name).toBe("Dune");
+    expect(pageBook.series_volume).toBe("2");
+    expect(pageBook.is_standalone).toBe(false);
+    expect(pageBook.series_continuation).toBe(true);
+    expect(pageBook.series_context).toBe("Continues Dune (read #1)");
+  });
+
+  it("derives series_name, series_volume, and is_standalone when engine omits structured fields", () => {
+    const fromTitle = toPageBook(
+      makeRecommendation({
+        title: "Caliban's War (The Expanse, #2)",
+        genres: ["Science Fiction"],
+      }),
+    );
+    expect(fromTitle.series_label).toBe("The Expanse #2");
+    expect(fromTitle.series_name).toBe("The Expanse");
+    expect(fromTitle.series_volume).toBe("2");
+    expect(fromTitle.is_standalone).toBe(false);
+    expect(fromTitle.series_continuation).toBe(false);
+    expect(fromTitle.series_context).toBeNull();
+
+    const standalone = toPageBook(
+      makeRecommendation({
+        title: "Piranesi",
+        genres: ["Fantasy"],
+      }),
+    );
+    expect(standalone.series_label).toBeNull();
+    expect(standalone.series_name).toBeNull();
+    expect(standalone.series_volume).toBeNull();
+    expect(standalone.is_standalone).toBe(true);
+    expect(standalone.series_continuation).toBe(false);
+    expect(standalone.series_context).toBeNull();
+  });
+});

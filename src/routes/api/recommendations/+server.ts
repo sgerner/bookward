@@ -55,6 +55,7 @@ const querySchema = z
       })
       .default([]),
     source_id: positiveIdSchema.optional(),
+    series_mode: z.enum(["all", "standalone", "started_series"]).optional(),
     similar_to_read: positiveIdSchema.optional(),
     similar_to_candidate: positiveIdSchema.optional(),
   })
@@ -91,6 +92,9 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.source_id !== undefined) {
     params.set("source_id", String(parsed.data.source_id));
+  }
+  if (parsed.data.series_mode && parsed.data.series_mode !== "all") {
+    params.set("series_mode", parsed.data.series_mode);
   }
   if (parsed.data.similar_to_read !== undefined) {
     params.set("similar_to_read", String(parsed.data.similar_to_read));

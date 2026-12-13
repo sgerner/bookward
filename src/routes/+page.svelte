@@ -162,6 +162,7 @@
     MAX_EXCLUDE_GENRES,
     normalizeExcludeGenres,
     normalizeHydratedSlices,
+    readSeriesMode,
     readUrlViewState,
     reconcilePagedBooks,
     resolveNeededHydrationTarget,
@@ -178,6 +179,7 @@
     type HydrationTarget,
     type ReadHistoryDelta,
     type RecommendationsStatus,
+    type SeriesMode,
     type SimilarAnchor,
     type SliceRecommendationRunIds,
     type View,
@@ -509,6 +511,13 @@
         : [],
     ),
   );
+  let discoverSeriesMode = $state<SeriesMode>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? readSeriesMode(initialUrlState.seriesMode)
+        : "all",
+    ),
+  );
   let discoverSourceId = $state<number | null>(
     untrack(() => initialUrlState.discoverSourceId),
   );
@@ -524,6 +533,13 @@
       initialUrlState.view === "saved"
         ? [...(initialUrlState.excludeGenres ?? [])]
         : [],
+    ),
+  );
+  let savedSeriesMode = $state<SeriesMode>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? readSeriesMode(initialUrlState.seriesMode)
+        : "all",
     ),
   );
   let decisionsGenre = $state("");
@@ -662,6 +678,10 @@
           .filter(Boolean)
           .join("\u001f")
       : "";
+  let previousDiscoverFilterSeriesMode: SeriesMode =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? readSeriesMode(initialUrlState.seriesMode)
+      : "all";
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   const initialDecisionApiStatus =
@@ -891,14 +911,20 @@
     if (view === "discover") return discoverExcludedGenres;
     return [];
   }
+  function seriesModeForView(view: FilterableView): SeriesMode {
+    if (view === "saved") return savedSeriesMode;
+    if (view === "discover") return discoverSeriesMode;
+    return "all";
+  }
   function excludeGenreSelectValue(view: FilterableView): string {
     // Track reactive exclusions so Svelte resets the select back to its placeholder after each pick.
     void excludedGenresForView(view).length;
     return "";
   }
-  function syncExcludedGenresUrl(
+  function syncViewFilterUrl(
     targetView: "discover" | "saved",
     nextExcludedGenres: readonly string[],
+    nextSeriesMode: SeriesMode,
   ) {
     if (typeof window === "undefined") return;
     if (activeView !== targetView) return;
@@ -912,11 +938,36 @@
       similarToRead: targetView === "discover" ? similarToRead : null,
       similarToCandidate: targetView === "discover" ? similarToCandidate : null,
       excludeGenres: nextExcludedGenres,
+      seriesMode: nextSeriesMode,
       clearDigestPeriod: !digestMode,
     });
     if (nextUrl.href !== currentLocation.href) {
       void goto(nextUrl, { replaceState: true, shallow: true });
     }
+  }
+  function syncExcludedGenresUrl(
+    targetView: "discover" | "saved",
+    nextExcludedGenres: readonly string[],
+  ) {
+    syncViewFilterUrl(
+      targetView,
+      nextExcludedGenres,
+      targetView === "saved" ? savedSeriesMode : discoverSeriesMode,
+    );
+  }
+  function setSeriesModeForView(view: FilterableView, value: string) {
+    if (view !== "discover" && view !== "saved") return;
+    const nextMode = readSeriesMode(value);
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      if (savedSeriesMode === nextMode) return;
+      savedSeriesMode = nextMode;
+      syncViewFilterUrl("saved", savedExcludedGenres, savedSeriesMode);
+      return;
+    }
+    if (discoverSeriesMode === nextMode) return;
+    discoverSeriesMode = nextMode;
+    syncViewFilterUrl("discover", discoverExcludedGenres, discoverSeriesMode);
   }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
@@ -1031,6 +1082,7 @@
     selectedGenre: string,
     selectedSourceId: number | null = null,
     excludedGenres: readonly string[] = [],
+    selectedSeriesMode: SeriesMode = "all",
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
@@ -1042,9 +1094,20 @@
               .filter(Boolean),
           )
         : null;
+    const isStandalone =
+      typeof book.is_standalone === "boolean"
+        ? book.is_standalone
+        : !book.series_label && !book.series_name && !book.series_volume;
+    const matchesSeriesMode =
+      selectedSeriesMode === "standalone"
+        ? isStandalone
+        : selectedSeriesMode === "started_series"
+          ? book.series_continuation === true
+          : true;
     return (
+      matchesSeriesMode &&
       (!query ||
-        `${book.title} ${book.author} ${book.series_label ?? ""} ${book.genres.join(" ")} ${book.synopsis} ${book.note ?? ""}`
+        `${book.title} ${book.author} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${book.synopsis} ${book.note ?? ""}`
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
@@ -1507,12 +1570,13 @@
         discoverSearch.trim() ||
           discoverGenre.trim() ||
           discoverExcludedGenres.length > 0 ||
+          discoverSeriesMode !== "all" ||
           effectiveDiscoverSourceId !== null ||
           activeDiscoverSimilarKey !== "",
       ),
   );
   const activeDiscoverFilterKey = $derived(
-    `${discoverSearch.trim().toLowerCase()}\u0000${discoverGenre.trim().toLowerCase()}\u0000${effectiveDiscoverSourceId ?? ""}\u0000${activeDiscoverSimilarKey}\u0000${discoverExcludeKey}`,
+    `${discoverSearch.trim().toLowerCase()}\u0000${discoverGenre.trim().toLowerCase()}\u0000${effectiveDiscoverSourceId ?? ""}\u0000${activeDiscoverSimilarKey}\u0000${discoverExcludeKey}${discoverSeriesMode !== "all" ? `\u0000${discoverSeriesMode}` : ""}`,
   );
   const discoverQueryPending = $derived(
     hasActiveDiscoverFilter &&
@@ -1552,6 +1616,7 @@
               discoverGenre,
               effectiveDiscoverSourceId,
               discoverExcludedGenres,
+              discoverSeriesMode,
             ),
         )
         .sort((left, right) => {
@@ -1610,17 +1675,18 @@
           (book) =>
             book.status === "recommended" &&
             !isAuthorMuted(book.author, mutedAuthorKeys) &&
-            (discoverExcludedGenres.length === 0 ||
+            (discoverExcludedGenres.length === 0 && discoverSeriesMode === "all" ||
               matchesBookFilter(
                 book,
                 discoverSearch,
                 discoverGenre,
                 effectiveDiscoverSourceId,
                 discoverExcludedGenres,
+                discoverSeriesMode,
               )),
         );
     }
-    return discoverExcludedGenres.length === 0
+    return discoverExcludedGenres.length === 0 && discoverSeriesMode === "all"
       ? unfilteredDiscoverBooks
       : unfilteredDiscoverBooks.filter((book) =>
           matchesBookFilter(
@@ -1629,6 +1695,7 @@
             discoverGenre,
             effectiveDiscoverSourceId,
             discoverExcludedGenres,
+            discoverSeriesMode,
           ),
         );
   });
@@ -1671,7 +1738,14 @@
   const shortlistBooks = $derived.by(() =>
     sortShortlistBooks(
       savedBooks.filter((book) =>
-        matchesBookFilter(book, savedSearch, savedGenre, null, savedExcludedGenres),
+        matchesBookFilter(
+          book,
+          savedSearch,
+          savedGenre,
+          null,
+          savedExcludedGenres,
+          savedSeriesMode,
+        ),
       ),
       shortlistSort,
     ),
@@ -2032,6 +2106,7 @@
     discoverSearch = "";
     discoverGenre = "";
     discoverExcludedGenres = [];
+    discoverSeriesMode = "all";
     discoverSourceId = null;
     similarToRead = null;
     similarToCandidate = null;
@@ -2059,9 +2134,15 @@
     if (view === "saved") {
       savedSearch = "";
       savedGenre = "";
+      const hadUrlFilter = savedExcludedGenres.length > 0 || savedSeriesMode !== "all";
       if (savedExcludedGenres.length > 0) {
         savedExcludedGenres = [];
-        syncExcludedGenresUrl("saved", savedExcludedGenres);
+      }
+      if (savedSeriesMode !== "all") {
+        savedSeriesMode = "all";
+      }
+      if (hadUrlFilter) {
+        syncViewFilterUrl("saved", savedExcludedGenres, savedSeriesMode);
       }
       return;
     }
@@ -2076,8 +2157,12 @@
     discoverSearch = "";
     discoverGenre = "";
     const hadExcluded = discoverExcludedGenres.length > 0;
+    const hadSeriesMode = discoverSeriesMode !== "all";
     if (hadExcluded) {
       discoverExcludedGenres = [];
+    }
+    if (hadSeriesMode) {
+      discoverSeriesMode = "all";
     }
     discoverLoadError = "";
     if (discoverSourceId !== null) {
@@ -2086,8 +2171,8 @@
     if (similarToRead !== null || similarToCandidate !== null) {
       selectDiscoverSimilar(null);
     }
-    if (hadExcluded) {
-      syncExcludedGenresUrl("discover", discoverExcludedGenres);
+    if (hadExcluded || hadSeriesMode) {
+      syncViewFilterUrl("discover", discoverExcludedGenres, discoverSeriesMode);
     }
   }
 
@@ -2757,6 +2842,9 @@
         savedExcludedGenres,
         excludeGenres:
           activeView === "saved" ? savedExcludedGenres : discoverExcludedGenres,
+        discoverSeriesMode,
+        savedSeriesMode,
+        seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -2784,6 +2872,12 @@
       }
       if (patch.savedExcludedGenres !== undefined) {
         savedExcludedGenres = [...patch.savedExcludedGenres];
+      }
+      if (patch.discoverSeriesMode !== undefined) {
+        discoverSeriesMode = readSeriesMode(patch.discoverSeriesMode);
+      }
+      if (patch.savedSeriesMode !== undefined) {
+        savedSeriesMode = readSeriesMode(patch.savedSeriesMode);
       }
       if (
         (patch.similarToRead !== undefined ||
@@ -3074,6 +3168,7 @@
       discoverSourceId: effectiveDiscoverSourceId,
       excludeGenres:
         activeView === "saved" ? savedExcludedGenres : discoverExcludedGenres,
+      seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
       clearDigestPeriod: !preserveDigestPeriod,
     });
     await goto(refreshUrl, { replace: true, reset: false, refreshAll: true });
@@ -3478,6 +3573,7 @@
             discoverGenre,
             effectiveDiscoverSourceId,
             discoverExcludedGenres,
+            discoverSeriesMode,
           ),
       );
     } else {
@@ -3683,6 +3779,7 @@
             discoverGenre,
             effectiveDiscoverSourceId,
             discoverExcludedGenres,
+            discoverSeriesMode,
           ),
         queriedDecisionApiStatus: activeDecisionApiStatus,
         hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
@@ -5644,6 +5741,7 @@
       genre: discoverGenre,
       excludeGenres: discoverExcludedGenres,
       sourceId: effectiveDiscoverSourceId,
+      seriesMode: discoverSeriesMode,
       similarToRead,
       similarToCandidate,
       digestRequested,
@@ -5683,6 +5781,7 @@
           discoverGenre,
           effectiveDiscoverSourceId,
           discoverExcludedGenres,
+          discoverSeriesMode,
         ),
       queriedDecisionApiStatus: activeDecisionApiStatus,
       hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
@@ -5751,6 +5850,7 @@
     selectedSimilarToRead: number | null = null,
     selectedSimilarToCandidate: number | null = null,
     selectedExcludeGenres: readonly string[] = [],
+    selectedSeriesMode: SeriesMode = "all",
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -5760,6 +5860,7 @@
       selectedSimilarToRead,
       selectedSimilarToCandidate,
       selectedExcludeGenres,
+      selectedSeriesMode,
     );
   }
 
@@ -6160,6 +6261,7 @@
         digestMode: false,
         excludeGenres:
           activeView === "saved" ? savedExcludedGenres : discoverExcludedGenres,
+        seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
         clearDigestPeriod: true,
       });
       void goto(nextUrl, { shallow: true });
@@ -7217,6 +7319,7 @@
     const selectedGenre = discoverGenre.trim();
     const selectedExcludeGenres = [...discoverExcludedGenres];
     const selectedExcludeKey = discoverExcludeKey;
+    const selectedSeriesMode = discoverSeriesMode;
     const selectedSourceId = effectiveDiscoverSourceId;
     const selectedSimilarToRead = similarToRead;
     const selectedSimilarToCandidate = similarToCandidate;
@@ -7238,6 +7341,7 @@
       previousDiscoverFilterSourceId = selectedSourceId;
       previousDiscoverFilterSimilarKey = selectedSimilarKey;
       previousDiscoverFilterExcludeKey = selectedExcludeKey;
+      previousDiscoverFilterSeriesMode = selectedSeriesMode;
       if (!inDiscover && untrack(() => discoverRunRetryMode) === "pagination") {
         discoverLoading = false;
         discoverLoadError = "";
@@ -7283,9 +7387,12 @@
       previousDiscoverFilterSimilarKey !== selectedSimilarKey;
     const excludeChanged =
       previousDiscoverFilterExcludeKey !== selectedExcludeKey;
+    const seriesModeChanged =
+      previousDiscoverFilterSeriesMode !== selectedSeriesMode;
     previousDiscoverFilterSourceId = selectedSourceId;
     previousDiscoverFilterSimilarKey = selectedSimilarKey;
     previousDiscoverFilterExcludeKey = selectedExcludeKey;
+    previousDiscoverFilterSeriesMode = selectedSeriesMode;
     if (discoverSession.getInFlightFilterKey() === key) return;
     if (loadedKey === key) {
       filteredDiscoverPending = false;
@@ -7297,12 +7404,14 @@
       sourceChanged ||
       similarChanged ||
       excludeChanged ||
+      seriesModeChanged ||
       (loadedKey === "" &&
         !searchQuery &&
         !selectedGenre &&
         (selectedSourceId !== null ||
           selectedSimilarKey !== "" ||
-          selectedExcludeKey !== ""))
+          selectedExcludeKey !== "" ||
+          selectedSeriesMode !== "all"))
         ? 0
         : FILTER_DEBOUNCE_MS;
     if (delay === 0) {
@@ -7314,6 +7423,7 @@
         selectedSimilarToRead,
         selectedSimilarToCandidate,
         selectedExcludeGenres,
+        selectedSeriesMode,
       );
       return;
     }
@@ -7327,6 +7437,7 @@
         selectedSimilarToRead,
         selectedSimilarToCandidate,
         selectedExcludeGenres,
+        selectedSeriesMode,
       );
     }, delay);
     return () => {
@@ -7450,6 +7561,7 @@
           similarToRead,
           similarToCandidate,
           excludeGenres: discoverExcludedGenres,
+          seriesMode: discoverSeriesMode,
           clearDigestPeriod: !digestMode,
         });
         if (nextUrl.href !== currentLocation.href) {
@@ -8172,10 +8284,16 @@
                 ),
             )
           : []}
+        {@const viewSupportsSeriesFilter =
+          (view === "discover" && !digestVisible) || view === "saved"}
+        {@const viewSeriesMode = viewSupportsSeriesFilter
+          ? seriesModeForView(view)
+          : "all"}
         {@const viewHasFilter = Boolean(
           viewSearch.trim() ||
             viewGenre.trim() ||
             viewExcludedGenres.length > 0 ||
+            viewSeriesMode !== "all" ||
             (view === "discover" &&
               (effectiveDiscoverSourceId !== null || hasActiveDiscoverSimilar)),
         )}
@@ -8343,6 +8461,19 @@
                 >
                   <option value="">All sources</option>
                   {#each discoverSources as source (source.id)}<option value={String(source.id)} selected={effectiveDiscoverSourceId === source.id}>{source.label}</option>{/each}
+                </LabeledSelect>
+              {/if}
+              {#if viewSupportsSeriesFilter}
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass={`select mt-1 min-h-11 w-full ${viewSeriesMode !== "all" ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                  label="Series"
+                  srLabel={view === "saved" ? "for shortlist" : "for books"}
+                  bind:value={() => viewSeriesMode, (next) => setSeriesModeForView(view, next)}
+                >
+                  <option value="all">All books</option>
+                  <option value="standalone">Standalone only</option>
+                  <option value="started_series">Started series</option>
                 </LabeledSelect>
               {/if}
               {#if view === "saved"}
@@ -8744,14 +8875,18 @@
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
                   {#if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
                   {#if releaseLabel}<span>{releaseLabel}</span>{/if}
-                  {#if book.series_label}<button
+                  {#if book.series_label}{@const seriesSearchTerm = book.series_name?.trim() || book.series_label}<button
                       type="button"
                       class="badge badge-sm preset-tonal-secondary focus-ring min-h-8 max-w-full cursor-pointer whitespace-normal px-2.5 text-left transition-colors hover:preset-filled-secondary-500"
                       data-series-badge
-                      aria-label={`Search books in ${book.series_label}`}
-                      title={`Search for ${book.series_label}`}
-                      onclick={() => setSearchForView(view, book.series_label!)}
+                      aria-label={`Search books in ${seriesSearchTerm}`}
+                      title={`Search for ${seriesSearchTerm}`}
+                      onclick={() => setSearchForView(view, seriesSearchTerm)}
                     >{book.series_label}</button>{/if}
+                  {#if book.series_continuation && book.series_context}<span
+                      class="badge badge-sm preset-tonal-primary inline-flex min-h-8 max-w-full items-center gap-1 whitespace-normal px-2.5 text-left"
+                      data-series-continuity-badge
+                    ><BookOpen size={13} aria-hidden="true" class="shrink-0" /><span>{book.series_context}</span></span>{/if}
                   {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => setGenreForView(view, next ? canonicalGenreForView(view, genre) : "")} />{/each}
                   {#if savedWaitLabel}<span data-saved-age class="text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
