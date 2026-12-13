@@ -1339,7 +1339,16 @@ def test_book_author_display_map_strips_role_notes_splits_coauthors_and_skips_pl
         "kurt vonnegut": "Kurt Vonnegut",
     }
     assert book_author_display_map("Atkinson, Kate") == {
-        "atkinson kate": "Atkinson, Kate",
+        "kate atkinson": "Atkinson, Kate",
+    }
+    assert book_author_display_map("Le Guin, Ursula K.") == {
+        "ursula k le guin": "Le Guin, Ursula K.",
+    }
+    from afterword_engine.identity import _folded_author_identity_keys_uncached
+
+    assert _folded_author_identity_keys_uncached("Atkinson, Kate") == {"kate atkinson"}
+    assert _folded_author_identity_keys_uncached("Le Guin, Ursula K.") == {
+        "ursula k le guin"
     }
     assert book_author_display_map("", "Unknown author", "Various", "Anonymous") == {}
     assert book_row_author_display_map(
@@ -3659,15 +3668,15 @@ def test_decoupled_folded_author_dispatch_and_particle_surname_and_secondary_rol
     # 1) Pure-ASCII inverted particle surnames and accented inverted particle surnames
     #    must stay combined (single- and compound-particle) in slate keys and all matchers.
     particle_cases = [
-        ("de Beauvoir, Simone", "de beauvoir simone", "Other, Simone"),
-        ("de Beauvoir, Simône", "de beauvoir simone", "Other, Simone"),
-        ("Le Guin, Ursula K.", "le guin ursula k", "Other, Ursula K."),
-        ("Le Guín, Úrsula K.", "le guin ursula k", "Other, Ursula K."),
-        ("de la Mare, Walter", "de la mare walter", "Other, Walter"),
-        ("de la Mare, Wálter", "de la mare walter", "Other, Walter"),
-        ("van der Post, Laurens", "van der post laurens", "Other, Laurens"),
-        ("van den Berg, Láura", "van den berg laura", "Other, Laura"),
-        ("von der Leyen, Úrsula", "von der leyen ursula", "Other, Ursula"),
+        ("de Beauvoir, Simone", "simone de beauvoir", "Other, Simone"),
+        ("de Beauvoir, Simône", "simone de beauvoir", "Other, Simone"),
+        ("Le Guin, Ursula K.", "ursula k le guin", "Other, Ursula K."),
+        ("Le Guín, Úrsula K.", "ursula k le guin", "Other, Ursula K."),
+        ("de la Mare, Walter", "walter de la mare", "Other, Walter"),
+        ("de la Mare, Wálter", "walter de la mare", "Other, Walter"),
+        ("van der Post, Laurens", "laurens van der post", "Other, Laurens"),
+        ("van den Berg, Láura", "laura van den berg", "Other, Laura"),
+        ("von der Leyen, Úrsula", "ursula von der leyen", "Other, Ursula"),
     ]
     for raw_author, expected_key, colliding_given_name in particle_cases:
         assert book_row_slate_author_keys_readonly({"author": raw_author}) == {

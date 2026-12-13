@@ -66,6 +66,7 @@
   import {
     createDiscoverSessionController,
     overlayDigestRunIds,
+    reconcileDiscoverMutedAuthors,
     reconcileDiscoverWorkspaceReload,
     resolveLibrarrDownloadReconciliation,
     type DiscoverRunRetryMode,
@@ -3380,6 +3381,7 @@
       items = filteredDiscoverBooks.filter(
         (book) =>
           book.status === "recommended" &&
+          !isAuthorMuted(book.author, mutedAuthorKeys) &&
           matchesBookFilter(
             book,
             discoverSearch,
@@ -3394,7 +3396,10 @@
       for (const book of [...workspaceDiscoverBooks, ...additionalDiscoverBooks]) {
         if (seen.has(book.id)) continue;
         seen.add(book.id);
-        if (book.status === "recommended") {
+        if (
+          book.status === "recommended" &&
+          !isAuthorMuted(book.author, mutedAuthorKeys)
+        ) {
           items.push(book);
         }
       }
@@ -3790,6 +3795,7 @@
         }
       }
     }
+    let prunedMutedDiscover = false;
     if (delta.profile) {
       const previousMutedKeys = new Set(
         (workspaceProfile.muted_authors ?? []).map((entry) => entry.key),
@@ -3816,6 +3822,28 @@
           if (!nextMutedKeys.has(removedKey)) {
             notifications.clearUndoKey(`undo-mute-${removedKey}`);
           }
+        }
+        const reconciledMutedDiscover = reconcileDiscoverMutedAuthors({
+          workspaceDiscoverBooks,
+          additionalDiscoverBooks,
+          filteredDiscoverBooks,
+          unfilteredDiscoverOffset,
+          filteredDiscoverOffset,
+          filteredDiscoverLoadedKey,
+          mutedKeys: buildMutedAuthorKeySet(delta.profile.muted_authors),
+        });
+        if (reconciledMutedDiscover.didPrune) {
+          workspaceDiscoverBooks =
+            reconciledMutedDiscover.workspaceDiscoverBooks;
+          additionalDiscoverBooks =
+            reconciledMutedDiscover.additionalDiscoverBooks;
+          filteredDiscoverBooks =
+            reconciledMutedDiscover.filteredDiscoverBooks;
+          unfilteredDiscoverOffset =
+            reconciledMutedDiscover.unfilteredDiscoverOffset;
+          filteredDiscoverOffset =
+            reconciledMutedDiscover.filteredDiscoverOffset;
+          prunedMutedDiscover = true;
         }
       }
     }
@@ -3861,7 +3889,10 @@
     }
     if (
       !commitOptions?.skipRefill &&
-      (delta.books?.length || delta.sourceToggle || delta.sourceToggles?.length)
+      (delta.books?.length ||
+        delta.sourceToggle ||
+        delta.sourceToggles?.length ||
+        prunedMutedDiscover)
     ) {
       refillDrainedActiveSlice(
         commitOptions?.focusSnapshot ?? lastCardActionFocusSnapshot,
