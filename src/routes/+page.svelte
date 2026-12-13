@@ -23,10 +23,12 @@
     KeyRound,
     Library,
     Link2,
+    NotebookPen,
     RefreshCw,
     RotateCcwClock,
     Search,
     Settings2,
+    Shuffle,
     Sparkles,
     ThumbsDown,
     Upload,
@@ -36,6 +38,7 @@
   import BookCoverTrigger from "#lib/components/BookCoverTrigger.svelte";
   import ChipToggle from "#lib/components/ChipToggle.svelte";
   import DiscoverLoadMoreFooter from "#lib/components/DiscoverLoadMoreFooter.svelte";
+  import FormField from "#lib/components/FormField.svelte";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
   import LogoutMenuForm from "#lib/components/LogoutMenuForm.svelte";
@@ -47,10 +50,16 @@
   import type { ApiTokenCopyStatus } from "#lib/api-token-clipboard.js";
   import {
     buildMutedAuthorKeySet,
+    extractPrimaryMutedAuthor,
     isAuthorMuted,
-    normalizeMutedAuthorKey,
   } from "#lib/muted-authors.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
+  import {
+    formatSavedWaitTime,
+    pickRandomShortlistBook,
+    sortShortlistBooks,
+    type ShortlistSort,
+  } from "#lib/shortlist-picker.js";
   import {
     EMPTY_CATALOG_QUALITY,
     type CatalogQuality,
@@ -64,6 +73,7 @@
   import {
     createDiscoverSessionController,
     overlayDigestRunIds,
+    reconcileDiscoverMutedAuthors,
     reconcileDiscoverWorkspaceReload,
     resolveLibrarrDownloadReconciliation,
     type DiscoverRunRetryMode,
@@ -74,6 +84,11 @@
     resolveBrowserTimeZone,
     type DateOverridePatch,
   } from "#lib/reading-history-dates.js";
+  import {
+    CANDIDATE_NOTE_LENGTH_VALIDATION_MESSAGE,
+    MAX_CANDIDATE_NOTE_LENGTH,
+    normalizeCandidateNote,
+  } from "#lib/reading-history-reviews.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import {
     clientFetchErrorMessage,
@@ -144,6 +159,8 @@
     createUrlNavigationController,
     isOneTimeSourceCompleted,
     isShortlistBookStatus,
+    MAX_EXCLUDE_GENRES,
+    normalizeExcludeGenres,
     normalizeHydratedSlices,
     readUrlViewState,
     reconcilePagedBooks,
@@ -280,6 +297,9 @@
   let workspaceReadCount = $state<number>(untrack(() => data.readCount));
   let workspaceSources = $state<PageSource[]>(untrack(() => data.sources));
   let workspaceProfile = $state<PageProfile>(untrack(() => data.profile));
+  let committedMutedAuthorKeys = new Set<string>(
+    (untrack(() => data.profile.muted_authors) ?? []).map((entry) => entry.key),
+  );
   let workspaceBackupStatus = $state<PageBackupStatus | null>(
     untrack(() => data.backupStatus),
   );
@@ -482,6 +502,13 @@
   let savedSearch = $state("");
   let decisionsSearch = $state("");
   let discoverGenre = $state("");
+  let discoverExcludedGenres = $state<string[]>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? [...(initialUrlState.excludeGenres ?? [])]
+        : [],
+    ),
+  );
   let discoverSourceId = $state<number | null>(
     untrack(() => initialUrlState.discoverSourceId),
   );
@@ -492,8 +519,23 @@
     untrack(() => initialUrlState.similarToCandidate),
   );
   let savedGenre = $state("");
+  let savedExcludedGenres = $state<string[]>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? [...(initialUrlState.excludeGenres ?? [])]
+        : [],
+    ),
+  );
   let decisionsGenre = $state("");
-  let shortlistSort = $state<"score" | "title" | "author">("score");
+  let shortlistSort = $state<ShortlistSort>("score");
+  let spotlightBookId = $state<number | null>(null);
+  let spotlightSeenIds = new Set<number>();
+  let spotlightPickAnnouncement = $state("");
+  let spotlightPickAnnouncementSeq = $state(0);
+  let highlightedShortlistCardId = $state<number | null>(null);
+  let highlightedShortlistCardTimer: ReturnType<typeof setTimeout> | null = null;
+  let pickOneButtonEl = $state<HTMLButtonElement | null>(null);
+  let spotlightHeadingEl = $state<HTMLHeadingElement | null>(null);
   let profileMenuOpen = $state(false);
   let expandedRecommendationDetails = $state(new Set<number>());
   let expandedSynopses = $state(new Set<number>());
@@ -601,9 +643,9 @@
   );
   let filteredDiscoverLoadedKey = $state(
     initialHydratedDiscoverSimilarSlice
-      ? `\u0000\u0000${initialHydratedDiscoverSimilarSlice.source_id ?? ""}\u0000${initialSimilarFilterKey}`
+      ? `\u0000\u0000${initialHydratedDiscoverSimilarSlice.source_id ?? ""}\u0000${initialSimilarFilterKey}\u0000`
       : initialHydratedDiscoverSourceSlice
-        ? `\u0000\u0000${initialHydratedDiscoverSourceSlice.source_id}\u0000`
+        ? `\u0000\u0000${initialHydratedDiscoverSourceSlice.source_id}\u0000\u0000`
         : "",
   );
   let filteredDiscoverCommitted = $state(
@@ -613,6 +655,13 @@
   let discoverFilterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let previousDiscoverFilterSourceId: number | null = initialDiscoverSourceId;
   let previousDiscoverFilterSimilarKey: string = initialSimilarFilterKey;
+  let previousDiscoverFilterExcludeKey: string =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? (initialUrlState.excludeGenres ?? [])
+          .map((item) => item.trim().toLowerCase())
+          .filter(Boolean)
+          .join("\u001f")
+      : "";
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   const initialDecisionApiStatus =
@@ -774,8 +823,17 @@
   let checkedBookStatusOverrides = $state<Record<number, string>>({});
   let librarrMediaTypeOverride = $state<MediaType | null>(null);
   let bookStatusOverrides = $state<Record<number, string>>({});
+  let bookNoteOverrides = $state<Record<number, string>>({});
+  let openBookNoteIds = $state<Set<number>>(new Set());
+  let bookNoteDrafts = $state<Record<number, string>>({});
+  let bookNoteErrors = $state<Record<number, string>>({});
+  let pendingBookNoteIds = $state<Set<number>>(new Set());
+  let bookSavedAtOverrides = $state<Record<number, string | null>>({});
   const hasUncommittedBookStatusOverrides = $derived(
     Object.keys(bookStatusOverrides).length > 0,
+  );
+  const hasPendingMuteAuthor = $derived(
+    Array.from(pendingActions).some((key) => key.startsWith("mute-author-")),
   );
   let profileHeaders = $derived({ "x-bookward-profile": data.user?.profile_id ?? "" });
   const telemetry = createTelemetryClient();
@@ -828,16 +886,132 @@
     if (view === "decisions") return decisionsGenre;
     return discoverGenre;
   }
+  function excludedGenresForView(view: FilterableView): string[] {
+    if (view === "saved") return savedExcludedGenres;
+    if (view === "discover") return discoverExcludedGenres;
+    return [];
+  }
+  function excludeGenreSelectValue(view: FilterableView): string {
+    // Track reactive exclusions so Svelte resets the select back to its placeholder after each pick.
+    void excludedGenresForView(view).length;
+    return "";
+  }
+  function syncExcludedGenresUrl(
+    targetView: "discover" | "saved",
+    nextExcludedGenres: readonly string[],
+  ) {
+    if (typeof window === "undefined") return;
+    if (activeView !== targetView) return;
+    if (targetView === "discover" && digestMode) return;
+    const currentLocation = new URL(window.location.href);
+    const nextUrl = buildViewUrl(currentLocation, {
+      view: targetView,
+      decisionFilter,
+      digestMode: targetView === "discover" ? false : digestMode,
+      discoverSourceId: targetView === "discover" ? effectiveDiscoverSourceId : null,
+      similarToRead: targetView === "discover" ? similarToRead : null,
+      similarToCandidate: targetView === "discover" ? similarToCandidate : null,
+      excludeGenres: nextExcludedGenres,
+      clearDigestPeriod: !digestMode,
+    });
+    if (nextUrl.href !== currentLocation.href) {
+      void goto(nextUrl, { replaceState: true, shallow: true });
+    }
+  }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
+    const targetNorm = value.trim().toLowerCase();
     if (view === "saved") {
       savedGenre = value;
+      if (
+        targetNorm &&
+        savedExcludedGenres.some((item) => item.trim().toLowerCase() === targetNorm)
+      ) {
+        savedExcludedGenres = savedExcludedGenres.filter(
+          (item) => item.trim().toLowerCase() !== targetNorm,
+        );
+        syncExcludedGenresUrl("saved", savedExcludedGenres);
+      }
     } else if (view === "decisions") {
       decisionsLoadError = "";
       decisionsGenre = value;
     } else {
       discoverGenre = value;
+      if (
+        targetNorm &&
+        discoverExcludedGenres.some((item) => item.trim().toLowerCase() === targetNorm)
+      ) {
+        discoverExcludedGenres = discoverExcludedGenres.filter(
+          (item) => item.trim().toLowerCase() !== targetNorm,
+        );
+        syncExcludedGenresUrl("discover", discoverExcludedGenres);
+      }
     }
+  }
+  function addExcludedGenreForView(view: FilterableView, rawGenre: string) {
+    if (view !== "discover" && view !== "saved") return;
+    const cleaned = canonicalGenreForView(view, rawGenre).trim();
+    if (!cleaned) return;
+    const targetNorm = cleaned.toLowerCase();
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      if (
+        savedExcludedGenres.length >= MAX_EXCLUDE_GENRES ||
+        savedExcludedGenres.some((item) => item.trim().toLowerCase() === targetNorm)
+      ) {
+        return;
+      }
+      savedExcludedGenres = normalizeExcludeGenres([...savedExcludedGenres, cleaned]);
+      if (savedGenre.trim().toLowerCase() === targetNorm) {
+        savedGenre = "";
+      }
+      syncExcludedGenresUrl("saved", savedExcludedGenres);
+      return;
+    }
+    if (
+      discoverExcludedGenres.length >= MAX_EXCLUDE_GENRES ||
+      discoverExcludedGenres.some((item) => item.trim().toLowerCase() === targetNorm)
+    ) {
+      return;
+    }
+    discoverExcludedGenres = normalizeExcludeGenres([
+      ...discoverExcludedGenres,
+      cleaned,
+    ]);
+    if (discoverGenre.trim().toLowerCase() === targetNorm) {
+      discoverGenre = "";
+    }
+    syncExcludedGenresUrl("discover", discoverExcludedGenres);
+  }
+  function removeExcludedGenreForView(view: FilterableView, targetGenre: string) {
+    if (view !== "discover" && view !== "saved") return;
+    const targetNorm = targetGenre.trim().toLowerCase();
+    if (!targetNorm) return;
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      savedExcludedGenres = savedExcludedGenres.filter(
+        (item) => item.trim().toLowerCase() !== targetNorm,
+      );
+      syncExcludedGenresUrl("saved", savedExcludedGenres);
+      return;
+    }
+    discoverExcludedGenres = discoverExcludedGenres.filter(
+      (item) => item.trim().toLowerCase() !== targetNorm,
+    );
+    syncExcludedGenresUrl("discover", discoverExcludedGenres);
+  }
+  function clearExcludedGenresForView(view: FilterableView) {
+    if (view !== "discover" && view !== "saved") return;
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      if (savedExcludedGenres.length === 0) return;
+      savedExcludedGenres = [];
+      syncExcludedGenresUrl("saved", savedExcludedGenres);
+      return;
+    }
+    if (discoverExcludedGenres.length === 0) return;
+    discoverExcludedGenres = [];
+    syncExcludedGenresUrl("discover", discoverExcludedGenres);
   }
   function mergeGenres(...lists: ReadonlyArray<ReadonlyArray<string>>) {
     const seen = new Map<string, string>();
@@ -856,16 +1030,28 @@
     searchQuery: string,
     selectedGenre: string,
     selectedSourceId: number | null = null,
+    excludedGenres: readonly string[] = [],
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
+    const excluded =
+      excludedGenres.length > 0
+        ? new Set(
+            excludedGenres
+              .map((item) => item.trim().toLowerCase())
+              .filter(Boolean),
+          )
+        : null;
     return (
       (!query ||
-        `${book.title} ${book.author} ${book.series_label ?? ""} ${book.genres.join(" ")} ${book.synopsis}`
+        `${book.title} ${book.author} ${book.series_label ?? ""} ${book.genres.join(" ")} ${book.synopsis} ${book.note ?? ""}`
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
         book.genres.some((item) => item.trim().toLowerCase() === genre)) &&
+      (!excluded ||
+        excluded.size === 0 ||
+        !book.genres.some((item) => excluded.has(item.trim().toLowerCase()))) &&
       (selectedSourceId === null || book.source_id === selectedSourceId)
     );
   }
@@ -876,9 +1062,18 @@
   }
   function withStatusOverride(book: PageBook): PageBook {
     const status = bookStatusOverrides[book.id];
-    return normalizeBookProvenance(
-      status === undefined ? book : { ...book, status },
-    );
+    const note = bookNoteOverrides[book.id];
+    const savedAtOverride = bookSavedAtOverrides[book.id];
+    const patched =
+      status === undefined && note === undefined && savedAtOverride === undefined
+        ? book
+        : {
+            ...book,
+            ...(status !== undefined ? { status } : {}),
+            ...(note !== undefined ? { note } : {}),
+            ...(savedAtOverride !== undefined ? { saved_at: savedAtOverride } : {}),
+          };
+    return normalizeBookProvenance(patched);
   }
   function withSliceStatusOverride(
     book: PageBook,
@@ -887,7 +1082,17 @@
     fromFallback = false,
   ): PageBook {
     const status = bookStatusOverrides[book.id];
-    const nextBook = status === undefined ? book : { ...book, status };
+    const note = bookNoteOverrides[book.id];
+    const savedAtOverride = bookSavedAtOverrides[book.id];
+    const nextBook =
+      status === undefined && note === undefined && savedAtOverride === undefined
+        ? book
+        : {
+            ...book,
+            ...(status !== undefined ? { status } : {}),
+            ...(note !== undefined ? { note } : {}),
+            ...(savedAtOverride !== undefined ? { saved_at: savedAtOverride } : {}),
+          };
     if (nextBook.status !== "recommended") {
       return nextBook.recommendation_run_id
         ? { ...nextBook, recommendation_run_id: "" }
@@ -913,6 +1118,124 @@
     return nextBook.recommendation_run_id === restoredRunId
       ? nextBook
       : { ...nextBook, recommendation_run_id: restoredRunId };
+  }
+  function clearBookNoteError(bookId: number) {
+    if (!(bookId in bookNoteErrors)) return;
+    const next = { ...bookNoteErrors };
+    delete next[bookId];
+    bookNoteErrors = next;
+  }
+  function resetBookNoteState() {
+    bookNoteOverrides = {};
+    openBookNoteIds = new Set();
+    bookNoteDrafts = {};
+    bookNoteErrors = {};
+    pendingBookNoteIds = new Set();
+  }
+  async function openBookNoteEditor(book: PageBook) {
+    const nextOpen = new Set(openBookNoteIds);
+    nextOpen.add(book.id);
+    openBookNoteIds = nextOpen;
+    if (!Object.prototype.hasOwnProperty.call(bookNoteDrafts, book.id)) {
+      bookNoteDrafts = { ...bookNoteDrafts, [book.id]: book.note ?? "" };
+    }
+    clearBookNoteError(book.id);
+    await tick();
+    if (typeof document !== "undefined") {
+      document.getElementById(`book-note-${book.id}`)?.focus();
+    }
+  }
+  function closeBookNoteEditor(bookId: number) {
+    if (openBookNoteIds.has(bookId)) {
+      const nextOpen = new Set(openBookNoteIds);
+      nextOpen.delete(bookId);
+      openBookNoteIds = nextOpen;
+    }
+    if (bookId in bookNoteDrafts) {
+      const nextDrafts = { ...bookNoteDrafts };
+      delete nextDrafts[bookId];
+      bookNoteDrafts = nextDrafts;
+    }
+    clearBookNoteError(bookId);
+  }
+  async function saveBookNote(book: PageBook, explicitNote?: string) {
+    if (pendingBookNoteIds.has(book.id)) return;
+    const savedNote = book.note ?? "";
+    const hasDraft = Object.prototype.hasOwnProperty.call(bookNoteDrafts, book.id);
+    const rawValue =
+      explicitNote !== undefined
+        ? explicitNote
+        : hasDraft
+          ? bookNoteDrafts[book.id]
+          : savedNote;
+    const normalized = normalizeCandidateNote(rawValue);
+    if (normalized.length > MAX_CANDIDATE_NOTE_LENGTH) {
+      bookNoteErrors = {
+        ...bookNoteErrors,
+        [book.id]: CANDIDATE_NOTE_LENGTH_VALIDATION_MESSAGE,
+      };
+      await tick();
+      if (typeof document !== "undefined") {
+        document.getElementById(`book-note-${book.id}`)?.focus();
+      }
+      return;
+    }
+    if (explicitNote !== undefined && normalized === "" && savedNote === "") {
+      closeBookNoteEditor(book.id);
+      return;
+    }
+    if (
+      explicitNote === undefined &&
+      normalized === savedNote &&
+      !bookNoteErrors[book.id]
+    ) {
+      closeBookNoteEditor(book.id);
+      return;
+    }
+    const nextPending = new Set(pendingBookNoteIds);
+    nextPending.add(book.id);
+    pendingBookNoteIds = nextPending;
+    clearBookNoteError(book.id);
+    try {
+      const response = await fetch(`/api/recommendations/${book.id}/note`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({ note: normalized }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        note?: string;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Personal note could not be saved."),
+        );
+      }
+      const persisted =
+        typeof payload.note === "string" ? payload.note : normalized;
+      bookNoteOverrides = { ...bookNoteOverrides, [book.id]: persisted };
+      closeBookNoteEditor(book.id);
+    } catch (error) {
+      bookNoteErrors = {
+        ...bookNoteErrors,
+        [book.id]: clientFetchErrorMessage(
+          error,
+          "Personal note could not be saved.",
+        ),
+      };
+      await tick();
+      if (typeof document !== "undefined") {
+        document.getElementById(`book-note-${book.id}`)?.focus();
+      }
+    } finally {
+      const finished = new Set(pendingBookNoteIds);
+      finished.delete(book.id);
+      pendingBookNoteIds = finished;
+    }
   }
   function sourceEnabled(source: { id: number; enabled: number }) {
     return sourceEnabledOverrides[source.id] ?? Boolean(source.enabled);
@@ -1172,17 +1495,24 @@
   const hasActiveDiscoverSimilar = $derived(
     !digestVisible && activeDiscoverSimilarKey !== "",
   );
+  const discoverExcludeKey = $derived(
+    discoverExcludedGenres
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean)
+      .join("\u001f"),
+  );
   const hasActiveDiscoverFilter = $derived(
     !digestVisible &&
       Boolean(
         discoverSearch.trim() ||
           discoverGenre.trim() ||
+          discoverExcludedGenres.length > 0 ||
           effectiveDiscoverSourceId !== null ||
           activeDiscoverSimilarKey !== "",
       ),
   );
   const activeDiscoverFilterKey = $derived(
-    `${discoverSearch.trim().toLowerCase()}\u0000${discoverGenre.trim().toLowerCase()}\u0000${effectiveDiscoverSourceId ?? ""}\u0000${activeDiscoverSimilarKey}`,
+    `${discoverSearch.trim().toLowerCase()}\u0000${discoverGenre.trim().toLowerCase()}\u0000${effectiveDiscoverSourceId ?? ""}\u0000${activeDiscoverSimilarKey}\u0000${discoverExcludeKey}`,
   );
   const discoverQueryPending = $derived(
     hasActiveDiscoverFilter &&
@@ -1221,6 +1551,7 @@
               discoverSearch,
               discoverGenre,
               effectiveDiscoverSourceId,
+              discoverExcludedGenres,
             ),
         )
         .sort((left, right) => {
@@ -1278,10 +1609,28 @@
         .filter(
           (book) =>
             book.status === "recommended" &&
-            !isAuthorMuted(book.author, mutedAuthorKeys),
+            !isAuthorMuted(book.author, mutedAuthorKeys) &&
+            (discoverExcludedGenres.length === 0 ||
+              matchesBookFilter(
+                book,
+                discoverSearch,
+                discoverGenre,
+                effectiveDiscoverSourceId,
+                discoverExcludedGenres,
+              )),
         );
     }
-    return unfilteredDiscoverBooks;
+    return discoverExcludedGenres.length === 0
+      ? unfilteredDiscoverBooks
+      : unfilteredDiscoverBooks.filter((book) =>
+          matchesBookFilter(
+            book,
+            discoverSearch,
+            discoverGenre,
+            effectiveDiscoverSourceId,
+            discoverExcludedGenres,
+          ),
+        );
   });
   const effectiveDiscoverHasMore = $derived(
     digestVisible
@@ -1320,14 +1669,80 @@
     }),
   );
   const shortlistBooks = $derived.by(() =>
-    savedBooks
-      .filter((book) => matchesBookFilter(book, savedSearch, savedGenre))
-      .sort((left, right) => {
-        if (shortlistSort === "title") return left.title.localeCompare(right.title);
-        if (shortlistSort === "author") return left.author.localeCompare(right.author) || left.title.localeCompare(right.title);
-        return right.score - left.score || left.title.localeCompare(right.title);
-      }),
+    sortShortlistBooks(
+      savedBooks.filter((book) =>
+        matchesBookFilter(book, savedSearch, savedGenre, null, savedExcludedGenres),
+      ),
+      shortlistSort,
+    ),
   );
+  const spotlightBook = $derived(
+    spotlightBookId === null
+      ? null
+      : (shortlistBooks.find((book) => book.id === spotlightBookId) ?? null),
+  );
+  $effect(() => {
+    if (
+      spotlightBookId !== null &&
+      !shortlistBooks.some((book) => book.id === spotlightBookId)
+    ) {
+      spotlightBookId = null;
+    }
+  });
+
+  function pickNextShortlistBook(focusSpotlight = false) {
+    const { book, nextSeenIds } = pickRandomShortlistBook(
+      shortlistBooks,
+      spotlightSeenIds,
+      spotlightBookId,
+    );
+    spotlightSeenIds = nextSeenIds;
+    if (!book) {
+      spotlightBookId = null;
+      return;
+    }
+    spotlightBookId = book.id;
+    const waitLabel = formatSavedWaitTime(book.saved_at);
+    spotlightPickAnnouncement = `Picked ${book.title}${book.author ? ` by ${book.author}` : ""}${waitLabel ? `, ${waitLabel.toLowerCase()}` : ""}.`;
+    spotlightPickAnnouncementSeq += 1;
+    if (focusSpotlight) {
+      void tick().then(() => {
+        spotlightHeadingEl?.focus();
+      });
+    }
+  }
+
+  function dismissSpotlightPick() {
+    spotlightBookId = null;
+    void tick().then(() => {
+      pickOneButtonEl?.focus();
+    });
+  }
+
+  function jumpToSpotlightCard(bookId: number) {
+    if (typeof document === "undefined") return;
+    const card = document.querySelector<HTMLElement>(
+      `article[data-book-card="${bookId}"]`,
+    );
+    if (!card) return;
+    card.scrollIntoView({
+      behavior: motionDuration(250) === 0 ? "auto" : "smooth",
+      block: "center",
+    });
+    const focusTarget =
+      card.querySelector<HTMLElement>("button, a, [tabindex]") ?? card;
+    focusTarget.focus({ preventScroll: true });
+    highlightedShortlistCardId = bookId;
+    if (highlightedShortlistCardTimer !== null) {
+      clearTimeout(highlightedShortlistCardTimer);
+    }
+    highlightedShortlistCardTimer = setTimeout(() => {
+      if (highlightedShortlistCardId === bookId) {
+        highlightedShortlistCardId = null;
+      }
+      highlightedShortlistCardTimer = null;
+    }, 2200);
+  }
   const isQueriedDecisionMode = $derived(
     decisionFilter !== "read" &&
       (decisionFilter !== "all" ||
@@ -1616,6 +2031,7 @@
     discoverSession.abortFiltered();
     discoverSearch = "";
     discoverGenre = "";
+    discoverExcludedGenres = [];
     discoverSourceId = null;
     similarToRead = null;
     similarToCandidate = null;
@@ -1643,6 +2059,10 @@
     if (view === "saved") {
       savedSearch = "";
       savedGenre = "";
+      if (savedExcludedGenres.length > 0) {
+        savedExcludedGenres = [];
+        syncExcludedGenresUrl("saved", savedExcludedGenres);
+      }
       return;
     }
     if (view === "decisions") {
@@ -1655,12 +2075,19 @@
     }
     discoverSearch = "";
     discoverGenre = "";
+    const hadExcluded = discoverExcludedGenres.length > 0;
+    if (hadExcluded) {
+      discoverExcludedGenres = [];
+    }
     discoverLoadError = "";
     if (discoverSourceId !== null) {
       selectDiscoverSource(null);
     }
     if (similarToRead !== null || similarToCandidate !== null) {
       selectDiscoverSimilar(null);
+    }
+    if (hadExcluded) {
+      syncExcludedGenresUrl("discover", discoverExcludedGenres);
     }
   }
 
@@ -2326,6 +2753,10 @@
         discoverSourceId,
         similarToRead,
         similarToCandidate,
+        discoverExcludedGenres,
+        savedExcludedGenres,
+        excludeGenres:
+          activeView === "saved" ? savedExcludedGenres : discoverExcludedGenres,
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -2347,6 +2778,12 @@
       }
       if (patch.similarToCandidate !== undefined) {
         similarToCandidate = patch.similarToCandidate;
+      }
+      if (patch.discoverExcludedGenres !== undefined) {
+        discoverExcludedGenres = [...patch.discoverExcludedGenres];
+      }
+      if (patch.savedExcludedGenres !== undefined) {
+        savedExcludedGenres = [...patch.savedExcludedGenres];
       }
       if (
         (patch.similarToRead !== undefined ||
@@ -2635,6 +3072,8 @@
       decisionFilter,
       digestMode,
       discoverSourceId: effectiveDiscoverSourceId,
+      excludeGenres:
+        activeView === "saved" ? savedExcludedGenres : discoverExcludedGenres,
       clearDigestPeriod: !preserveDigestPeriod,
     });
     await goto(refreshUrl, { replace: true, reset: false, refreshAll: true });
@@ -3032,11 +3471,13 @@
       items = filteredDiscoverBooks.filter(
         (book) =>
           book.status === "recommended" &&
+          !isAuthorMuted(book.author, mutedAuthorKeys) &&
           matchesBookFilter(
             book,
             discoverSearch,
             discoverGenre,
             effectiveDiscoverSourceId,
+            discoverExcludedGenres,
           ),
       );
     } else {
@@ -3045,7 +3486,10 @@
       for (const book of [...workspaceDiscoverBooks, ...additionalDiscoverBooks]) {
         if (seen.has(book.id)) continue;
         seen.add(book.id);
-        if (book.status === "recommended") {
+        if (
+          book.status === "recommended" &&
+          !isAuthorMuted(book.author, mutedAuthorKeys)
+        ) {
           items.push(book);
         }
       }
@@ -3196,6 +3640,24 @@
       hasActiveDiscoverFilter &&
       filteredDiscoverLoadedKey !== "" &&
       filteredDiscoverLoadedKey === activeDiscoverFilterKey;
+    const enrichedUpdates = updates.map((update) => {
+      if (
+        update.status === "saved" &&
+        update.saved_at === undefined &&
+        bookSavedAtOverrides[update.id] !== undefined
+      ) {
+        return { ...update, saved_at: bookSavedAtOverrides[update.id] };
+      }
+      if (
+        update.status !== "saved" &&
+        update.status !== "imported" &&
+        update.saved_at === undefined &&
+        bookSavedAtOverrides[update.id] !== undefined
+      ) {
+        return { ...update, saved_at: null };
+      }
+      return update;
+    });
     const applied = applyBookStatusDeltas(
       {
         serverBooks: workspaceDiscoverBooks,
@@ -3208,7 +3670,7 @@
         queriedDecisionBooks,
         detachedBooks,
       },
-      updates,
+      enrichedUpdates,
       {
         fallbackSnapshots: snapshots,
         ...(sliceRunIds.size > 0 ? { sliceRunIds } : {}),
@@ -3220,6 +3682,7 @@
             discoverSearch,
             discoverGenre,
             effectiveDiscoverSourceId,
+            discoverExcludedGenres,
           ),
         queriedDecisionApiStatus: activeDecisionApiStatus,
         hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
@@ -3440,10 +3903,14 @@
         }
       }
     }
+    let prunedMutedDiscover = false;
+    let addedMutedAuthor = false;
     if (delta.profile) {
-      const previousMutedKeys = new Set(
-        (workspaceProfile.muted_authors ?? []).map((entry) => entry.key),
-      );
+      const previousMutedKeys = new Set<string>([
+        ...committedMutedAuthorKeys,
+        ...(workspaceProfile.muted_authors ?? []).map((entry) => entry.key),
+      ]);
+      const previousCommittedMutedKeys = new Set(committedMutedAuthorKeys);
       workspaceProfile = {
         ...workspaceProfile,
         ...delta.profile,
@@ -3466,6 +3933,45 @@
           if (!nextMutedKeys.has(removedKey)) {
             notifications.clearUndoKey(`undo-mute-${removedKey}`);
           }
+        }
+        committedMutedAuthorKeys = nextMutedKeys;
+        for (const nextKey of nextMutedKeys) {
+          if (!previousCommittedMutedKeys.has(nextKey)) {
+            addedMutedAuthor = true;
+            break;
+          }
+        }
+        const reconciledMutedDiscover = reconcileDiscoverMutedAuthors({
+          workspaceDiscoverBooks,
+          additionalDiscoverBooks,
+          filteredDiscoverBooks,
+          ...(Array.isArray(workspaceDigestBooks)
+            ? { workspaceDigestBooks }
+            : {}),
+          unfilteredDiscoverOffset,
+          filteredDiscoverOffset,
+          filteredDiscoverLoadedKey,
+          mutedKeys: buildMutedAuthorKeySet(delta.profile.muted_authors),
+        });
+        if (reconciledMutedDiscover.didPrune) {
+          workspaceDiscoverBooks =
+            reconciledMutedDiscover.workspaceDiscoverBooks;
+          additionalDiscoverBooks =
+            reconciledMutedDiscover.additionalDiscoverBooks;
+          filteredDiscoverBooks =
+            reconciledMutedDiscover.filteredDiscoverBooks;
+          if (
+            Array.isArray(workspaceDigestBooks) &&
+            reconciledMutedDiscover.workspaceDigestBooks
+          ) {
+            workspaceDigestBooks =
+              reconciledMutedDiscover.workspaceDigestBooks;
+          }
+          unfilteredDiscoverOffset =
+            reconciledMutedDiscover.unfilteredDiscoverOffset;
+          filteredDiscoverOffset =
+            reconciledMutedDiscover.filteredDiscoverOffset;
+          prunedMutedDiscover = true;
         }
       }
     }
@@ -3511,7 +4017,11 @@
     }
     if (
       !commitOptions?.skipRefill &&
-      (delta.books?.length || delta.sourceToggle || delta.sourceToggles?.length)
+      (delta.books?.length ||
+        delta.sourceToggle ||
+        delta.sourceToggles?.length ||
+        prunedMutedDiscover ||
+        addedMutedAuthor)
     ) {
       refillDrainedActiveSlice(
         commitOptions?.focusSnapshot ?? lastCardActionFocusSnapshot,
@@ -4239,6 +4749,7 @@
           filteredDiscoverCommitted = false;
           filteredDiscoverPending = false;
           bookStatusOverrides = {};
+          resetBookNoteState();
           sourceEnabledOverrides = {};
           defaultSourceEnabledOverride = null;
           workspaceRecommendationGenres = [];
@@ -4248,6 +4759,7 @@
           if (actionKey === "restore-backup") {
             discoverSession.resetForProfile();
             bookStatusOverrides = {};
+            resetBookNoteState();
           }
           resetClientPagination({
             retainFilteredDiscover: actionKey !== "restore-backup",
@@ -4585,6 +5097,7 @@
     id: number,
     status: string,
     recordUndo = false,
+    optimisticSavedAt?: string | null,
   ): OptimisticChange | void {
     const discoverIndex = additionalDiscoverBooks.findIndex((item) => item.id === id);
     const discoverViewIndex = unfilteredDiscoverBooks.findIndex((item) => item.id === id);
@@ -4629,7 +5142,11 @@
     const expectedEpoch = discoverSession.getEpoch();
     const snapshot = { ...book };
     const previous = bookStatusOverrides[id];
+    const previousSavedAt = bookSavedAtOverrides[id];
     bookStatusOverrides = { ...bookStatusOverrides, [id]: status };
+    if (optimisticSavedAt !== undefined) {
+      bookSavedAtOverrides = { ...bookSavedAtOverrides, [id]: optimisticSavedAt };
+    }
     return {
       commit: (result?: ActionResultLike) => {
         if (discoverSession.getEpoch() !== expectedEpoch) return;
@@ -4641,12 +5158,30 @@
           if (previous === undefined) delete next[id];
           else next[id] = previous;
           bookStatusOverrides = next;
+          if (optimisticSavedAt !== undefined) {
+            const nextSavedAt = { ...bookSavedAtOverrides };
+            if (previousSavedAt === undefined) delete nextSavedAt[id];
+            else nextSavedAt[id] = previousSavedAt;
+            bookSavedAtOverrides = nextSavedAt;
+          }
           return;
         }
         commitBookStatusDeltas(
-          [{ id, status }],
+          [
+            {
+              id,
+              status,
+              ...(optimisticSavedAt !== undefined ? { saved_at: optimisticSavedAt } : {}),
+            },
+          ],
           new Map([[id, snapshot]]),
         );
+        if (optimisticSavedAt !== undefined) {
+          const nextSavedAt = { ...bookSavedAtOverrides };
+          if (previousSavedAt === undefined) delete nextSavedAt[id];
+          else nextSavedAt[id] = previousSavedAt;
+          bookSavedAtOverrides = nextSavedAt;
+        }
       },
       rollback: () => {
         if (discoverSession.getEpoch() !== expectedEpoch) return;
@@ -4662,6 +5197,12 @@
         if (previous === undefined) delete next[id];
         else next[id] = previous;
         bookStatusOverrides = next;
+        if (optimisticSavedAt !== undefined) {
+          const nextSavedAt = { ...bookSavedAtOverrides };
+          if (previousSavedAt === undefined) delete nextSavedAt[id];
+          else nextSavedAt[id] = previousSavedAt;
+          bookSavedAtOverrides = nextSavedAt;
+        }
       },
     };
   }
@@ -4669,21 +5210,24 @@
   function optimisticMuteAuthor(book: PageBook, closeMenu?: () => void) {
     return () => {
       closeMenu?.();
-      const authorName = book.author.trim();
-      const normalizedKey = normalizeMutedAuthorKey(authorName);
-      if (!authorName || !normalizedKey) return undefined;
+      const primary = extractPrimaryMutedAuthor(book.author);
+      if (!primary) return undefined;
       const previous = [...(workspaceProfile.muted_authors ?? [])];
-      if (!previous.some((entry) => entry.key === normalizedKey)) {
+      const wasAlreadyMuted = previous.some((entry) => entry.key === primary.key);
+      if (!wasAlreadyMuted) {
         workspaceProfile = {
           ...workspaceProfile,
-          muted_authors: [...previous, { key: normalizedKey, name: authorName }],
+          muted_authors: [...previous, primary],
         };
       }
       return {
         rollback() {
+          if (wasAlreadyMuted) return;
           workspaceProfile = {
             ...workspaceProfile,
-            muted_authors: previous,
+            muted_authors: (workspaceProfile.muted_authors ?? []).filter(
+              (entry) => entry.key !== primary.key,
+            ),
           };
         },
       };
@@ -4731,7 +5275,9 @@
       !isBookRestorable(existing)
         ? "new"
         : status;
-    return optimisticBookStatus(id, targetStatus, true);
+    const optimisticSavedAt =
+      targetStatus === "saved" ? new Date().toISOString() : undefined;
+    return optimisticBookStatus(id, targetStatus, true, optimisticSavedAt);
   }
 
   function optimisticUndoDecision(formData: FormData): OptimisticChange | void {
@@ -5028,6 +5574,7 @@
       activeFilterKey: activeDiscoverFilterKey,
       search: discoverSearch,
       genre: discoverGenre,
+      excludeGenres: discoverExcludedGenres,
       sourceId: effectiveDiscoverSourceId,
       similarToRead,
       similarToCandidate,
@@ -5067,6 +5614,7 @@
           discoverSearch,
           discoverGenre,
           effectiveDiscoverSourceId,
+          discoverExcludedGenres,
         ),
       queriedDecisionApiStatus: activeDecisionApiStatus,
       hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
@@ -5134,6 +5682,7 @@
     selectedSourceId: number | null = null,
     selectedSimilarToRead: number | null = null,
     selectedSimilarToCandidate: number | null = null,
+    selectedExcludeGenres: readonly string[] = [],
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -5142,6 +5691,7 @@
       selectedSourceId,
       selectedSimilarToRead,
       selectedSimilarToCandidate,
+      selectedExcludeGenres,
     );
   }
 
@@ -5540,6 +6090,8 @@
         view: activeView,
         decisionFilter,
         digestMode: false,
+        excludeGenres:
+          activeView === "saved" ? savedExcludedGenres : discoverExcludedGenres,
         clearDigestPeriod: true,
       });
       void goto(nextUrl, { shallow: true });
@@ -6551,6 +7103,9 @@
     if (previousDataProfile === nextProfile) return;
     previousDataProfile = nextProfile;
     workspaceProfile = nextProfile;
+    committedMutedAuthorKeys = new Set(
+      (nextProfile.muted_authors ?? []).map((entry) => entry.key),
+    );
   });
 
   $effect(() => {
@@ -6592,6 +7147,8 @@
     const loadedKey = untrack(() => filteredDiscoverLoadedKey);
     const searchQuery = discoverSearch.trim();
     const selectedGenre = discoverGenre.trim();
+    const selectedExcludeGenres = [...discoverExcludedGenres];
+    const selectedExcludeKey = discoverExcludeKey;
     const selectedSourceId = effectiveDiscoverSourceId;
     const selectedSimilarToRead = similarToRead;
     const selectedSimilarToCandidate = similarToCandidate;
@@ -6612,6 +7169,7 @@
       filteredDiscoverCommitted = false;
       previousDiscoverFilterSourceId = selectedSourceId;
       previousDiscoverFilterSimilarKey = selectedSimilarKey;
+      previousDiscoverFilterExcludeKey = selectedExcludeKey;
       if (!inDiscover && untrack(() => discoverRunRetryMode) === "pagination") {
         discoverLoading = false;
         discoverLoadError = "";
@@ -6655,8 +7213,11 @@
     const sourceChanged = previousDiscoverFilterSourceId !== selectedSourceId;
     const similarChanged =
       previousDiscoverFilterSimilarKey !== selectedSimilarKey;
+    const excludeChanged =
+      previousDiscoverFilterExcludeKey !== selectedExcludeKey;
     previousDiscoverFilterSourceId = selectedSourceId;
     previousDiscoverFilterSimilarKey = selectedSimilarKey;
+    previousDiscoverFilterExcludeKey = selectedExcludeKey;
     if (discoverSession.getInFlightFilterKey() === key) return;
     if (loadedKey === key) {
       filteredDiscoverPending = false;
@@ -6667,10 +7228,13 @@
     const delay =
       sourceChanged ||
       similarChanged ||
+      excludeChanged ||
       (loadedKey === "" &&
         !searchQuery &&
         !selectedGenre &&
-        (selectedSourceId !== null || selectedSimilarKey !== ""))
+        (selectedSourceId !== null ||
+          selectedSimilarKey !== "" ||
+          selectedExcludeKey !== ""))
         ? 0
         : FILTER_DEBOUNCE_MS;
     if (delay === 0) {
@@ -6681,6 +7245,7 @@
         selectedSourceId,
         selectedSimilarToRead,
         selectedSimilarToCandidate,
+        selectedExcludeGenres,
       );
       return;
     }
@@ -6693,6 +7258,7 @@
         selectedSourceId,
         selectedSimilarToRead,
         selectedSimilarToCandidate,
+        selectedExcludeGenres,
       );
     }, delay);
     return () => {
@@ -6815,6 +7381,7 @@
           discoverSourceId: null,
           similarToRead,
           similarToCandidate,
+          excludeGenres: discoverExcludedGenres,
           clearDigestPeriod: !digestMode,
         });
         if (nextUrl.href !== currentLocation.href) {
@@ -7524,9 +8091,23 @@
         {@const viewSearch = searchForView(view)}
         {@const viewGenre = genreForView(view)}
         {@const viewGenres = genresForView(view)}
+        {@const viewSupportsGenreExclusion =
+          (view === "discover" && !digestVisible) || view === "saved"}
+        {@const viewExcludedGenres = viewSupportsGenreExclusion
+          ? excludedGenresForView(view)
+          : []}
+        {@const viewAvailableExcludeGenres = viewSupportsGenreExclusion
+          ? viewGenres.filter(
+              (genre) =>
+                !viewExcludedGenres.some(
+                  (excluded) => excluded.trim().toLowerCase() === genre.toLowerCase(),
+                ),
+            )
+          : []}
         {@const viewHasFilter = Boolean(
           viewSearch.trim() ||
             viewGenre.trim() ||
+            viewExcludedGenres.length > 0 ||
             (view === "discover" &&
               (effectiveDiscoverSourceId !== null || hasActiveDiscoverSimilar)),
         )}
@@ -7645,8 +8226,8 @@
             data-view-heading
             class="text-reflow text-4xl font-semibold leading-[1.05] tracking-tight text-surface-950-50 sm:text-6xl"
           >{view === "discover" ? "Find your next favorite." : view === "saved" ? "Your shortlist." : view === "decisions" && decisionFilter === "read" ? "Your reading history." : "Past decisions."}</h1>
-          <div class="flex min-w-0 w-full flex-col gap-3 xl:max-w-2xl sm:flex-row sm:items-center">
-              <div class="input flex min-h-11 w-full min-w-0 items-center gap-1 px-0! py-0! sm:flex-1">
+          <div class={`flex min-w-0 w-full flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end ${view === "saved" || view === "discover" ? "xl:max-w-3xl" : "xl:max-w-2xl"}`}>
+              <div class="input flex min-h-11 w-full min-w-0 items-center gap-1 px-0! py-0! sm:min-w-44 sm:flex-1">
                 <label class="flex min-h-11 min-w-0 flex-1 cursor-text items-center gap-2 self-stretch pl-3 pr-2">
                   <Search size={17} class="shrink-0 text-surface-600-400" />
                   <input
@@ -7654,7 +8235,7 @@
                     oninput={(event) => setSearchForView(view, event.currentTarget.value)}
                     class="input-ghost min-h-11 min-w-0 flex-1 self-stretch"
                     aria-label={view === "saved" ? "Search shortlist" : view === "decisions" && decisionFilter === "read" ? "Search reading history" : view === "decisions" ? "Search past decisions" : "Search recommendations"}
-                    placeholder={view === "saved" ? "Search shortlist" : "Search books"}
+                    placeholder={view === "saved" ? "Search shortlist or notes" : view === "decisions" ? "Search history or notes" : "Search books"}
                   />
                 </label>
                 {#if viewSearch}<button type="button" class="btn-icon btn-icon-sm mr-1.5 min-h-8 min-w-8 shrink-0 preset-tonal-surface" aria-label="Clear book search" onclick={() => setSearchForView(view, "")}><X size={15} /></button>{/if}
@@ -7669,6 +8250,19 @@
                 >
                   <option value="">All genres</option>
                   {#each viewGenres as genre (genre)}<option value={genre} selected={viewGenre.toLowerCase() === genre.toLowerCase()}>{genre}</option>{/each}
+                </LabeledSelect>
+              {/if}
+              {#if viewSupportsGenreExclusion && viewGenres.length}
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
+                  label="Exclude genre"
+                  srLabel={view === "saved" ? "from shortlist" : "from books"}
+                  disabled={viewAvailableExcludeGenres.length === 0 || viewExcludedGenres.length >= MAX_EXCLUDE_GENRES}
+                  bind:value={() => excludeGenreSelectValue(view), (next) => addExcludedGenreForView(view, next)}
+                >
+                  <option value="">{viewAvailableExcludeGenres.length === 0 ? "All genres excluded" : viewExcludedGenres.length >= MAX_EXCLUDE_GENRES ? "Exclusion limit reached" : "Exclude a genre…"}</option>
+                  {#each viewAvailableExcludeGenres as genre (genre)}<option value={genre}>{genre}</option>{/each}
                 </LabeledSelect>
               {/if}
               {#if view === "discover" && !digestVisible && discoverSources.length > 0}
@@ -7692,12 +8286,55 @@
                   bind:value={shortlistSort}
                 >
                   <option value="score">Best match</option>
+                  <option value="oldest_saved">Longest waiting</option>
+                  <option value="newest_saved">Recently saved</option>
                   <option value="title">Title A–Z</option>
                   <option value="author">Author A–Z</option>
                 </LabeledSelect>
+                <button
+                  bind:this={pickOneButtonEl}
+                  type="button"
+                  data-shortlist-pick-btn
+                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-filled-primary-500"
+                  disabled={shortlistBooks.length === 0}
+                  onclick={() => pickNextShortlistBook(true)}
+                >
+                  <Shuffle size={15} aria-hidden="true" /> Pick one for me
+                </button>
               {/if}
           </div>
         </section>
+        {#if viewSupportsGenreExclusion && viewExcludedGenres.length > 0}
+          <section
+            aria-label="Excluded genres"
+            data-excluded-genres-bar
+            class="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-surface-200-800 preset-tonal-surface px-4 py-2"
+          >
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+              <span class="text-xs font-medium text-surface-700-300">Excluding:</span>
+              {#each viewExcludedGenres as excludedGenre (excludedGenre)}
+                <button
+                  type="button"
+                  data-excluded-genre-chip={excludedGenre}
+                  aria-label={`Remove excluded genre ${excludedGenre}`}
+                  class="focus-ring inline-flex min-h-11 items-center gap-1.5 rounded-full preset-tonal-error px-3.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-85"
+                  onclick={() => removeExcludedGenreForView(view, excludedGenre)}
+                >
+                  <span class="text-reflow">{excludedGenre}</span>
+                  <X size={14} aria-hidden="true" />
+                </button>
+              {/each}
+            </div>
+            <button
+              type="button"
+              data-clear-excluded-genres
+              class="focus-ring inline-flex min-h-11 shrink-0 items-center px-2 text-xs font-medium text-surface-700-300 underline decoration-surface-500/50 underline-offset-4 hover:text-surface-950-50"
+              onclick={() => clearExcludedGenresForView(view)}
+            >
+              Clear exclusions
+            </button>
+          </section>
+        {/if}
         {#if view === "discover" && !digestVisible && discoverSourceNotice}
           <InlineAlert
             tone="warning"
@@ -7865,12 +8502,124 @@
             </button>
           </div>
         {/if}
+        {#if view === "saved" && spotlightBook}
+          {@const spotlightRelease = formatRelease(spotlightBook.published_on, spotlightBook.published_kind)}
+          {@const spotlightWait = formatSavedWaitTime(spotlightBook.saved_at)}
+          {@const spotlightSynopsis = (spotlightBook.synopsis ?? "").trim()}
+          <section
+            aria-label="Spotlight pick"
+            data-shortlist-spotlight
+            in:fade={{ duration: motionDuration(220) }}
+            class="mb-6 rounded-container border border-primary-500/25 preset-tonal-primary p-4 shadow-sm sm:p-5"
+          >
+            <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-primary-700-300">
+                <Sparkles size={14} aria-hidden="true" />
+                Picked from {shortlistBooks.length} {savedGenre ? `${savedGenre} ` : ""}{shortlistBooks.length === 1 ? "book" : "books"}{savedSearch.trim() ? " matching your search" : ""}
+              </span>
+              <button
+                type="button"
+                data-spotlight-dismiss
+                class="btn btn-sm min-h-9 preset-tonal-surface"
+                onclick={dismissSpotlightPick}
+              >
+                <X size={14} aria-hidden="true" /> Dismiss
+              </button>
+            </div>
+            <div class="flex flex-col items-start gap-4 sm:flex-row">
+              <div class="relative aspect-[2/3] w-24 shrink-0 overflow-hidden rounded-base border border-surface-300-700 bg-surface-200-800">
+                {#if spotlightBook.cover_url}
+                  <img
+                    class="h-full w-full object-cover"
+                    src={spotlightBook.cover_url}
+                    alt=""
+                    width="96"
+                    height="144"
+                    onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
+                  />
+                {:else}
+                  <div class="grid h-full w-full place-items-center text-surface-600-400">
+                    <BookOpen size={24} aria-hidden="true" />
+                  </div>
+                {/if}
+              </div>
+              <div class="min-w-0 flex-1 space-y-2">
+                <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                  <h2
+                    bind:this={spotlightHeadingEl}
+                    tabindex="-1"
+                    class="text-reflow text-xl font-semibold tracking-tight text-surface-950-50 sm:text-2xl"
+                  >{spotlightBook.title}</h2>
+                  {#if spotlightBook.author}
+                    <span class="text-reflow text-sm text-surface-700-300 sm:text-base">{spotlightBook.author}</span>
+                  {/if}
+                </div>
+                <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-surface-700-300">
+                  {#if spotlightRelease}<span>{spotlightRelease}</span>{/if}
+                  {#each spotlightBook.genres.slice(0, 3) as genre (genre)}
+                    <span class="badge badge-sm preset-tonal-surface">{genre}</span>
+                  {/each}
+                  {#if spotlightWait}
+                    <span data-spotlight-wait>{spotlightWait}</span>
+                  {/if}
+                </div>
+                {#if spotlightSynopsis}
+                  <p class="line-clamp-2 max-w-3xl text-sm leading-6 text-surface-800-200">
+                    {spotlightSynopsis}
+                  </p>
+                {/if}
+                <div class="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    data-spotlight-reroll
+                    class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                    disabled={shortlistBooks.length <= 1}
+                    onclick={() => pickNextShortlistBook(false)}
+                  >
+                    <Shuffle size={14} aria-hidden="true" /> Pick another
+                  </button>
+                  <button
+                    type="button"
+                    data-spotlight-jump
+                    class="btn btn-sm btn-reflow min-h-10 preset-tonal-primary"
+                    onclick={() => jumpToSpotlightCard(spotlightBook.id)}
+                  >
+                    Jump to card
+                  </button>
+                  <button
+                    type="button"
+                    data-spotlight-mark-read
+                    class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                    aria-label={`Mark Read: ${spotlightBook.title} by ${spotlightBook.author}`}
+                    aria-busy={markReadChunkLoadingBookId === spotlightBook.id || undefined}
+                    onclick={() => openMarkRead(spotlightBook)}
+                  >
+                    {#if markReadChunkLoadingBookId === spotlightBook.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read
+                  </button>
+                  {#if librarrConnected}
+                    <button
+                      type="button"
+                      data-spotlight-librarr
+                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
+                      aria-label={`Find in Librarr: ${spotlightBook.title} by ${spotlightBook.author}`}
+                      aria-busy={librarrChunkLoadingBookId === spotlightBook.id || undefined}
+                      onclick={() => openLibrarrSearch(spotlightBook)}
+                    >
+                      {#if librarrChunkLoadingBookId === spotlightBook.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            </div>
+          </section>
+        {/if}
         <section
           class="grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-2 lg:items-start"
           aria-busy={viewUnhydratedLoading || (viewInitialLoading && viewVisibleBooks.length === 0) || undefined}
         >
           {#each viewVisibleBooks as book, index (book.id)}
             {@const releaseLabel = formatRelease(book.published_on, book.published_kind)}
+            {@const savedWaitLabel = view === "saved" ? formatSavedWaitTime(book.saved_at) : null}
             {@const decisionLabel = book.status === "maybe_later" ? "Maybe later" : book.status === "rejected" ? "Passed" : "Read"}
             {@const decisionVariant = book.status === "maybe_later" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success"}
             {@const rationaleLabel = book.status === "rejected" ? "Why Bookward showed this" : book.status === "maybe_later" ? "Why Bookward suggested this" : "Why this might be for you"}
@@ -7887,7 +8636,7 @@
               }}
               out:fade={{ duration: motionDuration(160) }}
               animate:flip={{ duration: motionDuration(360) }}
-              class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${index === 0 && view === "discover" ? "lg:col-span-2 lg:grid-cols-[12rem_minmax(0,1fr)]" : ""}`}
+              class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${index === 0 && view === "discover" ? "lg:col-span-2 lg:grid-cols-[12rem_minmax(0,1fr)]" : ""} ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
             >
               <BookCoverTrigger
                 title={book.title}
@@ -7936,6 +8685,7 @@
                       onclick={() => setSearchForView(view, book.series_label!)}
                     >{book.series_label}</button>{/if}
                   {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => setGenreForView(view, next ? canonicalGenreForView(view, genre) : "")} />{/each}
+                  {#if savedWaitLabel}<span data-saved-age class="text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
                   {#if view === "discover" && !digestVisible && book.source_id != null && book.source_name && discoverSources.some((source) => source.id === book.source_id)}
                     {@const sourcePressed = effectiveDiscoverSourceId === book.source_id}
@@ -8019,6 +8769,124 @@
                     {/if}
                   </div>
                 </details>
+                {#if book.status === "saved" || book.status === "imported" || book.status === "maybe_later" || book.status === "rejected"}
+                  {@const savedNote = book.note ?? ""}
+                  {@const noteEditorOpen = openBookNoteIds.has(book.id)}
+                  {@const noteDraft = Object.prototype.hasOwnProperty.call(bookNoteDrafts, book.id) ? bookNoteDrafts[book.id] : savedNote}
+                  {@const notePending = pendingBookNoteIds.has(book.id)}
+                  {@const noteError = bookNoteErrors[book.id]}
+                  {@const noteUnchanged = normalizeCandidateNote(noteDraft) === savedNote}
+                  {#if noteEditorOpen}
+                    <form
+                      novalidate
+                      data-book-note-form={book.id}
+                      class="border-t border-surface-300-700/40 pt-3"
+                      onsubmit={(event) => {
+                        event.preventDefault();
+                        void saveBookNote(book);
+                      }}
+                    >
+                      <FormField
+                        id={`book-note-${book.id}`}
+                        label="Personal note"
+                        class="grid gap-1.5"
+                        labelClass="text-xs font-semibold text-surface-950-50"
+                        error={noteError}
+                        errorRole="alert"
+                        errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                      >
+                        {#snippet children(field)}
+                          <textarea
+                            {...field}
+                            rows="3"
+                            maxlength={MAX_CANDIDATE_NOTE_LENGTH}
+                            placeholder="Add a private note (who recommended it, mood, book club)…"
+                            value={noteDraft}
+                            readonly={notePending}
+                            aria-busy={notePending}
+                            onkeydown={(event) => {
+                              if (event.key === "Escape" && !notePending) {
+                                event.preventDefault();
+                                closeBookNoteEditor(book.id);
+                              }
+                            }}
+                            oninput={(event) => {
+                              if (notePending) return;
+                              bookNoteDrafts = {
+                                ...bookNoteDrafts,
+                                [book.id]: (event.currentTarget as HTMLTextAreaElement).value,
+                              };
+                              clearBookNoteError(book.id);
+                            }}
+                            class="textarea w-full resize-y rounded-lg px-2.5 py-2 text-xs leading-5 preset-tonal-surface"
+                          ></textarea>
+                        {/snippet}
+                      </FormField>
+                      <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="submit"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
+                          aria-label={`Save personal note for ${book.title}`}
+                          data-save-book-note={book.id}
+                          disabled={noteUnchanged && !notePending}
+                          aria-disabled={notePending}
+                          aria-busy={notePending}
+                        >Save note</button>
+                        <button
+                          type="button"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                          aria-label={`Clear personal note for ${book.title}`}
+                          data-clear-book-note={book.id}
+                          disabled={!savedNote && !noteDraft && !notePending}
+                          aria-disabled={notePending}
+                          aria-busy={notePending}
+                          onclick={(event) => {
+                            if (notePending) {
+                              event.preventDefault();
+                              return;
+                            }
+                            void saveBookNote(book, "");
+                          }}
+                        >Clear</button>
+                        <button
+                          type="button"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                          aria-label={`Cancel editing personal note for ${book.title}`}
+                          data-cancel-book-note={book.id}
+                          disabled={notePending}
+                          onclick={() => closeBookNoteEditor(book.id)}
+                        >Cancel</button>
+                      </div>
+                    </form>
+                  {:else if savedNote}
+                    <div
+                      data-book-note-display={book.id}
+                      class="rounded-lg border border-surface-300-700/50 bg-surface-100-900/50 p-3"
+                    >
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="text-xs font-medium text-surface-600-400">Personal note</span>
+                        <button
+                          type="button"
+                          data-edit-book-note={book.id}
+                          class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-600-400 hover:underline"
+                          aria-label={`Edit personal note for ${book.title}`}
+                          onclick={() => void openBookNoteEditor(book)}
+                        >Edit note</button>
+                      </div>
+                      <p class="mt-1 whitespace-pre-wrap text-reflow text-sm leading-5 text-surface-900-100">{savedNote}</p>
+                    </div>
+                  {:else}
+                    <div>
+                      <button
+                        type="button"
+                        data-add-book-note={book.id}
+                        class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                        aria-label={`Add personal note for ${book.title}`}
+                        onclick={() => void openBookNoteEditor(book)}
+                      ><NotebookPen size={14} aria-hidden="true" /> Add note</button>
+                    </div>
+                  {/if}
+                {/if}
                 <div class="mt-auto flex flex-wrap items-center gap-2 pt-0.5">
                   {#if book.status === "recommended"}
                     {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr</button>{/if}
@@ -8330,7 +9198,7 @@
               </div>{/if}{/each}
           {#if viewShowDiscoverFooter && !digestVisible}
             <DiscoverLoadMoreFooter
-              observeEnabled={hasMoreDiscoverBooks && !discoverQueryPending && !discoverSessionStarting && !hasUncommittedBookStatusOverrides}
+              observeEnabled={hasMoreDiscoverBooks && !discoverQueryPending && !discoverSessionStarting && !hasUncommittedBookStatusOverrides && !hasPendingMuteAuthor}
               loading={discoverLoading || discoverSessionStarting}
               error={discoverLoadError}
               resetKey={`${discoverViewVisibleBooks.length}:${hasActiveDiscoverFilter ? filteredDiscoverOffset : unfilteredDiscoverOffset}`}
@@ -8442,6 +9310,13 @@
         immediate={readingHistoryImmediate}
         contextKey={activeView === "decisions" ? "decisions-read" : activeView}
         announceOnMount={activeView === "decisions" && decisionFilter === "read" && readingHistoryStatusMessage === "Loading your read books…"}
+      />
+      <StatusRegion
+        message={spotlightPickAnnouncement}
+        immediate={true}
+        contextKey={`shortlist-pick-${spotlightPickAnnouncementSeq}`}
+        announceOnMount={true}
+        paused={activeView !== "saved"}
       />
       <!-- Layer each view in the same grid cell so fade intros/outros overlap instead of leaving a blank frame. -->
       <div class="grid min-h-[20rem] min-w-0">

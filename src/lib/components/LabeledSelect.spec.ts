@@ -112,7 +112,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		expect(body).toContain('<label for="genre-filter" class="block">Genre');
 	});
 
-	it('wires all six filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
+	it('wires all seven filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
 		const pageOnlySource = readFileSync(
 			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
 			'utf8',
@@ -125,7 +125,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		);
 		const pageSource = `${pageOnlySource}\n${historyPanelMarkup}`;
 		const selects = collectLabeledSelects(parse(pageSource, { modern: true }).fragment);
-		expect(selects).toHaveLength(6);
+		expect(selects).toHaveLength(7);
 
 		const wiredBindings = selects.map((select) => {
 			expect(
@@ -164,6 +164,11 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 			{
 				label: 'Genre',
 				boundState: 'bind:value={() => viewGenre, (next) => setGenreForView(view, next)}',
+			},
+			{
+				label: 'Exclude genre',
+				boundState:
+					'bind:value={() => excludeGenreSelectValue(view), (next) => addExcludedGenreForView(view, next)}',
 			},
 			{
 				label: 'Source',
@@ -612,7 +617,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 
 				const initial = Array.from(document.querySelectorAll('article h2')).map((h) => h.textContent?.trim() ?? '');
 				const selects = Array.from(document.querySelectorAll('main select'));
-				const sortSelect = selects[1];
+				const sortSelect = selects[2];
 				sortSelect.value = 'title';
 				sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
 				window.__flush();
@@ -627,8 +632,57 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 		expect(shortlistOrder.initial).toEqual(['Zebra Station', 'Ancillary Justice']);
 		expect(shortlistOrder.sortedByTitle).toEqual(['Ancillary Justice', 'Zebra Station']);
 
-		const shortlistSortAx = await session.getAxSummary(`#${shortlistOrder.selectIds[1]}`);
+		const shortlistExcludeAx = await session.getAxSummary(`#${shortlistOrder.selectIds[1]}`);
+		expect(shortlistExcludeAx.name).toBe('Exclude genre from shortlist');
+
+		const shortlistSortAx = await session.getAxSummary(`#${shortlistOrder.selectIds[2]}`);
 		expect(shortlistSortAx.name).toBe('Sort by for shortlist');
+
+		// 2b. Shortlist genre exclusion: selecting an excluded genre filters cards, shows removable chip, and resolves conflicts with Genre
+		const shortlistExclusion = await session.evaluate<{
+			afterExclude: string[];
+			chipText: string | null;
+			afterConflictSelect: string[];
+			chipsAfterConflict: number;
+		}>(`
+			(() => {
+				const selects = Array.from(document.querySelectorAll('main select'));
+				const genreSelect = selects[0];
+				const excludeSelect = selects[1];
+
+				excludeSelect.value = 'Science Fiction';
+				excludeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+
+				const afterExclude = Array.from(document.querySelectorAll('article h2')).map((h) => h.textContent?.trim() ?? '');
+				const chip = document.querySelector('[data-excluded-genre-chip]');
+				const chipText = chip?.textContent?.trim() ?? null;
+
+				// Selecting Science Fiction in the positive Genre select removes it from exclusions.
+				genreSelect.value = 'Science Fiction';
+				genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+
+				const afterConflictSelect = Array.from(document.querySelectorAll('article h2')).map((h) => h.textContent?.trim() ?? '');
+				const chipsAfterConflict = document.querySelectorAll('[data-excluded-genre-chip]').length;
+
+				// Reset genre back to all genres for subsequent steps.
+				genreSelect.value = '';
+				genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
+				window.__flush();
+
+				return {
+					afterExclude,
+					chipText,
+					afterConflictSelect,
+					chipsAfterConflict,
+				};
+			})()
+		`);
+		expect(shortlistExclusion.afterExclude).toEqual(['Ancillary Justice']);
+		expect(shortlistExclusion.chipText).toContain('Science Fiction');
+		expect(shortlistExclusion.afterConflictSelect).toEqual(['Zebra Station']);
+		expect(shortlistExclusion.chipsAfterConflict).toBe(0);
 
 		// 3. Reading History view: Rating & Sort LabeledSelects filter and re-order read books
 		const historyResult = await session.evaluate<{

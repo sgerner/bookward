@@ -161,14 +161,26 @@
     formatReadContributors,
     matchesReadingHistorySearch,
   } from "#lib/reading-history-metadata.js";
+  import {
+    computeReadingHistoryTasteSummary,
+    matchesAuthorFilter,
+    matchesRatingFilter,
+    matchesYearFilter,
+    STAR_BAND_DEFINITIONS,
+    type ReadingHistoryRatingFilter,
+    type ReadingHistoryStarBandKey,
+    type ReadingHistoryYearFilter,
+  } from "#lib/reading-history-taste-summary.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
     getOrCreateReadingHistoryCacheEntry,
     getSharedDateSession,
     getSharedRatingSession,
-    markCachedReadingHistoryReview,
+    getSharedReviewSession,
     notifyCachedReadingHistoryItems,
+    subscribeCachedReadingHistoryItems,
+    type ReviewSessionState,
   } from "./shared-rating-session.js";
   import type { RemoveReadBookItem } from "./types.js";
 
@@ -253,28 +265,21 @@
   let attemptedReadingHistoryScoreIds = $state<ReadonlySet<number>>(
     initialScoreSnapshot.attemptedIds,
   );
-  let readingHistoryRatingFilter = $state<"all" | "rated" | "unrated">("all");
+  let readingHistoryRatingFilter = $state<ReadingHistoryRatingFilter>("all");
+  let readingHistoryAuthorFilter = $state<string | null>(null);
+  let readingHistoryYearFilter = $state<ReadingHistoryYearFilter>("all");
+  let tasteSummaryOpen = $state(true);
   let readingHistorySourceFilter = $state("all");
   let readingHistorySort = $state<ReadingHistorySort>("recent");
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
   let readDateErrors = $state<Record<number, string>>({});
-  let readReviewDrafts = $state<Record<number, string>>({});
-  let readReviewErrors = $state<Record<number, string>>({});
-  let pendingReadReviewIds = $state<ReadonlySet<number>>(new Set());
 
   function clearReadDateError(id: number) {
     if (!(id in readDateErrors)) return;
     const nextErrors = { ...readDateErrors };
     delete nextErrors[id];
     readDateErrors = nextErrors;
-  }
-
-  function clearReadReviewError(id: number) {
-    if (!(id in readReviewErrors)) return;
-    const nextErrors = { ...readReviewErrors };
-    delete nextErrors[id];
-    readReviewErrors = nextErrors;
   }
 
   const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
@@ -288,6 +293,51 @@
     dateSession.getOverrides(),
   );
   let pendingReadDateIds = $state(dateSession.getPendingIds());
+
+  const reviewSession = untrack(() => getSharedReviewSession(sessionKey));
+  const initialReviewState = reviewSession.getState(activeCacheKey);
+  let readReviewDrafts = $state<Record<number, string>>(
+    initialReviewState.drafts,
+  );
+  let readReviewErrors = $state<Record<number, string>>(
+    initialReviewState.errors,
+  );
+  let pendingReadReviewIds = $state<ReadonlySet<number>>(
+    initialReviewState.pendingIds,
+  );
+  const pendingRemovedCacheIds = new Set<number>();
+
+  function handleCachedItemsUpdate(items: ReadingHistoryItem[]) {
+    if (items === readingHistory) return;
+    if (items.length < readingHistory.length) {
+      const nextIds = new Set(items.map((item) => item.id));
+      for (const prevItem of readingHistory) {
+        if (!nextIds.has(prevItem.id)) {
+          pendingRemovedCacheIds.add(prevItem.id);
+        }
+      }
+    }
+    readingHistory = items;
+  }
+
+  function handleReviewStateUpdate({
+    drafts,
+    errors,
+    pendingIds,
+  }: ReviewSessionState) {
+    readReviewDrafts = drafts;
+    readReviewErrors = errors;
+    pendingReadReviewIds = pendingIds;
+  }
+
+  let unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
+    activeCacheKey,
+    handleCachedItemsUpdate,
+  );
+  let unsubscribeReviewState = reviewSession.subscribeState(
+    activeCacheKey,
+    handleReviewStateUpdate,
+  );
 
   function syncCacheSnapshot() {
     const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
@@ -324,6 +374,15 @@
   });
 
   $effect(() => {
+    reviewSession.setHandlers({
+      getProfileHeaders: () => profileHeaders,
+      getCacheKey: () => activeCacheKey,
+      announceSuccess: announceActionSuccess,
+      announceError: announceActionError,
+    });
+  });
+
+  $effect(() => {
     ratingSession.reconcileHistoryIfChanged(serverHistory);
     dateSession.reconcileHistoryIfChanged(serverHistory);
   });
@@ -345,6 +404,7 @@
     );
   });
   const unsubscribeRemoved = ratingSession.subscribeItemRemoved((deletedId) => {
+    const removedViaCache = pendingRemovedCacheIds.delete(deletedId);
     const beforeLen = readingHistory.length;
     readingHistory = readingHistory.filter((entry) => entry.id !== deletedId);
     if (expandedReadingDetails.includes(deletedId)) {
@@ -358,18 +418,8 @@
       readDateDrafts = nextDrafts;
     }
     clearReadDateError(deletedId);
-    if (deletedId in readReviewDrafts) {
-      const nextReviewDrafts = { ...readReviewDrafts };
-      delete nextReviewDrafts[deletedId];
-      readReviewDrafts = nextReviewDrafts;
-    }
-    clearReadReviewError(deletedId);
-    if (pendingReadReviewIds.has(deletedId)) {
-      const nextPending = new Set(pendingReadReviewIds);
-      nextPending.delete(deletedId);
-      pendingReadReviewIds = nextPending;
-    }
-    if (readingHistory.length !== beforeLen) {
+    reviewSession.evictItem(activeCacheKey, deletedId);
+    if (removedViaCache || readingHistory.length !== beforeLen) {
       immediate = true;
       syncCacheSnapshot();
       invalidateReadingHistoryScores();
@@ -443,18 +493,48 @@
       : "all",
   );
 
+  const tasteSummary = $derived(
+    computeReadingHistoryTasteSummary(synchronizedReadingHistory),
+  );
+
+  const hasActiveTasteFilters = $derived(
+    readingHistoryRatingFilter !== "all" ||
+      readingHistoryAuthorFilter !== null ||
+      readingHistoryYearFilter !== "all",
+  );
+
+  function toggleStarBandFilter(band: ReadingHistoryStarBandKey) {
+    readingHistoryRatingFilter =
+      readingHistoryRatingFilter === band ? "all" : band;
+    immediate = false;
+  }
+
+  function toggleAuthorFilter(authorKey: string) {
+    readingHistoryAuthorFilter =
+      readingHistoryAuthorFilter === authorKey ? null : authorKey;
+    immediate = false;
+  }
+
+  function toggleYearFilter(yearKey: ReadingHistoryYearFilter) {
+    readingHistoryYearFilter =
+      readingHistoryYearFilter === yearKey ? "all" : yearKey;
+    immediate = false;
+  }
+
+  function clearTasteFilters() {
+    readingHistoryRatingFilter = "all";
+    readingHistoryAuthorFilter = null;
+    readingHistoryYearFilter = "all";
+    immediate = false;
+  }
+
   const matchingReadingHistory = $derived.by(() => {
-    const matchesRating = (item: ReadingHistoryItem) => {
-      if (readingHistoryRatingFilter === "rated")
-        return item.rating !== null && item.rating > 0;
-      if (readingHistoryRatingFilter === "unrated")
-        return item.rating === null || item.rating <= 0;
-      return true;
-    };
     return synchronizedReadingHistory.filter(
       (item) =>
         matchesReadingHistorySearch(item, decisionsSearch) &&
-        matchesRating(item) &&
+        matchesRatingFilter(item, readingHistoryRatingFilter) &&
+        matchesAuthorFilter(item, readingHistoryAuthorFilter) &&
+        matchesYearFilter(item, readingHistoryYearFilter) &&
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter),
     );
@@ -534,6 +614,8 @@
     readingHistoryGeneration += 1;
     syncCacheSnapshot();
     detachScoreHost();
+    unsubscribeCachedItems();
+    unsubscribeReviewState();
     unsubscribeState();
     unsubscribeItem();
     unsubscribeSource();
@@ -552,7 +634,7 @@
       matchedCount: filteredReadingHistory.length,
       hasActiveFilter: Boolean(
         decisionsSearch.trim() ||
-          readingHistoryRatingFilter !== "all" ||
+          hasActiveTasteFilters ||
           activeReadingHistorySourceFilter !== "all",
       ),
     }),
@@ -800,10 +882,11 @@
       requestCacheKey !== activeCacheKey;
 
     if (normalized.length > MAX_READ_REVIEW_LENGTH) {
-      readReviewErrors = {
-        ...readReviewErrors,
-        [item.id]: REVIEW_LENGTH_VALIDATION_MESSAGE,
-      };
+      reviewSession.setError(
+        requestCacheKey,
+        item.id,
+        REVIEW_LENGTH_VALIDATION_MESSAGE,
+      );
       ensureReadHistoryItemVisible(item.id);
       await tick();
       if (isStale()) return;
@@ -816,12 +899,8 @@
       return;
     }
     if (explicitReview !== undefined && normalized === "" && savedReview === "") {
-      if (item.id in readReviewDrafts) {
-        const nextDrafts = { ...readReviewDrafts };
-        delete nextDrafts[item.id];
-        readReviewDrafts = nextDrafts;
-      }
-      clearReadReviewError(item.id);
+      reviewSession.clearDraft(requestCacheKey, item.id);
+      reviewSession.clearError(requestCacheKey, item.id);
       if (focusTargetKind) {
         ensureReadHistoryItemVisible(item.id);
         await tick();
@@ -840,12 +919,8 @@
       normalized === savedReview &&
       !readReviewErrors[item.id]
     ) {
-      if (item.id in readReviewDrafts) {
-        const nextDrafts = { ...readReviewDrafts };
-        delete nextDrafts[item.id];
-        readReviewDrafts = nextDrafts;
-      }
-      clearReadReviewError(item.id);
+      reviewSession.clearDraft(requestCacheKey, item.id);
+      reviewSession.clearError(requestCacheKey, item.id);
       if (focusTargetKind) {
         ensureReadHistoryItemVisible(item.id);
         await tick();
@@ -859,89 +934,26 @@
       }
       return;
     }
-    clearReadReviewError(item.id);
-    const nextPending = new Set(pendingReadReviewIds);
-    nextPending.add(item.id);
-    pendingReadReviewIds = nextPending;
     try {
-      const response = await fetch(`/api/reading-history/${item.id}`, {
-        method: "PUT",
-        headers: {
-          "content-type": "application/json",
-          ...profileHeaders,
-        },
-        body: JSON.stringify({ review: normalized }),
+      await reviewSession.saveReview({
+        cacheKey: requestCacheKey,
+        id: item.id,
+        title: item.title,
+        review: normalized,
+        ...(explicitReview !== undefined ? { draft: explicitReview } : {}),
+        profileHeaders,
       });
-      const payload = (await response.json().catch(() => ({}))) as {
-        item?: { review?: string; source?: string };
-        message?: string;
-        detail?: string;
-      };
-      if (!response.ok) {
-        throw new Error(
-          payloadErrorMessage(payload, "Personal review could not be saved."),
-        );
-      }
-      const committedReview =
-        typeof payload.item?.review === "string"
-          ? payload.item.review
-          : normalized;
-      const committedSource =
-        typeof payload.item?.source === "string" && payload.item.source
-          ? payload.item.source
-          : undefined;
-      markCachedReadingHistoryReview(requestCacheKey, item.id, {
-        review: committedReview,
-        ...(committedSource ? { source: committedSource } : {}),
-      });
-      if (isStale()) return;
-      readingHistory = readingHistory.map((entry) =>
-        entry.id === item.id
-          ? {
-              ...entry,
-              review: committedReview,
-              ...(committedSource ? { source: committedSource } : {}),
-            }
-          : entry,
-      );
-      if (item.id in readReviewDrafts) {
-        const nextDrafts = { ...readReviewDrafts };
-        delete nextDrafts[item.id];
-        readReviewDrafts = nextDrafts;
-      }
-      syncCacheSnapshot();
-      announceActionSuccess(
-        committedReview
-          ? `Saved personal review for ${item.title}.`
-          : `Cleared personal review for ${item.title}.`,
-      );
-    } catch (error) {
-      if (isStale()) return;
-      const errorMessage = clientFetchErrorMessage(
-        error,
-        "Personal review could not be saved.",
-      );
-      readReviewErrors = {
-        ...readReviewErrors,
-        [item.id]: errorMessage,
-      };
-      announceActionError(errorMessage);
     } finally {
-      if (!isStale()) {
-        const remainingPending = new Set(pendingReadReviewIds);
-        remainingPending.delete(item.id);
-        pendingReadReviewIds = remainingPending;
-        if (focusTargetKind) {
-          ensureReadHistoryItemVisible(item.id);
-          await tick();
-          if (!isStale()) {
-            reconcileReadHistoryReviewFocus({
-              doc,
-              itemId: item.id,
-              targetKind: focusTargetKind,
-              fallback: focusFallbacks,
-            });
-          }
+      if (!isStale() && focusTargetKind) {
+        ensureReadHistoryItemVisible(item.id);
+        await tick();
+        if (!isStale()) {
+          reconcileReadHistoryReviewFocus({
+            doc,
+            itemId: item.id,
+            targetKind: focusTargetKind,
+            fallback: focusFallbacks,
+          });
         }
       }
     }
@@ -952,6 +964,9 @@
     const currentRefreshVersion = scoreRefreshVersion;
     if (nextCacheKey !== activeCacheKey) {
       detachScoreHost();
+      unsubscribeCachedItems();
+      unsubscribeReviewState();
+      pendingRemovedCacheIds.clear();
       activeScoreBundle.controller.reset();
       activeCacheKey = nextCacheKey;
       readingHistoryGeneration += 1;
@@ -960,12 +975,20 @@
       readingHistory = entry.items;
       readDateDrafts = {};
       readDateErrors = {};
-      readReviewDrafts = {};
-      readReviewErrors = {};
-      pendingReadReviewIds = new Set();
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
       readingHistoryError = entry.error;
+      readingHistoryRatingFilter = "all";
+      readingHistoryAuthorFilter = null;
+      readingHistoryYearFilter = "all";
       expandedReadingDetails = [];
+      unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
+        nextCacheKey,
+        handleCachedItemsUpdate,
+      );
+      unsubscribeReviewState = reviewSession.subscribeState(
+        nextCacheKey,
+        handleReviewStateUpdate,
+      );
       detachScoreHost = activeScoreBundle.attach(mountedScoreHost);
     }
 
@@ -1011,6 +1034,183 @@
   class="min-w-0"
 >
   {#if readingHistoryState === "ready"}
+    {#if synchronizedReadingHistory.length > 0}
+      <section
+        aria-labelledby="reading-history-taste-heading"
+        class="card mb-5 min-w-0 preset-tonal-surface p-4 sm:p-5"
+        data-taste-summary
+      >
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+            <p
+              id="reading-history-taste-heading"
+              class="text-base font-semibold text-surface-950-50"
+            >
+              Your reading taste
+            </p>
+            <p
+              class="text-reflow text-xs text-surface-700-300 tabular-nums"
+              data-taste-summary-stats
+            >
+              {tasteSummary.totalBooks} {tasteSummary.totalBooks === 1 ? "book" : "books"} read · {tasteSummary.ratedCount} rated{#if tasteSummary.meanRating !== null} · {tasteSummary.meanRating.toFixed(1)} avg{/if}{#if tasteSummary.positiveShare !== null} · {Math.round(tasteSummary.positiveShare * 100)}% positive{/if}
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            {#if !tasteSummaryOpen && hasActiveTasteFilters}
+              <button
+                type="button"
+                data-clear-taste-filters
+                class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
+                onclick={clearTasteFilters}
+              >
+                Clear taste filters
+              </button>
+            {/if}
+            <button
+              type="button"
+              id="reading-history-taste-toggle"
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+              aria-expanded={tasteSummaryOpen}
+              aria-controls="reading-history-taste-summary-body"
+              onclick={() => (tasteSummaryOpen = !tasteSummaryOpen)}
+            >
+              <span>{tasteSummaryOpen ? "Hide summary" : "Show summary"}</span>
+              <ChevronDown
+                size={15}
+                aria-hidden="true"
+                class={tasteSummaryOpen
+                  ? "rotate-180 transition-transform"
+                  : "transition-transform"}
+              />
+            </button>
+          </div>
+        </div>
+        {#if tasteSummaryOpen}
+          <div
+            id="reading-history-taste-summary-body"
+            class="mt-4 grid grid-cols-1 gap-5 border-t border-surface-300-700/40 pt-4 md:grid-cols-3"
+          >
+            <div class="min-w-0" role="group" aria-labelledby="taste-rating-distribution-label">
+              <div class="mb-2 flex min-h-10 flex-wrap items-center justify-between gap-2">
+                <p id="taste-rating-distribution-label" class="text-sm font-semibold text-surface-950-50">
+                  Rating distribution
+                </p>
+                {#if hasActiveTasteFilters}
+                  <button
+                    type="button"
+                    data-clear-taste-filters
+                    class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
+                    onclick={clearTasteFilters}
+                  >
+                    Clear taste filters
+                  </button>
+                {/if}
+              </div>
+              <div class="space-y-1">
+                {#each tasteSummary.ratingBands as band (band.key)}
+                  {@const active = readingHistoryRatingFilter === band.key}
+                  <button
+                    type="button"
+                    aria-pressed={active}
+                    data-taste-rating-band={band.key}
+                    class={`flex min-h-10 w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                    onclick={() => toggleStarBandFilter(band.key)}
+                  >
+                    <span class="w-28 shrink-0 tabular-nums">{band.label}</span>
+                    <span
+                      class="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-300-700/50"
+                      aria-hidden="true"
+                    >
+                      <span
+                        class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-primary-500/60"}`}
+                        style={`width: ${band.percentage.toFixed(1)}%`}
+                      ></span>
+                    </span>
+                    <span class="w-8 shrink-0 text-right tabular-nums">{band.count}</span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+            <div class="min-w-0" role="group" aria-labelledby="taste-top-authors-label">
+              <p id="taste-top-authors-label" class="mb-2 flex min-h-10 items-center text-sm font-semibold text-surface-950-50">
+                Top authors
+              </p>
+              {#if tasteSummary.topAuthors.length > 0}
+                <div class="space-y-1">
+                  {#each tasteSummary.topAuthors as author (author.key)}
+                    {@const active = readingHistoryAuthorFilter === author.key}
+                    <button
+                      type="button"
+                      aria-pressed={active}
+                      data-taste-author={author.key}
+                      class={`flex min-h-10 w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                      onclick={() => toggleAuthorFilter(author.key)}
+                    >
+                      <span class="min-w-0 text-reflow tabular-nums">
+                        {author.name} · {author.bookCount} {author.bookCount === 1 ? "book" : "books"}{#if author.meanRating !== null} · {author.meanRating.toFixed(1)}★{:else} · Unrated{/if}
+                      </span>
+                    </button>
+                  {/each}
+                </div>
+              {:else}
+                <p class="text-xs text-surface-700-300">No author data yet.</p>
+              {/if}
+            </div>
+            <div class="min-w-0" role="group" aria-labelledby="taste-books-by-year-label">
+              <p id="taste-books-by-year-label" class="mb-2 flex min-h-10 items-center text-sm font-semibold text-surface-950-50">
+                Books by year
+              </p>
+              <div class="space-y-1">
+                {#each tasteSummary.years as entry (entry.year)}
+                  {@const active = readingHistoryYearFilter === entry.year}
+                  <button
+                    type="button"
+                    aria-pressed={active}
+                    data-taste-year={entry.year}
+                    class={`flex min-h-10 w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                    onclick={() => toggleYearFilter(entry.year)}
+                  >
+                    <span class="w-16 shrink-0 tabular-nums">{entry.year}</span>
+                    <span
+                      class="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-300-700/50"
+                      aria-hidden="true"
+                    >
+                      <span
+                        class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-primary-500/75"}`}
+                        style={`width: ${entry.percentage.toFixed(1)}%`}
+                      ></span>
+                    </span>
+                    <span class="w-8 shrink-0 text-right tabular-nums">{entry.count}</span>
+                  </button>
+                {/each}
+                {#if tasteSummary.undatedCount > 0}
+                  {@const active = readingHistoryYearFilter === "undated"}
+                  <button
+                    type="button"
+                    aria-pressed={active}
+                    data-taste-year="undated"
+                    class={`flex min-h-10 w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                    onclick={() => toggleYearFilter("undated")}
+                  >
+                    <span class="w-16 shrink-0 tabular-nums">Undated</span>
+                    <span
+                      class="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-300-700/50"
+                      aria-hidden="true"
+                    >
+                      <span
+                        class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-primary-500/60"}`}
+                        style={`width: ${tasteSummary.undatedPercentage.toFixed(1)}%`}
+                      ></span>
+                    </span>
+                    <span class="w-8 shrink-0 text-right tabular-nums">{tasteSummary.undatedCount}</span>
+                  </button>
+                {/if}
+              </div>
+            </div>
+          </div>
+        {/if}
+      </section>
+    {/if}
     <div class="mb-5 grid gap-3 sm:grid-cols-3" role="group" aria-label="Filter and sort read books">
       <LabeledSelect
         id="reading-history-rating-filter"
@@ -1023,7 +1223,9 @@
       >
         <option value="all">Any rating</option>
         <option value="rated">Rated</option>
-        <option value="unrated">Unrated</option>
+        {#each STAR_BAND_DEFINITIONS as band (band.key)}
+          <option value={band.key}>{band.label}</option>
+        {/each}
       </LabeledSelect>
       <LabeledSelect
         id="reading-history-source-filter"
@@ -1308,11 +1510,12 @@
                       aria-busy={reviewPending}
                       oninput={(event) => {
                         if (reviewPending) return;
-                        readReviewDrafts = {
-                          ...readReviewDrafts,
-                          [item.id]: (event.currentTarget as HTMLTextAreaElement).value,
-                        };
-                        clearReadReviewError(item.id);
+                        reviewSession.setDraft(
+                          activeCacheKey,
+                          item.id,
+                          (event.currentTarget as HTMLTextAreaElement).value,
+                        );
+                        reviewSession.clearError(activeCacheKey, item.id);
                       }}
                       class="textarea w-full resize-y rounded-lg px-2.5 py-2 text-xs leading-5 preset-tonal-surface"
                     ></textarea>
@@ -1378,8 +1581,17 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || readingHistoryRatingFilter !== "all" || activeReadingHistorySourceFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || readingHistoryRatingFilter !== "all" || activeReadingHistorySourceFilter !== "all" ? "Change the search, rating, or source filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || activeReadingHistorySourceFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || activeReadingHistorySourceFilter !== "all" ? "Change the search, taste, rating, or source filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        {#if hasActiveTasteFilters}
+          <button
+            type="button"
+            class="btn btn-sm btn-reflow mt-3 min-h-10 preset-tonal-secondary"
+            onclick={clearTasteFilters}
+          >
+            Clear taste filters
+          </button>
+        {/if}
       </div>
     </div>
   {/if}

@@ -14,11 +14,13 @@ export type Recommendation = {
   metadata_confidence?: number | null;
   explanation: string[];
   status: string;
+  saved_at?: string | null;
   source_id?: number | null;
   source_name: string | null;
   source_enabled?: boolean;
   source_filter_eligible?: boolean;
   quality_status?: string | null;
+  note?: string;
 };
 
 export type PageBook = {
@@ -43,6 +45,8 @@ export type PageBook = {
   explanation: string[];
   reason: string;
   status: string;
+  note: string;
+  saved_at?: string | null;
 };
 
 const SERIES_TAG_PREFIX = /^series\s*:\s*/i;
@@ -387,6 +391,12 @@ export function toPageBook(book: Recommendation): PageBook {
     explanation: [...book.explanation],
     reason: book.explanation.join(" · "),
     status: book.status,
+    note: typeof book.note === "string" ? book.note : "",
+    ...(typeof book.saved_at === "string"
+      ? { saved_at: book.saved_at.trim() || null }
+      : book.saved_at === null
+        ? { saved_at: null }
+        : {}),
   };
 }
 

@@ -45,6 +45,12 @@ PROFILE_RETRY_SECONDS = 60
 QUALITY_RECOVERY_COOLDOWN_SECONDS = 60
 QUALITY_RETRY_QUARANTINED_BEFORE_KEY = "candidate_quality_retry_quarantined_before"
 QUALITY_RECOVERY_MANUAL_KEY = "candidate_quality_recovery_manual"
+_ASSOCIATION_JOB_PROVIDERS: dict[str, str] = {
+    "association:openlibrary": "openlibrary_lists",
+    "association:librarything": "librarything_multirecommendations",
+    "association:google_books": "google_books_associated",
+}
+_INTERRUPTED_ASSOCIATION_RUN_ERROR = "Interrupted before completion"
 _ACTIVE_JOB_CONTEXT: ContextVar[tuple[str, str, Any] | None] = ContextVar(
     "afterword_active_job", default=None
 )
@@ -361,6 +367,53 @@ def _coalesced_skip_payload_if_queued(con, *, job_id: str, kind: str) -> str | N
     return None
 
 
+def _reconcile_interrupted_association_runs(
+    con,
+    kind: str,
+    *,
+    error_message: str = _INTERRUPTED_ASSOCIATION_RUN_ERROR,
+    stale_before: str | None = None,
+) -> int:
+    """Mark orphaned ``running`` association_runs rows failed when no job of ``kind`` is running."""
+
+    resolved_kind = str(kind or "")
+    provider = _ASSOCIATION_JOB_PROVIDERS.get(resolved_kind)
+    if not provider:
+        return 0
+    resolved_error = (
+        str(error_message or "").strip() or _INTERRUPTED_ASSOCIATION_RUN_ERROR
+    )[:1000]
+    if stale_before is None:
+        return int(
+            con.execute(
+                "UPDATE association_runs "
+                "SET status='failed',"
+                "error=COALESCE(NULLIF(error, ''), ?),"
+                "finished_at=COALESCE(finished_at, CURRENT_TIMESTAMP) "
+                "WHERE provider=? AND status='running' "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM jobs WHERE kind=? AND status='running'"
+                ")",
+                (resolved_error, provider, resolved_kind),
+            ).rowcount
+        )
+    return int(
+        con.execute(
+            "UPDATE association_runs "
+            "SET status='failed',"
+            "error=COALESCE(NULLIF(error, ''), ?),"
+            "finished_at=COALESCE(finished_at, CURRENT_TIMESTAMP) "
+            "WHERE provider=? AND status='running' "
+            "AND (started_at IS NULL OR julianday(started_at) IS NULL "
+            "OR julianday(started_at) < julianday(?)) "
+            "AND NOT EXISTS ("
+            "SELECT 1 FROM jobs WHERE kind=? AND status='running'"
+            ")",
+            (resolved_error, provider, stale_before, resolved_kind),
+        ).rowcount
+    )
+
+
 def _reap_abandoned_jobs() -> int:
     """Recover expired leases, failing jobs after bounded attempts."""
 
@@ -377,13 +430,34 @@ def _reap_abandoned_jobs() -> int:
         (stale_before,),
     )
     abandoned = [item for item in running if item["expired"]]
-    if not abandoned:
+    active_running_kinds = {
+        str(item["kind"] or "") for item in running if not item["expired"]
+    }
+    stale_association_providers = {
+        str(item["provider"] or "")
+        for item in rows(
+            "SELECT DISTINCT provider FROM association_runs "
+            "WHERE status='running' "
+            "AND (started_at IS NULL OR julianday(started_at) IS NULL "
+            "OR julianday(started_at) < julianday(?))",
+            (stale_before,),
+        )
+    }
+    stale_association_kinds = [
+        kind
+        for kind, provider in _ASSOCIATION_JOB_PROVIDERS.items()
+        if provider in stale_association_providers and kind not in active_running_kinds
+    ]
+    if not abandoned and not stale_association_kinds:
         return 0
 
     recovered = 0
     with transaction() as con:
         for item in abandoned:
+            item_kind = str(item["kind"] or "")
+            reconcile_error = _INTERRUPTED_ASSOCIATION_RUN_ERROR
             if int(item["attempts"] or 0) >= JOB_MAX_ATTEMPTS:
+                reconcile_error = "Job lease expired after maximum attempts"
                 updated = con.execute(
                     "UPDATE jobs SET status='failed',error=?,finished_at=?,"
                     "heartbeat_at=NULL,lease_token=NULL "
@@ -392,20 +466,20 @@ def _reap_abandoned_jobs() -> int:
                     "OR julianday(COALESCE(heartbeat_at,started_at)) IS NULL "
                     "OR julianday(COALESCE(heartbeat_at,started_at)) < julianday(?))",
                     (
-                        "Job lease expired after maximum attempts",
+                        reconcile_error,
                         now(),
                         item["id"],
                         item["lease_token"],
                         stale_before,
                     ),
                 ).rowcount
-                if updated and str(item["kind"] or "") == "candidate_quality_recovery":
+                if updated and item_kind == "candidate_quality_recovery":
                     upsert_settings({QUALITY_RECOVERY_MANUAL_KEY: ""}, connection=con)
             else:
                 skip_payload = _coalesced_skip_payload_if_queued(
                     con,
                     job_id=str(item["id"]),
-                    kind=str(item["kind"] or ""),
+                    kind=item_kind,
                 )
                 if skip_payload is not None:
                     updated = con.execute(
@@ -433,7 +507,19 @@ def _reap_abandoned_jobs() -> int:
                         "OR julianday(COALESCE(heartbeat_at,started_at)) < julianday(?))",
                         (item["id"], item["lease_token"], stale_before),
                     ).rowcount
+            if updated:
+                _reconcile_interrupted_association_runs(
+                    con,
+                    item_kind,
+                    error_message=reconcile_error,
+                )
             recovered += updated
+        for kind in stale_association_kinds:
+            _reconcile_interrupted_association_runs(
+                con,
+                kind,
+                stale_before=stale_before,
+            )
     return recovered
 
 
@@ -673,8 +759,15 @@ def _fail_claimed_job(
             "WHERE id=? AND status='running' AND lease_token=?",
             (error_message, now(), job_id, lease_token),
         ).rowcount
-        if updated and str(owned["kind"] or "") == "candidate_quality_recovery":
-            upsert_settings({QUALITY_RECOVERY_MANUAL_KEY: ""}, connection=con)
+        if updated:
+            owned_kind = str(owned["kind"] or "")
+            if owned_kind == "candidate_quality_recovery":
+                upsert_settings({QUALITY_RECOVERY_MANUAL_KEY: ""}, connection=con)
+            _reconcile_interrupted_association_runs(
+                con,
+                owned_kind,
+                error_message=error_message,
+            )
     return bool(updated)
 
 
@@ -717,6 +810,11 @@ def _requeue_aborted_job(
                     "WHERE id=? AND status='running' AND lease_token=?",
                     (job_id, lease_token),
                 ).rowcount
+            if updated:
+                _reconcile_interrupted_association_runs(
+                    con,
+                    str(owned["kind"] or ""),
+                )
         return bool(updated)
 
 
@@ -740,25 +838,28 @@ def _expire_aborted_job(
             ).fetchone()
             if not current_row:
                 return False
+            current_kind = str(current_row["kind"] or "")
+            reconcile_error = _INTERRUPTED_ASSOCIATION_RUN_ERROR
             if int(current_row["attempts"] or 0) >= JOB_MAX_ATTEMPTS:
+                reconcile_error = "Job lease expired after maximum attempts"
                 updated = con.execute(
                     "UPDATE jobs SET status='failed',error=?,finished_at=?,"
                     "heartbeat_at=NULL,lease_token=NULL "
                     "WHERE id=? AND status='running' AND lease_token=?",
                     (
-                        "Job lease expired after maximum attempts",
+                        reconcile_error,
                         now(),
                         job_id,
                         lease_token,
                     ),
                 ).rowcount
-                if updated and str(current_row["kind"] or "") == "candidate_quality_recovery":
+                if updated and current_kind == "candidate_quality_recovery":
                     upsert_settings({QUALITY_RECOVERY_MANUAL_KEY: ""}, connection=con)
             else:
                 skip_payload = _coalesced_skip_payload_if_queued(
                     con,
                     job_id=job_id,
-                    kind=str(current_row["kind"] or ""),
+                    kind=current_kind,
                 )
                 if skip_payload is not None:
                     updated = con.execute(
@@ -774,6 +875,12 @@ def _expire_aborted_job(
                         "WHERE id=? AND status='running' AND lease_token=?",
                         (job_id, lease_token),
                     ).rowcount
+            if updated:
+                _reconcile_interrupted_association_runs(
+                    con,
+                    current_kind,
+                    error_message=reconcile_error,
+                )
         return bool(updated)
 
 

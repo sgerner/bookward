@@ -1011,7 +1011,7 @@ def _iter_classified_contributors(raw_value: object) -> list[tuple[str, str, boo
             key1 = _author_match_key(clean1)
             if _looks_like_inverted_author_pair(key0, saw_role0, key1):
                 combined_label = f"{clean0}, {clean1}"
-                combined_key = _author_match_key(combined_label)
+                combined_key = _author_match_key(f"{clean1} {clean0}")
                 if combined_key and combined_key not in _NON_AUTHOR_KEYS:
                     results.append((combined_key, combined_label, sec1))
                 continue
@@ -1293,22 +1293,22 @@ def _folded_author_identity_keys_uncached(*values: object) -> set[str]:
             secondary_fallback_keys.update(fallback_keys)
             continue
         normalized_entries = [
-            (key, has_role)
+            (segment, key, has_role)
             for segment, has_role in zip(cleaned_segments, cleaned_has_role)
             if (key := _folded_author_match_key(segment)) and key not in _NON_AUTHOR_KEYS
         ]
         if not normalized_entries:
             continue
         if len(normalized_entries) == 1:
-            keys.add(normalized_entries[0][0])
+            keys.add(normalized_entries[0][1])
             continue
-        normalized_segments = [key for key, _ in normalized_entries]
+        normalized_segments = [key for _, key, _ in normalized_entries]
         is_inverted_author = (
             not has_explicit_coauthor_sep
             and len(normalized_segments) == 2
             and _looks_like_inverted_author_pair(
                 normalized_segments[0],
-                normalized_entries[0][1],
+                normalized_entries[0][2],
                 normalized_segments[1],
             )
         )
@@ -1320,7 +1320,11 @@ def _folded_author_identity_keys_uncached(*values: object) -> set[str]:
             if substantive:
                 keys.update(substantive)
                 continue
-        fallback = _folded_author_match_key(" ".join(cleaned_segments))
+        fallback = _folded_author_match_key(
+            f"{normalized_entries[1][0]} {normalized_entries[0][0]}"
+            if is_inverted_author
+            else " ".join(cleaned_segments)
+        )
         if fallback and fallback not in _NON_AUTHOR_KEYS:
             keys.add(fallback)
     if not keys:

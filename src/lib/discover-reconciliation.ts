@@ -1,4 +1,5 @@
 import { clientFetchErrorMessage } from "./client-errors.js";
+import { isAuthorMuted } from "./muted-authors.js";
 import {
   appendPagedBooks,
   applyBookStatusDeltas,
@@ -14,9 +15,134 @@ import {
 export type ReconcilableBook = {
   id: number;
   status: string;
+  author?: string | null;
   score?: number;
   recommendation_run_id?: string;
 };
+
+export type ReconcileDiscoverMutedAuthorsParams<T extends ReconcilableBook> = {
+  workspaceDiscoverBooks: readonly T[];
+  additionalDiscoverBooks: readonly T[];
+  filteredDiscoverBooks: readonly T[];
+  workspaceDigestBooks?: readonly T[];
+  unfilteredDiscoverOffset: number;
+  filteredDiscoverOffset: number;
+  filteredDiscoverLoadedKey: string;
+  mutedKeys: ReadonlySet<string>;
+};
+
+export type ReconcileDiscoverMutedAuthorsResult<T extends ReconcilableBook> = {
+  workspaceDiscoverBooks: T[];
+  additionalDiscoverBooks: T[];
+  filteredDiscoverBooks: T[];
+  workspaceDigestBooks: T[] | undefined;
+  removedDigestCount: number;
+  unfilteredDiscoverOffset: number;
+  filteredDiscoverOffset: number;
+  removedUnfilteredCount: number;
+  removedFilteredCount: number;
+  didPrune: boolean;
+};
+
+export function reconcileDiscoverMutedAuthors<T extends ReconcilableBook>(
+  params: ReconcileDiscoverMutedAuthorsParams<T>,
+): ReconcileDiscoverMutedAuthorsResult<T> {
+  const {
+    workspaceDiscoverBooks,
+    additionalDiscoverBooks,
+    filteredDiscoverBooks,
+    workspaceDigestBooks,
+    unfilteredDiscoverOffset,
+    filteredDiscoverOffset,
+    filteredDiscoverLoadedKey,
+    mutedKeys,
+  } = params;
+  if (mutedKeys.size === 0) {
+    return {
+      workspaceDiscoverBooks: [...workspaceDiscoverBooks],
+      additionalDiscoverBooks: [...additionalDiscoverBooks],
+      filteredDiscoverBooks: [...filteredDiscoverBooks],
+      workspaceDigestBooks:
+        workspaceDigestBooks !== undefined ? [...workspaceDigestBooks] : undefined,
+      unfilteredDiscoverOffset,
+      filteredDiscoverOffset,
+      removedUnfilteredCount: 0,
+      removedFilteredCount: 0,
+      removedDigestCount: 0,
+      didPrune: false,
+    };
+  }
+  const shouldPrune = (book: T) =>
+    book.status === "recommended" && isAuthorMuted(book.author, mutedKeys);
+
+  const removedUnfilteredIds = new Set<number>();
+  const nextWorkspaceDiscoverBooks: T[] = [];
+  for (const book of workspaceDiscoverBooks) {
+    if (shouldPrune(book)) {
+      removedUnfilteredIds.add(book.id);
+    } else {
+      nextWorkspaceDiscoverBooks.push(book);
+    }
+  }
+  const nextAdditionalDiscoverBooks: T[] = [];
+  for (const book of additionalDiscoverBooks) {
+    if (shouldPrune(book)) {
+      removedUnfilteredIds.add(book.id);
+    } else {
+      nextAdditionalDiscoverBooks.push(book);
+    }
+  }
+
+  const removedFilteredIds = new Set<number>();
+  const nextFilteredDiscoverBooks: T[] = [];
+  for (const book of filteredDiscoverBooks) {
+    if (shouldPrune(book)) {
+      removedFilteredIds.add(book.id);
+    } else {
+      nextFilteredDiscoverBooks.push(book);
+    }
+  }
+
+  const removedDigestIds = new Set<number>();
+  const nextWorkspaceDigestBooks: T[] | undefined =
+    workspaceDigestBooks !== undefined
+      ? workspaceDigestBooks.filter((book) => {
+          if (shouldPrune(book)) {
+            removedDigestIds.add(book.id);
+            return false;
+          }
+          return true;
+        })
+      : undefined;
+
+  const removedUnfilteredCount = removedUnfilteredIds.size;
+  const removedFilteredCount = removedFilteredIds.size;
+  const nextUnfilteredDiscoverOffset = Math.max(
+    0,
+    unfilteredDiscoverOffset - removedUnfilteredCount,
+  );
+  const nextFilteredDiscoverOffset =
+    filteredDiscoverLoadedKey !== ""
+      ? Math.max(0, filteredDiscoverOffset - removedFilteredCount)
+      : filteredDiscoverOffset;
+
+  const removedDigestCount = removedDigestIds.size;
+  return {
+    workspaceDiscoverBooks: nextWorkspaceDiscoverBooks,
+    additionalDiscoverBooks: nextAdditionalDiscoverBooks,
+    filteredDiscoverBooks: nextFilteredDiscoverBooks,
+    workspaceDigestBooks: nextWorkspaceDigestBooks,
+    unfilteredDiscoverOffset: nextUnfilteredDiscoverOffset,
+    filteredDiscoverOffset: nextFilteredDiscoverOffset,
+    removedUnfilteredCount,
+    removedFilteredCount,
+    removedDigestCount,
+    didPrune:
+      removedUnfilteredCount > 0 ||
+      removedFilteredCount > 0 ||
+      removedDigestCount > 0,
+  };
+}
 
 export type DiscoverRunRetryMode =
   | "none"
@@ -434,6 +560,7 @@ export type DiscoverSessionContext = {
   activeFilterKey: string;
   search: string;
   genre: string;
+  excludeGenres?: readonly string[];
   sourceId?: number | null;
   similarToRead?: number | null;
   similarToCandidate?: number | null;
@@ -537,6 +664,7 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedSourceId?: number | null,
     selectedSimilarToRead?: number | null,
     selectedSimilarToCandidate?: number | null,
+    selectedExcludeGenres?: readonly string[],
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1138,6 +1266,7 @@ export function createDiscoverSessionController<
     selectedSourceId: number | null = null,
     selectedSimilarToRead: number | null = null,
     selectedSimilarToCandidate: number | null = null,
+    selectedExcludeGenres: readonly string[] = [],
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1184,6 +1313,9 @@ export function createDiscoverSessionController<
           ...(seedRunId ? { seedRunId } : {}),
           search: searchQuery,
           genre: selectedGenre,
+          ...(selectedExcludeGenres.length > 0
+            ? { excludeGenres: selectedExcludeGenres }
+            : {}),
           ...(normalizedSourceId !== null ? { sourceId: normalizedSourceId } : {}),
           ...(normalizedSimilarToRead !== null
             ? { similarToRead: normalizedSimilarToRead }
@@ -1343,6 +1475,7 @@ export function createDiscoverSessionController<
       ctx.sourceId ?? null,
       ctx.similarToRead ?? null,
       ctx.similarToCandidate ?? null,
+      ctx.excludeGenres ?? [],
     );
   }
 
@@ -1432,6 +1565,9 @@ export function createDiscoverSessionController<
           ? {
               search: ctx.search.trim(),
               genre: ctx.genre.trim(),
+              ...((ctx.excludeGenres?.length ?? 0) > 0
+                ? { excludeGenres: ctx.excludeGenres }
+                : {}),
               ...(normalizedSourceId !== null
                 ? { sourceId: normalizedSourceId }
                 : {}),

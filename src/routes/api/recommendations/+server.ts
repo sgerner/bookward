@@ -13,6 +13,9 @@ const positiveIdSchema = z
   .transform((value) => Number(value))
   .pipe(z.number().int().positive().safe());
 
+const MAX_EXCLUDE_GENRES = 20;
+const MAX_EXCLUDE_GENRE_LENGTH = 100;
+
 const querySchema = z
   .object({
     status: z
@@ -35,6 +38,22 @@ const querySchema = z
       .optional(),
     search: z.string().trim().max(200).optional(),
     genre: z.string().trim().max(100).optional(),
+    exclude_genre: z
+      .array(z.string().trim().max(MAX_EXCLUDE_GENRE_LENGTH))
+      .max(MAX_EXCLUDE_GENRES)
+      .transform((values) => {
+        const seen = new Set<string>();
+        const cleaned: string[] = [];
+        for (const value of values) {
+          if (!value) continue;
+          const key = value.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          cleaned.push(value);
+        }
+        return cleaned;
+      })
+      .default([]),
     source_id: positiveIdSchema.optional(),
     similar_to_read: positiveIdSchema.optional(),
     similar_to_candidate: positiveIdSchema.optional(),
@@ -53,7 +72,10 @@ const querySchema = z
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : "Recommendations could not be loaded.";
 
 export const GET: RequestHandler = async ({ url }) => {
-  const parsed = querySchema.safeParse(Object.fromEntries(url.searchParams));
+  const parsed = querySchema.safeParse({
+    ...Object.fromEntries(url.searchParams),
+    exclude_genre: url.searchParams.getAll("exclude_genre"),
+  });
   if (!parsed.success) return Response.json({ message: "Choose a valid recommendation page." }, { status: 400 });
 
   const params = new URLSearchParams({
@@ -64,6 +86,9 @@ export const GET: RequestHandler = async ({ url }) => {
   });
   if (parsed.data.search) params.set("search", parsed.data.search);
   if (parsed.data.genre) params.set("genre", parsed.data.genre);
+  for (const excluded of parsed.data.exclude_genre) {
+    params.append("exclude_genre", excluded);
+  }
   if (parsed.data.source_id !== undefined) {
     params.set("source_id", String(parsed.data.source_id));
   }

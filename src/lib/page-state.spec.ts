@@ -45,6 +45,11 @@ import {
   normalizeCatalogQuality,
   shouldPollCatalogAudit,
 } from "./catalog-quality";
+import {
+  createDiscoverSessionController,
+  reconcileDiscoverMutedAuthors,
+} from "./discover-reconciliation";
+import { buildMutedAuthorKeySet } from "./muted-authors";
 
 type TestBook = {
   id: number;
@@ -4102,4 +4107,282 @@ describe("preserve active undo caches across refreshes", () => {
     expect(applied.serverBooks.map((book) => book.id)).toEqual([50]);
     expect(applied.serverDecisions.map((book) => book.id)).toEqual([51]);
   });
+
+  it("reconciles muted Discover slices, deduplicates shared IDs, clamps offsets, and preserves non-recommended items", () => {
+    type AuthoredBook = {
+      id: number;
+      title: string;
+      author: string;
+      status: string;
+    };
+    const b1: AuthoredBook = {
+      id: 1,
+      title: "Life After Life",
+      author: "Atkinson, Kate",
+      status: "recommended",
+    };
+    const b2: AuthoredBook = {
+      id: 2,
+      title: "Transcription",
+      author: "Kate Atkinson",
+      status: "recommended",
+    };
+    const b3: AuthoredBook = {
+      id: 3,
+      title: "Piranesi",
+      author: "Susanna Clarke",
+      status: "recommended",
+    };
+    const savedMuted: AuthoredBook = {
+      id: 4,
+      title: "Saved Atkinson",
+      author: "Kate Atkinson",
+      status: "saved",
+    };
+    const mutedKeys = buildMutedAuthorKeySet([
+      { key: "kate atkinson", name: "Kate Atkinson" },
+    ]);
+
+    // Book 2 appears in both workspaceDiscoverBooks and additionalDiscoverBooks,
+    // so unfilteredDiscoverOffset decrements by 2 distinct removed recommended books (1 and 2), not 3.
+    // Saved items remain untouched.
+    const reconciled = reconcileDiscoverMutedAuthors({
+      workspaceDiscoverBooks: [b1, b2, b3, savedMuted],
+      additionalDiscoverBooks: [b2],
+      filteredDiscoverBooks: [b1, b3],
+      unfilteredDiscoverOffset: 3,
+      filteredDiscoverOffset: 2,
+      filteredDiscoverLoadedKey: "genre:fiction",
+      mutedKeys,
+    });
+
+    expect(reconciled.didPrune).toBe(true);
+    expect(reconciled.removedUnfilteredCount).toBe(2);
+    expect(reconciled.removedFilteredCount).toBe(1);
+    expect(reconciled.workspaceDiscoverBooks.map((b) => b.id)).toEqual([3, 4]);
+    expect(reconciled.additionalDiscoverBooks).toEqual([]);
+    expect(reconciled.filteredDiscoverBooks.map((b) => b.id)).toEqual([3]);
+    expect(reconciled.unfilteredDiscoverOffset).toBe(1);
+    expect(reconciled.filteredDiscoverOffset).toBe(1);
+
+    // Clamps decremented offsets at 0 and leaves filteredDiscoverOffset unchanged when filteredDiscoverLoadedKey is empty.
+    const clamped = reconcileDiscoverMutedAuthors({
+      workspaceDiscoverBooks: [b1, b2],
+      additionalDiscoverBooks: [],
+      filteredDiscoverBooks: [b1, b2],
+      unfilteredDiscoverOffset: 1,
+      filteredDiscoverOffset: 5,
+      filteredDiscoverLoadedKey: "",
+      mutedKeys,
+    });
+    expect(clamped.unfilteredDiscoverOffset).toBe(0);
+    expect(clamped.filteredDiscoverOffset).toBe(5);
+    expect(clamped.didPrune).toBe(true);
+  });
+
+  it("sends the decremented Discover offset on Load more after muting an author", async () => {
+    type AuthoredBook = {
+      id: number;
+      title: string;
+      author: string;
+      status: string;
+    };
+    const state = {
+      workspaceBooks: [
+        { id: 1, title: "Life After Life", author: "Atkinson, Kate", status: "recommended" },
+        { id: 2, title: "Piranesi", author: "Susanna Clarke", status: "recommended" },
+      ] as AuthoredBook[],
+      workspaceDecisions: [] as AuthoredBook[],
+      workspaceDigestBooks: undefined as AuthoredBook[] | undefined,
+      additionalDiscoverBooks: [
+        { id: 3, title: "Transcription", author: "Kate Atkinson", status: "recommended" },
+      ] as AuthoredBook[],
+      additionalDecisionBooks: [] as AuthoredBook[],
+      filteredDiscoverBooks: [] as AuthoredBook[],
+      queriedDecisionBooks: [] as AuthoredBook[],
+      detachedBooks: new Map<number, AuthoredBook>(),
+      unfilteredDiscoverOffset: 3,
+      unfilteredDiscoverHasMore: true,
+      filteredDiscoverOffset: 0,
+      filteredDiscoverHasMore: false,
+      filteredDiscoverLoadedKey: "",
+      discoverVisibleCount: 12,
+      discoverViewCount: 1,
+      activeRunIdOverride: "run-1" as string | null,
+      discoverSessionInitializedOverride: true,
+      discoverLoading: false,
+      filteredDiscoverPending: false,
+    };
+
+    const mutedKeys = buildMutedAuthorKeySet([
+      { key: "kate atkinson", name: "Kate Atkinson" },
+    ]);
+    const pruned = reconcileDiscoverMutedAuthors({
+      workspaceDiscoverBooks: state.workspaceBooks,
+      additionalDiscoverBooks: state.additionalDiscoverBooks,
+      filteredDiscoverBooks: state.filteredDiscoverBooks,
+      unfilteredDiscoverOffset: state.unfilteredDiscoverOffset,
+      filteredDiscoverOffset: state.filteredDiscoverOffset,
+      filteredDiscoverLoadedKey: state.filteredDiscoverLoadedKey,
+      mutedKeys,
+    });
+    state.workspaceBooks = pruned.workspaceDiscoverBooks;
+    state.additionalDiscoverBooks = pruned.additionalDiscoverBooks;
+    state.unfilteredDiscoverOffset = pruned.unfilteredDiscoverOffset;
+    state.discoverViewCount = state.workspaceBooks.length + state.additionalDiscoverBooks.length;
+
+    expect(state.unfilteredDiscoverOffset).toBe(1);
+
+    const requestedUrls: string[] = [];
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      return new Response(
+        JSON.stringify({
+          items: [
+            { id: 4, title: "The Goblin Emperor", author: "Katherine Addison", status: "recommended" },
+          ],
+          has_more: false,
+          next_offset: 2,
+          recommendation_run_id: "run-1",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const controller = createDiscoverSessionController<AuthoredBook>({
+      pageSize: 12,
+      fetchFn,
+      getContext: () => ({
+        profileId: "default",
+        activeView: "discover",
+        hasActiveFilter: false,
+        activeFilterKey: "",
+        search: "",
+        genre: "",
+        digestRequested: false,
+        ssrRunId: "run-1",
+      }),
+      getSlices: () => state,
+      applyState: (patch) => {
+        Object.assign(state, patch);
+      },
+    });
+
+    await controller.loadMore();
+    expect(requestedUrls).toHaveLength(1);
+    const params = new URL(requestedUrls[0], "http://localhost").searchParams;
+    expect(params.get("offset")).toBe("1");
+    expect(state.additionalDiscoverBooks.map((b) => b.id)).toEqual([4]);
+  });
 });
+
+describe("genre exclusion URL state and query serialization", () => {
+  it("parses, deduplicates, and round-trips repeated exclude_genre params for Discover and Shortlist", () => {
+    const discoverUrl = new URL(
+      "http://bookward.test/?exclude_genre=Romance&exclude_genre=%20romance%20&exclude_genre=Young+Adult&exclude_genre=",
+    );
+    expect(readUrlViewState(discoverUrl)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      excludeGenres: ["Romance", "Young Adult"],
+    });
+
+    const rebuiltDiscover = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      excludeGenres: ["Romance", "romance", "Young Adult", "  "],
+    });
+    expect(rebuiltDiscover.pathname + rebuiltDiscover.search).toBe(
+      "/?exclude_genre=Romance&exclude_genre=Young+Adult",
+    );
+
+    const shortlistUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      excludeGenres: ["Horror", "Thriller"],
+    });
+    expect(shortlistUrl.pathname + shortlistUrl.search).toBe(
+      "/?view=saved&exclude_genre=Horror&exclude_genre=Thriller",
+    );
+    expect(readUrlViewState(shortlistUrl)).toEqual({
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      excludeGenres: ["Horror", "Thriller"],
+    });
+
+    // Digest mode and non-Discover/Shortlist views drop exclude_genre.
+    const digestUrl = new URL(
+      "http://bookward.test/?view=discover&digest=1&exclude_genre=Romance",
+    );
+    expect(readUrlViewState(digestUrl).excludeGenres).toBeUndefined();
+    const decisionsUrl = buildViewUrl(shortlistUrl, {
+      view: "decisions",
+      decisionFilter: "rejected",
+      excludeGenres: ["Horror"],
+    });
+    expect(decisionsUrl.pathname + decisionsUrl.search).toBe(
+      "/?view=decisions&filter=rejected",
+    );
+  });
+
+  it("serializes repeated exclude_genre values in buildRecommendationsSearchParams", () => {
+    const params = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      genre: "Science Fiction",
+      excludeGenres: ["Romance", "romance", "Young Adult", "   "],
+    });
+    expect(params.get("genre")).toBe("Science Fiction");
+    expect(params.getAll("exclude_genre")).toEqual(["Romance", "Young Adult"]);
+  });
+
+  it("preserves per-view exclude_genre state across Discover and Shortlist navigation and clears Discover exclusions on goHome", () => {
+    let currentUrl = new URL("http://bookward.test/?exclude_genre=Romance");
+    let state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      discoverExcludedGenres: ["Romance"],
+      savedExcludedGenres: ["Horror"],
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL(currentUrl.href),
+      pushUrl: (nextUrl) => {
+        currentUrl = new URL(nextUrl.href);
+      },
+    });
+
+    controller.go("saved");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?view=saved&exclude_genre=Horror",
+    );
+
+    controller.go("discover");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?exclude_genre=Romance",
+    );
+
+    controller.goHome();
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverExcludedGenres).toEqual([]);
+    expect(state.savedExcludedGenres).toEqual(["Horror"]);
+  });
+});
+

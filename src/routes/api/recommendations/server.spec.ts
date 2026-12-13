@@ -99,4 +99,51 @@ describe("GET /api/recommendations proxy", () => {
     expect(body.items).toHaveLength(1);
     expect(body.similar_anchor).toEqual(anchor);
   });
+
+  it("forwards multiple exclude_genre values while trimming empties and deduplicating", async () => {
+    mockedEngineWithHeaders.mockReset();
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [],
+      headers: new Headers({ "X-Bookward-Has-More": "false" }),
+    });
+
+    const response = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&genre=Fantasy&exclude_genre=Horror&exclude_genre=%20%20&exclude_genre=Romance&exclude_genre=horror",
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngineWithHeaders).toHaveBeenCalledTimes(1);
+    const [path] = mockedEngineWithHeaders.mock.calls[0];
+    const forwarded = new URL(`http://engine.local${path}`);
+    expect(forwarded.searchParams.get("genre")).toBe("Fantasy");
+    expect(forwarded.searchParams.getAll("exclude_genre")).toEqual([
+      "Horror",
+      "Romance",
+    ]);
+  });
+
+  it("rejects more than 20 exclude_genre values with HTTP 400", async () => {
+    mockedEngineWithHeaders.mockReset();
+    const params = new URLSearchParams({ status: "recommended" });
+    for (let idx = 0; idx < 21; idx += 1) {
+      params.append("exclude_genre", `Genre ${idx}`);
+    }
+    const response = await GET(
+      makeEvent(`http://bookward.test/api/recommendations?${params.toString()}`),
+    );
+    expect(response.status).toBe(400);
+    expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
+  });
+
+  it("rejects exclude_genre values longer than 100 characters with HTTP 400", async () => {
+    mockedEngineWithHeaders.mockReset();
+    const response = await GET(
+      makeEvent(
+        `http://bookward.test/api/recommendations?status=recommended&exclude_genre=${"x".repeat(101)}`,
+      ),
+    );
+    expect(response.status).toBe(400);
+    expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
+  });
 });

@@ -36,6 +36,7 @@ const PAGE_BOOK_KEYS = [
   "genres",
   "id",
   "metadata_confidence",
+  "note",
   "published_kind",
   "published_on",
   "quality_status",
@@ -127,6 +128,7 @@ describe("recommendations endpoint", () => {
           explanation: ["A good match"],
           reason: "A good match",
           status: "recommended",
+          note: "",
         },
       ],
       has_more: false,
@@ -189,6 +191,7 @@ describe("recommendations endpoint", () => {
       explanation: ["Similar to a 5-star read", "Trusted source"],
       reason: "Similar to a 5-star read · Trusted source",
       status: "recommended",
+      note: "",
     });
   });
 

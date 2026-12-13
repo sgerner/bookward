@@ -4,8 +4,8 @@ import re
 import threading
 import time
 import unicodedata
-from collections.abc import Mapping, Sequence, Set as AbstractSet
-from contextlib import nullcontext
+from collections.abc import Iterator, Mapping, Sequence, Set as AbstractSet
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal
@@ -408,6 +408,11 @@ def _metadata_confidence(candidate: Mapping[str, Any]) -> float:
 _UNSET = object()
 
 
+_BLAS_LIMIT_LOCK = threading.Lock()
+_BLAS_LIMIT_DEPTH = 0
+_BLAS_LIMIT_CONTEXT: Any = None
+
+
 @lru_cache(maxsize=1)
 def _blas_controller():
     try:
@@ -418,11 +423,31 @@ def _blas_controller():
         return None
 
 
-def _single_thread_blas():
+@contextmanager
+def _single_thread_blas() -> Iterator[None]:
+    global _BLAS_LIMIT_DEPTH, _BLAS_LIMIT_CONTEXT
     controller = _blas_controller()
     if controller is None:
-        return nullcontext()
-    return controller.limit(limits=1, user_api="blas")
+        yield
+        return
+
+    with _BLAS_LIMIT_LOCK:
+        if _BLAS_LIMIT_DEPTH == 0:
+            ctx = controller.limit(limits=1, user_api="blas")
+            ctx.__enter__()
+            _BLAS_LIMIT_CONTEXT = ctx
+        _BLAS_LIMIT_DEPTH += 1
+
+    try:
+        yield
+    finally:
+        with _BLAS_LIMIT_LOCK:
+            _BLAS_LIMIT_DEPTH -= 1
+            if _BLAS_LIMIT_DEPTH == 0:
+                ctx = _BLAS_LIMIT_CONTEXT
+                _BLAS_LIMIT_CONTEXT = None
+                if ctx is not None:
+                    ctx.__exit__(None, None, None)
 
 
 def _resolve_candidate_inputs(
