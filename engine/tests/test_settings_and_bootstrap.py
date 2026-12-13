@@ -21,6 +21,8 @@ TYPED_FIELD_PADDED_SAMPLES: dict[str, tuple[str, int | float | bool]] = {
     "librarr_stream_max_bytes": ("  18000000  ", 18_000_000),
     "models_dev_max_bytes": ("  12000000  ", 12_000_000),
     "embedding_max_bytes": ("  20000000  ", 20_000_000),
+    "embedding_threads": ("  2  ", 2),
+    "local_embedder_cache_size": ("  3  ", 3),
     "llm_rerank_max_bytes": ("  4000000  ", 4_000_000),
     "discord_max_bytes": ("  2000000  ", 2_000_000),
     "webhook_max_bytes": ("  2000000  ", 2_000_000),
@@ -67,7 +69,7 @@ def test_all_typed_and_string_settings_fields_use_defaults_when_blank_or_whitesp
     blank_value: str,
 ) -> None:
     typed_names = _typed_field_names()
-    assert len(typed_names) == 33
+    assert len(typed_names) == 35
     assert set(TYPED_FIELD_PADDED_SAMPLES) == typed_names
 
     _clean_afterword_env(monkeypatch)
@@ -100,6 +102,20 @@ def test_all_typed_and_string_settings_fields_accept_space_padded_values(
     assert loaded.oidc_issuer == "https://idp.example.com"
     assert loaded.oidc_client_id == "bookward-client"
     assert loaded.embedding_backend == "local"
+
+    monkeypatch.setenv("AFTERWORD_MODEL_CACHE", "  /tmp/custom-models  ")
+    monkeypatch.setenv("AFTERWORD_EMBEDDING_THREADS", "0")
+    monkeypatch.setenv("AFTERWORD_LOCAL_EMBEDDER_CACHE_SIZE", "-4")
+    clamped = Settings()
+    assert clamped.model_cache == "/tmp/custom-models"
+    assert clamped.embedding_threads == 1
+    assert clamped.local_embedder_cache_size == 1
+
+    _clean_afterword_env(monkeypatch)
+    direct_clamped = Settings(embedding_threads=0, local_embedder_cache_size=-2)
+    assert direct_clamped.embedding_threads == 1
+    assert direct_clamped.local_embedder_cache_size == 1
+    assert direct_clamped.model_cache == "/data/models"
 
     dotenv_path = tmp_path / "padded.env"
     dotenv_path.write_text(
