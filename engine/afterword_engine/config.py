@@ -87,6 +87,9 @@ class Settings(BaseSettings):
     embedding_model: str = "hashing-768"
     embedding_url: str = "http://ollama:11434"
     embedding_api_key: str = ""
+    model_cache: str = "/data/models"
+    embedding_threads: int = 1
+    local_embedder_cache_size: int = 1
     source_timeout_seconds: float = 15.0
     source_max_bytes: int = 2_000_000
     librarr_max_bytes: int = 2_000_000
@@ -159,6 +162,11 @@ class Settings(BaseSettings):
     @field_validator("worker_max_concurrency", mode="after")
     @classmethod
     def _clamp_worker_max_concurrency(cls, value: int) -> int:
+        return max(1, value)
+
+    @field_validator("embedding_threads", "local_embedder_cache_size", mode="after")
+    @classmethod
+    def _clamp_local_embedder_bounds(cls, value: int) -> int:
         return max(1, value)
 
     @classmethod

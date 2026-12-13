@@ -1,15 +1,32 @@
 import asyncio
+import sys
+import threading
+import time
+import types
 
+import numpy as np
 import pytest
 
 from afterword_engine import embeddings
 from afterword_engine.config import settings
 from afterword_engine.embeddings import (
+    FastEmbedder,
+    LocalHashingEmbedder,
+    OllamaEmbedder,
     OpenAICompatibleEmbedder,
+    SentenceTransformerEmbedder,
     _ordered_openai_embeddings,
+    clear_local_embedder_cache,
     get_embedder,
     resolve_embedding_target,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_local_embedder_cache():
+    clear_local_embedder_cache()
+    yield
+    clear_local_embedder_cache()
 
 
 def test_openai_embeddings_are_restored_to_request_order():
@@ -254,3 +271,255 @@ def test_discover_embedding_models_pins_public_ip_and_parses_ollama_and_openai(
         assert sent.headers["host"] == "embeddings.example"
         assert sent.headers["authorization"] == "Bearer sk-disc-secret123"
         assert sent.extensions["sni_hostname"] == "embeddings.example"
+
+
+def _install_fake_fastembed(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    init_delay: float = 0.0,
+    embed_delay: float = 0.0,
+) -> dict:
+    state: dict = {
+        "init_calls": [],
+        "embed_calls": [],
+        "active_inferences": 0,
+        "max_active_inferences": 0,
+        "state_lock": threading.Lock(),
+    }
+
+    class FakeTextEmbedding:
+        def __init__(self, *, model_name: str, cache_dir: str, threads: int) -> None:
+            if init_delay:
+                time.sleep(init_delay)
+            with state["state_lock"]:
+                state["init_calls"].append(
+                    {
+                        "model_name": model_name,
+                        "cache_dir": cache_dir,
+                        "threads": threads,
+                    }
+                )
+            self.model_name = model_name
+
+        def embed(self, texts: list[str]):
+            with state["state_lock"]:
+                state["active_inferences"] += 1
+                state["max_active_inferences"] = max(
+                    state["max_active_inferences"], state["active_inferences"]
+                )
+                state["embed_calls"].append(list(texts))
+            try:
+                if embed_delay:
+                    time.sleep(embed_delay)
+                for text in texts:
+                    yield np.array([float(len(text)), 1.0], dtype=np.float32)
+            finally:
+                with state["state_lock"]:
+                    state["active_inferences"] -= 1
+
+    fake_module = types.ModuleType("fastembed")
+    fake_module.TextEmbedding = FakeTextEmbedding  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fastembed", fake_module)
+    return state
+
+
+def _install_fake_sentence_transformers(monkeypatch: pytest.MonkeyPatch) -> dict:
+    state: dict = {"init_calls": [], "encode_calls": []}
+
+    class FakeSentenceTransformer:
+        def __init__(self, model: str) -> None:
+            state["init_calls"].append(model)
+            self.model = model
+
+        def encode(self, texts: list[str], normalize_embeddings: bool = True):
+            state["encode_calls"].append((list(texts), normalize_embeddings))
+            return np.array(
+                [[float(len(text)), 1.0] for text in texts],
+                dtype=np.float32,
+            )
+
+    fake_module = types.ModuleType("sentence_transformers")
+    fake_module.SentenceTransformer = FakeSentenceTransformer  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+    return state
+
+
+def test_fastembed_cache_lazy_loading_and_explicit_threads(monkeypatch):
+    state = _install_fake_fastembed(monkeypatch)
+    monkeypatch.setattr(settings, "model_cache", "/tmp/bookward-models")
+    monkeypatch.setattr(settings, "embedding_threads", 2)
+
+    first = get_embedder("fastembed", "BAAI/bge-small-en-v1.5")
+    second = get_embedder("fastembed", "BAAI/bge-small-en-v1.5")
+
+    assert isinstance(first, FastEmbedder)
+    assert first is second
+    assert state["init_calls"] == []
+
+    assert asyncio.run(first.embed([])) == []
+    assert state["init_calls"] == []
+
+    vectors = asyncio.run(first.embed(["hello"]))
+    assert vectors == [[5.0, 1.0]]
+    assert state["init_calls"] == [
+        {
+            "model_name": "BAAI/bge-small-en-v1.5",
+            "cache_dir": "/tmp/bookward-models",
+            "threads": 2,
+        }
+    ]
+
+    health = asyncio.run(second.health())
+    assert health["ok"] is True
+    assert health["dimensions"] == 2
+    assert len(state["init_calls"]) == 1
+
+
+def test_sentence_transformer_cache_and_lazy_loading(monkeypatch):
+    state = _install_fake_sentence_transformers(monkeypatch)
+
+    first = get_embedder(
+        "sentence-transformers", "sentence-transformers/all-MiniLM-L6-v2"
+    )
+    second = get_embedder(
+        "sentence-transformers", "sentence-transformers/all-MiniLM-L6-v2"
+    )
+
+    assert isinstance(first, SentenceTransformerEmbedder)
+    assert first is second
+    assert state["init_calls"] == []
+
+    assert asyncio.run(first.embed([])) == []
+    assert state["init_calls"] == []
+
+    health = asyncio.run(first.health())
+    assert health["ok"] is True
+    assert state["init_calls"] == ["sentence-transformers/all-MiniLM-L6-v2"]
+
+    vectors = asyncio.run(second.embed(["book"]))
+    assert vectors == [[4.0, 1.0]]
+    assert len(state["init_calls"]) == 1
+
+
+def test_concurrent_local_embedder_cold_start_and_serialized_inference(monkeypatch):
+    state = _install_fake_fastembed(
+        monkeypatch,
+        init_delay=0.04,
+        embed_delay=0.03,
+    )
+
+    async def _run() -> tuple[list[FastEmbedder], list[list[list[float]]], int]:
+        stop = asyncio.Event()
+        ticks = 0
+
+        async def _heartbeat() -> None:
+            nonlocal ticks
+            while not stop.is_set():
+                ticks += 1
+                await asyncio.sleep(0.005)
+
+        async def _worker(index: int) -> tuple[FastEmbedder, list[list[float]]]:
+            embedder = await asyncio.to_thread(
+                get_embedder, "fastembed", "BAAI/bge-small-en-v1.5"
+            )
+            vectors = await embedder.embed([f"item-{index}"])
+            return embedder, vectors
+
+        heartbeat_task = asyncio.create_task(_heartbeat())
+        try:
+            results = await asyncio.gather(*(_worker(idx) for idx in range(4)))
+        finally:
+            stop.set()
+            await heartbeat_task
+
+        return (
+            [item[0] for item in results],
+            [item[1] for item in results],
+            ticks,
+        )
+
+    embedders, vectors, ticks = asyncio.run(_run())
+    assert len({id(item) for item in embedders}) == 1
+    assert len(state["init_calls"]) == 1
+    assert state["max_active_inferences"] == 1
+    assert len(vectors) == 4
+    assert ticks >= 2
+
+
+def test_local_embedder_lru_eviction_and_cache_key_isolation(monkeypatch):
+    _install_fake_fastembed(monkeypatch)
+    monkeypatch.setattr(settings, "local_embedder_cache_size", 1)
+
+    model_a = get_embedder("fastembed", "BAAI/bge-small-en-v1.5")
+    model_b = get_embedder("fastembed", "BAAI/bge-base-en-v1.5")
+    assert model_a is not model_b
+    assert get_embedder("fastembed", "BAAI/bge-small-en-v1.5") is not model_a
+
+    clear_local_embedder_cache()
+    monkeypatch.setattr(settings, "local_embedder_cache_size", 2)
+
+    cached_a = get_embedder("fastembed", "BAAI/bge-small-en-v1.5")
+    cached_b = get_embedder("fastembed", "BAAI/bge-base-en-v1.5")
+    assert get_embedder("fastembed", "BAAI/bge-small-en-v1.5") is cached_a
+    cached_c = get_embedder("fastembed", "BAAI/bge-large-en-v1.5")
+
+    assert get_embedder("fastembed", "BAAI/bge-small-en-v1.5") is cached_a
+    assert get_embedder("fastembed", "BAAI/bge-large-en-v1.5") is cached_c
+    assert get_embedder("fastembed", "BAAI/bge-base-en-v1.5") is not cached_b
+
+    clear_local_embedder_cache()
+    monkeypatch.setattr(settings, "local_embedder_cache_size", 1)
+    monkeypatch.setattr(settings, "embedding_threads", 1)
+    monkeypatch.setattr(settings, "model_cache", "/tmp/cache-a")
+
+    with_cache_a = get_embedder("fastembed", "BAAI/bge-small-en-v1.5")
+    monkeypatch.setattr(settings, "model_cache", "/tmp/cache-b")
+    with_cache_b = get_embedder("fastembed", "BAAI/bge-small-en-v1.5")
+    assert with_cache_b is not with_cache_a
+
+    monkeypatch.setattr(settings, "embedding_threads", 3)
+    with_threads_3 = get_embedder("fastembed", "BAAI/bge-small-en-v1.5")
+    assert with_threads_3 is not with_cache_b
+    assert isinstance(with_threads_3, FastEmbedder)
+    assert with_threads_3.threads == 3
+    assert with_threads_3.cache_dir == "/tmp/cache-b"
+
+
+def test_non_ml_embedders_remain_uncached():
+    local_a = get_embedder("local", "hashing-768")
+    local_b = get_embedder("local", "hashing-768")
+    assert isinstance(local_a, LocalHashingEmbedder)
+    assert local_a is not local_b
+
+    ollama_a = get_embedder("ollama", "qwen3-embedding:0.6b", "http://ollama:11434")
+    ollama_b = get_embedder("ollama", "qwen3-embedding:0.6b", "http://ollama:11434")
+    assert isinstance(ollama_a, OllamaEmbedder)
+    assert ollama_a is not ollama_b
+
+    openai_a = get_embedder(
+        "openai-compatible", "bge-m3", "http://vllm:8000", "key-a"
+    )
+    openai_b = get_embedder(
+        "openai-compatible", "bge-m3", "http://vllm:8000", "key-a"
+    )
+    assert isinstance(openai_a, OpenAICompatibleEmbedder)
+    assert openai_a is not openai_b
+
+
+def test_local_embedder_runtime_zero_settings_clamp_to_one(monkeypatch):
+    state = _install_fake_fastembed(monkeypatch)
+    monkeypatch.setattr(settings, "embedding_threads", 0)
+    monkeypatch.setattr(settings, "local_embedder_cache_size", 0)
+
+    first = get_embedder("fastembed", "BAAI/bge-small-en-v1.5")
+    second = get_embedder("fastembed", "BAAI/bge-small-en-v1.5")
+    assert first is second
+    assert isinstance(first, FastEmbedder)
+    assert first.threads == 1
+
+    asyncio.run(first.embed(["clamp-check"]))
+    assert state["init_calls"][0]["threads"] == 1
+
+    other = get_embedder("fastembed", "BAAI/bge-base-en-v1.5")
+    assert other is not first
+    assert get_embedder("fastembed", "BAAI/bge-small-en-v1.5") is not first
