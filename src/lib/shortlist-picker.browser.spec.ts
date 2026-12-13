@@ -261,8 +261,13 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
         window.__flush();
 
         const selects = Array.from(document.querySelectorAll('main select'));
-        const genreSelect = selects[0];
-        const sortSelect = selects[1];
+        // Identify selects by their LabeledSelect label text, not position:
+        // the genre-exclusion select (added after Genre, before Sort by)
+        // shifts positional indexes in the saved view.
+        const labelTextFor = (select) =>
+          document.querySelector('label[for="' + select.id + '"]')?.textContent?.trim() ?? '';
+        const genreSelect = selects.find((select) => labelTextFor(select).startsWith('Genre'));
+        const sortSelect = selects.find((select) => labelTextFor(select).startsWith('Sort by'));
 
         // 1. Sort by Longest waiting (oldest_saved): oldest first, missing saved_at last
         sortSelect.value = 'oldest_saved';
