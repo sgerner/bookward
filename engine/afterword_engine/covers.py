@@ -15,6 +15,7 @@ from collections.abc import Iterable
 import hashlib
 import ipaddress
 import json
+import math
 import re
 import weakref
 from datetime import UTC, date, datetime
@@ -613,6 +614,31 @@ def _openlibrary_publication_date(
     return None, None, ""
 
 
+def parse_page_count(value: object) -> int | None:
+    """Return a positive integer page count, or None when missing or invalid."""
+
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        parsed = int(value)
+        return parsed if parsed > 0 else None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if cleaned.isdigit():
+            parsed = int(cleaned)
+            return parsed if parsed > 0 else None
+        if re.fullmatch(r"\d+\.0+", cleaned):
+            parsed = int(cleaned.split(".", 1)[0])
+            return parsed if parsed > 0 else None
+    return None
+
+
 async def _lookup_open_library_record(
     title: str,
     author: str,
@@ -635,7 +661,7 @@ async def _lookup_open_library_record(
         ("isbn" if isbn else "title"): isbn or query_title[:500],
         **({} if isbn else {"author": query_author[:300]}),
         "limit": 5,
-        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13,language",
+        "fields": "key,title,author_name,cover_i,first_publish_year,first_publish_date,first_sentence,description,subject,isbn,isbn13,language,number_of_pages_median",
     }
     try:
         if client is None:
@@ -711,6 +737,7 @@ async def _lookup_open_library_record(
         series_tags = extract_series_subjects(doc.get("subject"))
         identifiers = _isbn_provenance_values(isbn, returned_isbns)
         doc_languages = sorted(catalog_language_codes(doc.get("language")))
+        page_count = parse_page_count(doc.get("number_of_pages_median"))
         raw_payload: dict[str, object] = {
             "key": provider_id,
             "title": _clean_metadata_text(doc.get("title"), 500),
@@ -727,6 +754,8 @@ async def _lookup_open_library_record(
             raw_payload["languages"] = doc_languages
         if series_tags:
             raw_payload["series_tags"] = series_tags
+        if page_count is not None:
+            raw_payload["page_count"] = page_count
         matched.append({
             "cover_url": cover_url_from_open_library(doc.get("cover_i")),
             "description": description,
@@ -736,6 +765,7 @@ async def _lookup_open_library_record(
             "date_kind": date_kind or "",
             "release_date_source_field": release_date_source_field if release_date else "",
             "genres": genres,
+            "page_count": page_count,
             "provider": "openlibrary",
             "provider_id": provider_id,
             "catalog_title": str(doc.get("title") or ""),
@@ -903,6 +933,7 @@ async def _lookup_google_books_record(
         genres = _catalog_genres(info.get("categories"), limit=METADATA_GENRE_LIMIT)
         provider_id = str(item.get("id") or "")
         info_languages = sorted(catalog_language_codes(info.get("language")))
+        page_count = parse_page_count(info.get("pageCount"))
         raw_payload: dict[str, object] = {
             "id": provider_id,
             "title": _clean_metadata_text(info.get("title"), 500),
@@ -916,6 +947,8 @@ async def _lookup_google_books_record(
         }
         if info_languages:
             raw_payload["languages"] = info_languages
+        if page_count is not None:
+            raw_payload["page_count"] = page_count
         matched.append({
             "cover_url": _google_cover_url(info.get("imageLinks")),
             "description": description,
@@ -925,6 +958,7 @@ async def _lookup_google_books_record(
             "date_kind": date_kind or "",
             "release_date_source_field": "publishedDate" if release_date else "",
             "genres": genres,
+            "page_count": page_count,
             "provider": "google_books",
             "provider_id": provider_id,
             "catalog_title": str(info.get("title") or ""),
@@ -1088,6 +1122,7 @@ async def resolve_book_metadata(
         "release_date_source_field": "",
         "date_kind": "",
         "genres": [],
+        "page_count": None,
         "provider": "",
         "provider_id": "",
         "work_id": "",
@@ -1342,6 +1377,13 @@ async def resolve_book_metadata(
     if genre_sources:
         result["genres_provider"] = genre_sources[0]["provider"]
         result["genres_provider_id"] = genre_sources[0]["provider_id"]
+
+    page_count_record = next(
+        (record for record in records if parse_page_count(record.get("page_count")) is not None),
+        None,
+    )
+    if page_count_record:
+        result["page_count"] = parse_page_count(page_count_record.get("page_count"))
 
     verified_title_record = None
     if title_is_blank and has_source_isbn:

@@ -8,6 +8,7 @@ export type Recommendation = {
   source_url: string;
   release_date: string | null;
   date_kind: string;
+  page_count?: number | null;
   genres: string[];
   series_label?: string | null;
   score: number;
@@ -37,6 +38,7 @@ export type PageBook = {
   quality_status: string | null;
   published_on: string | null;
   published_kind: string;
+  page_count: number | null;
   genres: string[];
   series_label: string | null;
   score: number;
@@ -361,6 +363,11 @@ const publicUrl = (value: string) => {
   }
 };
 
+const normalizePageCount = (value: unknown): number | null =>
+  typeof value === "number" && Number.isInteger(value) && value > 0
+    ? value
+    : null;
+
 export function toPageBook(book: Recommendation): PageBook {
   const { genres, series_label } = normalizeGenresAndSeries(
     book.title,
@@ -383,6 +390,7 @@ export function toPageBook(book: Recommendation): PageBook {
     quality_status: book.quality_status ?? null,
     published_on: book.release_date,
     published_kind: book.date_kind,
+    page_count: normalizePageCount(book.page_count),
     genres,
     series_label,
     score: book.score,

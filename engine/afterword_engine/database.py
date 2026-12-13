@@ -143,6 +143,7 @@ OUTCOME_EVIDENCE_INDEX_MIGRATION_VERSION = 43
 LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION = 47
 READS_REVIEW_MIGRATION_VERSION = 48
 CANDIDATES_NOTE_MIGRATION_VERSION = 50
+PAGE_COUNT_MIGRATION_VERSION = 51
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2419,6 +2420,13 @@ MIGRATIONS = [
         CANDIDATES_NOTE_MIGRATION_VERSION,
         """
         ALTER TABLE candidates ADD COLUMN note TEXT NOT NULL DEFAULT '';
+        """,
+    ),
+    (
+        PAGE_COUNT_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidates ADD COLUMN page_count INTEGER;
+        ALTER TABLE reads ADD COLUMN page_count INTEGER;
         """,
     ),
 ]

@@ -159,7 +159,9 @@
     createUrlNavigationController,
     isOneTimeSourceCompleted,
     isShortlistBookStatus,
+    matchesBookLength,
     MAX_EXCLUDE_GENRES,
+    normalizeBookLength,
     normalizeExcludeGenres,
     normalizeHydratedSlices,
     readUrlViewState,
@@ -172,6 +174,7 @@
     shouldReloadForSourceToggle,
     shouldResetReadingHistoryAfterAction,
     splitOverviewBooks,
+    type BookLengthBucket,
     type BookStatusDelta,
     type DecisionFilter,
     type HydratedOverviewSlices,
@@ -502,6 +505,7 @@
   let savedSearch = $state("");
   let decisionsSearch = $state("");
   let discoverGenre = $state("");
+  let discoverLength = $state<BookLengthBucket>("");
   let discoverExcludedGenres = $state<string[]>(
     untrack(() =>
       initialUrlState.view === "discover" && !initialUrlState.digestMode
@@ -519,6 +523,7 @@
     untrack(() => initialUrlState.similarToCandidate),
   );
   let savedGenre = $state("");
+  let savedLength = $state<BookLengthBucket>("");
   let savedExcludedGenres = $state<string[]>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -643,9 +648,9 @@
   );
   let filteredDiscoverLoadedKey = $state(
     initialHydratedDiscoverSimilarSlice
-      ? `\u0000\u0000${initialHydratedDiscoverSimilarSlice.source_id ?? ""}\u0000${initialSimilarFilterKey}\u0000`
+      ? `\u0000\u0000${initialHydratedDiscoverSimilarSlice.source_id ?? ""}\u0000${initialSimilarFilterKey}\u0000\u0000`
       : initialHydratedDiscoverSourceSlice
-        ? `\u0000\u0000${initialHydratedDiscoverSourceSlice.source_id}\u0000\u0000`
+        ? `\u0000\u0000${initialHydratedDiscoverSourceSlice.source_id}\u0000\u0000\u0000`
         : "",
   );
   let filteredDiscoverCommitted = $state(
@@ -662,6 +667,7 @@
           .filter(Boolean)
           .join("\u001f")
       : "";
+  let previousDiscoverFilterLength: BookLengthBucket = "";
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   const initialDecisionApiStatus =
@@ -886,6 +892,20 @@
     if (view === "decisions") return decisionsGenre;
     return discoverGenre;
   }
+  function lengthForView(view: FilterableView): BookLengthBucket {
+    if (view === "saved") return savedLength;
+    if (view === "discover") return discoverLength;
+    return "";
+  }
+  function setLengthForView(view: FilterableView, value: string) {
+    recommendationsImmediate = false;
+    const normalized = normalizeBookLength(value);
+    if (view === "saved") {
+      savedLength = normalized;
+    } else if (view === "discover") {
+      discoverLength = normalized;
+    }
+  }
   function excludedGenresForView(view: FilterableView): string[] {
     if (view === "saved") return savedExcludedGenres;
     if (view === "discover") return discoverExcludedGenres;
@@ -1031,6 +1051,7 @@
     selectedGenre: string,
     selectedSourceId: number | null = null,
     excludedGenres: readonly string[] = [],
+    selectedLength: BookLengthBucket = "",
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
@@ -1052,7 +1073,8 @@
       (!excluded ||
         excluded.size === 0 ||
         !book.genres.some((item) => excluded.has(item.trim().toLowerCase()))) &&
-      (selectedSourceId === null || book.source_id === selectedSourceId)
+      (selectedSourceId === null || book.source_id === selectedSourceId) &&
+      matchesBookLength(book.page_count, selectedLength)
     );
   }
   function normalizeBookProvenance(book: PageBook): PageBook {
@@ -1506,13 +1528,14 @@
       Boolean(
         discoverSearch.trim() ||
           discoverGenre.trim() ||
+          discoverLength !== "" ||
           discoverExcludedGenres.length > 0 ||
           effectiveDiscoverSourceId !== null ||
           activeDiscoverSimilarKey !== "",
       ),
   );
   const activeDiscoverFilterKey = $derived(
-    `${discoverSearch.trim().toLowerCase()}\u0000${discoverGenre.trim().toLowerCase()}\u0000${effectiveDiscoverSourceId ?? ""}\u0000${activeDiscoverSimilarKey}\u0000${discoverExcludeKey}`,
+    `${discoverSearch.trim().toLowerCase()}\u0000${discoverGenre.trim().toLowerCase()}\u0000${effectiveDiscoverSourceId ?? ""}\u0000${activeDiscoverSimilarKey}\u0000${discoverExcludeKey}\u0000${discoverLength}`,
   );
   const discoverQueryPending = $derived(
     hasActiveDiscoverFilter &&
@@ -1552,6 +1575,7 @@
               discoverGenre,
               effectiveDiscoverSourceId,
               discoverExcludedGenres,
+              discoverLength,
             ),
         )
         .sort((left, right) => {
@@ -1610,17 +1634,18 @@
           (book) =>
             book.status === "recommended" &&
             !isAuthorMuted(book.author, mutedAuthorKeys) &&
-            (discoverExcludedGenres.length === 0 ||
+            (discoverExcludedGenres.length === 0 && discoverLength === "" ||
               matchesBookFilter(
                 book,
                 discoverSearch,
                 discoverGenre,
                 effectiveDiscoverSourceId,
                 discoverExcludedGenres,
+                discoverLength,
               )),
         );
     }
-    return discoverExcludedGenres.length === 0
+    return discoverExcludedGenres.length === 0 && discoverLength === ""
       ? unfilteredDiscoverBooks
       : unfilteredDiscoverBooks.filter((book) =>
           matchesBookFilter(
@@ -1629,6 +1654,7 @@
             discoverGenre,
             effectiveDiscoverSourceId,
             discoverExcludedGenres,
+            discoverLength,
           ),
         );
   });
@@ -1671,7 +1697,14 @@
   const shortlistBooks = $derived.by(() =>
     sortShortlistBooks(
       savedBooks.filter((book) =>
-        matchesBookFilter(book, savedSearch, savedGenre, null, savedExcludedGenres),
+        matchesBookFilter(
+          book,
+          savedSearch,
+          savedGenre,
+          null,
+          savedExcludedGenres,
+          savedLength,
+        ),
       ),
       shortlistSort,
     ),
@@ -2031,6 +2064,7 @@
     discoverSession.abortFiltered();
     discoverSearch = "";
     discoverGenre = "";
+    discoverLength = "";
     discoverExcludedGenres = [];
     discoverSourceId = null;
     similarToRead = null;
@@ -2059,6 +2093,7 @@
     if (view === "saved") {
       savedSearch = "";
       savedGenre = "";
+      savedLength = "";
       if (savedExcludedGenres.length > 0) {
         savedExcludedGenres = [];
         syncExcludedGenresUrl("saved", savedExcludedGenres);
@@ -2075,6 +2110,7 @@
     }
     discoverSearch = "";
     discoverGenre = "";
+    discoverLength = "";
     const hadExcluded = discoverExcludedGenres.length > 0;
     if (hadExcluded) {
       discoverExcludedGenres = [];
@@ -3478,6 +3514,7 @@
             discoverGenre,
             effectiveDiscoverSourceId,
             discoverExcludedGenres,
+            discoverLength,
           ),
       );
     } else {
@@ -3683,6 +3720,7 @@
             discoverGenre,
             effectiveDiscoverSourceId,
             discoverExcludedGenres,
+            discoverLength,
           ),
         queriedDecisionApiStatus: activeDecisionApiStatus,
         hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
@@ -5642,6 +5680,7 @@
       activeFilterKey: activeDiscoverFilterKey,
       search: discoverSearch,
       genre: discoverGenre,
+      length: discoverLength,
       excludeGenres: discoverExcludedGenres,
       sourceId: effectiveDiscoverSourceId,
       similarToRead,
@@ -5683,6 +5722,7 @@
           discoverGenre,
           effectiveDiscoverSourceId,
           discoverExcludedGenres,
+          discoverLength,
         ),
       queriedDecisionApiStatus: activeDecisionApiStatus,
       hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
@@ -5751,6 +5791,7 @@
     selectedSimilarToRead: number | null = null,
     selectedSimilarToCandidate: number | null = null,
     selectedExcludeGenres: readonly string[] = [],
+    selectedLength: BookLengthBucket = "",
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -5760,6 +5801,7 @@
       selectedSimilarToRead,
       selectedSimilarToCandidate,
       selectedExcludeGenres,
+      selectedLength,
     );
   }
 
@@ -7215,6 +7257,7 @@
     const loadedKey = untrack(() => filteredDiscoverLoadedKey);
     const searchQuery = discoverSearch.trim();
     const selectedGenre = discoverGenre.trim();
+    const selectedLength = discoverLength;
     const selectedExcludeGenres = [...discoverExcludedGenres];
     const selectedExcludeKey = discoverExcludeKey;
     const selectedSourceId = effectiveDiscoverSourceId;
@@ -7238,6 +7281,7 @@
       previousDiscoverFilterSourceId = selectedSourceId;
       previousDiscoverFilterSimilarKey = selectedSimilarKey;
       previousDiscoverFilterExcludeKey = selectedExcludeKey;
+      previousDiscoverFilterLength = selectedLength;
       if (!inDiscover && untrack(() => discoverRunRetryMode) === "pagination") {
         discoverLoading = false;
         discoverLoadError = "";
@@ -7283,9 +7327,11 @@
       previousDiscoverFilterSimilarKey !== selectedSimilarKey;
     const excludeChanged =
       previousDiscoverFilterExcludeKey !== selectedExcludeKey;
+    const lengthChanged = previousDiscoverFilterLength !== selectedLength;
     previousDiscoverFilterSourceId = selectedSourceId;
     previousDiscoverFilterSimilarKey = selectedSimilarKey;
     previousDiscoverFilterExcludeKey = selectedExcludeKey;
+    previousDiscoverFilterLength = selectedLength;
     if (discoverSession.getInFlightFilterKey() === key) return;
     if (loadedKey === key) {
       filteredDiscoverPending = false;
@@ -7297,12 +7343,14 @@
       sourceChanged ||
       similarChanged ||
       excludeChanged ||
+      lengthChanged ||
       (loadedKey === "" &&
         !searchQuery &&
         !selectedGenre &&
         (selectedSourceId !== null ||
           selectedSimilarKey !== "" ||
-          selectedExcludeKey !== ""))
+          selectedExcludeKey !== "" ||
+          selectedLength !== ""))
         ? 0
         : FILTER_DEBOUNCE_MS;
     if (delay === 0) {
@@ -7314,6 +7362,7 @@
         selectedSimilarToRead,
         selectedSimilarToCandidate,
         selectedExcludeGenres,
+        selectedLength,
       );
       return;
     }
@@ -7327,6 +7376,7 @@
         selectedSimilarToRead,
         selectedSimilarToCandidate,
         selectedExcludeGenres,
+        selectedLength,
       );
     }, delay);
     return () => {
@@ -7745,9 +7795,14 @@
     }
     const viewSearch = searchForView(view);
     const viewGenre = genreForView(view);
+    const viewLength =
+      (view === "discover" && !digestVisible) || view === "saved"
+        ? lengthForView(view)
+        : "";
     const viewHasFilter = Boolean(
       viewSearch.trim() ||
         viewGenre.trim() ||
+        viewLength !== "" ||
         (view === "discover" &&
           (effectiveDiscoverSourceId !== null || hasActiveDiscoverSimilar)),
     );
@@ -8172,9 +8227,13 @@
                 ),
             )
           : []}
+        {@const viewSupportsLengthFilter =
+          (view === "discover" && !digestVisible) || view === "saved"}
+        {@const viewLength = viewSupportsLengthFilter ? lengthForView(view) : ""}
         {@const viewHasFilter = Boolean(
           viewSearch.trim() ||
             viewGenre.trim() ||
+            viewLength !== "" ||
             viewExcludedGenres.length > 0 ||
             (view === "discover" &&
               (effectiveDiscoverSourceId !== null || hasActiveDiscoverSimilar)),
@@ -8345,6 +8404,20 @@
                   {#each discoverSources as source (source.id)}<option value={String(source.id)} selected={effectiveDiscoverSourceId === source.id}>{source.label}</option>{/each}
                 </LabeledSelect>
               {/if}
+              {#if viewSupportsLengthFilter}
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-56"
+                  selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
+                  label="Length"
+                  srLabel={view === "saved" ? "for shortlist" : "for books"}
+                  bind:value={() => lengthForView(view), (next) => setLengthForView(view, next)}
+                >
+                  <option value="">Any length</option>
+                  <option value="short">Short (&lt;300 pages)</option>
+                  <option value="medium">Medium (300-499 pages)</option>
+                  <option value="long">Long (500+ pages)</option>
+                </LabeledSelect>
+              {/if}
               {#if view === "saved"}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
@@ -8358,6 +8431,8 @@
                   <option value="newest_saved">Recently saved</option>
                   <option value="title">Title A–Z</option>
                   <option value="author">Author A–Z</option>
+                  <option value="shortest">Shortest first</option>
+                  <option value="longest">Longest first</option>
                 </LabeledSelect>
                 <button
                   bind:this={pickOneButtonEl}
@@ -8572,6 +8647,7 @@
         {/if}
         {#if view === "saved" && spotlightBook}
           {@const spotlightRelease = formatRelease(spotlightBook.published_on, spotlightBook.published_kind)}
+          {@const spotlightPageCount = typeof spotlightBook.page_count === "number" && spotlightBook.page_count > 0 ? `${spotlightBook.page_count} pages` : null}
           {@const spotlightWait = formatSavedWaitTime(spotlightBook.saved_at)}
           {@const spotlightSynopsis = (spotlightBook.synopsis ?? "").trim()}
           <section
@@ -8623,7 +8699,7 @@
                   {/if}
                 </div>
                 <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-surface-700-300">
-                  {#if spotlightRelease}<span>{spotlightRelease}</span>{/if}
+                  {#if spotlightRelease || spotlightPageCount}<span class="inline-flex items-center gap-1.5">{#if spotlightRelease}<span>{spotlightRelease}</span>{/if}{#if spotlightRelease && spotlightPageCount}<span aria-hidden="true">•</span>{/if}{#if spotlightPageCount}<span data-page-count>{spotlightPageCount}</span>{/if}</span>{/if}
                   {#each spotlightBook.genres.slice(0, 3) as genre (genre)}
                     <span class="badge badge-sm preset-tonal-surface">{genre}</span>
                   {/each}
@@ -8687,6 +8763,7 @@
         >
           {#each viewVisibleBooks as book, index (book.id)}
             {@const releaseLabel = formatRelease(book.published_on, book.published_kind)}
+            {@const pageCountLabel = (view === "discover" || view === "saved") && typeof book.page_count === "number" && book.page_count > 0 ? `${book.page_count} pages` : null}
             {@const savedWaitLabel = view === "saved" ? formatSavedWaitTime(book.saved_at) : null}
             {@const decisionLabel = book.status === "maybe_later" ? "Maybe later" : book.status === "rejected" ? "Passed" : "Read"}
             {@const decisionVariant = book.status === "maybe_later" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success"}
@@ -8743,7 +8820,7 @@
                   <span class="badge badge-sm preset-filled-primary-500 sm:hidden" title="Relative ranking score, not a probability or star rating">Rank {formattedRank}</span>
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
                   {#if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
-                  {#if releaseLabel}<span>{releaseLabel}</span>{/if}
+                  {#if releaseLabel || pageCountLabel}<span class="inline-flex items-center gap-1.5">{#if releaseLabel}<span>{releaseLabel}</span>{/if}{#if releaseLabel && pageCountLabel}<span aria-hidden="true">•</span>{/if}{#if pageCountLabel}<span data-page-count>{pageCountLabel}</span>{/if}</span>{/if}
                   {#if book.series_label}<button
                       type="button"
                       class="badge badge-sm preset-tonal-secondary focus-ring min-h-8 max-w-full cursor-pointer whitespace-normal px-2.5 text-left transition-colors hover:preset-filled-secondary-500"

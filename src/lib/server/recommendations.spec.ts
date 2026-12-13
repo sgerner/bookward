@@ -34,3 +34,13 @@ describe("toPageBook saved_at forwarding", () => {
     expect(toPageBook(makeRecommendation({ saved_at: "   " })).saved_at).toBeNull();
   });
 });
+
+describe("toPageBook page_count forwarding", () => {
+  it("forwards positive integer page_count and normalizes missing or invalid values to null", () => {
+    expect(toPageBook(makeRecommendation({ page_count: 245 })).page_count).toBe(245);
+    expect(toPageBook(makeRecommendation({ page_count: null })).page_count).toBeNull();
+    expect(toPageBook(makeRecommendation()).page_count).toBeNull();
+    expect(toPageBook(makeRecommendation({ page_count: 0 })).page_count).toBeNull();
+    expect(toPageBook(makeRecommendation({ page_count: -12 })).page_count).toBeNull();
+  });
+});

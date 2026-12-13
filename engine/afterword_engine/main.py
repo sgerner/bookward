@@ -114,7 +114,13 @@ from .embeddings import (
     sanitize_embedding_error,
     verify_embedding_target_fence,
 )
-from .covers import canonical_book_source_url, fallback_cover_url, search_catalog_books, validate_google_books_api_key
+from .covers import (
+    canonical_book_source_url,
+    fallback_cover_url,
+    parse_page_count,
+    search_catalog_books,
+    validate_google_books_api_key,
+)
 from . import ingestion
 from .ingestion import (
     ExistingReadReconciler,
@@ -4723,6 +4729,36 @@ def _validate_exclude_genres_query(
     return _normalize_exclude_genres(exclude_genres)
 
 
+_VALID_RECOMMENDATION_LENGTHS = frozenset({"short", "medium", "long"})
+
+
+def _validate_length_query(length: str | None) -> str | None:
+    if length is None:
+        return None
+    normalized = length.strip().lower()
+    if not normalized:
+        return None
+    if normalized not in _VALID_RECOMMENDATION_LENGTHS:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid length filter. Choose short, medium, or long.",
+        )
+    return normalized
+
+
+def _matches_length_bucket(page_count: object, length: str) -> bool:
+    pages = parse_page_count(page_count)
+    if pages is None:
+        return False
+    if length == "short":
+        return 1 <= pages <= 299
+    if length == "medium":
+        return 300 <= pages <= 499
+    if length == "long":
+        return pages >= 500
+    return False
+
+
 def _matches_recommendation_filter(
     item: dict[str, Any],
     *,
@@ -4730,20 +4766,30 @@ def _matches_recommendation_filter(
     genre: str | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
+    length: str | None = None,
 ) -> bool:
     search_norm = (search or "").strip().casefold()
     genre_norm = (genre or "").strip().casefold()
+    length_norm = (length or "").strip().lower()
     excluded_norms = {
         value.strip().casefold()
         for value in (exclude_genres or ())
         if value and value.strip()
     }
-    if not search_norm and not genre_norm and not excluded_norms and source_id is None:
+    if (
+        not search_norm
+        and not genre_norm
+        and not excluded_norms
+        and source_id is None
+        and not length_norm
+    ):
         return True
     if source_id is not None:
         item_source_id = item.get("source_id")
         if item_source_id is None or int(item_source_id) != int(source_id):
             return False
+    if length_norm and not _matches_length_bucket(item.get("page_count"), length_norm):
+        return False
     raw_genres = _parse_json_list(item.get("genres"))
     genres = normalize_subjects(raw_genres, limit=8)
     if genre_norm and not any(value.casefold() == genre_norm for value in genres):
@@ -4786,6 +4832,7 @@ def _format_recommendation_item(
     )
     formatted["genres"] = normalize_subjects(raw_genres, limit=8)
     formatted["note"] = str(formatted.get("note") or "")
+    formatted["page_count"] = parse_page_count(formatted.get("page_count"))
     formatted["explanation"] = normalize_explanation_items(
         _parse_json_list(formatted.get("explanation")),
         genres=formatted["genres"],
@@ -5536,6 +5583,7 @@ def _prepare_tracked_recommendations(
     genre: str | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
+    length: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     connection=None,
@@ -5591,11 +5639,13 @@ def _prepare_tracked_recommendations(
     if decision_index is None and status not in {"decisions", "rejected", "maybe_later", "saved", "imported"}:
         decision_index = active_decision_identity_index(connection)
     clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
+    clean_length = _validate_length_query(length)
     is_filtered = bool(
         (search and search.strip())
         or (genre and genre.strip())
         or clean_exclude_genres
         or source_id is not None
+        or clean_length is not None
         or has_similarity_anchor
     )
     base_pool = personalized_pool = None
@@ -5981,6 +6031,7 @@ def _prepare_tracked_recommendations(
             genre=genre,
             exclude_genres=clean_exclude_genres,
             source_id=source_id,
+            length=clean_length,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             recommended_limit=recommended_limit,
@@ -6014,6 +6065,7 @@ def _prepare_tracked_recommendations(
         "genre": genre,
         "exclude_genres": clean_exclude_genres,
         "source_id": source_id,
+        "length": clean_length,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
         "page_summary": page_summary,
@@ -6090,6 +6142,7 @@ def _complete_tracked_recommendations(
     genre = prepared["genre"]
     exclude_genres = prepared.get("exclude_genres") or ()
     source_id = prepared.get("source_id")
+    length = prepared.get("length")
     is_filtered = prepared["is_filtered"]
     pool_summary = prepared["pool_summary"]
     recommended_limit = prepared["recommended_limit"]
@@ -6170,6 +6223,17 @@ def _complete_tracked_recommendations(
                     item
                     for item in fallback_other
                     if _matches_recommendation_filter(item, exclude_genres=exclude_genres)
+                ]
+            if length:
+                fallback_recommended = [
+                    item
+                    for item in fallback_recommended
+                    if _matches_recommendation_filter(item, length=length)
+                ]
+                fallback_other = [
+                    item
+                    for item in fallback_other
+                    if _matches_recommendation_filter(item, length=length)
                 ]
             if search and search.strip():
                 _hydrate_recommendation_series_labels(
@@ -6389,6 +6453,17 @@ def _complete_tracked_recommendations(
                         if _matches_recommendation_filter(
                             item, exclude_genres=exclude_genres
                         )
+                    ]
+                if length:
+                    recommended = [
+                        item
+                        for item in recommended
+                        if _matches_recommendation_filter(item, length=length)
+                    ]
+                    non_recommended = [
+                        item
+                        for item in non_recommended
+                        if _matches_recommendation_filter(item, length=length)
                     ]
                 if search and search.strip():
                     _hydrate_recommendation_series_labels(
@@ -6809,6 +6884,7 @@ def tracked_recommendations_page(
     genre: str | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
+    length: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     connection=None,
@@ -6834,6 +6910,7 @@ def tracked_recommendations_page(
         genre=genre,
         exclude_genres=exclude_genres,
         source_id=source_id,
+        length=length,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         connection=connection,
@@ -6864,6 +6941,7 @@ def tracked_recommendations(
     genre: str | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
+    length: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     connection=None,
@@ -6892,6 +6970,7 @@ def tracked_recommendations(
             genre=genre,
             exclude_genres=exclude_genres,
             source_id=source_id,
+            length=length,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             connection=connection,
@@ -6926,6 +7005,7 @@ def tracked_recommendations(
             genre=genre,
             exclude_genres=exclude_genres,
             source_id=source_id,
+            length=length,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             connection=read_con,
@@ -10255,6 +10335,7 @@ def _recommendation_rows(
     genre: str | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
+    length: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     identity_context=None,
@@ -10420,11 +10501,13 @@ def _recommendation_rows(
         else muted_author_keys(connection=connection)
     )
     clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
+    clean_length = _validate_length_query(length)
     has_filters = bool(
         (search and search.strip())
         or (genre and genre.strip())
         or clean_exclude_genres
         or source_id is not None
+        or clean_length is not None
     )
     visible = []
     seen_recommendations = WorkIdentityIndex()
@@ -10508,6 +10591,7 @@ def _recommendation_rows(
                     or item.get("status") in {"saved", "imported"}
                     else source_id
                 ),
+                length=clean_length,
             )
         ]
     if similar_to_read is not None or similar_to_candidate is not None:
@@ -10683,6 +10767,7 @@ def recommendation_list(
     genre: str | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
+    length: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     recommended_limit: int | None = None,
@@ -10713,6 +10798,7 @@ def recommendation_list(
             genre=genre,
             exclude_genres=exclude_genres,
             source_id=source_id,
+            length=length,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             identity_context=identity_context,
@@ -10730,6 +10816,7 @@ def recommendation_list(
                 genre=genre,
                 exclude_genres=exclude_genres,
                 source_id=source_id,
+                length=length,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 include_imported=effective_include_imported,
@@ -10754,6 +10841,7 @@ def recommendation_list(
             genre=genre,
             exclude_genres=exclude_genres,
             source_id=source_id,
+            length=length,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             identity_context=identity_context,
@@ -10793,6 +10881,7 @@ def recommendations(
     genre: Annotated[str | None, Query(max_length=100)] = None,
     exclude_genre: Annotated[list[str] | None, Query()] = None,
     source_id: Annotated[int | None, Query(ge=1)] = None,
+    length: Annotated[str | None, Query(max_length=20)] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
     seed_run_id: Annotated[
@@ -10810,6 +10899,7 @@ def recommendations(
             detail="Choose either similar_to_read or similar_to_candidate, not both.",
         )
     clean_exclude_genres = _validate_exclude_genres_query(exclude_genre)
+    clean_length = _validate_length_query(length)
     page_summary: dict[str, Any] = {}
     values, run_id, has_more = tracked_recommendations_page(
         status=status,
@@ -10819,6 +10909,7 @@ def recommendations(
         genre=genre,
         exclude_genres=clean_exclude_genres,
         source_id=source_id,
+        length=clean_length,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         include_imported=status in {"saved", "imported", "all"},
