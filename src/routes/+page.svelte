@@ -160,8 +160,12 @@
     isOneTimeSourceCompleted,
     isShortlistBookStatus,
     MAX_EXCLUDE_GENRES,
+    MAX_PUBLICATION_YEAR,
+    MIN_PUBLICATION_YEAR,
     normalizeExcludeGenres,
     normalizeHydratedSlices,
+    parseBookPublicationYear,
+    readPublicationYear,
     readUrlViewState,
     reconcilePagedBooks,
     resolveNeededHydrationTarget,
@@ -509,6 +513,24 @@
         : [],
     ),
   );
+  let discoverPublishedAfterInput = $state<string>(
+    untrack(() =>
+      initialUrlState.view === "discover" &&
+      !initialUrlState.digestMode &&
+      initialUrlState.publishedAfter != null
+        ? String(initialUrlState.publishedAfter)
+        : "",
+    ),
+  );
+  let discoverPublishedBeforeInput = $state<string>(
+    untrack(() =>
+      initialUrlState.view === "discover" &&
+      !initialUrlState.digestMode &&
+      initialUrlState.publishedBefore != null
+        ? String(initialUrlState.publishedBefore)
+        : "",
+    ),
+  );
   let discoverSourceId = $state<number | null>(
     untrack(() => initialUrlState.discoverSourceId),
   );
@@ -524,6 +546,20 @@
       initialUrlState.view === "saved"
         ? [...(initialUrlState.excludeGenres ?? [])]
         : [],
+    ),
+  );
+  let savedPublishedAfterInput = $state<string>(
+    untrack(() =>
+      initialUrlState.view === "saved" && initialUrlState.publishedAfter != null
+        ? String(initialUrlState.publishedAfter)
+        : "",
+    ),
+  );
+  let savedPublishedBeforeInput = $state<string>(
+    untrack(() =>
+      initialUrlState.view === "saved" && initialUrlState.publishedBefore != null
+        ? String(initialUrlState.publishedBefore)
+        : "",
     ),
   );
   let decisionsGenre = $state("");
@@ -662,6 +698,10 @@
           .filter(Boolean)
           .join("\u001f")
       : "";
+  let previousDiscoverFilterYearKey: string =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? `${initialUrlState.publishedAfter ?? ""}:${initialUrlState.publishedBefore ?? ""}`
+      : ":";
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   const initialDecisionApiStatus =
@@ -896,13 +936,88 @@
     void excludedGenresForView(view).length;
     return "";
   }
-  function syncExcludedGenresUrl(
+  function resolvePublicationYearRange(
+    afterInput: string,
+    beforeInput: string,
+  ): {
+    publishedAfter: number | null;
+    publishedBefore: number | null;
+    error: string;
+  } {
+    const trimmedAfter = afterInput.trim();
+    const trimmedBefore = beforeInput.trim();
+    const parsedAfter = readPublicationYear(trimmedAfter);
+    const parsedBefore = readPublicationYear(trimmedBefore);
+    if (trimmedAfter.length >= 4 && parsedAfter === null) {
+      return {
+        publishedAfter: null,
+        publishedBefore: null,
+        error: `Enter a four-digit year between ${MIN_PUBLICATION_YEAR} and ${MAX_PUBLICATION_YEAR}.`,
+      };
+    }
+    if (trimmedBefore.length >= 4 && parsedBefore === null) {
+      return {
+        publishedAfter: null,
+        publishedBefore: null,
+        error: `Enter a four-digit year between ${MIN_PUBLICATION_YEAR} and ${MAX_PUBLICATION_YEAR}.`,
+      };
+    }
+    if (
+      parsedAfter !== null &&
+      parsedBefore !== null &&
+      parsedAfter > parsedBefore
+    ) {
+      return {
+        publishedAfter: null,
+        publishedBefore: null,
+        error: "From year must be earlier than or equal to To year.",
+      };
+    }
+    return {
+      publishedAfter: parsedAfter,
+      publishedBefore: parsedBefore,
+      error: "",
+    };
+  }
+  function formatPublicationYearRangeSummary(
+    publishedAfter: number | null,
+    publishedBefore: number | null,
+  ): string {
+    if (publishedAfter !== null && publishedBefore !== null) {
+      return `Showing books published ${publishedAfter}–${publishedBefore} · Undated books hidden`;
+    }
+    if (publishedAfter !== null) {
+      return `Showing books published ${publishedAfter} or later · Undated books hidden`;
+    }
+    if (publishedBefore !== null) {
+      return `Showing books published ${publishedBefore} or earlier · Undated books hidden`;
+    }
+    return "";
+  }
+  function syncViewFilterUrl(
     targetView: "discover" | "saved",
-    nextExcludedGenres: readonly string[],
+    overrides?: {
+      excludeGenres?: readonly string[];
+      publishedAfter?: number | null;
+      publishedBefore?: number | null;
+    },
   ) {
     if (typeof window === "undefined") return;
     if (activeView !== targetView) return;
     if (targetView === "discover" && digestMode) return;
+    const activeRange =
+      targetView === "saved" ? savedPublicationYearRange : discoverPublicationYearRange;
+    const nextExcludedGenres =
+      overrides?.excludeGenres ??
+      (targetView === "saved" ? savedExcludedGenres : discoverExcludedGenres);
+    const nextPublishedAfter =
+      overrides && "publishedAfter" in overrides
+        ? overrides.publishedAfter
+        : activeRange.publishedAfter;
+    const nextPublishedBefore =
+      overrides && "publishedBefore" in overrides
+        ? overrides.publishedBefore
+        : activeRange.publishedBefore;
     const currentLocation = new URL(window.location.href);
     const nextUrl = buildViewUrl(currentLocation, {
       view: targetView,
@@ -912,11 +1027,69 @@
       similarToRead: targetView === "discover" ? similarToRead : null,
       similarToCandidate: targetView === "discover" ? similarToCandidate : null,
       excludeGenres: nextExcludedGenres,
+      publishedAfter: nextPublishedAfter,
+      publishedBefore: nextPublishedBefore,
       clearDigestPeriod: !digestMode,
     });
     if (nextUrl.href !== currentLocation.href) {
       void goto(nextUrl, { replaceState: true, shallow: true });
     }
+  }
+  function syncExcludedGenresUrl(
+    targetView: "discover" | "saved",
+    nextExcludedGenres: readonly string[],
+  ) {
+    syncViewFilterUrl(targetView, { excludeGenres: nextExcludedGenres });
+  }
+  function setPublicationYearForView(
+    view: FilterableView,
+    bound: "after" | "before",
+    value: string,
+  ) {
+    if (view !== "discover" && view !== "saved") return;
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      if (bound === "after") savedPublishedAfterInput = value;
+      else savedPublishedBeforeInput = value;
+      const nextRange = resolvePublicationYearRange(
+        bound === "after" ? value : savedPublishedAfterInput,
+        bound === "before" ? value : savedPublishedBeforeInput,
+      );
+      if (!nextRange.error) {
+        syncViewFilterUrl("saved", {
+          publishedAfter: nextRange.publishedAfter,
+          publishedBefore: nextRange.publishedBefore,
+        });
+      }
+      return;
+    }
+    if (bound === "after") discoverPublishedAfterInput = value;
+    else discoverPublishedBeforeInput = value;
+    const nextRange = resolvePublicationYearRange(
+      bound === "after" ? value : discoverPublishedAfterInput,
+      bound === "before" ? value : discoverPublishedBeforeInput,
+    );
+    if (!nextRange.error) {
+      syncViewFilterUrl("discover", {
+        publishedAfter: nextRange.publishedAfter,
+        publishedBefore: nextRange.publishedBefore,
+      });
+    }
+  }
+  function clearPublicationYearsForView(view: FilterableView) {
+    if (view !== "discover" && view !== "saved") return;
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      if (!savedPublishedAfterInput && !savedPublishedBeforeInput) return;
+      savedPublishedAfterInput = "";
+      savedPublishedBeforeInput = "";
+      syncViewFilterUrl("saved", { publishedAfter: null, publishedBefore: null });
+      return;
+    }
+    if (!discoverPublishedAfterInput && !discoverPublishedBeforeInput) return;
+    discoverPublishedAfterInput = "";
+    discoverPublishedBeforeInput = "";
+    syncViewFilterUrl("discover", { publishedAfter: null, publishedBefore: null });
   }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
@@ -1031,6 +1204,8 @@
     selectedGenre: string,
     selectedSourceId: number | null = null,
     excludedGenres: readonly string[] = [],
+    publishedAfter: number | null = null,
+    publishedBefore: number | null = null,
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
@@ -1042,6 +1217,12 @@
               .filter(Boolean),
           )
         : null;
+    if (publishedAfter !== null || publishedBefore !== null) {
+      const releaseYear = parseBookPublicationYear(book.published_on);
+      if (releaseYear === null) return false;
+      if (publishedAfter !== null && releaseYear < publishedAfter) return false;
+      if (publishedBefore !== null && releaseYear > publishedBefore) return false;
+    }
     return (
       (!query ||
         `${book.title} ${book.author} ${book.series_label ?? ""} ${book.genres.join(" ")} ${book.synopsis} ${book.note ?? ""}`
@@ -1501,6 +1682,29 @@
       .filter(Boolean)
       .join("\u001f"),
   );
+  const discoverPublicationYearRange = $derived(
+    resolvePublicationYearRange(
+      discoverPublishedAfterInput,
+      discoverPublishedBeforeInput,
+    ),
+  );
+  const discoverPublishedAfter = $derived(
+    discoverPublicationYearRange.publishedAfter,
+  );
+  const discoverPublishedBefore = $derived(
+    discoverPublicationYearRange.publishedBefore,
+  );
+  const discoverYearKey = $derived(
+    `${discoverPublishedAfter ?? ""}:${discoverPublishedBefore ?? ""}`,
+  );
+  const savedPublicationYearRange = $derived(
+    resolvePublicationYearRange(
+      savedPublishedAfterInput,
+      savedPublishedBeforeInput,
+    ),
+  );
+  const savedPublishedAfter = $derived(savedPublicationYearRange.publishedAfter);
+  const savedPublishedBefore = $derived(savedPublicationYearRange.publishedBefore);
   const hasActiveDiscoverFilter = $derived(
     !digestVisible &&
       Boolean(
@@ -1508,11 +1712,13 @@
           discoverGenre.trim() ||
           discoverExcludedGenres.length > 0 ||
           effectiveDiscoverSourceId !== null ||
-          activeDiscoverSimilarKey !== "",
+          activeDiscoverSimilarKey !== "" ||
+          discoverPublishedAfter !== null ||
+          discoverPublishedBefore !== null,
       ),
   );
   const activeDiscoverFilterKey = $derived(
-    `${discoverSearch.trim().toLowerCase()}\u0000${discoverGenre.trim().toLowerCase()}\u0000${effectiveDiscoverSourceId ?? ""}\u0000${activeDiscoverSimilarKey}\u0000${discoverExcludeKey}`,
+    `${discoverSearch.trim().toLowerCase()}\u0000${discoverGenre.trim().toLowerCase()}\u0000${effectiveDiscoverSourceId ?? ""}\u0000${activeDiscoverSimilarKey}\u0000${discoverExcludeKey}\u0000${discoverYearKey}`,
   );
   const discoverQueryPending = $derived(
     hasActiveDiscoverFilter &&
@@ -1552,6 +1758,8 @@
               discoverGenre,
               effectiveDiscoverSourceId,
               discoverExcludedGenres,
+              discoverPublishedAfter,
+              discoverPublishedBefore,
             ),
         )
         .sort((left, right) => {
@@ -1610,17 +1818,23 @@
           (book) =>
             book.status === "recommended" &&
             !isAuthorMuted(book.author, mutedAuthorKeys) &&
-            (discoverExcludedGenres.length === 0 ||
+            ((discoverExcludedGenres.length === 0 &&
+              discoverPublishedAfter === null &&
+              discoverPublishedBefore === null) ||
               matchesBookFilter(
                 book,
                 discoverSearch,
                 discoverGenre,
                 effectiveDiscoverSourceId,
                 discoverExcludedGenres,
+                discoverPublishedAfter,
+                discoverPublishedBefore,
               )),
         );
     }
-    return discoverExcludedGenres.length === 0
+    return discoverExcludedGenres.length === 0 &&
+      discoverPublishedAfter === null &&
+      discoverPublishedBefore === null
       ? unfilteredDiscoverBooks
       : unfilteredDiscoverBooks.filter((book) =>
           matchesBookFilter(
@@ -1629,6 +1843,8 @@
             discoverGenre,
             effectiveDiscoverSourceId,
             discoverExcludedGenres,
+            discoverPublishedAfter,
+            discoverPublishedBefore,
           ),
         );
   });
@@ -1671,7 +1887,15 @@
   const shortlistBooks = $derived.by(() =>
     sortShortlistBooks(
       savedBooks.filter((book) =>
-        matchesBookFilter(book, savedSearch, savedGenre, null, savedExcludedGenres),
+        matchesBookFilter(
+          book,
+          savedSearch,
+          savedGenre,
+          null,
+          savedExcludedGenres,
+          savedPublishedAfter,
+          savedPublishedBefore,
+        ),
       ),
       shortlistSort,
     ),
@@ -2032,6 +2256,8 @@
     discoverSearch = "";
     discoverGenre = "";
     discoverExcludedGenres = [];
+    discoverPublishedAfterInput = "";
+    discoverPublishedBeforeInput = "";
     discoverSourceId = null;
     similarToRead = null;
     similarToCandidate = null;
@@ -2059,9 +2285,18 @@
     if (view === "saved") {
       savedSearch = "";
       savedGenre = "";
-      if (savedExcludedGenres.length > 0) {
-        savedExcludedGenres = [];
-        syncExcludedGenresUrl("saved", savedExcludedGenres);
+      const hadSavedUrlFilters =
+        savedExcludedGenres.length > 0 ||
+        Boolean(savedPublishedAfterInput || savedPublishedBeforeInput);
+      savedExcludedGenres = [];
+      savedPublishedAfterInput = "";
+      savedPublishedBeforeInput = "";
+      if (hadSavedUrlFilters) {
+        syncViewFilterUrl("saved", {
+          excludeGenres: [],
+          publishedAfter: null,
+          publishedBefore: null,
+        });
       }
       return;
     }
@@ -2076,8 +2311,15 @@
     discoverSearch = "";
     discoverGenre = "";
     const hadExcluded = discoverExcludedGenres.length > 0;
+    const hadYears = Boolean(
+      discoverPublishedAfterInput || discoverPublishedBeforeInput,
+    );
     if (hadExcluded) {
       discoverExcludedGenres = [];
+    }
+    if (hadYears) {
+      discoverPublishedAfterInput = "";
+      discoverPublishedBeforeInput = "";
     }
     discoverLoadError = "";
     if (discoverSourceId !== null) {
@@ -2086,8 +2328,12 @@
     if (similarToRead !== null || similarToCandidate !== null) {
       selectDiscoverSimilar(null);
     }
-    if (hadExcluded) {
-      syncExcludedGenresUrl("discover", discoverExcludedGenres);
+    if (hadExcluded || hadYears) {
+      syncViewFilterUrl("discover", {
+        excludeGenres: [],
+        publishedAfter: null,
+        publishedBefore: null,
+      });
     }
   }
 
@@ -2757,6 +3003,14 @@
         savedExcludedGenres,
         excludeGenres:
           activeView === "saved" ? savedExcludedGenres : discoverExcludedGenres,
+        discoverPublishedAfter,
+        discoverPublishedBefore,
+        savedPublishedAfter,
+        savedPublishedBefore,
+        publishedAfter:
+          activeView === "saved" ? savedPublishedAfter : discoverPublishedAfter,
+        publishedBefore:
+          activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -2784,6 +3038,30 @@
       }
       if (patch.savedExcludedGenres !== undefined) {
         savedExcludedGenres = [...patch.savedExcludedGenres];
+      }
+      if (patch.discoverPublishedAfter !== undefined) {
+        discoverPublishedAfterInput =
+          patch.discoverPublishedAfter !== null
+            ? String(patch.discoverPublishedAfter)
+            : "";
+      }
+      if (patch.discoverPublishedBefore !== undefined) {
+        discoverPublishedBeforeInput =
+          patch.discoverPublishedBefore !== null
+            ? String(patch.discoverPublishedBefore)
+            : "";
+      }
+      if (patch.savedPublishedAfter !== undefined) {
+        savedPublishedAfterInput =
+          patch.savedPublishedAfter !== null
+            ? String(patch.savedPublishedAfter)
+            : "";
+      }
+      if (patch.savedPublishedBefore !== undefined) {
+        savedPublishedBeforeInput =
+          patch.savedPublishedBefore !== null
+            ? String(patch.savedPublishedBefore)
+            : "";
       }
       if (
         (patch.similarToRead !== undefined ||
@@ -3074,6 +3352,10 @@
       discoverSourceId: effectiveDiscoverSourceId,
       excludeGenres:
         activeView === "saved" ? savedExcludedGenres : discoverExcludedGenres,
+      publishedAfter:
+        activeView === "saved" ? savedPublishedAfter : discoverPublishedAfter,
+      publishedBefore:
+        activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
       clearDigestPeriod: !preserveDigestPeriod,
     });
     await goto(refreshUrl, { replace: true, reset: false, refreshAll: true });
@@ -3478,6 +3760,8 @@
             discoverGenre,
             effectiveDiscoverSourceId,
             discoverExcludedGenres,
+            discoverPublishedAfter,
+            discoverPublishedBefore,
           ),
       );
     } else {
@@ -3683,6 +3967,8 @@
             discoverGenre,
             effectiveDiscoverSourceId,
             discoverExcludedGenres,
+            discoverPublishedAfter,
+            discoverPublishedBefore,
           ),
         queriedDecisionApiStatus: activeDecisionApiStatus,
         hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
@@ -5646,6 +5932,8 @@
       sourceId: effectiveDiscoverSourceId,
       similarToRead,
       similarToCandidate,
+      publishedAfter: discoverPublishedAfter,
+      publishedBefore: discoverPublishedBefore,
       digestRequested,
       digestVisible,
       ssrRunId: data.recommendation_run_id ?? "",
@@ -5683,6 +5971,8 @@
           discoverGenre,
           effectiveDiscoverSourceId,
           discoverExcludedGenres,
+          discoverPublishedAfter,
+          discoverPublishedBefore,
         ),
       queriedDecisionApiStatus: activeDecisionApiStatus,
       hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
@@ -5751,6 +6041,8 @@
     selectedSimilarToRead: number | null = null,
     selectedSimilarToCandidate: number | null = null,
     selectedExcludeGenres: readonly string[] = [],
+    selectedPublishedAfter: number | null = null,
+    selectedPublishedBefore: number | null = null,
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -5760,6 +6052,8 @@
       selectedSimilarToRead,
       selectedSimilarToCandidate,
       selectedExcludeGenres,
+      selectedPublishedAfter,
+      selectedPublishedBefore,
     );
   }
 
@@ -6160,6 +6454,10 @@
         digestMode: false,
         excludeGenres:
           activeView === "saved" ? savedExcludedGenres : discoverExcludedGenres,
+        publishedAfter:
+          activeView === "saved" ? savedPublishedAfter : discoverPublishedAfter,
+        publishedBefore:
+          activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
         clearDigestPeriod: true,
       });
       void goto(nextUrl, { shallow: true });
@@ -7217,6 +7515,9 @@
     const selectedGenre = discoverGenre.trim();
     const selectedExcludeGenres = [...discoverExcludedGenres];
     const selectedExcludeKey = discoverExcludeKey;
+    const selectedPublishedAfter = discoverPublishedAfter;
+    const selectedPublishedBefore = discoverPublishedBefore;
+    const selectedYearKey = discoverYearKey;
     const selectedSourceId = effectiveDiscoverSourceId;
     const selectedSimilarToRead = similarToRead;
     const selectedSimilarToCandidate = similarToCandidate;
@@ -7238,6 +7539,7 @@
       previousDiscoverFilterSourceId = selectedSourceId;
       previousDiscoverFilterSimilarKey = selectedSimilarKey;
       previousDiscoverFilterExcludeKey = selectedExcludeKey;
+      previousDiscoverFilterYearKey = selectedYearKey;
       if (!inDiscover && untrack(() => discoverRunRetryMode) === "pagination") {
         discoverLoading = false;
         discoverLoadError = "";
@@ -7283,9 +7585,11 @@
       previousDiscoverFilterSimilarKey !== selectedSimilarKey;
     const excludeChanged =
       previousDiscoverFilterExcludeKey !== selectedExcludeKey;
+    const yearChanged = previousDiscoverFilterYearKey !== selectedYearKey;
     previousDiscoverFilterSourceId = selectedSourceId;
     previousDiscoverFilterSimilarKey = selectedSimilarKey;
     previousDiscoverFilterExcludeKey = selectedExcludeKey;
+    previousDiscoverFilterYearKey = selectedYearKey;
     if (discoverSession.getInFlightFilterKey() === key) return;
     if (loadedKey === key) {
       filteredDiscoverPending = false;
@@ -7302,9 +7606,13 @@
         !selectedGenre &&
         (selectedSourceId !== null ||
           selectedSimilarKey !== "" ||
-          selectedExcludeKey !== ""))
+          selectedExcludeKey !== "" ||
+          selectedPublishedAfter !== null ||
+          selectedPublishedBefore !== null))
         ? 0
-        : FILTER_DEBOUNCE_MS;
+        : yearChanged
+          ? FILTER_DEBOUNCE_MS
+          : FILTER_DEBOUNCE_MS;
     if (delay === 0) {
       void fetchInitialFilteredDiscover(
         key,
@@ -7314,6 +7622,8 @@
         selectedSimilarToRead,
         selectedSimilarToCandidate,
         selectedExcludeGenres,
+        selectedPublishedAfter,
+        selectedPublishedBefore,
       );
       return;
     }
@@ -7327,6 +7637,8 @@
         selectedSimilarToRead,
         selectedSimilarToCandidate,
         selectedExcludeGenres,
+        selectedPublishedAfter,
+        selectedPublishedBefore,
       );
     }, delay);
     return () => {
@@ -7450,6 +7762,8 @@
           similarToRead,
           similarToCandidate,
           excludeGenres: discoverExcludedGenres,
+          publishedAfter: discoverPublishedAfter,
+          publishedBefore: discoverPublishedBefore,
           clearDigestPeriod: !digestMode,
         });
         if (nextUrl.href !== currentLocation.href) {
@@ -8161,6 +8475,32 @@
         {@const viewGenres = genresForView(view)}
         {@const viewSupportsGenreExclusion =
           (view === "discover" && !digestVisible) || view === "saved"}
+        {@const viewSupportsYearFilter =
+          (view === "discover" && !digestVisible) || view === "saved"}
+        {@const viewPublishedAfterInput =
+          view === "saved"
+            ? savedPublishedAfterInput
+            : view === "discover"
+              ? discoverPublishedAfterInput
+              : ""}
+        {@const viewPublishedBeforeInput =
+          view === "saved"
+            ? savedPublishedBeforeInput
+            : view === "discover"
+              ? discoverPublishedBeforeInput
+              : ""}
+        {@const viewPublicationYearRange = viewSupportsYearFilter
+          ? view === "saved"
+            ? savedPublicationYearRange
+            : discoverPublicationYearRange
+          : { publishedAfter: null, publishedBefore: null, error: "" }}
+        {@const viewHasYearFilter =
+          viewPublicationYearRange.publishedAfter !== null ||
+          viewPublicationYearRange.publishedBefore !== null}
+        {@const viewYearSummaryText = formatPublicationYearRangeSummary(
+          viewPublicationYearRange.publishedAfter,
+          viewPublicationYearRange.publishedBefore,
+        )}
         {@const viewExcludedGenres = viewSupportsGenreExclusion
           ? excludedGenresForView(view)
           : []}
@@ -8176,6 +8516,7 @@
           viewSearch.trim() ||
             viewGenre.trim() ||
             viewExcludedGenres.length > 0 ||
+            viewHasYearFilter ||
             (view === "discover" &&
               (effectiveDiscoverSourceId !== null || hasActiveDiscoverSimilar)),
         )}
@@ -8333,6 +8674,43 @@
                   {#each viewAvailableExcludeGenres as genre (genre)}<option value={genre}>{genre}</option>{/each}
                 </LabeledSelect>
               {/if}
+              {#if viewSupportsYearFilter}
+                <div class="flex min-w-0 items-end gap-1.5">
+                  <label class="block min-w-0 flex-1 text-xs font-medium text-surface-700-300 sm:w-24 sm:flex-none">
+                    <span>From year<span class="sr-only"> {view === "saved" ? "for shortlist" : "for books"}</span></span>
+                    <input
+                      type="number"
+                      inputmode="numeric"
+                      min={MIN_PUBLICATION_YEAR}
+                      max={MAX_PUBLICATION_YEAR}
+                      step="1"
+                      placeholder="YYYY"
+                      data-year-filter="after"
+                      aria-invalid={viewPublicationYearRange.error ? "true" : undefined}
+                      value={viewPublishedAfterInput}
+                      oninput={(event) => setPublicationYearForView(view, "after", event.currentTarget.value)}
+                      class="input mt-1 min-h-11 w-full px-2.5 text-center preset-tonal-surface"
+                    />
+                  </label>
+                  <span class="flex min-h-11 items-center text-xs text-surface-600-400" aria-hidden="true">–</span>
+                  <label class="block min-w-0 flex-1 text-xs font-medium text-surface-700-300 sm:w-24 sm:flex-none">
+                    <span>To year<span class="sr-only"> {view === "saved" ? "for shortlist" : "for books"}</span></span>
+                    <input
+                      type="number"
+                      inputmode="numeric"
+                      min={MIN_PUBLICATION_YEAR}
+                      max={MAX_PUBLICATION_YEAR}
+                      step="1"
+                      placeholder="YYYY"
+                      data-year-filter="before"
+                      aria-invalid={viewPublicationYearRange.error ? "true" : undefined}
+                      value={viewPublishedBeforeInput}
+                      oninput={(event) => setPublicationYearForView(view, "before", event.currentTarget.value)}
+                      class="input mt-1 min-h-11 w-full px-2.5 text-center preset-tonal-surface"
+                    />
+                  </label>
+                </div>
+              {/if}
               {#if view === "discover" && !digestVisible && discoverSources.length > 0}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
@@ -8356,6 +8734,8 @@
                   <option value="score">Best match</option>
                   <option value="oldest_saved">Longest waiting</option>
                   <option value="newest_saved">Recently saved</option>
+                  <option value="published_newest">Newest published</option>
+                  <option value="published_oldest">Oldest published</option>
                   <option value="title">Title A–Z</option>
                   <option value="author">Author A–Z</option>
                 </LabeledSelect>
@@ -8402,6 +8782,26 @@
               Clear exclusions
             </button>
           </section>
+        {/if}
+        {#if viewSupportsYearFilter && (viewHasYearFilter || viewPublicationYearRange.error)}
+          <div
+            data-year-filter-helper
+            class="mb-6 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-sm sm:px-0"
+          >
+            {#if viewPublicationYearRange.error}
+              <p class="text-error-700-300">{viewPublicationYearRange.error}</p>
+            {:else}
+              <p class="text-surface-700-300">{viewYearSummaryText}</p>
+            {/if}
+            <button
+              type="button"
+              data-clear-year-filter
+              class="focus-ring inline-flex min-h-11 shrink-0 items-center px-1 text-sm font-medium text-primary-700-300 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-900-100"
+              onclick={() => clearPublicationYearsForView(view)}
+            >
+              Clear years
+            </button>
+          </div>
         {/if}
         {#if view === "discover" && !digestVisible && discoverSourceNotice}
           <InlineAlert

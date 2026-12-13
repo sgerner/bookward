@@ -564,6 +564,8 @@ export type DiscoverSessionContext = {
   sourceId?: number | null;
   similarToRead?: number | null;
   similarToCandidate?: number | null;
+  publishedAfter?: number | null;
+  publishedBefore?: number | null;
   digestRequested: boolean;
   digestVisible?: boolean;
   ssrRunId: string;
@@ -665,6 +667,8 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedSimilarToRead?: number | null,
     selectedSimilarToCandidate?: number | null,
     selectedExcludeGenres?: readonly string[],
+    selectedPublishedAfter?: number | null,
+    selectedPublishedBefore?: number | null,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1267,6 +1271,8 @@ export function createDiscoverSessionController<
     selectedSimilarToRead: number | null = null,
     selectedSimilarToCandidate: number | null = null,
     selectedExcludeGenres: readonly string[] = [],
+    selectedPublishedAfter: number | null = null,
+    selectedPublishedBefore: number | null = null,
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1322,6 +1328,12 @@ export function createDiscoverSessionController<
             : {}),
           ...(normalizedSimilarToCandidate !== null
             ? { similarToCandidate: normalizedSimilarToCandidate }
+            : {}),
+          ...(selectedPublishedAfter !== null
+            ? { publishedAfter: selectedPublishedAfter }
+            : {}),
+          ...(selectedPublishedBefore !== null
+            ? { publishedBefore: selectedPublishedBefore }
             : {}),
         },
         headers: ctx.headers,
@@ -1476,6 +1488,8 @@ export function createDiscoverSessionController<
       ctx.similarToRead ?? null,
       ctx.similarToCandidate ?? null,
       ctx.excludeGenres ?? [],
+      ctx.publishedAfter ?? null,
+      ctx.publishedBefore ?? null,
     );
   }
 
@@ -1576,6 +1590,12 @@ export function createDiscoverSessionController<
                 : {}),
               ...(normalizedSimilarToCandidate !== null
                 ? { similarToCandidate: normalizedSimilarToCandidate }
+                : {}),
+              ...(ctx.publishedAfter !== undefined && ctx.publishedAfter !== null
+                ? { publishedAfter: ctx.publishedAfter }
+                : {}),
+              ...(ctx.publishedBefore !== undefined && ctx.publishedBefore !== null
+                ? { publishedBefore: ctx.publishedBefore }
                 : {}),
             }
           : {}),

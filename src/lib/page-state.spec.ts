@@ -4384,5 +4384,118 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(state.discoverExcludedGenres).toEqual([]);
     expect(state.savedExcludedGenres).toEqual(["Horror"]);
   });
+
+  it("reads, builds, and preserves publication year bounds across Discover and Shortlist URLs", () => {
+    const discoverUrl = new URL(
+      "http://bookward.test/?published_after=2020&published_before=2025",
+    );
+    expect(readUrlViewState(discoverUrl)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      publishedAfter: 2020,
+      publishedBefore: 2025,
+    });
+
+    // Inverted bounds are ignored when reading URL state
+    const invertedUrl = new URL(
+      "http://bookward.test/?published_after=2025&published_before=2020",
+    );
+    expect(readUrlViewState(invertedUrl).publishedAfter).toBeUndefined();
+    expect(readUrlViewState(invertedUrl).publishedBefore).toBeUndefined();
+
+    // Shortlist URL round-trips publication year bounds
+    const shortlistUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      publishedAfter: 1980,
+      publishedBefore: 1999,
+    });
+    expect(shortlistUrl.pathname + shortlistUrl.search).toBe(
+      "/?view=saved&published_after=1980&published_before=1999",
+    );
+    expect(readUrlViewState(shortlistUrl)).toEqual({
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      publishedAfter: 1980,
+      publishedBefore: 1999,
+    });
+
+    // Digest mode and non-Discover/Shortlist views drop publication year params
+    const digestUrl = new URL(
+      "http://bookward.test/?view=discover&digest=1&published_after=2020",
+    );
+    expect(readUrlViewState(digestUrl).publishedAfter).toBeUndefined();
+    const decisionsUrl = buildViewUrl(shortlistUrl, {
+      view: "decisions",
+      decisionFilter: "rejected",
+      publishedAfter: 1980,
+      publishedBefore: 1999,
+    });
+    expect(decisionsUrl.pathname + decisionsUrl.search).toBe(
+      "/?view=decisions&filter=rejected",
+    );
+
+    // Recommendation query serialization includes valid bounds
+    const params = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 8,
+      offset: 0,
+      publishedAfter: 2024,
+      publishedBefore: 2026,
+    });
+    expect(params.get("published_after")).toBe("2024");
+    expect(params.get("published_before")).toBe("2026");
+
+    // Per-view navigation preserves Discover vs Shortlist year bounds and goHome clears Discover
+    let currentUrl = new URL("http://bookward.test/?published_after=2024");
+    let state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      discoverPublishedAfter: 2024,
+      discoverPublishedBefore: null,
+      savedPublishedAfter: 1980,
+      savedPublishedBefore: 1999,
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL(currentUrl.href),
+      pushUrl: (nextUrl) => {
+        currentUrl = new URL(nextUrl.href);
+      },
+    });
+
+    controller.go("saved");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?view=saved&published_after=1980&published_before=1999",
+    );
+
+    controller.go("discover");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?published_after=2024",
+    );
+
+    controller.goHome();
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverPublishedAfter).toBeNull();
+    expect(state.discoverPublishedBefore).toBeNull();
+    expect(state.savedPublishedAfter).toBe(1980);
+    expect(state.savedPublishedBefore).toBe(1999);
+  });
 });
 

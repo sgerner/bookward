@@ -146,4 +146,43 @@ describe("GET /api/recommendations proxy", () => {
     expect(response.status).toBe(400);
     expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
   });
+
+  it("forwards valid published_after and published_before bounds to engine", async () => {
+    mockedEngineWithHeaders.mockReset();
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [],
+      headers: new Headers({ "X-Bookward-Has-More": "false" }),
+    });
+
+    const response = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&published_after=2020&published_before=2025",
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngineWithHeaders).toHaveBeenCalledTimes(1);
+    const [path] = mockedEngineWithHeaders.mock.calls[0];
+    const forwarded = new URL(`http://engine.local${path}`);
+    expect(forwarded.searchParams.get("published_after")).toBe("2020");
+    expect(forwarded.searchParams.get("published_before")).toBe("2025");
+  });
+
+  it("rejects out-of-range or inverted publication year bounds with HTTP 400", async () => {
+    mockedEngineWithHeaders.mockReset();
+    for (const query of [
+      "published_after=999",
+      "published_before=2101",
+      "published_after=abcd",
+      "published_after=2025&published_before=2020",
+    ]) {
+      const response = await GET(
+        makeEvent(`http://bookward.test/api/recommendations?status=recommended&${query}`),
+      );
+      expect(response.status).toBe(400);
+      const body = await response.json();
+      expect(typeof body.message).toBe("string");
+      expect(body.message.length).toBeGreaterThan(0);
+    }
+    expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
+  });
 });
