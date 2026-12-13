@@ -10245,26 +10245,49 @@ def _normalize_saved_at_iso(value: Any) -> str | None:
     return parsed.isoformat().replace("+00:00", "Z")
 
 
-def _saved_at_projection_sql(candidate_alias: str = "c") -> str:
-    librarr_ts = "COALESCE(NULLIF(TRIM(li.updated_at), ''), NULLIF(TRIM(li.created_at), ''))"
-    return (
-        f"CASE WHEN {candidate_alias}.status IN ('saved','imported') THEN "
-        "COALESCE("
+def _has_librarr_imports_table(con=None) -> bool:
+    """Return True when ``librarr_imports`` exists on ``con`` (or the active DB)."""
+    sql = "SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='librarr_imports'"
+    try:
+        if con is not None:
+            return con.execute(sql).fetchone() is not None
+        return row(sql) is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _saved_at_projection_sql(
+    candidate_alias: str = "c",
+    *,
+    include_librarr_imports: bool = True,
+) -> str:
+    clauses = [
         "NULLIF(TRIM((SELECT f.created_at FROM feedback f "
         f"WHERE f.candidate_id={candidate_alias}.id AND {feedback_active_sql('f')} AND f.action='save' "
-        "ORDER BY f.id DESC LIMIT 1)), ''),"
-        f"NULLIF(TRIM((SELECT {librarr_ts} FROM librarr_imports li "
-        f"WHERE li.candidate_id={candidate_alias}.id AND li.status='complete' "
-        f"AND {librarr_ts} IS NOT NULL "
-        f"ORDER BY {librarr_ts} ASC, li.id ASC LIMIT 1)), ''),"
-        f"NULLIF(TRIM({candidate_alias}.created_at), '')"
-        ") ELSE NULL END"
+        "ORDER BY f.id DESC LIMIT 1)), '')",
+    ]
+    if include_librarr_imports:
+        librarr_ts = "COALESCE(NULLIF(TRIM(li.updated_at), ''), NULLIF(TRIM(li.created_at), ''))"
+        clauses.append(
+            f"NULLIF(TRIM((SELECT {librarr_ts} FROM librarr_imports li "
+            f"WHERE li.candidate_id={candidate_alias}.id AND li.status='complete' "
+            f"AND {librarr_ts} IS NOT NULL "
+            f"ORDER BY {librarr_ts} ASC, li.id ASC LIMIT 1)), '')"
+        )
+    clauses.append(f"NULLIF(TRIM({candidate_alias}.created_at), '')")
+    return (
+        f"CASE WHEN {candidate_alias}.status IN ('saved','imported') THEN "
+        f"COALESCE({','.join(clauses)}) ELSE NULL END"
     )
 
 
 def _resolve_candidate_saved_at_in_connection(con, candidate_id: int) -> str | None:
+    projection = _saved_at_projection_sql(
+        "c",
+        include_librarr_imports=_has_librarr_imports_table(con),
+    )
     resolved = con.execute(
-        f"SELECT {_saved_at_projection_sql('c')} AS saved_at FROM candidates c WHERE c.id=?",
+        f"SELECT {projection} AS saved_at FROM candidates c WHERE c.id=?",
         (candidate_id,),
     ).fetchone()
     if not resolved:
@@ -10373,7 +10396,9 @@ def _recommendation_rows(
             clauses.append(f"c.status IN ({placeholders})")
             params.extend(statuses)
     projection = _candidate_quality_identity_projection(connection)
-    saved_at_projection = f"{_saved_at_projection_sql('c')} saved_at"
+    saved_at_projection = (
+        f"{_saved_at_projection_sql('c', include_librarr_imports=_has_librarr_imports_table(connection))} saved_at"
+    )
     select_fields = (
         f"c.*,s.name source_name,s.url _source_feed_url,COALESCE(s.enabled, 0) source_enabled,"
         f"q.metadata_confidence,{projection},{saved_at_projection}"
