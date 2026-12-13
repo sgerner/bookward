@@ -677,11 +677,26 @@
   let filteredDiscoverHasMore = $state(
     Boolean(initialHydratedDiscoverFilteredSlice?.has_more),
   );
+  function buildDiscoverFilterKey(params: {
+    search?: string;
+    genre?: string;
+    sourceId?: number | null;
+    similarKey?: string;
+    excludeKey?: string;
+    yearKey?: string;
+  }): string {
+    return `${(params.search ?? "").trim().toLowerCase()}\u0000${(params.genre ?? "").trim().toLowerCase()}\u0000${params.sourceId ?? ""}\u0000${params.similarKey ?? ""}\u0000${params.excludeKey ?? ""}\u0000${params.yearKey ?? ":"}`;
+  }
   let filteredDiscoverLoadedKey = $state(
     initialHydratedDiscoverSimilarSlice
-      ? `\u0000\u0000${initialHydratedDiscoverSimilarSlice.source_id ?? ""}\u0000${initialSimilarFilterKey}\u0000`
+      ? buildDiscoverFilterKey({
+          sourceId: initialHydratedDiscoverSimilarSlice.source_id,
+          similarKey: initialSimilarFilterKey,
+        })
       : initialHydratedDiscoverSourceSlice
-        ? `\u0000\u0000${initialHydratedDiscoverSourceSlice.source_id}\u0000\u0000`
+        ? buildDiscoverFilterKey({
+            sourceId: initialHydratedDiscoverSourceSlice.source_id,
+          })
         : "",
   );
   let filteredDiscoverCommitted = $state(
@@ -1718,7 +1733,14 @@
       ),
   );
   const activeDiscoverFilterKey = $derived(
-    `${discoverSearch.trim().toLowerCase()}\u0000${discoverGenre.trim().toLowerCase()}\u0000${effectiveDiscoverSourceId ?? ""}\u0000${activeDiscoverSimilarKey}\u0000${discoverExcludeKey}\u0000${discoverYearKey}`,
+    buildDiscoverFilterKey({
+      search: discoverSearch,
+      genre: discoverGenre,
+      sourceId: effectiveDiscoverSourceId,
+      similarKey: activeDiscoverSimilarKey,
+      excludeKey: discoverExcludeKey,
+      yearKey: discoverYearKey,
+    }),
   );
   const discoverQueryPending = $derived(
     hasActiveDiscoverFilter &&
@@ -7260,16 +7282,20 @@
         unfilteredDiscoverHasMore = nextRecommendationsHasMore;
       }
       const discoverSimilarSliceKey = nextDiscoverSimilarSlice
-        ? `\u0000\u0000\u0000${
-            nextDiscoverSimilarSlice.similar_to_read !== null
-              ? `read:${nextDiscoverSimilarSlice.similar_to_read}`
-              : nextDiscoverSimilarSlice.similar_to_candidate !== null
-                ? `candidate:${nextDiscoverSimilarSlice.similar_to_candidate}`
-                : ""
-          }`
+        ? buildDiscoverFilterKey({
+            sourceId: nextDiscoverSimilarSlice.source_id,
+            similarKey:
+              nextDiscoverSimilarSlice.similar_to_read !== null
+                ? `read:${nextDiscoverSimilarSlice.similar_to_read}`
+                : nextDiscoverSimilarSlice.similar_to_candidate !== null
+                  ? `candidate:${nextDiscoverSimilarSlice.similar_to_candidate}`
+                  : "",
+          })
         : "";
       const discoverSliceKey = nextDiscoverSourceSlice
-        ? `\u0000\u0000${nextDiscoverSourceSlice.source_id}\u0000`
+        ? buildDiscoverFilterKey({
+            sourceId: nextDiscoverSourceSlice.source_id,
+          })
         : "";
       const currentDiscoverFilterKey = untrack(() => activeDiscoverFilterKey);
       const currentFilteredOffset = untrack(() => filteredDiscoverOffset);
