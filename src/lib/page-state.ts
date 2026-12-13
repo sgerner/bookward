@@ -717,6 +717,10 @@ export function buildActiveWorkspaceReloadUrl(params: {
   discoverSourceId?: number | null;
   similarToRead?: number | null;
   similarToCandidate?: number | null;
+  excludeGenres?: readonly string[];
+  publishedAfter?: number | null;
+  publishedBefore?: number | null;
+  seriesMode?: SeriesMode;
   preserveDigestPeriod?: boolean;
 }): URL {
   return buildViewUrl(params.baseUrl, {
@@ -726,6 +730,10 @@ export function buildActiveWorkspaceReloadUrl(params: {
     discoverSourceId: params.discoverSourceId,
     similarToRead: params.similarToRead,
     similarToCandidate: params.similarToCandidate,
+    excludeGenres: params.excludeGenres,
+    publishedAfter: params.publishedAfter,
+    publishedBefore: params.publishedBefore,
+    seriesMode: params.seriesMode,
     clearDigestPeriod: !params.preserveDigestPeriod,
   });
 }

@@ -2996,6 +2996,13 @@
       discoverSourceId,
       similarToRead,
       similarToCandidate,
+      excludeGenres:
+        activeView === "saved" ? savedExcludedGenres : discoverExcludedGenres,
+      publishedAfter:
+        activeView === "saved" ? savedPublishedAfter : discoverPublishedAfter,
+      publishedBefore:
+        activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
+      seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
       preserveDigestPeriod,
     });
     if (
@@ -8496,6 +8503,13 @@
       viewSearch.trim() ||
         viewGenre.trim() ||
         viewLength !== "" ||
+        excludedGenresForView(view).length > 0 ||
+        (view === "discover" && !digestVisible
+          ? discoverPublishedAfter !== null || discoverPublishedBefore !== null
+          : view === "saved"
+            ? savedPublishedAfter !== null || savedPublishedBefore !== null
+            : false) ||
+        seriesModeForView(view) !== "all" ||
         (view === "discover" &&
           (effectiveDiscoverSourceId !== null || hasActiveDiscoverSimilar)),
     );
