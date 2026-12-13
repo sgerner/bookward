@@ -71,6 +71,7 @@ EVENT_TYPES = {
     "save",
     "reject",
     "maybe_later",
+    "dnf",
     "restore",
     "read",
 }
@@ -90,7 +91,7 @@ HISTORICAL_READ_SOURCES = frozenset(
         "custom_csv",
     }
 )
-INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "maybe_later", "hidden", "checked"})
+INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "maybe_later", "dnf", "hidden", "checked"})
 READ_OUTCOME_LABEL_KINDS = (
     "completed_unrated",
     "rating_positive",
@@ -211,7 +212,7 @@ def _discover_impression_sql(alias: str = "recommendation_impressions") -> str:
         f"AND ("
         f"SELECT 1 FROM recommendation_events pe "
         f"WHERE pe.candidate_id = {alias}.candidate_id "
-        f"AND pe.event_type IN ('save', 'reject', 'maybe_later', 'librarr_import') "
+        f"AND pe.event_type IN ('save', 'reject', 'maybe_later', 'dnf', 'librarr_import') "
         f"AND julianday(pe.occurred_at) < julianday({alias}.presented_at) "
         f"AND ("
         f"SELECT 1 FROM recommendation_events re "
@@ -505,7 +506,7 @@ def active_save_run_ids_in_connection(
             "SELECT e.candidate_id, e.event_type, e.run_id "
             "FROM recommendation_events e "
             f"WHERE e.candidate_id IN ({placeholders}) "
-            "AND e.event_type IN ('save', 'restore', 'reject', 'maybe_later') "
+            "AND e.event_type IN ('save', 'restore', 'reject', 'maybe_later', 'dnf') "
             f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
             f"AND {event_not_undone_feedback_sql('e', 'f')} "
             f"ORDER BY e.candidate_id ASC, datetime({normalized_date_sql('e.occurred_at')}) DESC, e.id DESC",
@@ -656,7 +657,7 @@ def record_event_in_connection(
         latest_lifecycle = con.execute(
             "SELECT e.id,e.event_key,e.run_id,e.event_type FROM recommendation_events e "
             "WHERE e.candidate_id=? AND e.event_type IN "
-            "('save','reject','maybe_later','restore','read','librarr_import') "
+            "('save','reject','maybe_later','dnf','restore','read','librarr_import') "
             f"AND {event_not_undo_compensation_sql('e')} "
             f"AND {event_not_undone_feedback_sql('e', 'f')} "
             f"ORDER BY datetime({normalized_date_sql('e.occurred_at')}) DESC, e.id DESC LIMIT 1",
