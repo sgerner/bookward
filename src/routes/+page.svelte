@@ -23,6 +23,7 @@
     KeyRound,
     Library,
     Link2,
+    NotebookPen,
     RefreshCw,
     RotateCcwClock,
     Search,
@@ -36,6 +37,7 @@
   import BookCoverTrigger from "#lib/components/BookCoverTrigger.svelte";
   import ChipToggle from "#lib/components/ChipToggle.svelte";
   import DiscoverLoadMoreFooter from "#lib/components/DiscoverLoadMoreFooter.svelte";
+  import FormField from "#lib/components/FormField.svelte";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
   import LogoutMenuForm from "#lib/components/LogoutMenuForm.svelte";
@@ -74,6 +76,11 @@
     resolveBrowserTimeZone,
     type DateOverridePatch,
   } from "#lib/reading-history-dates.js";
+  import {
+    CANDIDATE_NOTE_LENGTH_VALIDATION_MESSAGE,
+    MAX_CANDIDATE_NOTE_LENGTH,
+    normalizeCandidateNote,
+  } from "#lib/reading-history-reviews.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import {
     clientFetchErrorMessage,
@@ -774,6 +781,11 @@
   let checkedBookStatusOverrides = $state<Record<number, string>>({});
   let librarrMediaTypeOverride = $state<MediaType | null>(null);
   let bookStatusOverrides = $state<Record<number, string>>({});
+  let bookNoteOverrides = $state<Record<number, string>>({});
+  let openBookNoteIds = $state<Set<number>>(new Set());
+  let bookNoteDrafts = $state<Record<number, string>>({});
+  let bookNoteErrors = $state<Record<number, string>>({});
+  let pendingBookNoteIds = $state<Set<number>>(new Set());
   const hasUncommittedBookStatusOverrides = $derived(
     Object.keys(bookStatusOverrides).length > 0,
   );
@@ -861,7 +873,7 @@
     const genre = selectedGenre.trim().toLowerCase();
     return (
       (!query ||
-        `${book.title} ${book.author} ${book.series_label ?? ""} ${book.genres.join(" ")} ${book.synopsis}`
+        `${book.title} ${book.author} ${book.series_label ?? ""} ${book.genres.join(" ")} ${book.synopsis} ${book.note ?? ""}`
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
@@ -876,9 +888,16 @@
   }
   function withStatusOverride(book: PageBook): PageBook {
     const status = bookStatusOverrides[book.id];
-    return normalizeBookProvenance(
-      status === undefined ? book : { ...book, status },
-    );
+    const note = bookNoteOverrides[book.id];
+    const patched =
+      status === undefined && note === undefined
+        ? book
+        : {
+            ...book,
+            ...(status !== undefined ? { status } : {}),
+            ...(note !== undefined ? { note } : {}),
+          };
+    return normalizeBookProvenance(patched);
   }
   function withSliceStatusOverride(
     book: PageBook,
@@ -887,7 +906,15 @@
     fromFallback = false,
   ): PageBook {
     const status = bookStatusOverrides[book.id];
-    const nextBook = status === undefined ? book : { ...book, status };
+    const note = bookNoteOverrides[book.id];
+    const nextBook =
+      status === undefined && note === undefined
+        ? book
+        : {
+            ...book,
+            ...(status !== undefined ? { status } : {}),
+            ...(note !== undefined ? { note } : {}),
+          };
     if (nextBook.status !== "recommended") {
       return nextBook.recommendation_run_id
         ? { ...nextBook, recommendation_run_id: "" }
@@ -913,6 +940,124 @@
     return nextBook.recommendation_run_id === restoredRunId
       ? nextBook
       : { ...nextBook, recommendation_run_id: restoredRunId };
+  }
+  function clearBookNoteError(bookId: number) {
+    if (!(bookId in bookNoteErrors)) return;
+    const next = { ...bookNoteErrors };
+    delete next[bookId];
+    bookNoteErrors = next;
+  }
+  function resetBookNoteState() {
+    bookNoteOverrides = {};
+    openBookNoteIds = new Set();
+    bookNoteDrafts = {};
+    bookNoteErrors = {};
+    pendingBookNoteIds = new Set();
+  }
+  async function openBookNoteEditor(book: PageBook) {
+    const nextOpen = new Set(openBookNoteIds);
+    nextOpen.add(book.id);
+    openBookNoteIds = nextOpen;
+    if (!Object.prototype.hasOwnProperty.call(bookNoteDrafts, book.id)) {
+      bookNoteDrafts = { ...bookNoteDrafts, [book.id]: book.note ?? "" };
+    }
+    clearBookNoteError(book.id);
+    await tick();
+    if (typeof document !== "undefined") {
+      document.getElementById(`book-note-${book.id}`)?.focus();
+    }
+  }
+  function closeBookNoteEditor(bookId: number) {
+    if (openBookNoteIds.has(bookId)) {
+      const nextOpen = new Set(openBookNoteIds);
+      nextOpen.delete(bookId);
+      openBookNoteIds = nextOpen;
+    }
+    if (bookId in bookNoteDrafts) {
+      const nextDrafts = { ...bookNoteDrafts };
+      delete nextDrafts[bookId];
+      bookNoteDrafts = nextDrafts;
+    }
+    clearBookNoteError(bookId);
+  }
+  async function saveBookNote(book: PageBook, explicitNote?: string) {
+    if (pendingBookNoteIds.has(book.id)) return;
+    const savedNote = book.note ?? "";
+    const hasDraft = Object.prototype.hasOwnProperty.call(bookNoteDrafts, book.id);
+    const rawValue =
+      explicitNote !== undefined
+        ? explicitNote
+        : hasDraft
+          ? bookNoteDrafts[book.id]
+          : savedNote;
+    const normalized = normalizeCandidateNote(rawValue);
+    if (normalized.length > MAX_CANDIDATE_NOTE_LENGTH) {
+      bookNoteErrors = {
+        ...bookNoteErrors,
+        [book.id]: CANDIDATE_NOTE_LENGTH_VALIDATION_MESSAGE,
+      };
+      await tick();
+      if (typeof document !== "undefined") {
+        document.getElementById(`book-note-${book.id}`)?.focus();
+      }
+      return;
+    }
+    if (explicitNote !== undefined && normalized === "" && savedNote === "") {
+      closeBookNoteEditor(book.id);
+      return;
+    }
+    if (
+      explicitNote === undefined &&
+      normalized === savedNote &&
+      !bookNoteErrors[book.id]
+    ) {
+      closeBookNoteEditor(book.id);
+      return;
+    }
+    const nextPending = new Set(pendingBookNoteIds);
+    nextPending.add(book.id);
+    pendingBookNoteIds = nextPending;
+    clearBookNoteError(book.id);
+    try {
+      const response = await fetch(`/api/recommendations/${book.id}/note`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({ note: normalized }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        note?: string;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Personal note could not be saved."),
+        );
+      }
+      const persisted =
+        typeof payload.note === "string" ? payload.note : normalized;
+      bookNoteOverrides = { ...bookNoteOverrides, [book.id]: persisted };
+      closeBookNoteEditor(book.id);
+    } catch (error) {
+      bookNoteErrors = {
+        ...bookNoteErrors,
+        [book.id]: clientFetchErrorMessage(
+          error,
+          "Personal note could not be saved.",
+        ),
+      };
+      await tick();
+      if (typeof document !== "undefined") {
+        document.getElementById(`book-note-${book.id}`)?.focus();
+      }
+    } finally {
+      const finished = new Set(pendingBookNoteIds);
+      finished.delete(book.id);
+      pendingBookNoteIds = finished;
+    }
   }
   function sourceEnabled(source: { id: number; enabled: number }) {
     return sourceEnabledOverrides[source.id] ?? Boolean(source.enabled);
@@ -4239,6 +4384,7 @@
           filteredDiscoverCommitted = false;
           filteredDiscoverPending = false;
           bookStatusOverrides = {};
+          resetBookNoteState();
           sourceEnabledOverrides = {};
           defaultSourceEnabledOverride = null;
           workspaceRecommendationGenres = [];
@@ -4248,6 +4394,7 @@
           if (actionKey === "restore-backup") {
             discoverSession.resetForProfile();
             bookStatusOverrides = {};
+            resetBookNoteState();
           }
           resetClientPagination({
             retainFilteredDiscover: actionKey !== "restore-backup",
@@ -7654,7 +7801,7 @@
                     oninput={(event) => setSearchForView(view, event.currentTarget.value)}
                     class="input-ghost min-h-11 min-w-0 flex-1 self-stretch"
                     aria-label={view === "saved" ? "Search shortlist" : view === "decisions" && decisionFilter === "read" ? "Search reading history" : view === "decisions" ? "Search past decisions" : "Search recommendations"}
-                    placeholder={view === "saved" ? "Search shortlist" : "Search books"}
+                    placeholder={view === "saved" ? "Search shortlist or notes" : view === "decisions" ? "Search history or notes" : "Search books"}
                   />
                 </label>
                 {#if viewSearch}<button type="button" class="btn-icon btn-icon-sm mr-1.5 min-h-8 min-w-8 shrink-0 preset-tonal-surface" aria-label="Clear book search" onclick={() => setSearchForView(view, "")}><X size={15} /></button>{/if}
@@ -8019,6 +8166,124 @@
                     {/if}
                   </div>
                 </details>
+                {#if book.status === "saved" || book.status === "imported" || book.status === "maybe_later" || book.status === "rejected"}
+                  {@const savedNote = book.note ?? ""}
+                  {@const noteEditorOpen = openBookNoteIds.has(book.id)}
+                  {@const noteDraft = Object.prototype.hasOwnProperty.call(bookNoteDrafts, book.id) ? bookNoteDrafts[book.id] : savedNote}
+                  {@const notePending = pendingBookNoteIds.has(book.id)}
+                  {@const noteError = bookNoteErrors[book.id]}
+                  {@const noteUnchanged = normalizeCandidateNote(noteDraft) === savedNote}
+                  {#if noteEditorOpen}
+                    <form
+                      novalidate
+                      data-book-note-form={book.id}
+                      class="border-t border-surface-300-700/40 pt-3"
+                      onsubmit={(event) => {
+                        event.preventDefault();
+                        void saveBookNote(book);
+                      }}
+                    >
+                      <FormField
+                        id={`book-note-${book.id}`}
+                        label="Personal note"
+                        class="grid gap-1.5"
+                        labelClass="text-xs font-semibold text-surface-950-50"
+                        error={noteError}
+                        errorRole="alert"
+                        errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                      >
+                        {#snippet children(field)}
+                          <textarea
+                            {...field}
+                            rows="3"
+                            maxlength={MAX_CANDIDATE_NOTE_LENGTH}
+                            placeholder="Add a private note (who recommended it, mood, book club)…"
+                            value={noteDraft}
+                            readonly={notePending}
+                            aria-busy={notePending}
+                            onkeydown={(event) => {
+                              if (event.key === "Escape" && !notePending) {
+                                event.preventDefault();
+                                closeBookNoteEditor(book.id);
+                              }
+                            }}
+                            oninput={(event) => {
+                              if (notePending) return;
+                              bookNoteDrafts = {
+                                ...bookNoteDrafts,
+                                [book.id]: (event.currentTarget as HTMLTextAreaElement).value,
+                              };
+                              clearBookNoteError(book.id);
+                            }}
+                            class="textarea w-full resize-y rounded-lg px-2.5 py-2 text-xs leading-5 preset-tonal-surface"
+                          ></textarea>
+                        {/snippet}
+                      </FormField>
+                      <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="submit"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
+                          aria-label={`Save personal note for ${book.title}`}
+                          data-save-book-note={book.id}
+                          disabled={noteUnchanged && !notePending}
+                          aria-disabled={notePending}
+                          aria-busy={notePending}
+                        >Save note</button>
+                        <button
+                          type="button"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                          aria-label={`Clear personal note for ${book.title}`}
+                          data-clear-book-note={book.id}
+                          disabled={!savedNote && !noteDraft && !notePending}
+                          aria-disabled={notePending}
+                          aria-busy={notePending}
+                          onclick={(event) => {
+                            if (notePending) {
+                              event.preventDefault();
+                              return;
+                            }
+                            void saveBookNote(book, "");
+                          }}
+                        >Clear</button>
+                        <button
+                          type="button"
+                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                          aria-label={`Cancel editing personal note for ${book.title}`}
+                          data-cancel-book-note={book.id}
+                          disabled={notePending}
+                          onclick={() => closeBookNoteEditor(book.id)}
+                        >Cancel</button>
+                      </div>
+                    </form>
+                  {:else if savedNote}
+                    <div
+                      data-book-note-display={book.id}
+                      class="rounded-lg border border-surface-300-700/50 bg-surface-100-900/50 p-3"
+                    >
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="text-xs font-medium text-surface-600-400">Personal note</span>
+                        <button
+                          type="button"
+                          data-edit-book-note={book.id}
+                          class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-600-400 hover:underline"
+                          aria-label={`Edit personal note for ${book.title}`}
+                          onclick={() => void openBookNoteEditor(book)}
+                        >Edit note</button>
+                      </div>
+                      <p class="mt-1 whitespace-pre-wrap text-reflow text-sm leading-5 text-surface-900-100">{savedNote}</p>
+                    </div>
+                  {:else}
+                    <div>
+                      <button
+                        type="button"
+                        data-add-book-note={book.id}
+                        class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
+                        aria-label={`Add personal note for ${book.title}`}
+                        onclick={() => void openBookNoteEditor(book)}
+                      ><NotebookPen size={14} aria-hidden="true" /> Add note</button>
+                    </div>
+                  {/if}
+                {/if}
                 <div class="mt-auto flex flex-wrap items-center gap-2 pt-0.5">
                   {#if book.status === "recommended"}
                     {#if librarrConnected}<button in:fly={{ y: 8, duration: motionDuration(180) }} type="button" data-card-action="librarr" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" aria-label={`Find in Librarr: ${book.title} by ${book.author}`} aria-busy={librarrChunkLoadingBookId === book.id || undefined} onclick={() => openLibrarrSearch(book)}>{#if librarrChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr</button>{/if}
