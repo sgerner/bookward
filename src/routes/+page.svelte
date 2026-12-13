@@ -828,6 +828,7 @@
   let bookNoteDrafts = $state<Record<number, string>>({});
   let bookNoteErrors = $state<Record<number, string>>({});
   let pendingBookNoteIds = $state<Set<number>>(new Set());
+  let bookNoteEpoch = 0;
   let bookSavedAtOverrides = $state<Record<number, string | null>>({});
   const hasUncommittedBookStatusOverrides = $derived(
     Object.keys(bookStatusOverrides).length > 0,
@@ -1126,13 +1127,22 @@
     bookNoteErrors = next;
   }
   function resetBookNoteState() {
+    bookNoteEpoch += 1;
     bookNoteOverrides = {};
     openBookNoteIds = new Set();
     bookNoteDrafts = {};
     bookNoteErrors = {};
     pendingBookNoteIds = new Set();
   }
+  function isFocusInsideBookNoteForm(bookId: number): boolean {
+    if (typeof document === "undefined") return false;
+    const active = document.activeElement;
+    if (!(active instanceof Element)) return false;
+    return Boolean(active.closest(`[data-book-note-form="${bookId}"]`));
+  }
   async function openBookNoteEditor(book: PageBook) {
+    const capturedEpoch = bookNoteEpoch;
+    const capturedProfileId = data.user?.profile_id;
     const nextOpen = new Set(openBookNoteIds);
     nextOpen.add(book.id);
     openBookNoteIds = nextOpen;
@@ -1141,11 +1151,32 @@
     }
     clearBookNoteError(book.id);
     await tick();
+    if (
+      capturedEpoch !== bookNoteEpoch ||
+      capturedProfileId !== data.user?.profile_id ||
+      !openBookNoteIds.has(book.id)
+    ) {
+      return;
+    }
     if (typeof document !== "undefined") {
       document.getElementById(`book-note-${book.id}`)?.focus();
     }
   }
-  function closeBookNoteEditor(bookId: number) {
+  async function closeBookNoteEditor(
+    bookId: number,
+    options: {
+      restoreFocus?: boolean;
+      expectedEpoch?: number;
+      expectedProfileId?: string | undefined;
+    } = {},
+  ) {
+    const capturedEpoch = options.expectedEpoch ?? bookNoteEpoch;
+    const capturedProfileId =
+      "expectedProfileId" in options
+        ? options.expectedProfileId
+        : data.user?.profile_id;
+    const shouldRestoreFocus =
+      options.restoreFocus ?? isFocusInsideBookNoteForm(bookId);
     if (openBookNoteIds.has(bookId)) {
       const nextOpen = new Set(openBookNoteIds);
       nextOpen.delete(bookId);
@@ -1157,9 +1188,45 @@
       bookNoteDrafts = nextDrafts;
     }
     clearBookNoteError(bookId);
+    if (!shouldRestoreFocus || typeof document === "undefined") return;
+    await tick();
+    if (
+      capturedEpoch !== bookNoteEpoch ||
+      capturedProfileId !== data.user?.profile_id
+    ) {
+      return;
+    }
+    if (
+      document.activeElement &&
+      !isDocumentFocusLost(document, document.activeElement)
+    ) {
+      return;
+    }
+    resolveFocusTarget([
+      `[data-edit-book-note="${bookId}"]`,
+      `[data-add-book-note="${bookId}"]`,
+      () => {
+        const card = document.querySelector<HTMLElement>(
+          `article[data-book-card="${bookId}"]`,
+        );
+        if (!card) return null;
+        return Array.from(
+          card.querySelectorAll<HTMLElement>(
+            'a[href], area[href], button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), iframe, object, embed, summary, [contenteditable="true"], [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+      },
+      "[data-view-heading]",
+    ])?.focus({ preventScroll: true });
   }
   async function saveBookNote(book: PageBook, explicitNote?: string) {
     if (pendingBookNoteIds.has(book.id)) return;
+    const capturedEpoch = bookNoteEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const shouldRestoreFocus = isFocusInsideBookNoteForm(book.id);
+    const isStale = () =>
+      capturedEpoch !== bookNoteEpoch ||
+      capturedProfileId !== data.user?.profile_id;
     const savedNote = book.note ?? "";
     const hasDraft = Object.prototype.hasOwnProperty.call(bookNoteDrafts, book.id);
     const rawValue =
@@ -1174,14 +1241,20 @@
         ...bookNoteErrors,
         [book.id]: CANDIDATE_NOTE_LENGTH_VALIDATION_MESSAGE,
       };
+      announceActionError(CANDIDATE_NOTE_LENGTH_VALIDATION_MESSAGE);
       await tick();
+      if (isStale()) return;
       if (typeof document !== "undefined") {
         document.getElementById(`book-note-${book.id}`)?.focus();
       }
       return;
     }
     if (explicitNote !== undefined && normalized === "" && savedNote === "") {
-      closeBookNoteEditor(book.id);
+      await closeBookNoteEditor(book.id, {
+        restoreFocus: shouldRestoreFocus,
+        expectedEpoch: capturedEpoch,
+        expectedProfileId: capturedProfileId,
+      });
       return;
     }
     if (
@@ -1189,7 +1262,11 @@
       normalized === savedNote &&
       !bookNoteErrors[book.id]
     ) {
-      closeBookNoteEditor(book.id);
+      await closeBookNoteEditor(book.id, {
+        restoreFocus: shouldRestoreFocus,
+        expectedEpoch: capturedEpoch,
+        expectedProfileId: capturedProfileId,
+      });
       return;
     }
     const nextPending = new Set(pendingBookNoteIds);
@@ -1210,6 +1287,7 @@
         message?: string;
         detail?: string;
       };
+      if (isStale()) return;
       if (!response.ok) {
         throw new Error(
           payloadErrorMessage(payload, "Personal note could not be saved."),
@@ -1218,23 +1296,43 @@
       const persisted =
         typeof payload.note === "string" ? payload.note : normalized;
       bookNoteOverrides = { ...bookNoteOverrides, [book.id]: persisted };
-      closeBookNoteEditor(book.id);
+      announceActionSuccess(
+        persisted
+          ? `Saved personal note for ${book.title}.`
+          : `Cleared personal note for ${book.title}.`,
+      );
+      await closeBookNoteEditor(book.id, {
+        restoreFocus: shouldRestoreFocus,
+        expectedEpoch: capturedEpoch,
+        expectedProfileId: capturedProfileId,
+      });
     } catch (error) {
+      if (isStale()) return;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Personal note could not be saved.",
+      );
       bookNoteErrors = {
         ...bookNoteErrors,
-        [book.id]: clientFetchErrorMessage(
-          error,
-          "Personal note could not be saved.",
-        ),
+        [book.id]: errorMessage,
       };
+      announceActionError(errorMessage);
       await tick();
-      if (typeof document !== "undefined") {
+      if (isStale()) return;
+      if (
+        shouldRestoreFocus &&
+        typeof document !== "undefined" &&
+        (isFocusInsideBookNoteForm(book.id) ||
+          isDocumentFocusLost(document, document.activeElement))
+      ) {
         document.getElementById(`book-note-${book.id}`)?.focus();
       }
     } finally {
-      const finished = new Set(pendingBookNoteIds);
-      finished.delete(book.id);
-      pendingBookNoteIds = finished;
+      if (!isStale()) {
+        const finished = new Set(pendingBookNoteIds);
+        finished.delete(book.id);
+        pendingBookNoteIds = finished;
+      }
     }
   }
   function sourceEnabled(source: { id: number; enabled: number }) {
@@ -6664,6 +6762,7 @@
       settings: "",
     };
     bookStatusOverrides = {};
+    resetBookNoteState();
     undoBookSnapshots.clear();
     previousServerData = data;
     previousDataBooks = data.books;
@@ -8875,7 +8974,7 @@
                             onkeydown={(event) => {
                               if (event.key === "Escape" && !notePending) {
                                 event.preventDefault();
-                                closeBookNoteEditor(book.id);
+                                void closeBookNoteEditor(book.id);
                               }
                             }}
                             oninput={(event) => {
@@ -8922,7 +9021,7 @@
                           aria-label={`Cancel editing personal note for ${book.title}`}
                           data-cancel-book-note={book.id}
                           disabled={notePending}
-                          onclick={() => closeBookNoteEditor(book.id)}
+                          onclick={() => void closeBookNoteEditor(book.id)}
                         >Cancel</button>
                       </div>
                     </form>
