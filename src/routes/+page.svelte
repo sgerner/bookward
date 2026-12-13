@@ -28,6 +28,7 @@
     RotateCcwClock,
     Search,
     Settings2,
+    Shuffle,
     Sparkles,
     ThumbsDown,
     Upload,
@@ -53,6 +54,12 @@
     normalizeMutedAuthorKey,
   } from "#lib/muted-authors.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
+  import {
+    formatSavedWaitTime,
+    pickRandomShortlistBook,
+    sortShortlistBooks,
+    type ShortlistSort,
+  } from "#lib/shortlist-picker.js";
   import {
     EMPTY_CATALOG_QUALITY,
     type CatalogQuality,
@@ -517,7 +524,15 @@
     ),
   );
   let decisionsGenre = $state("");
-  let shortlistSort = $state<"score" | "title" | "author">("score");
+  let shortlistSort = $state<ShortlistSort>("score");
+  let spotlightBookId = $state<number | null>(null);
+  let spotlightSeenIds = new Set<number>();
+  let spotlightPickAnnouncement = $state("");
+  let spotlightPickAnnouncementSeq = $state(0);
+  let highlightedShortlistCardId = $state<number | null>(null);
+  let highlightedShortlistCardTimer: ReturnType<typeof setTimeout> | null = null;
+  let pickOneButtonEl = $state<HTMLButtonElement | null>(null);
+  let spotlightHeadingEl = $state<HTMLHeadingElement | null>(null);
   let profileMenuOpen = $state(false);
   let expandedRecommendationDetails = $state(new Set<number>());
   let expandedSynopses = $state(new Set<number>());
@@ -810,6 +825,7 @@
   let bookNoteDrafts = $state<Record<number, string>>({});
   let bookNoteErrors = $state<Record<number, string>>({});
   let pendingBookNoteIds = $state<Set<number>>(new Set());
+  let bookSavedAtOverrides = $state<Record<number, string | null>>({});
   const hasUncommittedBookStatusOverrides = $derived(
     Object.keys(bookStatusOverrides).length > 0,
   );
@@ -1041,13 +1057,15 @@
   function withStatusOverride(book: PageBook): PageBook {
     const status = bookStatusOverrides[book.id];
     const note = bookNoteOverrides[book.id];
+    const savedAtOverride = bookSavedAtOverrides[book.id];
     const patched =
-      status === undefined && note === undefined
+      status === undefined && note === undefined && savedAtOverride === undefined
         ? book
         : {
             ...book,
             ...(status !== undefined ? { status } : {}),
             ...(note !== undefined ? { note } : {}),
+            ...(savedAtOverride !== undefined ? { saved_at: savedAtOverride } : {}),
           };
     return normalizeBookProvenance(patched);
   }
@@ -1059,13 +1077,15 @@
   ): PageBook {
     const status = bookStatusOverrides[book.id];
     const note = bookNoteOverrides[book.id];
+    const savedAtOverride = bookSavedAtOverrides[book.id];
     const nextBook =
-      status === undefined && note === undefined
+      status === undefined && note === undefined && savedAtOverride === undefined
         ? book
         : {
             ...book,
             ...(status !== undefined ? { status } : {}),
             ...(note !== undefined ? { note } : {}),
+            ...(savedAtOverride !== undefined ? { saved_at: savedAtOverride } : {}),
           };
     if (nextBook.status !== "recommended") {
       return nextBook.recommendation_run_id
@@ -1643,16 +1663,80 @@
     }),
   );
   const shortlistBooks = $derived.by(() =>
-    savedBooks
-      .filter((book) =>
+    sortShortlistBooks(
+      savedBooks.filter((book) =>
         matchesBookFilter(book, savedSearch, savedGenre, null, savedExcludedGenres),
-      )
-      .sort((left, right) => {
-        if (shortlistSort === "title") return left.title.localeCompare(right.title);
-        if (shortlistSort === "author") return left.author.localeCompare(right.author) || left.title.localeCompare(right.title);
-        return right.score - left.score || left.title.localeCompare(right.title);
-      }),
+      ),
+      shortlistSort,
+    ),
   );
+  const spotlightBook = $derived(
+    spotlightBookId === null
+      ? null
+      : (shortlistBooks.find((book) => book.id === spotlightBookId) ?? null),
+  );
+  $effect(() => {
+    if (
+      spotlightBookId !== null &&
+      !shortlistBooks.some((book) => book.id === spotlightBookId)
+    ) {
+      spotlightBookId = null;
+    }
+  });
+
+  function pickNextShortlistBook(focusSpotlight = false) {
+    const { book, nextSeenIds } = pickRandomShortlistBook(
+      shortlistBooks,
+      spotlightSeenIds,
+      spotlightBookId,
+    );
+    spotlightSeenIds = nextSeenIds;
+    if (!book) {
+      spotlightBookId = null;
+      return;
+    }
+    spotlightBookId = book.id;
+    const waitLabel = formatSavedWaitTime(book.saved_at);
+    spotlightPickAnnouncement = `Picked ${book.title}${book.author ? ` by ${book.author}` : ""}${waitLabel ? `, ${waitLabel.toLowerCase()}` : ""}.`;
+    spotlightPickAnnouncementSeq += 1;
+    if (focusSpotlight) {
+      void tick().then(() => {
+        spotlightHeadingEl?.focus();
+      });
+    }
+  }
+
+  function dismissSpotlightPick() {
+    spotlightBookId = null;
+    void tick().then(() => {
+      pickOneButtonEl?.focus();
+    });
+  }
+
+  function jumpToSpotlightCard(bookId: number) {
+    if (typeof document === "undefined") return;
+    const card = document.querySelector<HTMLElement>(
+      `article[data-book-card="${bookId}"]`,
+    );
+    if (!card) return;
+    card.scrollIntoView({
+      behavior: motionDuration(250) === 0 ? "auto" : "smooth",
+      block: "center",
+    });
+    const focusTarget =
+      card.querySelector<HTMLElement>("button, a, [tabindex]") ?? card;
+    focusTarget.focus({ preventScroll: true });
+    highlightedShortlistCardId = bookId;
+    if (highlightedShortlistCardTimer !== null) {
+      clearTimeout(highlightedShortlistCardTimer);
+    }
+    highlightedShortlistCardTimer = setTimeout(() => {
+      if (highlightedShortlistCardId === bookId) {
+        highlightedShortlistCardId = null;
+      }
+      highlightedShortlistCardTimer = null;
+    }, 2200);
+  }
   const isQueriedDecisionMode = $derived(
     decisionFilter !== "read" &&
       (decisionFilter !== "all" ||
@@ -3550,6 +3634,24 @@
       hasActiveDiscoverFilter &&
       filteredDiscoverLoadedKey !== "" &&
       filteredDiscoverLoadedKey === activeDiscoverFilterKey;
+    const enrichedUpdates = updates.map((update) => {
+      if (
+        update.status === "saved" &&
+        update.saved_at === undefined &&
+        bookSavedAtOverrides[update.id] !== undefined
+      ) {
+        return { ...update, saved_at: bookSavedAtOverrides[update.id] };
+      }
+      if (
+        update.status !== "saved" &&
+        update.status !== "imported" &&
+        update.saved_at === undefined &&
+        bookSavedAtOverrides[update.id] !== undefined
+      ) {
+        return { ...update, saved_at: null };
+      }
+      return update;
+    });
     const applied = applyBookStatusDeltas(
       {
         serverBooks: workspaceDiscoverBooks,
@@ -3562,7 +3664,7 @@
         queriedDecisionBooks,
         detachedBooks,
       },
-      updates,
+      enrichedUpdates,
       {
         fallbackSnapshots: snapshots,
         ...(sliceRunIds.size > 0 ? { sliceRunIds } : {}),
@@ -4968,6 +5070,7 @@
     id: number,
     status: string,
     recordUndo = false,
+    optimisticSavedAt?: string | null,
   ): OptimisticChange | void {
     const discoverIndex = additionalDiscoverBooks.findIndex((item) => item.id === id);
     const discoverViewIndex = unfilteredDiscoverBooks.findIndex((item) => item.id === id);
@@ -5012,7 +5115,11 @@
     const expectedEpoch = discoverSession.getEpoch();
     const snapshot = { ...book };
     const previous = bookStatusOverrides[id];
+    const previousSavedAt = bookSavedAtOverrides[id];
     bookStatusOverrides = { ...bookStatusOverrides, [id]: status };
+    if (optimisticSavedAt !== undefined) {
+      bookSavedAtOverrides = { ...bookSavedAtOverrides, [id]: optimisticSavedAt };
+    }
     return {
       commit: (result?: ActionResultLike) => {
         if (discoverSession.getEpoch() !== expectedEpoch) return;
@@ -5024,12 +5131,30 @@
           if (previous === undefined) delete next[id];
           else next[id] = previous;
           bookStatusOverrides = next;
+          if (optimisticSavedAt !== undefined) {
+            const nextSavedAt = { ...bookSavedAtOverrides };
+            if (previousSavedAt === undefined) delete nextSavedAt[id];
+            else nextSavedAt[id] = previousSavedAt;
+            bookSavedAtOverrides = nextSavedAt;
+          }
           return;
         }
         commitBookStatusDeltas(
-          [{ id, status }],
+          [
+            {
+              id,
+              status,
+              ...(optimisticSavedAt !== undefined ? { saved_at: optimisticSavedAt } : {}),
+            },
+          ],
           new Map([[id, snapshot]]),
         );
+        if (optimisticSavedAt !== undefined) {
+          const nextSavedAt = { ...bookSavedAtOverrides };
+          if (previousSavedAt === undefined) delete nextSavedAt[id];
+          else nextSavedAt[id] = previousSavedAt;
+          bookSavedAtOverrides = nextSavedAt;
+        }
       },
       rollback: () => {
         if (discoverSession.getEpoch() !== expectedEpoch) return;
@@ -5045,6 +5170,12 @@
         if (previous === undefined) delete next[id];
         else next[id] = previous;
         bookStatusOverrides = next;
+        if (optimisticSavedAt !== undefined) {
+          const nextSavedAt = { ...bookSavedAtOverrides };
+          if (previousSavedAt === undefined) delete nextSavedAt[id];
+          else nextSavedAt[id] = previousSavedAt;
+          bookSavedAtOverrides = nextSavedAt;
+        }
       },
     };
   }
@@ -5114,7 +5245,9 @@
       !isBookRestorable(existing)
         ? "new"
         : status;
-    return optimisticBookStatus(id, targetStatus, true);
+    const optimisticSavedAt =
+      targetStatus === "saved" ? new Date().toISOString() : undefined;
+    return optimisticBookStatus(id, targetStatus, true, optimisticSavedAt);
   }
 
   function optimisticUndoDecision(formData: FormData): OptimisticChange | void {
@@ -8060,7 +8193,7 @@
             data-view-heading
             class="text-reflow text-4xl font-semibold leading-[1.05] tracking-tight text-surface-950-50 sm:text-6xl"
           >{view === "discover" ? "Find your next favorite." : view === "saved" ? "Your shortlist." : view === "decisions" && decisionFilter === "read" ? "Your reading history." : "Past decisions."}</h1>
-          <div class="flex min-w-0 w-full flex-col gap-3 xl:max-w-3xl sm:flex-row sm:flex-wrap sm:items-end">
+          <div class={`flex min-w-0 w-full flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end ${view === "saved" || view === "discover" ? "xl:max-w-3xl" : "xl:max-w-2xl"}`}>
               <div class="input flex min-h-11 w-full min-w-0 items-center gap-1 px-0! py-0! sm:min-w-44 sm:flex-1">
                 <label class="flex min-h-11 min-w-0 flex-1 cursor-text items-center gap-2 self-stretch pl-3 pr-2">
                   <Search size={17} class="shrink-0 text-surface-600-400" />
@@ -8120,9 +8253,21 @@
                   bind:value={shortlistSort}
                 >
                   <option value="score">Best match</option>
+                  <option value="oldest_saved">Longest waiting</option>
+                  <option value="newest_saved">Recently saved</option>
                   <option value="title">Title A–Z</option>
                   <option value="author">Author A–Z</option>
                 </LabeledSelect>
+                <button
+                  bind:this={pickOneButtonEl}
+                  type="button"
+                  data-shortlist-pick-btn
+                  class="btn btn-sm btn-reflow min-h-11 shrink-0 preset-filled-primary-500"
+                  disabled={shortlistBooks.length === 0}
+                  onclick={() => pickNextShortlistBook(true)}
+                >
+                  <Shuffle size={15} aria-hidden="true" /> Pick one for me
+                </button>
               {/if}
           </div>
         </section>
@@ -8324,12 +8469,124 @@
             </button>
           </div>
         {/if}
+        {#if view === "saved" && spotlightBook}
+          {@const spotlightRelease = formatRelease(spotlightBook.published_on, spotlightBook.published_kind)}
+          {@const spotlightWait = formatSavedWaitTime(spotlightBook.saved_at)}
+          {@const spotlightSynopsis = (spotlightBook.synopsis ?? "").trim()}
+          <section
+            aria-label="Spotlight pick"
+            data-shortlist-spotlight
+            in:fade={{ duration: motionDuration(220) }}
+            class="mb-6 rounded-container border border-primary-500/25 preset-tonal-primary p-4 shadow-sm sm:p-5"
+          >
+            <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-primary-700-300">
+                <Sparkles size={14} aria-hidden="true" />
+                Picked from {shortlistBooks.length} {savedGenre ? `${savedGenre} ` : ""}{shortlistBooks.length === 1 ? "book" : "books"}{savedSearch.trim() ? " matching your search" : ""}
+              </span>
+              <button
+                type="button"
+                data-spotlight-dismiss
+                class="btn btn-sm min-h-9 preset-tonal-surface"
+                onclick={dismissSpotlightPick}
+              >
+                <X size={14} aria-hidden="true" /> Dismiss
+              </button>
+            </div>
+            <div class="flex flex-col items-start gap-4 sm:flex-row">
+              <div class="relative aspect-[2/3] w-24 shrink-0 overflow-hidden rounded-base border border-surface-300-700 bg-surface-200-800">
+                {#if spotlightBook.cover_url}
+                  <img
+                    class="h-full w-full object-cover"
+                    src={spotlightBook.cover_url}
+                    alt=""
+                    width="96"
+                    height="144"
+                    onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
+                  />
+                {:else}
+                  <div class="grid h-full w-full place-items-center text-surface-600-400">
+                    <BookOpen size={24} aria-hidden="true" />
+                  </div>
+                {/if}
+              </div>
+              <div class="min-w-0 flex-1 space-y-2">
+                <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                  <h2
+                    bind:this={spotlightHeadingEl}
+                    tabindex="-1"
+                    class="text-reflow text-xl font-semibold tracking-tight text-surface-950-50 sm:text-2xl"
+                  >{spotlightBook.title}</h2>
+                  {#if spotlightBook.author}
+                    <span class="text-reflow text-sm text-surface-700-300 sm:text-base">{spotlightBook.author}</span>
+                  {/if}
+                </div>
+                <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-surface-700-300">
+                  {#if spotlightRelease}<span>{spotlightRelease}</span>{/if}
+                  {#each spotlightBook.genres.slice(0, 3) as genre (genre)}
+                    <span class="badge badge-sm preset-tonal-surface">{genre}</span>
+                  {/each}
+                  {#if spotlightWait}
+                    <span data-spotlight-wait>{spotlightWait}</span>
+                  {/if}
+                </div>
+                {#if spotlightSynopsis}
+                  <p class="line-clamp-2 max-w-3xl text-sm leading-6 text-surface-800-200">
+                    {spotlightSynopsis}
+                  </p>
+                {/if}
+                <div class="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    data-spotlight-reroll
+                    class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+                    disabled={shortlistBooks.length <= 1}
+                    onclick={() => pickNextShortlistBook(false)}
+                  >
+                    <Shuffle size={14} aria-hidden="true" /> Pick another
+                  </button>
+                  <button
+                    type="button"
+                    data-spotlight-jump
+                    class="btn btn-sm btn-reflow min-h-10 preset-tonal-primary"
+                    onclick={() => jumpToSpotlightCard(spotlightBook.id)}
+                  >
+                    Jump to card
+                  </button>
+                  <button
+                    type="button"
+                    data-spotlight-mark-read
+                    class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                    aria-label={`Mark Read: ${spotlightBook.title} by ${spotlightBook.author}`}
+                    aria-busy={markReadChunkLoadingBookId === spotlightBook.id || undefined}
+                    onclick={() => openMarkRead(spotlightBook)}
+                  >
+                    {#if markReadChunkLoadingBookId === spotlightBook.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read
+                  </button>
+                  {#if librarrConnected}
+                    <button
+                      type="button"
+                      data-spotlight-librarr
+                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
+                      aria-label={`Find in Librarr: ${spotlightBook.title} by ${spotlightBook.author}`}
+                      aria-busy={librarrChunkLoadingBookId === spotlightBook.id || undefined}
+                      onclick={() => openLibrarrSearch(spotlightBook)}
+                    >
+                      {#if librarrChunkLoadingBookId === spotlightBook.id}<RefreshCw size={15} class="animate-spin" />{:else}<Search size={15} />{/if} Find in Librarr
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            </div>
+          </section>
+        {/if}
         <section
           class="grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-2 lg:items-start"
           aria-busy={viewUnhydratedLoading || (viewInitialLoading && viewVisibleBooks.length === 0) || undefined}
         >
           {#each viewVisibleBooks as book, index (book.id)}
             {@const releaseLabel = formatRelease(book.published_on, book.published_kind)}
+            {@const savedWaitLabel = view === "saved" ? formatSavedWaitTime(book.saved_at) : null}
             {@const decisionLabel = book.status === "maybe_later" ? "Maybe later" : book.status === "rejected" ? "Passed" : "Read"}
             {@const decisionVariant = book.status === "maybe_later" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success"}
             {@const rationaleLabel = book.status === "rejected" ? "Why Bookward showed this" : book.status === "maybe_later" ? "Why Bookward suggested this" : "Why this might be for you"}
@@ -8346,7 +8603,7 @@
               }}
               out:fade={{ duration: motionDuration(160) }}
               animate:flip={{ duration: motionDuration(360) }}
-              class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${index === 0 && view === "discover" ? "lg:col-span-2 lg:grid-cols-[12rem_minmax(0,1fr)]" : ""}`}
+              class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${index === 0 && view === "discover" ? "lg:col-span-2 lg:grid-cols-[12rem_minmax(0,1fr)]" : ""} ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
             >
               <BookCoverTrigger
                 title={book.title}
@@ -8395,6 +8652,7 @@
                       onclick={() => setSearchForView(view, book.series_label!)}
                     >{book.series_label}</button>{/if}
                   {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => setGenreForView(view, next ? canonicalGenreForView(view, genre) : "")} />{/each}
+                  {#if savedWaitLabel}<span data-saved-age class="text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
                   {#if view === "discover" && !digestVisible && book.source_id != null && book.source_name && discoverSources.some((source) => source.id === book.source_id)}
                     {@const sourcePressed = effectiveDiscoverSourceId === book.source_id}
@@ -9019,6 +9277,13 @@
         immediate={readingHistoryImmediate}
         contextKey={activeView === "decisions" ? "decisions-read" : activeView}
         announceOnMount={activeView === "decisions" && decisionFilter === "read" && readingHistoryStatusMessage === "Loading your read books…"}
+      />
+      <StatusRegion
+        message={spotlightPickAnnouncement}
+        immediate={true}
+        contextKey={`shortlist-pick-${spotlightPickAnnouncementSeq}`}
+        announceOnMount={true}
+        paused={activeView !== "saved"}
       />
       <!-- Layer each view in the same grid cell so fade intros/outros overlap instead of leaving a blank frame. -->
       <div class="grid min-h-[20rem] min-w-0">

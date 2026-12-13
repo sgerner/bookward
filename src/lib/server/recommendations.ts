@@ -14,6 +14,7 @@ export type Recommendation = {
   metadata_confidence?: number | null;
   explanation: string[];
   status: string;
+  saved_at?: string | null;
   source_id?: number | null;
   source_name: string | null;
   source_enabled?: boolean;
@@ -45,6 +46,7 @@ export type PageBook = {
   reason: string;
   status: string;
   note: string;
+  saved_at?: string | null;
 };
 
 const SERIES_TAG_PREFIX = /^series\s*:\s*/i;
@@ -390,6 +392,11 @@ export function toPageBook(book: Recommendation): PageBook {
     reason: book.explanation.join(" · "),
     status: book.status,
     note: typeof book.note === "string" ? book.note : "",
+    ...(typeof book.saved_at === "string"
+      ? { saved_at: book.saved_at.trim() || null }
+      : book.saved_at === null
+        ? { saved_at: null }
+        : {}),
   };
 }
 

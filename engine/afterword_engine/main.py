@@ -10228,6 +10228,23 @@ def _apply_similarity_filter(
         )
 
 
+def _normalize_saved_at_iso(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return raw
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    else:
+        parsed = parsed.astimezone(UTC)
+    return parsed.isoformat().replace("+00:00", "Z")
+
+
 def _recommendation_rows(
     connection=None,
     *,
@@ -10329,9 +10346,19 @@ def _recommendation_rows(
             clauses.append(f"c.status IN ({placeholders})")
             params.extend(statuses)
     projection = _candidate_quality_identity_projection(connection)
+    saved_at_projection = (
+        "CASE WHEN c.status IN ('saved','imported') THEN "
+        "COALESCE("
+        "NULLIF(TRIM((SELECT f.created_at FROM feedback f "
+        f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} AND f.action='save' "
+        "ORDER BY f.id DESC LIMIT 1)), ''),"
+        "NULLIF(TRIM(c.updated_at), ''),"
+        "NULLIF(TRIM(c.created_at), '')"
+        ") ELSE NULL END saved_at"
+    )
     select_fields = (
         f"c.*,s.name source_name,s.url _source_feed_url,COALESCE(s.enabled, 0) source_enabled,"
-        f"q.metadata_confidence,{projection}"
+        f"q.metadata_confidence,{projection},{saved_at_projection}"
     )
     if is_decision_archive and statuses is not None:
         query, params = _decision_archive_query(
@@ -10405,6 +10432,10 @@ def _recommendation_rows(
     for item in result:
         item.pop("active_decision_at", None)
         item.pop("active_decision_id", None)
+        if item["status"] in {"saved", "imported"}:
+            item["saved_at"] = _normalize_saved_at_iso(item.get("saved_at"))
+        else:
+            item["saved_at"] = None
         if item["status"] == "saved":
             is_visible_shortlist = (
                 int(item["id"]) in visible_shortlist_ids

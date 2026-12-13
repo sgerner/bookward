@@ -1,0 +1,134 @@
+export type ShortlistSort =
+  | "score"
+  | "oldest_saved"
+  | "newest_saved"
+  | "title"
+  | "author";
+
+export type ShortlistSortableBook = {
+  title: string;
+  author: string;
+  score: number;
+  saved_at?: string | null;
+};
+
+const SQLITE_UTC_TIMESTAMP =
+  /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/;
+
+export function parseSavedAtMs(value: string | null | undefined): number | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const sqliteMatch = SQLITE_UTC_TIMESTAMP.exec(trimmed);
+  const normalized = sqliteMatch
+    ? `${sqliteMatch[1]}T${sqliteMatch[2]}Z`
+    : trimmed;
+  const parsed = Date.parse(normalized);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function sortShortlistBooks<T extends ShortlistSortableBook>(
+  books: readonly T[],
+  sort: ShortlistSort,
+): T[] {
+  return [...books].sort((left, right) => {
+    if (sort === "title") {
+      return left.title.localeCompare(right.title);
+    }
+    if (sort === "author") {
+      return (
+        left.author.localeCompare(right.author) ||
+        left.title.localeCompare(right.title)
+      );
+    }
+    if (sort === "oldest_saved" || sort === "newest_saved") {
+      const leftMs = parseSavedAtMs(left.saved_at);
+      const rightMs = parseSavedAtMs(right.saved_at);
+      if (leftMs !== null && rightMs !== null && leftMs !== rightMs) {
+        return sort === "oldest_saved" ? leftMs - rightMs : rightMs - leftMs;
+      }
+      if (leftMs !== null && rightMs === null) return -1;
+      if (leftMs === null && rightMs !== null) return 1;
+      return right.score - left.score || left.title.localeCompare(right.title);
+    }
+    return right.score - left.score || left.title.localeCompare(right.title);
+  });
+}
+
+const DAY_MS = 86_400_000;
+
+export function formatSavedWaitTime(
+  value: string | null | undefined,
+  nowMs = Date.now(),
+): string | null {
+  const savedMs = parseSavedAtMs(value);
+  if (savedMs === null) return null;
+  const elapsedMs = Math.max(0, nowMs - savedMs);
+  const days = Math.floor(elapsedMs / DAY_MS);
+  if (days < 1) return "Saved today";
+  if (days === 1) return "Saved yesterday";
+  if (days < 14) return `Saved ${days} days ago`;
+  if (days < 60) {
+    const weeks = Math.floor(days / 7);
+    return `Saved ${weeks} ${weeks === 1 ? "week" : "weeks"} ago`;
+  }
+  if (days < 365) {
+    const months = Math.max(2, Math.floor(days / 30));
+    return `Saved ${months} months ago`;
+  }
+  const years = Math.floor(days / 365);
+  return `Saved ${years} ${years === 1 ? "year" : "years"} ago`;
+}
+
+function defaultRandomUint32(): number {
+  const buffer = new Uint32Array(1);
+  globalThis.crypto.getRandomValues(buffer);
+  return buffer[0];
+}
+
+function randomIndex(length: number, getRandomUint32: () => number): number {
+  if (length <= 1) return 0;
+  const range = 0x1_0000_0000;
+  const limit = Math.floor(range / length) * length;
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const sample = getRandomUint32() >>> 0;
+    if (sample < limit) {
+      return sample % length;
+    }
+  }
+  return (getRandomUint32() >>> 0) % length;
+}
+
+export function pickRandomShortlistBook<T extends { id: number }>(
+  books: readonly T[],
+  seenIds: ReadonlySet<number>,
+  previousId: number | null = null,
+  getRandomUint32: () => number = defaultRandomUint32,
+): { book: T | null; nextSeenIds: Set<number> } {
+  if (books.length === 0) {
+    return { book: null, nextSeenIds: new Set<number>() };
+  }
+  if (books.length === 1) {
+    return { book: books[0], nextSeenIds: new Set<number>([books[0].id]) };
+  }
+
+  const unseen = books.filter((book) => !seenIds.has(book.id));
+  if (unseen.length > 0) {
+    const pool =
+      previousId !== null && unseen.length > 1
+        ? unseen.filter((book) => book.id !== previousId)
+        : unseen;
+    const chosen = pool[randomIndex(pool.length, getRandomUint32)];
+    const nextSeenIds = new Set<number>(seenIds);
+    nextSeenIds.add(chosen.id);
+    return { book: chosen, nextSeenIds };
+  }
+
+  const resetPool =
+    previousId !== null
+      ? books.filter((book) => book.id !== previousId)
+      : books;
+  const pool = resetPool.length > 0 ? resetPool : books;
+  const chosen = pool[randomIndex(pool.length, getRandomUint32)];
+  return { book: chosen, nextSeenIds: new Set<number>([chosen.id]) };
+}

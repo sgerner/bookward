@@ -1844,6 +1844,7 @@ export function sortReadingHistory<
 export type BookStatusDelta = {
   id: number;
   status: string;
+  saved_at?: string | null;
 };
 
 export type ReadHistoryDelta = {
@@ -2079,9 +2080,13 @@ export function applyBookStatusDeltas<
 } {
   const hasShortlistSlice = slices.serverShortlistBooks !== undefined;
   const statusById = new Map<number, string>();
+  const savedAtById = new Map<number, string | null>();
   for (const item of updates) {
     if (Number.isInteger(item.id) && item.id > 0 && item.status) {
       statusById.set(item.id, item.status);
+      if (item.saved_at !== undefined) {
+        savedAtById.set(item.id, item.saved_at);
+      }
     }
   }
 
@@ -2123,6 +2128,9 @@ export function applyBookStatusDeltas<
   ): T => {
     const hasRunField = "recommendation_run_id" in book;
     const currentRun = readBookRunId(book);
+    const hasSavedAtUpdate = savedAtById.has(book.id);
+    const nextSavedAt = hasSavedAtUpdate ? savedAtById.get(book.id) : undefined;
+    const savedAtPatch = hasSavedAtUpdate ? { saved_at: nextSavedAt } : {};
     if (nextStatus !== "recommended") {
       const preserveShortlistRun =
         (nextStatus === "saved" || nextStatus === "imported") &&
@@ -2131,25 +2139,27 @@ export function applyBookStatusDeltas<
           book.status === "imported");
       const needsRunClear =
         !preserveShortlistRun && hasRunField && Boolean(currentRun);
-      if (nextStatus === book.status && !needsRunClear) {
+      if (nextStatus === book.status && !needsRunClear && !hasSavedAtUpdate) {
         return book;
       }
       return {
         ...book,
         status: nextStatus,
         ...(needsRunClear ? { recommendation_run_id: "" } : {}),
+        ...savedAtPatch,
       } as T;
     }
 
     if (sliceKind === "other") {
       const needsRunClear = hasRunField && Boolean(currentRun);
-      if (nextStatus === book.status && !needsRunClear) {
+      if (nextStatus === book.status && !needsRunClear && !hasSavedAtUpdate) {
         return book;
       }
       return {
         ...book,
         status: nextStatus,
         ...(hasRunField ? { recommendation_run_id: "" } : {}),
+        ...savedAtPatch,
       } as T;
     }
 
