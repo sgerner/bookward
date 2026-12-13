@@ -1,11 +1,11 @@
 import asyncio
+from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 import re
 import threading
 import time
@@ -552,21 +552,90 @@ class LocalHashingEmbedder(Embedder):
     async def embed(self, texts):
         return await asyncio.to_thread(self._embed_sync, list(texts))
 
+def _configured_model_cache(cache_dir: str | None = None) -> str:
+    raw = settings.model_cache if cache_dir is None else cache_dir
+    cleaned = str(raw).strip()
+    return cleaned if cleaned else "/data/models"
+
+
+def _configured_embedding_threads(threads: int | None = None) -> int:
+    raw = settings.embedding_threads if threads is None else threads
+    return max(1, int(raw))
+
+
+def _configured_local_embedder_cache_size() -> int:
+    return max(1, int(settings.local_embedder_cache_size))
+
+
 class FastEmbedder(Embedder):
     name = "fastembed"
-    def __init__(self, model):
-        from fastembed import TextEmbedding
-        self.model = model or "BAAI/bge-small-en-v1.5"
-        self.client = TextEmbedding(model_name=self.model, cache_dir=os.getenv("AFTERWORD_MODEL_CACHE", "/data/models"))
-    async def embed(self, texts): return await asyncio.to_thread(lambda: [np.asarray(vector, dtype=np.float32).tolist() for vector in self.client.embed(texts)])
+
+    def __init__(
+        self,
+        model: str,
+        *,
+        cache_dir: str | None = None,
+        threads: int | None = None,
+    ) -> None:
+        self.model = model or EMBEDDING_DEFAULT_MODELS["fastembed"]
+        self.cache_dir = _configured_model_cache(cache_dir)
+        self.threads = _configured_embedding_threads(threads)
+        self._client: Any | None = None
+        self._lock = threading.Lock()
+
+    def _ensure_client(self) -> Any:
+        if self._client is None:
+            from fastembed import TextEmbedding
+
+            self._client = TextEmbedding(
+                model_name=self.model,
+                cache_dir=self.cache_dir,
+                threads=self.threads,
+            )
+        return self._client
+
+    def _embed_sync(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        with self._lock:
+            client = self._ensure_client()
+            return [
+                np.asarray(vector, dtype=np.float32).tolist()
+                for vector in client.embed(texts)
+            ]
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        return await asyncio.to_thread(self._embed_sync, list(texts))
+
 
 class SentenceTransformerEmbedder(Embedder):
     name = "sentence-transformers"
-    def __init__(self, model):
-        from sentence_transformers import SentenceTransformer
-        self.model = model
-        self.client = SentenceTransformer(model)
-    async def embed(self, texts): return await asyncio.to_thread(lambda: self.client.encode(texts, normalize_embeddings=True).astype("float32").tolist())
+
+    def __init__(self, model: str) -> None:
+        self.model = model or EMBEDDING_DEFAULT_MODELS["sentence-transformers"]
+        self._client: Any | None = None
+        self._lock = threading.Lock()
+
+    def _ensure_client(self) -> Any:
+        if self._client is None:
+            from sentence_transformers import SentenceTransformer
+
+            self._client = SentenceTransformer(self.model)
+        return self._client
+
+    def _embed_sync(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        with self._lock:
+            client = self._ensure_client()
+            return (
+                client.encode(texts, normalize_embeddings=True)
+                .astype("float32")
+                .tolist()
+            )
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        return await asyncio.to_thread(self._embed_sync, list(texts))
 
 class OllamaEmbedder(Embedder):
     name = "ollama"
@@ -778,11 +847,54 @@ def verify_embedding_target_fence(
     return actual
 
 
+_LOCAL_EMBEDDER_CACHE: OrderedDict[tuple[str, str, str, int], Embedder] = OrderedDict()
+_LOCAL_EMBEDDER_CACHE_LOCK = threading.Lock()
+
+
+def clear_local_embedder_cache() -> None:
+    """Clear cached local ML embedder instances."""
+    with _LOCAL_EMBEDDER_CACHE_LOCK:
+        _LOCAL_EMBEDDER_CACHE.clear()
+
+
+def _get_cached_local_embedder(backend: str, model: str) -> Embedder:
+    if backend == "fastembed":
+        resolved_model = model or EMBEDDING_DEFAULT_MODELS["fastembed"]
+        key = (
+            backend,
+            resolved_model,
+            _configured_model_cache(),
+            _configured_embedding_threads(),
+        )
+    elif backend == "sentence-transformers":
+        resolved_model = model or EMBEDDING_DEFAULT_MODELS["sentence-transformers"]
+        key = (backend, resolved_model, "", 0)
+    else:
+        raise ValueError(f"Unsupported local ML embedding backend: {backend}")
+
+    max_size = _configured_local_embedder_cache_size()
+    with _LOCAL_EMBEDDER_CACHE_LOCK:
+        cached = _LOCAL_EMBEDDER_CACHE.get(key)
+        if cached is not None:
+            _LOCAL_EMBEDDER_CACHE.move_to_end(key)
+            while len(_LOCAL_EMBEDDER_CACHE) > max_size:
+                _LOCAL_EMBEDDER_CACHE.popitem(last=False)
+            return cached
+        if backend == "fastembed":
+            embedder: Embedder = FastEmbedder(resolved_model)
+        else:
+            embedder = SentenceTransformerEmbedder(resolved_model)
+        _LOCAL_EMBEDDER_CACHE[key] = embedder
+        while len(_LOCAL_EMBEDDER_CACHE) > max_size:
+            _LOCAL_EMBEDDER_CACHE.popitem(last=False)
+        return embedder
+
+
 def get_embedder(backend=None, model=None, url=None, api_key=None):
     backend, model = resolve_embedding_target(backend, model)
     if backend == "local": return LocalHashingEmbedder()
-    if backend == "fastembed": return FastEmbedder(model or "BAAI/bge-small-en-v1.5")
-    if backend == "sentence-transformers": return SentenceTransformerEmbedder(model or "sentence-transformers/all-MiniLM-L6-v2")
+    if backend == "fastembed": return _get_cached_local_embedder(backend, model)
+    if backend == "sentence-transformers": return _get_cached_local_embedder(backend, model)
     if backend == "ollama": return OllamaEmbedder(url or settings.embedding_url, model or "qwen3-embedding:0.6b")
     if backend == "openai-compatible":
         if not url: raise ValueError("OpenAI-compatible providers require an endpoint URL")
