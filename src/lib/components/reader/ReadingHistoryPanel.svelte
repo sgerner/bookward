@@ -177,8 +177,10 @@
     getOrCreateReadingHistoryCacheEntry,
     getSharedDateSession,
     getSharedRatingSession,
-    markCachedReadingHistoryReview,
+    getSharedReviewSession,
     notifyCachedReadingHistoryItems,
+    subscribeCachedReadingHistoryItems,
+    type ReviewSessionState,
   } from "./shared-rating-session.js";
   import type { RemoveReadBookItem } from "./types.js";
 
@@ -272,22 +274,12 @@
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
   let readDateErrors = $state<Record<number, string>>({});
-  let readReviewDrafts = $state<Record<number, string>>({});
-  let readReviewErrors = $state<Record<number, string>>({});
-  let pendingReadReviewIds = $state<ReadonlySet<number>>(new Set());
 
   function clearReadDateError(id: number) {
     if (!(id in readDateErrors)) return;
     const nextErrors = { ...readDateErrors };
     delete nextErrors[id];
     readDateErrors = nextErrors;
-  }
-
-  function clearReadReviewError(id: number) {
-    if (!(id in readReviewErrors)) return;
-    const nextErrors = { ...readReviewErrors };
-    delete nextErrors[id];
-    readReviewErrors = nextErrors;
   }
 
   const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
@@ -301,6 +293,51 @@
     dateSession.getOverrides(),
   );
   let pendingReadDateIds = $state(dateSession.getPendingIds());
+
+  const reviewSession = untrack(() => getSharedReviewSession(sessionKey));
+  const initialReviewState = reviewSession.getState(activeCacheKey);
+  let readReviewDrafts = $state<Record<number, string>>(
+    initialReviewState.drafts,
+  );
+  let readReviewErrors = $state<Record<number, string>>(
+    initialReviewState.errors,
+  );
+  let pendingReadReviewIds = $state<ReadonlySet<number>>(
+    initialReviewState.pendingIds,
+  );
+  const pendingRemovedCacheIds = new Set<number>();
+
+  function handleCachedItemsUpdate(items: ReadingHistoryItem[]) {
+    if (items === readingHistory) return;
+    if (items.length < readingHistory.length) {
+      const nextIds = new Set(items.map((item) => item.id));
+      for (const prevItem of readingHistory) {
+        if (!nextIds.has(prevItem.id)) {
+          pendingRemovedCacheIds.add(prevItem.id);
+        }
+      }
+    }
+    readingHistory = items;
+  }
+
+  function handleReviewStateUpdate({
+    drafts,
+    errors,
+    pendingIds,
+  }: ReviewSessionState) {
+    readReviewDrafts = drafts;
+    readReviewErrors = errors;
+    pendingReadReviewIds = pendingIds;
+  }
+
+  let unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
+    activeCacheKey,
+    handleCachedItemsUpdate,
+  );
+  let unsubscribeReviewState = reviewSession.subscribeState(
+    activeCacheKey,
+    handleReviewStateUpdate,
+  );
 
   function syncCacheSnapshot() {
     const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
@@ -337,6 +374,15 @@
   });
 
   $effect(() => {
+    reviewSession.setHandlers({
+      getProfileHeaders: () => profileHeaders,
+      getCacheKey: () => activeCacheKey,
+      announceSuccess: announceActionSuccess,
+      announceError: announceActionError,
+    });
+  });
+
+  $effect(() => {
     ratingSession.reconcileHistoryIfChanged(serverHistory);
     dateSession.reconcileHistoryIfChanged(serverHistory);
   });
@@ -358,6 +404,7 @@
     );
   });
   const unsubscribeRemoved = ratingSession.subscribeItemRemoved((deletedId) => {
+    const removedViaCache = pendingRemovedCacheIds.delete(deletedId);
     const beforeLen = readingHistory.length;
     readingHistory = readingHistory.filter((entry) => entry.id !== deletedId);
     if (expandedReadingDetails.includes(deletedId)) {
@@ -371,18 +418,8 @@
       readDateDrafts = nextDrafts;
     }
     clearReadDateError(deletedId);
-    if (deletedId in readReviewDrafts) {
-      const nextReviewDrafts = { ...readReviewDrafts };
-      delete nextReviewDrafts[deletedId];
-      readReviewDrafts = nextReviewDrafts;
-    }
-    clearReadReviewError(deletedId);
-    if (pendingReadReviewIds.has(deletedId)) {
-      const nextPending = new Set(pendingReadReviewIds);
-      nextPending.delete(deletedId);
-      pendingReadReviewIds = nextPending;
-    }
-    if (readingHistory.length !== beforeLen) {
+    reviewSession.evictItem(activeCacheKey, deletedId);
+    if (removedViaCache || readingHistory.length !== beforeLen) {
       immediate = true;
       syncCacheSnapshot();
       invalidateReadingHistoryScores();
@@ -577,6 +614,8 @@
     readingHistoryGeneration += 1;
     syncCacheSnapshot();
     detachScoreHost();
+    unsubscribeCachedItems();
+    unsubscribeReviewState();
     unsubscribeState();
     unsubscribeItem();
     unsubscribeSource();
@@ -843,10 +882,11 @@
       requestCacheKey !== activeCacheKey;
 
     if (normalized.length > MAX_READ_REVIEW_LENGTH) {
-      readReviewErrors = {
-        ...readReviewErrors,
-        [item.id]: REVIEW_LENGTH_VALIDATION_MESSAGE,
-      };
+      reviewSession.setError(
+        requestCacheKey,
+        item.id,
+        REVIEW_LENGTH_VALIDATION_MESSAGE,
+      );
       ensureReadHistoryItemVisible(item.id);
       await tick();
       if (isStale()) return;
@@ -859,12 +899,8 @@
       return;
     }
     if (explicitReview !== undefined && normalized === "" && savedReview === "") {
-      if (item.id in readReviewDrafts) {
-        const nextDrafts = { ...readReviewDrafts };
-        delete nextDrafts[item.id];
-        readReviewDrafts = nextDrafts;
-      }
-      clearReadReviewError(item.id);
+      reviewSession.clearDraft(requestCacheKey, item.id);
+      reviewSession.clearError(requestCacheKey, item.id);
       if (focusTargetKind) {
         ensureReadHistoryItemVisible(item.id);
         await tick();
@@ -883,12 +919,8 @@
       normalized === savedReview &&
       !readReviewErrors[item.id]
     ) {
-      if (item.id in readReviewDrafts) {
-        const nextDrafts = { ...readReviewDrafts };
-        delete nextDrafts[item.id];
-        readReviewDrafts = nextDrafts;
-      }
-      clearReadReviewError(item.id);
+      reviewSession.clearDraft(requestCacheKey, item.id);
+      reviewSession.clearError(requestCacheKey, item.id);
       if (focusTargetKind) {
         ensureReadHistoryItemVisible(item.id);
         await tick();
@@ -902,89 +934,26 @@
       }
       return;
     }
-    clearReadReviewError(item.id);
-    const nextPending = new Set(pendingReadReviewIds);
-    nextPending.add(item.id);
-    pendingReadReviewIds = nextPending;
     try {
-      const response = await fetch(`/api/reading-history/${item.id}`, {
-        method: "PUT",
-        headers: {
-          "content-type": "application/json",
-          ...profileHeaders,
-        },
-        body: JSON.stringify({ review: normalized }),
+      await reviewSession.saveReview({
+        cacheKey: requestCacheKey,
+        id: item.id,
+        title: item.title,
+        review: normalized,
+        ...(explicitReview !== undefined ? { draft: explicitReview } : {}),
+        profileHeaders,
       });
-      const payload = (await response.json().catch(() => ({}))) as {
-        item?: { review?: string; source?: string };
-        message?: string;
-        detail?: string;
-      };
-      if (!response.ok) {
-        throw new Error(
-          payloadErrorMessage(payload, "Personal review could not be saved."),
-        );
-      }
-      const committedReview =
-        typeof payload.item?.review === "string"
-          ? payload.item.review
-          : normalized;
-      const committedSource =
-        typeof payload.item?.source === "string" && payload.item.source
-          ? payload.item.source
-          : undefined;
-      markCachedReadingHistoryReview(requestCacheKey, item.id, {
-        review: committedReview,
-        ...(committedSource ? { source: committedSource } : {}),
-      });
-      if (isStale()) return;
-      readingHistory = readingHistory.map((entry) =>
-        entry.id === item.id
-          ? {
-              ...entry,
-              review: committedReview,
-              ...(committedSource ? { source: committedSource } : {}),
-            }
-          : entry,
-      );
-      if (item.id in readReviewDrafts) {
-        const nextDrafts = { ...readReviewDrafts };
-        delete nextDrafts[item.id];
-        readReviewDrafts = nextDrafts;
-      }
-      syncCacheSnapshot();
-      announceActionSuccess(
-        committedReview
-          ? `Saved personal review for ${item.title}.`
-          : `Cleared personal review for ${item.title}.`,
-      );
-    } catch (error) {
-      if (isStale()) return;
-      const errorMessage = clientFetchErrorMessage(
-        error,
-        "Personal review could not be saved.",
-      );
-      readReviewErrors = {
-        ...readReviewErrors,
-        [item.id]: errorMessage,
-      };
-      announceActionError(errorMessage);
     } finally {
-      if (!isStale()) {
-        const remainingPending = new Set(pendingReadReviewIds);
-        remainingPending.delete(item.id);
-        pendingReadReviewIds = remainingPending;
-        if (focusTargetKind) {
-          ensureReadHistoryItemVisible(item.id);
-          await tick();
-          if (!isStale()) {
-            reconcileReadHistoryReviewFocus({
-              doc,
-              itemId: item.id,
-              targetKind: focusTargetKind,
-              fallback: focusFallbacks,
-            });
-          }
+      if (!isStale() && focusTargetKind) {
+        ensureReadHistoryItemVisible(item.id);
+        await tick();
+        if (!isStale()) {
+          reconcileReadHistoryReviewFocus({
+            doc,
+            itemId: item.id,
+            targetKind: focusTargetKind,
+            fallback: focusFallbacks,
+          });
         }
       }
     }
@@ -995,6 +964,9 @@
     const currentRefreshVersion = scoreRefreshVersion;
     if (nextCacheKey !== activeCacheKey) {
       detachScoreHost();
+      unsubscribeCachedItems();
+      unsubscribeReviewState();
+      pendingRemovedCacheIds.clear();
       activeScoreBundle.controller.reset();
       activeCacheKey = nextCacheKey;
       readingHistoryGeneration += 1;
@@ -1003,15 +975,20 @@
       readingHistory = entry.items;
       readDateDrafts = {};
       readDateErrors = {};
-      readReviewDrafts = {};
-      readReviewErrors = {};
-      pendingReadReviewIds = new Set();
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
       readingHistoryError = entry.error;
       readingHistoryRatingFilter = "all";
       readingHistoryAuthorFilter = null;
       readingHistoryYearFilter = "all";
       expandedReadingDetails = [];
+      unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
+        nextCacheKey,
+        handleCachedItemsUpdate,
+      );
+      unsubscribeReviewState = reviewSession.subscribeState(
+        nextCacheKey,
+        handleReviewStateUpdate,
+      );
       detachScoreHost = activeScoreBundle.attach(mountedScoreHost);
     }
 
@@ -1533,11 +1510,12 @@
                       aria-busy={reviewPending}
                       oninput={(event) => {
                         if (reviewPending) return;
-                        readReviewDrafts = {
-                          ...readReviewDrafts,
-                          [item.id]: (event.currentTarget as HTMLTextAreaElement).value,
-                        };
-                        clearReadReviewError(item.id);
+                        reviewSession.setDraft(
+                          activeCacheKey,
+                          item.id,
+                          (event.currentTarget as HTMLTextAreaElement).value,
+                        );
+                        reviewSession.clearError(activeCacheKey, item.id);
                       }}
                       class="textarea w-full resize-y rounded-lg px-2.5 py-2 text-xs leading-5 preset-tonal-surface"
                     ></textarea>
