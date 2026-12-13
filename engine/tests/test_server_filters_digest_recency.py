@@ -1489,3 +1489,154 @@ def test_select_digest_reason_skips_negative_llm_deltas_and_nudges():
         _select_digest_reason(positive_llm_wins)
         == "LLM delta (+1.05): Matches recent space opera favorites"
     )
+
+
+def test_recommendations_exclude_genre_filters_consistently_and_preserves_order(database):
+    with transaction() as con:
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM candidate_quality")
+        _seed_candidate(
+            con,
+            title="Haunted Manor",
+            author="Author A",
+            score=95.0,
+            genres=["Horror", "Fantasy"],
+        )
+        _seed_candidate(
+            con,
+            title="Starlight Kingdom",
+            author="Author B",
+            score=90.0,
+            genres=["Fantasy", "Romance"],
+        )
+        _seed_candidate(
+            con,
+            title="Citadel of Ash",
+            author="Author C",
+            score=85.0,
+            genres=["Fantasy", "Adventure"],
+        )
+        _seed_candidate(
+            con,
+            title="Quiet Archipelago",
+            author="Author D",
+            score=80.0,
+            genres=["Fantasy", "Speculative Fiction"],
+        )
+        _seed_candidate(
+            con,
+            title="Saved Teen Quest",
+            author="Author E",
+            score=88.0,
+            genres=["Fantasy", "Young Adult"],
+            status="saved",
+        )
+        _seed_candidate(
+            con,
+            title="Saved Adult Quest",
+            author="Author F",
+            score=82.0,
+            genres=["Fantasy", "Literary Fiction"],
+            status="saved",
+        )
+
+    headers = authenticated_headers()
+    with TestClient(app, headers=headers) as client:
+        # Single genre exclusion (case-insensitive) preserves ranking order and accurate has_more.
+        page1 = client.get(
+            "/api/recommendations",
+            params=[
+                ("status", "recommended"),
+                ("limit", "2"),
+                ("offset", "0"),
+                ("exclude_genre", "horror"),
+                ("exclude_genre", "   "),
+            ],
+        )
+        assert page1.status_code == 200
+        assert [item["title"] for item in page1.json()] == [
+            "Starlight Kingdom",
+            "Citadel of Ash",
+        ]
+        assert page1.headers.get("X-Bookward-Has-More") == "true"
+
+        page2 = client.get(
+            "/api/recommendations",
+            params=[
+                ("status", "recommended"),
+                ("limit", "2"),
+                ("offset", "2"),
+                ("exclude_genre", "Horror"),
+            ],
+        )
+        assert page2.status_code == 200
+        assert [item["title"] for item in page2.json()] == ["Quiet Archipelago"]
+        assert page2.headers.get("X-Bookward-Has-More") == "false"
+
+        # Multi-genre exclusion on /api/recommendations.
+        multi = client.get(
+            "/api/recommendations",
+            params=[
+                ("status", "recommended"),
+                ("exclude_genre", "Horror"),
+                ("exclude_genre", "Romance"),
+            ],
+        )
+        assert multi.status_code == 200
+        assert [item["title"] for item in multi.json()] == [
+            "Citadel of Ash",
+            "Quiet Archipelago",
+        ]
+
+        # /api/v1/recommendations combining positive genre with exclude_genre.
+        token_resp = client.post(
+            "/api/settings/api-tokens",
+            json={"name": "exclude-genre-test", "scope": "read"},
+        )
+        assert token_resp.status_code == 200
+        v1_headers = {"Authorization": f"Bearer {token_resp.json()['token']}"}
+        v1_resp = client.get(
+            "/api/v1/recommendations",
+            params=[
+                ("status", "recommended"),
+                ("genre", "Fantasy"),
+                ("exclude_genre", "Romance"),
+                ("exclude_genre", "Horror"),
+            ],
+            headers=v1_headers,
+        )
+        assert v1_resp.status_code == 200
+        assert [item["title"] for item in v1_resp.json()] == [
+            "Citadel of Ash",
+            "Quiet Archipelago",
+        ]
+
+        # Shortlist (status=saved) exclusion filtering.
+        shortlist = client.get(
+            "/api/recommendations",
+            params=[
+                ("status", "saved"),
+                ("genre", "Fantasy"),
+                ("exclude_genre", "Young Adult"),
+            ],
+        )
+        assert shortlist.status_code == 200
+        assert [item["title"] for item in shortlist.json()] == ["Saved Adult Quest"]
+
+        # Validation bounds: > 20 items or > 100 chars return HTTP 400.
+        too_many = client.get(
+            "/api/recommendations",
+            params=[("status", "recommended")]
+            + [("exclude_genre", f"Genre {i}") for i in range(21)],
+        )
+        assert too_many.status_code == 400
+
+        too_long = client.get(
+            "/api/recommendations",
+            params=[
+                ("status", "recommended"),
+                ("exclude_genre", "x" * 101),
+            ],
+        )
+        assert too_long.status_code == 400
+
