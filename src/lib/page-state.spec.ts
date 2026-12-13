@@ -4652,5 +4652,111 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(state.discoverSeriesMode).toBe("all");
     expect(state.savedSeriesMode).toBe("standalone");
   });
+
+  it("round-trips length query param for Discover and Shortlist and drops invalid or out-of-scope values", () => {
+    const shortDiscover = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      length: "short",
+    });
+    expect(shortDiscover.pathname + shortDiscover.search).toBe("/?length=short");
+    expect(readUrlViewState(shortDiscover)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      length: "short",
+    });
+
+    const longShortlist = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      length: "long",
+    });
+    expect(longShortlist.pathname + longShortlist.search).toBe(
+      "/?view=saved&length=long",
+    );
+    expect(readUrlViewState(longShortlist).length).toBe("long");
+
+    const cleared = buildViewUrl(shortDiscover, { view: "discover", length: "" });
+    expect(cleared.pathname + cleared.search).toBe("/");
+
+    expect(
+      readUrlViewState(new URL("http://bookward.test/?length=MEDIUM")).length,
+    ).toBe("medium");
+    expect(
+      readUrlViewState(new URL("http://bookward.test/?length=huge")).length,
+    ).toBeUndefined();
+    expect(
+      readUrlViewState(
+        new URL("http://bookward.test/?view=discover&digest=1&length=short"),
+      ).length,
+    ).toBeUndefined();
+    const decisionsUrl = buildViewUrl(longShortlist, {
+      view: "decisions",
+      decisionFilter: "rejected",
+      length: "long",
+    });
+    expect(decisionsUrl.pathname + decisionsUrl.search).toBe(
+      "/?view=decisions&filter=rejected",
+    );
+
+    const reloadUrl = buildActiveWorkspaceReloadUrl({
+      baseUrl: new URL("http://bookward.test/?view=saved"),
+      activeView: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      length: "medium",
+    });
+    expect(reloadUrl.pathname + reloadUrl.search).toBe(
+      "/?view=saved&length=medium",
+    );
+  });
+
+  it("preserves per-view length across navigation, syncs it from the URL, and clears Discover length on goHome", () => {
+    let currentUrl = new URL("http://bookward.test/?length=short");
+    let state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      discoverLength: "short",
+      savedLength: "long",
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL(currentUrl.href),
+      pushUrl: (nextUrl) => {
+        currentUrl = new URL(nextUrl.href);
+      },
+    });
+
+    controller.go("saved");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?view=saved&length=long",
+    );
+
+    controller.go("discover");
+    expect(currentUrl.pathname + currentUrl.search).toBe("/?length=short");
+
+    controller.selectDiscoverSource(5);
+    expect(currentUrl.searchParams.get("length")).toBe("short");
+
+    controller.syncFromUrl(new URL("http://bookward.test/?length=medium"));
+    expect(state.discoverLength).toBe("medium");
+    expect(state.savedLength).toBe("long");
+
+    controller.goHome();
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverLength).toBe("");
+    expect(state.savedLength).toBe("long");
+  });
 });
 

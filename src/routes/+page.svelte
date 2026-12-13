@@ -516,7 +516,13 @@
   let savedSearch = $state("");
   let decisionsSearch = $state("");
   let discoverGenre = $state("");
-  let discoverLength = $state<BookLengthBucket>("");
+  let discoverLength = $state<BookLengthBucket>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? normalizeBookLength(initialUrlState.length)
+        : "",
+    ),
+  );
   let discoverExcludedGenres = $state<string[]>(
     untrack(() =>
       initialUrlState.view === "discover" && !initialUrlState.digestMode
@@ -559,7 +565,13 @@
     untrack(() => initialUrlState.similarToCandidate),
   );
   let savedGenre = $state("");
-  let savedLength = $state<BookLengthBucket>("");
+  let savedLength = $state<BookLengthBucket>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizeBookLength(initialUrlState.length)
+        : "",
+    ),
+  );
   let savedExcludedGenres = $state<string[]>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -762,7 +774,10 @@
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? `${initialUrlState.publishedAfter ?? ""}:${initialUrlState.publishedBefore ?? ""}`
       : ":";
-  let previousDiscoverFilterLength: BookLengthBucket = "";
+  let previousDiscoverFilterLength: BookLengthBucket =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? normalizeBookLength(initialUrlState.length)
+      : "";
   let previousDiscoverFilterSeriesMode: SeriesMode =
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? readSeriesMode(initialUrlState.seriesMode)
@@ -1089,9 +1104,13 @@
     recommendationsImmediate = false;
     const normalized = normalizeBookLength(value);
     if (view === "saved") {
+      if (savedLength === normalized) return;
       savedLength = normalized;
+      syncViewFilterUrl("saved", { length: normalized });
     } else if (view === "discover") {
+      if (discoverLength === normalized) return;
       discoverLength = normalized;
+      syncViewFilterUrl("discover", { length: normalized });
     }
   }
   function excludedGenresForView(view: FilterableView): string[] {
@@ -1174,6 +1193,7 @@
       publishedAfter?: number | null;
       publishedBefore?: number | null;
       seriesMode?: SeriesMode;
+      length?: BookLengthBucket;
     },
   ) {
     if (typeof window === "undefined") return;
@@ -1198,6 +1218,12 @@
         : targetView === "saved"
           ? savedSeriesMode
           : discoverSeriesMode;
+    const nextLength =
+      overrides && "length" in overrides && overrides.length !== undefined
+        ? normalizeBookLength(overrides.length)
+        : targetView === "saved"
+          ? savedLength
+          : discoverLength;
     const currentLocation = new URL(window.location.href);
     const nextUrl = buildViewUrl(currentLocation, {
       view: targetView,
@@ -1210,6 +1236,7 @@
       publishedAfter: nextPublishedAfter,
       publishedBefore: nextPublishedBefore,
       seriesMode: nextSeriesMode,
+      length: nextLength,
       clearDigestPeriod: !digestMode,
     });
     if (nextUrl.href !== currentLocation.href) {
@@ -2621,7 +2648,8 @@
       const hadSavedUrlFilters =
         savedExcludedGenres.length > 0 ||
         Boolean(savedPublishedAfterInput || savedPublishedBeforeInput) ||
-        savedSeriesMode !== "all";
+        savedSeriesMode !== "all" ||
+        savedLength !== "";
       savedLength = "";
       savedExcludedGenres = [];
       savedPublishedAfterInput = "";
@@ -2633,6 +2661,7 @@
           publishedAfter: null,
           publishedBefore: null,
           seriesMode: "all",
+          length: "",
         });
       }
       return;
@@ -2647,6 +2676,7 @@
     }
     discoverSearch = "";
     discoverGenre = "";
+    const hadLength = discoverLength !== "";
     discoverLength = "";
     const hadExcluded = discoverExcludedGenres.length > 0;
     const hadYears = Boolean(
@@ -2670,12 +2700,13 @@
     if (similarToRead !== null || similarToCandidate !== null) {
       selectDiscoverSimilar(null);
     }
-    if (hadExcluded || hadYears || hadSeriesMode) {
+    if (hadExcluded || hadYears || hadSeriesMode || hadLength) {
       syncViewFilterUrl("discover", {
         excludeGenres: [],
         publishedAfter: null,
         publishedBefore: null,
         seriesMode: "all",
+        length: "",
       });
     }
   }
@@ -3003,6 +3034,7 @@
       publishedBefore:
         activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
       seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
+      length: activeView === "saved" ? savedLength : discoverLength,
       preserveDigestPeriod,
     });
     if (
@@ -3364,6 +3396,9 @@
         discoverSeriesMode,
         savedSeriesMode,
         seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
+        length: activeView === "saved" ? savedLength : discoverLength,
+        discoverLength,
+        savedLength,
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -3421,6 +3456,12 @@
       }
       if (patch.savedSeriesMode !== undefined) {
         savedSeriesMode = readSeriesMode(patch.savedSeriesMode);
+      }
+      if (patch.discoverLength !== undefined) {
+        discoverLength = normalizeBookLength(patch.discoverLength);
+      }
+      if (patch.savedLength !== undefined) {
+        savedLength = normalizeBookLength(patch.savedLength);
       }
       if (
         (patch.similarToRead !== undefined ||
@@ -3716,6 +3757,7 @@
       publishedBefore:
         activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
       seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
+      length: activeView === "saved" ? savedLength : discoverLength,
       clearDigestPeriod: !preserveDigestPeriod,
     });
     await goto(refreshUrl, { replace: true, reset: false, refreshAll: true });
@@ -6847,6 +6889,7 @@
         publishedBefore:
           activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
         seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
+        length: activeView === "saved" ? savedLength : discoverLength,
         clearDigestPeriod: true,
       });
       void goto(nextUrl, { shallow: true });
