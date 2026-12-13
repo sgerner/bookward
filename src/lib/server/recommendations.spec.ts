@@ -1,0 +1,36 @@
+import { describe, expect, it } from "vitest";
+import { toPageBook, type Recommendation } from "./recommendations";
+
+function makeRecommendation(overrides: Partial<Recommendation> = {}): Recommendation {
+  return {
+    id: 42,
+    title: "The Left Hand of Darkness",
+    author: "Ursula K. Le Guin",
+    description: "An envoy visits the winter world of Gethen.",
+    cover_url: "https://covers.example/left-hand.jpg",
+    source_url: "https://source.example/left-hand",
+    release_date: "1969-03-01",
+    date_kind: "published",
+    genres: ["Science Fiction"],
+    score: 94.5,
+    explanation: ["Strong thematic match"],
+    status: "saved",
+    source_name: "Bookward Curated",
+    ...overrides,
+  };
+}
+
+describe("toPageBook saved_at forwarding", () => {
+  it("forwards trimmed ISO saved_at timestamps", () => {
+    const pageBook = toPageBook(
+      makeRecommendation({ saved_at: " 2025-08-14T10:20:30Z " }),
+    );
+    expect(pageBook.saved_at).toBe("2025-08-14T10:20:30Z");
+  });
+
+  it("normalizes null or blank saved_at to null and omits undefined saved_at", () => {
+    expect(toPageBook(makeRecommendation()).saved_at).toBeUndefined();
+    expect(toPageBook(makeRecommendation({ saved_at: null })).saved_at).toBeNull();
+    expect(toPageBook(makeRecommendation({ saved_at: "   " })).saved_at).toBeNull();
+  });
+});
