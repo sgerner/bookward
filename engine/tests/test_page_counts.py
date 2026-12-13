@@ -21,13 +21,51 @@ from auth_helpers import authenticated_headers
 
 
 def test_parse_page_count_accepts_positive_integers_and_rejects_invalid_values():
+    assert covers.parse_page_count(1) == 1
     assert covers.parse_page_count(284) == 284
     assert covers.parse_page_count("284") == 284
     assert covers.parse_page_count(" 312 ") == 312
     assert covers.parse_page_count(300.0) == 300
     assert covers.parse_page_count("450.0") == 450
+    assert covers.parse_page_count("00284") == 284
+    assert covers.parse_page_count(covers.MAX_PAGE_COUNT) == covers.MAX_PAGE_COUNT
+    assert covers.parse_page_count(str(covers.MAX_PAGE_COUNT)) == covers.MAX_PAGE_COUNT
+    assert covers.parse_page_count(f"{covers.MAX_PAGE_COUNT}.0") == covers.MAX_PAGE_COUNT
 
-    for invalid in (None, True, False, 0, -1, -250, 0.0, 284.5, float("nan"), float("inf"), "", " ", "0", "-5", "abc", "284 pages"):
+    for invalid in (
+        None,
+        True,
+        False,
+        0,
+        -1,
+        -250,
+        0.0,
+        284.5,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        covers.MAX_PAGE_COUNT + 1,
+        10**30,
+        float(1 << 63),
+        1e30,
+        "",
+        " ",
+        "0",
+        "0.0",
+        "-5",
+        "abc",
+        "284 pages",
+        str(covers.MAX_PAGE_COUNT + 1),
+        f"{covers.MAX_PAGE_COUNT + 1}.0",
+        "9" * 5000,
+        "²",
+        "2³",
+        "¹²³",
+        "²³.0",
+        "٢٥٠",
+        "٢٥٠.0",
+        "３００",
+    ):
         assert covers.parse_page_count(invalid) is None
 
 
@@ -201,6 +239,78 @@ def test_csv_imports_preserve_valid_page_counts_and_ignore_invalid_values():
     assert rows["Salt & Ash"] == 242
     assert rows["Signal Beneath"] == 278
     assert rows["The Cartographer's Alibi"] == 294
+
+
+def test_csv_import_ignores_oversized_and_unicode_digit_page_counts():
+    initialize(seed_demo=False)
+
+    malformed_csv = (
+        "Title,Author,Rating,Number of Pages\n"
+        f"Max Valid Book,Elena Vance,5,{covers.MAX_PAGE_COUNT}\n"
+        f"Overflow Book,Elena Vance,4,{covers.MAX_PAGE_COUNT + 1}\n"
+        "Huge Overflow Book,Elena Vance,4,999999999999999999999999999999\n"
+        "Superscript Book,Elena Vance,4,²\n"
+        "Mixed Superscript Book,Elena Vance,4,2³\n"
+        "Arabic Digits Book,Elena Vance,4,٢٥٠\n"
+        "Arabic Float Book,Elena Vance,4,٢٥٠.0\n"
+    ).encode("utf-8")
+
+    result = ingestion.import_csv(malformed_csv)
+    assert result["imported"] == 7
+
+    with connect() as con:
+        rows = {
+            row["title"]: row["page_count"]
+            for row in con.execute("SELECT title, page_count FROM reads").fetchall()
+        }
+    assert rows["Max Valid Book"] == covers.MAX_PAGE_COUNT
+    assert rows["Overflow Book"] is None
+    assert rows["Huge Overflow Book"] is None
+    assert rows["Superscript Book"] is None
+    assert rows["Mixed Superscript Book"] is None
+    assert rows["Arabic Digits Book"] is None
+    assert rows["Arabic Float Book"] is None
+
+
+@respx.mock
+def test_catalog_enrichment_ignores_oversized_and_unicode_digit_page_counts():
+    respx.get(covers.OPEN_LIBRARY_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {
+                        "key": "/works/OL99999W",
+                        "title": "Overflow Catalog Book",
+                        "author_name": ["Elena Vance"],
+                        "number_of_pages_median": covers.MAX_PAGE_COUNT + 1,
+                    }
+                ]
+            },
+        )
+    )
+    respx.get(covers.GOOGLE_BOOKS_SEARCH).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "id": "gb-overflow",
+                        "volumeInfo": {
+                            "title": "Overflow Catalog Book",
+                            "authors": ["Elena Vance"],
+                            "pageCount": "2³",
+                        },
+                    }
+                ]
+            },
+        )
+    )
+
+    metadata = asyncio.run(
+        covers.resolve_book_metadata("Overflow Catalog Book", "Elena Vance")
+    )
+    assert metadata["page_count"] is None
 
 
 def test_recommendations_api_length_filter_boundaries_composition_and_400():

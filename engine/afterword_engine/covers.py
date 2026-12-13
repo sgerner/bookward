@@ -614,29 +614,31 @@ def _openlibrary_publication_date(
     return None, None, ""
 
 
+MAX_PAGE_COUNT = (1 << 63) - 1
+_PAGE_COUNT_STR_RE = re.compile(r"\A[0-9]+(?:\.0+)?\Z")
+_MAX_PAGE_COUNT_DIGITS = len(str(MAX_PAGE_COUNT))
+
+
 def parse_page_count(value: object) -> int | None:
-    """Return a positive integer page count, or None when missing or invalid."""
+    """Return a positive SQLite-safe integer page count, or None when missing or invalid."""
 
     if value is None or isinstance(value, bool):
         return None
+    parsed: int | None = None
     if isinstance(value, int):
-        return value if value > 0 else None
-    if isinstance(value, float):
-        if not math.isfinite(value) or not value.is_integer():
-            return None
-        parsed = int(value)
-        return parsed if parsed > 0 else None
-    if isinstance(value, str):
+        parsed = value
+    elif isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            parsed = int(value)
+    elif isinstance(value, str):
         cleaned = value.strip()
-        if not cleaned:
-            return None
-        if cleaned.isdigit():
-            parsed = int(cleaned)
-            return parsed if parsed > 0 else None
-        if re.fullmatch(r"\d+\.0+", cleaned):
-            parsed = int(cleaned.split(".", 1)[0])
-            return parsed if parsed > 0 else None
-    return None
+        if _PAGE_COUNT_STR_RE.fullmatch(cleaned):
+            digits = cleaned.split(".", 1)[0].lstrip("0")
+            if digits and len(digits) <= _MAX_PAGE_COUNT_DIGITS:
+                parsed = int(digits)
+    if parsed is None or parsed <= 0 or parsed > MAX_PAGE_COUNT:
+        return None
+    return parsed
 
 
 async def _lookup_open_library_record(
