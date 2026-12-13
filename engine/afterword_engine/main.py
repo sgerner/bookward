@@ -13145,7 +13145,8 @@ async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn |
                 "ON CONFLICT(idempotency_key) DO UPDATE SET "
                 "candidate_id=excluded.candidate_id,status='complete',remote_id=excluded.remote_id,"
                 "media_type=excluded.media_type,handoff_kind='wishlist',result_identity='',"
-                "result_title=excluded.result_title,error=NULL,updated_at=CURRENT_TIMESTAMP",
+                "result_title=excluded.result_title,error=NULL,"
+                "updated_at=CASE WHEN librarr_imports.status='complete' THEN librarr_imports.updated_at ELSE CURRENT_TIMESTAMP END",
                 (candidate_id, key, remote_id, media_type, str(candidate.get("title") or "")),
             )
             current = con.execute("SELECT status FROM candidates WHERE id=?", (candidate_id,)).fetchone()
