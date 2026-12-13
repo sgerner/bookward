@@ -8453,7 +8453,7 @@ def _candidate_was_actively_imported(
         "SELECT e.event_type "
         "FROM recommendation_events e "
         "WHERE e.candidate_id=? "
-        "AND e.event_type IN ('save','reject','maybe_later','restore','librarr_import')"
+        "AND e.event_type IN ('save','reject','maybe_later','dnf','restore','librarr_import')"
         f"{excl_clause} "
         f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
         f"AND {event_not_undone_feedback_sql('e', 'f')} "
@@ -8502,7 +8502,7 @@ def _resolve_shortlist_save_provenance(
         "SELECT e.id, e.event_key, e.run_id, e.event_type "
         "FROM recommendation_events e "
         "WHERE e.candidate_id=? "
-        "AND e.event_type IN ('save','reject','maybe_later','restore') "
+        "AND e.event_type IN ('save','reject','maybe_later','dnf','restore') "
         f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
         f"AND {event_not_undone_feedback_sql('e', 'f')} "
         "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",

@@ -89,13 +89,13 @@ def load_unacted_visible_impression_counts(
                             SELECT julianday(e.occurred_at) AS reset_day
                             FROM recommendation_events e
                             WHERE e.candidate_id = c.id
-                              AND e.event_type IN ('maybe_later', 'restore')
+                              AND e.event_type IN ('maybe_later', 'dnf', 'restore')
                               AND {covering_event_active_lifecycle_sql('e', 'ue', 'uf', include_source=True)}
                             UNION ALL
                             SELECT julianday(f.created_at) AS reset_day
                             FROM feedback f
                             WHERE f.candidate_id = c.id
-                              AND f.action IN ('maybe_later', 'restore')
+                              AND f.action IN ('maybe_later', 'dnf', 'restore')
                               AND {feedback_active_sql('f')}
                               AND NOT EXISTS (
                                   SELECT 1 FROM recommendation_events fe

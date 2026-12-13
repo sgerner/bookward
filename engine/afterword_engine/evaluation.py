@@ -1911,7 +1911,7 @@ def load_rows(
 
     for fb_id, fb_dict in feedback_rows_by_id.items():
         action = str(fb_dict.get("action") or "")
-        if fb_id not in seen_feedback_ids and action in {"save", "reject", "maybe_later", "restore"}:
+        if fb_id not in seen_feedback_ids and action in {"save", "reject", "maybe_later", "dnf", "restore"}:
             event_dicts.append(
                 {
                     "id": 1_000_000_000 + fb_id,
@@ -1969,7 +1969,7 @@ def load_rows(
                     inspection_and_import_by_imp[target_imp_id].append(
                         {"event": ev, "outcome": None}
                     )
-        elif ev_type in {"save", "reject", "maybe_later", "restore"}:
+        elif ev_type in {"save", "reject", "maybe_later", "dnf", "restore"}:
             if ev_id is not None:
                 handled_event_ids.add(ev_id)
             stored = dict(linked_outcomes[-1]) if linked_outcomes else None

@@ -32,7 +32,7 @@ from afterword_engine.event_reversals import (
 
 
 LEARNING_EVENT_TYPES = {
-    "save", "reject", "maybe_later", "restore", "read", "librarr_import",
+    "save", "reject", "maybe_later", "dnf", "restore", "read", "librarr_import",
 }
 FEEDBACK_EVENT_PREFIX = "feedback:"
 YEAR_ONLY_RE = re.compile(r"^(\d{4})$")
@@ -154,7 +154,7 @@ def _event_sources(data: Mapping[str, Any]) -> list[dict[str, Any]]:
             continue
         action = str(row.get("action") or "").casefold()
         event_key = f"{FEEDBACK_EVENT_PREFIX}{row.get('id')}"
-        if action in {"save", "reject", "maybe_later", "restore"} and event_key not in event_keys:
+        if action in {"save", "reject", "maybe_later", "dnf", "restore"} and event_key not in event_keys:
             result.append({"created_at": row.get("created_at"), "event_type": action})
     return result
 
