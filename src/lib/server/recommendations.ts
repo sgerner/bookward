@@ -11,6 +11,11 @@ export type Recommendation = {
   page_count?: number | null;
   genres: string[];
   series_label?: string | null;
+  series_name?: string | null;
+  series_volume?: string | null;
+  is_standalone?: boolean;
+  series_continuation?: boolean;
+  series_context?: string | null;
   score: number;
   metadata_confidence?: number | null;
   explanation: string[];
@@ -43,6 +48,11 @@ export type PageBook = {
   page_count: number | null;
   genres: string[];
   series_label: string | null;
+  series_name: string | null;
+  series_volume: string | null;
+  is_standalone: boolean;
+  series_continuation: boolean;
+  series_context: string | null;
   score: number;
   metadata_confidence: number | null;
   synopsis: string;
@@ -304,7 +314,16 @@ function normalizeGenresAndSeries(
   title: string,
   rawGenres: readonly string[] | undefined,
   explicitLabel?: string | null,
-): { genres: string[]; series_label: string | null } {
+  explicitSeriesName?: string | null,
+  explicitSeriesVolume?: string | null,
+  explicitIsStandalone?: boolean,
+): {
+  genres: string[];
+  series_label: string | null;
+  series_name: string | null;
+  series_volume: string | null;
+  is_standalone: boolean;
+} {
   const genres: string[] = [];
   const rawSeriesTags: string[] = [];
   for (const entry of rawGenres ?? []) {
@@ -318,11 +337,6 @@ function normalizeGenresAndSeries(
       continue;
     }
     genres.push(text);
-  }
-
-  const trimmedExplicit = typeof explicitLabel === "string" ? explicitLabel.trim() : "";
-  if (trimmedExplicit) {
-    return { genres, series_label: trimmedExplicit };
   }
 
   const titleInfo = parseTitleSeriesInfo(title);
@@ -343,19 +357,56 @@ function normalizeGenresAndSeries(
     }
   }
 
-  const seriesDisplay = formatSeriesLabelText(titleInfo.seriesName) || tagSeriesName;
-  const volume = titleInfo.volume ?? tagVolume;
-  if (seriesDisplay && volume) {
-    return { genres, series_label: `${seriesDisplay} #${volume}` };
+  const parsedSeriesDisplay = formatSeriesLabelText(titleInfo.seriesName) || tagSeriesName;
+  const parsedVolume = titleInfo.volume ?? tagVolume;
+  const trimmedExplicitLabel =
+    typeof explicitLabel === "string" ? explicitLabel.trim() : "";
+  const trimmedExplicitName =
+    typeof explicitSeriesName === "string" ? explicitSeriesName.trim() : "";
+  const trimmedExplicitVolume =
+    typeof explicitSeriesVolume === "string" ? explicitSeriesVolume.trim() : "";
+
+  let fallbackNameFromExplicitLabel: string | null = null;
+  let fallbackVolumeFromExplicitLabel: string | null = null;
+  if (trimmedExplicitLabel && !trimmedExplicitName && !parsedSeriesDisplay) {
+    const labelVolumeMatch = trimmedExplicitLabel.match(/^(.+?)\s+#\s*([0-9]+(?:\.[0-9]+)?)$/);
+    if (labelVolumeMatch) {
+      fallbackNameFromExplicitLabel = labelVolumeMatch[1].trim() || null;
+      fallbackVolumeFromExplicitLabel = labelVolumeMatch[2].trim() || null;
+    } else if (!/^(?:book|vol\.?|volume|part)\s+[0-9ivxlcdm]+(?:\.[0-9]+)?$/i.test(trimmedExplicitLabel)) {
+      fallbackNameFromExplicitLabel = trimmedExplicitLabel;
+    }
   }
-  if (volume) {
-    const prefix = titleInfo.volumeUnit === "vol" ? "Vol." : "Book";
-    return { genres, series_label: `${prefix} ${volume}` };
+
+  const series_name =
+    trimmedExplicitName ||
+    parsedSeriesDisplay ||
+    fallbackNameFromExplicitLabel ||
+    null;
+  const series_volume =
+    trimmedExplicitVolume ||
+    parsedVolume ||
+    fallbackVolumeFromExplicitLabel ||
+    null;
+
+  let series_label: string | null = trimmedExplicitLabel || null;
+  if (!series_label) {
+    if (series_name && series_volume) {
+      series_label = `${series_name} #${series_volume}`;
+    } else if (series_volume) {
+      const prefix = titleInfo.volumeUnit === "vol" ? "Vol." : "Book";
+      series_label = `${prefix} ${series_volume}`;
+    } else if (series_name) {
+      series_label = series_name;
+    }
   }
-  if (seriesDisplay) {
-    return { genres, series_label: seriesDisplay };
-  }
-  return { genres, series_label: null };
+
+  const is_standalone =
+    typeof explicitIsStandalone === "boolean"
+      ? explicitIsStandalone
+      : series_label === null && series_name === null && series_volume === null;
+
+  return { genres, series_label, series_name, series_volume, is_standalone };
 }
 
 const publicUrl = (value: string) => {
@@ -373,11 +424,19 @@ const normalizePageCount = (value: unknown): number | null =>
     : null;
 
 export function toPageBook(book: Recommendation): PageBook {
-  const { genres, series_label } = normalizeGenresAndSeries(
-    book.title,
-    book.genres,
-    book.series_label,
-  );
+  const { genres, series_label, series_name, series_volume, is_standalone } =
+    normalizeGenresAndSeries(
+      book.title,
+      book.genres,
+      book.series_label,
+      book.series_name,
+      book.series_volume,
+      book.is_standalone,
+    );
+  const series_context =
+    typeof book.series_context === "string" && book.series_context.trim()
+      ? book.series_context.trim()
+      : null;
   return {
     id: book.id,
     recommendation_run_id: book.recommendation_run_id ?? "",
@@ -397,6 +456,11 @@ export function toPageBook(book: Recommendation): PageBook {
     page_count: normalizePageCount(book.page_count),
     genres,
     series_label,
+    series_name,
+    series_volume,
+    is_standalone,
+    series_continuation: book.series_continuation === true,
+    series_context,
     score: book.score,
     metadata_confidence: book.metadata_confidence ?? null,
     synopsis: book.description,

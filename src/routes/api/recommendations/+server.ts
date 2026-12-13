@@ -83,6 +83,7 @@ const querySchema = z
           : value,
       z.enum(["short", "medium", "long"]).optional(),
     ),
+    series_mode: z.enum(["all", "standalone", "started_series"]).optional(),
     similar_to_read: positiveIdSchema.optional(),
     similar_to_candidate: positiveIdSchema.optional(),
     published_after: publicationYearSchema.optional(),
@@ -146,6 +147,9 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.length) {
     params.set("length", parsed.data.length);
+  }
+  if (parsed.data.series_mode && parsed.data.series_mode !== "all") {
+    params.set("series_mode", parsed.data.series_mode);
   }
   if (parsed.data.similar_to_read !== undefined) {
     params.set("similar_to_read", String(parsed.data.similar_to_read));

@@ -344,9 +344,11 @@ from .llm_reranker import (
 )
 
 rerank_with_llm_sync = _default_rerank_with_llm_sync
+from dataclasses import replace as dataclass_replace
 from .identity import (
     AsymmetricIdentityLookup,
     ReadIdentityIndex,
+    StartedSeriesIndex,
     WorkIdentityIndex,
     _isbn_match_keys,
     book_author_identity_key,
@@ -355,6 +357,7 @@ from .identity import (
     book_row_exact_and_prefix_match_keys,
     candidate_quality_identity_projection,
     derive_series_label,
+    derive_series_metadata_from_label,
     match_candidates_by_read_id,
     read_metadata_identity_hash,
 )
@@ -4841,6 +4844,11 @@ def _matches_length_bucket(page_count: object, length: str) -> bool:
     if length == "long":
         return pages >= 500
     return False
+def _normalize_series_mode(series_mode: str | None) -> str | None:
+    cleaned = str(series_mode or "").strip().casefold()
+    if cleaned in {"standalone", "started_series"}:
+        return cleaned
+    return None
 
 
 def _matches_recommendation_filter(
@@ -4853,10 +4861,13 @@ def _matches_recommendation_filter(
     published_after: int | None = None,
     published_before: int | None = None,
     length: str | None = None,
+    series_mode: str | None = None,
+    started_series: StartedSeriesIndex | None = None,
 ) -> bool:
     search_norm = (search or "").strip().casefold()
     genre_norm = (genre or "").strip().casefold()
     length_norm = (length or "").strip().lower()
+    clean_series_mode = _normalize_series_mode(series_mode)
     excluded_norms = {
         value.strip().casefold()
         for value in (exclude_genres or ())
@@ -4870,6 +4881,7 @@ def _matches_recommendation_filter(
         and published_after is None
         and published_before is None
         and not length_norm
+        and clean_series_mode is None
     ):
         return True
     if published_after is not None or published_before is not None:
@@ -4892,18 +4904,44 @@ def _matches_recommendation_filter(
         return False
     if excluded_norms and any(value.casefold() in excluded_norms for value in genres):
         return False
+    series_sources = (
+        item["_raw_genres"]
+        if isinstance(item.get("_raw_genres"), list)
+        else raw_genres
+    )
+    if clean_series_mode is not None:
+        if "is_standalone" in item and "series_continuation" in item:
+            is_standalone = bool(item["is_standalone"])
+            is_continuation = bool(item["series_continuation"])
+        else:
+            meta = derive_series_metadata_from_label(
+                derive_series_label(item.get("title"), series_sources)
+            )
+            is_standalone = meta.is_standalone
+            if started_series is not None:
+                is_continuation, _ = started_series.match_candidate(
+                    item,
+                    series_name=meta.series_name,
+                    series_label=meta.series_label,
+                )
+            else:
+                is_continuation = False
+        if clean_series_mode == "standalone" and not is_standalone:
+            return False
+        if clean_series_mode == "started_series" and not is_continuation:
+            return False
     if search_norm:
         if "series_label" in item and item["series_label"] != "":
             series_label = item["series_label"] or ""
+            series_name = item.get("series_name") or ""
         else:
-            series_sources = (
-                item["_raw_genres"]
-                if isinstance(item.get("_raw_genres"), list)
-                else raw_genres
+            meta = derive_series_metadata_from_label(
+                derive_series_label(item.get("title"), series_sources)
             )
-            series_label = derive_series_label(item.get("title"), series_sources) or ""
+            series_label = meta.series_label or ""
+            series_name = meta.series_name or ""
         haystack = (
-            f"{item.get('title', '')} {item.get('author', '')} {series_label} "
+            f"{item.get('title', '')} {item.get('author', '')} {series_label} {series_name} "
             f"{' '.join(genres)} {item.get('description', '')} {item.get('note', '')}"
         ).casefold()
         if search_norm not in haystack:
@@ -4916,6 +4954,7 @@ def _format_recommendation_item(
     *,
     format_urls: bool = True,
     provenance_series_tags: Sequence[str] | None = None,
+    started_series: StartedSeriesIndex | None = None,
 ) -> dict[str, Any]:
     formatted = dict(item)
     formatted["source_enabled"] = bool(formatted.get("source_enabled", 1))
@@ -4923,9 +4962,33 @@ def _format_recommendation_item(
         formatted["source_filter_eligible"] = bool(formatted["source_filter_eligible"])
     raw_genres = _parse_json_list(formatted.get("genres"))
     series_inputs = [*raw_genres, *(provenance_series_tags or ())]
-    formatted["series_label"] = formatted.get("series_label") or derive_series_label(
+    series_label = formatted.get("series_label") or derive_series_label(
         formatted.get("title"), series_inputs
     )
+    meta = derive_series_metadata_from_label(series_label)
+    formatted["series_label"] = series_label
+    formatted["series_name"] = (
+        formatted["series_name"] if "series_name" in formatted else meta.series_name
+    )
+    formatted["series_volume"] = (
+        formatted["series_volume"] if "series_volume" in formatted else meta.series_volume
+    )
+    formatted["is_standalone"] = (
+        bool(formatted["is_standalone"])
+        if "is_standalone" in formatted
+        else meta.is_standalone
+    )
+    if started_series is not None:
+        is_cont, context = started_series.match_candidate(
+            formatted,
+            series_name=formatted.get("series_name"),
+            series_label=formatted.get("series_label"),
+        )
+        formatted["series_continuation"] = is_cont
+        formatted["series_context"] = context
+    else:
+        formatted.setdefault("series_continuation", False)
+        formatted.setdefault("series_context", None)
     formatted["genres"] = normalize_subjects(raw_genres, limit=8)
     formatted["isbn13"] = str(formatted.get("isbn13") or "").strip() or None
     formatted["isbn10"] = str(formatted.get("isbn10") or "").strip() or None
@@ -5682,6 +5745,7 @@ def _prepare_tracked_recommendations(
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
+    series_mode: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
@@ -5743,12 +5807,14 @@ def _prepare_tracked_recommendations(
         published_after, published_before
     )
     clean_length = _validate_length_query(length)
+    clean_series_mode = _normalize_series_mode(series_mode)
     is_filtered = bool(
         (search and search.strip())
         or (genre and genre.strip())
         or clean_exclude_genres
         or source_id is not None
         or clean_length is not None
+        or clean_series_mode is not None
         or has_similarity_anchor
         or clean_published_after is not None
         or clean_published_before is not None
@@ -6137,6 +6203,7 @@ def _prepare_tracked_recommendations(
             exclude_genres=clean_exclude_genres,
             source_id=source_id,
             length=clean_length,
+            series_mode=clean_series_mode,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=clean_published_after,
@@ -6151,14 +6218,26 @@ def _prepare_tracked_recommendations(
             hydrate_series=False,
             page_summary=page_summary,
         )
+        batch_started_series = _resolve_started_series(
+            identity_context=identity_context,
+            connection=connection,
+        )
         if limit is None:
-            _hydrate_recommendation_series_labels(batch, connection=connection)
+            _hydrate_recommendation_series_labels(
+                batch,
+                connection=connection,
+                started_series=batch_started_series,
+            )
             recommendations = _format_recommendation_urls(batch)
             has_more = False
         else:
             cap = max(0, int(limit))
             sliced_batch = batch[:cap]
-            _hydrate_recommendation_series_labels(sliced_batch, connection=connection)
+            _hydrate_recommendation_series_labels(
+                sliced_batch,
+                connection=connection,
+                started_series=batch_started_series,
+            )
             recommendations = _format_recommendation_urls(sliced_batch)
             has_more = len(batch) > cap
         if page_summary is not None:
@@ -6175,6 +6254,7 @@ def _prepare_tracked_recommendations(
         "published_after": clean_published_after,
         "published_before": clean_published_before,
         "length": clean_length,
+        "series_mode": clean_series_mode,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
         "page_summary": page_summary,
@@ -6254,7 +6334,13 @@ def _complete_tracked_recommendations(
     published_after = prepared.get("published_after")
     published_before = prepared.get("published_before")
     length = prepared.get("length")
+    series_mode = prepared.get("series_mode")
     is_filtered = prepared["is_filtered"]
+    identity_context = prepared.get("identity_context")
+    started_series = _resolve_started_series(
+        identity_context=identity_context,
+        connection=connection,
+    )
     pool_summary = prepared["pool_summary"]
     recommended_limit = prepared["recommended_limit"]
     effective_track = bool(
@@ -6360,11 +6446,28 @@ def _complete_tracked_recommendations(
                         length=length,
                     )
                 ]
-            if search and search.strip():
+            if series_mode or (search and search.strip()):
                 _hydrate_recommendation_series_labels(
                     [*fallback_recommended, *fallback_other],
                     connection=fb_connection,
+                    started_series=started_series,
                 )
+            if series_mode:
+                fallback_recommended = [
+                    item
+                    for item in fallback_recommended
+                    if _matches_recommendation_filter(
+                        item, series_mode=series_mode, started_series=started_series
+                    )
+                ]
+                fallback_other = [
+                    item
+                    for item in fallback_other
+                    if _matches_recommendation_filter(
+                        item, series_mode=series_mode, started_series=started_series
+                    )
+                ]
+            if search and search.strip():
                 fallback_recommended = [
                     item
                     for item in fallback_recommended
@@ -6401,7 +6504,9 @@ def _complete_tracked_recommendations(
             recommended_limit=recommended_limit,
         )
         _hydrate_recommendation_series_labels(
-            fb_recommendations, connection=fb_connection
+            fb_recommendations,
+            connection=fb_connection,
+            started_series=started_series,
         )
         if delivery_order is not None:
             fb_recommendations.sort(
@@ -6604,11 +6709,28 @@ def _complete_tracked_recommendations(
                             length=length,
                         )
                     ]
-                if search and search.strip():
+                if series_mode or (search and search.strip()):
                     _hydrate_recommendation_series_labels(
                         [*recommended, *non_recommended],
                         connection=connection,
+                        started_series=started_series,
                     )
+                if series_mode:
+                    recommended = [
+                        item
+                        for item in recommended
+                        if _matches_recommendation_filter(
+                            item, series_mode=series_mode, started_series=started_series
+                        )
+                    ]
+                    non_recommended = [
+                        item
+                        for item in non_recommended
+                        if _matches_recommendation_filter(
+                            item, series_mode=series_mode, started_series=started_series
+                        )
+                    ]
+                if search and search.strip():
                     recommended = [
                         item
                         for item in recommended
@@ -6650,18 +6772,30 @@ def _complete_tracked_recommendations(
                     ]
                 if hydrate_window:
                     _hydrate_recommendation_series_labels(
-                        hydrate_window, connection=connection
+                        hydrate_window,
+                        connection=connection,
+                        started_series=started_series,
                     )
                     if base_pool is not None:
+                        series_fields = (
+                            "series_label",
+                            "series_name",
+                            "series_volume",
+                            "is_standalone",
+                            "series_continuation",
+                            "series_context",
+                        )
                         series_by_id = {
-                            int(item["id"]): item.get("series_label")
+                            int(item["id"]): {
+                                field: item.get(field) for field in series_fields
+                            }
                             for item in hydrate_window
                             if item.get("id") is not None
                         }
                         for base_item in base_pool:
                             cid = base_item.get("id")
                             if cid is not None and int(cid) in series_by_id:
-                                base_item["series_label"] = series_by_id[int(cid)]
+                                base_item.update(series_by_id[int(cid)])
                 diversified, discovery_metadata = diversify_discovery_slate(
                     recommended,
                     cached_vectors,
@@ -6705,7 +6839,9 @@ def _complete_tracked_recommendations(
                 recommended_limit=recommended_limit,
             )
             _hydrate_recommendation_series_labels(
-                recommendations, connection=connection
+                recommendations,
+                connection=connection,
+                started_series=started_series,
             )
             if delivery_order is not None:
                 recommendations.sort(
@@ -7024,6 +7160,7 @@ def tracked_recommendations_page(
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
+    series_mode: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
@@ -7052,6 +7189,7 @@ def tracked_recommendations_page(
         exclude_genres=exclude_genres,
         source_id=source_id,
         length=length,
+        series_mode=series_mode,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         published_after=published_after,
@@ -7085,6 +7223,7 @@ def tracked_recommendations(
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
+    series_mode: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
@@ -7116,6 +7255,7 @@ def tracked_recommendations(
             exclude_genres=exclude_genres,
             source_id=source_id,
             length=length,
+            series_mode=series_mode,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=published_after,
@@ -7153,6 +7293,7 @@ def tracked_recommendations(
             exclude_genres=exclude_genres,
             source_id=source_id,
             length=length,
+            series_mode=series_mode,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=published_after,
@@ -9961,7 +10102,11 @@ def _cached_recommendation_read_context(read_rows, read_metadata_rows):
             return cached[1], cached[2]
 
     projected = read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata_rows)
-    index = ReadIdentityIndex.from_reads(projected)
+    started_series = StartedSeriesIndex.from_reads(projected)
+    index = dataclass_replace(
+        ReadIdentityIndex.from_reads(projected),
+        started_series=started_series,
+    )
     with _READ_IDENTITY_CACHE_LOCK:
         _READ_IDENTITY_CACHE[database_path] = (fingerprint, index, projected)
         _READ_IDENTITY_CACHE.move_to_end(database_path)
@@ -10023,9 +10168,38 @@ class _ShortlistIdentityIndex(WorkIdentityIndex):
         )
 
 
+def _resolve_started_series(
+    *,
+    identity_context=None,
+    connection=None,
+) -> StartedSeriesIndex:
+    if identity_context is not None:
+        read_index = identity_context[0]
+        cached = getattr(read_index, "started_series", None)
+        if cached is not None:
+            return cached
+    try:
+        read_index, _ = _load_recommendation_read_context(connection)
+        if read_index.started_series is not None:
+            return read_index.started_series
+    except sqlite3.OperationalError:
+        pass
+    return StartedSeriesIndex.empty()
+
+
 def _recommendation_identity_context(connection=None, *, read_index=None):
     if read_index is None:
         read_index, _ = _load_recommendation_read_context(connection)
+    elif getattr(read_index, "started_series", None) is None:
+        try:
+            loaded_read_index, _ = _load_recommendation_read_context(connection)
+            if isinstance(read_index, ReadIdentityIndex):
+                read_index = dataclass_replace(
+                    read_index,
+                    started_series=loaded_read_index.started_series,
+                )
+        except sqlite3.OperationalError:
+            pass
     fetch = (
         lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()]
         if connection is not None
@@ -10594,6 +10768,7 @@ def _recommendation_rows(
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
+    series_mode: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
@@ -10759,6 +10934,11 @@ def _recommendation_rows(
         published_after, published_before
     )
     clean_length = _validate_length_query(length)
+    clean_series_mode = _normalize_series_mode(series_mode)
+    started_series = (
+        getattr(read_identity_index, "started_series", None)
+        or StartedSeriesIndex.empty()
+    )
     has_filters = bool(
         (search and search.strip())
         or (genre and genre.strip())
@@ -10767,6 +10947,7 @@ def _recommendation_rows(
         or clean_published_after is not None
         or clean_published_before is not None
         or clean_length is not None
+        or clean_series_mode is not None
     )
     visible = []
     seen_recommendations = WorkIdentityIndex()
@@ -10835,6 +11016,12 @@ def _recommendation_rows(
             candidate_match_keys[int(item["id"])] = (exact_keys, prefix_keys)
         visible.append(item)
     if has_filters:
+        if clean_series_mode is not None:
+            _hydrate_recommendation_series_labels(
+                visible,
+                connection=connection,
+                started_series=started_series,
+            )
         visible = [
             item
             for item in visible
@@ -10853,6 +11040,8 @@ def _recommendation_rows(
                 published_after=clean_published_after,
                 published_before=clean_published_before,
                 length=clean_length,
+                series_mode=clean_series_mode,
+                started_series=started_series,
             )
         ]
     if similar_to_read is not None or similar_to_candidate is not None:
@@ -10977,13 +11166,38 @@ def _format_recommendation_urls(items):
     return items
 
 
-def _hydrate_recommendation_series_labels(items, connection=None):
+def _hydrate_recommendation_series_labels(
+    items,
+    connection=None,
+    *,
+    started_series: StartedSeriesIndex | None = None,
+):
     pending: list[tuple[dict[str, Any], list[Any]]] = []
     missing_ids: list[int] = []
     for item in items:
         popped_raw = item.pop("_raw_genres", None)
-        needs_series = "series_label" not in item or item["series_label"] == ""
-        if not needs_series:
+        if "series_label" in item and item["series_label"] != "":
+            existing_label = item["series_label"]
+            if (
+                "series_name" not in item
+                or "series_volume" not in item
+                or "is_standalone" not in item
+            ):
+                meta = derive_series_metadata_from_label(existing_label)
+                item.setdefault("series_name", meta.series_name)
+                item.setdefault("series_volume", meta.series_volume)
+                item.setdefault("is_standalone", meta.is_standalone)
+            if started_series is not None:
+                is_cont, context = started_series.match_candidate(
+                    item,
+                    series_name=item.get("series_name"),
+                    series_label=existing_label,
+                )
+                item["series_continuation"] = is_cont
+                item["series_context"] = context
+            else:
+                item.setdefault("series_continuation", False)
+                item.setdefault("series_context", None)
             continue
         raw_genres = (
             popped_raw
@@ -11014,7 +11228,23 @@ def _hydrate_recommendation_series_labels(items, connection=None):
             raw_subjects: list[Any] | None = [*raw_genres, *prov_tags]
         else:
             raw_subjects = None
-        item["series_label"] = derive_series_label(item.get("title"), raw_subjects)
+        series_label = derive_series_label(item.get("title"), raw_subjects)
+        meta = derive_series_metadata_from_label(series_label)
+        item["series_label"] = series_label
+        item["series_name"] = meta.series_name
+        item["series_volume"] = meta.series_volume
+        item["is_standalone"] = meta.is_standalone
+        if started_series is not None:
+            is_cont, context = started_series.match_candidate(
+                item,
+                series_name=meta.series_name,
+                series_label=series_label,
+            )
+            item["series_continuation"] = is_cont
+            item["series_context"] = context
+        else:
+            item["series_continuation"] = False
+            item["series_context"] = None
     return items
 
 
@@ -11029,6 +11259,7 @@ def recommendation_list(
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
     length: str | None = None,
+    series_mode: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
@@ -11062,6 +11293,7 @@ def recommendation_list(
             exclude_genres=exclude_genres,
             source_id=source_id,
             length=length,
+            series_mode=series_mode,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=published_after,
@@ -11084,6 +11316,7 @@ def recommendation_list(
                 published_after=published_after,
                 published_before=published_before,
                 length=length,
+                series_mode=series_mode,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 include_imported=effective_include_imported,
@@ -11109,6 +11342,7 @@ def recommendation_list(
             exclude_genres=exclude_genres,
             source_id=source_id,
             length=length,
+            series_mode=series_mode,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=published_after,
@@ -11135,7 +11369,15 @@ def recommendation_list(
             release_date=item.get("release_date"),
         )
     if hydrate_series:
-        _hydrate_recommendation_series_labels(result, connection=connection)
+        started_series = _resolve_started_series(
+            identity_context=identity_context,
+            connection=connection,
+        )
+        _hydrate_recommendation_series_labels(
+            result,
+            connection=connection,
+            started_series=started_series,
+        )
     if format_urls:
         _format_recommendation_urls(result)
     return result
@@ -11151,6 +11393,7 @@ def recommendations(
     exclude_genre: Annotated[list[str] | None, Query()] = None,
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,
+    series_mode: Annotated[Literal["all", "standalone", "started_series"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
     published_after: Annotated[str | None, Query()] = None,
@@ -11184,6 +11427,7 @@ def recommendations(
         exclude_genres=clean_exclude_genres,
         source_id=source_id,
         length=clean_length,
+        series_mode=series_mode,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         published_after=clean_published_after,

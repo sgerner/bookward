@@ -9,6 +9,7 @@ import {
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "dnf" | "read";
+export type SeriesMode = "all" | "standalone" | "started_series";
 export type HydratedOverviewSlices = {
   discover: boolean;
   saved: boolean;
@@ -89,6 +90,9 @@ export type UrlViewState = {
   discoverPublishedBefore?: number | null;
   savedPublishedAfter?: number | null;
   savedPublishedBefore?: number | null;
+  seriesMode?: SeriesMode;
+  discoverSeriesMode?: SeriesMode;
+  savedSeriesMode?: SeriesMode;
 };
 
 export type UrlLike = {
@@ -298,6 +302,18 @@ const VALID_DECISION_FILTERS = new Set<DecisionFilter>([
   "dnf",
   "read",
 ]);
+const VALID_SERIES_MODES = new Set<SeriesMode>([
+  "all",
+  "standalone",
+  "started_series",
+]);
+
+export function readSeriesMode(value: string | null | undefined): SeriesMode {
+  const cleaned = value?.trim().toLowerCase() ?? "";
+  return VALID_SERIES_MODES.has(cleaned as SeriesMode)
+    ? (cleaned as SeriesMode)
+    : "all";
+}
 
 export function readView(value: string | null): View {
   return value && VALID_VIEWS.has(value as View) ? (value as View) : "discover";
@@ -423,6 +439,7 @@ export function readUrlViewState(
   excludeGenres?: string[];
   publishedAfter?: number | null;
   publishedBefore?: number | null;
+  seriesMode?: SeriesMode;
 } {
   const view = readView(url.searchParams.get("view"));
   const decisionFilter =
@@ -464,6 +481,10 @@ export function readUrlViewState(
           url.searchParams.get("published_before"),
         )
       : { publishedAfter: null, publishedBefore: null };
+  const seriesMode: SeriesMode =
+    (view === "discover" && !digestMode) || view === "saved"
+      ? readSeriesMode(url.searchParams.get("series"))
+      : "all";
   return {
     view,
     decisionFilter,
@@ -474,6 +495,7 @@ export function readUrlViewState(
     ...(excludeGenres.length > 0 ? { excludeGenres } : {}),
     ...(publishedAfter !== null ? { publishedAfter } : {}),
     ...(publishedBefore !== null ? { publishedBefore } : {}),
+    ...(seriesMode !== "all" ? { seriesMode } : {}),
   };
 }
 
@@ -489,6 +511,7 @@ export function buildViewUrl(
     excludeGenres?: readonly string[];
     publishedAfter?: number | null;
     publishedBefore?: number | null;
+    seriesMode?: SeriesMode;
     clearDigestPeriod?: boolean;
   },
 ): URL {
@@ -567,6 +590,7 @@ export function buildViewUrl(
   url.searchParams.delete("exclude_genre");
   url.searchParams.delete("published_after");
   url.searchParams.delete("published_before");
+  url.searchParams.delete("series");
   if ((next.view === "discover" && !digestMode) || next.view === "saved") {
     for (const genre of normalizeExcludeGenres(next.excludeGenres)) {
       url.searchParams.append("exclude_genre", genre);
@@ -580,6 +604,10 @@ export function buildViewUrl(
     }
     if (publishedBefore !== null) {
       url.searchParams.set("published_before", String(publishedBefore));
+    }
+    const normalizedSeriesMode = readSeriesMode(next.seriesMode);
+    if (normalizedSeriesMode !== "all") {
+      url.searchParams.set("series", normalizedSeriesMode);
     }
   }
   return url;
@@ -792,6 +820,28 @@ export function createUrlNavigationController(
           });
         }
       }
+      const nextSeriesMode = readSeriesMode(nextUrlState.seriesMode);
+      if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
+        const previousSeriesMode = readSeriesMode(
+          previous.discoverSeriesMode ?? previous.seriesMode,
+        );
+        if (previousSeriesMode !== nextSeriesMode) {
+          options.setState({
+            discoverSeriesMode: nextSeriesMode,
+            seriesMode: nextSeriesMode,
+          });
+        }
+      } else if (nextUrlState.view === "saved") {
+        const previousSeriesMode = readSeriesMode(
+          previous.savedSeriesMode ?? previous.seriesMode,
+        );
+        if (previousSeriesMode !== nextSeriesMode) {
+          options.setState({
+            savedSeriesMode: nextSeriesMode,
+            seriesMode: nextSeriesMode,
+          });
+        }
+      }
     },
 
     selectDiscoverSource(nextSourceId: number | null) {
@@ -823,6 +873,10 @@ export function createUrlNavigationController(
               current.discoverPublishedBefore ?? current.publishedBefore,
             )
           : { publishedAfter: null, publishedBefore: null };
+      const preservedSeriesMode: SeriesMode =
+        !viewChanged && !exitingDigest
+          ? readSeriesMode(current.discoverSeriesMode ?? current.seriesMode)
+          : "all";
       options.onViewEvaluated?.("discover", {
         viewChanged,
         source: "navigate",
@@ -856,6 +910,7 @@ export function createUrlNavigationController(
           excludeGenres: preservedExcludedGenres,
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
+          seriesMode: preservedSeriesMode,
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -901,6 +956,10 @@ export function createUrlNavigationController(
               current.discoverPublishedBefore ?? current.publishedBefore,
             )
           : { publishedAfter: null, publishedBefore: null };
+      const preservedSeriesMode: SeriesMode =
+        !viewChanged && !exitingDigest
+          ? readSeriesMode(current.discoverSeriesMode ?? current.seriesMode)
+          : "all";
       options.onViewEvaluated?.("discover", {
         viewChanged,
         source: "navigate",
@@ -934,6 +993,7 @@ export function createUrlNavigationController(
           excludeGenres: preservedExcludedGenres,
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
+          seriesMode: preservedSeriesMode,
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -1041,6 +1101,12 @@ export function createUrlNavigationController(
               : view === "saved"
                 ? (current.savedPublishedBefore ?? null)
                 : null,
+          seriesMode:
+            view === "discover" && !keepDigestMode
+              ? readSeriesMode(current.discoverSeriesMode)
+              : view === "saved"
+                ? readSeriesMode(current.savedSeriesMode)
+                : "all",
           clearDigestPeriod: !keepDigestMode,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -1082,6 +1148,10 @@ export function createUrlNavigationController(
         ...(current.publishedBefore !== undefined
           ? { publishedBefore: null }
           : {}),
+        ...(current.discoverSeriesMode !== undefined
+          ? { discoverSeriesMode: "all" }
+          : {}),
+        ...(current.seriesMode !== undefined ? { seriesMode: "all" } : {}),
       });
       options.onResetDiscoverFilters?.();
       if (viewChanged) {
@@ -1212,6 +1282,7 @@ export type PagedRecommendationsQuery = {
   length?: BookLengthBucket;
   excludeGenres?: readonly string[];
   sourceId?: number | null;
+  seriesMode?: SeriesMode;
   similarToRead?: number | null;
   similarToCandidate?: number | null;
   publishedAfter?: number | null;
@@ -1275,6 +1346,10 @@ export function buildRecommendationsSearchParams(
     query.sourceId > 0
   ) {
     params.set("source_id", String(query.sourceId));
+  }
+  const seriesMode = readSeriesMode(query.seriesMode);
+  if (seriesMode !== "all") {
+    params.set("series_mode", seriesMode);
   }
   if (
     typeof query.similarToRead === "number" &&

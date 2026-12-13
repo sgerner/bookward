@@ -10,7 +10,6 @@ available; the request path never generates embeddings.
 from __future__ import annotations
 
 import math
-import re
 import unicodedata
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from typing import Any
@@ -23,6 +22,7 @@ from .identity import (
     book_row_author_identity_keys_readonly,
     book_row_slate_author_keys_readonly,
     canonical_part,
+    canonical_series_key,
 )
 from .ranking import is_caveat_explanation
 
@@ -43,14 +43,6 @@ NEAR_DUPLICATE_COSINE = 0.75
 
 _LEGACY_POLICY_VERSIONS = frozenset(
     {LEGACY_POLICY_VERSION, V2_POLICY_VERSION, V3_POLICY_VERSION}
-)
-_SERIES_VOLUME_SUFFIX_RE = re.compile(
-    r"\s*(?:#\s*[0-9]+(?:\.[0-9]+)?|(?:book|vol\.?|volume|part)\s+[0-9ivxlcdm]+(?:\.[0-9]+)?)\s*$",
-    re.IGNORECASE,
-)
-_GENERIC_VOLUME_ONLY_RE = re.compile(
-    r"^(?:book|vol\.?|volume|part)\s+[0-9ivxlcdm]+(?:\.[0-9]+)?$",
-    re.IGNORECASE,
 )
 
 
@@ -242,14 +234,10 @@ def _matched_search_contributor_keys(
 
 
 def _series_key(item: Mapping[str, Any]) -> str:
-    raw = str(item.get("series_label") or "").strip()
-    if not raw:
-        return ""
-    normalized = unicodedata.normalize("NFKC", raw).strip()
-    if not normalized or _GENERIC_VOLUME_ONLY_RE.fullmatch(normalized):
-        return ""
-    stripped = _SERIES_VOLUME_SUFFIX_RE.sub("", normalized).strip()
-    return canonical_part(stripped)
+    return canonical_series_key(
+        item.get("series_name"),
+        series_label=item.get("series_label"),
+    )
 
 
 def _source_key(item: Mapping[str, Any]) -> str:
