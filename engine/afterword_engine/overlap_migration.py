@@ -72,7 +72,7 @@ def migrate_reversible_overlap_rejections(con: sqlite3.Connection) -> None:
                     SELECT 1 FROM feedback f
                     WHERE f.candidate_id = c.id
                       AND {feedback_active_sql('f')}
-                      AND f.action IN ('reject', 'maybe_later')
+                      AND f.action IN ('reject', 'maybe_later', 'dnf')
                       AND f.id = (
                           SELECT MAX(f2.id) FROM feedback f2
                           WHERE f2.candidate_id = c.id
@@ -99,7 +99,7 @@ def migrate_reversible_overlap_rejections(con: sqlite3.Connection) -> None:
                 f"""EXISTS (
                     SELECT 1 FROM recommendation_events e
                     WHERE e.candidate_id = c.id
-                      AND e.event_type IN ('reject', 'maybe_later')
+                      AND e.event_type IN ('reject', 'maybe_later', 'dnf')
                       {event_guard}
                       AND e.id = (
                           SELECT MAX(e2.id) FROM recommendation_events e2

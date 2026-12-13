@@ -3946,7 +3946,7 @@ NOT EXISTS (
     SELECT 1 FROM feedback f
     WHERE f.candidate_id = c.id
       AND {feedback_active_sql('f')}
-      AND f.action IN ('reject', 'maybe_later')
+      AND f.action IN ('reject', 'maybe_later', 'dnf')
       AND f.id = (
           SELECT MAX(f2.id) FROM feedback f2
           WHERE f2.candidate_id = c.id
@@ -3956,7 +3956,7 @@ NOT EXISTS (
 AND NOT EXISTS (
     SELECT 1 FROM recommendation_events e
     WHERE e.candidate_id = c.id
-      AND e.event_type IN ('reject', 'maybe_later')
+      AND e.event_type IN ('reject', 'maybe_later', 'dnf')
       AND {event_not_undone_feedback_sql('e', 'ef')}
       AND e.id = (
           SELECT MAX(e2.id) FROM recommendation_events e2

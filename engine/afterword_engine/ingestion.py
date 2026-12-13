@@ -7660,7 +7660,7 @@ def purge_deleted_shelf_evidence(
                       SELECT 1 FROM feedback f
                       WHERE f.candidate_id = candidates.id
                         AND f.undone_at IS NULL
-                        AND f.action IN ('reject', 'maybe_later')
+                        AND f.action IN ('reject', 'maybe_later', 'dnf')
                         AND f.id = (
                             SELECT MAX(f2.id) FROM feedback f2
                             WHERE f2.candidate_id = candidates.id
@@ -7670,7 +7670,7 @@ def purge_deleted_shelf_evidence(
                   AND NOT EXISTS (
                       SELECT 1 FROM recommendation_events e
                       WHERE e.candidate_id = candidates.id
-                        AND e.event_type IN ('reject', 'maybe_later')
+                        AND e.event_type IN ('reject', 'maybe_later', 'dnf')
                         AND e.id = (
                             SELECT MAX(e2.id) FROM recommendation_events e2
                             WHERE e2.candidate_id = candidates.id

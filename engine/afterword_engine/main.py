@@ -7640,7 +7640,7 @@ def overview_payload(
             f"""
             SELECT COUNT(*) count
             FROM candidates c
-            WHERE c.status IN ('saved', 'imported', 'maybe_later')
+            WHERE c.status IN ('saved', 'imported', 'maybe_later', 'dnf')
                OR {active_rejected_candidate_sql('c', 'f')}
             """
         ).fetchone()["count"]
@@ -10446,7 +10446,7 @@ def _candidate_eligibility_patches(*, connection=None) -> list[dict[str, Any]]:
             "FROM candidates c "
             "LEFT JOIN sources s ON s.id = c.source_id "
             "LEFT JOIN candidate_quality q ON q.candidate_id = c.id "
-            "WHERE c.status IN ('recommended', 'saved', 'imported', 'maybe_later') "
+            "WHERE c.status IN ('recommended', 'saved', 'imported', 'maybe_later', 'dnf') "
             f"OR {active_rejected_candidate_sql('c', 'f')} "
             "ORDER BY c.id ASC"
         )
