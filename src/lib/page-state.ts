@@ -41,6 +41,8 @@ export type DiscoverSimilarSelection = {
 
 export const MAX_EXCLUDE_GENRES = 20;
 export const MAX_EXCLUDE_GENRE_LENGTH = 100;
+export const MIN_PUBLICATION_YEAR = 1000;
+export const MAX_PUBLICATION_YEAR = 2100;
 
 export type UrlViewState = {
   view: View;
@@ -52,6 +54,12 @@ export type UrlViewState = {
   excludeGenres?: string[];
   discoverExcludedGenres?: string[];
   savedExcludedGenres?: string[];
+  publishedAfter?: number | null;
+  publishedBefore?: number | null;
+  discoverPublishedAfter?: number | null;
+  discoverPublishedBefore?: number | null;
+  savedPublishedAfter?: number | null;
+  savedPublishedBefore?: number | null;
 };
 
 export type UrlLike = {
@@ -281,6 +289,56 @@ export function readSourceId(value: string | null): number | null {
 
 export const readDiscoverSourceId = readSourceId;
 
+const PUBLICATION_YEAR_EXACT_PATTERN = /^\d{4}$/;
+const PUBLICATION_YEAR_PREFIX_PATTERN = /^\s*(\d{4})(?:$|[^\d])/;
+
+export function readPublicationYear(
+  value: string | number | null | undefined,
+): number | null {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) &&
+      value >= MIN_PUBLICATION_YEAR &&
+      value <= MAX_PUBLICATION_YEAR
+      ? value
+      : null;
+  }
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!PUBLICATION_YEAR_EXACT_PATTERN.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) &&
+    parsed >= MIN_PUBLICATION_YEAR &&
+    parsed <= MAX_PUBLICATION_YEAR
+    ? parsed
+    : null;
+}
+
+export function parseBookPublicationYear(
+  value: string | null | undefined,
+): number | null {
+  if (typeof value !== "string") return null;
+  const match = PUBLICATION_YEAR_PREFIX_PATTERN.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  return Number.isSafeInteger(year) &&
+    year >= MIN_PUBLICATION_YEAR &&
+    year <= MAX_PUBLICATION_YEAR
+    ? year
+    : null;
+}
+
+export function normalizePublicationYearBounds(
+  publishedAfter: string | number | null | undefined,
+  publishedBefore: string | number | null | undefined,
+): { publishedAfter: number | null; publishedBefore: number | null } {
+  const after = readPublicationYear(publishedAfter);
+  const before = readPublicationYear(publishedBefore);
+  if (after !== null && before !== null && after > before) {
+    return { publishedAfter: null, publishedBefore: null };
+  }
+  return { publishedAfter: after, publishedBefore: before };
+}
+
 export function normalizeExcludeGenres(
   values: readonly string[] | null | undefined,
 ): string[] {
@@ -334,6 +392,8 @@ export function readUrlViewState(
   similarToRead: number | null;
   similarToCandidate: number | null;
   excludeGenres?: string[];
+  publishedAfter?: number | null;
+  publishedBefore?: number | null;
 } {
   const view = readView(url.searchParams.get("view"));
   const decisionFilter =
@@ -368,6 +428,13 @@ export function readUrlViewState(
     (view === "discover" && !digestMode) || view === "saved"
       ? readExcludeGenres(url.searchParams)
       : [];
+  const { publishedAfter, publishedBefore } =
+    (view === "discover" && !digestMode) || view === "saved"
+      ? normalizePublicationYearBounds(
+          url.searchParams.get("published_after"),
+          url.searchParams.get("published_before"),
+        )
+      : { publishedAfter: null, publishedBefore: null };
   return {
     view,
     decisionFilter,
@@ -376,6 +443,8 @@ export function readUrlViewState(
     similarToRead: rawSimilarToRead,
     similarToCandidate: rawSimilarToCandidate,
     ...(excludeGenres.length > 0 ? { excludeGenres } : {}),
+    ...(publishedAfter !== null ? { publishedAfter } : {}),
+    ...(publishedBefore !== null ? { publishedBefore } : {}),
   };
 }
 
@@ -389,6 +458,8 @@ export function buildViewUrl(
     similarToRead?: number | null;
     similarToCandidate?: number | null;
     excludeGenres?: readonly string[];
+    publishedAfter?: number | null;
+    publishedBefore?: number | null;
     clearDigestPeriod?: boolean;
   },
 ): URL {
@@ -465,9 +536,21 @@ export function buildViewUrl(
   }
 
   url.searchParams.delete("exclude_genre");
+  url.searchParams.delete("published_after");
+  url.searchParams.delete("published_before");
   if ((next.view === "discover" && !digestMode) || next.view === "saved") {
     for (const genre of normalizeExcludeGenres(next.excludeGenres)) {
       url.searchParams.append("exclude_genre", genre);
+    }
+    const { publishedAfter, publishedBefore } = normalizePublicationYearBounds(
+      next.publishedAfter,
+      next.publishedBefore,
+    );
+    if (publishedAfter !== null) {
+      url.searchParams.set("published_after", String(publishedAfter));
+    }
+    if (publishedBefore !== null) {
+      url.searchParams.set("published_before", String(publishedBefore));
     }
   }
   return url;
@@ -629,6 +712,8 @@ export function createUrlNavigationController(
         });
       }
       const nextExcludedGenres = nextUrlState.excludeGenres ?? [];
+      const nextPublishedAfter = nextUrlState.publishedAfter ?? null;
+      const nextPublishedBefore = nextUrlState.publishedBefore ?? null;
       if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
         const previousExcluded =
           previous.discoverExcludedGenres ?? previous.excludeGenres ?? [];
@@ -638,6 +723,21 @@ export function createUrlNavigationController(
             excludeGenres: nextExcludedGenres,
           });
         }
+        const prevAfter =
+          previous.discoverPublishedAfter ?? previous.publishedAfter ?? null;
+        const prevBefore =
+          previous.discoverPublishedBefore ?? previous.publishedBefore ?? null;
+        if (
+          prevAfter !== nextPublishedAfter ||
+          prevBefore !== nextPublishedBefore
+        ) {
+          options.setState({
+            discoverPublishedAfter: nextPublishedAfter,
+            discoverPublishedBefore: nextPublishedBefore,
+            publishedAfter: nextPublishedAfter,
+            publishedBefore: nextPublishedBefore,
+          });
+        }
       } else if (nextUrlState.view === "saved") {
         const previousExcluded =
           previous.savedExcludedGenres ?? previous.excludeGenres ?? [];
@@ -645,6 +745,21 @@ export function createUrlNavigationController(
           options.setState({
             savedExcludedGenres: nextExcludedGenres,
             excludeGenres: nextExcludedGenres,
+          });
+        }
+        const prevAfter =
+          previous.savedPublishedAfter ?? previous.publishedAfter ?? null;
+        const prevBefore =
+          previous.savedPublishedBefore ?? previous.publishedBefore ?? null;
+        if (
+          prevAfter !== nextPublishedAfter ||
+          prevBefore !== nextPublishedBefore
+        ) {
+          options.setState({
+            savedPublishedAfter: nextPublishedAfter,
+            savedPublishedBefore: nextPublishedBefore,
+            publishedAfter: nextPublishedAfter,
+            publishedBefore: nextPublishedBefore,
           });
         }
       }
@@ -672,6 +787,13 @@ export function createUrlNavigationController(
               current.discoverExcludedGenres ?? current.excludeGenres,
             )
           : [];
+      const preservedYears =
+        !viewChanged && !exitingDigest
+          ? normalizePublicationYearBounds(
+              current.discoverPublishedAfter ?? current.publishedAfter,
+              current.discoverPublishedBefore ?? current.publishedBefore,
+            )
+          : { publishedAfter: null, publishedBefore: null };
       options.onViewEvaluated?.("discover", {
         viewChanged,
         source: "navigate",
@@ -703,6 +825,8 @@ export function createUrlNavigationController(
           similarToRead: preservedSimilarToRead,
           similarToCandidate: preservedSimilarToCandidate,
           excludeGenres: preservedExcludedGenres,
+          publishedAfter: preservedYears.publishedAfter,
+          publishedBefore: preservedYears.publishedBefore,
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -741,6 +865,13 @@ export function createUrlNavigationController(
               current.discoverExcludedGenres ?? current.excludeGenres,
             )
           : [];
+      const preservedYears =
+        !viewChanged && !exitingDigest
+          ? normalizePublicationYearBounds(
+              current.discoverPublishedAfter ?? current.publishedAfter,
+              current.discoverPublishedBefore ?? current.publishedBefore,
+            )
+          : { publishedAfter: null, publishedBefore: null };
       options.onViewEvaluated?.("discover", {
         viewChanged,
         source: "navigate",
@@ -772,6 +903,8 @@ export function createUrlNavigationController(
           similarToRead: nextSimilarToRead,
           similarToCandidate: nextSimilarToCandidate,
           excludeGenres: preservedExcludedGenres,
+          publishedAfter: preservedYears.publishedAfter,
+          publishedBefore: preservedYears.publishedBefore,
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -867,6 +1000,18 @@ export function createUrlNavigationController(
               : view === "saved"
                 ? (current.savedExcludedGenres ?? [])
                 : [],
+          publishedAfter:
+            view === "discover" && !keepDigestMode
+              ? (current.discoverPublishedAfter ?? null)
+              : view === "saved"
+                ? (current.savedPublishedAfter ?? null)
+                : null,
+          publishedBefore:
+            view === "discover" && !keepDigestMode
+              ? (current.discoverPublishedBefore ?? null)
+              : view === "saved"
+                ? (current.savedPublishedBefore ?? null)
+                : null,
           clearDigestPeriod: !keepDigestMode,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -896,6 +1041,18 @@ export function createUrlNavigationController(
           ? { discoverExcludedGenres: [] }
           : {}),
         ...(current.excludeGenres !== undefined ? { excludeGenres: [] } : {}),
+        ...(current.discoverPublishedAfter !== undefined
+          ? { discoverPublishedAfter: null }
+          : {}),
+        ...(current.discoverPublishedBefore !== undefined
+          ? { discoverPublishedBefore: null }
+          : {}),
+        ...(current.publishedAfter !== undefined
+          ? { publishedAfter: null }
+          : {}),
+        ...(current.publishedBefore !== undefined
+          ? { publishedBefore: null }
+          : {}),
       });
       options.onResetDiscoverFilters?.();
       if (viewChanged) {
@@ -1027,6 +1184,8 @@ export type PagedRecommendationsQuery = {
   sourceId?: number | null;
   similarToRead?: number | null;
   similarToCandidate?: number | null;
+  publishedAfter?: number | null;
+  publishedBefore?: number | null;
 };
 
 export type PagedRecommendationsResult<T> = {
@@ -1097,6 +1256,16 @@ export function buildRecommendationsSearchParams(
     query.similarToCandidate > 0
   ) {
     params.set("similar_to_candidate", String(query.similarToCandidate));
+  }
+  const { publishedAfter, publishedBefore } = normalizePublicationYearBounds(
+    query.publishedAfter,
+    query.publishedBefore,
+  );
+  if (publishedAfter !== null) {
+    params.set("published_after", String(publishedAfter));
+  }
+  if (publishedBefore !== null) {
+    params.set("published_before", String(publishedBefore));
   }
   return params;
 }
