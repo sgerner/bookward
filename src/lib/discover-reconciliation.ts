@@ -24,6 +24,7 @@ export type ReconcileDiscoverMutedAuthorsParams<T extends ReconcilableBook> = {
   workspaceDiscoverBooks: readonly T[];
   additionalDiscoverBooks: readonly T[];
   filteredDiscoverBooks: readonly T[];
+  workspaceDigestBooks?: readonly T[];
   unfilteredDiscoverOffset: number;
   filteredDiscoverOffset: number;
   filteredDiscoverLoadedKey: string;
@@ -34,6 +35,8 @@ export type ReconcileDiscoverMutedAuthorsResult<T extends ReconcilableBook> = {
   workspaceDiscoverBooks: T[];
   additionalDiscoverBooks: T[];
   filteredDiscoverBooks: T[];
+  workspaceDigestBooks: T[] | undefined;
+  removedDigestCount: number;
   unfilteredDiscoverOffset: number;
   filteredDiscoverOffset: number;
   removedUnfilteredCount: number;
@@ -48,6 +51,7 @@ export function reconcileDiscoverMutedAuthors<T extends ReconcilableBook>(
     workspaceDiscoverBooks,
     additionalDiscoverBooks,
     filteredDiscoverBooks,
+    workspaceDigestBooks,
     unfilteredDiscoverOffset,
     filteredDiscoverOffset,
     filteredDiscoverLoadedKey,
@@ -58,10 +62,13 @@ export function reconcileDiscoverMutedAuthors<T extends ReconcilableBook>(
       workspaceDiscoverBooks: [...workspaceDiscoverBooks],
       additionalDiscoverBooks: [...additionalDiscoverBooks],
       filteredDiscoverBooks: [...filteredDiscoverBooks],
+      workspaceDigestBooks:
+        workspaceDigestBooks !== undefined ? [...workspaceDigestBooks] : undefined,
       unfilteredDiscoverOffset,
       filteredDiscoverOffset,
       removedUnfilteredCount: 0,
       removedFilteredCount: 0,
+      removedDigestCount: 0,
       didPrune: false,
     };
   }
@@ -96,6 +103,18 @@ export function reconcileDiscoverMutedAuthors<T extends ReconcilableBook>(
     }
   }
 
+  const removedDigestIds = new Set<number>();
+  const nextWorkspaceDigestBooks: T[] | undefined =
+    workspaceDigestBooks !== undefined
+      ? workspaceDigestBooks.filter((book) => {
+          if (shouldPrune(book)) {
+            removedDigestIds.add(book.id);
+            return false;
+          }
+          return true;
+        })
+      : undefined;
+
   const removedUnfilteredCount = removedUnfilteredIds.size;
   const removedFilteredCount = removedFilteredIds.size;
   const nextUnfilteredDiscoverOffset = Math.max(
@@ -107,15 +126,21 @@ export function reconcileDiscoverMutedAuthors<T extends ReconcilableBook>(
       ? Math.max(0, filteredDiscoverOffset - removedFilteredCount)
       : filteredDiscoverOffset;
 
+  const removedDigestCount = removedDigestIds.size;
   return {
     workspaceDiscoverBooks: nextWorkspaceDiscoverBooks,
     additionalDiscoverBooks: nextAdditionalDiscoverBooks,
     filteredDiscoverBooks: nextFilteredDiscoverBooks,
+    workspaceDigestBooks: nextWorkspaceDigestBooks,
     unfilteredDiscoverOffset: nextUnfilteredDiscoverOffset,
     filteredDiscoverOffset: nextFilteredDiscoverOffset,
     removedUnfilteredCount,
     removedFilteredCount,
-    didPrune: removedUnfilteredCount > 0 || removedFilteredCount > 0,
+    removedDigestCount,
+    didPrune:
+      removedUnfilteredCount > 0 ||
+      removedFilteredCount > 0 ||
+      removedDigestCount > 0,
   };
 }
 

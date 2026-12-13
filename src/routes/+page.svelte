@@ -50,8 +50,8 @@
   import type { ApiTokenCopyStatus } from "#lib/api-token-clipboard.js";
   import {
     buildMutedAuthorKeySet,
+    extractPrimaryMutedAuthor,
     isAuthorMuted,
-    normalizeMutedAuthorKey,
   } from "#lib/muted-authors.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
@@ -297,6 +297,9 @@
   let workspaceReadCount = $state<number>(untrack(() => data.readCount));
   let workspaceSources = $state<PageSource[]>(untrack(() => data.sources));
   let workspaceProfile = $state<PageProfile>(untrack(() => data.profile));
+  let committedMutedAuthorKeys = new Set<string>(
+    (untrack(() => data.profile.muted_authors) ?? []).map((entry) => entry.key),
+  );
   let workspaceBackupStatus = $state<PageBackupStatus | null>(
     untrack(() => data.backupStatus),
   );
@@ -828,6 +831,9 @@
   let bookSavedAtOverrides = $state<Record<number, string | null>>({});
   const hasUncommittedBookStatusOverrides = $derived(
     Object.keys(bookStatusOverrides).length > 0,
+  );
+  const hasPendingMuteAuthor = $derived(
+    Array.from(pendingActions).some((key) => key.startsWith("mute-author-")),
   );
   let profileHeaders = $derived({ "x-bookward-profile": data.user?.profile_id ?? "" });
   const telemetry = createTelemetryClient();
@@ -3898,10 +3904,13 @@
       }
     }
     let prunedMutedDiscover = false;
+    let addedMutedAuthor = false;
     if (delta.profile) {
-      const previousMutedKeys = new Set(
-        (workspaceProfile.muted_authors ?? []).map((entry) => entry.key),
-      );
+      const previousMutedKeys = new Set<string>([
+        ...committedMutedAuthorKeys,
+        ...(workspaceProfile.muted_authors ?? []).map((entry) => entry.key),
+      ]);
+      const previousCommittedMutedKeys = new Set(committedMutedAuthorKeys);
       workspaceProfile = {
         ...workspaceProfile,
         ...delta.profile,
@@ -3925,10 +3934,20 @@
             notifications.clearUndoKey(`undo-mute-${removedKey}`);
           }
         }
+        committedMutedAuthorKeys = nextMutedKeys;
+        for (const nextKey of nextMutedKeys) {
+          if (!previousCommittedMutedKeys.has(nextKey)) {
+            addedMutedAuthor = true;
+            break;
+          }
+        }
         const reconciledMutedDiscover = reconcileDiscoverMutedAuthors({
           workspaceDiscoverBooks,
           additionalDiscoverBooks,
           filteredDiscoverBooks,
+          ...(Array.isArray(workspaceDigestBooks)
+            ? { workspaceDigestBooks }
+            : {}),
           unfilteredDiscoverOffset,
           filteredDiscoverOffset,
           filteredDiscoverLoadedKey,
@@ -3941,6 +3960,13 @@
             reconciledMutedDiscover.additionalDiscoverBooks;
           filteredDiscoverBooks =
             reconciledMutedDiscover.filteredDiscoverBooks;
+          if (
+            Array.isArray(workspaceDigestBooks) &&
+            reconciledMutedDiscover.workspaceDigestBooks
+          ) {
+            workspaceDigestBooks =
+              reconciledMutedDiscover.workspaceDigestBooks;
+          }
           unfilteredDiscoverOffset =
             reconciledMutedDiscover.unfilteredDiscoverOffset;
           filteredDiscoverOffset =
@@ -3994,7 +4020,8 @@
       (delta.books?.length ||
         delta.sourceToggle ||
         delta.sourceToggles?.length ||
-        prunedMutedDiscover)
+        prunedMutedDiscover ||
+        addedMutedAuthor)
     ) {
       refillDrainedActiveSlice(
         commitOptions?.focusSnapshot ?? lastCardActionFocusSnapshot,
@@ -5183,21 +5210,24 @@
   function optimisticMuteAuthor(book: PageBook, closeMenu?: () => void) {
     return () => {
       closeMenu?.();
-      const authorName = book.author.trim();
-      const normalizedKey = normalizeMutedAuthorKey(authorName);
-      if (!authorName || !normalizedKey) return undefined;
+      const primary = extractPrimaryMutedAuthor(book.author);
+      if (!primary) return undefined;
       const previous = [...(workspaceProfile.muted_authors ?? [])];
-      if (!previous.some((entry) => entry.key === normalizedKey)) {
+      const wasAlreadyMuted = previous.some((entry) => entry.key === primary.key);
+      if (!wasAlreadyMuted) {
         workspaceProfile = {
           ...workspaceProfile,
-          muted_authors: [...previous, { key: normalizedKey, name: authorName }],
+          muted_authors: [...previous, primary],
         };
       }
       return {
         rollback() {
+          if (wasAlreadyMuted) return;
           workspaceProfile = {
             ...workspaceProfile,
-            muted_authors: previous,
+            muted_authors: (workspaceProfile.muted_authors ?? []).filter(
+              (entry) => entry.key !== primary.key,
+            ),
           };
         },
       };
@@ -7073,6 +7103,9 @@
     if (previousDataProfile === nextProfile) return;
     previousDataProfile = nextProfile;
     workspaceProfile = nextProfile;
+    committedMutedAuthorKeys = new Set(
+      (nextProfile.muted_authors ?? []).map((entry) => entry.key),
+    );
   });
 
   $effect(() => {
@@ -9165,7 +9198,7 @@
               </div>{/if}{/each}
           {#if viewShowDiscoverFooter && !digestVisible}
             <DiscoverLoadMoreFooter
-              observeEnabled={hasMoreDiscoverBooks && !discoverQueryPending && !discoverSessionStarting && !hasUncommittedBookStatusOverrides}
+              observeEnabled={hasMoreDiscoverBooks && !discoverQueryPending && !discoverSessionStarting && !hasUncommittedBookStatusOverrides && !hasPendingMuteAuthor}
               loading={discoverLoading || discoverSessionStarting}
               error={discoverLoadError}
               resetKey={`${discoverViewVisibleBooks.length}:${hasActiveDiscoverFilter ? filteredDiscoverOffset : unfilteredDiscoverOffset}`}

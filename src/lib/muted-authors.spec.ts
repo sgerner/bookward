@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	buildMutedAuthorKeySet,
 	extractAuthorMatchKeys,
+	extractPrimaryMutedAuthor,
 	isAuthorMuted,
 	normalizeMutedAuthorKey
 } from './muted-authors.js';
@@ -62,6 +63,95 @@ describe('muted-authors utilities', () => {
 		expect(isAuthorMuted('Neil Gaiman, Terry Pratchett', mutedKeys)).toBe(true);
 		expect(isAuthorMuted('Kurt Vonnegut, Jr.', mutedKeys)).toBe(true);
 		expect(isAuthorMuted('Morton, Kate', mutedKeys)).toBe(false);
+	});
+
+	it('extracts primary contributor key and display name matching backend normalization', () => {
+		expect(extractPrimaryMutedAuthor('Tamsyn Muir')).toEqual({
+			key: 'tamsyn muir',
+			name: 'Tamsyn Muir'
+		});
+		expect(extractPrimaryMutedAuthor('José Saramago')).toEqual({
+			key: 'jose saramago',
+			name: 'José Saramago'
+		});
+		expect(extractPrimaryMutedAuthor('N. K. Jemisin')).toEqual({
+			key: 'nk jemisin',
+			name: 'N. K. Jemisin'
+		});
+		expect(extractPrimaryMutedAuthor('Tamsyn Muir (Author)')).toEqual({
+			key: 'tamsyn muir',
+			name: 'Tamsyn Muir'
+		});
+		expect(extractPrimaryMutedAuthor('Walter M. Miller Jr.')).toEqual({
+			key: 'walter m miller',
+			name: 'Walter M. Miller Jr.'
+		});
+		expect(extractPrimaryMutedAuthor('Tamsyn Muir et al.')).toEqual({
+			key: 'tamsyn muir',
+			name: 'Tamsyn Muir'
+		});
+		expect(extractPrimaryMutedAuthor('Tamsyn Muir & Guest Editor')).toEqual({
+			key: 'tamsyn muir',
+			name: 'Tamsyn Muir'
+		});
+		expect(extractPrimaryMutedAuthor('Neil Gaiman and Terry Pratchett')).toEqual({
+			key: 'neil gaiman',
+			name: 'Neil Gaiman'
+		});
+		expect(extractPrimaryMutedAuthor('Amal El-Mohtar / Max Gladstone')).toEqual({
+			key: 'amal el mohtar',
+			name: 'Amal El-Mohtar'
+		});
+		expect(extractPrimaryMutedAuthor('José Saramago; Margaret Jull Costa')).toEqual({
+			key: 'jose saramago',
+			name: 'José Saramago'
+		});
+		expect(extractPrimaryMutedAuthor('N. K. Jemisin + Guest Coauthor')).toEqual({
+			key: 'nk jemisin',
+			name: 'N. K. Jemisin'
+		});
+		// Inverted and comma-separated forms must agree with extractAuthorMatchKeys
+		// (and the backend display map): flipped key, backend-style display label.
+		expect(extractPrimaryMutedAuthor('Atkinson, Kate')).toEqual({
+			key: 'kate atkinson',
+			name: 'Atkinson, Kate'
+		});
+		expect(extractPrimaryMutedAuthor('Le Guin, Ursula K.')).toEqual({
+			key: 'ursula k le guin',
+			name: 'Le Guin, Ursula K.'
+		});
+		expect(extractPrimaryMutedAuthor('De La Cruz, Melissa')).toEqual({
+			key: 'melissa de la cruz',
+			name: 'De La Cruz, Melissa'
+		});
+		expect(extractPrimaryMutedAuthor('Kurt Vonnegut, Jr.')).toEqual({
+			key: 'kurt vonnegut',
+			name: 'Kurt Vonnegut'
+		});
+		expect(extractPrimaryMutedAuthor('Neil Gaiman, Terry Pratchett')).toEqual({
+			key: 'neil gaiman',
+			name: 'Neil Gaiman'
+		});
+		expect(extractPrimaryMutedAuthor('Kurt Vonnegut, Jr., Terry Pratchett')).toEqual({
+			key: 'kurt vonnegut',
+			name: 'Kurt Vonnegut'
+		});
+		expect(extractPrimaryMutedAuthor('Unknown')).toBeNull();
+		expect(extractPrimaryMutedAuthor('Unknown Author')).toBeNull();
+		expect(extractPrimaryMutedAuthor('   ')).toBeNull();
+		expect(extractPrimaryMutedAuthor(null)).toBeNull();
+		expect(extractPrimaryMutedAuthor(undefined)).toBeNull();
+		// Primary key is always the first match key from the shared parser.
+		for (const author of [
+			'Tamsyn Muir & Guest Editor',
+			'Atkinson, Kate',
+			'Neil Gaiman, Terry Pratchett',
+			'N. K. Jemisin + Guest Coauthor'
+		]) {
+			expect(extractPrimaryMutedAuthor(author)?.key).toBe(
+				extractAuthorMatchKeys(author)[0]
+			);
+		}
 	});
 });
 

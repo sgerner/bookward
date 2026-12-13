@@ -47,6 +47,7 @@ const NON_AUTHOR_KEYS = new Set([
 ]);
 const ROLE_TAG_RE = /\s*(?:\([^)]*\)|\[[^\]]*\])\s*/g;
 const CONTRIBUTOR_SPLIT_RE = /\s*(?:;|\/|\band\b|&|\+)\s*/i;
+const ET_AL_SUFFIX_RE = /\s*,?\s*\bet\s+al\.?$/i;
 
 function looksLikeInvertedAuthorPair(key0: string, key1: string): boolean {
 	if (!key0 || !key1) return false;
@@ -91,16 +92,30 @@ export function normalizeMutedAuthorKey(value: string): string {
 	return tokens.join(' ');
 }
 
-export function extractAuthorMatchKeys(author: string | null | undefined): string[] {
+function cleanAuthorDisplayName(value: string): string {
+	return value
+		.replace(ROLE_TAG_RE, ' ')
+		.replace(ET_AL_SUFFIX_RE, '')
+		.replace(/\s+/g, ' ')
+		.replace(/[\s,]+$/, '')
+		.trim();
+}
+
+function parseAuthorContributors(author: string | null | undefined): MutedAuthor[] {
 	const raw = String(author ?? '').trim();
 	if (!raw) return [];
-	const keys = new Set<string>();
+	const pairs: MutedAuthor[] = [];
+	const seen = new Set<string>();
+	const addPair = (key: string, display: string) => {
+		if (!key || NON_AUTHOR_KEYS.has(key) || seen.has(key)) return;
+		seen.add(key);
+		pairs.push({ key, name: cleanAuthorDisplayName(display) || display.trim() });
+	};
 	for (const segment of raw.split(CONTRIBUTOR_SPLIT_RE)) {
 		const trimmed = segment.replace(ROLE_TAG_RE, ' ').trim();
 		if (!trimmed) continue;
 		if (!trimmed.includes(',')) {
-			const key = normalizeMutedAuthorKey(trimmed);
-			if (key && !NON_AUTHOR_KEYS.has(key)) keys.add(key);
+			addPair(normalizeMutedAuthorKey(trimmed), trimmed);
 			continue;
 		}
 		const commaParts = trimmed
@@ -121,25 +136,35 @@ export function extractAuthorMatchKeys(author: string | null | undefined): strin
 		}
 		if (!parsedParts.length) continue;
 		if (parsedParts.length === 1) {
-			const key = normalizeMutedAuthorKey(parsedParts[0]);
-			if (key && !NON_AUTHOR_KEYS.has(key)) keys.add(key);
+			addPair(normalizeMutedAuthorKey(parsedParts[0]), parsedParts[0]);
 			continue;
 		}
 		if (parsedParts.length === 2) {
 			const key0 = normalizeMutedAuthorKey(parsedParts[0]);
 			const key1 = normalizeMutedAuthorKey(parsedParts[1]);
 			if (looksLikeInvertedAuthorPair(key0, key1)) {
-				const flipped = normalizeMutedAuthorKey(`${parsedParts[1]} ${parsedParts[0]}`);
-				if (flipped && !NON_AUTHOR_KEYS.has(flipped)) keys.add(flipped);
+				addPair(
+					normalizeMutedAuthorKey(`${parsedParts[1]} ${parsedParts[0]}`),
+					`${parsedParts[0]}, ${parsedParts[1]}`
+				);
 				continue;
 			}
 		}
 		for (const part of parsedParts) {
-			const key = normalizeMutedAuthorKey(part);
-			if (key && !NON_AUTHOR_KEYS.has(key)) keys.add(key);
+			addPair(normalizeMutedAuthorKey(part), part);
 		}
 	}
-	return [...keys];
+	return pairs;
+}
+
+export function extractAuthorMatchKeys(author: string | null | undefined): string[] {
+	return parseAuthorContributors(author).map((pair) => pair.key);
+}
+
+export function extractPrimaryMutedAuthor(
+	author: string | null | undefined
+): MutedAuthor | null {
+	return parseAuthorContributors(author)[0] ?? null;
 }
 
 export function buildMutedAuthorKeySet(
