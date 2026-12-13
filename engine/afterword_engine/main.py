@@ -4026,6 +4026,9 @@ def _validate_quarter_star_rating(
 
 MAX_READ_REVIEW_LENGTH = 10_000
 READ_REVIEW_MAX_LENGTH_ERROR = "Personal review must be 10,000 characters or fewer"
+MAX_CANDIDATE_NOTE_LENGTH = MAX_READ_REVIEW_LENGTH
+CANDIDATE_NOTE_TYPE_ERROR = "Personal note must be a string or null"
+CANDIDATE_NOTE_MAX_LENGTH_ERROR = "Personal note must be 10,000 characters or fewer"
 
 
 def _validate_read_review(value: Any) -> str | None:
@@ -4037,6 +4040,32 @@ def _validate_read_review(value: Any) -> str | None:
     if len(cleaned) > MAX_READ_REVIEW_LENGTH:
         raise HTTPException(400, READ_REVIEW_MAX_LENGTH_ERROR)
     return cleaned
+
+
+def _validate_candidate_note(value: Any) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise HTTPException(400, CANDIDATE_NOTE_TYPE_ERROR)
+    cleaned = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(cleaned) > MAX_CANDIDATE_NOTE_LENGTH:
+        raise HTTPException(400, CANDIDATE_NOTE_MAX_LENGTH_ERROR)
+    return cleaned
+
+
+class CandidateNoteIn(BaseModel):
+    note: str | None = None
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def validate_note(cls, value: Any) -> str:
+        return _validate_candidate_note(value)
+
+    @model_validator(mode="after")
+    def require_note_field(self) -> "CandidateNoteIn":
+        if "note" not in self.model_fields_set:
+            raise HTTPException(400, "Provide note to update")
+        return self
 
 
 class MarkReadIn(BaseModel):
@@ -4683,7 +4712,7 @@ def _matches_recommendation_filter(
             series_label = derive_series_label(item.get("title"), series_sources) or ""
         haystack = (
             f"{item.get('title', '')} {item.get('author', '')} {series_label} "
-            f"{' '.join(genres)} {item.get('description', '')}"
+            f"{' '.join(genres)} {item.get('description', '')} {item.get('note', '')}"
         ).casefold()
         if search_norm not in haystack:
             return False
@@ -4706,6 +4735,7 @@ def _format_recommendation_item(
         formatted.get("title"), series_inputs
     )
     formatted["genres"] = normalize_subjects(raw_genres, limit=8)
+    formatted["note"] = str(formatted.get("note") or "")
     formatted["explanation"] = normalize_explanation_items(
         _parse_json_list(formatted.get("explanation")),
         genres=formatted["genres"],
@@ -11339,6 +11369,32 @@ def _apply_feedback(
 @app.post("/api/recommendations/{candidate_id}/feedback")
 def feedback(candidate_id: int, payload: FeedbackIn):
     return _apply_feedback(candidate_id, payload, source="ui")
+
+
+@app.put("/api/recommendations/{candidate_id}/note")
+def update_candidate_note(candidate_id: int, payload: CandidateNoteIn):
+    """Save or clear a private personal note on an existing candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    normalized_note = payload.note or ""
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        con.execute(
+            "UPDATE candidates SET note=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (normalized_note, candidate_id),
+        )
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "note": normalized_note,
+        "status": status,
+        "job_id": None,
+    }
 
 
 def _undo_feedback_in_connection(

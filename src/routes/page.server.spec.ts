@@ -193,6 +193,7 @@ describe("page actions", () => {
       "genres",
       "id",
       "metadata_confidence",
+      "note",
       "published_kind",
       "published_on",
       "quality_status",
@@ -320,6 +321,7 @@ describe("page actions", () => {
         explanation: ["Matches rated books", "Trusted list"],
         reason: "Matches rated books · Trusted list",
         status: "recommended",
+        note: "",
       },
     ]);
     expect(Object.keys(result.decisions[0]).sort()).toEqual(pageBookKeys);
@@ -345,6 +347,7 @@ describe("page actions", () => {
         explanation: ["A good match"],
         reason: "A good match",
         status: "maybe_later",
+        note: "",
       },
     ]);
     expect(fetchMock.mock.calls[0][0]).toContain("/api/overview?recommendation_limit=24");

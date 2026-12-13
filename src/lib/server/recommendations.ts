@@ -19,6 +19,7 @@ export type Recommendation = {
   source_enabled?: boolean;
   source_filter_eligible?: boolean;
   quality_status?: string | null;
+  note?: string;
 };
 
 export type PageBook = {
@@ -43,6 +44,7 @@ export type PageBook = {
   explanation: string[];
   reason: string;
   status: string;
+  note: string;
 };
 
 const SERIES_TAG_PREFIX = /^series\s*:\s*/i;
@@ -387,6 +389,7 @@ export function toPageBook(book: Recommendation): PageBook {
     explanation: [...book.explanation],
     reason: book.explanation.join(" · "),
     status: book.status,
+    note: typeof book.note === "string" ? book.note : "",
   };
 }
 

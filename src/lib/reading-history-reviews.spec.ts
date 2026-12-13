@@ -1,9 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  CANDIDATE_ID_VALIDATION_MESSAGE,
+  CANDIDATE_NOTE_LENGTH_VALIDATION_MESSAGE,
+  CANDIDATE_NOTE_TYPE_VALIDATION_MESSAGE,
+  MAX_CANDIDATE_NOTE_LENGTH,
   MAX_READ_REVIEW_LENGTH,
   REVIEW_LENGTH_VALIDATION_MESSAGE,
   REVIEW_TYPE_VALIDATION_MESSAGE,
+  normalizeCandidateNote,
   normalizeReadReview,
+  parseCandidateId,
+  parseCandidateNotePayload,
   parseReadReviewFormValue,
   parseReadReviewPayload,
 } from "./reading-history-reviews";
@@ -73,6 +80,39 @@ describe("reading-history-reviews", () => {
     expect(result.history[0]).toMatchObject({
       id: 42,
       review: "Haunting, quiet labyrinth story.",
+    });
+  });
+
+  it("normalizes and validates candidate notes and candidate IDs", () => {
+    expect(normalizeCandidateNote("  Book club\r\nOctober pick  ")).toBe(
+      "Book club\nOctober pick",
+    );
+    expect(parseCandidateNotePayload("  Winter cabin trip  ")).toEqual({
+      ok: true,
+      value: "Winter cabin trip",
+    });
+    expect(parseCandidateNotePayload(null)).toEqual({ ok: true, value: "" });
+    expect(parseCandidateNotePayload("")).toEqual({ ok: true, value: "" });
+    expect(parseCandidateNotePayload(42)).toEqual({
+      ok: false,
+      message: CANDIDATE_NOTE_TYPE_VALIDATION_MESSAGE,
+    });
+    expect(
+      parseCandidateNotePayload("a".repeat(MAX_CANDIDATE_NOTE_LENGTH + 1)),
+    ).toEqual({
+      ok: false,
+      message: CANDIDATE_NOTE_LENGTH_VALIDATION_MESSAGE,
+    });
+
+    expect(parseCandidateId("42")).toEqual({ ok: true, value: 42 });
+    expect(parseCandidateId(7)).toEqual({ ok: true, value: 7 });
+    expect(parseCandidateId("0")).toEqual({
+      ok: false,
+      message: CANDIDATE_ID_VALIDATION_MESSAGE,
+    });
+    expect(parseCandidateId("abc")).toEqual({
+      ok: false,
+      message: CANDIDATE_ID_VALIDATION_MESSAGE,
     });
   });
 });

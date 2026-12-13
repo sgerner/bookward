@@ -50,7 +50,11 @@ def test_migration_48_adds_reads_review_without_altering_candidates(
     assert "review" not in reads_cols_before
     assert "review" not in cand_cols_before
 
-    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [entry for entry in full_migrations if entry[0] <= READS_REVIEW_MIGRATION_VERSION],
+    )
     initialize(seed_demo=False)
     # Re-running initialize must be idempotent.
     initialize(seed_demo=False)
