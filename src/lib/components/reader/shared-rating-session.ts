@@ -1,5 +1,8 @@
 import { tick } from "svelte";
-import { payloadErrorMessage } from "#lib/client-errors.js";
+import {
+  clientFetchErrorMessage,
+  payloadErrorMessage,
+} from "#lib/client-errors.js";
 import {
   createReadingHistoryDateController,
   formatDateConfirmation,
@@ -625,4 +628,284 @@ const resolveSharedDateSession = createSharedHistorySession<DateOverridePatch>()
 
 export function getSharedDateSession(sessionKey: object) {
   return resolveSharedDateSession(sessionKey);
+}
+
+export type ReviewSessionState = {
+  drafts: Record<number, string>;
+  errors: Record<number, string>;
+  pendingIds: ReadonlySet<number>;
+};
+
+type ReviewSessionListener = (state: ReviewSessionState) => void;
+
+type ReviewCacheBucket = {
+  drafts: Record<number, string>;
+  errors: Record<number, string>;
+  pendingIds: Set<number>;
+  listeners: Set<ReviewSessionListener>;
+};
+
+type ReviewSessionHandlers = {
+  getProfileHeaders: () => Record<string, string>;
+  getCacheKey?: () => object | undefined;
+  announceSuccess: (message: string) => void;
+  announceError: (message: string) => void;
+};
+
+export type SharedReviewSession = {
+  setHandlers: (handlers: ReviewSessionHandlers) => void;
+  getState: (cacheKey: object) => ReviewSessionState;
+  subscribeState: (
+    cacheKey: object,
+    listener: ReviewSessionListener,
+  ) => () => void;
+  setDraft: (cacheKey: object, id: number, draft: string) => void;
+  clearDraft: (cacheKey: object, id: number) => void;
+  setError: (cacheKey: object, id: number, message: string) => void;
+  clearError: (cacheKey: object, id: number) => void;
+  evictItem: (cacheKey: object, id: number) => void;
+  saveReview: (params: {
+    cacheKey: object;
+    id: number;
+    title: string;
+    review: string;
+    draft?: string;
+    profileHeaders?: Record<string, string>;
+  }) => Promise<boolean>;
+};
+
+const reviewCacheBuckets = new WeakMap<object, ReviewCacheBucket>();
+const reviewSessions = new WeakMap<object, SharedReviewSession>();
+
+function getOrCreateReviewBucket(cacheKey: object): ReviewCacheBucket {
+  let bucket = reviewCacheBuckets.get(cacheKey);
+  if (!bucket) {
+    bucket = {
+      drafts: {},
+      errors: {},
+      pendingIds: new Set<number>(),
+      listeners: new Set<ReviewSessionListener>(),
+    };
+    reviewCacheBuckets.set(cacheKey, bucket);
+  }
+  return bucket;
+}
+
+function emitReviewBucket(bucket: ReviewCacheBucket) {
+  const snapshot: ReviewSessionState = {
+    drafts: bucket.drafts,
+    errors: bucket.errors,
+    pendingIds: bucket.pendingIds,
+  };
+  for (const listener of bucket.listeners) {
+    listener(snapshot);
+  }
+}
+
+export function getSharedReviewSession(
+  sessionKey: object,
+): SharedReviewSession {
+  let session = reviewSessions.get(sessionKey);
+  if (session) return session;
+
+  let handlers: ReviewSessionHandlers = {
+    getProfileHeaders: () => ({} as Record<string, string>),
+    announceSuccess: (_message: string) => {},
+    announceError: (_message: string) => {},
+  };
+
+  session = {
+    setHandlers: (nextHandlers) => {
+      handlers = nextHandlers;
+    },
+    getState: (cacheKey) => {
+      const bucket = getOrCreateReviewBucket(cacheKey);
+      return {
+        drafts: bucket.drafts,
+        errors: bucket.errors,
+        pendingIds: bucket.pendingIds,
+      };
+    },
+    subscribeState: (cacheKey, listener) => {
+      const bucket = getOrCreateReviewBucket(cacheKey);
+      bucket.listeners.add(listener);
+      listener({
+        drafts: bucket.drafts,
+        errors: bucket.errors,
+        pendingIds: bucket.pendingIds,
+      });
+      return () => {
+        bucket.listeners.delete(listener);
+      };
+    },
+    setDraft: (cacheKey, id, draft) => {
+      const bucket = getOrCreateReviewBucket(cacheKey);
+      if (bucket.pendingIds.has(id)) return;
+      if (
+        Object.prototype.hasOwnProperty.call(bucket.drafts, id) &&
+        bucket.drafts[id] === draft
+      ) {
+        return;
+      }
+      bucket.drafts = {
+        ...bucket.drafts,
+        [id]: draft,
+      };
+      emitReviewBucket(bucket);
+    },
+    clearDraft: (cacheKey, id) => {
+      const bucket = reviewCacheBuckets.get(cacheKey);
+      if (!bucket || !(id in bucket.drafts)) return;
+      const nextDrafts = { ...bucket.drafts };
+      delete nextDrafts[id];
+      bucket.drafts = nextDrafts;
+      emitReviewBucket(bucket);
+    },
+    setError: (cacheKey, id, message) => {
+      const bucket = getOrCreateReviewBucket(cacheKey);
+      if (bucket.errors[id] === message) return;
+      bucket.errors = {
+        ...bucket.errors,
+        [id]: message,
+      };
+      emitReviewBucket(bucket);
+    },
+    clearError: (cacheKey, id) => {
+      const bucket = reviewCacheBuckets.get(cacheKey);
+      if (!bucket || !(id in bucket.errors)) return;
+      const nextErrors = { ...bucket.errors };
+      delete nextErrors[id];
+      bucket.errors = nextErrors;
+      emitReviewBucket(bucket);
+    },
+    evictItem: (cacheKey, id) => {
+      const bucket = reviewCacheBuckets.get(cacheKey);
+      if (!bucket) return;
+      let changed = false;
+      if (id in bucket.drafts) {
+        const nextDrafts = { ...bucket.drafts };
+        delete nextDrafts[id];
+        bucket.drafts = nextDrafts;
+        changed = true;
+      }
+      if (id in bucket.errors) {
+        const nextErrors = { ...bucket.errors };
+        delete nextErrors[id];
+        bucket.errors = nextErrors;
+        changed = true;
+      }
+      if (bucket.pendingIds.has(id)) {
+        const nextPending = new Set(bucket.pendingIds);
+        nextPending.delete(id);
+        bucket.pendingIds = nextPending;
+        changed = true;
+      }
+      if (changed) {
+        emitReviewBucket(bucket);
+      }
+    },
+    saveReview: async ({
+      cacheKey: requestCacheKey,
+      id,
+      title,
+      review,
+      draft,
+      profileHeaders,
+    }) => {
+      const bucket = getOrCreateReviewBucket(requestCacheKey);
+      if (bucket.pendingIds.has(id)) return false;
+
+      if (id in bucket.errors) {
+        const nextErrors = { ...bucket.errors };
+        delete nextErrors[id];
+        bucket.errors = nextErrors;
+      }
+      if (draft !== undefined) {
+        bucket.drafts = {
+          ...bucket.drafts,
+          [id]: draft,
+        };
+      }
+      const nextPending = new Set(bucket.pendingIds);
+      nextPending.add(id);
+      bucket.pendingIds = nextPending;
+      emitReviewBucket(bucket);
+
+      const requestHeaders = profileHeaders ?? handlers.getProfileHeaders();
+      try {
+        const response = await fetch(`/api/reading-history/${id}`, {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...requestHeaders,
+          },
+          body: JSON.stringify({ review }),
+        });
+        const payload = (await response.json().catch(() => ({}))) as {
+          item?: { review?: string; source?: string };
+          message?: string;
+          detail?: string;
+        };
+        if (!response.ok) {
+          throw new Error(
+            payloadErrorMessage(payload, "Personal review could not be saved."),
+          );
+        }
+        const committedReview =
+          typeof payload.item?.review === "string"
+            ? payload.item.review
+            : review;
+        const committedSource =
+          typeof payload.item?.source === "string" && payload.item.source
+            ? payload.item.source
+            : undefined;
+        markCachedReadingHistoryReview(requestCacheKey, id, {
+          review: committedReview,
+          ...(committedSource ? { source: committedSource } : {}),
+        });
+        if (id in bucket.drafts) {
+          const nextDrafts = { ...bucket.drafts };
+          delete nextDrafts[id];
+          bucket.drafts = nextDrafts;
+        }
+        if (id in bucket.errors) {
+          const nextErrors = { ...bucket.errors };
+          delete nextErrors[id];
+          bucket.errors = nextErrors;
+        }
+        const remainingPending = new Set(bucket.pendingIds);
+        remainingPending.delete(id);
+        bucket.pendingIds = remainingPending;
+        emitReviewBucket(bucket);
+        if (handlers.getCacheKey?.() === requestCacheKey) {
+          handlers.announceSuccess(
+            committedReview
+              ? `Saved personal review for ${title}.`
+              : `Cleared personal review for ${title}.`,
+          );
+        }
+        return true;
+      } catch (error) {
+        const errorMessage = clientFetchErrorMessage(
+          error,
+          "Personal review could not be saved.",
+        );
+        bucket.errors = {
+          ...bucket.errors,
+          [id]: errorMessage,
+        };
+        const remainingPending = new Set(bucket.pendingIds);
+        remainingPending.delete(id);
+        bucket.pendingIds = remainingPending;
+        emitReviewBucket(bucket);
+        if (handlers.getCacheKey?.() === requestCacheKey) {
+          handlers.announceError(errorMessage);
+        }
+        return false;
+      }
+    },
+  };
+
+  reviewSessions.set(sessionKey, session);
+  return session;
 }

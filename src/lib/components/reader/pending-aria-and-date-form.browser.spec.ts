@@ -28,7 +28,10 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 						(window as unknown as Record<string, unknown>).__getAnnouncements = () => ({
 							lastError,
 							lastSuccess,
-							announcements: [...announcements],
+							announcements: announcements.map((entry) => ({
+								type: entry.type,
+								msg: entry.msg,
+							})),
 						});
 						(window as unknown as Record<string, unknown>).__panelControls = {
 							getInitialCacheKey: () => initialCacheKey,
@@ -164,7 +167,9 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 								pendingPuts.push(r);
 							});
 							if (!ok) {
-								return new Response(JSON.stringify({ message: 'Date save failed.' }), {
+								const message =
+									parsedBody && 'review' in parsedBody ? 'Review save failed.' : 'Date save failed.';
+								return new Response(JSON.stringify({ message }), {
 									status: 500,
 									headers: { 'content-type': 'application/json' },
 								});
@@ -705,22 +710,205 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 			newProfileCachedReview: 'Profile B review'
 		});
 
-		// 7. After unmount, resolving Profile B's in-flight PUT patched Profile B's cache entry without announcing
+		// 7. After unmount, resolving Profile B's in-flight PUT patches Profile B's cache entry and announces success
 		const afterUnmount = await session.evaluate<{
-			announcementsCount: number;
+			announcements: Array<{ type: 'success' | 'error'; msg: string }>;
 			newProfileCachedReview: string;
 		}>(`
 			(() => {
 				const newKey = window.__panelControls.getCurrentCacheKey();
 				return {
-					announcementsCount: window.__getAnnouncements().announcements.length,
+					announcements: window.__getAnnouncements().announcements,
 					newProfileCachedReview: window.__panelControls.getCachedItems(newKey)[0]?.review ?? '',
 				};
 			})()
 		`);
 		expect(afterUnmount).toEqual({
-			announcementsCount: 0,
+			announcements: [{ type: 'success', msg: 'Saved personal review for The Dispossessed.' }],
 			newProfileCachedReview: 'Profile B pending edit'
+		});
+
+		// 8. Unmount-then-reject announces error, preserves draft, and displays inline alert on remount
+		const afterUnmountReject = await session.evaluate<{
+			announcements: Array<{ type: 'success' | 'error'; msg: string }>;
+			cachedReviewAfterReject: string;
+			remountedValue: string;
+			remountedAriaInvalid: string | null;
+			remountedAlertText: string;
+			remountedAriaBusy: string | null;
+		}>(`
+			(async () => {
+				const currentKey = window.__panelControls.getCurrentCacheKey();
+				window.__panelControls.setPanelMounted(true);
+				window.__flush();
+				await new Promise((r) => setTimeout(r, 15));
+				document.querySelector('article details > summary').click();
+				window.__flush();
+
+				const textarea = document.getElementById('read-review-4');
+				textarea.value = 'Draft that fails while unmounted';
+				textarea.dispatchEvent(new Event('input', { bubbles: true }));
+				window.__flush();
+
+				window.__panelControls.clearAnnouncements();
+				document.querySelector('[data-save-read-review="4"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+
+				window.__panelControls.setPanelMounted(false);
+				window.__flush();
+
+				window.__readerHarness.resolvePut(false, 0);
+				await new Promise((r) => setTimeout(r, 30));
+				window.__flush();
+
+				const announcements = window.__getAnnouncements().announcements;
+				const cachedReviewAfterReject = window.__panelControls.getCachedItems(currentKey)[0]?.review ?? '';
+
+				window.__panelControls.setPanelMounted(true);
+				window.__flush();
+				await new Promise((r) => setTimeout(r, 15));
+				document.querySelector('article details > summary').click();
+				window.__flush();
+
+				const remountedTextarea = document.getElementById('read-review-4');
+				const alertEl = document.querySelector('[data-read-review-field="4"] [role="alert"]');
+				return {
+					announcements,
+					cachedReviewAfterReject,
+					remountedValue: remountedTextarea.value,
+					remountedAriaInvalid: remountedTextarea.getAttribute('aria-invalid'),
+					remountedAlertText: (alertEl?.textContent ?? '').trim(),
+					remountedAriaBusy: remountedTextarea.getAttribute('aria-busy'),
+				};
+			})()
+		`);
+		expect(afterUnmountReject).toEqual({
+			announcements: [{ type: 'error', msg: 'Review save failed.' }],
+			cachedReviewAfterReject: 'Profile B pending edit',
+			remountedValue: 'Draft that fails while unmounted',
+			remountedAriaInvalid: 'true',
+			remountedAlertText: 'Review save failed.',
+			remountedAriaBusy: 'false',
+		});
+
+		// 9. Unmount -> remount while in flight -> resolve -> unmount keeps committed review in cache (no revert)
+		const afterRemountResolveUnmount = await session.evaluate<{
+			inFlightRemountedValue: string;
+			inFlightRemountedBusy: string | null;
+			settledValue: string;
+			settledBusy: string | null;
+			announcements: Array<{ type: 'success' | 'error'; msg: string }>;
+			cachedReviewAfterSecondUnmount: string;
+		}>(`
+			(async () => {
+				const currentKey = window.__panelControls.getCurrentCacheKey();
+				const textarea = document.getElementById('read-review-4');
+				textarea.value = 'Committed while remounted';
+				textarea.dispatchEvent(new Event('input', { bubbles: true }));
+				window.__flush();
+
+				window.__panelControls.clearAnnouncements();
+				document.querySelector('[data-save-read-review="4"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+
+				window.__panelControls.setPanelMounted(false);
+				window.__flush();
+				window.__panelControls.setPanelMounted(true);
+				window.__flush();
+				await new Promise((r) => setTimeout(r, 15));
+				document.querySelector('article details > summary').click();
+				window.__flush();
+
+				const inFlightTextarea = document.getElementById('read-review-4');
+				const inFlightRemountedValue = inFlightTextarea.value;
+				const inFlightRemountedBusy = inFlightTextarea.getAttribute('aria-busy');
+
+				window.__readerHarness.resolvePut(true, 0);
+				await new Promise((r) => setTimeout(r, 30));
+				window.__flush();
+
+				const settledTextarea = document.getElementById('read-review-4');
+				const settledValue = settledTextarea.value;
+				const settledBusy = settledTextarea.getAttribute('aria-busy');
+				const announcements = window.__getAnnouncements().announcements;
+
+				window.__panelControls.setPanelMounted(false);
+				window.__flush();
+
+				return {
+					inFlightRemountedValue,
+					inFlightRemountedBusy,
+					settledValue,
+					settledBusy,
+					announcements,
+					cachedReviewAfterSecondUnmount: window.__panelControls.getCachedItems(currentKey)[0]?.review ?? '',
+				};
+			})()
+		`);
+		expect(afterRemountResolveUnmount).toEqual({
+			inFlightRemountedValue: 'Committed while remounted',
+			inFlightRemountedBusy: 'true',
+			settledValue: 'Committed while remounted',
+			settledBusy: 'false',
+			announcements: [{ type: 'success', msg: 'Saved personal review for The Dispossessed.' }],
+			cachedReviewAfterSecondUnmount: 'Committed while remounted',
+		});
+
+		// 10. Clearing a saved review and switching tabs before completion preserves the empty draft on remount
+		const afterClearTabSwitch = await session.evaluate<{
+			inFlightRemountedValue: string;
+			inFlightRemountedBusy: string | null;
+			settledValue: string;
+			settledBusy: string | null;
+			cachedReviewAfterClear: string;
+			announcements: Array<{ type: 'success' | 'error'; msg: string }>;
+		}>(`
+			(async () => {
+				const currentKey = window.__panelControls.getCurrentCacheKey();
+				window.__panelControls.setPanelMounted(true);
+				window.__flush();
+				await new Promise((r) => setTimeout(r, 15));
+				document.querySelector('article details > summary').click();
+				window.__flush();
+
+				window.__panelControls.clearAnnouncements();
+				document.querySelector('[data-clear-read-review="4"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+
+				window.__panelControls.setPanelMounted(false);
+				window.__flush();
+				window.__panelControls.setPanelMounted(true);
+				window.__flush();
+				await new Promise((r) => setTimeout(r, 15));
+				document.querySelector('article details > summary').click();
+				window.__flush();
+
+				const inFlightTextarea = document.getElementById('read-review-4');
+				const inFlightRemountedValue = inFlightTextarea.value;
+				const inFlightRemountedBusy = inFlightTextarea.getAttribute('aria-busy');
+
+				window.__readerHarness.resolvePut(true, 0);
+				await new Promise((r) => setTimeout(r, 30));
+				window.__flush();
+
+				const settledTextarea = document.getElementById('read-review-4');
+				return {
+					inFlightRemountedValue,
+					inFlightRemountedBusy,
+					settledValue: settledTextarea.value,
+					settledBusy: settledTextarea.getAttribute('aria-busy'),
+					cachedReviewAfterClear: window.__panelControls.getCachedItems(currentKey)[0]?.review ?? '',
+					announcements: window.__getAnnouncements().announcements,
+				};
+			})()
+		`);
+		expect(afterClearTabSwitch).toEqual({
+			inFlightRemountedValue: '',
+			inFlightRemountedBusy: 'true',
+			settledValue: '',
+			settledBusy: 'false',
+			cachedReviewAfterClear: '',
+			announcements: [{ type: 'success', msg: 'Cleared personal review for The Dispossessed.' }],
 		});
 	});
 });

@@ -3,6 +3,7 @@ import {
   getOrCreateReadingHistoryCacheEntry,
   getSharedDateSession,
   getSharedRatingSession,
+  getSharedReviewSession,
   removeCachedReadingHistoryItem,
   subscribeCachedReadingHistoryItems,
 } from "./shared-rating-session.js";
@@ -737,5 +738,105 @@ describe("shared reading-history sessions", () => {
 
     unsubState();
     unsubRemoved();
+  });
+
+  it("isolates shared review session state per cacheKey, preserves drafts on error/clear, and announces only for the active cacheKey", async () => {
+    const sessionKey = {};
+    const cacheKeyA = {};
+    const cacheKeyB = {};
+
+    const entryA = getOrCreateReadingHistoryCacheEntry(cacheKeyA);
+    entryA.items = [
+      makeHistoryItem({
+        id: 12,
+        title: "Piranesi",
+        review: "Initial A",
+      }),
+    ];
+    entryA.state = "ready";
+
+    const entryB = getOrCreateReadingHistoryCacheEntry(cacheKeyB);
+    entryB.items = [
+      makeHistoryItem({
+        id: 12,
+        title: "The Dispossessed",
+        review: "Initial B",
+      }),
+    ];
+    entryB.state = "ready";
+
+    const fetchA = deferred<Response>();
+    const fetchB = deferred<Response>();
+    let fetchCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        fetchCount += 1;
+        return fetchCount === 1 ? fetchA.promise : fetchB.promise;
+      }),
+    );
+
+    const reviewSession = getSharedReviewSession(sessionKey);
+    expect(getSharedReviewSession(sessionKey)).toBe(reviewSession);
+
+    let activeCacheKey: object = cacheKeyA;
+    const announcements: string[] = [];
+    reviewSession.setHandlers({
+      getProfileHeaders: () => ({ "x-bookward-profile": "prof-a" }),
+      getCacheKey: () => activeCacheKey,
+      announceSuccess: (msg) => announcements.push(`success:${msg}`),
+      announceError: (msg) => announcements.push(`error:${msg}`),
+    });
+
+    reviewSession.setDraft(cacheKeyA, 12, "Updated A");
+    const saveA = reviewSession.saveReview({
+      cacheKey: cacheKeyA,
+      id: 12,
+      title: "Piranesi",
+      review: "Updated A",
+    });
+
+    expect(reviewSession.getState(cacheKeyA).pendingIds.has(12)).toBe(true);
+    expect(reviewSession.getState(cacheKeyB).pendingIds.has(12)).toBe(false);
+
+    // Switch active profile to B while A is in flight, then start a clear on B
+    activeCacheKey = cacheKeyB;
+    const clearB = reviewSession.saveReview({
+      cacheKey: cacheKeyB,
+      id: 12,
+      title: "The Dispossessed",
+      review: "",
+      draft: "",
+    });
+    expect(reviewSession.getState(cacheKeyB).drafts[12]).toBe("");
+    expect(reviewSession.getState(cacheKeyB).pendingIds.has(12)).toBe(true);
+
+    // Resolve stale Profile A save: patches cacheKeyA, clears A's draft & pending, does not announce or touch B
+    fetchA.resolve(
+      jsonResponse(200, { item: { id: 12, review: "Updated A", source: "manual" } }),
+    );
+    await saveA;
+
+    expect(entryA.items[0]?.review).toBe("Updated A");
+    expect(reviewSession.getState(cacheKeyA).drafts).toEqual({});
+    expect(reviewSession.getState(cacheKeyA).pendingIds.size).toBe(0);
+    expect(entryB.items[0]?.review).toBe("Initial B");
+    expect(reviewSession.getState(cacheKeyB).pendingIds.has(12)).toBe(true);
+    expect(announcements).toEqual([]);
+
+    // Reject active Profile B clear: announces error, preserves empty draft, records error, clears pending
+    fetchB.resolve(jsonResponse(500, { message: "Review save failed." }));
+    await clearB;
+
+    expect(entryB.items[0]?.review).toBe("Initial B");
+    expect(reviewSession.getState(cacheKeyB).drafts[12]).toBe("");
+    expect(reviewSession.getState(cacheKeyB).errors[12]).toBe("Review save failed.");
+    expect(reviewSession.getState(cacheKeyB).pendingIds.size).toBe(0);
+    expect(announcements).toEqual(["error:Review save failed."]);
+
+    // evictItem removes draft, error, and pending state for deleted item
+    reviewSession.evictItem(cacheKeyB, 12);
+    expect(reviewSession.getState(cacheKeyB).drafts).toEqual({});
+    expect(reviewSession.getState(cacheKeyB).errors).toEqual({});
   });
 });
