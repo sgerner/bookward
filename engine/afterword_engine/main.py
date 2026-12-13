@@ -7202,12 +7202,14 @@ def overview_payload(
     decision_limit: int = 24,
     view: OverviewView | None = None,
     filter: str | None = None,
+    exclude_genre: Sequence[str] | None = None,
     track_recommendations: bool = True,
     track_impressions: bool = True,
     slice_only: bool = False,
 ):
     if slice_only and view not in _OVERVIEW_VIEWS:
         raise HTTPException(400, "slice_only requires a valid view parameter")
+    clean_exclude_genres = _validate_exclude_genres_query(exclude_genre)
     effective_track = bool(track_recommendations and track_impressions)
     deferred_prepared = None
     recommendations: list[dict[str, Any]] = []
@@ -7358,6 +7360,7 @@ def overview_payload(
                 connection=connection,
                 status="recommended",
                 limit=recommendation_limit or 100,
+                exclude_genres=clean_exclude_genres or None,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 include_imported=False,
@@ -7541,6 +7544,7 @@ def overview(
     decision_limit: Annotated[int, Query(ge=1, le=24)] = 24,
     view: Annotated[OverviewView | None, Query()] = None,
     filter: Annotated[str | None, Query(max_length=32)] = None,
+    exclude_genre: Annotated[list[str] | None, Query()] = None,
     track_recommendations: Annotated[bool, Query()] = True,
     track_impressions: Annotated[bool, Query()] = True,
     slice_only: Annotated[bool, Query()] = False,
@@ -7550,6 +7554,7 @@ def overview(
         decision_limit=decision_limit,
         view=view,
         filter=filter,
+        exclude_genre=exclude_genre,
         track_recommendations=track_recommendations,
         track_impressions=track_impressions,
         slice_only=slice_only,

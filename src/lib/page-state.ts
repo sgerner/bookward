@@ -310,6 +310,38 @@ export function readExcludeGenres(searchParams: UrlLike["searchParams"]): string
   return normalizeExcludeGenres(rawValues);
 }
 
+export function buildDiscoverExcludeKey(
+  excludeGenres: readonly string[] | null | undefined,
+): string {
+  return normalizeExcludeGenres(excludeGenres)
+    .map((item) => item.toLowerCase())
+    .join("\u001f");
+}
+
+export function buildDiscoverFilterKey(params: {
+  search?: string | null;
+  genre?: string | null;
+  sourceId?: number | null;
+  similarToRead?: number | null;
+  similarToCandidate?: number | null;
+  similarKey?: string | null;
+  excludeGenres?: readonly string[] | null;
+}): string {
+  const search = (params.search ?? "").trim().toLowerCase();
+  const genre = (params.genre ?? "").trim().toLowerCase();
+  const sourceId = params.sourceId ?? "";
+  const similar =
+    params.similarKey !== undefined && params.similarKey !== null
+      ? params.similarKey
+      : params.similarToRead != null
+        ? `read:${params.similarToRead}`
+        : params.similarToCandidate != null
+          ? `candidate:${params.similarToCandidate}`
+          : "";
+  const excludeKey = buildDiscoverExcludeKey(params.excludeGenres);
+  return `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}`;
+}
+
 function areGenreListsEqual(
   left: readonly string[] | undefined,
   right: readonly string[] | undefined,

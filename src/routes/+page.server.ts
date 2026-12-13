@@ -35,6 +35,7 @@ import {
 import {
   readDecisionFilter,
   readDiscoverSourceId,
+  readExcludeGenres,
   readView,
   type CandidateEligibilityPatch,
   type HydratedOverviewSlices,
@@ -419,11 +420,32 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       : null;
   const hasRequestedSimilarFilter =
     requestedSimilarToRead !== null || requestedSimilarToCandidate !== null;
+  const requestedDiscoverExcludeGenres =
+    activeView === "discover" &&
+    !hasDigestReviewOnDiscover &&
+    !isDigestThresholdPreview
+      ? readExcludeGenres(url.searchParams)
+      : [];
+  const isExcludeOnlyDiscoverLoad =
+    requestedDiscoverExcludeGenres.length > 0 &&
+    requestedDiscoverSourceId === null &&
+    !hasRequestedSimilarFilter;
   const discoverSourceSliceRequest =
     requestedDiscoverSourceId !== null && !hasRequestedSimilarFilter
-      ? engineWithHeaders<UpstreamRecommendationsPage>(
-          `/api/recommendations?status=recommended&source_id=${requestedDiscoverSourceId}&limit=24&offset=0`,
-        ).catch(() => null)
+      ? (() => {
+          const params = new URLSearchParams({
+            status: "recommended",
+            source_id: String(requestedDiscoverSourceId),
+            limit: "24",
+            offset: "0",
+          });
+          for (const genre of requestedDiscoverExcludeGenres) {
+            params.append("exclude_genre", genre);
+          }
+          return engineWithHeaders<UpstreamRecommendationsPage>(
+            `/api/recommendations?${params.toString()}`,
+          ).catch(() => null);
+        })()
       : Promise.resolve(null);
   const discoverSimilarSliceRequest = hasRequestedSimilarFilter
     ? (() => {
@@ -439,6 +461,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           params.set("similar_to_read", String(requestedSimilarToRead));
         } else if (requestedSimilarToCandidate !== null) {
           params.set("similar_to_candidate", String(requestedSimilarToCandidate));
+        }
+        for (const genre of requestedDiscoverExcludeGenres) {
+          params.append("exclude_genre", genre);
         }
         return engineWithHeaders<UpstreamRecommendationsPage>(
           `/api/recommendations?${params.toString()}`,
@@ -461,6 +486,10 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const overviewPath = buildEngineOverviewPath({
     view: isUntrackedDiscoverLoad ? "sources" : activeView,
     filter: decisionFilter,
+    excludeGenres:
+      isExcludeOnlyDiscoverLoad && !isUntrackedDiscoverLoad
+        ? requestedDiscoverExcludeGenres
+        : undefined,
     recommendationLimit: 24,
     decisionLimit: 24,
     trackImpressions:
@@ -550,6 +579,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         discover_source_slice: null,
         discover_source_notice: null,
         discover_similar_slice: null,
+        discover_exclude_slice: null,
         history: [],
         readCount: 0,
         shortlistCount: 0,
@@ -661,6 +691,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   };
   let discoverSourceSlice: {
     source_id: number;
+    exclude_genres: string[];
     items: typeof books;
     has_more: boolean;
     recommendation_run_id: string;
@@ -684,6 +715,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           });
           discoverSourceSlice = {
             source_id: requestedDiscoverSourceId,
+            exclude_genres: requestedDiscoverExcludeGenres,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
             recommendation_run_id: mappedSourceSlice.recommendation_run_id,
@@ -706,6 +738,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           });
           discoverSourceSlice = {
             source_id: requestedDiscoverSourceId,
+            exclude_genres: requestedDiscoverExcludeGenres,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
             recommendation_run_id: mappedSourceSlice.recommendation_run_id,
@@ -730,6 +763,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     similar_to_read: number | null;
     similar_to_candidate: number | null;
     source_id: number | null;
+    exclude_genres: string[];
     items: typeof books;
     has_more: boolean;
     similar_anchor: SimilarAnchor | null;
@@ -744,11 +778,26 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       similar_to_read: requestedSimilarToRead,
       similar_to_candidate: requestedSimilarToCandidate,
       source_id: discoverSourceNotice ? null : requestedDiscoverSourceId,
+      exclude_genres: requestedDiscoverExcludeGenres,
       items: mappedSimilarSlice.items,
       has_more: mappedSimilarSlice.has_more,
       similar_anchor: mappedSimilarSlice.similar_anchor ?? null,
     };
   }
+  const discoverExcludeSlice: {
+    exclude_genres: string[];
+    items: typeof books;
+    has_more: boolean;
+    recommendation_run_id: string;
+  } | null =
+    isExcludeOnlyDiscoverLoad && !isUntrackedDiscoverLoad
+      ? {
+          exclude_genres: requestedDiscoverExcludeGenres,
+          items: books,
+          has_more: mappedOverview.recommendations_has_more,
+          recommendation_run_id: mappedOverview.recommendation_run_id,
+        }
+      : null;
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
   let digestReviewIds: number[] = [];
   let digestReviewBooks: typeof books = [];
@@ -804,9 +853,13 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     user: locals.user,
     restoreFenced: false,
     restoreFenceDetail: "",
-    recommendation_run_id: mappedOverview.recommendation_run_id,
-    books,
-    recommendations_has_more: mappedOverview.recommendations_has_more,
+    recommendation_run_id: discoverExcludeSlice
+      ? ""
+      : mappedOverview.recommendation_run_id,
+    books: discoverExcludeSlice ? [] : books,
+    recommendations_has_more: discoverExcludeSlice
+      ? false
+      : mappedOverview.recommendations_has_more,
     recommendation_genres: mappedOverview.recommendation_genres,
     decisions: mappedOverview.decisions,
     decisions_has_more: mappedOverview.decisions_has_more,
@@ -815,6 +868,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     discover_source_slice: discoverSourceSlice,
     discover_source_notice: discoverSourceNotice,
     discover_similar_slice: discoverSimilarSlice,
+    discover_exclude_slice: discoverExcludeSlice,
     history: mappedOverview.history,
     readCount: mappedOverview.readCount,
     shortlistCount: mappedOverview.shortlistCount,

@@ -3,6 +3,7 @@ import {
   type OverviewJobSnapshot,
 } from "#lib/job-tracker.js";
 import {
+  normalizeExcludeGenres,
   normalizeHydratedSlices,
   type DecisionFilter,
   type HydratedOverviewSlices,
@@ -100,6 +101,7 @@ export function buildEngineOverviewPath(
   options: {
     view?: View;
     filter?: DecisionFilter;
+    excludeGenres?: readonly string[];
     recommendationLimit?: number;
     decisionLimit?: number;
     trackImpressions?: boolean;
@@ -116,6 +118,9 @@ export function buildEngineOverviewPath(
     if (options.view === "decisions" && options.filter) {
       params.set("filter", options.filter);
     }
+  }
+  for (const genre of normalizeExcludeGenres(options.excludeGenres)) {
+    params.append("exclude_genre", genre);
   }
   if (options.trackImpressions === false) {
     params.set("track_impressions", "false");

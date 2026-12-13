@@ -3736,4 +3736,330 @@ describe("+page.svelte URL state & Read history initial render", () => {
     },
     30_000,
   );
+
+  it("renders exclude-only, empty-exclude, and combined source/similar + exclude_genre Discover SSR slices without loading spinners", async () => {
+    const activeSources = [
+      {
+        id: 14,
+        label: "Tor.com Sci-Fi",
+        name: "Tor.com Sci-Fi",
+        url: "https://example.org/tor.xml",
+        kind: "web",
+        lifecycle: "permanent",
+        enabled: 1,
+        is_default: 0,
+        is_custom: true,
+        filters: { include_genres: [], exclude_genres: [] },
+      },
+    ];
+    const sciFiBook = {
+      id: 801,
+      recommendation_run_id: "run-excl-1",
+      title: "Hyperion Cantos",
+      author: "Dan Simmons",
+      cover_url: "",
+      source_url: "https://example.org/hyperion",
+      source_id: 14,
+      source_name: "Tor.com Sci-Fi",
+      source_enabled: true,
+      quality_status: "accepted",
+      published_on: "2025-02-01",
+      published_kind: "publication",
+      genres: ["Science Fiction"],
+      series_label: null,
+      score: 94,
+      metadata_confidence: 0.9,
+      synopsis: "A sci-fi pilgrimage.",
+      explanation: ["Matches your sci-fi reads"],
+      reason: "Matches your sci-fi reads",
+      status: "recommended",
+    };
+
+    // 1. Exclude-only with matching books
+    mockPage.url = new URL("http://bookward.test/?exclude_genre=Romance");
+    mockPage.shallow = null;
+    const excludeData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        recommendation_run_id: "",
+        books: [],
+        recommendation_genres: ["Romance", "Science Fiction"],
+        hydrated: { discover: true, saved: false, decisions: false, history: false },
+        sources: activeSources,
+        discover_exclude_slice: {
+          exclude_genres: ["Romance"],
+          items: [sciFiBook],
+          has_more: false,
+          recommendation_run_id: "run-excl-1",
+        },
+      } as never,
+    } as never);
+    const excludeSsr = render(Page, {
+      props: { data: excludeData as never, form: null },
+    });
+    expect(excludeSsr.body).toContain("Hyperion Cantos");
+    expect(excludeSsr.body).not.toContain("Searching recommendations");
+    expect(excludeSsr.body).not.toContain("No books match these filters");
+
+    // 2. Exclude-only with empty result renders empty filter state, not spinner
+    const emptyExcludeData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        recommendation_run_id: "",
+        books: [],
+        recommendation_genres: ["Romance"],
+        hydrated: { discover: true, saved: false, decisions: false, history: false },
+        sources: activeSources,
+        discover_exclude_slice: {
+          exclude_genres: ["Romance"],
+          items: [],
+          has_more: false,
+          recommendation_run_id: "",
+        },
+      } as never,
+    } as never);
+    const emptyExcludeSsr = render(Page, {
+      props: { data: emptyExcludeData as never, form: null },
+    });
+    expect(emptyExcludeSsr.body).toContain("No books match these filters");
+    expect(emptyExcludeSsr.body).toContain("Clear filters");
+    expect(emptyExcludeSsr.body).not.toContain("Searching recommendations");
+
+    // 3. Combined source + exclude_genre
+    mockPage.url = new URL("http://bookward.test/?source=14&exclude_genre=Romance");
+    const sourceExcludeData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        recommendation_run_id: "",
+        books: [],
+        recommendation_genres: ["Romance", "Science Fiction"],
+        hydrated: { discover: true, saved: false, decisions: false, history: false },
+        sources: activeSources,
+        discover_source_slice: {
+          source_id: 14,
+          exclude_genres: ["Romance"],
+          items: [sciFiBook],
+          has_more: false,
+          recommendation_run_id: "run-src-excl-1",
+        },
+      } as never,
+    } as never);
+    const sourceExcludeSsr = render(Page, {
+      props: { data: sourceExcludeData as never, form: null },
+    });
+    expect(sourceExcludeSsr.body).toContain("Hyperion Cantos");
+    expect(sourceExcludeSsr.body).not.toContain("Searching recommendations");
+
+    // 4. Combined similar_to_read + exclude_genre
+    mockPage.url = new URL(
+      "http://bookward.test/?similar_to_read=10&exclude_genre=Romance",
+    );
+    const similarExcludeData = await load({
+      url: mockPage.url,
+      data: {
+        ...createPageData(),
+        recommendation_run_id: "",
+        books: [],
+        recommendation_genres: ["Romance", "Science Fiction"],
+        hydrated: { discover: true, saved: false, decisions: false, history: false },
+        sources: activeSources,
+        discover_similar_slice: {
+          similar_to_read: 10,
+          similar_to_candidate: null,
+          source_id: null,
+          exclude_genres: ["Romance"],
+          items: [sciFiBook],
+          has_more: false,
+          similar_anchor: {
+            entity_type: "read",
+            entity_id: 10,
+            title: "Dune",
+            author: "Frank Herbert",
+            cache_status: "cached",
+          },
+        },
+      } as never,
+    } as never);
+    const similarExcludeSsr = render(Page, {
+      props: { data: similarExcludeData as never, form: null },
+    });
+    expect(similarExcludeSsr.body).toContain("Hyperion Cantos");
+    expect(similarExcludeSsr.body).not.toContain("Searching recommendations");
+  });
+
+  it(
+    "hydrates exclude-only and combined SSR slices with zero mount-time re-fetch and loads unfiltered Discover when clearing the last exclusion",
+    async () => {
+      const activeSources = [
+        {
+          id: 14,
+          label: "Tor.com Sci-Fi",
+          name: "Tor.com Sci-Fi",
+          url: "https://example.org/tor.xml",
+          kind: "web",
+          lifecycle: "permanent",
+          enabled: 1,
+          is_default: 0,
+          is_custom: true,
+          filters: { include_genres: [], exclude_genres: [] },
+        },
+      ];
+      const sciFiBook = {
+        id: 801,
+        recommendation_run_id: "run-excl-1",
+        title: "Hyperion Cantos",
+        author: "Dan Simmons",
+        cover_url: "",
+        source_url: "https://example.org/hyperion",
+        source_id: 14,
+        source_name: "Tor.com Sci-Fi",
+        source_enabled: true,
+        quality_status: "accepted",
+        published_on: "2025-02-01",
+        published_kind: "publication",
+        genres: ["Science Fiction"],
+        series_label: null,
+        score: 94,
+        metadata_confidence: 0.9,
+        synopsis: "A sci-fi pilgrimage.",
+        explanation: ["Matches your sci-fi reads"],
+        reason: "Matches your sci-fi reads",
+        status: "recommended",
+      };
+      const unfilteredBook = {
+        ...sciFiBook,
+        id: 802,
+        recommendation_run_id: "run-unfiltered-1",
+        title: "Unfiltered Romance Novel",
+        author: "J. Austen",
+        genres: ["Romance"],
+      };
+      const domData = {
+        ...createPageData(),
+        recommendation_run_id: "",
+        books: [],
+        recommendations_has_more: false,
+        recommendation_genres: ["Romance", "Science Fiction"],
+        hydrated: { discover: true, saved: false, decisions: false, history: false },
+        recommendedCandidateCount: 2,
+        sources: activeSources,
+        discover_exclude_slice: {
+          exclude_genres: ["Romance"],
+          items: [sciFiBook],
+          has_more: false,
+          recommendation_run_id: "run-excl-1",
+        },
+        discover_source_slice: null,
+        discover_similar_slice: null,
+        discover_source_notice: null,
+        initialSourcesView: null,
+        initialSettingsView: null,
+      };
+
+      const bundle = await compileSvelteClientBundle({
+        entryFile: "src/routes/__discover_exclude_ssr_entry.ts",
+        includeTailwindAndLayoutCss: false,
+        files: {
+          "src/routes/__discover_exclude_ssr_entry.ts": `
+            import { mount } from 'svelte';
+            import Page from './+page.svelte';
+            import { page } from '$app/state';
+
+            const unfilteredBook = ${JSON.stringify(unfilteredBook)};
+            window.__recommendationFetches = [];
+            window.fetch = async (input) => {
+              const url = new URL(typeof input === 'string' ? input : input.toString(), window.location.origin);
+              if (url.pathname === '/api/recommendations') {
+                window.__recommendationFetches.push({
+                  search: url.search,
+                  excludeGenres: url.searchParams.getAll('exclude_genre'),
+                  sourceId: url.searchParams.get('source_id'),
+                });
+                return new Response(
+                  JSON.stringify({
+                    items: [unfilteredBook],
+                    has_more: false,
+                    recommendation_run_id: 'run-unfiltered-1',
+                  }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+            };
+            navigator.sendBeacon = () => true;
+
+            const initialUrl = new URL('http://bookward.test/?exclude_genre=Romance');
+            window.history.replaceState({}, '', initialUrl.toString());
+            page.url = initialUrl;
+            page.data = ${JSON.stringify(domData)};
+            mount(Page, {
+              target: document.getElementById('app'),
+              props: { data: page.data, form: null },
+            });
+          `,
+        },
+      });
+
+      const session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+      try {
+        await session.loadBundle(bundle);
+        const result = await session.evaluate<{
+          initialHasFilteredBook: boolean;
+          fetchesOnMount: number;
+          unfilteredLoadedAfterClear: boolean;
+          fetchesAfterClear: Array<{
+            search: string;
+            excludeGenres: string[];
+            sourceId: string | null;
+          }>;
+        }>(`
+          (async () => {
+            await new Promise((r) => setTimeout(r, 300));
+            const initialHasFilteredBook = (document.body.textContent || '').includes(
+              'Hyperion Cantos',
+            );
+            const fetchesOnMount = window.__recommendationFetches.length;
+
+            // Click the Romance exclusion chip to remove the last filter
+            const removeBtn = Array.from(document.querySelectorAll('button')).find((btn) =>
+              (btn.textContent || '').includes('Romance') &&
+              (btn.getAttribute('aria-label') || btn.textContent || '').toLowerCase().includes('romance'),
+            );
+            if (removeBtn) {
+              removeBtn.click();
+            }
+
+            const deadline = Date.now() + 4000;
+            while (
+              Date.now() < deadline &&
+              !(document.body.textContent || '').includes('Unfiltered Romance Novel')
+            ) {
+              await new Promise((r) => setTimeout(r, 25));
+            }
+
+            return {
+              initialHasFilteredBook,
+              fetchesOnMount,
+              unfilteredLoadedAfterClear: (document.body.textContent || '').includes(
+                'Unfiltered Romance Novel',
+              ),
+              fetchesAfterClear: window.__recommendationFetches,
+            };
+          })()
+        `);
+
+        expect(result.initialHasFilteredBook).toBe(true);
+        expect(result.fetchesOnMount).toBe(0);
+        expect(result.unfilteredLoadedAfterClear).toBe(true);
+        expect(result.fetchesAfterClear).toHaveLength(1);
+        expect(result.fetchesAfterClear[0]?.excludeGenres).toEqual([]);
+      } finally {
+        await session.close();
+      }
+    },
+    30_000,
+  );
 });
