@@ -521,11 +521,15 @@ export function mergeDiscoverPaginationSlice<T extends ReconcilableBook>(params:
 }
 
 export function resolveLibrarrDownloadReconciliation(
-  payload: { candidate?: { id?: unknown; status?: unknown } } | null | undefined,
+  payload:
+    | { candidate?: { id?: unknown; status?: unknown; saved_at?: unknown } }
+    | null
+    | undefined,
   options?: { detached?: boolean },
 ): {
   candidateId?: number;
   candidateStatus?: string;
+  candidateSavedAt?: string;
   shouldInvalidate: boolean;
 } {
   if (options?.detached) {
@@ -545,9 +549,15 @@ export function resolveLibrarrDownloadReconciliation(
     typeof rawStatus === "string" && rawStatus.trim()
       ? rawStatus.trim()
       : undefined;
+  const rawSavedAt = payload?.candidate?.saved_at;
+  const candidateSavedAt =
+    typeof rawSavedAt === "string" && rawSavedAt.trim()
+      ? rawSavedAt.trim()
+      : undefined;
   return {
     candidateId,
     candidateStatus,
+    ...(candidateSavedAt !== undefined ? { candidateSavedAt } : {}),
     shouldInvalidate: candidateId === undefined || !candidateStatus,
   };
 }
