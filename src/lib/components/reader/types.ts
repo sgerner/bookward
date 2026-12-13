@@ -172,6 +172,9 @@ export type FormState =
         }>;
       };
       pastedSourceAppendErrorId?: number;
+      externalLinkFormError?: string;
+      externalLinkLabel?: string;
+      externalLinkUrl?: string;
       bookSearch?: {
         query: string;
         results: CatalogSearchResult[];

@@ -6174,6 +6174,109 @@ def save_external_link_templates(
     return normalized_list
 
 
+def mutate_external_link_templates(
+    operation: str,
+    *,
+    template_id: str | None = None,
+    label: str | None = None,
+    url_template: str | None = None,
+    enabled: bool | None = None,
+    connection=None,
+) -> tuple[dict[str, object] | None, list[dict[str, object]], bool]:
+    """Apply a single external link mutation (add, toggle, delete) atomically against current profile state."""
+
+    op = str(operation or "").strip().lower()
+    if op not in {"add", "toggle", "delete"}:
+        raise ValueError(
+            "Unsupported external link operation. Use add, toggle, or delete."
+        )
+
+    if op == "add":
+        candidate = validate_external_link_template(
+            {
+                "id": template_id or "",
+                "label": label or "",
+                "url_template": url_template or "",
+                "enabled": True if enabled is None else enabled,
+            }
+        )
+    else:
+        target_id = str(template_id or "").strip()
+        if not target_id:
+            raise ValueError("External link template ID is required.")
+
+    def _apply(
+        con,
+    ) -> tuple[dict[str, object] | None, list[dict[str, object]], bool]:
+        current = external_link_templates_list(connection=con)
+        if op == "add":
+            if len(current) >= MAX_EXTERNAL_LINK_TEMPLATES:
+                raise ValueError(
+                    f"You can save at most {MAX_EXTERNAL_LINK_TEMPLATES} external link templates."
+                )
+            existing_ids = {str(item["id"]) for item in current}
+            base_id = str(candidate["id"])
+            unique_id = base_id
+            suffix = 2
+            while unique_id in existing_ids:
+                trim_len = MAX_EXTERNAL_LINK_ID_LENGTH - len(f"-{suffix}")
+                unique_id = f"{base_id[:trim_len]}-{suffix}"
+                suffix += 1
+            added = {**candidate, "id": unique_id}
+            updated = [*current, added]
+            upsert_setting(
+                EXTERNAL_LINK_TEMPLATES_SETTING_KEY,
+                json.dumps(updated, separators=(",", ":")),
+                connection=con,
+            )
+            return added, updated, True
+
+        if op == "toggle":
+            toggled: dict[str, object] | None = None
+            updated = []
+            for item in current:
+                if toggled is None and str(item["id"]) == target_id:
+                    next_enabled = (
+                        not bool(item["enabled"])
+                        if enabled is None
+                        else bool(enabled)
+                    )
+                    toggled = {**item, "enabled": next_enabled}
+                    updated.append(toggled)
+                else:
+                    updated.append(item)
+            if toggled is None:
+                return None, current, False
+            upsert_setting(
+                EXTERNAL_LINK_TEMPLATES_SETTING_KEY,
+                json.dumps(updated, separators=(",", ":")),
+                connection=con,
+            )
+            return toggled, updated, True
+
+        # op == "delete"
+        removed: dict[str, object] | None = None
+        updated = []
+        for item in current:
+            if removed is None and str(item["id"]) == target_id:
+                removed = item
+                continue
+            updated.append(item)
+        if removed is None:
+            return None, current, False
+        upsert_setting(
+            EXTERNAL_LINK_TEMPLATES_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return removed, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
 def row(query: str, params=()):
     with connect() as con:
         found = con.execute(query, params).fetchone()

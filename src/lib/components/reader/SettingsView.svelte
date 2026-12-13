@@ -105,8 +105,6 @@
     MAX_EXTERNAL_LINK_LABEL_LENGTH,
     MAX_EXTERNAL_LINK_TEMPLATES,
     MAX_EXTERNAL_LINK_URL_LENGTH,
-    createExternalLinkId,
-    validateExternalLinkTemplate,
     type ExternalLinkStarter,
     type ExternalLinkTemplate,
   } from "#lib/external-links.js";
@@ -250,10 +248,16 @@
       ? profile.external_link_templates
       : [],
   );
-  let externalLinkLabelDraft = $state("");
-  let externalLinkUrlDraft = $state("");
-  let externalLinkFormError = $state("");
-  let lastExternalLinkSessionKey: object | null = null;
+  let externalLinkLabelDraft = $state(
+    untrack(() => formState?.externalLinkLabel ?? ""),
+  );
+  let externalLinkUrlDraft = $state(
+    untrack(() => formState?.externalLinkUrl ?? ""),
+  );
+  let externalLinkFormError = $state(
+    untrack(() => formState?.externalLinkFormError ?? ""),
+  );
+  let lastExternalLinkSessionKey: object | null = untrack(() => sessionKey);
 
   $effect(() => {
     const currentKey = sessionKey;
@@ -271,48 +275,8 @@
     externalLinkFormError = "";
   }
 
-  function serializeExternalLinksUpdate(
-    nextTemplates: ExternalLinkTemplate[],
-  ): string {
-    return JSON.stringify(nextTemplates);
-  }
-
-  function buildToggledExternalLinks(id: string): ExternalLinkTemplate[] {
-    return savedExternalLinks.map((item) =>
-      item.id === id ? { ...item, enabled: !item.enabled } : item,
-    );
-  }
-
-  function buildDeletedExternalLinks(id: string): ExternalLinkTemplate[] {
-    return savedExternalLinks.filter((item) => item.id !== id);
-  }
-
   const submitAddExternalLink: Parameters<typeof enhance>[1] = (input) => {
     externalLinkFormError = "";
-    if (savedExternalLinks.length >= MAX_EXTERNAL_LINK_TEMPLATES) {
-      externalLinkFormError = `You can save at most ${MAX_EXTERNAL_LINK_TEMPLATES} external link templates. Delete an existing link to add another.`;
-      input.cancel();
-      return;
-    }
-    const validation = validateExternalLinkTemplate(
-      externalLinkLabelDraft,
-      externalLinkUrlDraft,
-    );
-    if (!validation.ok) {
-      externalLinkFormError = validation.error;
-      input.cancel();
-      return;
-    }
-    const existingIds = new Set(savedExternalLinks.map((item) => item.id));
-    const nextItem: ExternalLinkTemplate = {
-      id: createExternalLinkId(validation.label, existingIds),
-      label: validation.label,
-      url_template: validation.url_template,
-      enabled: true,
-    };
-    const nextTemplates = [...savedExternalLinks, nextItem];
-    input.formData.set("templates", serializeExternalLinksUpdate(nextTemplates));
-    input.formData.set("feedback", `Added ${validation.label} lookup link.`);
     const inner = setPending("external-links-add")(input);
     return async (result) => {
       if (typeof inner === "function") {
@@ -322,11 +286,12 @@
         externalLinkLabelDraft = "";
         externalLinkUrlDraft = "";
         externalLinkFormError = "";
-      } else if (
-        result.result.type === "failure" &&
-        typeof result.result.data?.message === "string"
-      ) {
-        externalLinkFormError = result.result.data.message;
+      } else if (result.result.type === "failure") {
+        const data = result.result.data as
+          | { externalLinkFormError?: string; message?: string }
+          | undefined;
+        externalLinkFormError =
+          data?.externalLinkFormError ?? data?.message ?? "";
       }
     };
   };
@@ -2820,17 +2785,12 @@
                   profileId={data.user?.profile_id}
                   view={activeView}
                 />
+                <input type="hidden" name="operation" value="toggle" />
+                <input type="hidden" name="id" value={link.id} />
                 <input
                   type="hidden"
-                  name="templates"
-                  value={serializeExternalLinksUpdate(
-                    buildToggledExternalLinks(link.id),
-                  )}
-                />
-                <input
-                  type="hidden"
-                  name="feedback"
-                  value={`${link.enabled ? "Disabled" : "Enabled"} ${link.label}.`}
+                  name="enabled"
+                  value={link.enabled ? "false" : "true"}
                 />
                 <button
                   type="submit"
@@ -2854,18 +2814,8 @@
                   profileId={data.user?.profile_id}
                   view={activeView}
                 />
-                <input
-                  type="hidden"
-                  name="templates"
-                  value={serializeExternalLinksUpdate(
-                    buildDeletedExternalLinks(link.id),
-                  )}
-                />
-                <input
-                  type="hidden"
-                  name="feedback"
-                  value={`Deleted ${link.label}.`}
-                />
+                <input type="hidden" name="operation" value="delete" />
+                <input type="hidden" name="id" value={link.id} />
                 <button
                   type="submit"
                   data-external-link-delete={link.id}
@@ -2910,6 +2860,7 @@
       use:enhance={submitAddExternalLink}
     >
       <ProfileField profileId={data.user?.profile_id} view={activeView} />
+      <input type="hidden" name="operation" value="add" />
       <label
         class="block text-sm font-medium text-surface-800-200"
         >Label<input

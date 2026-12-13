@@ -6,7 +6,6 @@ import {
   type CatalogQuality,
 } from "#lib/catalog-quality.js";
 import {
-  MAX_EXTERNAL_LINK_TEMPLATES,
   normalizeExternalLinkTemplates,
   validateExternalLinkTemplate,
   type ExternalLinkTemplate,
@@ -3829,78 +3828,121 @@ export const actions: Actions = {
   },
   configureExternalLinks: async ({ request }) => {
     const data = await request.formData();
-    const rawTemplates = data.get("templates");
-    if (typeof rawTemplates !== "string") {
-      return fail(400, {
-        message: "Submit a valid list of external link templates.",
-      });
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawTemplates);
-    } catch {
-      return fail(400, {
-        message: "Submit a valid JSON list of external link templates.",
-      });
-    }
-    if (!Array.isArray(parsed)) {
-      return fail(400, {
-        message: "External link templates must be a list.",
-      });
-    }
-    if (parsed.length > MAX_EXTERNAL_LINK_TEMPLATES) {
-      return fail(400, {
-        message: `You can save at most ${MAX_EXTERNAL_LINK_TEMPLATES} external link templates.`,
-      });
-    }
-    const validated: ExternalLinkTemplate[] = [];
-    for (const item of parsed) {
-      if (!item || typeof item !== "object") {
+    const operation = String(data.get("operation") ?? "")
+      .trim()
+      .toLowerCase();
+
+    if (operation === "add") {
+      const rawLabel = data.get("label");
+      const rawUrl = data.get("urlTemplate") ?? data.get("url_template");
+      const submittedLabel = typeof rawLabel === "string" ? rawLabel : "";
+      const submittedUrl = typeof rawUrl === "string" ? rawUrl : "";
+      const check = validateExternalLinkTemplate(submittedLabel, submittedUrl);
+      if (!check.ok) {
         return fail(400, {
-          message: "Each external link template must include a label and https:// URL template.",
+          message: check.error,
+          externalLinkFormError: check.error,
+          externalLinkLabel: submittedLabel,
+          externalLinkUrl: submittedUrl,
         });
       }
-      const record = item as Record<string, unknown>;
-      const check = validateExternalLinkTemplate(
-        record.label,
-        record.url_template,
-      );
-      if (!check.ok) {
-        return fail(400, { message: check.error });
-      }
-      validated.push({
-        id: typeof record.id === "string" ? record.id.trim() : "",
-        label: check.label,
-        url_template: check.url_template,
-        enabled: record.enabled !== false,
-      });
-    }
-    try {
-      const saved = await engine<{
-        external_link_templates?: ExternalLinkTemplate[];
-      }>("/api/settings/external-links", {
-        method: "PUT",
-        body: JSON.stringify({ templates: validated }),
-      });
-      const templates = normalizeExternalLinkTemplates(
-        saved?.external_link_templates ?? validated,
-      );
-      const actionNote = String(data.get("feedback") ?? "").trim();
-      return {
-        message:
-          actionNote ||
-          (templates.length === 0
-            ? "External library links cleared."
-            : "External library links saved."),
-        delta: {
-          profile: {
-            external_link_templates: templates,
+      try {
+        const saved = await engine<{
+          template?: ExternalLinkTemplate | null;
+          external_link_templates?: ExternalLinkTemplate[];
+        }>("/api/settings/external-links", {
+          method: "POST",
+          body: JSON.stringify({
+            operation: "add",
+            label: check.label,
+            url_template: check.url_template,
+          }),
+        });
+        const templates = normalizeExternalLinkTemplates(
+          saved?.external_link_templates ?? [],
+        );
+        const addedLabel = saved?.template?.label ?? check.label;
+        return {
+          message: `Added ${addedLabel} lookup link.`,
+          delta: {
+            profile: {
+              external_link_templates: templates,
+            },
           },
-        },
-      };
-    } catch (error) {
-      return fail(engineStatus(error), { message: message(error) });
+        };
+      } catch (error) {
+        const errMessage = message(error);
+        return fail(engineStatus(error), {
+          message: errMessage,
+          externalLinkFormError: errMessage,
+          externalLinkLabel: submittedLabel,
+          externalLinkUrl: submittedUrl,
+        });
+      }
     }
+
+    if (operation === "toggle" || operation === "delete") {
+      const templateId = String(
+        data.get("id") ?? data.get("templateId") ?? "",
+      ).trim();
+      if (!templateId) {
+        return fail(400, {
+          message: "External link template ID is required.",
+        });
+      }
+      const payload: Record<string, unknown> = {
+        operation,
+        id: templateId,
+      };
+      if (operation === "toggle") {
+        const rawEnabled = data.get("enabled");
+        if (typeof rawEnabled === "string") {
+          const normalizedEnabled = rawEnabled.trim().toLowerCase();
+          if (normalizedEnabled === "true") {
+            payload.enabled = true;
+          } else if (normalizedEnabled === "false") {
+            payload.enabled = false;
+          }
+        }
+      }
+      try {
+        const saved = await engine<{
+          template?: ExternalLinkTemplate | null;
+          external_link_templates?: ExternalLinkTemplate[];
+        }>("/api/settings/external-links", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        const templates = normalizeExternalLinkTemplates(
+          saved?.external_link_templates ?? [],
+        );
+        const affected = saved?.template;
+        const feedback =
+          operation === "toggle"
+            ? affected
+              ? `${affected.enabled ? "Enabled" : "Disabled"} ${affected.label}.`
+              : "External library links updated."
+            : affected
+              ? `Deleted ${affected.label}.`
+              : templates.length === 0
+                ? "External library links cleared."
+                : "External library links updated.";
+        return {
+          message: feedback,
+          delta: {
+            profile: {
+              external_link_templates: templates,
+            },
+          },
+        };
+      } catch (error) {
+        return fail(engineStatus(error), { message: message(error) });
+      }
+    }
+
+    return fail(400, {
+      message: "Choose a valid external link action (add, toggle, or delete).",
+    });
   },
   testLibrar: async ({ request }) => {
     const data = await request.formData();

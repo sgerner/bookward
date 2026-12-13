@@ -11487,4 +11487,218 @@ describe("page actions", () => {
     expect(filterRes.job_id).toBe("job-score-1");
     expect(requests.some((req) => req.url.includes("/api/sources/preview"))).toBe(false);
   });
+
+  it("configureExternalLinks handles native add fields, server validation, and two requests from the same starting page", async () => {
+    const store = [
+      {
+        id: "worldcat",
+        label: "WorldCat",
+        url_template: "https://search.worldcat.org/search?q={query}",
+        enabled: true,
+      },
+      {
+        id: "open-library",
+        label: "Open Library",
+        url_template: "https://openlibrary.org/search?q={query}",
+        enabled: true,
+      },
+    ];
+    const engineCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/settings/external-links") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as {
+          operation: string;
+          id?: string;
+          label?: string;
+          url_template?: string;
+          enabled?: boolean;
+        };
+        engineCalls.push({ method: "POST", body });
+        if (body.operation === "add") {
+          const added = {
+            id: "libby",
+            label: body.label ?? "",
+            url_template: body.url_template ?? "",
+            enabled: true,
+          };
+          store.push(added);
+          return new Response(
+            JSON.stringify({
+              changed: true,
+              template: added,
+              external_link_templates: [...store],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (body.operation === "toggle") {
+          const idx = store.findIndex((item) => item.id === body.id);
+          const target = idx >= 0 ? store[idx] : null;
+          if (target) {
+            store[idx] = {
+              ...target,
+              enabled: typeof body.enabled === "boolean" ? body.enabled : !target.enabled,
+            };
+          }
+          return new Response(
+            JSON.stringify({
+              changed: Boolean(target),
+              template: idx >= 0 ? store[idx] : null,
+              external_link_templates: [...store],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (body.operation === "delete") {
+          const idx = store.findIndex((item) => item.id === body.id);
+          const removed = idx >= 0 ? store.splice(idx, 1)[0] : null;
+          return new Response(
+            JSON.stringify({
+              changed: Boolean(removed),
+              template: removed,
+              external_link_templates: [...store],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+      }
+      return new Response(JSON.stringify({ detail: "Unexpected request" }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1. Native invalid add submit fails in server action without hitting engine
+    const invalidAdd = new FormData();
+    invalidAdd.set("operation", "add");
+    invalidAdd.set("label", "Bad Catalog");
+    invalidAdd.set("urlTemplate", "http://catalog.example.org/search?q={query}");
+    const invalidRes = (await actions.configureExternalLinks!({
+      request: new Request("http://localhost/?/configureExternalLinks", {
+        method: "POST",
+        body: invalidAdd,
+      }),
+    } as never)) as {
+      status: number;
+      data: {
+        message: string;
+        externalLinkFormError?: string;
+        externalLinkLabel?: string;
+        externalLinkUrl?: string;
+      };
+    };
+    expect(invalidRes.status).toBe(400);
+    expect(invalidRes.data.externalLinkFormError).toContain("https://");
+    expect(invalidRes.data.externalLinkLabel).toBe("Bad Catalog");
+    expect(invalidRes.data.externalLinkUrl).toBe(
+      "http://catalog.example.org/search?q={query}",
+    );
+    expect(engineCalls).toHaveLength(0);
+
+    // 2. Native valid add submit sends operation + label + url_template (no templates JSON)
+    const validAdd = new FormData();
+    validAdd.set("operation", "add");
+    validAdd.set("label", "Libby");
+    validAdd.set("urlTemplate", "https://libbyapp.com/search/query-{query}/page-1");
+    const addRes = (await actions.configureExternalLinks!({
+      request: new Request("http://localhost/?/configureExternalLinks", {
+        method: "POST",
+        body: validAdd,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: { profile?: { external_link_templates?: Array<{ id: string; enabled: boolean }> } };
+    };
+    expect(addRes.message).toBe("Added Libby lookup link.");
+    expect(addRes.delta?.profile?.external_link_templates?.map((t) => t.id)).toEqual([
+      "worldcat",
+      "open-library",
+      "libby",
+    ]);
+
+    // 3. Stale-tab toggle from the starting page only sends operation + id + enabled and keeps Libby
+    const staleToggle = new FormData();
+    staleToggle.set("operation", "toggle");
+    staleToggle.set("id", "worldcat");
+    staleToggle.set("enabled", "false");
+    const toggleRes = (await actions.configureExternalLinks!({
+      request: new Request("http://localhost/?/configureExternalLinks", {
+        method: "POST",
+        body: staleToggle,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: { profile?: { external_link_templates?: Array<{ id: string; enabled: boolean }> } };
+    };
+    expect(toggleRes.message).toBe("Disabled WorldCat.");
+    expect(toggleRes.delta?.profile?.external_link_templates).toEqual([
+      {
+        id: "worldcat",
+        label: "WorldCat",
+        url_template: "https://search.worldcat.org/search?q={query}",
+        enabled: false,
+      },
+      {
+        id: "open-library",
+        label: "Open Library",
+        url_template: "https://openlibrary.org/search?q={query}",
+        enabled: true,
+      },
+      {
+        id: "libby",
+        label: "Libby",
+        url_template: "https://libbyapp.com/search/query-{query}/page-1",
+        enabled: true,
+      },
+    ]);
+
+    // 4. Stale-tab delete from the starting page keeps Libby and WorldCat's disabled state
+    const staleDelete = new FormData();
+    staleDelete.set("operation", "delete");
+    staleDelete.set("id", "open-library");
+    const deleteRes = (await actions.configureExternalLinks!({
+      request: new Request("http://localhost/?/configureExternalLinks", {
+        method: "POST",
+        body: staleDelete,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: { profile?: { external_link_templates?: Array<{ id: string; enabled: boolean }> } };
+    };
+    expect(deleteRes.message).toBe("Deleted Open Library.");
+    expect(
+      deleteRes.delta?.profile?.external_link_templates?.map((t) => [t.id, t.enabled]),
+    ).toEqual([
+      ["worldcat", false],
+      ["libby", true],
+    ]);
+
+    expect(engineCalls).toEqual([
+      {
+        method: "POST",
+        body: {
+          operation: "add",
+          label: "Libby",
+          url_template: "https://libbyapp.com/search/query-{query}/page-1",
+        },
+      },
+      {
+        method: "POST",
+        body: {
+          operation: "toggle",
+          id: "worldcat",
+          enabled: false,
+        },
+      },
+      {
+        method: "POST",
+        body: {
+          operation: "delete",
+          id: "open-library",
+        },
+      },
+    ]);
+  });
 });

@@ -63,6 +63,7 @@ from .database import (
     muted_author_keys,
     muted_authors_list,
     external_link_templates_list,
+    mutate_external_link_templates,
     save_external_link_templates,
     unmute_author,
     upsert_setting,
@@ -16208,6 +16209,33 @@ class ExternalLinkTemplateIn(BaseModel):
 
 class ExternalLinkTemplatesUpdateIn(BaseModel):
     templates: list[ExternalLinkTemplateIn] = Field(default_factory=list)
+
+
+class ExternalLinkTemplateMutationIn(BaseModel):
+    operation: Literal["add", "toggle", "delete"]
+    id: str | None = None
+    label: str | None = None
+    url_template: str | None = None
+    enabled: bool | None = None
+
+
+@app.post("/api/settings/external-links")
+def mutate_external_links(payload: ExternalLinkTemplateMutationIn):
+    try:
+        affected, updated, changed = mutate_external_link_templates(
+            payload.operation,
+            template_id=payload.id,
+            label=payload.label,
+            url_template=payload.url_template,
+            enabled=payload.enabled,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "changed": changed,
+        "template": affected,
+        "external_link_templates": updated,
+    }
 
 
 @app.put("/api/settings/external-links")

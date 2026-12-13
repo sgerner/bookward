@@ -170,3 +170,136 @@ def test_format_recommendation_item_preserves_isbn13_and_isbn10():
     )
     assert blank["isbn13"] is None
     assert blank["isbn10"] is None
+
+
+def test_external_links_post_mutations_from_same_starting_page_preserve_other_rows():
+    """Two stale-tab requests from the same starting state must not clobber each other."""
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        seed = client.put(
+            "/api/settings/external-links",
+            headers=headers,
+            json={"templates": [_valid_template(1), _valid_template(2)]},
+        )
+        assert seed.status_code == 200
+        # Starting page state seen by both Tab A and Tab B: [library-1 (enabled), library-2 (enabled)]
+
+        # Tab A adds a new link
+        add_resp = client.post(
+            "/api/settings/external-links",
+            headers=headers,
+            json={
+                "operation": "add",
+                "label": "WorldCat",
+                "url_template": "https://search.worldcat.org/search?q={query}",
+            },
+        )
+        assert add_resp.status_code == 200
+        assert add_resp.json()["changed"] is True
+        assert add_resp.json()["template"]["id"] == "worldcat"
+
+        # Tab B (still on the starting page) toggles library-1
+        toggle_resp = client.post(
+            "/api/settings/external-links",
+            headers=headers,
+            json={"operation": "toggle", "id": "library-1", "enabled": False},
+        )
+        assert toggle_resp.status_code == 200
+        assert toggle_resp.json()["changed"] is True
+        templates_after_toggle = toggle_resp.json()["external_link_templates"]
+        assert [t["id"] for t in templates_after_toggle] == [
+            "library-1",
+            "library-2",
+            "worldcat",
+        ]
+        assert templates_after_toggle[0]["enabled"] is False
+        assert templates_after_toggle[1]["enabled"] is True
+        assert templates_after_toggle[2]["enabled"] is True
+
+        # Tab C (also from the starting page) deletes library-2 without knowing about worldcat or toggle
+        delete_resp = client.post(
+            "/api/settings/external-links",
+            headers=headers,
+            json={"operation": "delete", "id": "library-2"},
+        )
+        assert delete_resp.status_code == 200
+        assert delete_resp.json()["changed"] is True
+        final_templates = delete_resp.json()["external_link_templates"]
+        assert [(t["id"], t["enabled"]) for t in final_templates] == [
+            ("library-1", False),
+            ("worldcat", True),
+        ]
+
+        # Stale toggle on already-deleted library-2 is a safe no-op that preserves current state
+        stale_toggle = client.post(
+            "/api/settings/external-links",
+            headers=headers,
+            json={"operation": "toggle", "id": "library-2"},
+        )
+        assert stale_toggle.status_code == 200
+        assert stale_toggle.json()["changed"] is False
+        assert stale_toggle.json()["template"] is None
+        assert [
+            (t["id"], t["enabled"])
+            for t in stale_toggle.json()["external_link_templates"]
+        ] == [("library-1", False), ("worldcat", True)]
+
+
+def test_external_links_post_add_validation_dedup_and_max_limit():
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+
+        # Invalid URL rejected with 400
+        bad = client.post(
+            "/api/settings/external-links",
+            headers=headers,
+            json={
+                "operation": "add",
+                "label": "Insecure",
+                "url_template": "http://catalog.example.org/search?q={query}",
+            },
+        )
+        assert bad.status_code == 400
+
+        # Missing template ID on toggle/delete rejected with 400
+        missing_id = client.post(
+            "/api/settings/external-links",
+            headers=headers,
+            json={"operation": "delete", "id": "   "},
+        )
+        assert missing_id.status_code == 400
+
+        # Duplicate labels get unique IDs, up to 8 templates
+        ids: list[str] = []
+        for idx in range(8):
+            res = client.post(
+                "/api/settings/external-links",
+                headers=headers,
+                json={
+                    "operation": "add",
+                    "label": "WorldCat",
+                    "url_template": f"https://search.worldcat.org/search?q={{query}}&n={idx}",
+                },
+            )
+            assert res.status_code == 200
+            ids.append(res.json()["template"]["id"])
+        assert len(set(ids)) == 8
+        assert ids[0] == "worldcat"
+        assert ids[1] == "worldcat-2"
+
+        # 9th add fails with 400 and preserves existing 8
+        ninth = client.post(
+            "/api/settings/external-links",
+            headers=headers,
+            json={
+                "operation": "add",
+                "label": "Ninth",
+                "url_template": "https://ninth.example.org/search?q={query}",
+            },
+        )
+        assert ninth.status_code == 400
+        assert "8" in ninth.json()["detail"]
+
+        reloaded = client.get("/api/settings", headers=headers)
+        assert len(reloaded.json()["external_link_templates"]) == 8
+
