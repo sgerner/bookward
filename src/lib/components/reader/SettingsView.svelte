@@ -2813,6 +2813,7 @@
               <form
                 method="POST"
                 action="?/configureExternalLinks"
+                aria-label={`${link.enabled ? "Disable" : "Enable"} ${link.label}`}
                 use:enhance={setPending(`external-links-toggle-${link.id}`)}
               >
                 <ProfileField
@@ -2846,6 +2847,7 @@
               <form
                 method="POST"
                 action="?/configureExternalLinks"
+                aria-label={`Delete ${link.label}`}
                 use:enhance={setPending(`external-links-delete-${link.id}`)}
               >
                 <ProfileField
@@ -2902,6 +2904,7 @@
     <form
       method="POST"
       action="?/configureExternalLinks"
+      aria-label="Add external library link"
       novalidate
       class="mt-5 border-t border-surface-300-700/40 pt-4"
       use:enhance={submitAddExternalLink}
