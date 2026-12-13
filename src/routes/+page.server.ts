@@ -4049,6 +4049,7 @@ export const actions: Actions = {
         id?: number;
         status?: string;
         duplicate?: boolean;
+        saved_at?: string | null;
       }>(
         `/api/recommendations/${id.data}/import`,
         {
@@ -4060,12 +4061,22 @@ export const actions: Actions = {
         typeof result?.status === "string" && result.status
           ? result.status
           : "imported";
+      const savedAt =
+        typeof result?.saved_at === "string" && result.saved_at.trim()
+          ? result.saved_at.trim()
+          : undefined;
       return {
         message: result.duplicate
           ? "Book is already on the Librarr wishlist for this format."
           : "Book added to the Librarr wishlist.",
         delta: {
-          books: [{ id: id.data, status: effectiveStatus }],
+          books: [
+            {
+              id: id.data,
+              status: effectiveStatus,
+              ...(savedAt !== undefined ? { saved_at: savedAt } : {}),
+            },
+          ],
         },
       };
     } catch (error) {

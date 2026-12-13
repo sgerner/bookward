@@ -10468,6 +10468,56 @@ def _normalize_saved_at_iso(value: Any) -> str | None:
     return parsed.isoformat().replace("+00:00", "Z")
 
 
+def _has_librarr_imports_table(con=None) -> bool:
+    """Return True when ``librarr_imports`` exists on ``con`` (or the active DB)."""
+    sql = "SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='librarr_imports'"
+    try:
+        if con is not None:
+            return con.execute(sql).fetchone() is not None
+        return row(sql) is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _saved_at_projection_sql(
+    candidate_alias: str = "c",
+    *,
+    include_librarr_imports: bool = True,
+) -> str:
+    clauses = [
+        "NULLIF(TRIM((SELECT f.created_at FROM feedback f "
+        f"WHERE f.candidate_id={candidate_alias}.id AND {feedback_active_sql('f')} AND f.action='save' "
+        "ORDER BY f.id DESC LIMIT 1)), '')",
+    ]
+    if include_librarr_imports:
+        librarr_ts = "COALESCE(NULLIF(TRIM(li.updated_at), ''), NULLIF(TRIM(li.created_at), ''))"
+        clauses.append(
+            f"NULLIF(TRIM((SELECT {librarr_ts} FROM librarr_imports li "
+            f"WHERE li.candidate_id={candidate_alias}.id AND li.status='complete' "
+            f"AND {librarr_ts} IS NOT NULL "
+            f"ORDER BY {librarr_ts} ASC, li.id ASC LIMIT 1)), '')"
+        )
+    clauses.append(f"NULLIF(TRIM({candidate_alias}.created_at), '')")
+    return (
+        f"CASE WHEN {candidate_alias}.status IN ('saved','imported') THEN "
+        f"COALESCE({','.join(clauses)}) ELSE NULL END"
+    )
+
+
+def _resolve_candidate_saved_at_in_connection(con, candidate_id: int) -> str | None:
+    projection = _saved_at_projection_sql(
+        "c",
+        include_librarr_imports=_has_librarr_imports_table(con),
+    )
+    resolved = con.execute(
+        f"SELECT {projection} AS saved_at FROM candidates c WHERE c.id=?",
+        (candidate_id,),
+    ).fetchone()
+    if not resolved:
+        return None
+    return _normalize_saved_at_iso(resolved["saved_at"])
+
+
 def _recommendation_rows(
     connection=None,
     *,
@@ -10572,13 +10622,7 @@ def _recommendation_rows(
             params.extend(statuses)
     projection = _candidate_quality_identity_projection(connection)
     saved_at_projection = (
-        "CASE WHEN c.status IN ('saved','imported') THEN "
-        "COALESCE("
-        "NULLIF(TRIM((SELECT f.created_at FROM feedback f "
-        f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} AND f.action='save' "
-        "ORDER BY f.id DESC LIMIT 1)), ''),"
-        "NULLIF(TRIM(c.created_at), '')"
-        ") ELSE NULL END saved_at"
+        f"{_saved_at_projection_sql('c', include_librarr_imports=_has_librarr_imports_table(connection))} saved_at"
     )
     select_fields = (
         f"c.*,s.name source_name,s.url _source_feed_url,COALESCE(s.enabled, 0) source_enabled,"
@@ -12676,12 +12720,17 @@ async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn |
                     duplicate_handoff=True,
                 )
                 reconcile_hidden_candidates(con, candidate_ids=[candidate_id])
-            return {
+            duplicate_response: dict[str, Any] = {
                 "id": candidate_id,
                 "status": current_status,
                 "remote_id": attempt["remote_id"],
                 "duplicate": True,
             }
+            if current_status in {"saved", "imported"}:
+                duplicate_response["saved_at"] = _resolve_candidate_saved_at_in_connection(
+                    con, candidate_id
+                )
+            return duplicate_response
         if claimed_status not in {DORMANT_CHECK_STATUS, "recommended", "saved", "imported"}:
             raise HTTPException(409, "Shortlist this book before importing it")
         if attempt and attempt["status"] == "pending" and attempt["pending_active"]:
@@ -12787,7 +12836,19 @@ async def import_librarr(candidate_id: int, payload: Annotated[LibrarrImportIn |
                 current_status = "imported"
                 _record_librarr_import_in_connection(con, candidate_id, run_id=run_id)
                 reconcile_hidden_candidates(con, candidate_ids=[candidate_id])
-        return {"id": candidate_id, "status": current_status, "remote_id": remote_id}
+            saved_at = (
+                _resolve_candidate_saved_at_in_connection(con, candidate_id)
+                if current_status in {"saved", "imported"}
+                else None
+            )
+        import_response: dict[str, Any] = {
+            "id": candidate_id,
+            "status": current_status,
+            "remote_id": remote_id,
+        }
+        if current_status in {"saved", "imported"}:
+            import_response["saved_at"] = saved_at
+        return import_response
     except (httpx.HTTPError, ValueError) as exc:
         message = safe_error_message(exc, limit=1000)
         with transaction() as con:
@@ -12936,7 +12997,7 @@ async def download_librarr(payload: LibrarrDownloadIn):
                     "candidate_id=excluded.candidate_id,status='complete',remote_id=excluded.remote_id,"
                     "media_type=excluded.media_type,handoff_kind='download',"
                     "result_identity=excluded.result_identity,result_title=excluded.result_title,"
-                    "error=NULL,updated_at=CURRENT_TIMESTAMP",
+                    "error=NULL,updated_at=CASE WHEN librarr_imports.status='complete' THEN librarr_imports.updated_at ELSE CURRENT_TIMESTAMP END",
                     (int(candidate["id"]), key, remote_id, media, result_identity, result_title),
                 )
                 handoff_row = con.execute(
@@ -12959,7 +13020,15 @@ async def download_librarr(payload: LibrarrDownloadIn):
                         con, int(candidate["id"]), run_id=payload.run_id
                     )
                     reconcile_hidden_candidates(con, candidate_ids=[int(candidate["id"])])
-            response["candidate"] = {"id": candidate["id"], "status": status}
+                saved_at = (
+                    _resolve_candidate_saved_at_in_connection(con, int(candidate["id"]))
+                    if status in {"saved", "imported"}
+                    else None
+                )
+            candidate_payload: dict[str, Any] = {"id": candidate["id"], "status": status}
+            if status in {"saved", "imported"}:
+                candidate_payload["saved_at"] = saved_at
+            response["candidate"] = candidate_payload
             if handoff_row:
                 response["handoff"] = dict(handoff_row)
         return response

@@ -590,6 +590,44 @@ describe("paged card reconciliation past item 24", () => {
     expect(applied.detachedBooks.get(99)).toEqual(book(99, "imported"));
   });
 
+  it("patches saved_at on imported transitions via applyBookStatusDeltas without clobbering existing saved_at", () => {
+    type SavedAtBook = TestBook & { saved_at?: string | null };
+    const recommendedBook: SavedAtBook = { ...book(99, "recommended"), saved_at: null };
+    const alreadySavedBook: SavedAtBook = {
+      ...book(100, "saved"),
+      saved_at: "2025-03-01T10:15:00Z",
+    };
+
+    const afterDirectImport = applyBookStatusDeltas<SavedAtBook>(
+      {
+        serverBooks: [recommendedBook],
+        serverShortlistBooks: [alreadySavedBook],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map<number, SavedAtBook>(),
+      },
+      [
+        { id: 99, status: "imported", saved_at: "2026-05-01T12:00:00Z" },
+        { id: 100, status: "imported" },
+      ],
+    );
+
+    expect(afterDirectImport.serverShortlistBooks.find((item) => item.id === 99)).toMatchObject({
+      id: 99,
+      status: "imported",
+      saved_at: "2026-05-01T12:00:00Z",
+    });
+    expect(afterDirectImport.serverShortlistBooks.find((item) => item.id === 100)).toMatchObject({
+      id: 100,
+      status: "imported",
+      saved_at: "2025-03-01T10:15:00Z",
+    });
+  });
+
   it("keeps dormant 'new' Shortlist removals out of Discover, History, and detached slices, then restores on Undo", () => {
     const afterRemove = applyBookStatusDeltas(
       {

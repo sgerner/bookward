@@ -4186,6 +4186,91 @@ describe("page actions", () => {
     });
   });
 
+  it("forwards saved_at from importLibrar into delta.books and omits it when absent or null", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 12,
+            status: "imported",
+            remote_id: "remote-12",
+            saved_at: " 2026-05-01T12:34:56Z ",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 12,
+            status: "imported",
+            remote_id: "remote-12",
+            duplicate: true,
+            saved_at: "2026-05-01T12:34:56Z",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 15,
+            status: "read",
+            remote_id: "remote-15",
+            saved_at: null,
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const firstBody = new FormData();
+    firstBody.set("id", "12");
+    const firstResult = await actions.importLibrar!({
+      request: new Request("http://afterword.test", { method: "POST", body: firstBody }),
+    } as never);
+    expect(firstResult).toEqual({
+      message: "Book added to the Librarr wishlist.",
+      delta: {
+        books: [{ id: 12, status: "imported", saved_at: "2026-05-01T12:34:56Z" }],
+      },
+    });
+
+    const dupBody = new FormData();
+    dupBody.set("id", "12");
+    const dupResult = await actions.importLibrar!({
+      request: new Request("http://afterword.test", { method: "POST", body: dupBody }),
+    } as never);
+    expect(dupResult).toEqual({
+      message: "Book is already on the Librarr wishlist for this format.",
+      delta: {
+        books: [{ id: 12, status: "imported", saved_at: "2026-05-01T12:34:56Z" }],
+      },
+    });
+
+    const readBody = new FormData();
+    readBody.set("id", "15");
+    const readResult = await actions.importLibrar!({
+      request: new Request("http://afterword.test", { method: "POST", body: readBody }),
+    } as never);
+    expect(readResult).toEqual({
+      message: "Book added to the Librarr wishlist.",
+      delta: {
+        books: [{ id: 15, status: "read" }],
+      },
+    });
+  });
+
   it("returns undone_items alongside delta when undoDecision restores shortlist saved/imported statuses", async () => {
     const fetchMock = vi
       .fn()

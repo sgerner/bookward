@@ -4148,7 +4148,7 @@
       filteredDiscoverLoadedKey === activeDiscoverFilterKey;
     const enrichedUpdates = updates.map((update) => {
       if (
-        update.status === "saved" &&
+        (update.status === "saved" || update.status === "imported") &&
         update.saved_at === undefined &&
         bookSavedAtOverrides[update.id] !== undefined
       ) {
@@ -5510,6 +5510,7 @@
     candidate?: {
       id?: unknown;
       status?: unknown;
+      saved_at?: unknown;
     },
     options?: { detached?: boolean },
   ) {
@@ -5521,6 +5522,7 @@
           : {
               id: candidate?.id ?? librarrSearchBook?.id,
               status: candidate?.status,
+              saved_at: candidate?.saved_at,
             },
       },
       { detached },
@@ -5541,6 +5543,9 @@
           {
             id: reconciliation.candidateId,
             status: reconciliation.candidateStatus,
+            ...(reconciliation.candidateSavedAt !== undefined
+              ? { saved_at: reconciliation.candidateSavedAt }
+              : {}),
           },
         ],
         existingBook
