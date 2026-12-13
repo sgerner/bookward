@@ -222,6 +222,7 @@
         external === "saved" ||
         external === "imported" ||
         external === "maybe_later" ||
+        external === "dnf" ||
         external === "rejected"
       ) {
         return external;

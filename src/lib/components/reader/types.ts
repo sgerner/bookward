@@ -261,6 +261,7 @@ export type LibraryStatus =
   | "read"
   | "currently-reading"
   | "did-not-finish"
+  | "dnf"
   | "to-read"
   | "saved"
   | "imported"
