@@ -112,6 +112,7 @@ def _create_production_shape(database):
         excluded_id = _candidate(con, "Already Read", "U. Reader")
         eligible_id = _candidate(con, "A New Book", "N. Writer")
         rated = dict(con.execute("SELECT * FROM reads WHERE id=?", (rated_id,)).fetchone())
+        unrated = dict(con.execute("SELECT * FROM reads WHERE id=?", (unrated_id,)).fetchone())
         eligible = dict(
             con.execute(
                 "SELECT c.*,s.name source_name,s.weight source_weight,"
@@ -125,6 +126,7 @@ def _create_production_shape(database):
             ).fetchone()
         )
         _store_vector(con, "read", rated_id, rated, [0.8, 0.2, 0.1])
+        _store_vector(con, "read", unrated_id, unrated, [0.3, 0.6, 0.1])
         _store_vector(con, "candidate", eligible_id, eligible, [0.7, 0.4, 0.2])
     return int(rated_id), int(unrated_id), int(excluded_id), int(eligible_id)
 
@@ -316,8 +318,8 @@ def test_score_all_reuses_cached_vector_hashes_and_embedding_rows_with_lazy_fall
     )
 
     assert asyncio.run(score_all(embedder=_GeneratingEmbedder())) == 2
-    # 2 rated reads + 2 eligible candidates hashed once in cached_vectors; zero in scoring_evidence.
-    assert len(scoring_hash_calls) == 4
+    # 3 reads (2 rated + 1 unrated) + 2 eligible candidates hashed once in cached_vectors; zero in scoring_evidence.
+    assert len(scoring_hash_calls) == 5
     assert evidence_hash_calls == []
     assert cache_row_queries == []
     # Exactly 1 _canonical_json call across build_scoring_batch_evidence + persist_scoring_batch.
@@ -527,6 +529,7 @@ def test_score_all_filters_only_current_verified_metadata_work_aliases_and_archi
         ).lastrowid
         for key, read_id in read_ids.items():
             read = dict(con.execute("SELECT * FROM reads WHERE id=?", (read_id,)).fetchone())
+            _store_vector(con, "read", read_id, read, [0.2, 0.5, 0.3])
             provider = "google_books" if key == "provider_mismatch" else "openlibrary"
             provider_id = "volume:wrong-provider" if key == "provider_mismatch" else work_ids[key]
             identity_hash = (
