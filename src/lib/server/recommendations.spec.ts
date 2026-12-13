@@ -34,3 +34,28 @@ describe("toPageBook saved_at forwarding", () => {
     expect(toPageBook(makeRecommendation({ saved_at: "   " })).saved_at).toBeNull();
   });
 });
+
+describe("toPageBook ISBN forwarding", () => {
+  it("forwards trimmed isbn13 and isbn10 values", () => {
+    const pageBook = toPageBook(
+      makeRecommendation({
+        isbn13: " 9780441478125 ",
+        isbn10: " 0441478123 ",
+      }),
+    );
+    expect(pageBook.isbn13).toBe("9780441478125");
+    expect(pageBook.isbn10).toBe("0441478123");
+  });
+
+  it("normalizes null or blank ISBNs to null and omits undefined ISBNs", () => {
+    const omitted = toPageBook(makeRecommendation());
+    expect(omitted.isbn13).toBeUndefined();
+    expect(omitted.isbn10).toBeUndefined();
+
+    const blank = toPageBook(
+      makeRecommendation({ isbn13: "   ", isbn10: null }),
+    );
+    expect(blank.isbn13).toBeNull();
+    expect(blank.isbn10).toBeNull();
+  });
+});

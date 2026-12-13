@@ -6,6 +6,12 @@ import {
   type CatalogQuality,
 } from "#lib/catalog-quality.js";
 import {
+  MAX_EXTERNAL_LINK_TEMPLATES,
+  normalizeExternalLinkTemplates,
+  validateExternalLinkTemplate,
+  type ExternalLinkTemplate,
+} from "#lib/external-links.js";
+import {
   SESSION_COOKIE,
   sessionCookieDeleteOptions,
 } from "#lib/server/cookies.js";
@@ -194,6 +200,7 @@ type Overview = {
       revoked_at: string | null;
     }>;
     muted_authors?: MutedAuthor[];
+    external_link_templates?: ExternalLinkTemplate[];
     unreadable_secrets?: string[];
   };
 };
@@ -598,6 +605,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           llm_rerank: toProfileLlmRerank(undefined),
           api_tokens: [],
           muted_authors: [] as MutedAuthor[],
+          external_link_templates: [] as ExternalLinkTemplate[],
           unreadable_secrets: [] as string[],
         },
       };
@@ -876,6 +884,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
               Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
           )
         : [],
+      external_link_templates: normalizeExternalLinkTemplates(
+        overview.settings.external_link_templates,
+      ),
       unreadable_secrets: Array.isArray(overview.settings.unreadable_secrets)
         ? overview.settings.unreadable_secrets
         : [],
@@ -3809,6 +3820,81 @@ export const actions: Actions = {
                   librar_connected: apiKeySet ? 1 : 0,
                 }
               : {}),
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  configureExternalLinks: async ({ request }) => {
+    const data = await request.formData();
+    const rawTemplates = data.get("templates");
+    if (typeof rawTemplates !== "string") {
+      return fail(400, {
+        message: "Submit a valid list of external link templates.",
+      });
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawTemplates);
+    } catch {
+      return fail(400, {
+        message: "Submit a valid JSON list of external link templates.",
+      });
+    }
+    if (!Array.isArray(parsed)) {
+      return fail(400, {
+        message: "External link templates must be a list.",
+      });
+    }
+    if (parsed.length > MAX_EXTERNAL_LINK_TEMPLATES) {
+      return fail(400, {
+        message: `You can save at most ${MAX_EXTERNAL_LINK_TEMPLATES} external link templates.`,
+      });
+    }
+    const validated: ExternalLinkTemplate[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") {
+        return fail(400, {
+          message: "Each external link template must include a label and https:// URL template.",
+        });
+      }
+      const record = item as Record<string, unknown>;
+      const check = validateExternalLinkTemplate(
+        record.label,
+        record.url_template,
+      );
+      if (!check.ok) {
+        return fail(400, { message: check.error });
+      }
+      validated.push({
+        id: typeof record.id === "string" ? record.id.trim() : "",
+        label: check.label,
+        url_template: check.url_template,
+        enabled: record.enabled !== false,
+      });
+    }
+    try {
+      const saved = await engine<{
+        external_link_templates?: ExternalLinkTemplate[];
+      }>("/api/settings/external-links", {
+        method: "PUT",
+        body: JSON.stringify({ templates: validated }),
+      });
+      const templates = normalizeExternalLinkTemplates(
+        saved?.external_link_templates ?? validated,
+      );
+      const actionNote = String(data.get("feedback") ?? "").trim();
+      return {
+        message:
+          actionNote ||
+          (templates.length === 0
+            ? "External library links cleared."
+            : "External library links saved."),
+        delta: {
+          profile: {
+            external_link_templates: templates,
           },
         },
       };

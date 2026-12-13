@@ -62,6 +62,8 @@ from .database import (
     mute_author,
     muted_author_keys,
     muted_authors_list,
+    external_link_templates_list,
+    save_external_link_templates,
     unmute_author,
     upsert_setting,
     upsert_settings,
@@ -4785,6 +4787,8 @@ def _format_recommendation_item(
         formatted.get("title"), series_inputs
     )
     formatted["genres"] = normalize_subjects(raw_genres, limit=8)
+    formatted["isbn13"] = str(formatted.get("isbn13") or "").strip() or None
+    formatted["isbn10"] = str(formatted.get("isbn10") or "").strip() or None
     formatted["note"] = str(formatted.get("note") or "")
     formatted["explanation"] = normalize_explanation_items(
         _parse_json_list(formatted.get("explanation")),
@@ -16110,6 +16114,9 @@ def safe_settings(
         "associations": safe_association_settings(connection, private),
         "llm_rerank": safe_llm_rerank_settings(connection, private),
         "muted_authors": muted_authors_list(connection=connection, private=private),
+        "external_link_templates": external_link_templates_list(
+            connection=connection, private=private
+        ),
         "unreadable_secrets": list(unreadable_secrets),
     }
     if include_api_tokens:
@@ -16190,6 +16197,28 @@ def remove_muted_author(payload: MutedAuthorUnmuteIn):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"removed": removed, "unmuted": removed_entry, "muted_authors": updated}
+
+
+class ExternalLinkTemplateIn(BaseModel):
+    id: str = Field(default="", max_length=64)
+    label: str = Field(min_length=1, max_length=60)
+    url_template: str = Field(min_length=1, max_length=500)
+    enabled: bool = True
+
+
+class ExternalLinkTemplatesUpdateIn(BaseModel):
+    templates: list[ExternalLinkTemplateIn] = Field(default_factory=list)
+
+
+@app.put("/api/settings/external-links")
+def update_external_links(payload: ExternalLinkTemplatesUpdateIn):
+    try:
+        saved = save_external_link_templates(
+            [item.model_dump() for item in payload.templates]
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"external_link_templates": saved}
 
 
 @app.get("/api/settings")

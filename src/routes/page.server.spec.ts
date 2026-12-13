@@ -192,6 +192,8 @@ describe("page actions", () => {
       "explanation",
       "genres",
       "id",
+      "isbn10",
+      "isbn13",
       "metadata_confidence",
       "note",
       "published_kind",
@@ -321,6 +323,8 @@ describe("page actions", () => {
         explanation: ["Matches rated books", "Trusted list"],
         reason: "Matches rated books · Trusted list",
         status: "recommended",
+        isbn13: "9780000000005",
+        isbn10: "0000000005",
         note: "",
       },
     ]);
@@ -347,6 +351,8 @@ describe("page actions", () => {
         explanation: ["A good match"],
         reason: "A good match",
         status: "maybe_later",
+        isbn13: "9780000000009",
+        isbn10: "0000000009",
         note: "",
       },
     ]);
