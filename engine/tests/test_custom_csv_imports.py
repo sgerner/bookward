@@ -23,6 +23,7 @@ from afterword_engine.ingestion import (
     SUPPORTED_IMPORT_FORMATS_ERROR,
     _detect_csv_source,
     import_csv,
+    preview_csv,
 )
 from afterword_engine.main import app
 
@@ -351,6 +352,12 @@ def test_detect_csv_source_preserves_all_9_trackers_and_falls_back_to_custom_csv
     # Generic fallback cases
     assert _detect_csv_source(["Title", "Author", "Rating"]) == "custom_csv"
     assert _detect_csv_source(["Title", "Author", "Rating", "Status", "Date Read", "ISBN"]) == "custom_csv"
+    assert _detect_csv_source(["Title", "Author", "Read Status", "Date Read"]) == "custom_csv"
+    assert _detect_csv_source(["Title", "Author", "State", "ISBN13"]) == "custom_csv"
+    assert _detect_csv_source(["Title", "Author", "Stars", "Date Read"]) == "custom_csv"
+    assert _detect_csv_source(["Title", "Author", "Score", "ISBN13"]) == "custom_csv"
+    assert _detect_csv_source(["Title", "Authors", "Rating", "ISBN"]) == "custom_csv"
+    assert _detect_csv_source(["Title", "Authors", "Read Status", "Date Read", "ISBN13", "Rating"]) == "custom_csv"
     assert _detect_csv_source(["Book", "Creator", "Stars"]) == "custom_csv"
     assert _detect_csv_source(["Book Title", "Writer", "Score", "State"]) == "custom_csv"
     assert _detect_csv_source(["cover", "title", "author", "publisher", "isbn", "timestamp", "activity"]) == "custom_csv"
@@ -360,3 +367,287 @@ def test_detect_csv_source_preserves_all_9_trackers_and_falls_back_to_custom_csv
         _detect_csv_source(["Title", "Publisher", "Rating"])
     with pytest.raises(ValueError, match="Title and Author"):
         _detect_csv_source(["Heading", "Writer", "Rating"])
+
+
+def test_custom_csv_read_status_and_date_read_routes_unread_rows_to_shelves(database):
+    payload = (
+        "Title,Author,Read Status,Date Read\n"
+        "The Dispossessed,Ursula K. Le Guin,to-read,\n"
+        "Piranesi,Susanna Clarke,currently-reading,\n"
+        "Abandoned Draft,Some Writer,did-not-finish,\n"
+    ).encode("utf-8")
+
+    assert _detect_csv_source(["Title", "Author", "Read Status", "Date Read"]) == "custom_csv"
+
+    preview = preview_csv(payload)
+    assert preview["source"] == "custom_csv"
+    assert preview["ready_to_import"] == 0
+    assert preview["shelf_items"] == 3
+    assert preview["shelves"] == {
+        "to-read": 1,
+        "currently-reading": 1,
+        "did-not-finish": 1,
+    }
+
+    result = import_csv(payload, include_shelves=True)
+    assert result == {
+        "imported": 0,
+        "source": "custom_csv",
+        "shelves": {"to-read": 1, "currently-reading": 1, "did-not-finish": 1},
+    }
+    assert rows("SELECT id FROM reads WHERE source='custom_csv'") == []
+    assert rows(
+        "SELECT shelf, title, author, source FROM goodreads_shelf_items "
+        "WHERE source='custom_csv' ORDER BY shelf, title"
+    ) == [
+        {
+            "shelf": "currently-reading",
+            "title": "Piranesi",
+            "author": "Susanna Clarke",
+            "source": "custom_csv",
+        },
+        {
+            "shelf": "did-not-finish",
+            "title": "Abandoned Draft",
+            "author": "Some Writer",
+            "source": "custom_csv",
+        },
+        {
+            "shelf": "to-read",
+            "title": "The Dispossessed",
+            "author": "Ursula K. Le Guin",
+            "source": "custom_csv",
+        },
+    ]
+
+
+def test_custom_csv_state_stars_and_score_with_goodreads_ambiguous_headers(database):
+    state_isbn13_csv = (
+        "Title,Author,State,ISBN13\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,read,9780441478125\n"
+        "The Lathe of Heaven,Ursula K. Le Guin,to-read,9781416556961\n"
+    ).encode("utf-8")
+    assert _detect_csv_source(["Title", "Author", "State", "ISBN13"]) == "custom_csv"
+    state_preview = preview_csv(state_isbn13_csv)
+    assert state_preview["source"] == "custom_csv"
+    assert state_preview["ready_to_import"] == 1
+    assert state_preview["shelves"] == {
+        "to-read": 1,
+        "currently-reading": 0,
+        "did-not-finish": 0,
+    }
+    assert state_preview["items"] == [
+        {
+            "title": "The Left Hand of Darkness",
+            "author": "Ursula K. Le Guin",
+            "rating": None,
+            "read_at": None,
+            "isbn": "9780441478125",
+        }
+    ]
+    state_import = import_csv(state_isbn13_csv, include_shelves=True)
+    assert state_import == {
+        "imported": 1,
+        "source": "custom_csv",
+        "shelves": {"to-read": 1, "currently-reading": 0, "did-not-finish": 0},
+    }
+
+    stars_date_read_csv = (
+        "Title,Author,Stars,Date Read\n"
+        "Exhalation,Ted Chiang,5,2025-02-10\n"
+    ).encode("utf-8")
+    assert _detect_csv_source(["Title", "Author", "Stars", "Date Read"]) == "custom_csv"
+    stars_preview = preview_csv(stars_date_read_csv)
+    assert stars_preview["source"] == "custom_csv"
+    assert stars_preview["ready_to_import"] == 1
+    assert stars_preview["items"] == [
+        {
+            "title": "Exhalation",
+            "author": "Ted Chiang",
+            "rating": 5.0,
+            "read_at": "2025-02-10",
+        }
+    ]
+    stars_import = import_csv(stars_date_read_csv, include_shelves=True)
+    assert stars_import["source"] == "custom_csv"
+    assert stars_import["imported"] == 1
+
+    score_isbn13_csv = (
+        "Title,Author,Score,ISBN13\n"
+        "A Memory Called Empire,Arkady Martine,5,9781250186430\n"
+    ).encode("utf-8")
+    assert _detect_csv_source(["Title", "Author", "Score", "ISBN13"]) == "custom_csv"
+    score_preview = preview_csv(score_isbn13_csv)
+    assert score_preview["source"] == "custom_csv"
+    assert score_preview["ready_to_import"] == 1
+    assert score_preview["items"] == [
+        {
+            "title": "A Memory Called Empire",
+            "author": "Arkady Martine",
+            "rating": 5.0,
+            "read_at": None,
+            "isbn": "9781250186430",
+        }
+    ]
+    score_import = import_csv(score_isbn13_csv, include_shelves=True)
+    assert score_import["source"] == "custom_csv"
+    assert score_import["imported"] == 1
+
+    stored_reads = rows(
+        "SELECT title, rating, read_at, isbn, source FROM reads "
+        "WHERE source='custom_csv' ORDER BY title"
+    )
+    assert stored_reads == [
+        {
+            "title": "A Memory Called Empire",
+            "rating": 5.0,
+            "read_at": None,
+            "isbn": "9781250186430",
+            "source": "custom_csv",
+        },
+        {
+            "title": "Exhalation",
+            "rating": 5.0,
+            "read_at": "2025-02-10",
+            "isbn": None,
+            "source": "custom_csv",
+        },
+        {
+            "title": "The Left Hand of Darkness",
+            "rating": None,
+            "read_at": None,
+            "isbn": "9780441478125",
+            "source": "custom_csv",
+        },
+    ]
+
+
+def test_custom_csv_authors_rating_isbn_preserves_five_star_rating(database):
+    payload = (
+        "Title,Authors,Rating,ISBN\n"
+        "The Fifth Season,N. K. Jemisin,5,9780316229296\n"
+    ).encode("utf-8")
+
+    assert _detect_csv_source(["Title", "Authors", "Rating", "ISBN"]) == "custom_csv"
+
+    preview = preview_csv(payload)
+    assert preview["source"] == "custom_csv"
+    assert preview["ready_to_import"] == 1
+    assert preview["items"] == [
+        {
+            "title": "The Fifth Season",
+            "author": "N. K. Jemisin",
+            "rating": 5.0,
+            "read_at": None,
+            "isbn": "9780316229296",
+        }
+    ]
+
+    result = import_csv(payload, include_shelves=True)
+    assert result["source"] == "custom_csv"
+    assert result["imported"] == 1
+
+    stored = rows(
+        "SELECT title, author, rating, isbn, source FROM reads WHERE source='custom_csv'"
+    )
+    assert stored == [
+        {
+            "title": "The Fifth Season",
+            "author": "N. K. Jemisin",
+            "rating": 5.0,
+            "isbn": "9780316229296",
+            "source": "custom_csv",
+        }
+    ]
+
+
+def test_custom_csv_authors_read_status_date_read_isbn13_rating_avoids_storygraph(database):
+    payload = (
+        "Title,Authors,Read Status,Date Read,ISBN13,Rating\n"
+        "Ancillary Justice,Ann Leckie,read,2025-03-04,9780316246620,4.5\n"
+        "Ancillary Sword,Ann Leckie,to-read,,9780316246651,\n"
+    ).encode("utf-8")
+
+    assert (
+        _detect_csv_source(
+            ["Title", "Authors", "Read Status", "Date Read", "ISBN13", "Rating"]
+        )
+        == "custom_csv"
+    )
+
+    preview = preview_csv(payload)
+    assert preview["source"] == "custom_csv"
+    assert preview["ready_to_import"] == 1
+    assert preview["shelf_items"] == 1
+    assert preview["shelves"] == {
+        "to-read": 1,
+        "currently-reading": 0,
+        "did-not-finish": 0,
+    }
+    assert preview["items"] == [
+        {
+            "title": "Ancillary Justice",
+            "author": "Ann Leckie",
+            "rating": 4.5,
+            "read_at": "2025-03-04",
+            "isbn": "9780316246620",
+        }
+    ]
+
+    result = import_csv(payload, include_shelves=True)
+    assert result == {
+        "imported": 1,
+        "source": "custom_csv",
+        "shelves": {"to-read": 1, "currently-reading": 0, "did-not-finish": 0},
+    }
+
+    stored = rows(
+        "SELECT title, author, rating, read_at, isbn, source FROM reads "
+        "WHERE source='custom_csv'"
+    )
+    assert stored == [
+        {
+            "title": "Ancillary Justice",
+            "author": "Ann Leckie",
+            "rating": 4.5,
+            "read_at": "2025-03-04",
+            "isbn": "9780316246620",
+            "source": "custom_csv",
+        }
+    ]
+
+
+def test_custom_csv_skipped_shelf_diagnostics_include_raw_shelf_value(database):
+    payload = (
+        "Title,Author,State\n"
+        "Jonathan Strange & Mr Norrell,Susanna Clarke,paused\n"
+    ).encode("utf-8")
+
+    assert _detect_csv_source(["Title", "Author", "State"]) == "custom_csv"
+
+    preview = preview_csv(payload)
+    assert preview["source"] == "custom_csv"
+    assert preview["ready_to_import"] == 0
+    assert preview["skipped"] == 1
+    assert preview["skip_reasons"] == [
+        {
+            "row_number": 2,
+            "title": "Jonathan Strange & Mr Norrell",
+            "reason": "Skipped shelf 'paused'",
+            "raw_value": "paused",
+        }
+    ]
+
+    result = import_csv(payload, include_shelves=True, include_diagnostics=True)
+    assert result["source"] == "custom_csv"
+    assert result["imported"] == 0
+    assert result["skipped"] == 1
+    assert result["skip_reasons"] == [
+        {
+            "row_number": 2,
+            "title": "Jonathan Strange & Mr Norrell",
+            "reason": "Skipped shelf 'paused'",
+            "raw_value": "paused",
+        }
+    ]
+
