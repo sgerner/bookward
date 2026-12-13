@@ -220,9 +220,9 @@ def test_decimal_comma_ratings_scale_zero_and_rollback_invalid_or_out_of_range(d
 
     # Out-of-range Calibre decimal commas (> 10) also roll back atomically.
     bad_calibre = (
-        "title;authors;rating;isbn\n"
-        "Valid Calibre;Writer One;8,5;\n"
-        "Overflow Calibre;Writer Two;10,5;\n"
+        "title;authors;rating;tags;isbn\n"
+        "Valid Calibre;Writer One;8,5;read;\n"
+        "Overflow Calibre;Writer Two;10,5;read;\n"
     ).encode("utf-8")
     with pytest.raises(
         ValueError,

@@ -1968,6 +1968,12 @@ SUPPORTED_IMPORT_FORMATS_ERROR = (
 STORYGRAPH_IDENTIFYING_HEADERS = frozenset(
     {"read status", "isbn/uid", "star rating", "last date read", "dates read"}
 )
+STORYGRAPH_DISTINCTIVE_HEADERS = frozenset(
+    {"isbn/uid", "last date read", "dates read", "contributors", "format"}
+)
+STORYGRAPH_NON_NATIVE_CUSTOM_HEADERS = frozenset(
+    {"rating", "date read", "date_read", "isbn13", "isbn", "stars", "score"}
+)
 BOOKWYRM_IDENTIFYING_HEADERS = frozenset(
     {
         "author_text",
@@ -2070,6 +2076,9 @@ GOODREADS_EXCLUSIVE_HEADERS = GOODREADS_STRICT_EXCLUSIVE_HEADERS | frozenset(
     }
 )
 GOODREADS_IDENTIFYING_HEADERS = GOODREADS_EXCLUSIVE_HEADERS | frozenset({"bookshelves"})
+GOODREADS_CUSTOM_ALIAS_CONFLICT_HEADERS = frozenset(
+    {"status", "read status", "bookshelf", "state", "star rating", "stars", "score"}
+)
 HARDCOVER_IDENTIFYING_HEADERS = frozenset(
     {
         "hardcover id",
@@ -2321,6 +2330,10 @@ def _detect_csv_source(fieldnames) -> str:
             "authors" in headers
             and (headers & STORYGRAPH_IDENTIFYING_HEADERS)
             and not (headers & CALIBRE_EXCLUSIVE_HEADERS)
+            and not (
+                (headers & STORYGRAPH_NON_NATIVE_CUSTOM_HEADERS)
+                and not (headers & STORYGRAPH_DISTINCTIVE_HEADERS)
+            )
         ):
             return "storygraph_csv"
         if has_author_col and (headers & OPENLIBRARY_IDENTIFYING_HEADERS):
@@ -2353,20 +2366,15 @@ def _detect_csv_source(fieldnames) -> str:
             return "openreads_csv"
         if "authors" in headers and (
             (headers & CALIBRE_EXCLUSIVE_HEADERS)
-            or (headers & {"pubdate", "identifiers", "formats"})
+            or (headers & {"pubdate", "identifiers", "formats", "tags"})
             or any(header.startswith("#") for header in headers)
-            or (
-                "rating" in headers
-                and "isbn" in headers
-                and headers <= ({"title", "authors", "id"} | CALIBRE_IDENTIFYING_HEADERS)
-            )
         ):
             return "calibre_csv"
         if (
             "author" in headers
             and (headers & GOODREADS_EXCLUSIVE_HEADERS)
             and not (
-                "status" in headers
+                (headers & GOODREADS_CUSTOM_ALIAS_CONFLICT_HEADERS)
                 and not (headers & (GOODREADS_STRICT_EXCLUSIVE_HEADERS | {"bookshelves"}))
             )
         ):
@@ -3660,9 +3668,8 @@ def _parse_csv_import(
                 if not has_shelf_column:
                     shelf = "read"
                 else:
-                    shelf = _classify_exclusive_shelf(
-                        _first_present(row_map, *CUSTOM_CSV_STATUS_HEADERS)
-                    )
+                    raw_shelf_value = _first_present(row_map, *CUSTOM_CSV_STATUS_HEADERS)
+                    shelf = _classify_exclusive_shelf(raw_shelf_value)
                 review_raw = _first_present(row_map, "review", "my review", "my_review")
                 private_notes_raw = _first_present(
                     row_map, "private notes", "private_notes", "notes"
