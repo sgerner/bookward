@@ -146,12 +146,64 @@ describe('muted-authors utilities', () => {
 			'Tamsyn Muir & Guest Editor',
 			'Atkinson, Kate',
 			'Neil Gaiman, Terry Pratchett',
-			'N. K. Jemisin + Guest Coauthor'
+			'N. K. Jemisin + Guest Coauthor',
+			'Martin, George R. R.',
+			'Poe, Edgar Allan',
+			'Le Guin, Ursula Kroeber'
 		]) {
 			expect(extractPrimaryMutedAuthor(author)?.key).toBe(
 				extractAuthorMatchKeys(author)[0]
 			);
 		}
+	});
+
+	it('handles inverted middle-name, multi-initial, particle-surname, non-collision, and mononym translator cases', () => {
+		const invertedCases: Array<[string, string, string]> = [
+			['George R. R. Martin', 'Martin, George R. R.', 'george r r martin'],
+			['Edgar Allan Poe', 'Poe, Edgar Allan', 'edgar allan poe'],
+			['Arthur Conan Doyle', 'Doyle, Arthur Conan', 'arthur conan doyle'],
+			['David Foster Wallace', 'Wallace, David Foster', 'david foster wallace'],
+			['Harriet Beecher Stowe', 'Stowe, Harriet Beecher', 'harriet beecher stowe'],
+			['Ursula Kroeber Le Guin', 'Le Guin, Ursula Kroeber', 'ursula kroeber le guin'],
+			['Ursula Kroeber L. Le Guin', 'Le Guin, Ursula Kroeber L.', 'ursula kroeber l le guin']
+		];
+
+		for (const [direct, inverted, expectedKey] of invertedCases) {
+			expect(extractAuthorMatchKeys(direct)).toEqual([expectedKey]);
+			expect(extractAuthorMatchKeys(inverted)).toEqual([expectedKey]);
+			expect(extractPrimaryMutedAuthor(inverted)).toEqual({
+				key: expectedKey,
+				name: inverted
+			});
+			const mutedKeys = buildMutedAuthorKeySet([{ key: expectedKey, name: inverted }]);
+			expect(isAuthorMuted(direct, mutedKeys)).toBe(true);
+			expect(isAuthorMuted(inverted, mutedKeys)).toBe(true);
+		}
+
+		// Bare surname non-collision: muting "Martin, George R. R." must not mute "Martin, Mary Jane".
+		const martinMutedKeys = buildMutedAuthorKeySet([
+			extractPrimaryMutedAuthor('Martin, George R. R.')!
+		]);
+		expect(isAuthorMuted('George R. R. Martin', martinMutedKeys)).toBe(true);
+		expect(isAuthorMuted('Martin, Mary Jane', martinMutedKeys)).toBe(false);
+		expect(isAuthorMuted('Mary Jane Martin', martinMutedKeys)).toBe(false);
+
+		// Mononym primary author + secondary-role contributor must not invert.
+		expect(extractAuthorMatchKeys('Homer, Emily Wilson (Translator)')).toEqual(['homer']);
+		expect(extractAuthorMatchKeys('Homer, Emily Wilson (Translator)')).not.toContain(
+			'emily wilson homer'
+		);
+		expect(extractPrimaryMutedAuthor('Homer, Emily Wilson (Translator)')).toEqual({
+			key: 'homer',
+			name: 'Homer'
+		});
+		expect(extractAuthorMatchKeys('Plato, Desmond Lee (Translator)')).toEqual(['plato']);
+
+		// Inverted single-token or trailing-initial secondary contributor still inverts when no primary exists.
+		expect(extractAuthorMatchKeys('Wilson, Emily (Translator)')).toEqual(['emily wilson']);
+		expect(extractAuthorMatchKeys('Martin, George R. R. (Editor)')).toEqual([
+			'george r r martin'
+		]);
 	});
 });
 

@@ -950,6 +950,7 @@ def _looks_like_inverted_author_pair(
     key0: str,
     has_role0: bool,
     key1: str,
+    is_secondary1: bool = False,
 ) -> bool:
     if has_role0 or not key0 or not key1:
         return False
@@ -964,7 +965,12 @@ def _looks_like_inverted_author_pair(
     if not surname_ok:
         return False
     words1 = key1.split()
-    return len(words1) == 1 or (len(words1) == 2 and len(words1[-1]) == 1)
+    non_initial_count = len(words1)
+    while non_initial_count > 1 and len(words1[non_initial_count - 1]) == 1:
+        non_initial_count -= 1
+    if is_secondary1:
+        return non_initial_count == 1
+    return non_initial_count <= 2
 
 
 def _iter_classified_contributors(raw_value: object) -> list[tuple[str, str, bool]]:
@@ -1009,7 +1015,9 @@ def _iter_classified_contributors(raw_value: object) -> list[tuple[str, str, boo
             (clean0, _sec0, saw_role0), (clean1, sec1, _saw_role1) = parsed_parts
             key0 = _author_match_key(clean0)
             key1 = _author_match_key(clean1)
-            if _looks_like_inverted_author_pair(key0, saw_role0, key1):
+            if _looks_like_inverted_author_pair(
+                key0, saw_role0, key1, is_secondary1=sec1
+            ):
                 combined_label = f"{clean0}, {clean1}"
                 combined_key = _author_match_key(f"{clean1} {clean0}")
                 if combined_key and combined_key not in _NON_AUTHOR_KEYS:

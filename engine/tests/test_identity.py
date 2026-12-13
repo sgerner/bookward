@@ -4064,3 +4064,60 @@ def test_read_identity_index_matching_rows_parity_order_and_guards():
         unknown_with_isbn_query,
         candidate_keys=book_row_identity_match_keys(unknown_with_isbn_query),
     ) == [row_known_for_unknown_query]
+
+
+def test_inverted_middle_name_and_multi_initial_authors_and_secondary_role_guard():
+    from afterword_engine.identity import (
+        _folded_author_identity_keys_uncached,
+        book_author_display_map,
+        book_author_identity_keys,
+        book_row_slate_author_keys_readonly,
+    )
+
+    cases = [
+        ("George R. R. Martin", "Martin, George R. R.", "george r r martin", "A Game of Thrones"),
+        ("Edgar Allan Poe", "Poe, Edgar Allan", "edgar allan poe", "The Tell-Tale Heart"),
+        ("Arthur Conan Doyle", "Doyle, Arthur Conan", "arthur conan doyle", "The Hound of the Baskervilles"),
+        ("David Foster Wallace", "Wallace, David Foster", "david foster wallace", "Infinite Jest"),
+        ("Harriet Beecher Stowe", "Stowe, Harriet Beecher", "harriet beecher stowe", "Uncle Tom's Cabin"),
+        ("Ursula Kroeber Le Guin", "Le Guin, Ursula Kroeber", "ursula kroeber le guin", "A Wizard of Earthsea"),
+        ("Ursula Kroeber L. Le Guin", "Le Guin, Ursula Kroeber L.", "ursula kroeber l le guin", "The Tombs of Atuan"),
+    ]
+
+    for direct, inverted, expected_key, title in cases:
+        assert book_author_identity_keys(direct) == {expected_key}
+        assert book_author_identity_keys(inverted) == {expected_key}
+        assert _folded_author_identity_keys_uncached(direct) == {expected_key}
+        assert _folded_author_identity_keys_uncached(inverted) == {expected_key}
+        assert book_row_slate_author_keys_readonly({"author": direct}) == {expected_key}
+        assert book_row_slate_author_keys_readonly({"author": inverted}) == {expected_key}
+        assert book_author_display_map(inverted) == {expected_key: inverted}
+
+        # Bidirectional ReadIdentityIndex matching between direct and inverted forms.
+        direct_index = ReadIdentityIndex.from_reads([{"title": title, "author": direct}])
+        assert direct_index.matches({"title": title, "author": inverted}) is True
+        inverted_index = ReadIdentityIndex.from_reads([{"title": title, "author": inverted}])
+        assert inverted_index.matches({"title": title, "author": direct}) is True
+
+    # Unrelated authors sharing a surname must not collide on bare surname keys.
+    assert book_author_identity_keys("Martin, George R. R.").isdisjoint(
+        book_author_identity_keys("Martin, Mary Jane")
+    )
+    assert _folded_author_identity_keys_uncached("Martin, George R. R.").isdisjoint(
+        _folded_author_identity_keys_uncached("Martin, Mary Jane")
+    )
+
+    # Secondary-role guard: mononym + two-word secondary contributor stays split,
+    # while inverted single-token or trailing-initial secondary contributor still inverts.
+    assert book_author_identity_keys("Homer, Emily Wilson (Translator)") == {"homer"}
+    assert _folded_author_identity_keys_uncached("Homer, Emily Wilson (Translator)") == {"homer"}
+    assert book_author_identity_keys("Plato, Desmond Lee (Translator)") == {"plato"}
+    assert book_author_identity_keys("Wilson, Emily (Translator)") == {"emily wilson"}
+    assert book_author_identity_keys("Martin, George R. R. (Editor)") == {"george r r martin"}
+
+    # Comma-separated co-authors with two-word non-particle first segments stay split.
+    assert book_author_identity_keys("Neil Gaiman, Terry Pratchett") == {
+        "neil gaiman",
+        "terry pratchett",
+    }
+
