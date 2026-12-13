@@ -523,14 +523,15 @@ async def run_association_provider(
     except (RestoreEpochError, JobClaimError, ProfileDeletedError):
         raise
     except Exception as exc:
+        sanitized_error = _sanitize_association_error(exc)
         await run_fenced_write_stage(
-            finish_association_run, run_id, status="failed", error=str(exc)
+            finish_association_run, run_id, status="failed", error=sanitized_error
         )
         if persist:
             await run_fenced_write_stage(
                 _record_association_source_health,
                 provider.provider,
-                last_status=f"error:{_sanitize_association_error(exc)}",
+                last_status=f"error:{sanitized_error}",
                 update_last_scanned=False,
             )
         raise
