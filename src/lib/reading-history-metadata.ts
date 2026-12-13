@@ -45,6 +45,31 @@ function splitContributorList(rawValue: string): string[] {
   return contributors;
 }
 
+export function normalizeContributorKey(value: string): string {
+  return normalizeTextKey(value);
+}
+
+export function extractReadContributors(
+  author: string,
+  additionalAuthors?: string | null,
+): string[] {
+  const contributors: string[] = [];
+  const seen = new Set<string>();
+
+  for (const rawField of [author ?? "", additionalAuthors ?? ""]) {
+    const trimmed = rawField.trim();
+    if (!trimmed) continue;
+    for (const candidate of splitContributorList(trimmed)) {
+      const key = normalizeTextKey(candidate);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      contributors.push(candidate);
+    }
+  }
+
+  return contributors;
+}
+
 export function formatReadContributors(
   author: string,
   additionalAuthors?: string | null,

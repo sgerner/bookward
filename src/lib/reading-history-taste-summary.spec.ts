@@ -1,0 +1,256 @@
+import { describe, expect, it } from "vitest";
+import { QUARTER_STAR_RATINGS } from "./reading-history-ratings.js";
+import {
+  classifyRatingBand,
+  computeReadingHistoryTasteSummary,
+  extractCompletionYear,
+  matchesAuthorFilter,
+  matchesRatingFilter,
+  matchesYearFilter,
+  NEGATIVE_RATING_MAX,
+  POSITIVE_RATING_MIN,
+  type TasteSummarySourceItem,
+} from "./reading-history-taste-summary.js";
+
+describe("reading-history-taste-summary", () => {
+  it("buckets all 20 quarter-star ratings into the five star bands aligned with read_profile tiers", () => {
+    const expectedByRating: Record<number, string> = {
+      0.25: "1",
+      0.5: "1",
+      0.75: "1",
+      1: "1",
+      1.25: "1",
+      1.5: "2",
+      1.75: "2",
+      2: "2",
+      2.25: "2",
+      2.5: "2",
+      2.75: "3",
+      3: "3",
+      3.25: "3",
+      3.5: "4",
+      3.75: "4",
+      4: "4",
+      4.25: "4",
+      4.5: "5",
+      4.75: "5",
+      5: "5",
+    };
+
+    for (const rating of QUARTER_STAR_RATINGS) {
+      expect(classifyRatingBand(rating)).toBe(expectedByRating[rating]);
+      if (rating >= POSITIVE_RATING_MIN) {
+        expect(["4", "5"]).toContain(classifyRatingBand(rating));
+      }
+      if (rating <= NEGATIVE_RATING_MAX) {
+        expect(["1", "2"]).toContain(classifyRatingBand(rating));
+      }
+    }
+
+    expect(classifyRatingBand(null)).toBe("unrated");
+    expect(classifyRatingBand(undefined)).toBe("unrated");
+    expect(classifyRatingBand(0)).toBe("unrated");
+    expect(classifyRatingBand(-1)).toBe("unrated");
+    expect(classifyRatingBand(Number.NaN)).toBe("unrated");
+  });
+
+  it("returns zeroed summary metrics for an empty library", () => {
+    const summary = computeReadingHistoryTasteSummary([]);
+    expect(summary.totalBooks).toBe(0);
+    expect(summary.ratedCount).toBe(0);
+    expect(summary.unratedCount).toBe(0);
+    expect(summary.meanRating).toBeNull();
+    expect(summary.positiveCount).toBe(0);
+    expect(summary.positiveShare).toBeNull();
+    expect(summary.topAuthors).toEqual([]);
+    expect(summary.years).toEqual([]);
+    expect(summary.undatedCount).toBe(0);
+    expect(summary.undatedPercentage).toBe(0);
+    expect(summary.ratingBands.map((band) => [band.key, band.count, band.percentage])).toEqual([
+      ["5", 0, 0],
+      ["4", 0, 0],
+      ["3", 0, 0],
+      ["2", 0, 0],
+      ["1", 0, 0],
+      ["unrated", 0, 0],
+    ]);
+  });
+
+  it("computes mean rating, positive share, and rating band percentages accurately", () => {
+    const items: TasteSummarySourceItem[] = [
+      { author: "Author A", rating: 5, read_at: "2026-01-10" },
+      { author: "Author A", rating: 4.5, read_at: "2025-12-01" },
+      { author: "Author B", rating: 3.5, read_at: "2025-06-15" },
+      { author: "Author C", rating: 3, read_at: "2024-03" },
+      { author: "Author D", rating: 2.25, read_at: "2024" },
+      { author: "Author E", rating: 1, read_at: null },
+      { author: "Author F", rating: null, read_at: null },
+    ];
+
+    const summary = computeReadingHistoryTasteSummary(items);
+    expect(summary.totalBooks).toBe(7);
+    expect(summary.ratedCount).toBe(6);
+    expect(summary.unratedCount).toBe(1);
+    expect(summary.meanRating).toBeCloseTo((5 + 4.5 + 3.5 + 3 + 2.25 + 1) / 6, 5);
+    expect(summary.positiveCount).toBe(3);
+    expect(summary.positiveShare).toBeCloseTo(3 / 6, 5);
+
+    const byKey = Object.fromEntries(
+      summary.ratingBands.map((band) => [band.key, band]),
+    );
+    expect(byKey["5"].count).toBe(2);
+    expect(byKey["5"].percentage).toBeCloseTo((2 / 7) * 100, 5);
+    expect(byKey["4"].count).toBe(1);
+    expect(byKey["3"].count).toBe(1);
+    expect(byKey["2"].count).toBe(1);
+    expect(byKey["1"].count).toBe(1);
+    expect(byKey["unrated"].count).toBe(1);
+  });
+
+  it("splits contributors, preserves author suffixes, deduplicates within a book, and returns top 5 authors", () => {
+    const items: TasteSummarySourceItem[] = [
+      {
+        author: "Ursula K. Le Guin",
+        additional_authors: "Ursula K. Le Guin, Brian Attebery",
+        rating: 5,
+        read_at: "2026-02-01",
+      },
+      {
+        author: "ursula k. le guin",
+        rating: 4.5,
+        read_at: "2025-11-01",
+      },
+      {
+        author: "Neil Gaiman & Terry Pratchett",
+        rating: 4.25,
+        read_at: "2025-09-01",
+      },
+      {
+        author: "Terry Pratchett",
+        rating: 4.75,
+        read_at: "2025-08-01",
+      },
+      {
+        author: "Walter M. Miller, Jr.",
+        rating: 4,
+        read_at: "2024-05-01",
+      },
+      {
+        author: "Walter M. Miller, Jr.",
+        rating: null,
+        read_at: "2024-06-01",
+      },
+      {
+        author: "Ted Chiang",
+        rating: 5,
+        read_at: "2025-01-15",
+      },
+      {
+        author: "Becky Chambers",
+        rating: 4,
+        read_at: "2025-02-15",
+      },
+      {
+        author: "Susanna Clarke",
+        rating: 4.5,
+        read_at: "2025-03-15",
+      },
+    ];
+
+    const summary = computeReadingHistoryTasteSummary(items);
+    expect(summary.topAuthors).toHaveLength(5);
+    expect(summary.topAuthors[0]).toMatchObject({
+      name: "Ursula K. Le Guin",
+      bookCount: 2,
+      ratedCount: 2,
+      meanRating: 4.75,
+    });
+    expect(summary.topAuthors[1]).toMatchObject({
+      name: "Terry Pratchett",
+      bookCount: 2,
+      ratedCount: 2,
+      meanRating: 4.5,
+    });
+    expect(summary.topAuthors[2]).toMatchObject({
+      name: "Walter M. Miller, Jr.",
+      bookCount: 2,
+      ratedCount: 1,
+      meanRating: 4,
+    });
+    expect(summary.topAuthors[3]).toMatchObject({
+      name: "Brian Attebery",
+      bookCount: 1,
+      meanRating: 5,
+    });
+    expect(summary.topAuthors[4]).toMatchObject({
+      name: "Ted Chiang",
+      bookCount: 1,
+      meanRating: 5,
+    });
+  });
+
+  it("parses YYYY, YYYY-MM, YYYY-MM-DD, and ISO read_at values, sorts newest first, and tracks undated counts without using created_at", () => {
+    expect(extractCompletionYear("2025")).toBe("2025");
+    expect(extractCompletionYear("2024-07")).toBe("2024");
+    expect(extractCompletionYear("2024/07")).toBe("2024");
+    expect(extractCompletionYear("2026-02-14")).toBe("2026");
+    expect(extractCompletionYear("2023/11/09")).toBe("2023");
+    expect(extractCompletionYear("2022-05-01T14:30:00Z")).toBe("2022");
+    expect(extractCompletionYear(null)).toBeNull();
+    expect(extractCompletionYear("")).toBeNull();
+    expect(extractCompletionYear("2024-02-30")).toBeNull();
+    expect(extractCompletionYear("not-a-date")).toBeNull();
+
+    const items = [
+      { author: "A", rating: 5, read_at: "2024", created_at: "2026-01-01T00:00:00Z" },
+      { author: "B", rating: 4, read_at: "2026-01-12", created_at: "2026-01-12T00:00:00Z" },
+      { author: "C", rating: 4, read_at: "2025-08", created_at: "2026-01-01T00:00:00Z" },
+      { author: "D", rating: 3, read_at: "2025-03-19", created_at: "2026-01-01T00:00:00Z" },
+      { author: "E", rating: null, read_at: null, created_at: "2026-02-01T00:00:00Z" },
+    ];
+
+    const summary = computeReadingHistoryTasteSummary(items);
+    expect(summary.years.map((entry) => [entry.year, entry.count])).toEqual([
+      ["2026", 1],
+      ["2025", 2],
+      ["2024", 1],
+    ]);
+    expect(summary.years[1].percentage).toBe(100);
+    expect(summary.years[0].percentage).toBe(50);
+    expect(summary.undatedCount).toBe(1);
+    expect(summary.undatedPercentage).toBe(50);
+  });
+
+  it("filters items consistently by star band, author key, and completion year", () => {
+    const item: TasteSummarySourceItem = {
+      author: "Neil Gaiman & Terry Pratchett",
+      additional_authors: "Brian Attebery",
+      rating: 4.75,
+      read_at: "2025-06",
+    };
+    const undatedUnrated: TasteSummarySourceItem = {
+      author: "Susanna Clarke",
+      rating: null,
+      read_at: null,
+    };
+
+    expect(matchesRatingFilter(item, "all")).toBe(true);
+    expect(matchesRatingFilter(item, "rated")).toBe(true);
+    expect(matchesRatingFilter(item, "5")).toBe(true);
+    expect(matchesRatingFilter(item, "4")).toBe(false);
+    expect(matchesRatingFilter(item, "unrated")).toBe(false);
+    expect(matchesRatingFilter(undatedUnrated, "unrated")).toBe(true);
+    expect(matchesRatingFilter(undatedUnrated, "rated")).toBe(false);
+
+    expect(matchesAuthorFilter(item, "terry pratchett")).toBe(true);
+    expect(matchesAuthorFilter(item, "brian attebery")).toBe(true);
+    expect(matchesAuthorFilter(item, "ursula k. le guin")).toBe(false);
+    expect(matchesAuthorFilter(item, null)).toBe(true);
+
+    expect(matchesYearFilter(item, "all")).toBe(true);
+    expect(matchesYearFilter(item, "2025")).toBe(true);
+    expect(matchesYearFilter(item, "2024")).toBe(false);
+    expect(matchesYearFilter(item, "undated")).toBe(false);
+    expect(matchesYearFilter(undatedUnrated, "undated")).toBe(true);
+  });
+});
