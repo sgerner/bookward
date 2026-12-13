@@ -1935,7 +1935,7 @@ describe("triage focus handoff and Undo StatusRegion in headless Chromium", () =
       };
     })()`);
 
-    expect(report.passed501Actions).toEqual(["save", "mark-read", "restore"]);
+    expect(report.passed501Actions).toEqual(["save", "mark-read", "dnf", "restore"]);
     expect(report.save501Primary).toBe(true);
     expect(report.restore501Tonal).toBe(true);
     expect(report.restore501Primary).toBe(false);
