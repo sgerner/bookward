@@ -192,9 +192,9 @@ describe("page actions", () => {
       "explanation",
       "genres",
       "id",
+      "is_standalone",
       "isbn10",
       "isbn13",
-      "is_standalone",
       "metadata_confidence",
       "note",
       "page_count",
@@ -11803,5 +11803,214 @@ describe("page actions", () => {
         },
       },
     ]);
+  });
+
+  it("forwards exclude_genre to /api/overview for exclude-only Discover loads and to /api/recommendations for combined source or similar loads", async () => {
+    const requestedPaths: string[] = [];
+    const baseSources = [
+      {
+        id: 1,
+        name: "Bookward demo books",
+        url: "",
+        kind: "builtin",
+        lifecycle: "permanent",
+        enabled: 1,
+        is_default: 1,
+        filters: { include_genres: [], exclude_genres: [] },
+      },
+      {
+        id: 14,
+        name: "Tor.com Sci-Fi",
+        url: "https://example.org/tor.xml",
+        kind: "web",
+        lifecycle: "permanent",
+        enabled: 1,
+        is_default: 0,
+        filters: { include_genres: [], exclude_genres: [] },
+      },
+    ];
+    const baseSettings = {
+      embedding_backend: "local",
+      embedding_model: "hashing-768",
+      embedding_url: "",
+      embedding_api_key_set: false,
+      librarr_url: "",
+      librarr_api_key_set: false,
+      librarr_media_type: "audiobook",
+      digest: {},
+    };
+    const sciFiBook = {
+      id: 701,
+      title: "Orbital Echo",
+      author: "A. Author",
+      cover_url: "",
+      source_url: "https://example.org/orbital-echo",
+      source_id: 14,
+      source_name: "Tor.com Sci-Fi",
+      source_enabled: true,
+      quality_status: "accepted",
+      release_date: "2025-02-01",
+      genres: ["Science Fiction"],
+      score: 91,
+      metadata_confidence: 0.9,
+      description: "Sci-fi pick.",
+      explanation: ["Matches your sci-fi reads"],
+      status: "recommended",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const parsed = new URL(typeof input === "string" ? input : input.toString());
+        const pathWithQuery = `${parsed.pathname}${parsed.search}`;
+        requestedPaths.push(pathWithQuery);
+        if (parsed.pathname === "/api/overview") {
+          const isDiscover = parsed.searchParams.get("view") === "discover";
+          return new Response(
+            JSON.stringify({
+              hydrated: {
+                discover: isDiscover,
+                saved: false,
+                decisions: false,
+                history: false,
+              },
+              recommendation_run_id: isDiscover ? "run-exclude-1" : "",
+              recommendations: isDiscover ? [sciFiBook] : [],
+              recommendations_has_more: isDiscover,
+              recommendation_genres: isDiscover
+                ? ["Fantasy", "Romance", "Science Fiction"]
+                : [],
+              decisions: [],
+              history: [],
+              sources: baseSources,
+              settings: baseSettings,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (parsed.pathname === "/api/recommendations") {
+          const headers: Record<string, string> = {
+            "content-type": "application/json",
+            "x-bookward-has-more": "true",
+            "x-bookward-recommendation-run": "run-combined-1",
+          };
+          if (parsed.searchParams.has("similar_to_read")) {
+            headers["x-bookward-similar-anchor"] = JSON.stringify({
+              entity_type: "read",
+              entity_id: 10,
+              title: "Dune",
+              author: "Frank Herbert",
+              cache_status: "cached",
+            });
+          }
+          return new Response(JSON.stringify([sciFiBook]), {
+            status: 200,
+            headers,
+          });
+        }
+        throw new Error(`Unexpected fetch path: ${pathWithQuery}`);
+      }),
+    );
+
+    // 1. Exclude-only Discover URL completes in one /api/overview round-trip
+    const excludeOnly = (await load({
+      url: new URL("http://afterword.test/?exclude_genre=Romance"),
+      locals: { user: null },
+    } as never)) as {
+      books: unknown[];
+      recommendation_run_id: string;
+      recommendations_has_more: boolean;
+      recommendation_genres: string[];
+      hydrated: { discover: boolean };
+      discover_exclude_slice: {
+        exclude_genres: string[];
+        items: Array<{ id: number; title: string; recommendation_run_id: string }>;
+        has_more: boolean;
+        recommendation_run_id: string;
+      } | null;
+      discover_source_slice: unknown;
+      discover_similar_slice: unknown;
+    };
+
+    expect(requestedPaths).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=discover&exclude_genre=Romance",
+    ]);
+    expect(excludeOnly.books).toEqual([]);
+    expect(excludeOnly.recommendation_run_id).toBe("");
+    expect(excludeOnly.recommendations_has_more).toBe(false);
+    expect(excludeOnly.recommendation_genres).toEqual([
+      "Fantasy",
+      "Romance",
+      "Science Fiction",
+    ]);
+    expect(excludeOnly.hydrated.discover).toBe(true);
+    expect(excludeOnly.discover_source_slice).toBeNull();
+    expect(excludeOnly.discover_similar_slice).toBeNull();
+    expect(excludeOnly.discover_exclude_slice).toMatchObject({
+      exclude_genres: ["Romance"],
+      has_more: true,
+      recommendation_run_id: "run-exclude-1",
+    });
+    expect(excludeOnly.discover_exclude_slice?.items[0]).toMatchObject({
+      id: 701,
+      title: "Orbital Echo",
+      recommendation_run_id: "run-exclude-1",
+    });
+
+    // 2. Combined source + exclude_genre forwards exclude_genre to /api/recommendations
+    requestedPaths.length = 0;
+    const sourcePlusExclude = (await load({
+      url: new URL(
+        "http://afterword.test/?source=14&exclude_genre=Romance&exclude_genre=Fantasy",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      discover_source_slice: {
+        source_id: number;
+        exclude_genres: string[];
+        items: Array<{ id: number }>;
+      } | null;
+      discover_exclude_slice: unknown;
+    };
+
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/recommendations?status=recommended&source_id=14&limit=24&offset=0&exclude_genre=Romance&exclude_genre=Fantasy",
+    ]);
+    expect(sourcePlusExclude.discover_exclude_slice).toBeNull();
+    expect(sourcePlusExclude.discover_source_slice).toMatchObject({
+      source_id: 14,
+      exclude_genres: ["Romance", "Fantasy"],
+    });
+    expect(sourcePlusExclude.discover_source_slice?.items).toHaveLength(1);
+
+    // 3. Combined similar_to_read + source + exclude_genre forwards exclude_genre to /api/recommendations
+    requestedPaths.length = 0;
+    const similarPlusExclude = (await load({
+      url: new URL(
+        "http://afterword.test/?source=14&similar_to_read=10&exclude_genre=Romance",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      discover_similar_slice: {
+        similar_to_read: number | null;
+        source_id: number | null;
+        exclude_genres: string[];
+        items: Array<{ id: number }>;
+      } | null;
+      discover_exclude_slice: unknown;
+    };
+
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/recommendations?status=recommended&limit=24&offset=0&source_id=14&similar_to_read=10&exclude_genre=Romance",
+    ]);
+    expect(similarPlusExclude.discover_exclude_slice).toBeNull();
+    expect(similarPlusExclude.discover_similar_slice).toMatchObject({
+      similar_to_read: 10,
+      source_id: 14,
+      exclude_genres: ["Romance"],
+    });
+    expect(similarPlusExclude.discover_similar_slice?.items).toHaveLength(1);
   });
 });
