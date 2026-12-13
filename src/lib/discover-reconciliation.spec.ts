@@ -6,6 +6,7 @@ import {
   createDiscoverSessionController,
   mergeDiscoverPaginationSlice,
   overlayDigestRunIds,
+  pruneMutedDiscoverSlices,
   reconcileDiscoverWorkspaceReload,
   replaceRecommendedWorkspaceBooks,
   resolveLibrarrDownloadReconciliation,
@@ -14,6 +15,7 @@ import {
   type DiscoverSessionSlices,
   type ReconcilableBook,
 } from "./discover-reconciliation.js";
+import { buildMutedAuthorKeySet } from "./muted-authors.js";
 import {
   applyBookStatusDeltas,
   applyReadHistoryDelta,
@@ -3416,5 +3418,117 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     ]);
     expect(unfilteredHarness.state.discoverSessionInitializedOverride).toBe(true);
     expect(unfilteredHarness.getActiveRunId()).toBe("run-unfiltered-1");
+  });
+
+  it("prunes muted recommended books, lowers unfiltered and filtered Discover offsets, preserves non-recommended cursors, and prevents later applyBookStatusDeltas from re-inflating offsets", () => {
+    const mutedKeys = buildMutedAuthorKeySet([
+      { key: "tamsyn muir", name: "Tamsyn Muir" },
+    ]);
+
+    const workspaceBooks: TestBook[] = [
+      { ...makeBook(1, "recommended", "run-1"), author: "Tamsyn Muir" },
+      { ...makeBook(2, "recommended", "run-1"), author: "Ursula K. Le Guin" },
+      { ...makeBook(3, "saved"), author: "Tamsyn Muir" },
+    ];
+    // Duplicate book id 1 across workspaceBooks & additionalDiscoverBooks should only subtract once.
+    const additionalDiscoverBooks: TestBook[] = [
+      { ...makeBook(1, "recommended", "run-1"), author: "Tamsyn Muir" },
+      {
+        ...makeBook(4, "recommended", "run-1"),
+        author: "Tamsyn Muir & Guest Editor",
+      },
+      { ...makeBook(5, "recommended", "run-1"), author: "Becky Chambers" },
+    ];
+    const filteredDiscoverBooks: TestBook[] = [
+      { ...makeBook(1, "recommended", "run-1"), author: "Tamsyn Muir" },
+      { ...makeBook(2, "recommended", "run-1"), author: "Ursula K. Le Guin" },
+      {
+        ...makeBook(4, "recommended", "run-1"),
+        author: "Tamsyn Muir & Guest Editor",
+      },
+    ];
+    const workspaceDigestBooks: TestBook[] = [
+      { ...makeBook(1, "recommended", "run-1"), author: "Tamsyn Muir" },
+      { ...makeBook(2, "recommended", "run-1"), author: "Ursula K. Le Guin" },
+      { ...makeBook(6, "saved"), author: "Tamsyn Muir" },
+    ];
+
+    // 4 distinct recommended unfiltered books + 2 non-recommended cursor items = 6
+    // 3 distinct recommended filtered books + 1 non-recommended cursor item = 4
+    const pruned = pruneMutedDiscoverSlices({
+      workspaceBooks,
+      additionalDiscoverBooks,
+      filteredDiscoverBooks,
+      workspaceDigestBooks,
+      unfilteredDiscoverOffset: 6,
+      filteredDiscoverOffset: 4,
+      mutedAuthorKeys: mutedKeys,
+    });
+
+    expect(pruned.prunedUnfilteredCount).toBe(2);
+    expect(pruned.prunedFilteredCount).toBe(2);
+    expect(pruned.prunedDigestCount).toBe(1);
+    expect(pruned.unfilteredDiscoverOffset).toBe(4);
+    expect(pruned.filteredDiscoverOffset).toBe(2);
+    expect(pruned.workspaceBooks.map((b) => b.id)).toEqual([2, 3]);
+    expect(pruned.additionalDiscoverBooks.map((b) => b.id)).toEqual([5]);
+    expect(pruned.filteredDiscoverBooks.map((b) => b.id)).toEqual([2]);
+    expect(pruned.workspaceDigestBooks?.map((b) => b.id)).toEqual([2, 6]);
+
+    // Later book-status triage on book 2 must NOT re-inflate offsets with pruned muted books (1 & 4).
+    const applied = applyBookStatusDeltas(
+      {
+        serverBooks: pruned.workspaceBooks,
+        serverDecisions: [],
+        digestReviewBooks: pruned.workspaceDigestBooks ?? [],
+        additionalDiscoverBooks: pruned.additionalDiscoverBooks,
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: pruned.filteredDiscoverBooks,
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [{ id: 2, status: "saved" }],
+      {
+        activeFilteredKey: "genre:Sci-Fi",
+        hasLoadedActiveFilter: true,
+        activeFilterMatcher: () => true,
+      },
+    );
+
+    // Remaining unfiltered recommended: only book 5 (count=1).
+    // Preserving the 2 non-recommended cursor items gives 1 + 2 = 3 (not 5!).
+    const unfilteredNonRecommendedCursor = Math.max(
+      0,
+      pruned.unfilteredDiscoverOffset - 2,
+    );
+    const filteredNonRecommendedCursor = Math.max(
+      0,
+      pruned.filteredDiscoverOffset - 1,
+    );
+    expect(applied.unfilteredDiscoverOffset).toBe(1);
+    expect(
+      applied.unfilteredDiscoverOffset + unfilteredNonRecommendedCursor,
+    ).toBe(3);
+    expect(applied.filteredDiscoverOffset).toBe(0);
+    expect(applied.filteredDiscoverOffset + filteredNonRecommendedCursor).toBe(
+      1,
+    );
+
+    // Clamps offsets at zero when pruned count exceeds prior offset.
+    const clamped = pruneMutedDiscoverSlices({
+      workspaceBooks: [
+        { ...makeBook(10, "recommended", "run-1"), author: "Tamsyn Muir" },
+        { ...makeBook(11, "recommended", "run-1"), author: "Tamsyn Muir" },
+      ],
+      additionalDiscoverBooks: [],
+      filteredDiscoverBooks: [
+        { ...makeBook(10, "recommended", "run-1"), author: "Tamsyn Muir" },
+      ],
+      unfilteredDiscoverOffset: 1,
+      filteredDiscoverOffset: 0,
+      mutedAuthorKeys: mutedKeys,
+    });
+    expect(clamped.unfilteredDiscoverOffset).toBe(0);
+    expect(clamped.filteredDiscoverOffset).toBe(0);
   });
 });

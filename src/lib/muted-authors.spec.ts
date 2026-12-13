@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
 	buildMutedAuthorKeySet,
+	extractPrimaryMutedAuthor,
 	isAuthorMuted,
 	normalizeMutedAuthorKey
 } from './muted-authors.js';
@@ -12,6 +13,56 @@ describe('muted-authors utilities', () => {
 		expect(normalizeMutedAuthorKey('N. K. Jemisin')).toBe('nk jemisin');
 		expect(normalizeMutedAuthorKey('Tamsyn Muir (Author)')).toBe('tamsyn muir');
 		expect(normalizeMutedAuthorKey('Walter M. Miller Jr.')).toBe('walter m miller');
+	});
+
+	it('extracts primary contributor key and display name matching backend normalization', () => {
+		expect(extractPrimaryMutedAuthor('Tamsyn Muir')).toEqual({
+			key: 'tamsyn muir',
+			name: 'Tamsyn Muir'
+		});
+		expect(extractPrimaryMutedAuthor('José Saramago')).toEqual({
+			key: 'jose saramago',
+			name: 'José Saramago'
+		});
+		expect(extractPrimaryMutedAuthor('N. K. Jemisin')).toEqual({
+			key: 'nk jemisin',
+			name: 'N. K. Jemisin'
+		});
+		expect(extractPrimaryMutedAuthor('Tamsyn Muir (Author)')).toEqual({
+			key: 'tamsyn muir',
+			name: 'Tamsyn Muir'
+		});
+		expect(extractPrimaryMutedAuthor('Walter M. Miller Jr.')).toEqual({
+			key: 'walter m miller',
+			name: 'Walter M. Miller Jr.'
+		});
+		expect(extractPrimaryMutedAuthor('Tamsyn Muir et al.')).toEqual({
+			key: 'tamsyn muir',
+			name: 'Tamsyn Muir'
+		});
+		expect(extractPrimaryMutedAuthor('Tamsyn Muir & Guest Editor')).toEqual({
+			key: 'tamsyn muir',
+			name: 'Tamsyn Muir'
+		});
+		expect(extractPrimaryMutedAuthor('Neil Gaiman and Terry Pratchett')).toEqual({
+			key: 'neil gaiman',
+			name: 'Neil Gaiman'
+		});
+		expect(extractPrimaryMutedAuthor('Amal El-Mohtar / Max Gladstone')).toEqual({
+			key: 'amal el mohtar',
+			name: 'Amal El-Mohtar'
+		});
+		expect(extractPrimaryMutedAuthor('José Saramago; Margaret Jull Costa')).toEqual({
+			key: 'jose saramago',
+			name: 'José Saramago'
+		});
+		expect(extractPrimaryMutedAuthor('N. K. Jemisin + Guest Coauthor')).toEqual({
+			key: 'nk jemisin',
+			name: 'N. K. Jemisin'
+		});
+		expect(extractPrimaryMutedAuthor('   ')).toBeNull();
+		expect(extractPrimaryMutedAuthor(null)).toBeNull();
+		expect(extractPrimaryMutedAuthor(undefined)).toBeNull();
 	});
 
 	it('matches single and co-authored strings against muted keys', () => {

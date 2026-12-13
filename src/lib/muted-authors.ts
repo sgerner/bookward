@@ -5,6 +5,7 @@ export type MutedAuthor = {
 
 const AUTHOR_SUFFIXES = new Set(['jr', 'sr', 'ii', 'iii', 'iv', 'v', 'phd', 'md']);
 const ROLE_TAG_RE = /\s*(?:\([^)]*\)|\[[^\]]*\])\s*/g;
+const ET_AL_SUFFIX_RE = /\s*,?\s*\bet\s+al\.?$/i;
 const CONTRIBUTOR_SPLIT_RE = /\s*(?:;|\/|\band\b|&|\+)\s*/i;
 
 function foldLatinText(value: string): string {
@@ -13,6 +14,14 @@ function foldLatinText(value: string): string {
 		.replace(/[\u0300-\u036f]/g, '')
 		.toLowerCase()
 		.replace(/[^a-z0-9\s]/g, ' ')
+		.replace(/\s+/g, ' ')
+		.trim();
+}
+
+function cleanAuthorDisplayName(value: string): string {
+	return value
+		.replace(ROLE_TAG_RE, ' ')
+		.replace(ET_AL_SUFFIX_RE, '')
 		.replace(/\s+/g, ' ')
 		.trim();
 }
@@ -35,6 +44,26 @@ export function normalizeMutedAuthorKey(value: string): string {
 		tokens.pop();
 	}
 	return tokens.join(' ');
+}
+
+export function extractPrimaryMutedAuthor(
+	author: string | null | undefined
+): MutedAuthor | null {
+	const raw = String(author ?? '').trim();
+	if (!raw) return null;
+	for (const segment of raw.split(CONTRIBUTOR_SPLIT_RE)) {
+		const trimmed = segment.trim();
+		if (!trimmed) continue;
+		const displayName = cleanAuthorDisplayName(trimmed) || trimmed;
+		const key = normalizeMutedAuthorKey(displayName);
+		if (key) {
+			return { key, name: displayName };
+		}
+	}
+	const fallbackDisplayName = cleanAuthorDisplayName(raw) || raw;
+	const fallbackKey = normalizeMutedAuthorKey(fallbackDisplayName);
+	if (!fallbackKey) return null;
+	return { key: fallbackKey, name: fallbackDisplayName };
 }
 
 export function extractAuthorMatchKeys(author: string | null | undefined): string[] {

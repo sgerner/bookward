@@ -1,4 +1,5 @@
 import { clientFetchErrorMessage } from "./client-errors.js";
+import { isAuthorMuted } from "./muted-authors.js";
 import {
   appendPagedBooks,
   applyBookStatusDeltas,
@@ -14,6 +15,7 @@ import {
 export type ReconcilableBook = {
   id: number;
   status: string;
+  author?: string;
   score?: number;
   recommendation_run_id?: string;
 };
@@ -56,6 +58,123 @@ function preserveNonRecommendedCursor(
   return (
     nextRecommendedCount + Math.max(0, priorOffset - priorRecommendedCount)
   );
+}
+
+export type PruneMutedDiscoverSlicesParams<
+  T extends ReconcilableBook & { author?: string | null },
+> = {
+  workspaceBooks: readonly T[];
+  additionalDiscoverBooks: readonly T[];
+  filteredDiscoverBooks: readonly T[];
+  workspaceDigestBooks?: readonly T[];
+  unfilteredDiscoverOffset: number;
+  filteredDiscoverOffset: number;
+  mutedAuthorKeys: ReadonlySet<string>;
+};
+
+export type PruneMutedDiscoverSlicesResult<T> = {
+  workspaceBooks: T[];
+  additionalDiscoverBooks: T[];
+  filteredDiscoverBooks: T[];
+  workspaceDigestBooks?: T[];
+  unfilteredDiscoverOffset: number;
+  filteredDiscoverOffset: number;
+  prunedUnfilteredCount: number;
+  prunedFilteredCount: number;
+  prunedDigestCount: number;
+};
+
+export function pruneMutedDiscoverSlices<
+  T extends ReconcilableBook & { author?: string | null },
+>(
+  params: PruneMutedDiscoverSlicesParams<T>,
+): PruneMutedDiscoverSlicesResult<T> {
+  const {
+    workspaceBooks,
+    additionalDiscoverBooks,
+    filteredDiscoverBooks,
+    workspaceDigestBooks,
+    unfilteredDiscoverOffset,
+    filteredDiscoverOffset,
+    mutedAuthorKeys,
+  } = params;
+
+  if (mutedAuthorKeys.size === 0) {
+    return {
+      workspaceBooks: [...workspaceBooks],
+      additionalDiscoverBooks: [...additionalDiscoverBooks],
+      filteredDiscoverBooks: [...filteredDiscoverBooks],
+      ...(workspaceDigestBooks !== undefined
+        ? { workspaceDigestBooks: [...workspaceDigestBooks] }
+        : {}),
+      unfilteredDiscoverOffset: Math.max(0, unfilteredDiscoverOffset),
+      filteredDiscoverOffset: Math.max(0, filteredDiscoverOffset),
+      prunedUnfilteredCount: 0,
+      prunedFilteredCount: 0,
+      prunedDigestCount: 0,
+    };
+  }
+
+  const keepBook = (book: T) =>
+    book.status !== "recommended" ||
+    !isAuthorMuted(book.author, mutedAuthorKeys);
+
+  const beforeUnfilteredRecommended = countDistinctRecommended(
+    workspaceBooks,
+    additionalDiscoverBooks,
+  );
+  const beforeFilteredRecommended = countDistinctRecommended(
+    filteredDiscoverBooks,
+  );
+
+  const nextWorkspaceBooks = workspaceBooks.filter(keepBook);
+  const nextAdditionalDiscoverBooks = additionalDiscoverBooks.filter(keepBook);
+  const nextFilteredDiscoverBooks = filteredDiscoverBooks.filter(keepBook);
+  const nextWorkspaceDigestBooks =
+    workspaceDigestBooks !== undefined
+      ? workspaceDigestBooks.filter(keepBook)
+      : undefined;
+
+  const afterUnfilteredRecommended = countDistinctRecommended(
+    nextWorkspaceBooks,
+    nextAdditionalDiscoverBooks,
+  );
+  const afterFilteredRecommended = countDistinctRecommended(
+    nextFilteredDiscoverBooks,
+  );
+
+  const prunedUnfilteredCount = Math.max(
+    0,
+    beforeUnfilteredRecommended - afterUnfilteredRecommended,
+  );
+  const prunedFilteredCount = Math.max(
+    0,
+    beforeFilteredRecommended - afterFilteredRecommended,
+  );
+  const prunedDigestCount =
+    workspaceDigestBooks !== undefined && nextWorkspaceDigestBooks !== undefined
+      ? workspaceDigestBooks.length - nextWorkspaceDigestBooks.length
+      : 0;
+
+  return {
+    workspaceBooks: nextWorkspaceBooks,
+    additionalDiscoverBooks: nextAdditionalDiscoverBooks,
+    filteredDiscoverBooks: nextFilteredDiscoverBooks,
+    ...(nextWorkspaceDigestBooks !== undefined
+      ? { workspaceDigestBooks: nextWorkspaceDigestBooks }
+      : {}),
+    unfilteredDiscoverOffset: Math.max(
+      0,
+      unfilteredDiscoverOffset - prunedUnfilteredCount,
+    ),
+    filteredDiscoverOffset: Math.max(
+      0,
+      filteredDiscoverOffset - prunedFilteredCount,
+    ),
+    prunedUnfilteredCount,
+    prunedFilteredCount,
+    prunedDigestCount,
+  };
 }
 
 function isAbortError(error: unknown): boolean {
