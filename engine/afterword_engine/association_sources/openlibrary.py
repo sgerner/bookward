@@ -27,9 +27,11 @@ from ..identity import ReadIdentityIndex, book_identity
 from ..isbn import isbn_parts, normalize_isbn_identifier
 from ..jobs import run_fenced_write_stage
 from .common import (
+    AssociationRunCircuitBreaker,
     DEFAULT_USER_AGENT,
     clean as _clean,
     fetch_pinned_association_json,
+    is_fatal_provider_error,
     title_key as _title_key,
 )
 
@@ -234,6 +236,8 @@ class OpenLibraryListProvider:
         max_list_size: int = 500,
         max_items_per_list: int = 50,
         max_resolutions: int = 75,
+        max_consecutive_failures: int = 3,
+        max_run_seconds: float | None = 120.0,
     ):
         self.client = client or OpenLibraryClient()
         self.max_seeds = max(1, int(max_seeds))
@@ -242,6 +246,10 @@ class OpenLibraryListProvider:
         self.max_list_size = max(1, int(max_list_size))
         self.max_items_per_list = max(1, int(max_items_per_list))
         self.max_resolutions = max(0, int(max_resolutions))
+        self.max_consecutive_failures = max(1, int(max_consecutive_failures))
+        self.max_run_seconds = (
+            max(0.0, float(max_run_seconds)) if max_run_seconds is not None else None
+        )
         self._resolutions = 0
 
     async def _resolve_work(self, read: Mapping[str, Any]) -> tuple[str, dict[str, Any]] | None:
@@ -338,10 +346,17 @@ class OpenLibraryListProvider:
         read_identity_index = ReadIdentityIndex.from_reads(reads)
         output: list[Association] = []
         seen: set[tuple[int, str]] = set()
+        breaker = AssociationRunCircuitBreaker(
+            max_consecutive_failures=self.max_consecutive_failures,
+            max_run_seconds=self.max_run_seconds,
+        )
         for seed in seeds:
+            if breaker.should_stop():
+                break
             try:
                 resolved = await self._resolve_work(seed)
                 if resolved is None:
+                    breaker.record_success()
                     continue
                 work_key, _doc = resolved
                 list_payload = await self.client.get_json(f"{_api_path(work_key)}/lists.json", {})
@@ -362,12 +377,18 @@ class OpenLibraryListProvider:
                     if len(selected_lists) >= self.max_lists_per_seed:
                         break
                 for list_entry, list_url in selected_lists:
+                    if breaker.should_stop():
+                        break
                     try:
                         entries = await self._list_entries(list_url)
-                    except (httpx.HTTPError, ValueError, json.JSONDecodeError):
+                    except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
+                        if is_fatal_provider_error(exc):
+                            raise
                         continue
                     list_name = _clean(list_entry.get("name"), 300)
                     for position, entry in enumerate(entries[: self.max_items_per_list], start=1):
+                        if breaker.should_stop():
+                            break
                         resolved_entry = await self._resolve_entry(entry)
                         if resolved_entry is None:
                             continue
@@ -407,8 +428,13 @@ class OpenLibraryListProvider:
                                 },
                             )
                         )
-            except (httpx.HTTPError, ValueError, json.JSONDecodeError):
+            except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
                 # A provider failure for one seed must not discard evidence
-                # already collected for other seeds.
+                # already collected for other seeds, while sustained outages
+                # trip the per-run circuit breaker.
+                if breaker.record_failure(exc):
+                    break
                 continue
+            breaker.record_success()
+        breaker.raise_if_total_failure()
         return output

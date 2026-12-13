@@ -434,6 +434,53 @@ def test_google_books_preview_error_redacts_api_key(database, monkeypatch) -> No
     assert "[redacted]" in response.json()["detail"]
 
 
+@pytest.mark.parametrize(
+    ("status_code", "expected_calls"),
+    [
+        (403, 1),
+        (503, 3),
+    ],
+)
+@respx.mock
+def test_google_books_preview_propagates_client_http_errors_and_redacts_key(
+    database, monkeypatch, status_code: int, expected_calls: int
+) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (PINNED_IP, 443))
+        ],
+    )
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO settings(key,value,secret) VALUES('association_google_books_api_key',?,1) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, secret=1",
+            (seal("super-secret-google-key"),),
+        )
+        for index in range(1, 6):
+            con.execute(
+                "INSERT INTO reads(title,author,rating,source) VALUES(?,?,5,'manual')",
+                (f"Seed Title {index}", f"Seed Author {index}"),
+            )
+
+    route = respx.get(f"https://{PINNED_IP}/books/v1/volumes").mock(
+        return_value=httpx.Response(
+            status_code,
+            headers={"content-type": "application/json"},
+            json={"error": {"message": "upstream failure"}},
+        )
+    )
+
+    with TestClient(main.app, headers=authenticated_headers()) as client:
+        response = client.post("/api/associations/google_books/preview")
+
+    assert response.status_code == 502
+    assert route.call_count == expected_calls
+    assert "super-secret-google-key" not in response.text
+    assert "[redacted]" in response.json()["detail"]
+
+
 def test_gzip_compressed_bomb_counts_decompressed_bytes_async_and_sync() -> None:
     # Single raw compressed chunk expanding to 20 MB (~20 KB on wire) must abort
     # incrementally around max_bytes without allocating the full 20 MB payload.

@@ -966,3 +966,363 @@ def test_reconciled_interrupted_association_run_qualifies_for_retention_pruning(
         )
     assert stats["pruned_association_runs"] == 1
     assert row("SELECT id FROM association_runs WHERE id='run-prune-me'") is None
+
+
+def test_circuit_breaker_tracks_fatal_errors_thresholds_resets_and_deadlines():
+    from afterword_engine.association_sources.common import (
+        AssociationRunCircuitBreaker,
+        is_fatal_provider_error,
+    )
+
+    req = httpx.Request("GET", "https://example.test/api")
+
+    for status in (401, 403, 429):
+        fatal_exc = httpx.HTTPStatusError(
+            f"HTTP {status}", request=req, response=httpx.Response(status, request=req)
+        )
+        assert is_fatal_provider_error(fatal_exc) is True
+        breaker = AssociationRunCircuitBreaker(max_consecutive_failures=3)
+        assert breaker.record_failure(fatal_exc) is True
+        assert breaker.should_stop() is True
+        assert breaker.attempted_seeds == 1
+        assert breaker.total_failures == 1
+        assert breaker.succeeded_seeds == 0
+        with pytest.raises(httpx.HTTPStatusError):
+            breaker.raise_if_total_failure()
+
+    transient = httpx.ConnectTimeout("timed out", request=req)
+    assert is_fatal_provider_error(transient) is False
+    breaker = AssociationRunCircuitBreaker(max_consecutive_failures=3)
+    assert breaker.record_failure(transient) is False
+    assert breaker.record_failure(transient) is False
+    breaker.record_success()
+    assert breaker.consecutive_failures == 0
+    assert breaker.succeeded_seeds == 1
+    assert breaker.record_failure(transient) is False
+    # Partial success must not raise.
+    breaker.raise_if_total_failure()
+
+    now = [100.0]
+    timed_breaker = AssociationRunCircuitBreaker(
+        max_consecutive_failures=5, max_run_seconds=120.0, clock=lambda: now[0]
+    )
+    assert timed_breaker.should_stop() is False
+    now[0] = 220.0
+    assert timed_breaker.should_stop() is True
+    assert timed_breaker.tripped is True
+
+
+@respx.mock
+def test_openlibrary_total_timeout_trips_circuit_breaker_and_records_failed_run(
+    database, monkeypatch
+):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    search = respx.get("https://93.184.216.34/search.json").mock(
+        side_effect=httpx.ConnectTimeout("connect timed out")
+    )
+    provider = OpenLibraryListProvider(
+        client=OpenLibraryClient(rate_limiter=RateLimiter(0)),
+        max_seeds=10,
+    )
+    reads = [
+        {"id": i, "title": f"Book {i}", "author": f"Author {i}", "rating": 5}
+        for i in range(1, 11)
+    ]
+
+    with pytest.raises(httpx.ConnectTimeout):
+        asyncio.run(run_association_provider(provider, reads, persist=True))
+
+    assert search.call_count == 3
+    failed_run = row(
+        "SELECT status,error FROM association_runs WHERE provider='openlibrary_lists'"
+    )
+    assert failed_run is not None
+    assert failed_run["status"] == "failed"
+    assert failed_run["error"]
+    source = row(
+        "SELECT last_status FROM sources WHERE url='association://openlibrary_lists'"
+    )
+    assert source is not None
+    assert source["last_status"].startswith("error:")
+
+
+def test_openlibrary_wall_clock_budget_aborts_remaining_seeds(monkeypatch):
+    from afterword_engine.association_sources import common as common_module
+
+    now = [10.0]
+    monkeypatch.setattr(common_module.time, "monotonic", lambda: now[0])
+
+    calls = 0
+
+    class SlowClient:
+        async def get_json(self, path, params=None):
+            nonlocal calls
+            calls += 1
+            now[0] += 70.0
+            raise httpx.ConnectTimeout("slow timeout")
+
+    provider = OpenLibraryListProvider(
+        client=SlowClient(), max_seeds=10, max_consecutive_failures=10, max_run_seconds=120.0
+    )
+    reads = [
+        {"id": i, "title": f"Book {i}", "author": f"Author {i}", "rating": 5}
+        for i in range(1, 11)
+    ]
+
+    with pytest.raises(httpx.ConnectTimeout):
+        asyncio.run(provider.collect(reads))
+
+    # First call advances clock to 80 (< 130); second call advances clock to 150 (>= 130) and trips.
+    assert calls == 2
+
+
+def test_openlibrary_partial_failure_preserves_evidence_and_resets_counter():
+    calls = 0
+
+    class MixedClient:
+        async def get_json(self, path, params=None):
+            nonlocal calls
+            if path == "/search.json":
+                calls += 1
+                title = (params or {}).get("title")
+                if title in {"Seed 1", "Seed 2", "Seed 4"}:
+                    raise httpx.ConnectTimeout("transient timeout")
+                if title == "Seed 3":
+                    return {
+                        "docs": [
+                            {
+                                "key": "OL3W",
+                                "title": "Seed 3",
+                                "author_name": ["Author 3"],
+                            }
+                        ]
+                    }
+                return {"docs": []}
+            if path == "/works/OL3W/lists.json":
+                return {
+                    "entries": [
+                        {
+                            "url": "/people/r/lists/OL1L",
+                            "name": "Favorites",
+                            "seed_count": 3,
+                        }
+                    ]
+                }
+            if path == "/people/r/lists/OL1L/seeds.json":
+                return {
+                    "entries": [
+                        {
+                            "key": "/works/OL99W",
+                            "title": "Healthy Pick",
+                            "authors": [{"name": "Good Author"}],
+                        }
+                    ]
+                }
+            raise AssertionError(f"unexpected path: {path}")
+
+    provider = OpenLibraryListProvider(
+        client=MixedClient(), max_seeds=5, max_lists_per_seed=1, max_consecutive_failures=3
+    )
+    reads = [
+        {"id": i, "title": f"Seed {i}", "author": f"Author {i}", "rating": 5}
+        for i in range(1, 6)
+    ]
+
+    result = asyncio.run(provider.collect(reads))
+
+    assert [(item.title, item.author) for item in result] == [
+        ("Healthy Pick", "Good Author")
+    ]
+    # Seed 1 & 2 failed (2 consecutive), Seed 3 succeeded (reset to 0), Seed 4 failed (1), Seed 5 succeeded.
+    assert calls == 5
+
+
+@respx.mock
+def test_openlibrary_clean_empty_200_completes_as_empty(database, monkeypatch):
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    respx.get("https://93.184.216.34/search.json").mock(
+        return_value=httpx.Response(200, json={"docs": []})
+    )
+    provider = OpenLibraryListProvider(
+        client=OpenLibraryClient(rate_limiter=RateLimiter(0)), max_seeds=3
+    )
+    reads = [
+        {"id": i, "title": f"Unknown {i}", "author": f"Author {i}", "rating": 5}
+        for i in range(1, 4)
+    ]
+
+    result = asyncio.run(run_association_provider(provider, reads, persist=True))
+
+    assert result.status == "complete"
+    assert result.edges == 0
+    assert row("SELECT status,error FROM association_runs WHERE provider='openlibrary_lists'") == {
+        "status": "complete",
+        "error": None,
+    }
+    assert row(
+        "SELECT last_status FROM sources WHERE url='association://openlibrary_lists'"
+    ) == {"last_status": "empty:0"}
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 429])
+@respx.mock
+def test_google_books_fatal_status_aborts_after_first_request_and_sanitizes_run_error(
+    database, monkeypatch, status_code
+):
+    from afterword_engine.association_sources.google_books import (
+        GoogleBooksAssociatedProvider,
+        GoogleBooksClient,
+    )
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    route = respx.get("https://93.184.216.34/books/v1/volumes").mock(
+        return_value=httpx.Response(status_code, json={"error": {"message": "forbidden"}})
+    )
+    provider = GoogleBooksAssociatedProvider(
+        client=GoogleBooksClient("super-secret-google-key", rate_limiter=RateLimiter(0)),
+        max_seeds=5,
+    )
+    reads = [
+        {"id": i, "title": f"Book {i}", "author": f"Author {i}", "rating": 5}
+        for i in range(1, 6)
+    ]
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(run_association_provider(provider, reads, persist=True))
+
+    assert route.call_count == 1
+    failed_run = row(
+        "SELECT status,error FROM association_runs WHERE provider='google_books_associated'"
+    )
+    assert failed_run is not None
+    assert failed_run["status"] == "failed"
+    assert "super-secret-google-key" not in failed_run["error"]
+    source = row(
+        "SELECT last_status FROM sources WHERE url='association://google_books_associated'"
+    )
+    assert source is not None
+    assert source["last_status"].startswith("error:")
+    assert "super-secret-google-key" not in source["last_status"]
+
+
+def test_google_books_partial_failure_and_clean_empty_responses(database):
+    from afterword_engine.association_sources.google_books import (
+        GoogleBooksAssociatedProvider,
+    )
+
+    class MixedGoogleClient:
+        async def get_json(self, path, params=None):
+            q = (params or {}).get("q", "")
+            if path == "/books/v1/volumes":
+                if "Seed 1" in q:
+                    req = httpx.Request("GET", "https://www.googleapis.com/books/v1/volumes")
+                    raise httpx.HTTPStatusError(
+                        "503 Service Unavailable",
+                        request=req,
+                        response=httpx.Response(503, request=req),
+                    )
+                return {
+                    "items": [
+                        {
+                            "id": "vol-2",
+                            "volumeInfo": {"title": "Seed 2", "authors": ["Author 2"]},
+                        }
+                    ]
+                }
+            if path == "/books/v1/volumes/vol-2/associated":
+                return {
+                    "items": [
+                        {
+                            "id": "cand-1",
+                            "volumeInfo": {
+                                "title": "Google Pick",
+                                "authors": ["Other Author"],
+                            },
+                        }
+                    ]
+                }
+            raise AssertionError(f"unexpected path: {path}")
+
+    provider = GoogleBooksAssociatedProvider(client=MixedGoogleClient(), max_seeds=2)
+    reads = [
+        {"id": 1, "title": "Seed 1", "author": "Author 1", "rating": 5},
+        {"id": 2, "title": "Seed 2", "author": "Author 2", "rating": 5},
+    ]
+    partial = asyncio.run(provider.collect(reads))
+    assert [(item.title, item.author) for item in partial] == [
+        ("Google Pick", "Other Author")
+    ]
+
+    class EmptyGoogleClient:
+        async def get_json(self, path, params=None):
+            return {"items": []}
+
+    empty_provider = GoogleBooksAssociatedProvider(client=EmptyGoogleClient(), max_seeds=2)
+    empty_run = asyncio.run(run_association_provider(empty_provider, reads, persist=True))
+    assert empty_run.status == "complete"
+    assert empty_run.edges == 0
+    assert row(
+        "SELECT last_status FROM sources WHERE url='association://google_books_associated'"
+    ) == {"last_status": "empty:0"}
+
+
+@pytest.mark.parametrize(
+    ("raw_message", "expected_error", "forbidden"),
+    [
+        (
+            "Traceback (most recent call last):\n  File \"/app/engine/x.py\", line 12\nRuntimeError: boom",
+            "The request could not be completed.",
+            ("/app/engine", "Traceback"),
+        ),
+        (
+            "403 Forbidden for https://www.googleapis.com/books/v1/volumes?q=Dune&key=top-secret-key",
+            None,
+            ("top-secret-key",),
+        ),
+        (
+            "Upstream rejected Bearer supersecrettoken and bkw_tokenvalue123",
+            None,
+            ("supersecrettoken", "bkw_tokenvalue123"),
+        ),
+    ],
+)
+def test_run_association_provider_sanitizes_association_runs_error(
+    database, raw_message, expected_error, forbidden
+):
+    class LeakyProvider:
+        provider = "leaky_run_error"
+
+        async def collect(self, _reads):
+            raise RuntimeError(raw_message)
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(run_association_provider(LeakyProvider(), [], persist=True))
+
+    failed = row(
+        "SELECT status,error FROM association_runs WHERE provider='leaky_run_error'"
+    )
+    assert failed is not None
+    assert failed["status"] == "failed"
+    if expected_error is not None:
+        assert failed["error"] == expected_error
+    for secret in forbidden:
+        assert secret not in failed["error"]
+
