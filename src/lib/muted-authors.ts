@@ -46,11 +46,133 @@ const NON_AUTHOR_KEYS = new Set([
 	'et al'
 ]);
 const ROLE_TAG_RE = /\s*(?:\([^)]*\)|\[[^\]]*\])\s*/g;
+const ROLE_TAG_CAPTURE_RE = /\(([^()]+)\)|\[([^\[\]]+)\]/g;
+const ROLE_CLAUSE_SPLIT_RE = /\s*(?:,|;|&|\/|\band\b)\s*/i;
+const PRIMARY_ROLE_CLAUSE_RE =
+	/^(?:goodreads\s+|primary\s+|original\s+|lead\s+)?(?:authors?|co-?authors?|writers?|creators?)$/i;
+const SECONDARY_ROLE_CLAUSE_RE = new RegExp(
+	'^(?:(?:series|general|volume|contributing|consulting|associate|managing|guest|anthology)\\s+)?(?:' +
+		'translators?|translations?|translated(?:\\s+by\\b.*)?|trans\\.?|tr\\.?' +
+		'|narrators?|narrations?|narrated(?:\\s+by\\b.*)?|readers?|read\\s+by\\b.*|performers?|performed(?:\\s+by\\b.*)?' +
+		'|editors?|edited(?:\\s+by\\b.*)?|eds?\\.?|compilers?|compiled(?:\\s+by\\b.*)?' +
+		'|illustrators?|illustrations?|illustrated(?:\\s+by\\b.*)?|illus\\.?' +
+		'|artists?|cover\\s+(?:artists?|illustrators?|design(?:ers?)?)|photographers?' +
+		'|introduction(?:\\s+by\\b.*)?|introducers?|forewords?(?:\\s+by\\b.*)?|afterwords?(?:\\s+by\\b.*)?' +
+		'|prefaces?(?:\\s+by\\b.*)?|commentary|commentators?|notes|annotations?|annotated(?:\\s+by\\b.*)?' +
+		'|adapters?|adaptations?|adapted(?:\\s+by\\b.*)?|contributors?' +
+		')$',
+	'i'
+);
 const CONTRIBUTOR_SPLIT_RE = /\s*(?:;|\/|\band\b|&|\+)\s*/i;
+const COMMA_SPLIT_RE = /\s*,\s*/;
 const ET_AL_SUFFIX_RE = /\s*,?\s*\bet\s+al\.?$/i;
 
-function looksLikeInvertedAuthorPair(key0: string, key1: string): boolean {
-	if (!key0 || !key1) return false;
+function classifyRoleTag(inner: string): 'primary' | 'secondary' | null {
+	const clauses = inner
+		.split(ROLE_CLAUSE_SPLIT_RE)
+		.map((part) => part.trim())
+		.filter(Boolean);
+	if (!clauses.length) return null;
+	let sawPrimary = false;
+	let sawSecondary = false;
+	for (const clause of clauses) {
+		if (PRIMARY_ROLE_CLAUSE_RE.test(clause)) {
+			sawPrimary = true;
+		} else if (SECONDARY_ROLE_CLAUSE_RE.test(clause)) {
+			sawSecondary = true;
+		} else {
+			return null;
+		}
+	}
+	if (sawPrimary) return 'primary';
+	if (sawSecondary) return 'secondary';
+	return null;
+}
+
+function classifyPartRoles(rawPart: string): {
+	cleaned: string;
+	isSecondary: boolean;
+	sawRole: boolean;
+} {
+	let sawPrimary = false;
+	let sawSecondary = false;
+	if (rawPart.includes('(') || rawPart.includes('[')) {
+		for (const match of rawPart.matchAll(ROLE_TAG_CAPTURE_RE)) {
+			const inner = (match[1] ?? match[2] ?? '').trim();
+			if (!inner) continue;
+			const kind = classifyRoleTag(inner);
+			if (kind === 'primary') {
+				sawPrimary = true;
+			} else if (kind === 'secondary') {
+				sawSecondary = true;
+			}
+		}
+	}
+	const cleaned = rawPart
+		.replace(ROLE_TAG_RE, ' ')
+		.replace(ET_AL_SUFFIX_RE, '')
+		.replace(/\s+/g, ' ')
+		.trim();
+	return {
+		cleaned,
+		isSecondary: sawSecondary && !sawPrimary,
+		sawRole: sawPrimary || sawSecondary
+	};
+}
+
+function splitOutsideParens(text: string, sepRe: RegExp): string[] {
+	if (!text.includes('(') && !text.includes('[')) {
+		return text
+			.split(sepRe)
+			.map((part) => part.trim())
+			.filter(Boolean);
+	}
+	let parenDepth = 0;
+	let bracketDepth = 0;
+	let masked = '';
+	for (const ch of text) {
+		if (ch === '(') {
+			parenDepth += 1;
+			masked += '\0';
+		} else if (ch === ')' && parenDepth > 0) {
+			parenDepth -= 1;
+			masked += '\0';
+		} else if (ch === '[') {
+			bracketDepth += 1;
+			masked += '\0';
+		} else if (ch === ']' && bracketDepth > 0) {
+			bracketDepth -= 1;
+			masked += '\0';
+		} else if (parenDepth > 0 || bracketDepth > 0) {
+			masked += '\0';
+		} else {
+			masked += ch;
+		}
+	}
+	const globalRe = new RegExp(
+		sepRe.source,
+		sepRe.flags.includes('g') ? sepRe.flags : `${sepRe.flags}g`
+	);
+	const parts: string[] = [];
+	let start = 0;
+	for (const match of masked.matchAll(globalRe)) {
+		const idx = match.index ?? 0;
+		const piece = text.slice(start, idx).trim();
+		if (piece) parts.push(piece);
+		start = idx + match[0].length;
+	}
+	const tail = text.slice(start).trim();
+	if (tail) parts.push(tail);
+	return parts;
+}
+
+function looksLikeInvertedAuthorPair(
+	key0: string,
+	key1: string,
+	hasRole0 = false,
+	isSecondary1 = false
+): boolean {
+	if (hasRole0 || !key0 || !key1) return false;
 	if (NON_AUTHOR_KEYS.has(key0) || NON_AUTHOR_KEYS.has(key1)) return false;
 	const words0 = key0.split(' ');
 	const surnameOk =
@@ -59,7 +181,14 @@ function looksLikeInvertedAuthorPair(key0: string, key1: string): boolean {
 		(words0.length === 3 && INVERTED_COMPOUND_PARTICLES.has(`${words0[0]} ${words0[1]}`));
 	if (!surnameOk) return false;
 	const words1 = key1.split(' ');
-	return words1.length === 1 || (words1.length === 2 && words1[1].length === 1);
+	let nonInitialCount = words1.length;
+	while (nonInitialCount > 1 && words1[nonInitialCount - 1].length === 1) {
+		nonInitialCount -= 1;
+	}
+	if (isSecondary1) {
+		return nonInitialCount === 1;
+	}
+	return nonInitialCount <= 2;
 }
 
 function foldLatinText(value: string): string {
@@ -102,59 +231,75 @@ function cleanAuthorDisplayName(value: string): string {
 }
 
 function parseAuthorContributors(author: string | null | undefined): MutedAuthor[] {
-	const raw = String(author ?? '').trim();
+	const raw = String(author ?? '')
+		.trim()
+		.replace(ET_AL_SUFFIX_RE, '')
+		.trim();
 	if (!raw) return [];
-	const pairs: MutedAuthor[] = [];
-	const seen = new Set<string>();
-	const addPair = (key: string, display: string) => {
-		if (!key || NON_AUTHOR_KEYS.has(key) || seen.has(key)) return;
+	const primaryPairs: MutedAuthor[] = [];
+	const secondaryPairs: MutedAuthor[] = [];
+	const seenPrimary = new Set<string>();
+	const seenSecondary = new Set<string>();
+	const addPair = (key: string, display: string, isSecondary: boolean) => {
+		if (!key || NON_AUTHOR_KEYS.has(key)) return;
+		const seen = isSecondary ? seenSecondary : seenPrimary;
+		if (seen.has(key)) return;
 		seen.add(key);
-		pairs.push({ key, name: cleanAuthorDisplayName(display) || display.trim() });
+		const target = isSecondary ? secondaryPairs : primaryPairs;
+		target.push({ key, name: cleanAuthorDisplayName(display) || display.trim() });
 	};
-	for (const segment of raw.split(CONTRIBUTOR_SPLIT_RE)) {
-		const trimmed = segment.replace(ROLE_TAG_RE, ' ').trim();
-		if (!trimmed) continue;
-		if (!trimmed.includes(',')) {
-			addPair(normalizeMutedAuthorKey(trimmed), trimmed);
-			continue;
-		}
-		const commaParts = trimmed
-			.split(',')
-			.map((part) => part.trim())
-			.filter(Boolean);
-		const parsedParts: string[] = [];
-		for (const part of commaParts) {
-			const suffixToken = part.replace(/\.+$/g, '').toLowerCase();
+	for (const segment of splitOutsideParens(raw, CONTRIBUTOR_SPLIT_RE)) {
+		const commaParts = splitOutsideParens(segment, COMMA_SPLIT_RE);
+		if (!commaParts.length) continue;
+		const parsedParts: Array<{ cleaned: string; isSecondary: boolean; sawRole: boolean }> = [];
+		for (const rawPart of commaParts) {
+			const { cleaned, isSecondary, sawRole } = classifyPartRoles(rawPart);
+			if (!cleaned) continue;
+			const suffixToken = cleaned.replace(/\.+$/g, '').toLowerCase();
 			if (AUTHOR_SUFFIXES.has(suffixToken) && parsedParts.length > 0) {
+				if (sawRole) {
+					const prev = parsedParts[parsedParts.length - 1];
+					const mergedSecondary =
+						(prev.isSecondary || isSecondary) &&
+						!((prev.sawRole && !prev.isSecondary) || (sawRole && !isSecondary));
+					parsedParts[parsedParts.length - 1] = {
+						cleaned: prev.cleaned,
+						isSecondary: mergedSecondary,
+						sawRole: true
+					};
+				}
 				continue;
 			}
-			const partKey = normalizeMutedAuthorKey(part);
+			const partKey = normalizeMutedAuthorKey(cleaned);
 			if (!partKey || NON_AUTHOR_KEYS.has(partKey)) {
 				continue;
 			}
-			parsedParts.push(part);
+			parsedParts.push({ cleaned, isSecondary, sawRole });
 		}
 		if (!parsedParts.length) continue;
 		if (parsedParts.length === 1) {
-			addPair(normalizeMutedAuthorKey(parsedParts[0]), parsedParts[0]);
+			const [only] = parsedParts;
+			addPair(normalizeMutedAuthorKey(only.cleaned), only.cleaned, only.isSecondary);
 			continue;
 		}
 		if (parsedParts.length === 2) {
-			const key0 = normalizeMutedAuthorKey(parsedParts[0]);
-			const key1 = normalizeMutedAuthorKey(parsedParts[1]);
-			if (looksLikeInvertedAuthorPair(key0, key1)) {
+			const [part0, part1] = parsedParts;
+			const key0 = normalizeMutedAuthorKey(part0.cleaned);
+			const key1 = normalizeMutedAuthorKey(part1.cleaned);
+			if (looksLikeInvertedAuthorPair(key0, key1, part0.sawRole, part1.isSecondary)) {
 				addPair(
-					normalizeMutedAuthorKey(`${parsedParts[1]} ${parsedParts[0]}`),
-					`${parsedParts[0]}, ${parsedParts[1]}`
+					normalizeMutedAuthorKey(`${part1.cleaned} ${part0.cleaned}`),
+					`${part0.cleaned}, ${part1.cleaned}`,
+					part1.isSecondary
 				);
 				continue;
 			}
 		}
 		for (const part of parsedParts) {
-			addPair(normalizeMutedAuthorKey(part), part);
+			addPair(normalizeMutedAuthorKey(part.cleaned), part.cleaned, part.isSecondary);
 		}
 	}
-	return pairs;
+	return primaryPairs.length > 0 ? primaryPairs : secondaryPairs;
 }
 
 export function extractAuthorMatchKeys(author: string | null | undefined): string[] {

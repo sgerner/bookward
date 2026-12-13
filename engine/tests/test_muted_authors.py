@@ -393,3 +393,46 @@ def test_inverted_author_names_filtered_bidirectionally_in_discover_and_digest(
     assert leguin_inverted not in preview_ids_rev
     assert leguin_direct not in preview_ids_rev
     assert visible_id in preview_ids_rev
+
+
+def test_inverted_middle_name_and_multi_initial_muting_and_non_collision():
+    cases = [
+        ("Martin, George R. R.", "George R. R. Martin", "george r r martin"),
+        ("Poe, Edgar Allan", "Edgar Allan Poe", "edgar allan poe"),
+        ("Doyle, Arthur Conan", "Arthur Conan Doyle", "arthur conan doyle"),
+        ("Wallace, David Foster", "David Foster Wallace", "david foster wallace"),
+        ("Stowe, Harriet Beecher", "Harriet Beecher Stowe", "harriet beecher stowe"),
+        ("Le Guin, Ursula Kroeber", "Ursula Kroeber Le Guin", "ursula kroeber le guin"),
+    ]
+    for inverted, direct, expected_key in cases:
+        assert normalize_muted_author_entry(inverted) == {
+            "key": expected_key,
+            "name": inverted,
+        }
+        assert normalize_muted_author_entry(direct) == {
+            "key": expected_key,
+            "name": direct,
+        }
+        assert is_book_author_muted({"author": inverted}, {expected_key})
+        assert is_book_author_muted({"author": direct}, {expected_key})
+
+    # Bare surname non-collision: muting "Martin, George R. R." must not mute "Martin, Mary Jane".
+    assert not is_book_author_muted({"author": "Martin, Mary Jane"}, {"george r r martin"})
+    assert not is_book_author_muted({"author": "Mary Jane Martin"}, {"george r r martin"})
+
+    # Read-time self-healing upgrades stored bare-surname keys when full display name is intact.
+    healed = parse_muted_authors(
+        json.dumps(
+            [
+                {"key": "martin", "name": "Martin, George R. R."},
+                {"key": "poe", "name": "Poe, Edgar Allan"},
+                {"key": "le guin", "name": "Le Guin, Ursula Kroeber"},
+            ]
+        )
+    )
+    assert healed == [
+        {"key": "george r r martin", "name": "Martin, George R. R."},
+        {"key": "edgar allan poe", "name": "Poe, Edgar Allan"},
+        {"key": "ursula kroeber le guin", "name": "Le Guin, Ursula Kroeber"},
+    ]
+
