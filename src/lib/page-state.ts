@@ -93,6 +93,9 @@ export type UrlViewState = {
   seriesMode?: SeriesMode;
   discoverSeriesMode?: SeriesMode;
   savedSeriesMode?: SeriesMode;
+  length?: BookLengthBucket;
+  discoverLength?: BookLengthBucket;
+  savedLength?: BookLengthBucket;
 };
 
 export type UrlLike = {
@@ -478,6 +481,7 @@ export function readUrlViewState(
   publishedAfter?: number | null;
   publishedBefore?: number | null;
   seriesMode?: SeriesMode;
+  length?: BookLengthBucket;
 } {
   const view = readView(url.searchParams.get("view"));
   const decisionFilter =
@@ -523,6 +527,10 @@ export function readUrlViewState(
     (view === "discover" && !digestMode) || view === "saved"
       ? readSeriesMode(url.searchParams.get("series"))
       : "all";
+  const length: BookLengthBucket =
+    (view === "discover" && !digestMode) || view === "saved"
+      ? normalizeBookLength(url.searchParams.get("length"))
+      : "";
   return {
     view,
     decisionFilter,
@@ -534,6 +542,7 @@ export function readUrlViewState(
     ...(publishedAfter !== null ? { publishedAfter } : {}),
     ...(publishedBefore !== null ? { publishedBefore } : {}),
     ...(seriesMode !== "all" ? { seriesMode } : {}),
+    ...(length ? { length } : {}),
   };
 }
 
@@ -550,6 +559,7 @@ export function buildViewUrl(
     publishedAfter?: number | null;
     publishedBefore?: number | null;
     seriesMode?: SeriesMode;
+    length?: BookLengthBucket;
     clearDigestPeriod?: boolean;
   },
 ): URL {
@@ -629,6 +639,7 @@ export function buildViewUrl(
   url.searchParams.delete("published_after");
   url.searchParams.delete("published_before");
   url.searchParams.delete("series");
+  url.searchParams.delete("length");
   if ((next.view === "discover" && !digestMode) || next.view === "saved") {
     for (const genre of normalizeExcludeGenres(next.excludeGenres)) {
       url.searchParams.append("exclude_genre", genre);
@@ -646,6 +657,10 @@ export function buildViewUrl(
     const normalizedSeriesMode = readSeriesMode(next.seriesMode);
     if (normalizedSeriesMode !== "all") {
       url.searchParams.set("series", normalizedSeriesMode);
+    }
+    const normalizedLength = normalizeBookLength(next.length);
+    if (normalizedLength) {
+      url.searchParams.set("length", normalizedLength);
     }
   }
   return url;
@@ -721,6 +736,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
   publishedAfter?: number | null;
   publishedBefore?: number | null;
   seriesMode?: SeriesMode;
+  length?: BookLengthBucket;
   preserveDigestPeriod?: boolean;
 }): URL {
   return buildViewUrl(params.baseUrl, {
@@ -734,6 +750,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
     publishedAfter: params.publishedAfter,
     publishedBefore: params.publishedBefore,
     seriesMode: params.seriesMode,
+    length: params.length,
     clearDigestPeriod: !params.preserveDigestPeriod,
   });
 }
@@ -888,6 +905,22 @@ export function createUrlNavigationController(
           });
         }
       }
+      const nextLength = normalizeBookLength(nextUrlState.length);
+      if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
+        const previousLength = normalizeBookLength(
+          previous.discoverLength ?? previous.length,
+        );
+        if (previousLength !== nextLength) {
+          options.setState({ discoverLength: nextLength, length: nextLength });
+        }
+      } else if (nextUrlState.view === "saved") {
+        const previousLength = normalizeBookLength(
+          previous.savedLength ?? previous.length,
+        );
+        if (previousLength !== nextLength) {
+          options.setState({ savedLength: nextLength, length: nextLength });
+        }
+      }
     },
 
     selectDiscoverSource(nextSourceId: number | null) {
@@ -923,6 +956,10 @@ export function createUrlNavigationController(
         !viewChanged && !exitingDigest
           ? readSeriesMode(current.discoverSeriesMode ?? current.seriesMode)
           : "all";
+      const preservedLength: BookLengthBucket =
+        !viewChanged && !exitingDigest
+          ? normalizeBookLength(current.discoverLength ?? current.length)
+          : "";
       options.onViewEvaluated?.("discover", {
         viewChanged,
         source: "navigate",
@@ -957,6 +994,7 @@ export function createUrlNavigationController(
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
           seriesMode: preservedSeriesMode,
+          length: preservedLength,
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -1006,6 +1044,10 @@ export function createUrlNavigationController(
         !viewChanged && !exitingDigest
           ? readSeriesMode(current.discoverSeriesMode ?? current.seriesMode)
           : "all";
+      const preservedLength: BookLengthBucket =
+        !viewChanged && !exitingDigest
+          ? normalizeBookLength(current.discoverLength ?? current.length)
+          : "";
       options.onViewEvaluated?.("discover", {
         viewChanged,
         source: "navigate",
@@ -1040,6 +1082,7 @@ export function createUrlNavigationController(
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
           seriesMode: preservedSeriesMode,
+          length: preservedLength,
           clearDigestPeriod: true,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -1153,6 +1196,12 @@ export function createUrlNavigationController(
               : view === "saved"
                 ? readSeriesMode(current.savedSeriesMode)
                 : "all",
+          length:
+            view === "discover" && !keepDigestMode
+              ? normalizeBookLength(current.discoverLength)
+              : view === "saved"
+                ? normalizeBookLength(current.savedLength)
+                : "",
           clearDigestPeriod: !keepDigestMode,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {
@@ -1198,6 +1247,8 @@ export function createUrlNavigationController(
           ? { discoverSeriesMode: "all" }
           : {}),
         ...(current.seriesMode !== undefined ? { seriesMode: "all" } : {}),
+        ...(current.discoverLength !== undefined ? { discoverLength: "" } : {}),
+        ...(current.length !== undefined ? { length: "" } : {}),
       });
       options.onResetDiscoverFilters?.();
       if (viewChanged) {
