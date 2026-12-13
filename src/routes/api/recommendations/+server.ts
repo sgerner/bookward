@@ -27,6 +27,7 @@ const querySchema = z
         "decisions",
         "rejected",
         "maybe_later",
+        "dnf",
       ])
       .default("recommended"),
     limit: z.coerce.number().int().min(1).max(24).default(8),

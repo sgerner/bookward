@@ -3977,7 +3977,7 @@ def _normalize_optional_run_id(value: Any) -> Any:
 
 
 class FeedbackIn(BaseModel):
-    action: Literal["save", "reject", "maybe_later", "restore"]
+    action: Literal["save", "reject", "maybe_later", "dnf", "restore"]
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
 
     @field_validator("run_id", mode="before")
@@ -4162,7 +4162,7 @@ class TelemetryEventIn(BaseModel):
     @classmethod
     def valid_event_type(cls, value: str) -> str:
         if value not in EVENT_TYPES - {
-            "save", "reject", "maybe_later", "restore", "read", "librarr_import"
+            "save", "reject", "maybe_later", "dnf", "restore", "read", "librarr_import"
         }:
             raise ValueError("Unsupported recommendation event type")
         return value
@@ -5588,7 +5588,7 @@ def _prepare_tracked_recommendations(
         )
     )
     ranking_at = datetime.now(UTC)
-    if decision_index is None and status not in {"decisions", "rejected", "maybe_later", "saved", "imported"}:
+    if decision_index is None and status not in {"decisions", "rejected", "maybe_later", "dnf", "saved", "imported"}:
         decision_index = active_decision_identity_index(connection)
     clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
     is_filtered = bool(
@@ -6992,6 +6992,8 @@ def _decision_archive_query(
         archive_terms.append(active_rejected_candidate_sql("c", "f"))
     if "maybe_later" in statuses:
         archive_terms.append("c.status='maybe_later'")
+    if "dnf" in statuses:
+        archive_terms.append("c.status='dnf'")
     clauses = ["(" + " OR ".join(archive_terms) + ")"]
     params: list[object] = []
     if candidate_ids is not None:
@@ -7016,11 +7018,11 @@ def _decision_archive_query(
     decision_select = (
         f",COALESCE((SELECT f.created_at FROM feedback f "
         f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
-        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
+        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' WHEN 'dnf' THEN 'dnf' ELSE 'maybe_later' END "
         "ORDER BY f.id DESC LIMIT 1),c.updated_at,c.created_at) active_decision_at"
         f",COALESCE((SELECT f.id FROM feedback f "
         f"WHERE f.candidate_id=c.id AND {feedback_active_sql('f')} "
-        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' ELSE 'maybe_later' END "
+        "AND f.action=CASE c.status WHEN 'rejected' THEN 'reject' WHEN 'dnf' THEN 'dnf' ELSE 'maybe_later' END "
         "ORDER BY f.id DESC LIMIT 1),0) active_decision_id"
     )
     query = (
@@ -7079,7 +7081,7 @@ def _overview_decision_archive_in_snapshot(
     )
     query, params = _decision_archive_query(
         connection,
-        statuses=("rejected", "maybe_later"),
+        statuses=("rejected", "maybe_later", "dnf"),
         select_fields=scan_fields,
     )
 
@@ -7117,7 +7119,7 @@ def _overview_decision_archive_in_snapshot(
         )
         query, params = _decision_archive_query(
             connection,
-            statuses=("rejected", "maybe_later"),
+            statuses=("rejected", "maybe_later", "dnf"),
             select_fields=full_fields,
             candidate_ids=page_ids,
         )
@@ -7583,6 +7585,63 @@ def _non_quarantine_quality_identity_projection(connection) -> str:
     return candidate_quality_identity_projection(
         connection, exclude_quarantined=True
     )
+
+
+_SHELF_SOURCE_LABELS: dict[str, str] = {
+    "goodreads_csv": "Goodreads",
+    "goodreads_rss": "Goodreads",
+    "storygraph_csv": "The StoryGraph",
+    "bookwyrm_csv": "BookWyrm",
+    "calibre_csv": "Calibre",
+    "openlibrary_csv": "Open Library",
+    "openreads_csv": "OpenReads",
+    "librarything_tsv": "LibraryThing",
+    "hardcover_csv": "Hardcover",
+    "fable_csv": "Fable",
+    "custom_csv": "Custom CSV",
+    "legacy": "Goodreads",
+}
+
+
+@app.get("/api/shelves")
+def list_shelves(
+    shelf: Annotated[
+        Literal["did-not-finish", "currently-reading", "to-read"] | None,
+        Query(),
+    ] = None,
+):
+    """Return read-only imported tracker shelf items, optionally filtered by shelf."""
+    with connect() as connection:
+        try:
+            if shelf is not None:
+                shelf_rows = connection.execute(
+                    "SELECT id, shelf, source, title, author, additional_authors, isbn, "
+                    "openlibrary_work_id, added_at, updated_at "
+                    "FROM goodreads_shelf_items "
+                    "WHERE shelf = ? "
+                    "ORDER BY COALESCE(NULLIF(added_at, ''), updated_at) DESC, id DESC",
+                    (shelf,),
+                ).fetchall()
+            else:
+                shelf_rows = connection.execute(
+                    "SELECT id, shelf, source, title, author, additional_authors, isbn, "
+                    "openlibrary_work_id, added_at, updated_at "
+                    "FROM goodreads_shelf_items "
+                    "ORDER BY COALESCE(NULLIF(added_at, ''), updated_at) DESC, id DESC"
+                ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table: goodreads_shelf_items" not in str(exc).casefold():
+                raise
+            return []
+    result: list[dict[str, Any]] = []
+    for shelf_row in shelf_rows:
+        item = dict(shelf_row)
+        source_key = str(item.get("source") or "").strip()
+        item["source_label"] = _SHELF_SOURCE_LABELS.get(
+            source_key, source_key or "Tracker"
+        )
+        result.append(item)
+    return result
 
 
 @app.get("/api/reading-history")
@@ -10287,7 +10346,7 @@ def _recommendation_rows(
     keep_digest_duplicates = (
         retain_digest_duplicates and statuses == ("recommended",) and clean_candidate_ids is not None
     )
-    decision_statuses = {"rejected", "maybe_later"}
+    decision_statuses = {"rejected", "maybe_later", "dnf"}
     shortlist_statuses = {"saved", "imported"}
     is_decision_archive = statuses is not None and set(statuses).issubset(decision_statuses)
     is_shortlist_only = statuses is not None and set(statuses).issubset(shortlist_statuses)
@@ -10304,8 +10363,8 @@ def _recommendation_rows(
             else ""
         )
         clauses = [
-            "c.status NOT IN ('rejected','maybe_later','checked')" if keep_digest_duplicates
-            else "c.status NOT IN ('rejected','maybe_later','hidden','checked')",
+            "c.status NOT IN ('rejected','maybe_later','dnf','checked')" if keep_digest_duplicates
+            else "c.status NOT IN ('rejected','maybe_later','dnf','hidden','checked')",
             "(c.status IN ('saved','imported') OR q.quality_status='accepted')",
             "("
             "c.status IN ('saved','imported') "
@@ -10739,7 +10798,7 @@ def recommendation_list(
         )
     else:
         statuses = (
-            ("rejected", "maybe_later")
+            ("rejected", "maybe_later", "dnf")
             if status == "decisions"
             else ("saved", "imported")
             if status == "saved" and effective_include_imported
@@ -10786,7 +10845,7 @@ def recommendation_list(
 @app.get("/api/recommendations")
 def recommendations(
     response: Response,
-    status: Annotated[Literal["recommended", "saved", "imported", "all", "decisions", "rejected", "maybe_later"] | None, Query()] = None,
+    status: Annotated[Literal["recommended", "saved", "imported", "all", "decisions", "rejected", "maybe_later", "dnf"] | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 100,
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
@@ -11390,6 +11449,7 @@ def _apply_feedback(
         "save": "saved",
         "reject": "rejected",
         "maybe_later": "maybe_later",
+        "dnf": "dnf",
         "restore": "recommended",
     }[payload.action]
     needs_rescore = False
@@ -11419,7 +11479,7 @@ def _apply_feedback(
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
             (candidate_id, payload.action, previous_status),
         ).lastrowid
-        if payload.action == "maybe_later":
+        if payload.action in {"maybe_later", "dnf"}:
             _clear_explicit_feedback_outcomes(
                 con,
                 candidate_id,
@@ -11488,7 +11548,7 @@ def _apply_feedback(
         "status": status,
     }
     if (
-        payload.action in {"save", "reject", "maybe_later", "restore"}
+        payload.action in {"save", "reject", "maybe_later", "dnf", "restore"}
         and previous_status
         and previous_status != "read"
     ):
@@ -11549,7 +11609,7 @@ def _undo_feedback_in_connection(
         raise HTTPException(404, "Undo is no longer available")
     if is_feedback_undone(decision):
         raise HTTPException(409, "This decision has already been undone")
-    if decision["action"] not in {"save", "reject", "maybe_later", "restore"}:
+    if decision["action"] not in {"save", "reject", "maybe_later", "dnf", "restore"}:
         raise HTTPException(404, "Undo is no longer available")
     latest = con.execute(
         f"SELECT id FROM feedback WHERE candidate_id=? "
@@ -11575,6 +11635,7 @@ def _undo_feedback_in_connection(
         "save": "saved",
         "reject": "rejected",
         "maybe_later": "maybe_later",
+        "dnf": "dnf",
         "restore": "recommended",
     }[decision["action"]]
     expected_statuses = (
@@ -11627,6 +11688,7 @@ def _undo_feedback_in_connection(
         else "save" if previous_status == "saved"
         else "reject" if previous_status == "rejected"
         else "maybe_later" if previous_status == "maybe_later"
+        else "dnf" if previous_status == "dnf"
         else "restore"
     )
     _clear_explicit_feedback_outcomes(
@@ -11653,12 +11715,12 @@ def _undo_feedback_in_connection(
     undo_label_kind: str | None = None
     undo_confidence: float | None = None
 
-    if compensation in {"save", "reject", "maybe_later"}:
+    if compensation in {"save", "reject", "maybe_later", "dnf"}:
         prior_event = con.execute(
             "SELECT e.id,e.event_key,e.run_id,e.event_type "
             "FROM recommendation_events e "
             "WHERE e.candidate_id=? "
-            "AND e.event_type IN ('save','reject','maybe_later','restore') "
+            "AND e.event_type IN ('save','reject','maybe_later','dnf','restore') "
             f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
             f"AND {event_not_undone_feedback_sql('e', 'f')} "
             "ORDER BY datetime(e.occurred_at) DESC, e.id DESC LIMIT 1",
@@ -16604,7 +16666,7 @@ def api_digest_preview():
 @api_v1.get("/recommendations")
 def api_recommendations(
     response: Response,
-    status: Annotated[Literal["recommended", "saved", "imported", "all", "decisions", "rejected", "maybe_later"] | None, Query()] = None,
+    status: Annotated[Literal["recommended", "saved", "imported", "all", "decisions", "rejected", "maybe_later", "dnf"] | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 100,
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,

@@ -183,7 +183,7 @@ export type RecommendationStatusInput = {
   shortlistTotalCount: number;
   totalDecisionCount: number;
   hasActiveFilter: boolean;
-  decisionFilter: "all" | "maybe_later" | "rejected" | "read";
+  decisionFilter: "all" | "maybe_later" | "rejected" | "dnf" | "read";
   digestVisible: boolean;
   digestRequested?: boolean;
   discoverHasMore: boolean;
@@ -240,6 +240,9 @@ export function formatRecommendationStatus({
       if (decisionFilter === "rejected") {
         return "More passed books are available.";
       }
+      if (decisionFilter === "dnf") {
+        return "More did not finish books are available.";
+      }
       return "More past decisions are available.";
     }
     if (view === "saved" && shortlistTotalCount === 0) {
@@ -253,6 +256,7 @@ export function formatRecommendationStatus({
     if (view === "decisions") {
       if (decisionFilter === "maybe_later") return "No deferred books.";
       if (decisionFilter === "rejected") return "No passed books.";
+      if (decisionFilter === "dnf") return "No did not finish books.";
       return "No past decisions.";
     }
     if (digestRequested) {

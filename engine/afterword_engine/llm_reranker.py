@@ -96,7 +96,7 @@ _CODE_FENCE_RE = re.compile(
 )
 
 _DECISION_EVENT_TYPES = frozenset(
-    {"save", "reject", "librarr_import", "maybe_later", "restore", "undo", "read"}
+    {"save", "reject", "librarr_import", "maybe_later", "dnf", "restore", "undo", "read"}
 )
 
 _RERANK_CACHE_LOCK = threading.Lock()
@@ -1421,7 +1421,7 @@ def _build_rerank_prompt_data(
         ):
             break
         event_type = decision["event_type"]
-        if event_type in {"restore", "maybe_later", "undo"}:
+        if event_type in {"restore", "maybe_later", "dnf", "undo"}:
             continue
         if event_type == "read":
             if len(liked) == cap_items and len(disliked) == disliked_cap:

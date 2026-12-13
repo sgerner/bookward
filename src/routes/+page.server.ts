@@ -358,7 +358,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       : undefined;
   const initialDecisionStatus =
     activeView === "decisions" &&
-    (decisionFilter === "maybe_later" || decisionFilter === "rejected")
+    (decisionFilter === "maybe_later" ||
+      decisionFilter === "rejected" ||
+      decisionFilter === "dnf")
       ? decisionFilter
       : null;
   const decisionSliceRequest = initialDecisionStatus
@@ -1863,7 +1865,7 @@ export const actions: Actions = {
       .catch("")
       .parse(data.get("run_id"));
     const status = z
-      .enum(["saved", "rejected", "maybe_later", "recommended"])
+      .enum(["saved", "rejected", "maybe_later", "dnf", "recommended"])
       .safeParse(data.get("status"));
     if (!id.success || !status.success)
       return fail(400, { message: "Invalid recommendation." });
@@ -1871,6 +1873,7 @@ export const actions: Actions = {
       saved: "save",
       rejected: "reject",
       maybe_later: "maybe_later",
+      dnf: "dnf",
       recommended: "restore",
     }[status.data];
     try {
@@ -1889,6 +1892,7 @@ export const actions: Actions = {
         saved: "Saved to your shortlist.",
         rejected: "Passed on this recommendation.",
         maybe_later: "Set aside for later.",
+        dnf: "Marked as Did not finish.",
         recommended: movedToDormantNew
           ? "Removed from your shortlist."
           : "Returned to Discover.",
@@ -1906,6 +1910,7 @@ export const actions: Actions = {
                     saved: "shortlisting this book",
                     rejected: "passing on this book",
                     maybe_later: "setting this book aside",
+                    dnf: "marking this book as did not finish",
                     recommended: "restoring this book",
                   }[status.data],
             }

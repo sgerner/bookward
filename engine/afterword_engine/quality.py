@@ -4083,7 +4083,7 @@ def active_decision_identity_index(
         f"{decision_projection},{latest_feedback_expr} "
         "FROM candidates c "
         "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-        "WHERE c.status='maybe_later' "
+        "WHERE c.status IN ('maybe_later', 'dnf') "
         "OR (c.status='rejected' AND ("
         "("
         "SELECT f.action FROM feedback f "

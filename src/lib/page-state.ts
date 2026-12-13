@@ -8,7 +8,7 @@ import {
 } from "./reading-history-dates.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
-export type DecisionFilter = "all" | "maybe_later" | "rejected" | "read";
+export type DecisionFilter = "all" | "maybe_later" | "rejected" | "dnf" | "read";
 export type HydratedOverviewSlices = {
   discover: boolean;
   saved: boolean;
@@ -258,6 +258,7 @@ const VALID_DECISION_FILTERS = new Set<DecisionFilter>([
   "all",
   "maybe_later",
   "rejected",
+  "dnf",
   "read",
 ]);
 
@@ -992,7 +993,7 @@ export function reconcilePagedBooks<T extends { id: number; status: string }>(
     ) {
       continue;
     }
-    if (book.status !== "rejected" && book.status !== "maybe_later") continue;
+    if (book.status !== "rejected" && book.status !== "maybe_later" && book.status !== "dnf") continue;
     seenDecisions.add(book.id);
     nextDecisions.push(book);
   }
@@ -1010,7 +1011,8 @@ export type RecommendationsStatus =
   | "all"
   | "decisions"
   | "rejected"
-  | "maybe_later";
+  | "maybe_later"
+  | "dnf";
 
 const SEED_RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
 
@@ -1958,7 +1960,7 @@ export function retainActiveUndoDetachedBooks<
 }
 
 const isDecisionStatus = (status: string) =>
-  status === "rejected" || status === "maybe_later";
+  status === "rejected" || status === "maybe_later" || status === "dnf";
 
 export const isShortlistBookStatus = (status: string) =>
   status === "saved" || status === "imported";
@@ -2048,7 +2050,7 @@ export interface ApplyBookStatusDeltasOptions<T> {
   activeFilteredKey?: string;
   hasLoadedActiveFilter?: boolean;
   activeFilterMatcher?: (book: T) => boolean;
-  queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later";
+  queriedDecisionApiStatus?: "decisions" | "rejected" | "maybe_later" | "dnf";
   hasLoadedQueriedDecisions?: boolean;
   queriedDecisionMatcher?: (book: T) => boolean;
 }
@@ -2288,7 +2290,9 @@ export function applyBookStatusDeltas<
       ? (status: string) => status === "rejected"
       : options.queriedDecisionApiStatus === "maybe_later"
         ? (status: string) => status === "maybe_later"
-        : isDecisionStatus;
+        : options.queriedDecisionApiStatus === "dnf"
+          ? (status: string) => status === "dnf"
+          : isDecisionStatus;
   const matchesQueriedDecision = (book: T) =>
     queriedStatusPredicate(book.status) &&
     (!options.queriedDecisionMatcher || options.queriedDecisionMatcher(book));

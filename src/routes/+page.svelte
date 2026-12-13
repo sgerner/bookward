@@ -11,6 +11,7 @@
     ArrowRight,
     Bell,
     BookOpen,
+    BookX,
     Bookmark,
     Check,
     ChevronDown,
@@ -53,6 +54,7 @@
     extractPrimaryMutedAuthor,
     isAuthorMuted,
   } from "#lib/muted-authors.js";
+  import { formatReadingSourceProvider } from "#lib/reading-sources.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
     formatSavedWaitTime,
@@ -666,7 +668,8 @@
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
   const initialDecisionApiStatus =
     initialUrlState.decisionFilter === "maybe_later" ||
-    initialUrlState.decisionFilter === "rejected"
+    initialUrlState.decisionFilter === "rejected" ||
+    initialUrlState.decisionFilter === "dnf"
       ? initialUrlState.decisionFilter
       : "decisions";
   const initialHydratedDecisionSlice = untrack(() =>
@@ -712,6 +715,90 @@
   let readingHistoryVisibleCount = $state(30);
   let readingHistoryStatusMessage = $state("");
   let readingHistoryScoreRefreshVersion = $state(0);
+  type ImportedDnfItem = {
+    id: number;
+    shelf: string;
+    source: string;
+    source_label?: string;
+    title: string;
+    author: string;
+    additional_authors?: string;
+    added_at?: string | null;
+    updated_at?: string | null;
+  };
+  let importedDnfItems = $state<ImportedDnfItem[]>([]);
+  let importedDnfLoadedProfile = $state<string | null>(null);
+  let importedDnfLoading = $state(false);
+  let importedDnfError = $state("");
+  let importedDnfAbortController: AbortController | null = null;
+
+  async function loadImportedDnfItems(force = false) {
+    const profileKey = data.user?.profile_id ?? "legacy";
+    if (!force && importedDnfLoadedProfile === profileKey && !importedDnfError) {
+      return;
+    }
+    importedDnfAbortController?.abort();
+    const controller = new AbortController();
+    importedDnfAbortController = controller;
+    importedDnfLoading = true;
+    importedDnfError = "";
+    try {
+      const response = await fetch("/api/shelves?shelf=did-not-finish", {
+        headers: profileHeaders,
+        signal: controller.signal,
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        items?: ImportedDnfItem[];
+        message?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payload.message || "Imported did not finish books could not be loaded.",
+        );
+      }
+      if (importedDnfAbortController === controller) {
+        importedDnfItems = Array.isArray(payload.items) ? payload.items : [];
+        importedDnfLoadedProfile = profileKey;
+      }
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      importedDnfError =
+        error instanceof Error
+          ? error.message
+          : "Imported did not finish books could not be loaded.";
+    } finally {
+      if (importedDnfAbortController === controller) {
+        importedDnfLoading = false;
+      }
+    }
+  }
+
+  $effect(() => {
+    const profileKey = data.user?.profile_id ?? "legacy";
+    if (importedDnfLoadedProfile !== null && importedDnfLoadedProfile !== profileKey) {
+      importedDnfItems = [];
+      importedDnfLoadedProfile = null;
+      importedDnfError = "";
+    }
+    if (activeView === "decisions" && decisionFilter === "dnf") {
+      void loadImportedDnfItems();
+    }
+  });
+
+  const filteredImportedDnfItems = $derived.by(() => {
+    if (decisionsGenre.trim()) return [];
+    const query = decisionsSearch.trim().toLowerCase();
+    if (!query) return importedDnfItems;
+    return importedDnfItems.filter((item) => {
+      const sourceLabel = item.source_label || formatReadingSourceProvider(item.source);
+      return (
+        item.title.toLowerCase().includes(query) ||
+        item.author.toLowerCase().includes(query) ||
+        (item.additional_authors ?? "").toLowerCase().includes(query) ||
+        sourceLabel.toLowerCase().includes(query)
+      );
+    });
+  });
   // Keep identity sentinels outside `$state` to avoid proxying server arrays
   // and retriggering synchronization effects unnecessarily.
   let previousServerData: typeof data | null = untrack(() => data);
@@ -1749,7 +1836,9 @@
         Boolean(decisionsSearch.trim() || decisionsGenre.trim())),
   );
   const activeDecisionApiStatus = $derived(
-    decisionFilter === "maybe_later" || decisionFilter === "rejected"
+    decisionFilter === "maybe_later" ||
+      decisionFilter === "rejected" ||
+      decisionFilter === "dnf"
       ? decisionFilter
       : "decisions",
   );
@@ -1766,7 +1855,7 @@
     const optimisticDecisions = allBooks.filter(
       (book) =>
         !decisionIdSet.has(book.id) &&
-        ["rejected", "maybe_later"].includes(book.status),
+        ["rejected", "maybe_later", "dnf"].includes(book.status),
     );
     const optimisticNew: PageBook[] = [];
     const optimisticRestored: PageBook[] = [];
@@ -1784,7 +1873,7 @@
       if (seen.has(raw.id)) continue;
       seen.add(raw.id);
       const book = withStatusOverride(raw);
-      if (["rejected", "maybe_later"].includes(book.status)) {
+      if (["rejected", "maybe_later", "dnf"].includes(book.status)) {
         ordered.push(book);
       }
     }
@@ -1861,7 +1950,7 @@
   const decisionBooks = $derived.by(() => {
     if (!isQueriedDecisionMode) return unfilteredDecisionBooks;
     const matchesDecisionStatus = (book: PageBook) =>
-      ["rejected", "maybe_later"].includes(book.status) &&
+      ["rejected", "maybe_later", "dnf"].includes(book.status) &&
       (decisionFilter === "all" || book.status === decisionFilter);
     const matchesDecisionTab = (book: PageBook) =>
       matchesDecisionStatus(book) &&
@@ -3502,7 +3591,9 @@
   function countCommittedDecisionSliceBooks(): number {
     if (decisionFilter === "read") return 0;
     const matchesTab = (book: PageBook) =>
-      (book.status === "rejected" || book.status === "maybe_later") &&
+      (book.status === "rejected" ||
+        book.status === "maybe_later" ||
+        book.status === "dnf") &&
       (decisionFilter === "all" || book.status === decisionFilter) &&
       matchesBookFilter(book, decisionsSearch, decisionsGenre);
     if (isQueriedDecisionMode) {
@@ -3516,7 +3607,11 @@
     for (const book of [...workspaceDecisions, ...additionalDecisionBooks]) {
       if (seen.has(book.id)) continue;
       seen.add(book.id);
-      if (book.status === "rejected" || book.status === "maybe_later") {
+      if (
+        book.status === "rejected" ||
+        book.status === "maybe_later" ||
+        book.status === "dnf"
+      ) {
         count += 1;
       }
     }
@@ -4104,7 +4199,9 @@
           );
           const hasUnknownDecisions = unknownDeltas.some(
             (entry) =>
-              entry.status === "rejected" || entry.status === "maybe_later",
+              entry.status === "rejected" ||
+              entry.status === "maybe_later" ||
+              entry.status === "dnf",
           );
           if (unknownShortlistCount > 0) {
             const currentShortlistTotal = shortlistTotalCount;
@@ -5118,7 +5215,7 @@
     let mutatedUndoSnapshot = false;
     if (
       recordUndo &&
-      ["saved", "rejected", "maybe_later", "recommended", "new"].includes(status) &&
+      ["saved", "rejected", "maybe_later", "dnf", "recommended", "new"].includes(status) &&
       book.status !== "read"
     ) {
       const sliceRunIds = captureSliceRunIds(id);
@@ -5263,7 +5360,7 @@
     const status = String(formData.get("status") ?? "");
     if (
       !Number.isInteger(id) ||
-      !["saved", "rejected", "maybe_later", "recommended"].includes(status)
+      !["saved", "rejected", "maybe_later", "dnf", "recommended"].includes(status)
     ) {
       return undefined;
     }
@@ -8495,6 +8592,7 @@
                 { value: "all", label: "All" },
                 { value: "maybe_later", label: "Maybe later" },
                 { value: "rejected", label: "Passed" },
+                { value: "dnf", label: "Did not finish" },
                 { value: "read", label: `Read (${workspaceReadCount})` },
               ]}
               onSelect={(next) => selectDecisionFilter(next)}
@@ -8502,6 +8600,10 @@
             {#if decisionFilter === "maybe_later" || decisionFilter === "all"}
               <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
                 <strong>Maybe later</strong> never expires — books set aside are permanently hidden from Discover and weekly digests until you shortlist, mark read, pass, or return them to Discover.
+              </p>
+            {:else if decisionFilter === "dnf"}
+              <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
+                Did not finish books stay hidden from Discover and weekly digests without counting as Read.
               </p>
             {/if}
           </section>
@@ -8688,9 +8790,9 @@
           {#each viewVisibleBooks as book, index (book.id)}
             {@const releaseLabel = formatRelease(book.published_on, book.published_kind)}
             {@const savedWaitLabel = view === "saved" ? formatSavedWaitTime(book.saved_at) : null}
-            {@const decisionLabel = book.status === "maybe_later" ? "Maybe later" : book.status === "rejected" ? "Passed" : "Read"}
-            {@const decisionVariant = book.status === "maybe_later" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success"}
-            {@const rationaleLabel = book.status === "rejected" ? "Why Bookward showed this" : book.status === "maybe_later" ? "Why Bookward suggested this" : "Why this might be for you"}
+            {@const decisionLabel = book.status === "maybe_later" ? "Maybe later" : book.status === "rejected" ? "Passed" : book.status === "dnf" ? "Did not finish" : "Read"}
+            {@const decisionVariant = book.status === "maybe_later" || book.status === "dnf" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success"}
+            {@const rationaleLabel = book.status === "rejected" ? "Why Bookward showed this" : book.status === "maybe_later" || book.status === "dnf" ? "Why Bookward suggested this" : "Why this might be for you"}
             {@const synopsisText = (book.synopsis ?? "").trim()}
             {@const synopsisExpanded = expandedSynopses.has(book.id)}
             {@const showSynopsisToggle = synopsisExpanded || (measuredSynopses.has(book.id) ? overflowingSynopses.has(book.id) : synopsisText.length > 140)}
@@ -8837,7 +8939,7 @@
                     {/if}
                   </div>
                 </details>
-                {#if book.status === "saved" || book.status === "imported" || book.status === "maybe_later" || book.status === "rejected"}
+                {#if book.status === "saved" || book.status === "imported" || book.status === "maybe_later" || book.status === "rejected" || book.status === "dnf"}
                   {@const savedNote = book.note ?? ""}
                   {@const noteEditorOpen = openBookNoteIds.has(book.id)}
                   {@const noteDraft = Object.prototype.hasOwnProperty.call(bookNoteDrafts, book.id) ? bookNoteDrafts[book.id] : savedNote}
@@ -9019,6 +9121,27 @@
                               openMarkRead(book, { historical: true });
                             }}
                           ><BookOpen size={14} aria-hidden="true" /> Mark Read</button>
+                          <form
+                            method="POST"
+                            action="?/decide"
+                            class="mt-2"
+                            use:enhance={setPending(`dnf-${book.id}`, (formData) => {
+                              close(true);
+                              return optimisticDecision(formData);
+                            })}
+                          >
+                            <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                            <input type="hidden" name="id" value={book.id} />
+                            <input type="hidden" name="status" value="dnf" />
+                            {#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}
+                            <button
+                              type="submit"
+                              data-card-action="dnf"
+                              class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-warning"
+                              aria-label={`Did not finish: ${book.title} by ${book.author}`}
+                              aria-busy={isPending(`dnf-${book.id}`)}
+                            >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<BookX size={14} aria-hidden="true" />{/if} Did not finish</button>
+                          </form>
                           {#if book.author.trim()}
                             <form
                               method="POST"
@@ -9078,7 +9201,11 @@
                           author: book.author,
                         })}
                     ><Sparkles size={15} aria-hidden="true" /> Find similar</button>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`dnf-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="dnf" /><button type="submit" data-card-action="dnf" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Did not finish: ${book.title} by ${book.author}`} aria-disabled={isPending(`dnf-${book.id}`)} aria-busy={isPending(`dnf-${book.id}`)}>{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
+                    </form>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
                     </form>
@@ -9100,7 +9227,11 @@
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" /><button type="submit" data-card-action="pass" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} aria-disabled={isPending(`pass-${book.id}`)} aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={15} />{/if} Pass</button>
                     </form>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`dnf-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="dnf" /><button type="submit" data-card-action="dnf" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Did not finish: ${book.title} by ${book.author}`} aria-disabled={isPending(`dnf-${book.id}`)} aria-busy={isPending(`dnf-${book.id}`)}>{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
+                    </form>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(4, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
                     </form>
@@ -9110,6 +9241,33 @@
                       </p>
                     {/if}
                   {:else if book.status === "rejected"}
+                    <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
+                    </form>
+                    <button
+                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(1, 20) }}
+                      type="button"
+                      data-card-action="mark-read"
+                      class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
+                      aria-label={`Mark Read: ${book.title} by ${book.author}`}
+                      aria-busy={markReadChunkLoadingBookId === book.id || undefined}
+                      onclick={() => openMarkRead(book)}
+                    >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`dnf-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="dnf" /><button type="submit" data-card-action="dnf" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Did not finish: ${book.title} by ${book.author}`} aria-disabled={isPending(`dnf-${book.id}`)} aria-busy={isPending(`dnf-${book.id}`)}>{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
+                    </form>
+                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
+                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
+                    </form>
+                    {#if !isBookRestorable(book)}
+                      <p class="w-full text-xs leading-5 text-surface-700-300">
+                        {disabledRestoreMessage(book)}
+                      </p>
+                    {/if}
+                  {:else if book.status === "dnf"}
                     <form in:fly={{ y: 8, duration: motionDuration(180) }} method="POST" action="?/decide" use:enhance={setPending(`save-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="saved" /><button type="submit" data-card-action="save" class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" aria-label={`Shortlist: ${book.title} by ${book.author}`} aria-disabled={isPending(`save-${book.id}`)} aria-busy={isPending(`save-${book.id}`)}>{#if isPending(`save-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<Bookmark size={15} />{/if} Shortlist</button>
@@ -9173,7 +9331,7 @@
               </div>
             {:else if viewHasMoreBooks}
               {#if !viewPaginationError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-2 preset-tonal-surface p-8 text-center">
-                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "decisions" ? (decisionFilter === "maybe_later" ? "More deferred books available" : decisionFilter === "rejected" ? "More passed books available" : "More past decisions available") : viewHasFilter ? "More matching recommendations available" : "More recommendations available"}</h2>
+                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "decisions" ? (decisionFilter === "maybe_later" ? "More deferred books available" : decisionFilter === "rejected" ? "More passed books available" : decisionFilter === "dnf" ? "More did not finish books available" : "More past decisions available") : viewHasFilter ? "More matching recommendations available" : "More recommendations available"}</h2>
                   <p class="max-w-md text-sm leading-6 text-surface-700-300">{view === "decisions" ? "You cleared this loaded page. Load the next page of decisions below to keep browsing." : "You cleared this loaded page. Load the next page of recommendations below to keep browsing."}</p>
                 </div>{/if}
             {:else if viewEmptyError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
@@ -9197,7 +9355,7 @@
                   aria-busy={view === "discover" ? discoverSessionStarting || discoverLoading : view === "decisions" ? decisionsLoading : false}
                 ><RefreshCw size={14} class={(view === "discover" && (discoverSessionStarting || discoverLoading)) || (view === "decisions" && decisionsLoading) ? "animate-spin" : ""} aria-hidden="true" /> Try again</button>
               </div>
-            {:else}<div in:scale={{ duration: motionDuration(260) }} class="card col-span-full flex min-h-72 flex-col items-center justify-center gap-4 border-dashed preset-tonal-surface p-8 text-center">
+            {:else if !(view === "decisions" && decisionFilter === "dnf" && (importedDnfLoading || filteredImportedDnfItems.length > 0))}<div in:scale={{ duration: motionDuration(260) }} class="card col-span-full flex min-h-72 flex-col items-center justify-center gap-4 border-dashed preset-tonal-surface p-8 text-center">
                 <span class="grid size-14 place-items-center rounded-full preset-tonal-primary">
                   {#if view === "discover" && !viewHasFilter && !digestRequested && !digestVisible && isPreparingDiscover}
                     <RefreshCw size={24} class="animate-spin" />
@@ -9206,8 +9364,8 @@
                   {/if}
                 </span>
                 <div>
-                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? "Similarity data is not cached yet" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? "Anchor book not found" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" ? "No past decisions" : digestPeriodRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
-                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? `Bookward has not cached an embedding for ${discoverSimilarAnchor.title || "this book"} under the active embedding model yet. Run scoring or check back once scoring finishes.` : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? "That book is no longer available in your library or catalog. Clear the similar filter to return to Discover." : viewHasFilter ? (view === "discover" && hasActiveDiscoverSimilar ? "Try clearing the search, genre, source, or similar filter to see more books." : view === "discover" && activeDiscoverSource ? "Change the search, genre, or source filter to see more books." : "Change the search or genre filter to see more books.") : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" ? "Books you pass on or set aside for later will appear here." : digestPeriodRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
+                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? "Similarity data is not cached yet" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? "Anchor book not found" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" && decisionFilter === "dnf" ? "No did not finish books" : view === "decisions" ? "No past decisions" : digestPeriodRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
+                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? `Bookward has not cached an embedding for ${discoverSimilarAnchor.title || "this book"} under the active embedding model yet. Run scoring or check back once scoring finishes.` : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? "That book is no longer available in your library or catalog. Clear the similar filter to return to Discover." : viewHasFilter ? (view === "discover" && hasActiveDiscoverSimilar ? "Try clearing the search, genre, source, or similar filter to see more books." : view === "discover" && activeDiscoverSource ? "Change the search, genre, or source filter to see more books." : "Change the search or genre filter to see more books.") : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" && decisionFilter === "dnf" ? "Books you mark as Did not finish—or import from a tracker's did-not-finish shelf—will appear here." : view === "decisions" ? "Books you pass on, set aside for later, or mark as Did not finish will appear here." : digestPeriodRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
                 </div>
                 {#if view === "saved" && shortlistTotalCount === 0}<button in:fly={{ y: 8, duration: motionDuration(220) }} type="button" class="btn btn-reflow preset-filled-primary-500" onclick={() => go("discover")}>Browse recommendations <ArrowRight size={16} /></button>{/if}
                 {#if viewHasFilter && !(view === "saved" && shortlistTotalCount === 0)}
@@ -9305,6 +9463,69 @@
               </button>
             </div>{/if}
         </section>
+        {#if view === "decisions" && decisionFilter === "dnf"}
+          {#if importedDnfLoading}
+            <section
+              class="mt-8 border-t border-surface-300-700/60 pt-8"
+              aria-label="Imported from trackers"
+              aria-busy="true"
+              data-imported-dnf-section
+            >
+              <div class="card flex min-h-24 items-center justify-center gap-3 preset-tonal-surface p-6 text-sm text-surface-700-300">
+                <RefreshCw size={16} class="animate-spin" aria-hidden="true" />
+                Loading imported did not finish books…
+              </div>
+            </section>
+          {:else if importedDnfError}
+            <section
+              class="mt-8 border-t border-surface-300-700/60 pt-8"
+              aria-label="Imported from trackers"
+              data-imported-dnf-section
+            >
+              <div class="card flex flex-col items-center justify-center gap-3 preset-tonal-surface p-6 text-center">
+                <InlineAlert message={importedDnfError} />
+                <button
+                  type="button"
+                  data-imported-dnf-retry
+                  class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+                  onclick={() => void loadImportedDnfItems(true)}
+                ><RefreshCw size={14} aria-hidden="true" /> Try again</button>
+              </div>
+            </section>
+          {:else if filteredImportedDnfItems.length > 0}
+            <section
+              class={viewVisibleBooks.length > 0 ? "mt-8 border-t border-surface-300-700/60 pt-8" : "mt-2"}
+              aria-label="Imported from trackers"
+              data-imported-dnf-section
+            >
+              <div class="mb-4">
+                <h2 class="text-reflow text-lg font-semibold text-surface-950-50">
+                  Imported from trackers ({filteredImportedDnfItems.length})
+                </h2>
+                <p class="mt-1 text-sm leading-6 text-surface-700-300">
+                  Synced read-only from your reading trackers and hidden from Discover.
+                </p>
+              </div>
+              <ul class="card divide-y divide-surface-200-800 border border-surface-300-700/60 preset-filled-surface-50-950 overflow-hidden">
+                {#each filteredImportedDnfItems as shelfItem (shelfItem.id)}
+                  {@const trackerLabel = shelfItem.source_label || formatReadingSourceProvider(shelfItem.source)}
+                  <li
+                    data-imported-dnf-item={shelfItem.id}
+                    class="flex flex-wrap items-center justify-between gap-3 px-5 py-4"
+                  >
+                    <div class="min-w-0 flex-1">
+                      <p class="text-reflow font-semibold text-surface-950-50">{shelfItem.title}</p>
+                      <p class="text-reflow text-sm text-surface-700-300">
+                        {shelfItem.author}{shelfItem.additional_authors ? `, ${shelfItem.additional_authors}` : ""}
+                      </p>
+                    </div>
+                    <span class="badge shrink-0 preset-tonal-surface">{trackerLabel}</span>
+                  </li>
+                {/each}
+              </ul>
+            </section>
+          {/if}
+        {/if}
         {:else if ReadingHistoryPanelComponent}
           {@const ReadingHistoryPanel = ReadingHistoryPanelComponent}
           <ReadingHistoryPanel
