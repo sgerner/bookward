@@ -1267,15 +1267,32 @@ async def score_all(
         await _checkpoint_stage()
 
     with embedding_target_fence_scope(fence):
-        read_vectors = await cached_vectors(
+        all_read_vectors = await cached_vectors(
             embedder,
             "read",
-            reads,
+            read_identity_history,
             expected_fence=fence,
             _as_numpy=True,
         )
         await _checkpoint_stage()
-        expected_dimensions = await asyncio.to_thread(_vector_dimensions, read_vectors)
+        expected_dimensions = await asyncio.to_thread(
+            _vector_dimensions, all_read_vectors
+        )
+        all_read_vectors_by_id = {
+            int(item["id"]): vector
+            for item, vector in zip(read_identity_history, all_read_vectors, strict=True)
+        }
+        read_vectors = _CachedVectorList(
+            (all_read_vectors_by_id[int(item["id"])] for item in reads),
+            entity_type=getattr(all_read_vectors, "entity_type", "read"),
+            embedding_backend=getattr(all_read_vectors, "embedding_backend", None),
+            embedding_model=getattr(all_read_vectors, "embedding_model", None),
+            document_hashes=getattr(all_read_vectors, "document_hashes", None),
+            embedding_rows=getattr(all_read_vectors, "embedding_rows", None),
+            queried_ids=getattr(all_read_vectors, "queried_ids", None),
+        )
+        all_read_vectors = None
+        all_read_vectors_by_id = None
         all_candidate_vectors = await cached_vectors(
             embedder,
             "candidate",
@@ -1506,11 +1523,11 @@ async def rebuild_all_embeddings(
 ):
     """Generate a fresh embedding set for every stored read and candidate.
 
-    Scoring intentionally embeds only rated reads and active candidates for
-    speed. A provider/model change needs a stronger guarantee: every stored
-    entity should be ready for the next scoring or discovery run. Existing
-    vectors for the selected provider are replaced only after the complete
-    replacement set has been generated successfully.
+    Scoring intentionally embeds all reads and active candidates for speed.
+    A provider/model change needs a stronger guarantee: every stored entity
+    should be ready for the next scoring or discovery run. Existing vectors
+    for the selected provider are replaced only after the complete replacement
+    set has been generated successfully.
     """
     fence, embedder, reads, candidates = await run_fenced_write_stage(
         _load_rebuild_inputs_stage,

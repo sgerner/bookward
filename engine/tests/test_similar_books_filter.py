@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import numpy as np
@@ -5,8 +6,8 @@ from fastapi.testclient import TestClient
 
 from auth_helpers import authenticated_headers
 
-from afterword_engine import embeddings, main
-from afterword_engine.database import initialize, normalize_key, transaction
+from afterword_engine import embeddings, main, scoring
+from afterword_engine.database import initialize, normalize_key, rows, transaction
 
 
 def _insert_source(con, name: str, url: str) -> int:
@@ -50,7 +51,7 @@ def _insert_candidate(
     return cid
 
 
-def _insert_read(con, *, title: str, author: str, rating: float = 5.0) -> int:
+def _insert_read(con, *, title: str, author: str, rating: float | None = 5.0) -> int:
     cur = con.execute(
         "INSERT INTO reads(title, author, rating, source) VALUES (?, ?, ?, 'manual')",
         (title, author, rating),
@@ -333,3 +334,188 @@ def test_similar_filter_rejects_both_params_with_400_and_handles_uncached_anchor
         assert missing.json() == []
         missing_anchor = json.loads(missing.headers["X-Bookward-Similar-Anchor"])
         assert missing_anchor["cache_status"] == "not_found"
+
+
+def test_score_all_caches_unrated_read_embeddings_without_changing_taste_scores():
+    initialize(seed_demo=False)
+    with transaction() as con:
+        _set_embedding_target(con, backend="local", model="hashing-768")
+        source_id = _insert_source(con, "Speculative Feed", "https://example.com/spec.xml")
+        rated_id = _insert_read(
+            con,
+            title="Piranesi",
+            author="Susanna Clarke",
+            rating=5.0,
+        )
+        cand_ocean_id = _insert_candidate(
+            con,
+            title="Deep Sea Cartography",
+            author="Nora Calder",
+            source_id=source_id,
+            score=0.0,
+            status="new",
+            genres=["Oceanography", "History"],
+            description="Deep sea cartography expeditions and maritime charts by Nora Calder.",
+        )
+        cand_botany_id = _insert_candidate(
+            con,
+            title="Botanical Glasshouses",
+            author="Hector Vance",
+            source_id=source_id,
+            score=0.0,
+            status="new",
+            genres=["Botany", "Architecture"],
+            description="Botanical glasshouses and conservatory floras by Hector Vance.",
+        )
+        cand_labyrinth_id = _insert_candidate(
+            con,
+            title="The House of Tides",
+            author="Susanna Clarke",
+            source_id=source_id,
+            score=0.0,
+            status="new",
+            genres=["Fantasy"],
+            description="Labyrinthine halls and statues echoing Piranesi.",
+        )
+
+    assert asyncio.run(scoring.score_all()) == 3
+    rated_only_scores = {
+        int(row["id"]): (float(row["score"]), row["explanation"])
+        for row in rows("SELECT id, score, explanation FROM candidates ORDER BY id")
+    }
+
+    with transaction() as con:
+        unrated_none_id = _insert_read(
+            con,
+            title="Deep Sea Cartography Notes",
+            author="Nora Calder",
+            rating=None,
+        )
+        unrated_zero_id = _insert_read(
+            con,
+            title="Botanical Glasshouses Field Guide",
+            author="Hector Vance",
+            rating=0,
+        )
+
+    assert asyncio.run(scoring.score_all()) == 3
+    with_unrated_scores = {
+        int(row["id"]): (float(row["score"]), row["explanation"])
+        for row in rows("SELECT id, score, explanation FROM candidates ORDER BY id")
+    }
+    assert with_unrated_scores == rated_only_scores
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+
+        res_none = client.get(
+            f"/api/recommendations?status=recommended&similar_to_read={unrated_none_id}&limit=10",
+            headers=headers,
+        )
+        assert res_none.status_code == 200
+        anchor_none = json.loads(res_none.headers["X-Bookward-Similar-Anchor"])
+        assert anchor_none == {
+            "entity_type": "read",
+            "entity_id": unrated_none_id,
+            "title": "Deep Sea Cartography Notes",
+            "author": "Nora Calder",
+            "cache_status": "cached",
+        }
+        items_none = res_none.json()
+        assert len(items_none) == 3
+        assert items_none[0]["id"] == cand_ocean_id
+
+        res_zero = client.get(
+            f"/api/recommendations?status=recommended&similar_to_read={unrated_zero_id}&limit=10",
+            headers=headers,
+        )
+        assert res_zero.status_code == 200
+        anchor_zero = json.loads(res_zero.headers["X-Bookward-Similar-Anchor"])
+        assert anchor_zero == {
+            "entity_type": "read",
+            "entity_id": unrated_zero_id,
+            "title": "Botanical Glasshouses Field Guide",
+            "author": "Hector Vance",
+            "cache_status": "cached",
+        }
+        items_zero = res_zero.json()
+        assert len(items_zero) == 3
+        assert items_zero[0]["id"] == cand_botany_id
+
+        res_rated = client.get(
+            f"/api/recommendations?status=recommended&similar_to_read={rated_id}&limit=10",
+            headers=headers,
+        )
+        assert res_rated.status_code == 200
+        anchor_rated = json.loads(res_rated.headers["X-Bookward-Similar-Anchor"])
+        assert anchor_rated["cache_status"] == "cached"
+        assert res_rated.json()[0]["id"] == cand_labyrinth_id
+
+
+def test_score_all_caches_embeddings_when_all_reads_are_unrated():
+    initialize(seed_demo=False)
+    with transaction() as con:
+        _set_embedding_target(con, backend="local", model="hashing-768")
+        source_id = _insert_source(con, "Unrated Feed", "https://example.com/unrated.xml")
+        unrated_none_id = _insert_read(
+            con,
+            title="Glacier Fieldwork",
+            author="Astrid Lind",
+            rating=None,
+        )
+        unrated_zero_id = _insert_read(
+            con,
+            title="Clockwork Navigation",
+            author="Tomasz Kowalski",
+            rating=0,
+        )
+        cand_glacier_id = _insert_candidate(
+            con,
+            title="Glacier Fieldwork Atlas",
+            author="Astrid Lind",
+            source_id=source_id,
+            score=0.0,
+            status="new",
+            genres=["Earth Science"],
+            description="Glacier fieldwork and polar ice expeditions by Astrid Lind.",
+        )
+        cand_clockwork_id = _insert_candidate(
+            con,
+            title="Clockwork Navigation Tables",
+            author="Tomasz Kowalski",
+            source_id=source_id,
+            score=0.0,
+            status="new",
+            genres=["History"],
+            description="Clockwork navigation instruments and marine chronometers by Tomasz Kowalski.",
+        )
+
+    assert asyncio.run(scoring.score_all()) == 2
+
+    cached_reads = {
+        int(row["entity_id"]): int(row["dimensions"])
+        for row in rows(
+            "SELECT entity_id, dimensions FROM embeddings "
+            "WHERE entity_type='read' AND backend='local' AND model='hashing-768'"
+        )
+    }
+    assert cached_reads == {unrated_none_id: 768, unrated_zero_id: 768}
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+
+        res_none = client.get(
+            f"/api/recommendations?status=recommended&similar_to_read={unrated_none_id}&limit=10",
+            headers=headers,
+        )
+        assert res_none.status_code == 200
+        assert json.loads(res_none.headers["X-Bookward-Similar-Anchor"])["cache_status"] == "cached"
+        assert [item["id"] for item in res_none.json()] == [cand_glacier_id, cand_clockwork_id]
+
+        res_zero = client.get(
+            f"/api/recommendations?status=recommended&similar_to_read={unrated_zero_id}&limit=10",
+            headers=headers,
+        )
+        assert res_zero.status_code == 200
+        assert json.loads(res_zero.headers["X-Bookward-Similar-Anchor"])["cache_status"] == "cached"
+        assert [item["id"] for item in res_zero.json()] == [cand_clockwork_id, cand_glacier_id]
