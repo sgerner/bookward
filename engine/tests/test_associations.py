@@ -1176,6 +1176,200 @@ def test_openlibrary_clean_empty_200_completes_as_empty(database, monkeypatch):
     ) == {"last_status": "empty:0"}
 
 
+def test_openlibrary_partial_list_fetch_failure_preserves_successful_list_results():
+    list_fetches: list[str] = []
+
+    class PartialListClient:
+        async def get_json(self, path, params=None):
+            if path == "/search.json":
+                title = (params or {}).get("title")
+                return {
+                    "docs": [
+                        {
+                            "key": "OL1W",
+                            "title": title,
+                            "author_name": ["Author 1"],
+                        }
+                    ]
+                }
+            if path == "/works/OL1W/lists.json":
+                return {
+                    "entries": [
+                        {
+                            "url": "/people/r/lists/OL1L",
+                            "name": "Flaky List",
+                            "seed_count": 5,
+                        },
+                        {
+                            "url": "/people/r/lists/OL2L",
+                            "name": "Healthy List",
+                            "seed_count": 5,
+                        },
+                    ]
+                }
+            if path == "/people/r/lists/OL1L/seeds.json":
+                list_fetches.append(path)
+                raise httpx.ConnectTimeout("transient list timeout")
+            if path == "/people/r/lists/OL2L/seeds.json":
+                list_fetches.append(path)
+                return {
+                    "entries": [
+                        {
+                            "key": "/works/OL99W",
+                            "title": "Healthy List Pick",
+                            "authors": [{"name": "Good Author"}],
+                        }
+                    ]
+                }
+            raise AssertionError(f"unexpected path: {path}")
+
+    provider = OpenLibraryListProvider(
+        client=PartialListClient(),
+        max_seeds=1,
+        max_lists_per_seed=2,
+        max_consecutive_failures=1,
+    )
+    reads = [{"id": 1, "title": "Seed 1", "author": "Author 1", "rating": 5}]
+
+    result = asyncio.run(provider.collect(reads))
+
+    assert list_fetches == [
+        "/people/r/lists/OL1L/seeds.json",
+        "/people/r/lists/OL2L/seeds.json",
+    ]
+    assert [(item.title, item.author) for item in result] == [
+        ("Healthy List Pick", "Good Author")
+    ]
+
+
+def test_openlibrary_completed_empty_list_lookups_complete_as_empty(database):
+    class EmptyListClient:
+        async def get_json(self, path, params=None):
+            if path == "/search.json":
+                title = (params or {}).get("title")
+                work_num = "1" if title == "Seed 1" else "2"
+                return {
+                    "docs": [
+                        {
+                            "key": f"OL{work_num}W",
+                            "title": title,
+                            "author_name": [f"Author {work_num}"],
+                        }
+                    ]
+                }
+            if path == "/works/OL1W/lists.json":
+                return {"entries": []}
+            if path == "/works/OL2W/lists.json":
+                return {
+                    "entries": [
+                        {
+                            "url": "/people/r/lists/OL2L",
+                            "name": "Empty List",
+                            "seed_count": 3,
+                        }
+                    ]
+                }
+            if path == "/people/r/lists/OL2L/seeds.json":
+                return {"entries": []}
+            raise AssertionError(f"unexpected path: {path}")
+
+    provider = OpenLibraryListProvider(
+        client=EmptyListClient(),
+        max_seeds=2,
+        max_lists_per_seed=2,
+        max_consecutive_failures=1,
+    )
+    reads = [
+        {"id": 1, "title": "Seed 1", "author": "Author 1", "rating": 5},
+        {"id": 2, "title": "Seed 2", "author": "Author 2", "rating": 5},
+    ]
+
+    result = asyncio.run(run_association_provider(provider, reads, persist=True))
+
+    assert result.status == "complete"
+    assert result.edges == 0
+    assert row("SELECT status,error FROM association_runs WHERE provider='openlibrary_lists'") == {
+        "status": "complete",
+        "error": None,
+    }
+    assert row(
+        "SELECT last_status FROM sources WHERE url='association://openlibrary_lists'"
+    ) == {"last_status": "empty:0"}
+
+
+def test_openlibrary_all_selected_list_fetches_failing_trips_breaker_and_records_failed_run(
+    database,
+):
+    search_calls = 0
+    list_fetch_calls = 0
+
+    class FailingListsClient:
+        async def get_json(self, path, params=None):
+            nonlocal search_calls, list_fetch_calls
+            if path == "/search.json":
+                search_calls += 1
+                title = (params or {}).get("title") or ""
+                idx = title.split()[-1]
+                return {
+                    "docs": [
+                        {
+                            "key": f"OL{idx}W",
+                            "title": title,
+                            "author_name": [f"Author {idx}"],
+                        }
+                    ]
+                }
+            if path.endswith("/lists.json"):
+                work_id = path.split("/")[2]
+                return {
+                    "entries": [
+                        {
+                            "url": f"/people/r/lists/{work_id}L1",
+                            "name": "Failing List 1",
+                            "seed_count": 4,
+                        },
+                        {
+                            "url": f"/people/r/lists/{work_id}L2",
+                            "name": "Failing List 2",
+                            "seed_count": 4,
+                        },
+                    ]
+                }
+            if path.endswith("/seeds.json"):
+                list_fetch_calls += 1
+                raise httpx.ConnectTimeout("list fetch timed out")
+            raise AssertionError(f"unexpected path: {path}")
+
+    provider = OpenLibraryListProvider(
+        client=FailingListsClient(),
+        max_seeds=5,
+        max_lists_per_seed=2,
+        max_consecutive_failures=3,
+    )
+    reads = [
+        {"id": i, "title": f"Seed {i}", "author": f"Author {i}", "rating": 5}
+        for i in range(1, 6)
+    ]
+
+    with pytest.raises(httpx.ConnectTimeout):
+        asyncio.run(run_association_provider(provider, reads, persist=True))
+
+    # Each seed had all selected list fetches fail, feeding 3 consecutive failures into the breaker.
+    assert search_calls == 3
+    assert list_fetch_calls == 6
+    failed_run = row(
+        "SELECT status,error FROM association_runs WHERE provider='openlibrary_lists'"
+    )
+    assert failed_run is not None
+    assert failed_run["status"] == "failed"
+    assert failed_run["error"]
+    source = row(
+        "SELECT last_status FROM sources WHERE url='association://openlibrary_lists'"
+    )
+    assert source is not None
+    assert source["last_status"].startswith("error:")
+
+
 @pytest.mark.parametrize("status_code", [401, 403, 429])
 @respx.mock
 def test_google_books_fatal_status_aborts_after_first_request_and_sanitizes_run_error(

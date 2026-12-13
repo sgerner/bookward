@@ -376,6 +376,8 @@ class OpenLibraryListProvider:
                         selected_lists.append((entry, list_url))
                     if len(selected_lists) >= self.max_lists_per_seed:
                         break
+                succeeded_lists = 0
+                last_list_error: httpx.HTTPError | ValueError | None = None
                 for list_entry, list_url in selected_lists:
                     if breaker.should_stop():
                         break
@@ -384,7 +386,9 @@ class OpenLibraryListProvider:
                     except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
                         if is_fatal_provider_error(exc):
                             raise
+                        last_list_error = exc
                         continue
+                    succeeded_lists += 1
                     list_name = _clean(list_entry.get("name"), 300)
                     for position, entry in enumerate(entries[: self.max_items_per_list], start=1):
                         if breaker.should_stop():
@@ -428,6 +432,8 @@ class OpenLibraryListProvider:
                                 },
                             )
                         )
+                if selected_lists and succeeded_lists == 0 and last_list_error is not None:
+                    raise last_list_error
             except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
                 # A provider failure for one seed must not discard evidence
                 # already collected for other seeds, while sustained outages
