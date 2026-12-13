@@ -15,6 +15,7 @@ describe("inline personal note editor and local note search on Shortlist and His
           import { flushSync, mount } from "svelte";
           import { goto } from "$app/navigation";
           import ReaderPage from "./+page.svelte";
+          import SettingsView from "../lib/components/reader/SettingsView.svelte";
 
           const makeBook = (
             id: number,
@@ -102,6 +103,7 @@ describe("inline personal note editor and local note search on Shortlist and His
               saved: true,
               decisions: true,
               history: true,
+              settings: true,
             },
             backupStatus: {
               enabled: false,
@@ -110,7 +112,14 @@ describe("inline personal note editor and local note search on Shortlist and His
               last_success_at: null,
               last_error: null,
               next_backup_at: null,
-              backups: [],
+              backups: [
+                {
+                  id: "snap-notes-1",
+                  created_at: "2026-03-01T00:00:00Z",
+                  trigger: "manual",
+                  size_bytes: 2048,
+                },
+              ],
             },
             digestReview: { requested: false, ids: [], books: [] },
             sources: [],
@@ -152,6 +161,8 @@ describe("inline personal note editor and local note search on Shortlist and His
                 last_period: "",
                 last_delivery: null,
               },
+              api_tokens: [],
+              muted_authors: [],
             },
             catalog_quality: {
               total: 6,
@@ -165,10 +176,17 @@ describe("inline personal note editor and local note search on Shortlist and His
             api_tokens: [],
             initialView: "saved",
             activeView: "saved",
+            initialSettingsView: SettingsView,
           };
 
           const noteCalls: Array<{ url: string; method: string; body: string }> = [];
           let failNextNoteSave = false;
+          let holdNextNoteSave = false;
+          let deferredNoteResolvers: Array<{
+            resolve: (response: Response) => void;
+            note: string;
+            id: number;
+          }> = [];
 
           const realFetch = window.fetch.bind(window);
           window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -176,6 +194,16 @@ describe("inline personal note editor and local note search on Shortlist and His
             if (url.includes("/api/recommendations/") && url.endsWith("/note")) {
               const body = typeof init?.body === "string" ? init.body : "";
               noteCalls.push({ url, method: init?.method ?? "GET", body });
+              const parsed = JSON.parse(body || "{}") as { note?: string };
+              const idMatch = new RegExp("/recommendations/(\\\\d+)/note$").exec(url);
+              const noteText = typeof parsed.note === "string" ? parsed.note : "";
+              const bookId = Number(idMatch?.[1] ?? 0);
+              if (holdNextNoteSave) {
+                holdNextNoteSave = false;
+                return await new Promise<Response>((resolve) => {
+                  deferredNoteResolvers.push({ resolve, note: noteText, id: bookId });
+                });
+              }
               if (failNextNoteSave) {
                 failNextNoteSave = false;
                 return new Response(
@@ -183,12 +211,10 @@ describe("inline personal note editor and local note search on Shortlist and His
                   { status: 502, headers: { "content-type": "application/json" } },
                 );
               }
-              const parsed = JSON.parse(body || "{}") as { note?: string };
-              const idMatch = new RegExp("/recommendations/(\\\\d+)/note$").exec(url);
               return new Response(
                 JSON.stringify({
-                  id: Number(idMatch?.[1] ?? 0),
-                  note: typeof parsed.note === "string" ? parsed.note : "",
+                  id: bookId,
+                  note: noteText,
                   status: "saved",
                   job_id: null,
                 }),
@@ -201,8 +227,8 @@ describe("inline personal note editor and local note search on Shortlist and His
               const status = parsedUrl.searchParams.get("status") ?? "";
               const pool =
                 status === "decisions" || status === "maybe_later" || status === "rejected"
-                  ? initialData.decisions
-                  : initialData.books;
+                  ? pageProps.data.decisions
+                  : pageProps.data.books;
               const items = pool.filter((item) => {
                 if (status === "maybe_later" || status === "rejected") {
                   if (item.status !== status) return false;
@@ -222,10 +248,98 @@ describe("inline personal note editor and local note search on Shortlist and His
             return realFetch(input, init);
           };
 
+          const pageProps = $state({
+            data: initialData,
+            form: null as Record<string, unknown> | null,
+          });
+
+          (window as unknown as Record<string, unknown>).__mockFormAction = async ({
+            action,
+          }: {
+            action: URL;
+          }) => {
+            if (action.search.includes("restoreBackup")) {
+              return {
+                result: {
+                  type: "success",
+                  status: 200,
+                  data: {
+                    message: "Backup restored.",
+                    reloadWorkspace: false,
+                  },
+                },
+              };
+            }
+            return {
+              result: { type: "success", status: 200, data: {} },
+            };
+          };
+
           (window as unknown as Record<string, unknown>).__bookNotesHarness = {
             getNoteCalls: () => noteCalls,
             setFailNextNoteSave: (next: boolean) => {
               failNextNoteSave = next;
+            },
+            setHoldNextNoteSave: (next: boolean) => {
+              holdNextNoteSave = next;
+            },
+            getDeferredCount: () => deferredNoteResolvers.length,
+            resolveNextDeferredNoteSave: (options?: {
+              ok?: boolean;
+              note?: string;
+              errorMessage?: string;
+            }) => {
+              const entry = deferredNoteResolvers.shift();
+              if (!entry) return false;
+              if (options?.ok === false) {
+                entry.resolve(
+                  new Response(
+                    JSON.stringify({
+                      message: options.errorMessage ?? "Stale save failed.",
+                    }),
+                    { status: 502, headers: { "content-type": "application/json" } },
+                  ),
+                );
+                return true;
+              }
+              entry.resolve(
+                new Response(
+                  JSON.stringify({
+                    id: entry.id,
+                    note: options?.note ?? entry.note,
+                    status: "saved",
+                    job_id: null,
+                  }),
+                  { status: 200, headers: { "content-type": "application/json" } },
+                ),
+              );
+              return true;
+            },
+            switchProfile: (
+              nextProfileId: string,
+              nextBooks?: Array<{
+                id: number;
+                title: string;
+                author: string;
+                status: string;
+                score: number;
+                note?: string;
+              }>,
+            ) => {
+              const books = nextBooks
+                ? nextBooks.map((b) =>
+                    makeBook(b.id, b.title, b.author, b.status, b.score, b.note ?? ""),
+                  )
+                : initialData.books.map((b) => ({ ...b }));
+              pageProps.data = {
+                ...initialData,
+                user: {
+                  ...initialData.user,
+                  profile_id: nextProfileId,
+                },
+                books,
+              };
+              flushSync();
             },
             goToView: async (view: string) => {
               await goto("/?view=" + view);
@@ -236,7 +350,7 @@ describe("inline personal note editor and local note search on Shortlist and His
           const target = document.getElementById("app") ?? document.body;
           mount(ReaderPage, {
             target,
-            props: { data: initialData as never, form: null },
+            props: pageProps as never,
           });
           flushSync();
         `,
@@ -387,5 +501,268 @@ describe("inline personal note editor and local note search on Shortlist and His
     })()`);
     expect(discoverState.cardIds).toEqual([101]);
     expect(discoverState.noteControlCount).toBe(0);
+  });
+
+  it("restores focus across Escape, Cancel, Save, and Clear exits and announces save, clear, and error outcomes", async () => {
+    const result = await session.evaluate<{
+      escapeActiveAttr: string | null;
+      cancelActiveAttr: string | null;
+      validationActiveId: string | null;
+      validationAlertText: string;
+      saveErrorActiveId: string | null;
+      saveErrorAlertText: string;
+      saveSuccessActiveAttr: string | null;
+      saveSuccessStatusText: string;
+      clearSuccessActiveAttr: string | null;
+      clearSuccessStatusText: string;
+      nonStealingActiveAriaLabel: string | null;
+      nonStealingSavedNote: string;
+    }>(`(async () => {
+      window.__bookNotesHarness.switchProfile('profile-focus-1', [
+        { id: 201, title: 'The Left Hand of Darkness', author: 'Ursula K. Le Guin', status: 'saved', score: 94, note: 'Winter cabin trip shortlist' },
+        { id: 202, title: 'A Psalm for the Wild-Built', author: 'Becky Chambers', status: 'saved', score: 91, note: '' },
+      ]);
+      await window.__bookNotesHarness.goToView('saved');
+      await new Promise((r) => setTimeout(r, 40));
+
+      const readLiveRegions = (role) =>
+        Array.from(document.querySelectorAll('#main-content [role="' + role + '"]'))
+          .map((el) => el.textContent?.trim() ?? '')
+          .filter(Boolean)
+          .join(' | ');
+
+      // 1. Escape exit on a card with an existing note -> focus returns to [data-edit-book-note="201"]
+      document.querySelector('[data-edit-book-note="201"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      const textarea201 = document.getElementById('book-note-201');
+      textarea201.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 40));
+      const escapeActiveAttr = document.activeElement?.getAttribute('data-edit-book-note') ?? null;
+
+      // 2. Cancel exit on a card without a saved note -> focus returns to [data-add-book-note="202"]
+      document.querySelector('[data-add-book-note="202"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      const cancelBtn202 = document.querySelector('[data-cancel-book-note="202"]');
+      cancelBtn202.focus();
+      cancelBtn202.click();
+      await new Promise((r) => setTimeout(r, 40));
+      const cancelActiveAttr = document.activeElement?.getAttribute('data-add-book-note') ?? null;
+
+      // 3. Validation error (> 10,000 chars) -> focus stays on #book-note-202 and announces error
+      document.querySelector('[data-add-book-note="202"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      const textarea202 = document.getElementById('book-note-202');
+      textarea202.value = 'x'.repeat(10005);
+      textarea202.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+      document.querySelector('[data-save-book-note="202"]').click();
+      await new Promise((r) => setTimeout(r, 50));
+      const validationActiveId = document.activeElement?.id ?? null;
+      const validationAlertText = readLiveRegions('alert');
+
+      // 4. Server save error -> focus stays on #book-note-202 and announces error
+      textarea202.value = 'Tea-time reading pick';
+      textarea202.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+      window.__bookNotesHarness.setFailNextNoteSave(true);
+      document.querySelector('[data-save-book-note="202"]').click();
+      await new Promise((r) => setTimeout(r, 60));
+      const saveErrorActiveId = document.activeElement?.id ?? null;
+      const saveErrorAlertText = readLiveRegions('alert');
+
+      // 5. Save exit -> focus restores to [data-edit-book-note="202"] and announces success
+      document.querySelector('[data-save-book-note="202"]').click();
+      await new Promise((r) => setTimeout(r, 60));
+      const saveSuccessActiveAttr = document.activeElement?.getAttribute('data-edit-book-note') ?? null;
+      const saveSuccessStatusText = readLiveRegions('status');
+
+      // 6. Clear exit -> focus restores to [data-add-book-note="202"] and announces cleared
+      document.querySelector('[data-edit-book-note="202"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      document.querySelector('[data-clear-book-note="202"]').click();
+      await new Promise((r) => setTimeout(r, 60));
+      const clearSuccessActiveAttr = document.activeElement?.getAttribute('data-add-book-note') ?? null;
+      const clearSuccessStatusText = readLiveRegions('status');
+
+      // 7. Non-stealing focus during async save -> moving focus outside the form keeps focus there
+      document.querySelector('[data-add-book-note="202"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      const textareaAsync = document.getElementById('book-note-202');
+      textareaAsync.value = 'Async save without stealing focus';
+      textareaAsync.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+      window.__bookNotesHarness.setHoldNextNoteSave(true);
+      document.querySelector('[data-save-book-note="202"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      const searchInput = document.querySelector('input[aria-label="Search shortlist"]');
+      searchInput.focus();
+      window.__bookNotesHarness.resolveNextDeferredNoteSave({ ok: true });
+      await new Promise((r) => setTimeout(r, 60));
+      const nonStealingActiveAriaLabel = document.activeElement?.getAttribute('aria-label') ?? null;
+      const nonStealingSavedNote = document.querySelector('[data-book-note-display="202"] p')?.textContent?.trim() ?? '';
+
+      return {
+        escapeActiveAttr,
+        cancelActiveAttr,
+        validationActiveId,
+        validationAlertText,
+        saveErrorActiveId,
+        saveErrorAlertText,
+        saveSuccessActiveAttr,
+        saveSuccessStatusText,
+        clearSuccessActiveAttr,
+        clearSuccessStatusText,
+        nonStealingActiveAriaLabel,
+        nonStealingSavedNote,
+      };
+    })()`);
+
+    expect(result.escapeActiveAttr).toBe("201");
+    expect(result.cancelActiveAttr).toBe("202");
+    expect(result.validationActiveId).toBe("book-note-202");
+    expect(result.validationAlertText).toContain("10,000");
+    expect(result.saveErrorActiveId).toBe("book-note-202");
+    expect(result.saveErrorAlertText).toContain("Engine temporarily unavailable.");
+    expect(result.saveSuccessActiveAttr).toBe("202");
+    expect(result.saveSuccessStatusText).toContain("Saved personal note for A Psalm for the Wild-Built.");
+    expect(result.clearSuccessActiveAttr).toBe("202");
+    expect(result.clearSuccessStatusText).toContain("Cleared personal note for A Psalm for the Wild-Built.");
+    expect(result.nonStealingActiveAriaLabel).toBe("Search shortlist");
+    expect(result.nonStealingSavedNote).toBe("Async save without stealing focus");
+  });
+
+  it("resets note state on profile switch and discards stale in-flight saves after profile switches and backup restores", async () => {
+    const result = await session.evaluate<{
+      formClosedOnSwitch: boolean;
+      profile2NoteAfterStaleSuccess: string;
+      profile2HasAddAfterStaleSuccess: boolean;
+      profile2StatusAfterStaleSuccess: string;
+      profile2AlertAfterStaleError: string;
+      profile2FormOpenAfterStaleError: boolean;
+      profile2ActiveAriaLabel: string | null;
+      backupNoteAfterStaleSuccess: string;
+      backupHasAddAfterStaleSuccess: boolean;
+      backupStatusAfterStaleSuccess: string;
+      backupActiveAriaLabel: string | null;
+    }>(`(async () => {
+      const readLiveRegions = (role) =>
+        Array.from(document.querySelectorAll('#main-content [role="' + role + '"]'))
+          .map((el) => el.textContent?.trim() ?? '')
+          .filter(Boolean)
+          .join(' | ');
+
+      // Start on profile-stale-1 with an open draft and an in-flight save on book 202
+      window.__bookNotesHarness.switchProfile('profile-stale-1', [
+        { id: 201, title: 'The Left Hand of Darkness', author: 'Ursula K. Le Guin', status: 'saved', score: 94, note: 'Profile 1 saved' },
+        { id: 202, title: 'A Psalm for the Wild-Built', author: 'Becky Chambers', status: 'saved', score: 91, note: '' },
+      ]);
+      await window.__bookNotesHarness.goToView('saved');
+      await new Promise((r) => setTimeout(r, 40));
+
+      document.querySelector('[data-add-book-note="202"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      const textarea1 = document.getElementById('book-note-202');
+      textarea1.value = 'Profile 1 in-flight note';
+      textarea1.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+      window.__bookNotesHarness.setHoldNextNoteSave(true);
+      document.querySelector('[data-save-book-note="202"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Also start a second deferred save on card 201 that will fail after profile switch
+      document.querySelector('[data-edit-book-note="201"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      const textarea201 = document.getElementById('book-note-201');
+      textarea201.value = 'Profile 1 failing note';
+      textarea201.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+      window.__bookNotesHarness.setHoldNextNoteSave(true);
+      document.querySelector('[data-save-book-note="201"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Switch to profile-stale-2 before either in-flight save settles
+      window.__bookNotesHarness.switchProfile('profile-stale-2', [
+        { id: 201, title: 'The Left Hand of Darkness', author: 'Ursula K. Le Guin', status: 'saved', score: 94, note: 'Profile 2 original note' },
+        { id: 202, title: 'A Psalm for the Wild-Built', author: 'Becky Chambers', status: 'saved', score: 91, note: '' },
+      ]);
+      await new Promise((r) => setTimeout(r, 40));
+      const formClosedOnSwitch = !document.querySelector('[data-book-note-form]');
+
+      const searchInput = document.querySelector('input[aria-label="Search shortlist"]');
+      searchInput.focus();
+
+      // Settle both stale saves (1st succeeds, 2nd fails)
+      window.__bookNotesHarness.resolveNextDeferredNoteSave({ ok: true, note: 'Profile 1 in-flight note' });
+      window.__bookNotesHarness.resolveNextDeferredNoteSave({ ok: false, errorMessage: 'Stale profile 1 error' });
+      await new Promise((r) => setTimeout(r, 60));
+
+      const profile2NoteAfterStaleSuccess = document.querySelector('[data-book-note-display="202"] p')?.textContent?.trim() ?? '';
+      const profile2HasAddAfterStaleSuccess = Boolean(document.querySelector('[data-add-book-note="202"]'));
+      const profile2StatusAfterStaleSuccess = readLiveRegions('status');
+      const profile2AlertAfterStaleError = readLiveRegions('alert');
+      const profile2FormOpenAfterStaleError = Boolean(document.querySelector('[data-book-note-form]'));
+      const profile2ActiveAriaLabel = document.activeElement?.getAttribute('aria-label') ?? null;
+
+      // Now verify backup restore invalidates an in-flight save on the SAME profile
+      document.querySelector('[data-add-book-note="202"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+      const textareaRestore = document.getElementById('book-note-202');
+      textareaRestore.value = 'Pre-restore in-flight note';
+      textareaRestore.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+      window.__bookNotesHarness.setHoldNextNoteSave(true);
+      document.querySelector('[data-save-book-note="202"]').click();
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Trigger restore-backup in Settings view
+      await window.__bookNotesHarness.goToView('settings');
+      await new Promise((r) => setTimeout(r, 60));
+      const restoreForm = document.querySelector('form[action="?/restoreBackup"]');
+      const confirmInput = restoreForm.querySelector('input[name="confirm"]');
+      confirmInput.value = 'RESTORE';
+      confirmInput.dispatchEvent(new Event('input', { bubbles: true }));
+      restoreForm.dispatchEvent(new SubmitEvent('submit', { bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 60));
+
+      // Return to Shortlist, focus search input, and settle the pre-restore in-flight save
+      await window.__bookNotesHarness.goToView('saved');
+      await new Promise((r) => setTimeout(r, 40));
+      const searchAfterRestore = document.querySelector('input[aria-label="Search shortlist"]');
+      searchAfterRestore.focus();
+      window.__bookNotesHarness.resolveNextDeferredNoteSave({ ok: true, note: 'Pre-restore in-flight note' });
+      await new Promise((r) => setTimeout(r, 60));
+
+      const backupNoteAfterStaleSuccess = document.querySelector('[data-book-note-display="202"] p')?.textContent?.trim() ?? '';
+      const backupHasAddAfterStaleSuccess = Boolean(document.querySelector('[data-add-book-note="202"]'));
+      const backupStatusAfterStaleSuccess = readLiveRegions('status');
+      const backupActiveAriaLabel = document.activeElement?.getAttribute('aria-label') ?? null;
+
+      return {
+        formClosedOnSwitch,
+        profile2NoteAfterStaleSuccess,
+        profile2HasAddAfterStaleSuccess,
+        profile2StatusAfterStaleSuccess,
+        profile2AlertAfterStaleError,
+        profile2FormOpenAfterStaleError,
+        profile2ActiveAriaLabel,
+        backupNoteAfterStaleSuccess,
+        backupHasAddAfterStaleSuccess,
+        backupStatusAfterStaleSuccess,
+        backupActiveAriaLabel,
+      };
+    })()`);
+
+    expect(result.formClosedOnSwitch).toBe(true);
+    expect(result.profile2NoteAfterStaleSuccess).toBe("");
+    expect(result.profile2HasAddAfterStaleSuccess).toBe(true);
+    expect(result.profile2StatusAfterStaleSuccess).not.toContain("Saved personal note");
+    expect(result.profile2AlertAfterStaleError).not.toContain("Stale profile 1 error");
+    expect(result.profile2FormOpenAfterStaleError).toBe(false);
+    expect(result.profile2ActiveAriaLabel).toBe("Search shortlist");
+
+    expect(result.backupNoteAfterStaleSuccess).toBe("");
+    expect(result.backupHasAddAfterStaleSuccess).toBe(true);
+    expect(result.backupStatusAfterStaleSuccess).not.toContain("Saved personal note");
+    expect(result.backupActiveAriaLabel).toBe("Search shortlist");
   });
 });

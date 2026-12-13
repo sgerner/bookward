@@ -589,21 +589,23 @@ def digest_is_due(values: dict | None = None, at: datetime | None = None) -> boo
     ]
     if not pending_channels:
         return False
-    eligible_failures = [
+    cooldown_deliveries = [
         deliveries[channel]
         for channel in pending_channels
-        if deliveries.get(channel, {}).get("status") == "failed"
+        if deliveries.get(channel, {}).get("status") in {"failed", "pending"}
     ]
-    if any(failed.get("updated_at") for failed in eligible_failures):
+    for delivery in cooldown_deliveries:
+        updated_at = delivery.get("updated_at")
+        if not updated_at:
+            continue
         try:
-            for failed in eligible_failures:
-                updated = datetime.fromisoformat(str(failed["updated_at"]))
-                if updated.tzinfo is None:
-                    updated = updated.replace(tzinfo=UTC)
-                if at - updated < timedelta(minutes=15):
-                    return False
+            updated = datetime.fromisoformat(str(updated_at))
         except ValueError:
-            pass
+            continue
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=UTC)
+        if at - updated < timedelta(minutes=15):
+            return False
     return True
 
 

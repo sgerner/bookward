@@ -15,6 +15,26 @@ const positiveIdSchema = z
 
 const MAX_EXCLUDE_GENRES = 20;
 const MAX_EXCLUDE_GENRE_LENGTH = 100;
+const MIN_PUBLICATION_YEAR = 1000;
+const MAX_PUBLICATION_YEAR = 2100;
+
+const PUBLICATION_YEAR_RANGE_MESSAGE =
+  "Publication year filters must be four-digit years between 1000 and 2100.";
+const PUBLICATION_YEAR_ORDER_MESSAGE =
+  "published_after must be less than or equal to published_before.";
+
+const publicationYearSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{4}$/, { message: PUBLICATION_YEAR_RANGE_MESSAGE })
+  .transform((value) => Number(value))
+  .pipe(
+    z
+      .number()
+      .int()
+      .min(MIN_PUBLICATION_YEAR, { message: PUBLICATION_YEAR_RANGE_MESSAGE })
+      .max(MAX_PUBLICATION_YEAR, { message: PUBLICATION_YEAR_RANGE_MESSAGE }),
+  );
 
 const querySchema = z
   .object({
@@ -27,6 +47,7 @@ const querySchema = z
         "decisions",
         "rejected",
         "maybe_later",
+        "dnf",
       ])
       .default("recommended"),
     limit: z.coerce.number().int().min(1).max(24).default(8),
@@ -55,8 +76,18 @@ const querySchema = z
       })
       .default([]),
     source_id: positiveIdSchema.optional(),
+    length: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.trim().toLowerCase() || undefined
+          : value,
+      z.enum(["short", "medium", "long"]).optional(),
+    ),
+    series_mode: z.enum(["all", "standalone", "started_series"]).optional(),
     similar_to_read: positiveIdSchema.optional(),
     similar_to_candidate: positiveIdSchema.optional(),
+    published_after: publicationYearSchema.optional(),
+    published_before: publicationYearSchema.optional(),
   })
   .refine(
     (data) =>
@@ -67,6 +98,18 @@ const querySchema = z
     {
       message: "Choose either similar_to_read or similar_to_candidate, not both.",
     },
+  )
+  .refine(
+    (data) =>
+      !(
+        data.published_after !== undefined &&
+        data.published_before !== undefined &&
+        data.published_after > data.published_before
+      ),
+    {
+      path: ["published_after"],
+      message: PUBLICATION_YEAR_ORDER_MESSAGE,
+    },
   );
 
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : "Recommendations could not be loaded.";
@@ -76,7 +119,17 @@ export const GET: RequestHandler = async ({ url }) => {
     ...Object.fromEntries(url.searchParams),
     exclude_genre: url.searchParams.getAll("exclude_genre"),
   });
-  if (!parsed.success) return Response.json({ message: "Choose a valid recommendation page." }, { status: 400 });
+  if (!parsed.success) {
+    const yearIssue = parsed.error.issues.find(
+      (issue) =>
+        issue.path[0] === "published_after" ||
+        issue.path[0] === "published_before",
+    );
+    return Response.json(
+      { message: yearIssue?.message ?? "Choose a valid recommendation page." },
+      { status: 400 },
+    );
+  }
 
   const params = new URLSearchParams({
     status: parsed.data.status,
@@ -92,11 +145,23 @@ export const GET: RequestHandler = async ({ url }) => {
   if (parsed.data.source_id !== undefined) {
     params.set("source_id", String(parsed.data.source_id));
   }
+  if (parsed.data.length) {
+    params.set("length", parsed.data.length);
+  }
+  if (parsed.data.series_mode && parsed.data.series_mode !== "all") {
+    params.set("series_mode", parsed.data.series_mode);
+  }
   if (parsed.data.similar_to_read !== undefined) {
     params.set("similar_to_read", String(parsed.data.similar_to_read));
   }
   if (parsed.data.similar_to_candidate !== undefined) {
     params.set("similar_to_candidate", String(parsed.data.similar_to_candidate));
+  }
+  if (parsed.data.published_after !== undefined) {
+    params.set("published_after", String(parsed.data.published_after));
+  }
+  if (parsed.data.published_before !== undefined) {
+    params.set("published_before", String(parsed.data.published_before));
   }
   try {
     const { data, headers } = await engineWithHeaders<UpstreamRecommendationsPage>(

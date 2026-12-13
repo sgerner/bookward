@@ -15,6 +15,7 @@ NON_DISCOVERY_ITEM_STATUSES = frozenset(
         "imported",
         "rejected",
         "maybe_later",
+        "dnf",
         "decisions",
         "excluded",
         "read",

@@ -590,6 +590,44 @@ describe("paged card reconciliation past item 24", () => {
     expect(applied.detachedBooks.get(99)).toEqual(book(99, "imported"));
   });
 
+  it("patches saved_at on imported transitions via applyBookStatusDeltas without clobbering existing saved_at", () => {
+    type SavedAtBook = TestBook & { saved_at?: string | null };
+    const recommendedBook: SavedAtBook = { ...book(99, "recommended"), saved_at: null };
+    const alreadySavedBook: SavedAtBook = {
+      ...book(100, "saved"),
+      saved_at: "2025-03-01T10:15:00Z",
+    };
+
+    const afterDirectImport = applyBookStatusDeltas<SavedAtBook>(
+      {
+        serverBooks: [recommendedBook],
+        serverShortlistBooks: [alreadySavedBook],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map<number, SavedAtBook>(),
+      },
+      [
+        { id: 99, status: "imported", saved_at: "2026-05-01T12:00:00Z" },
+        { id: 100, status: "imported" },
+      ],
+    );
+
+    expect(afterDirectImport.serverShortlistBooks.find((item) => item.id === 99)).toMatchObject({
+      id: 99,
+      status: "imported",
+      saved_at: "2026-05-01T12:00:00Z",
+    });
+    expect(afterDirectImport.serverShortlistBooks.find((item) => item.id === 100)).toMatchObject({
+      id: 100,
+      status: "imported",
+      saved_at: "2025-03-01T10:15:00Z",
+    });
+  });
+
   it("keeps dormant 'new' Shortlist removals out of Discover, History, and detached slices, then restores on Undo", () => {
     const afterRemove = applyBookStatusDeltas(
       {
@@ -4383,6 +4421,236 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(currentUrl.pathname + currentUrl.search).toBe("/");
     expect(state.discoverExcludedGenres).toEqual([]);
     expect(state.savedExcludedGenres).toEqual(["Horror"]);
+  });
+
+  it("reads, builds, and preserves publication year bounds across Discover and Shortlist URLs", () => {
+    const discoverUrl = new URL(
+      "http://bookward.test/?published_after=2020&published_before=2025",
+    );
+    expect(readUrlViewState(discoverUrl)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      publishedAfter: 2020,
+      publishedBefore: 2025,
+    });
+
+    // Inverted bounds are ignored when reading URL state
+    const invertedUrl = new URL(
+      "http://bookward.test/?published_after=2025&published_before=2020",
+    );
+    expect(readUrlViewState(invertedUrl).publishedAfter).toBeUndefined();
+    expect(readUrlViewState(invertedUrl).publishedBefore).toBeUndefined();
+
+    // Shortlist URL round-trips publication year bounds
+    const shortlistUrl = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      publishedAfter: 1980,
+      publishedBefore: 1999,
+    });
+    expect(shortlistUrl.pathname + shortlistUrl.search).toBe(
+      "/?view=saved&published_after=1980&published_before=1999",
+    );
+    expect(readUrlViewState(shortlistUrl)).toEqual({
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      publishedAfter: 1980,
+      publishedBefore: 1999,
+    });
+
+    // Digest mode and non-Discover/Shortlist views drop publication year params
+    const digestUrl = new URL(
+      "http://bookward.test/?view=discover&digest=1&published_after=2020",
+    );
+    expect(readUrlViewState(digestUrl).publishedAfter).toBeUndefined();
+    const decisionsUrl = buildViewUrl(shortlistUrl, {
+      view: "decisions",
+      decisionFilter: "rejected",
+      publishedAfter: 1980,
+      publishedBefore: 1999,
+    });
+    expect(decisionsUrl.pathname + decisionsUrl.search).toBe(
+      "/?view=decisions&filter=rejected",
+    );
+
+    // Recommendation query serialization includes valid bounds
+    const params = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 8,
+      offset: 0,
+      publishedAfter: 2024,
+      publishedBefore: 2026,
+    });
+    expect(params.get("published_after")).toBe("2024");
+    expect(params.get("published_before")).toBe("2026");
+
+    // Per-view navigation preserves Discover vs Shortlist year bounds and goHome clears Discover
+    let currentUrl = new URL("http://bookward.test/?published_after=2024");
+    let state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      discoverPublishedAfter: 2024,
+      discoverPublishedBefore: null,
+      savedPublishedAfter: 1980,
+      savedPublishedBefore: 1999,
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL(currentUrl.href),
+      pushUrl: (nextUrl) => {
+        currentUrl = new URL(nextUrl.href);
+      },
+    });
+
+    controller.go("saved");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?view=saved&published_after=1980&published_before=1999",
+    );
+
+    controller.go("discover");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?published_after=2024",
+    );
+
+    controller.goHome();
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverPublishedAfter).toBeNull();
+    expect(state.discoverPublishedBefore).toBeNull();
+    expect(state.savedPublishedAfter).toBe(1980);
+    expect(state.savedPublishedBefore).toBe(1999);
+  });
+
+  it("round-trips series query param for Discover and Shortlist and omits default all", () => {
+    const startedDiscover = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      seriesMode: "started_series",
+    });
+    expect(startedDiscover.pathname + startedDiscover.search).toBe(
+      "/?series=started_series",
+    );
+    expect(readUrlViewState(startedDiscover)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      seriesMode: "started_series",
+    });
+
+    const standaloneShortlist = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      seriesMode: "standalone",
+    });
+    expect(standaloneShortlist.pathname + standaloneShortlist.search).toBe(
+      "/?view=saved&series=standalone",
+    );
+    expect(readUrlViewState(standaloneShortlist)).toEqual({
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      seriesMode: "standalone",
+    });
+
+    const resetAll = buildViewUrl(startedDiscover, {
+      view: "discover",
+      seriesMode: "all",
+    });
+    expect(resetAll.pathname + resetAll.search).toBe("/");
+    expect(readUrlViewState(resetAll).seriesMode).toBeUndefined();
+
+    // Digest mode and non-Discover/Shortlist views drop series param.
+    expect(
+      readUrlViewState(
+        new URL("http://bookward.test/?view=discover&digest=1&series=standalone"),
+      ).seriesMode,
+    ).toBeUndefined();
+    const decisionsUrl = buildViewUrl(standaloneShortlist, {
+      view: "decisions",
+      decisionFilter: "rejected",
+      seriesMode: "standalone",
+    });
+    expect(decisionsUrl.pathname + decisionsUrl.search).toBe(
+      "/?view=decisions&filter=rejected",
+    );
+  });
+
+  it("serializes series_mode in buildRecommendationsSearchParams only when non-default", () => {
+    const startedParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      seriesMode: "started_series",
+    });
+    expect(startedParams.get("series_mode")).toBe("started_series");
+
+    const defaultParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      seriesMode: "all",
+    });
+    expect(defaultParams.has("series_mode")).toBe(false);
+  });
+
+  it("preserves per-view seriesMode across Discover and Shortlist navigation and clears Discover seriesMode on goHome", () => {
+    let currentUrl = new URL("http://bookward.test/?series=started_series");
+    let state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      discoverSeriesMode: "started_series",
+      savedSeriesMode: "standalone",
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL(currentUrl.href),
+      pushUrl: (nextUrl) => {
+        currentUrl = new URL(nextUrl.href);
+      },
+    });
+
+    controller.go("saved");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?view=saved&series=standalone",
+    );
+
+    controller.go("discover");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?series=started_series",
+    );
+
+    controller.goHome();
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverSeriesMode).toBe("all");
+    expect(state.savedSeriesMode).toBe("standalone");
   });
 });
 

@@ -192,15 +192,23 @@ describe("page actions", () => {
       "explanation",
       "genres",
       "id",
+      "is_standalone",
+      "isbn10",
+      "isbn13",
       "metadata_confidence",
       "note",
+      "page_count",
       "published_kind",
       "published_on",
       "quality_status",
       "reason",
       "recommendation_run_id",
       "score",
+      "series_context",
+      "series_continuation",
       "series_label",
+      "series_name",
+      "series_volume",
       "source_enabled",
       "source_id",
       "source_name",
@@ -313,14 +321,22 @@ describe("page actions", () => {
         quality_status: null,
         published_on: "2026-11-15",
         published_kind: "day",
+        page_count: null,
         genres: ["Science Fiction"],
         series_label: null,
+        series_name: null,
+        series_volume: null,
+        is_standalone: true,
+        series_continuation: false,
+        series_context: null,
         score: 94,
         metadata_confidence: 0.92,
         synopsis: "Recommended summary",
         explanation: ["Matches rated books", "Trusted list"],
         reason: "Matches rated books · Trusted list",
         status: "recommended",
+        isbn13: "9780000000005",
+        isbn10: "0000000005",
         note: "",
       },
     ]);
@@ -339,14 +355,22 @@ describe("page actions", () => {
         quality_status: null,
         published_on: null,
         published_kind: "unknown",
+        page_count: null,
         genres: ["Fantasy"],
         series_label: null,
+        series_name: null,
+        series_volume: null,
+        is_standalone: true,
+        series_continuation: false,
+        series_context: null,
         score: 81,
         metadata_confidence: 0.8,
         synopsis: "A description",
         explanation: ["A good match"],
         reason: "A good match",
         status: "maybe_later",
+        isbn13: "9780000000009",
+        isbn10: "0000000009",
         note: "",
       },
     ]);
@@ -4177,6 +4201,91 @@ describe("page actions", () => {
     });
     expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
       media_type: "ebook",
+    });
+  });
+
+  it("forwards saved_at from importLibrar into delta.books and omits it when absent or null", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 12,
+            status: "imported",
+            remote_id: "remote-12",
+            saved_at: " 2026-05-01T12:34:56Z ",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 12,
+            status: "imported",
+            remote_id: "remote-12",
+            duplicate: true,
+            saved_at: "2026-05-01T12:34:56Z",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 15,
+            status: "read",
+            remote_id: "remote-15",
+            saved_at: null,
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const firstBody = new FormData();
+    firstBody.set("id", "12");
+    const firstResult = await actions.importLibrar!({
+      request: new Request("http://afterword.test", { method: "POST", body: firstBody }),
+    } as never);
+    expect(firstResult).toEqual({
+      message: "Book added to the Librarr wishlist.",
+      delta: {
+        books: [{ id: 12, status: "imported", saved_at: "2026-05-01T12:34:56Z" }],
+      },
+    });
+
+    const dupBody = new FormData();
+    dupBody.set("id", "12");
+    const dupResult = await actions.importLibrar!({
+      request: new Request("http://afterword.test", { method: "POST", body: dupBody }),
+    } as never);
+    expect(dupResult).toEqual({
+      message: "Book is already on the Librarr wishlist for this format.",
+      delta: {
+        books: [{ id: 12, status: "imported", saved_at: "2026-05-01T12:34:56Z" }],
+      },
+    });
+
+    const readBody = new FormData();
+    readBody.set("id", "15");
+    const readResult = await actions.importLibrar!({
+      request: new Request("http://afterword.test", { method: "POST", body: readBody }),
+    } as never);
+    expect(readResult).toEqual({
+      message: "Book added to the Librarr wishlist.",
+      delta: {
+        books: [{ id: 15, status: "read" }],
+      },
     });
   });
 
@@ -11480,5 +11589,428 @@ describe("page actions", () => {
     });
     expect(filterRes.job_id).toBe("job-score-1");
     expect(requests.some((req) => req.url.includes("/api/sources/preview"))).toBe(false);
+  });
+
+  it("configureExternalLinks handles native add fields, server validation, and two requests from the same starting page", async () => {
+    const store = [
+      {
+        id: "worldcat",
+        label: "WorldCat",
+        url_template: "https://search.worldcat.org/search?q={query}",
+        enabled: true,
+      },
+      {
+        id: "open-library",
+        label: "Open Library",
+        url_template: "https://openlibrary.org/search?q={query}",
+        enabled: true,
+      },
+    ];
+    const engineCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/settings/external-links") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as {
+          operation: string;
+          id?: string;
+          label?: string;
+          url_template?: string;
+          enabled?: boolean;
+        };
+        engineCalls.push({ method: "POST", body });
+        if (body.operation === "add") {
+          const added = {
+            id: "libby",
+            label: body.label ?? "",
+            url_template: body.url_template ?? "",
+            enabled: true,
+          };
+          store.push(added);
+          return new Response(
+            JSON.stringify({
+              changed: true,
+              template: added,
+              external_link_templates: [...store],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (body.operation === "toggle") {
+          const idx = store.findIndex((item) => item.id === body.id);
+          const target = idx >= 0 ? store[idx] : null;
+          if (target) {
+            store[idx] = {
+              ...target,
+              enabled: typeof body.enabled === "boolean" ? body.enabled : !target.enabled,
+            };
+          }
+          return new Response(
+            JSON.stringify({
+              changed: Boolean(target),
+              template: idx >= 0 ? store[idx] : null,
+              external_link_templates: [...store],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (body.operation === "delete") {
+          const idx = store.findIndex((item) => item.id === body.id);
+          const removed = idx >= 0 ? store.splice(idx, 1)[0] : null;
+          return new Response(
+            JSON.stringify({
+              changed: Boolean(removed),
+              template: removed,
+              external_link_templates: [...store],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+      }
+      return new Response(JSON.stringify({ detail: "Unexpected request" }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1. Native invalid add submit fails in server action without hitting engine
+    const invalidAdd = new FormData();
+    invalidAdd.set("operation", "add");
+    invalidAdd.set("label", "Bad Catalog");
+    invalidAdd.set("urlTemplate", "http://catalog.example.org/search?q={query}");
+    const invalidRes = (await actions.configureExternalLinks!({
+      request: new Request("http://localhost/?/configureExternalLinks", {
+        method: "POST",
+        body: invalidAdd,
+      }),
+    } as never)) as {
+      status: number;
+      data: {
+        message: string;
+        externalLinkFormError?: string;
+        externalLinkLabel?: string;
+        externalLinkUrl?: string;
+      };
+    };
+    expect(invalidRes.status).toBe(400);
+    expect(invalidRes.data.externalLinkFormError).toContain("https://");
+    expect(invalidRes.data.externalLinkLabel).toBe("Bad Catalog");
+    expect(invalidRes.data.externalLinkUrl).toBe(
+      "http://catalog.example.org/search?q={query}",
+    );
+    expect(engineCalls).toHaveLength(0);
+
+    // 2. Native valid add submit sends operation + label + url_template (no templates JSON)
+    const validAdd = new FormData();
+    validAdd.set("operation", "add");
+    validAdd.set("label", "Libby");
+    validAdd.set("urlTemplate", "https://libbyapp.com/search/query-{query}/page-1");
+    const addRes = (await actions.configureExternalLinks!({
+      request: new Request("http://localhost/?/configureExternalLinks", {
+        method: "POST",
+        body: validAdd,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: { profile?: { external_link_templates?: Array<{ id: string; enabled: boolean }> } };
+    };
+    expect(addRes.message).toBe("Added Libby lookup link.");
+    expect(addRes.delta?.profile?.external_link_templates?.map((t) => t.id)).toEqual([
+      "worldcat",
+      "open-library",
+      "libby",
+    ]);
+
+    // 3. Stale-tab toggle from the starting page only sends operation + id + enabled and keeps Libby
+    const staleToggle = new FormData();
+    staleToggle.set("operation", "toggle");
+    staleToggle.set("id", "worldcat");
+    staleToggle.set("enabled", "false");
+    const toggleRes = (await actions.configureExternalLinks!({
+      request: new Request("http://localhost/?/configureExternalLinks", {
+        method: "POST",
+        body: staleToggle,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: { profile?: { external_link_templates?: Array<{ id: string; enabled: boolean }> } };
+    };
+    expect(toggleRes.message).toBe("Disabled WorldCat.");
+    expect(toggleRes.delta?.profile?.external_link_templates).toEqual([
+      {
+        id: "worldcat",
+        label: "WorldCat",
+        url_template: "https://search.worldcat.org/search?q={query}",
+        enabled: false,
+      },
+      {
+        id: "open-library",
+        label: "Open Library",
+        url_template: "https://openlibrary.org/search?q={query}",
+        enabled: true,
+      },
+      {
+        id: "libby",
+        label: "Libby",
+        url_template: "https://libbyapp.com/search/query-{query}/page-1",
+        enabled: true,
+      },
+    ]);
+
+    // 4. Stale-tab delete from the starting page keeps Libby and WorldCat's disabled state
+    const staleDelete = new FormData();
+    staleDelete.set("operation", "delete");
+    staleDelete.set("id", "open-library");
+    const deleteRes = (await actions.configureExternalLinks!({
+      request: new Request("http://localhost/?/configureExternalLinks", {
+        method: "POST",
+        body: staleDelete,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: { profile?: { external_link_templates?: Array<{ id: string; enabled: boolean }> } };
+    };
+    expect(deleteRes.message).toBe("Deleted Open Library.");
+    expect(
+      deleteRes.delta?.profile?.external_link_templates?.map((t) => [t.id, t.enabled]),
+    ).toEqual([
+      ["worldcat", false],
+      ["libby", true],
+    ]);
+
+    expect(engineCalls).toEqual([
+      {
+        method: "POST",
+        body: {
+          operation: "add",
+          label: "Libby",
+          url_template: "https://libbyapp.com/search/query-{query}/page-1",
+        },
+      },
+      {
+        method: "POST",
+        body: {
+          operation: "toggle",
+          id: "worldcat",
+          enabled: false,
+        },
+      },
+      {
+        method: "POST",
+        body: {
+          operation: "delete",
+          id: "open-library",
+        },
+      },
+    ]);
+  });
+
+  it("forwards exclude_genre to /api/overview for exclude-only Discover loads and to /api/recommendations for combined source or similar loads", async () => {
+    const requestedPaths: string[] = [];
+    const baseSources = [
+      {
+        id: 1,
+        name: "Bookward demo books",
+        url: "",
+        kind: "builtin",
+        lifecycle: "permanent",
+        enabled: 1,
+        is_default: 1,
+        filters: { include_genres: [], exclude_genres: [] },
+      },
+      {
+        id: 14,
+        name: "Tor.com Sci-Fi",
+        url: "https://example.org/tor.xml",
+        kind: "web",
+        lifecycle: "permanent",
+        enabled: 1,
+        is_default: 0,
+        filters: { include_genres: [], exclude_genres: [] },
+      },
+    ];
+    const baseSettings = {
+      embedding_backend: "local",
+      embedding_model: "hashing-768",
+      embedding_url: "",
+      embedding_api_key_set: false,
+      librarr_url: "",
+      librarr_api_key_set: false,
+      librarr_media_type: "audiobook",
+      digest: {},
+    };
+    const sciFiBook = {
+      id: 701,
+      title: "Orbital Echo",
+      author: "A. Author",
+      cover_url: "",
+      source_url: "https://example.org/orbital-echo",
+      source_id: 14,
+      source_name: "Tor.com Sci-Fi",
+      source_enabled: true,
+      quality_status: "accepted",
+      release_date: "2025-02-01",
+      genres: ["Science Fiction"],
+      score: 91,
+      metadata_confidence: 0.9,
+      description: "Sci-fi pick.",
+      explanation: ["Matches your sci-fi reads"],
+      status: "recommended",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const parsed = new URL(typeof input === "string" ? input : input.toString());
+        const pathWithQuery = `${parsed.pathname}${parsed.search}`;
+        requestedPaths.push(pathWithQuery);
+        if (parsed.pathname === "/api/overview") {
+          const isDiscover = parsed.searchParams.get("view") === "discover";
+          return new Response(
+            JSON.stringify({
+              hydrated: {
+                discover: isDiscover,
+                saved: false,
+                decisions: false,
+                history: false,
+              },
+              recommendation_run_id: isDiscover ? "run-exclude-1" : "",
+              recommendations: isDiscover ? [sciFiBook] : [],
+              recommendations_has_more: isDiscover,
+              recommendation_genres: isDiscover
+                ? ["Fantasy", "Romance", "Science Fiction"]
+                : [],
+              decisions: [],
+              history: [],
+              sources: baseSources,
+              settings: baseSettings,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (parsed.pathname === "/api/recommendations") {
+          const headers: Record<string, string> = {
+            "content-type": "application/json",
+            "x-bookward-has-more": "true",
+            "x-bookward-recommendation-run": "run-combined-1",
+          };
+          if (parsed.searchParams.has("similar_to_read")) {
+            headers["x-bookward-similar-anchor"] = JSON.stringify({
+              entity_type: "read",
+              entity_id: 10,
+              title: "Dune",
+              author: "Frank Herbert",
+              cache_status: "cached",
+            });
+          }
+          return new Response(JSON.stringify([sciFiBook]), {
+            status: 200,
+            headers,
+          });
+        }
+        throw new Error(`Unexpected fetch path: ${pathWithQuery}`);
+      }),
+    );
+
+    // 1. Exclude-only Discover URL completes in one /api/overview round-trip
+    const excludeOnly = (await load({
+      url: new URL("http://afterword.test/?exclude_genre=Romance"),
+      locals: { user: null },
+    } as never)) as {
+      books: unknown[];
+      recommendation_run_id: string;
+      recommendations_has_more: boolean;
+      recommendation_genres: string[];
+      hydrated: { discover: boolean };
+      discover_exclude_slice: {
+        exclude_genres: string[];
+        items: Array<{ id: number; title: string; recommendation_run_id: string }>;
+        has_more: boolean;
+        recommendation_run_id: string;
+      } | null;
+      discover_source_slice: unknown;
+      discover_similar_slice: unknown;
+    };
+
+    expect(requestedPaths).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=discover&exclude_genre=Romance",
+    ]);
+    expect(excludeOnly.books).toEqual([]);
+    expect(excludeOnly.recommendation_run_id).toBe("");
+    expect(excludeOnly.recommendations_has_more).toBe(false);
+    expect(excludeOnly.recommendation_genres).toEqual([
+      "Fantasy",
+      "Romance",
+      "Science Fiction",
+    ]);
+    expect(excludeOnly.hydrated.discover).toBe(true);
+    expect(excludeOnly.discover_source_slice).toBeNull();
+    expect(excludeOnly.discover_similar_slice).toBeNull();
+    expect(excludeOnly.discover_exclude_slice).toMatchObject({
+      exclude_genres: ["Romance"],
+      has_more: true,
+      recommendation_run_id: "run-exclude-1",
+    });
+    expect(excludeOnly.discover_exclude_slice?.items[0]).toMatchObject({
+      id: 701,
+      title: "Orbital Echo",
+      recommendation_run_id: "run-exclude-1",
+    });
+
+    // 2. Combined source + exclude_genre forwards exclude_genre to /api/recommendations
+    requestedPaths.length = 0;
+    const sourcePlusExclude = (await load({
+      url: new URL(
+        "http://afterword.test/?source=14&exclude_genre=Romance&exclude_genre=Fantasy",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      discover_source_slice: {
+        source_id: number;
+        exclude_genres: string[];
+        items: Array<{ id: number }>;
+      } | null;
+      discover_exclude_slice: unknown;
+    };
+
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/recommendations?status=recommended&source_id=14&limit=24&offset=0&exclude_genre=Romance&exclude_genre=Fantasy",
+    ]);
+    expect(sourcePlusExclude.discover_exclude_slice).toBeNull();
+    expect(sourcePlusExclude.discover_source_slice).toMatchObject({
+      source_id: 14,
+      exclude_genres: ["Romance", "Fantasy"],
+    });
+    expect(sourcePlusExclude.discover_source_slice?.items).toHaveLength(1);
+
+    // 3. Combined similar_to_read + source + exclude_genre forwards exclude_genre to /api/recommendations
+    requestedPaths.length = 0;
+    const similarPlusExclude = (await load({
+      url: new URL(
+        "http://afterword.test/?source=14&similar_to_read=10&exclude_genre=Romance",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      discover_similar_slice: {
+        similar_to_read: number | null;
+        source_id: number | null;
+        exclude_genres: string[];
+        items: Array<{ id: number }>;
+      } | null;
+      discover_exclude_slice: unknown;
+    };
+
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/recommendations?status=recommended&limit=24&offset=0&source_id=14&similar_to_read=10&exclude_genre=Romance",
+    ]);
+    expect(similarPlusExclude.discover_exclude_slice).toBeNull();
+    expect(similarPlusExclude.discover_similar_slice).toMatchObject({
+      similar_to_read: 10,
+      source_id: 14,
+      exclude_genres: ["Romance"],
+    });
+    expect(similarPlusExclude.discover_similar_slice?.items).toHaveLength(1);
   });
 });

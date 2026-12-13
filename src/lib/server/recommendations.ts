@@ -8,8 +8,14 @@ export type Recommendation = {
   source_url: string;
   release_date: string | null;
   date_kind: string;
+  page_count?: number | null;
   genres: string[];
   series_label?: string | null;
+  series_name?: string | null;
+  series_volume?: string | null;
+  is_standalone?: boolean;
+  series_continuation?: boolean;
+  series_context?: string | null;
   score: number;
   metadata_confidence?: number | null;
   explanation: string[];
@@ -20,6 +26,8 @@ export type Recommendation = {
   source_enabled?: boolean;
   source_filter_eligible?: boolean;
   quality_status?: string | null;
+  isbn13?: string | null;
+  isbn10?: string | null;
   note?: string;
 };
 
@@ -37,14 +45,22 @@ export type PageBook = {
   quality_status: string | null;
   published_on: string | null;
   published_kind: string;
+  page_count: number | null;
   genres: string[];
   series_label: string | null;
+  series_name: string | null;
+  series_volume: string | null;
+  is_standalone: boolean;
+  series_continuation: boolean;
+  series_context: string | null;
   score: number;
   metadata_confidence: number | null;
   synopsis: string;
   explanation: string[];
   reason: string;
   status: string;
+  isbn13?: string | null;
+  isbn10?: string | null;
   note: string;
   saved_at?: string | null;
 };
@@ -298,7 +314,16 @@ function normalizeGenresAndSeries(
   title: string,
   rawGenres: readonly string[] | undefined,
   explicitLabel?: string | null,
-): { genres: string[]; series_label: string | null } {
+  explicitSeriesName?: string | null,
+  explicitSeriesVolume?: string | null,
+  explicitIsStandalone?: boolean,
+): {
+  genres: string[];
+  series_label: string | null;
+  series_name: string | null;
+  series_volume: string | null;
+  is_standalone: boolean;
+} {
   const genres: string[] = [];
   const rawSeriesTags: string[] = [];
   for (const entry of rawGenres ?? []) {
@@ -312,11 +337,6 @@ function normalizeGenresAndSeries(
       continue;
     }
     genres.push(text);
-  }
-
-  const trimmedExplicit = typeof explicitLabel === "string" ? explicitLabel.trim() : "";
-  if (trimmedExplicit) {
-    return { genres, series_label: trimmedExplicit };
   }
 
   const titleInfo = parseTitleSeriesInfo(title);
@@ -337,19 +357,56 @@ function normalizeGenresAndSeries(
     }
   }
 
-  const seriesDisplay = formatSeriesLabelText(titleInfo.seriesName) || tagSeriesName;
-  const volume = titleInfo.volume ?? tagVolume;
-  if (seriesDisplay && volume) {
-    return { genres, series_label: `${seriesDisplay} #${volume}` };
+  const parsedSeriesDisplay = formatSeriesLabelText(titleInfo.seriesName) || tagSeriesName;
+  const parsedVolume = titleInfo.volume ?? tagVolume;
+  const trimmedExplicitLabel =
+    typeof explicitLabel === "string" ? explicitLabel.trim() : "";
+  const trimmedExplicitName =
+    typeof explicitSeriesName === "string" ? explicitSeriesName.trim() : "";
+  const trimmedExplicitVolume =
+    typeof explicitSeriesVolume === "string" ? explicitSeriesVolume.trim() : "";
+
+  let fallbackNameFromExplicitLabel: string | null = null;
+  let fallbackVolumeFromExplicitLabel: string | null = null;
+  if (trimmedExplicitLabel && !trimmedExplicitName && !parsedSeriesDisplay) {
+    const labelVolumeMatch = trimmedExplicitLabel.match(/^(.+?)\s+#\s*([0-9]+(?:\.[0-9]+)?)$/);
+    if (labelVolumeMatch) {
+      fallbackNameFromExplicitLabel = labelVolumeMatch[1].trim() || null;
+      fallbackVolumeFromExplicitLabel = labelVolumeMatch[2].trim() || null;
+    } else if (!/^(?:book|vol\.?|volume|part)\s+[0-9ivxlcdm]+(?:\.[0-9]+)?$/i.test(trimmedExplicitLabel)) {
+      fallbackNameFromExplicitLabel = trimmedExplicitLabel;
+    }
   }
-  if (volume) {
-    const prefix = titleInfo.volumeUnit === "vol" ? "Vol." : "Book";
-    return { genres, series_label: `${prefix} ${volume}` };
+
+  const series_name =
+    trimmedExplicitName ||
+    parsedSeriesDisplay ||
+    fallbackNameFromExplicitLabel ||
+    null;
+  const series_volume =
+    trimmedExplicitVolume ||
+    parsedVolume ||
+    fallbackVolumeFromExplicitLabel ||
+    null;
+
+  let series_label: string | null = trimmedExplicitLabel || null;
+  if (!series_label) {
+    if (series_name && series_volume) {
+      series_label = `${series_name} #${series_volume}`;
+    } else if (series_volume) {
+      const prefix = titleInfo.volumeUnit === "vol" ? "Vol." : "Book";
+      series_label = `${prefix} ${series_volume}`;
+    } else if (series_name) {
+      series_label = series_name;
+    }
   }
-  if (seriesDisplay) {
-    return { genres, series_label: seriesDisplay };
-  }
-  return { genres, series_label: null };
+
+  const is_standalone =
+    typeof explicitIsStandalone === "boolean"
+      ? explicitIsStandalone
+      : series_label === null && series_name === null && series_volume === null;
+
+  return { genres, series_label, series_name, series_volume, is_standalone };
 }
 
 const publicUrl = (value: string) => {
@@ -361,12 +418,25 @@ const publicUrl = (value: string) => {
   }
 };
 
+const normalizePageCount = (value: unknown): number | null =>
+  typeof value === "number" && Number.isInteger(value) && value > 0
+    ? value
+    : null;
+
 export function toPageBook(book: Recommendation): PageBook {
-  const { genres, series_label } = normalizeGenresAndSeries(
-    book.title,
-    book.genres,
-    book.series_label,
-  );
+  const { genres, series_label, series_name, series_volume, is_standalone } =
+    normalizeGenresAndSeries(
+      book.title,
+      book.genres,
+      book.series_label,
+      book.series_name,
+      book.series_volume,
+      book.is_standalone,
+    );
+  const series_context =
+    typeof book.series_context === "string" && book.series_context.trim()
+      ? book.series_context.trim()
+      : null;
   return {
     id: book.id,
     recommendation_run_id: book.recommendation_run_id ?? "",
@@ -383,14 +453,30 @@ export function toPageBook(book: Recommendation): PageBook {
     quality_status: book.quality_status ?? null,
     published_on: book.release_date,
     published_kind: book.date_kind,
+    page_count: normalizePageCount(book.page_count),
     genres,
     series_label,
+    series_name,
+    series_volume,
+    is_standalone,
+    series_continuation: book.series_continuation === true,
+    series_context,
     score: book.score,
     metadata_confidence: book.metadata_confidence ?? null,
     synopsis: book.description,
     explanation: [...book.explanation],
     reason: book.explanation.join(" · "),
     status: book.status,
+    ...(typeof book.isbn13 === "string"
+      ? { isbn13: book.isbn13.trim() || null }
+      : book.isbn13 === null
+        ? { isbn13: null }
+        : {}),
+    ...(typeof book.isbn10 === "string"
+      ? { isbn10: book.isbn10.trim() || null }
+      : book.isbn10 === null
+        ? { isbn10: null }
+        : {}),
     note: typeof book.note === "string" ? book.note : "",
     ...(typeof book.saved_at === "string"
       ? { saved_at: book.saved_at.trim() || null }

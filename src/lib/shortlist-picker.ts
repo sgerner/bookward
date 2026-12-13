@@ -2,6 +2,10 @@ export type ShortlistSort =
   | "score"
   | "oldest_saved"
   | "newest_saved"
+  | "published_newest"
+  | "published_oldest"
+  | "shortest"
+  | "longest"
   | "title"
   | "author";
 
@@ -10,10 +14,21 @@ export type ShortlistSortableBook = {
   author: string;
   score: number;
   saved_at?: string | null;
+  published_on?: string | null;
+  page_count?: number | null;
 };
+
+function normalizePageCount(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0
+    ? value
+    : null;
+}
 
 const SQLITE_UTC_TIMESTAMP =
   /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/;
+
+const ISO_PUBLICATION_DATE =
+  /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?(?:$|[T\s])/;
 
 export function parseSavedAtMs(value: string | null | undefined): number | null {
   if (typeof value !== "string") return null;
@@ -25,6 +40,44 @@ export function parseSavedAtMs(value: string | null | undefined): number | null 
     : trimmed;
   const parsed = Date.parse(normalized);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function parsePublishedDateSortKey(
+  value: string | null | undefined,
+): number | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const match = ISO_PUBLICATION_DATE.exec(trimmed);
+  if (match) {
+    const year = Number(match[1]);
+    if (!Number.isInteger(year) || year < 1000 || year > 2100) return null;
+    const month = match[2] ? Number(match[2]) : 0;
+    const day = match[3] ? Number(match[3]) : 0;
+    if (month !== 0 && (month < 1 || month > 12)) return null;
+    if (day !== 0) {
+      if (month === 0 || day < 1 || day > 31) return null;
+      const check = new Date(Date.UTC(year, month - 1, day));
+      if (
+        check.getUTCFullYear() !== year ||
+        check.getUTCMonth() !== month - 1 ||
+        check.getUTCDate() !== day
+      ) {
+        return null;
+      }
+    }
+    return year * 10_000 + month * 100 + day;
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) return null;
+  const parsedDate = new Date(parsedMs);
+  const year = parsedDate.getUTCFullYear();
+  if (year < 1000 || year > 2100) return null;
+  return (
+    year * 10_000 +
+    (parsedDate.getUTCMonth() + 1) * 100 +
+    parsedDate.getUTCDate()
+  );
 }
 
 export function sortShortlistBooks<T extends ShortlistSortableBook>(
@@ -49,6 +102,30 @@ export function sortShortlistBooks<T extends ShortlistSortableBook>(
       }
       if (leftMs !== null && rightMs === null) return -1;
       if (leftMs === null && rightMs !== null) return 1;
+      return right.score - left.score || left.title.localeCompare(right.title);
+    }
+    if (sort === "published_newest" || sort === "published_oldest") {
+      const leftKey = parsePublishedDateSortKey(left.published_on);
+      const rightKey = parsePublishedDateSortKey(right.published_on);
+      if (leftKey !== null && rightKey !== null && leftKey !== rightKey) {
+        return sort === "published_newest"
+          ? rightKey - leftKey
+          : leftKey - rightKey;
+      }
+      if (leftKey !== null && rightKey === null) return -1;
+      if (leftKey === null && rightKey !== null) return 1;
+      return right.score - left.score || left.title.localeCompare(right.title);
+    }
+    if (sort === "shortest" || sort === "longest") {
+      const leftPages = normalizePageCount(left.page_count);
+      const rightPages = normalizePageCount(right.page_count);
+      if (leftPages !== null && rightPages !== null && leftPages !== rightPages) {
+        return sort === "shortest"
+          ? leftPages - rightPages
+          : rightPages - leftPages;
+      }
+      if (leftPages !== null && rightPages === null) return -1;
+      if (leftPages === null && rightPages !== null) return 1;
       return right.score - left.score || left.title.localeCompare(right.title);
     }
     return right.score - left.score || left.title.localeCompare(right.title);

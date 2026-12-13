@@ -687,3 +687,114 @@ def test_discover_slice_only_decodes_only_llm_rerank_secret_and_skips_auth_conne
     assert len(discover["recommendations"]) == 1
     assert discover["recommendations"][0]["status"] == "recommended"
     assert discover["recommendations_has_more"] is True
+
+
+def test_discover_overview_exclude_genre_filters_books_impressions_and_keeps_full_genres(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    seeded = _seed_workspace(tmp_path, monkeypatch)
+    rec_1, _rec_2 = seeded["recommended_ids"]
+    upsert_settings({"llm_rerank_enabled": "0"})
+    headers = authenticated_headers()
+
+    with TestClient(app, headers=headers) as client:
+        res = client.get(
+            "/api/overview",
+            params=[
+                ("view", "discover"),
+                ("exclude_genre", "Fantasy"),
+                ("track_impressions", "true"),
+            ],
+        )
+
+    assert res.status_code == 200
+    payload = res.json()
+    assert [item["id"] for item in payload["recommendations"]] == [rec_1]
+    assert set(payload["recommendation_genres"]) == {
+        "Fantasy",
+        "Science Fiction",
+        "Space Opera",
+    }
+    assert len(payload["recommendation_run_id"]) >= 8
+    assert payload["hydrated"]["discover"] is True
+
+    with connect() as con:
+        impressed_ids = [
+            int(row[0])
+            for row in con.execute(
+                "SELECT candidate_id FROM recommendation_impressions ORDER BY candidate_id"
+            ).fetchall()
+        ]
+    assert impressed_ids == [rec_1]
+
+
+def test_discover_overview_exclude_genre_empty_result_and_validation_and_non_discover_views(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    seeded = _seed_workspace(tmp_path, monkeypatch)
+    _rec_1, rec_2 = seeded["recommended_ids"]
+    upsert_settings({"llm_rerank_enabled": "0"})
+    headers = authenticated_headers()
+
+    with TestClient(app, headers=headers) as client:
+        empty_res = client.get(
+            "/api/overview",
+            params=[
+                ("view", "discover"),
+                ("exclude_genre", "Fantasy"),
+                ("exclude_genre", "Science Fiction"),
+                ("track_impressions", "true"),
+            ],
+        )
+        assert empty_res.status_code == 200
+        empty_payload = empty_res.json()
+        assert empty_payload["recommendations"] == []
+        assert empty_payload["recommendations_has_more"] is False
+        assert set(empty_payload["recommendation_genres"]) == {
+            "Fantasy",
+            "Science Fiction",
+            "Space Opera",
+        }
+        assert _table_counts()["recommendation_impressions"] == 0
+
+        too_many_res = client.get(
+            "/api/overview",
+            params=[("view", "discover")]
+            + [
+                ("exclude_genre", f"Genre-{idx}")
+                for idx in range(main_module.MAX_EXCLUDE_GENRES + 1)
+            ],
+        )
+        assert too_many_res.status_code == 400
+
+        too_long_res = client.get(
+            "/api/overview",
+            params=[
+                ("view", "discover"),
+                ("exclude_genre", "x" * (main_module.MAX_EXCLUDE_GENRE_LENGTH + 1)),
+            ],
+        )
+        assert too_long_res.status_code == 400
+
+        saved_res = client.get(
+            "/api/overview",
+            params=[
+                ("view", "saved"),
+                ("exclude_genre", "Mystery"),
+            ],
+        )
+        assert saved_res.status_code == 200
+        saved_ids = {item["id"] for item in saved_res.json()["recommendations"]}
+        assert seeded["saved_id"] in saved_ids
+
+        unscoped_res = client.get(
+            "/api/overview",
+            params=[
+                ("exclude_genre", "Fantasy"),
+                ("track_impressions", "false"),
+            ],
+        )
+        assert unscoped_res.status_code == 200
+        unscoped_ids = {item["id"] for item in unscoped_res.json()["recommendations"]}
+        assert rec_2 in unscoped_ids
+

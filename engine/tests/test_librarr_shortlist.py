@@ -1,3 +1,5 @@
+from datetime import datetime
+
 import httpx
 import pytest
 import respx
@@ -10,6 +12,14 @@ from afterword_engine.database import initialize, row, rows, transaction
 from afterword_engine.interaction_personalization import load_interaction_events
 from afterword_engine.main import app, tracked_recommendations
 from afterword_engine.secrets import seal
+
+
+def _without_valid_saved_at(payload: dict) -> dict:
+    saved_at = payload.get("saved_at")
+    assert isinstance(saved_at, str) and saved_at.endswith("Z"), payload
+    parsed = datetime.fromisoformat(saved_at)
+    assert parsed.tzinfo is not None
+    return {key: value for key, value in payload.items() if key != "saved_at"}
 
 
 @pytest.fixture()
@@ -73,9 +83,10 @@ def test_search_download_marks_unread_candidates_imported_and_logs_one_learning_
         )
 
     assert response.status_code == 200
-    assert response.json()["candidate"] == {"id": 1, "status": "imported"}
+    assert _without_valid_saved_at(response.json()["candidate"]) == {"id": 1, "status": "imported"}
     assert second_download.status_code == 200
-    assert second_download.json()["candidate"] == {"id": 1, "status": "imported"}
+    assert _without_valid_saved_at(second_download.json()["candidate"]) == {"id": 1, "status": "imported"}
+    assert second_download.json()["candidate"]["saved_at"] == response.json()["candidate"]["saved_at"]
     assert telemetry.status_code == 422
     assert row("SELECT status FROM candidates WHERE id=1")["status"] == "imported"
     assert row("SELECT COUNT(*) count FROM feedback WHERE candidate_id=1 AND action='save'")["count"] == 0
@@ -136,11 +147,12 @@ def test_waitlist_import_records_idempotent_librarr_import_event_with_run_attrib
         empty_run = client.post("/api/recommendations/2/import", json={"run_id": ""})
 
     assert first.status_code == 200
-    assert first.json() == {"id": 1, "status": "imported", "remote_id": "wishlist-1"}
+    assert _without_valid_saved_at(first.json()) == {"id": 1, "status": "imported", "remote_id": "wishlist-1"}
     assert second.status_code == 200
-    assert second.json() == {"id": 1, "status": "imported", "remote_id": "wishlist-1", "duplicate": True}
+    assert _without_valid_saved_at(second.json()) == {"id": 1, "status": "imported", "remote_id": "wishlist-1", "duplicate": True}
+    assert second.json()["saved_at"] == first.json()["saved_at"]
     assert empty_run.status_code == 200
-    assert empty_run.json() == {"id": 2, "status": "imported", "remote_id": "wishlist-1"}
+    assert _without_valid_saved_at(empty_run.json()) == {"id": 2, "status": "imported", "remote_id": "wishlist-1"}
     assert route.call_count == 2
     assert row("SELECT status FROM candidates WHERE id=1")["status"] == "imported"
     events = rows("SELECT * FROM recommendation_events WHERE candidate_id=1 AND event_type='librarr_import'")
@@ -575,7 +587,7 @@ def test_wishlist_retry_idempotency_by_book_and_media_format_and_concurrent_rest
         # 2. Retry for the same (book, audiobook) reuses the EXACT same Idempotency-Key and transitions failed -> complete.
         retried = client.post("/api/recommendations/1/import", json={"run_id": run_id})
         assert retried.status_code == 200
-        assert retried.json() == {"id": 1, "status": "imported", "remote_id": "primary-2"}
+        assert _without_valid_saved_at(retried.json()) == {"id": 1, "status": "imported", "remote_id": "primary-2"}
         assert len(primary_calls) == 2
         assert primary_calls[1]["idempotency_key"] == first_key
         assert primary_calls[1]["payload"]["media_type"] == "audiobook"
@@ -592,7 +604,7 @@ def test_wishlist_retry_idempotency_by_book_and_media_format_and_concurrent_rest
             con.execute("UPDATE candidates SET normalized_key='drifted-key-1' WHERE id=1")
         duplicate_same_scope = client.post("/api/recommendations/1/import", json={"run_id": run_id})
         assert duplicate_same_scope.status_code == 200
-        assert duplicate_same_scope.json() == {
+        assert _without_valid_saved_at(duplicate_same_scope.json()) == {
             "id": 1,
             "status": "imported",
             "remote_id": "primary-2",
@@ -609,7 +621,7 @@ def test_wishlist_retry_idempotency_by_book_and_media_format_and_concurrent_rest
         assert resaved.status_code == 200
         reimported_same_format = client.post("/api/recommendations/1/import", json={"run_id": run_id})
         assert reimported_same_format.status_code == 200
-        assert reimported_same_format.json() == {
+        assert _without_valid_saved_at(reimported_same_format.json()) == {
             "id": 1,
             "status": "imported",
             "remote_id": "primary-2",
@@ -640,7 +652,7 @@ def test_wishlist_retry_idempotency_by_book_and_media_format_and_concurrent_rest
             )
         dup_cand_import = client.post(f"/api/recommendations/{dup_cid}/import")
         assert dup_cand_import.status_code == 200
-        assert dup_cand_import.json() == {
+        assert _without_valid_saved_at(dup_cand_import.json()) == {
             "id": dup_cid,
             "status": "imported",
             "remote_id": "primary-2",
@@ -654,7 +666,7 @@ def test_wishlist_retry_idempotency_by_book_and_media_format_and_concurrent_rest
             json={"run_id": run_id, "media_type": "ebook"},
         )
         assert ebook_import.status_code == 200
-        assert ebook_import.json() == {"id": 1, "status": "imported", "remote_id": "primary-3"}
+        assert _without_valid_saved_at(ebook_import.json()) == {"id": 1, "status": "imported", "remote_id": "primary-3"}
         assert len(primary_calls) == 3
         assert primary_calls[2]["payload"]["media_type"] == "ebook"
         assert primary_calls[2]["idempotency_key"] != first_key
@@ -673,7 +685,7 @@ def test_wishlist_retry_idempotency_by_book_and_media_format_and_concurrent_rest
             json={"run_id": run_id, "media_type": "audiobook"},
         )
         assert other_book_import.status_code == 200
-        assert other_book_import.json() == {"id": 2, "status": "imported", "remote_id": "primary-4"}
+        assert _without_valid_saved_at(other_book_import.json()) == {"id": 2, "status": "imported", "remote_id": "primary-4"}
         assert len(primary_calls) == 4
         assert primary_calls[3]["idempotency_key"] not in {
             first_key,
@@ -776,7 +788,7 @@ def test_direct_download_retry_idempotency_by_book_and_media_format(database):
             },
         )
         assert retry_ok.status_code == 200
-        assert retry_ok.json()["candidate"] == {"id": 1, "status": "imported"}
+        assert _without_valid_saved_at(retry_ok.json()["candidate"]) == {"id": 1, "status": "imported"}
         assert len(ebook_keys) == 2
         assert ebook_keys[0] == ebook_keys[1]
 
@@ -869,7 +881,7 @@ def test_import_waitlist_supports_discovered_and_second_format_across_internal_a
             json={"run_id": run_id, "media_type": "ebook"},
         )
         assert discovered_ebook.status_code == 200
-        assert discovered_ebook.json() == {
+        assert _without_valid_saved_at(discovered_ebook.json()) == {
             "id": 1,
             "status": "imported",
             "remote_id": "wl-primary-1",
@@ -885,12 +897,13 @@ def test_import_waitlist_supports_discovered_and_second_format_across_internal_a
             json={"run_id": run_id, "media_type": "ebook"},
         )
         assert duplicate_ebook.status_code == 200
-        assert duplicate_ebook.json() == {
+        assert _without_valid_saved_at(duplicate_ebook.json()) == {
             "id": 1,
             "status": "imported",
             "remote_id": "wl-primary-1",
             "duplicate": True,
         }
+        assert duplicate_ebook.json()["saved_at"] == discovered_ebook.json()["saved_at"]
         assert len(primary_calls) == 1
 
         # 3. Second-format waitlist ('audiobook') on the now-'imported' book succeeds without 409,
@@ -900,11 +913,12 @@ def test_import_waitlist_supports_discovered_and_second_format_across_internal_a
             json={"run_id": run_id, "media_type": "audiobook"},
         )
         assert second_format.status_code == 200
-        assert second_format.json() == {
+        assert _without_valid_saved_at(second_format.json()) == {
             "id": 1,
             "status": "imported",
             "remote_id": "wl-primary-2",
         }
+        assert second_format.json()["saved_at"] == discovered_ebook.json()["saved_at"]
         assert len(primary_calls) == 2
         assert primary_calls[1]["payload"]["media_type"] == "audiobook"
         assert primary_calls[1]["idempotency_key"] != ebook_key
@@ -917,7 +931,7 @@ def test_import_waitlist_supports_discovered_and_second_format_across_internal_a
             json={"run_id": run_id, "media_type": "ebook"},
         )
         assert v1_discovered.status_code == 200
-        assert v1_discovered.json() == {
+        assert _without_valid_saved_at(v1_discovered.json()) == {
             "id": 2,
             "status": "imported",
             "remote_id": "wl-primary-3",
@@ -957,7 +971,7 @@ def test_import_waitlist_supports_discovered_and_second_format_across_internal_a
             json={"media_type": "ebook"},
         )
         assert different_server.status_code == 200
-        assert different_server.json() == {
+        assert _without_valid_saved_at(different_server.json()) == {
             "id": 1,
             "status": "imported",
             "remote_id": "wl-secondary-1",
@@ -1186,7 +1200,7 @@ def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(data
             },
         )
         assert second_handoff.status_code == 200
-        assert second_handoff.json()["candidate"] == {"id": second_id, "status": "imported"}
+        assert _without_valid_saved_at(second_handoff.json()["candidate"]) == {"id": second_id, "status": "imported"}
 
         defer_2 = client.post(
             f"/api/recommendations/{second_id}/feedback",
@@ -1530,7 +1544,7 @@ def test_import_librarr_resolves_target_off_loop_before_transaction_and_pins_wis
     with TestClient(app, headers=authenticated_headers()) as client:
         imported = client.post("/api/recommendations/1/import", json={"media_type": "ebook"})
         assert imported.status_code == 200
-        assert imported.json() == {
+        assert _without_valid_saved_at(imported.json()) == {
             "id": 1,
             "status": "imported",
             "remote_id": "pinned-wish-1",
@@ -1785,7 +1799,7 @@ def test_wishlist_import_recovers_after_cancelled_outbound_call(database, monkey
             json={"media_type": "audiobook"},
         )
     assert retried.status_code == 200
-    assert retried.json() == {"id": 1, "status": "imported", "remote_id": "wl-recovered-cancel"}
+    assert _without_valid_saved_at(retried.json()) == {"id": 1, "status": "imported", "remote_id": "wl-recovered-cancel"}
     assert seen_keys == [expected_key, expected_key]
     completed_row = row(
         "SELECT status,remote_id,error FROM librarr_imports WHERE idempotency_key=?",
@@ -1856,7 +1870,7 @@ def test_wishlist_import_recovers_after_unexpected_error_and_guards_completed_ro
             json={"media_type": "audiobook"},
         )
     assert retried.status_code == 200
-    assert retried.json() == {"id": 1, "status": "imported", "remote_id": "wl-recovered-runtime"}
+    assert _without_valid_saved_at(retried.json()) == {"id": 1, "status": "imported", "remote_id": "wl-recovered-runtime"}
     assert seen_keys == [key_one, key_one]
 
     # Late cancellation after row transitioned to complete must not revert status back to failed.
@@ -1929,7 +1943,7 @@ def test_wishlist_import_reclaims_stale_pending_row_and_rejects_fresh_pending_ro
             json={"media_type": "audiobook"},
         )
         assert stale_resp.status_code == 200
-        assert stale_resp.json() == {"id": 1, "status": "imported", "remote_id": "wl-reclaimed-1"}
+        assert _without_valid_saved_at(stale_resp.json()) == {"id": 1, "status": "imported", "remote_id": "wl-reclaimed-1"}
         assert sent_keys == [stale_key]
         reclaimed = row("SELECT status,remote_id,error FROM librarr_imports WHERE idempotency_key=?", (stale_key,))
         assert reclaimed["status"] == "complete"
@@ -2004,7 +2018,7 @@ def test_engine_lifespan_resets_orphaned_pending_librarr_imports_on_startup(data
             json={"media_type": "audiobook"},
         )
         assert retried.status_code == 200
-        assert retried.json() == {"id": 1, "status": "imported", "remote_id": "wl-after-restart"}
+        assert _without_valid_saved_at(retried.json()) == {"id": 1, "status": "imported", "remote_id": "wl-after-restart"}
         assert sent_keys == [orphan_key]
 
 
@@ -2065,7 +2079,7 @@ def test_waitlist_import_accepts_checked_candidates_across_internal_and_v1_endpo
             json={"media_type": "ebook"},
         )
         assert first_internal.status_code == 200
-        assert first_internal.json() == {"id": checked_id, "status": "imported", "remote_id": "wl-checked-1"}
+        assert _without_valid_saved_at(first_internal.json()) == {"id": checked_id, "status": "imported", "remote_id": "wl-checked-1"}
         assert row("SELECT status FROM candidates WHERE id=?", (checked_id,))["status"] == "imported"
         assert len(calls) == 1
         assert (
@@ -2083,7 +2097,7 @@ def test_waitlist_import_accepts_checked_candidates_across_internal_and_v1_endpo
             json={"media_type": "ebook"},
         )
         assert dup_internal.status_code == 200
-        assert dup_internal.json() == {
+        assert _without_valid_saved_at(dup_internal.json()) == {
             "id": dup_checked_id,
             "status": "imported",
             "remote_id": "wl-checked-1",
@@ -2099,7 +2113,7 @@ def test_waitlist_import_accepts_checked_candidates_across_internal_and_v1_endpo
             json={"media_type": "audiobook"},
         )
         assert first_v1.status_code == 200
-        assert first_v1.json() == {"id": checked_v1_id, "status": "imported", "remote_id": "wl-checked-2"}
+        assert _without_valid_saved_at(first_v1.json()) == {"id": checked_v1_id, "status": "imported", "remote_id": "wl-checked-2"}
         assert row("SELECT status FROM candidates WHERE id=?", (checked_v1_id,))["status"] == "imported"
         assert len(calls) == 2
 
@@ -2109,7 +2123,7 @@ def test_waitlist_import_accepts_checked_candidates_across_internal_and_v1_endpo
             json={"media_type": "audiobook"},
         )
         assert dup_v1.status_code == 200
-        assert dup_v1.json() == {
+        assert _without_valid_saved_at(dup_v1.json()) == {
             "id": dup_checked_v1_id,
             "status": "imported",
             "remote_id": "wl-checked-2",

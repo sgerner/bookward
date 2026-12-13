@@ -844,6 +844,48 @@ describe("discover reconciliation helpers", () => {
       shouldInvalidate: false,
     });
 
+    expect(
+      resolveLibrarrDownloadReconciliation({
+        candidate: {
+          id: 10,
+          status: "imported",
+          saved_at: " 2026-05-02T09:15:00Z ",
+        },
+      }),
+    ).toEqual({
+      candidateId: 10,
+      candidateStatus: "imported",
+      candidateSavedAt: "2026-05-02T09:15:00Z",
+      shouldInvalidate: false,
+    });
+
+    expect(
+      resolveLibrarrDownloadReconciliation({
+        candidate: { id: 10, status: "imported", saved_at: "   " },
+      }),
+    ).toEqual({
+      candidateId: 10,
+      candidateStatus: "imported",
+      shouldInvalidate: false,
+    });
+
+    expect(
+      resolveLibrarrDownloadReconciliation(
+        {
+          candidate: {
+            id: 10,
+            status: "imported",
+            saved_at: "2026-05-02T09:15:00Z",
+          },
+        },
+        { detached: true },
+      ),
+    ).toEqual({
+      candidateId: undefined,
+      candidateStatus: undefined,
+      shouldInvalidate: false,
+    });
+
     expect(resolveLibrarrDownloadReconciliation({})).toEqual({
       candidateId: undefined,
       candidateStatus: undefined,

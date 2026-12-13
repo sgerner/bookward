@@ -654,8 +654,69 @@ def format_series_name(raw_name: object) -> str:
     return text[:96].strip()
 
 
-def derive_series_label(title: object, raw_subjects: object = None) -> str | None:
-    """Derive a stateless read-only series badge from title markers or `series:` tags."""
+_SERIES_KEY_VOLUME_SUFFIX_RE = re.compile(
+    r"\s*(?:#\s*[0-9]+(?:\.[0-9]+)?|(?:book|vol\.?|volume|part)\s+[0-9ivxlcdm]+(?:\.[0-9]+)?)\s*$",
+    re.IGNORECASE,
+)
+_GENERIC_VOLUME_ONLY_RE = re.compile(
+    r"^(?:book|vol\.?|volume|part)\s+[0-9ivxlcdm]+(?:\.[0-9]+)?$",
+    re.IGNORECASE,
+)
+_LABEL_GENERIC_VOLUME_RE = re.compile(
+    r"^(?:Book|Vol\.)\s+([0-9ivxlcdm]+(?:\.[0-9]+)?)$",
+    re.IGNORECASE,
+)
+_LABEL_NAMED_VOLUME_RE = re.compile(
+    r"^(.+?)\s+#([0-9ivxlcdm]+(?:\.[0-9]+)?)$",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DerivedSeriesMetadata:
+    series_label: str | None
+    series_name: str | None
+    series_volume: str | None
+    is_standalone: bool
+
+
+def derive_series_metadata_from_label(series_label: object) -> DerivedSeriesMetadata:
+    """Parse structured series metadata from an already-derived `series_label` string."""
+
+    clean = str(series_label).strip() if isinstance(series_label, str) else ""
+    if not clean:
+        return DerivedSeriesMetadata(
+            series_label=None,
+            series_name=None,
+            series_volume=None,
+            is_standalone=True,
+        )
+    generic_match = _LABEL_GENERIC_VOLUME_RE.fullmatch(clean)
+    if generic_match:
+        return DerivedSeriesMetadata(
+            series_label=clean,
+            series_name=None,
+            series_volume=generic_match.group(1),
+            is_standalone=False,
+        )
+    named_match = _LABEL_NAMED_VOLUME_RE.fullmatch(clean)
+    if named_match:
+        return DerivedSeriesMetadata(
+            series_label=clean,
+            series_name=named_match.group(1).strip() or None,
+            series_volume=named_match.group(2),
+            is_standalone=False,
+        )
+    return DerivedSeriesMetadata(
+        series_label=clean,
+        series_name=clean,
+        series_volume=None,
+        is_standalone=False,
+    )
+
+
+def derive_series_metadata(title: object, raw_subjects: object = None) -> DerivedSeriesMetadata:
+    """Derive structured series metadata and read-only badge from title markers or `series:` tags."""
 
     from .subjects import extract_series_subjects
 
@@ -676,14 +737,158 @@ def derive_series_label(title: object, raw_subjects: object = None) -> str | Non
 
     series_display = format_series_name(info.series_name) or tag_series_name
     volume = info.volume or tag_volume
+    series_name = series_display or None
+    series_volume = volume or None
     if series_display and volume:
-        return f"{series_display} #{volume}"
-    if volume:
+        series_label: str | None = f"{series_display} #{volume}"
+    elif volume:
         prefix = "Vol." if info.volume_unit == "vol" else "Book"
-        return f"{prefix} {volume}"
-    if series_display:
-        return series_display
-    return None
+        series_label = f"{prefix} {volume}"
+    elif series_display:
+        series_label = series_display
+    else:
+        series_label = None
+    return DerivedSeriesMetadata(
+        series_label=series_label,
+        series_name=series_name,
+        series_volume=series_volume,
+        is_standalone=series_name is None and series_volume is None,
+    )
+
+
+def derive_series_label(title: object, raw_subjects: object = None) -> str | None:
+    """Derive a stateless read-only series badge from title markers or `series:` tags."""
+
+    return derive_series_metadata(title, raw_subjects).series_label
+
+
+def canonical_series_key(series_name: object = None, *, series_label: object = None) -> str:
+    """Canonicalize a series name or badge using the same rules as discovery slate variety."""
+
+    raw = str(series_name or "").strip() or str(series_label or "").strip()
+    if not raw:
+        return ""
+    normalized = unicodedata.normalize("NFKC", raw).strip()
+    if not normalized or _GENERIC_VOLUME_ONLY_RE.fullmatch(normalized):
+        return ""
+    stripped = _SERIES_KEY_VOLUME_SUFFIX_RE.sub("", normalized).strip()
+    return canonical_part(stripped)
+
+
+def _series_volume_sort_key(volume: str) -> tuple[int, float, str]:
+    try:
+        return (1, float(volume), volume)
+    except (TypeError, ValueError):
+        return (0, 0.0, volume)
+
+
+@dataclass(frozen=True, slots=True)
+class StartedSeriesEntry:
+    display_name: str
+    volumes: tuple[str, ...]
+    author_keys: frozenset[str]
+
+    @property
+    def latest_volume(self) -> str | None:
+        if not self.volumes:
+            return None
+        return max(self.volumes, key=_series_volume_sort_key)
+
+
+@dataclass(frozen=True, slots=True)
+class StartedSeriesIndex:
+    """Stateless lookup of series already started in the reader's local `reads` table."""
+
+    entries: Mapping[str, StartedSeriesEntry]
+    eponymous_titles: Mapping[str, StartedSeriesEntry]
+
+    @classmethod
+    def empty(cls) -> "StartedSeriesIndex":
+        return cls(entries={}, eponymous_titles={})
+
+    @classmethod
+    def from_reads(cls, reads) -> "StartedSeriesIndex":
+        explicit_display: dict[str, str] = {}
+        explicit_volumes: dict[str, list[str]] = {}
+        explicit_authors: dict[str, set[str]] = {}
+
+        title_display: dict[str, str] = {}
+        title_authors: dict[str, set[str]] = {}
+
+        for read in reads:
+            if not isinstance(read, Mapping):
+                continue
+            title = read.get("title")
+            raw_subjects = read.get("genres") or read.get("subjects")
+            meta = derive_series_metadata(title, raw_subjects)
+            author_keys = book_row_author_identity_keys_readonly(read)
+            if meta.series_name:
+                series_key = canonical_series_key(meta.series_name, series_label=meta.series_label)
+                if series_key:
+                    explicit_display.setdefault(series_key, meta.series_name)
+                    if meta.series_volume:
+                        explicit_volumes.setdefault(series_key, []).append(meta.series_volume)
+                    explicit_authors.setdefault(series_key, set()).update(author_keys)
+            else:
+                info = extract_series_info(title)
+                base_display = format_series_name(info.base_title)
+                base_key = canonical_series_key(base_display)
+                if base_key and author_keys:
+                    title_display.setdefault(base_key, base_display)
+                    title_authors.setdefault(base_key, set()).update(author_keys)
+
+        entries = {
+            key: StartedSeriesEntry(
+                display_name=explicit_display[key],
+                volumes=tuple(dict.fromkeys(explicit_volumes.get(key, ()))),
+                author_keys=frozenset(explicit_authors.get(key, ())),
+            )
+            for key in explicit_display
+        }
+        eponymous_titles = {
+            key: StartedSeriesEntry(
+                display_name=title_display[key],
+                volumes=(),
+                author_keys=frozenset(title_authors.get(key, ())),
+            )
+            for key in title_display
+            if key not in entries
+        }
+        return cls(entries=entries, eponymous_titles=eponymous_titles)
+
+    def match_candidate(
+        self,
+        item: Mapping[str, Any],
+        *,
+        series_name: str | None = None,
+        series_label: str | None = None,
+    ) -> tuple[bool, str | None]:
+        """Return `(is_continuation, explainable_context)` for a candidate book."""
+
+        if not self.entries and not self.eponymous_titles:
+            return False, None
+        series_key = canonical_series_key(series_name, series_label=series_label)
+        if not series_key:
+            return False, None
+        candidate_authors = book_row_author_identity_keys_readonly(item)
+        is_single_word = len(series_key.split()) == 1
+
+        entry = self.entries.get(series_key)
+        if entry is not None:
+            if is_single_word and not (candidate_authors & entry.author_keys):
+                return False, None
+            display = (series_name or "").strip() or entry.display_name
+            latest_volume = entry.latest_volume
+            if latest_volume:
+                return True, f"Continues {display} (read #{latest_volume})"
+            return True, f"Continues {display}"
+
+        fallback = self.eponymous_titles.get(series_key)
+        if fallback is not None and candidate_authors and (candidate_authors & fallback.author_keys):
+            display = (series_name or "").strip() or fallback.display_name
+            return True, f"Continues {display}"
+
+        return False, None
 
 
 def canonical_part(value: object) -> str:
@@ -950,6 +1155,7 @@ def _looks_like_inverted_author_pair(
     key0: str,
     has_role0: bool,
     key1: str,
+    is_secondary1: bool = False,
 ) -> bool:
     if has_role0 or not key0 or not key1:
         return False
@@ -964,7 +1170,12 @@ def _looks_like_inverted_author_pair(
     if not surname_ok:
         return False
     words1 = key1.split()
-    return len(words1) == 1 or (len(words1) == 2 and len(words1[-1]) == 1)
+    non_initial_count = len(words1)
+    while non_initial_count > 1 and len(words1[non_initial_count - 1]) == 1:
+        non_initial_count -= 1
+    if is_secondary1:
+        return non_initial_count == 1
+    return non_initial_count <= 2
 
 
 def _iter_classified_contributors(raw_value: object) -> list[tuple[str, str, bool]]:
@@ -1009,7 +1220,9 @@ def _iter_classified_contributors(raw_value: object) -> list[tuple[str, str, boo
             (clean0, _sec0, saw_role0), (clean1, sec1, _saw_role1) = parsed_parts
             key0 = _author_match_key(clean0)
             key1 = _author_match_key(clean1)
-            if _looks_like_inverted_author_pair(key0, saw_role0, key1):
+            if _looks_like_inverted_author_pair(
+                key0, saw_role0, key1, is_secondary1=sec1
+            ):
                 combined_label = f"{clean0}, {clean1}"
                 combined_key = _author_match_key(f"{clean1} {clean0}")
                 if combined_key and combined_key not in _NON_AUTHOR_KEYS:
@@ -2568,6 +2781,9 @@ class ReadIdentityIndex:
         default=None, repr=False, compare=False
     )
     _rows_by_unknown_author_exact_title_key: dict[str, tuple[int, ...]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    started_series: StartedSeriesIndex | None = field(
         default=None, repr=False, compare=False
     )
 

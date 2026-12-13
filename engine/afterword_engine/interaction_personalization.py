@@ -148,7 +148,7 @@ def load_interaction_events(
                    c.title,c.author,c.genres,c.description,c.release_date,e.metadata
             FROM recommendation_events e
             JOIN candidates c ON c.id=e.candidate_id
-            WHERE e.event_type IN ('save','reject','maybe_later','restore','read','librarr_import')
+            WHERE e.event_type IN ('save','reject','maybe_later','dnf','restore','read','librarr_import')
               AND {event_not_undone_feedback_sql('e', 'f')}
             UNION ALL
             SELECT 1000000000+f.id AS id,NULL AS event_key,f.candidate_id,f.action AS event_type,
@@ -156,7 +156,7 @@ def load_interaction_events(
                    c.title,c.author,c.genres,c.description,c.release_date,NULL AS metadata
             FROM feedback f
             JOIN candidates c ON c.id=f.candidate_id
-            WHERE f.action IN ('save','reject','maybe_later','restore')
+            WHERE f.action IN ('save','reject','maybe_later','dnf','restore')
               AND {feedback_active_sql('f')}
               AND NOT EXISTS (
                   SELECT 1 FROM recommendation_events e
@@ -370,7 +370,7 @@ def load_cached_candidate_vectors(items, connection=None) -> dict[int, np.ndarra
 
 
 _ELIGIBLE_EVENT_TYPES = frozenset(
-    {"save", "reject", "maybe_later", "restore", "read", "librarr_import"}
+    {"save", "reject", "maybe_later", "dnf", "restore", "read", "librarr_import"}
 )
 _UNSET = object()
 
@@ -402,9 +402,9 @@ def _event_label(event: dict[str, Any]) -> tuple[float | None, float]:
         return 1.0, 1.0
     if event_type == "reject":
         return 0.0, 1.0
-    if event_type == "maybe_later":
-        # This neutral event still replaces an earlier save or rejection for
-        # the same book so a deferral cannot keep training the learner.
+    if event_type in {"maybe_later", "dnf"}:
+        # Neutral events still replace an earlier save or rejection for
+        # the same book so a deferral or DNF cannot keep training the learner.
         return None, 0.0
     if event_type == "restore":
         # Restoring a rejected item is an explicit correction of that signal.

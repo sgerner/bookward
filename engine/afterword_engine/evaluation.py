@@ -63,7 +63,7 @@ HISTORICAL_READ_SOURCES = frozenset(
         "custom_csv",
     }
 )
-INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "hidden", "checked"})
+INACTIVE_CANDIDATE_STATUSES = frozenset({"rejected", "dnf", "hidden", "checked"})
 
 CARD_INSPECTION_KINDS = frozenset({"detail_open", "source_open", "librarr_search"})
 EXPLICIT_REJECTION_KINDS = frozenset({"reject", "explicit_feedback"})
@@ -77,6 +77,7 @@ SHORTLIST_INTENT_KINDS = frozenset({
     "save",
     "reject",
     "maybe_later",
+    "dnf",
     "restore",
     "librarr_import",
     "librarr_search",
@@ -1306,7 +1307,7 @@ def _reconstruct_impression_outcomes(
                 continue
             ev_type = str(ev.get("event_type") or "")
             if _is_undo_compensation_event(ev):
-                if ev_type in {"restore", "maybe_later", "librarr_import"}:
+                if ev_type in {"restore", "maybe_later", "dnf", "librarr_import"}:
                     active_explicit = None
                     continue
                 if ev_type not in {"save", "reject"} or active_explicit is not None:
@@ -1351,7 +1352,7 @@ def _reconstruct_impression_outcomes(
             if _is_decision_undone_at(decision_id, undo_by_decision, cutoff):
                 continue
 
-            if ev_type in {"restore", "maybe_later"}:
+            if ev_type in {"restore", "maybe_later", "dnf"}:
                 active_explicit = None
                 continue
             if ev_type not in {"save", "reject"}:
@@ -1910,7 +1911,7 @@ def load_rows(
 
     for fb_id, fb_dict in feedback_rows_by_id.items():
         action = str(fb_dict.get("action") or "")
-        if fb_id not in seen_feedback_ids and action in {"save", "reject", "maybe_later", "restore"}:
+        if fb_id not in seen_feedback_ids and action in {"save", "reject", "maybe_later", "dnf", "restore"}:
             event_dicts.append(
                 {
                     "id": 1_000_000_000 + fb_id,
@@ -1968,7 +1969,7 @@ def load_rows(
                     inspection_and_import_by_imp[target_imp_id].append(
                         {"event": ev, "outcome": None}
                     )
-        elif ev_type in {"save", "reject", "maybe_later", "restore"}:
+        elif ev_type in {"save", "reject", "maybe_later", "dnf", "restore"}:
             if ev_id is not None:
                 handled_event_ids.add(ev_id)
             stored = dict(linked_outcomes[-1]) if linked_outcomes else None

@@ -24,6 +24,7 @@ from ..config import settings
 from ..identity import ReadIdentityIndex
 from ..isbn import isbn_parts, normalize_isbn_identifier
 from .common import (
+    AssociationRunCircuitBreaker,
     DEFAULT_USER_AGENT,
     clean as _clean,
     fetch_pinned_association_json,
@@ -164,10 +165,16 @@ class GoogleBooksAssociatedProvider:
         client: GoogleBooksClient | None = None,
         max_seeds: int = 5,
         max_items_per_seed: int = 25,
+        max_consecutive_failures: int = 3,
+        max_run_seconds: float | None = None,
     ):
         self.client = client or GoogleBooksClient(api_key)
         self.max_seeds = max(1, int(max_seeds))
         self.max_items_per_seed = max(1, int(max_items_per_seed))
+        self.max_consecutive_failures = max(1, int(max_consecutive_failures))
+        self.max_run_seconds = (
+            max(0.0, float(max_run_seconds)) if max_run_seconds is not None else None
+        )
 
     async def _find_volume(self, read: Mapping[str, Any]) -> str | None:
         isbn = normalize_isbn_identifier(read.get("isbn"))
@@ -195,17 +202,27 @@ class GoogleBooksAssociatedProvider:
         read_identity_index = ReadIdentityIndex.from_reads(reads)
         output: list[Association] = []
         seen: set[tuple[int, str]] = set()
+        breaker = AssociationRunCircuitBreaker(
+            max_consecutive_failures=self.max_consecutive_failures,
+            max_run_seconds=self.max_run_seconds,
+        )
         for seed in seeds:
+            if breaker.should_stop():
+                break
             try:
                 volume_id = await self._find_volume(seed)
                 if not volume_id:
+                    breaker.record_success()
                     continue
                 payload = await self.client.get_json(
                     f"{GOOGLE_BOOKS_PATH}/volumes/{quote(volume_id, safe='')}/associated",
                     {"association": "end-of-volume", "maxAllowedMaturityRating": "not-mature"},
                 )
-            except (httpx.HTTPError, ValueError, json.JSONDecodeError):
+            except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
+                if breaker.record_failure(exc):
+                    break
                 continue
+            breaker.record_success()
             for rank, item in enumerate(
                 payload.get("items", []) if isinstance(payload, Mapping) else [], start=1
             ):
@@ -257,4 +274,5 @@ class GoogleBooksAssociatedProvider:
                         },
                     )
                 )
+        breaker.raise_if_total_failure()
         return output

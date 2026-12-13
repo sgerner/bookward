@@ -146,4 +146,93 @@ describe("GET /api/recommendations proxy", () => {
     expect(response.status).toBe(400);
     expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
   });
+
+  it("forwards valid published_after and published_before bounds to engine", async () => {
+    mockedEngineWithHeaders.mockReset();
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [],
+      headers: new Headers({ "X-Bookward-Has-More": "false" }),
+    });
+
+    const response = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&published_after=2020&published_before=2025",
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngineWithHeaders).toHaveBeenCalledTimes(1);
+    const [path] = mockedEngineWithHeaders.mock.calls[0];
+    const forwarded = new URL(`http://engine.local${path}`);
+    expect(forwarded.searchParams.get("published_after")).toBe("2020");
+    expect(forwarded.searchParams.get("published_before")).toBe("2025");
+  });
+
+  it("rejects out-of-range or inverted publication year bounds with HTTP 400", async () => {
+    mockedEngineWithHeaders.mockReset();
+    for (const query of [
+      "published_after=999",
+      "published_before=2101",
+      "published_after=abcd",
+      "published_after=2025&published_before=2020",
+    ]) {
+      const response = await GET(
+        makeEvent(`http://bookward.test/api/recommendations?status=recommended&${query}`),
+      );
+      expect(response.status).toBe(400);
+      const body = await response.json();
+      expect(typeof body.message).toBe("string");
+      expect(body.message.length).toBeGreaterThan(0);
+    }
+    expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
+  });
+
+  it("forwards valid length buckets to engine and maps page_count on returned items", async () => {
+    mockedEngineWithHeaders.mockReset();
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [
+        {
+          id: 11,
+          title: "Piranesi",
+          author: "Susanna Clarke",
+          description: "A house of infinite halls.",
+          cover_url: "",
+          source_url: "",
+          release_date: "2020-09-15",
+          date_kind: "published",
+          genres: ["Fantasy"],
+          page_count: 245,
+          score: 94,
+          explanation: ["High match"],
+          status: "recommended",
+          source_name: "Test Source",
+        },
+      ],
+      headers: new Headers({ "X-Bookward-Has-More": "false" }),
+    });
+
+    const response = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&length=SHORT",
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngineWithHeaders).toHaveBeenCalledTimes(1);
+    const [path] = mockedEngineWithHeaders.mock.calls[0];
+    const forwarded = new URL(`http://engine.local${path}`);
+    expect(forwarded.searchParams.get("length")).toBe("short");
+    const body = await response.json();
+    expect(body.items).toHaveLength(1);
+    expect(body.items[0].page_count).toBe(245);
+  });
+
+  it("rejects invalid length values with HTTP 400", async () => {
+    mockedEngineWithHeaders.mockReset();
+    const response = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&length=novella",
+      ),
+    );
+    expect(response.status).toBe(400);
+    expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
+  });
 });

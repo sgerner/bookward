@@ -6,6 +6,11 @@ import {
   type CatalogQuality,
 } from "#lib/catalog-quality.js";
 import {
+  normalizeExternalLinkTemplates,
+  validateExternalLinkTemplate,
+  type ExternalLinkTemplate,
+} from "#lib/external-links.js";
+import {
   SESSION_COOKIE,
   sessionCookieDeleteOptions,
 } from "#lib/server/cookies.js";
@@ -35,6 +40,7 @@ import {
 import {
   readDecisionFilter,
   readDiscoverSourceId,
+  readExcludeGenres,
   readView,
   type CandidateEligibilityPatch,
   type HydratedOverviewSlices,
@@ -110,6 +116,12 @@ type Overview = {
     release_date: string | null;
     date_kind: string;
     genres: string[];
+    series_label?: string | null;
+    series_name?: string | null;
+    series_volume?: string | null;
+    is_standalone?: boolean;
+    series_continuation?: boolean;
+    series_context?: string | null;
     score: number;
     metadata_confidence: number;
     explanation: string[];
@@ -194,6 +206,7 @@ type Overview = {
       revoked_at: string | null;
     }>;
     muted_authors?: MutedAuthor[];
+    external_link_templates?: ExternalLinkTemplate[];
     unreadable_secrets?: string[];
   };
 };
@@ -358,7 +371,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       : undefined;
   const initialDecisionStatus =
     activeView === "decisions" &&
-    (decisionFilter === "maybe_later" || decisionFilter === "rejected")
+    (decisionFilter === "maybe_later" ||
+      decisionFilter === "rejected" ||
+      decisionFilter === "dnf")
       ? decisionFilter
       : null;
   const decisionSliceRequest = initialDecisionStatus
@@ -419,11 +434,32 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       : null;
   const hasRequestedSimilarFilter =
     requestedSimilarToRead !== null || requestedSimilarToCandidate !== null;
+  const requestedDiscoverExcludeGenres =
+    activeView === "discover" &&
+    !hasDigestReviewOnDiscover &&
+    !isDigestThresholdPreview
+      ? readExcludeGenres(url.searchParams)
+      : [];
+  const isExcludeOnlyDiscoverLoad =
+    requestedDiscoverExcludeGenres.length > 0 &&
+    requestedDiscoverSourceId === null &&
+    !hasRequestedSimilarFilter;
   const discoverSourceSliceRequest =
     requestedDiscoverSourceId !== null && !hasRequestedSimilarFilter
-      ? engineWithHeaders<UpstreamRecommendationsPage>(
-          `/api/recommendations?status=recommended&source_id=${requestedDiscoverSourceId}&limit=24&offset=0`,
-        ).catch(() => null)
+      ? (() => {
+          const params = new URLSearchParams({
+            status: "recommended",
+            source_id: String(requestedDiscoverSourceId),
+            limit: "24",
+            offset: "0",
+          });
+          for (const genre of requestedDiscoverExcludeGenres) {
+            params.append("exclude_genre", genre);
+          }
+          return engineWithHeaders<UpstreamRecommendationsPage>(
+            `/api/recommendations?${params.toString()}`,
+          ).catch(() => null);
+        })()
       : Promise.resolve(null);
   const discoverSimilarSliceRequest = hasRequestedSimilarFilter
     ? (() => {
@@ -439,6 +475,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           params.set("similar_to_read", String(requestedSimilarToRead));
         } else if (requestedSimilarToCandidate !== null) {
           params.set("similar_to_candidate", String(requestedSimilarToCandidate));
+        }
+        for (const genre of requestedDiscoverExcludeGenres) {
+          params.append("exclude_genre", genre);
         }
         return engineWithHeaders<UpstreamRecommendationsPage>(
           `/api/recommendations?${params.toString()}`,
@@ -461,6 +500,10 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const overviewPath = buildEngineOverviewPath({
     view: isUntrackedDiscoverLoad ? "sources" : activeView,
     filter: decisionFilter,
+    excludeGenres:
+      isExcludeOnlyDiscoverLoad && !isUntrackedDiscoverLoad
+        ? requestedDiscoverExcludeGenres
+        : undefined,
     recommendationLimit: 24,
     decisionLimit: 24,
     trackImpressions:
@@ -550,6 +593,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         discover_source_slice: null,
         discover_source_notice: null,
         discover_similar_slice: null,
+        discover_exclude_slice: null,
         history: [],
         readCount: 0,
         shortlistCount: 0,
@@ -598,6 +642,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           llm_rerank: toProfileLlmRerank(undefined),
           api_tokens: [],
           muted_authors: [] as MutedAuthor[],
+          external_link_templates: [] as ExternalLinkTemplate[],
           unreadable_secrets: [] as string[],
         },
       };
@@ -661,6 +706,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   };
   let discoverSourceSlice: {
     source_id: number;
+    exclude_genres: string[];
     items: typeof books;
     has_more: boolean;
     recommendation_run_id: string;
@@ -684,6 +730,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           });
           discoverSourceSlice = {
             source_id: requestedDiscoverSourceId,
+            exclude_genres: requestedDiscoverExcludeGenres,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
             recommendation_run_id: mappedSourceSlice.recommendation_run_id,
@@ -706,6 +753,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           });
           discoverSourceSlice = {
             source_id: requestedDiscoverSourceId,
+            exclude_genres: requestedDiscoverExcludeGenres,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
             recommendation_run_id: mappedSourceSlice.recommendation_run_id,
@@ -730,6 +778,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     similar_to_read: number | null;
     similar_to_candidate: number | null;
     source_id: number | null;
+    exclude_genres: string[];
     items: typeof books;
     has_more: boolean;
     similar_anchor: SimilarAnchor | null;
@@ -744,11 +793,26 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       similar_to_read: requestedSimilarToRead,
       similar_to_candidate: requestedSimilarToCandidate,
       source_id: discoverSourceNotice ? null : requestedDiscoverSourceId,
+      exclude_genres: requestedDiscoverExcludeGenres,
       items: mappedSimilarSlice.items,
       has_more: mappedSimilarSlice.has_more,
       similar_anchor: mappedSimilarSlice.similar_anchor ?? null,
     };
   }
+  const discoverExcludeSlice: {
+    exclude_genres: string[];
+    items: typeof books;
+    has_more: boolean;
+    recommendation_run_id: string;
+  } | null =
+    isExcludeOnlyDiscoverLoad && !isUntrackedDiscoverLoad
+      ? {
+          exclude_genres: requestedDiscoverExcludeGenres,
+          items: books,
+          has_more: mappedOverview.recommendations_has_more,
+          recommendation_run_id: mappedOverview.recommendation_run_id,
+        }
+      : null;
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
   let digestReviewIds: number[] = [];
   let digestReviewBooks: typeof books = [];
@@ -804,9 +868,13 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     user: locals.user,
     restoreFenced: false,
     restoreFenceDetail: "",
-    recommendation_run_id: mappedOverview.recommendation_run_id,
-    books,
-    recommendations_has_more: mappedOverview.recommendations_has_more,
+    recommendation_run_id: discoverExcludeSlice
+      ? ""
+      : mappedOverview.recommendation_run_id,
+    books: discoverExcludeSlice ? [] : books,
+    recommendations_has_more: discoverExcludeSlice
+      ? false
+      : mappedOverview.recommendations_has_more,
     recommendation_genres: mappedOverview.recommendation_genres,
     decisions: mappedOverview.decisions,
     decisions_has_more: mappedOverview.decisions_has_more,
@@ -815,6 +883,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     discover_source_slice: discoverSourceSlice,
     discover_source_notice: discoverSourceNotice,
     discover_similar_slice: discoverSimilarSlice,
+    discover_exclude_slice: discoverExcludeSlice,
     history: mappedOverview.history,
     readCount: mappedOverview.readCount,
     shortlistCount: mappedOverview.shortlistCount,
@@ -876,6 +945,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
               Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
           )
         : [],
+      external_link_templates: normalizeExternalLinkTemplates(
+        overview.settings.external_link_templates,
+      ),
       unreadable_secrets: Array.isArray(overview.settings.unreadable_secrets)
         ? overview.settings.unreadable_secrets
         : [],
@@ -1863,7 +1935,7 @@ export const actions: Actions = {
       .catch("")
       .parse(data.get("run_id"));
     const status = z
-      .enum(["saved", "rejected", "maybe_later", "recommended"])
+      .enum(["saved", "rejected", "maybe_later", "dnf", "recommended"])
       .safeParse(data.get("status"));
     if (!id.success || !status.success)
       return fail(400, { message: "Invalid recommendation." });
@@ -1871,6 +1943,7 @@ export const actions: Actions = {
       saved: "save",
       rejected: "reject",
       maybe_later: "maybe_later",
+      dnf: "dnf",
       recommended: "restore",
     }[status.data];
     try {
@@ -1889,6 +1962,7 @@ export const actions: Actions = {
         saved: "Saved to your shortlist.",
         rejected: "Passed on this recommendation.",
         maybe_later: "Set aside for later.",
+        dnf: "Marked as Did not finish.",
         recommended: movedToDormantNew
           ? "Removed from your shortlist."
           : "Returned to Discover.",
@@ -1906,6 +1980,7 @@ export const actions: Actions = {
                     saved: "shortlisting this book",
                     rejected: "passing on this book",
                     maybe_later: "setting this book aside",
+                    dnf: "marking this book as did not finish",
                     recommended: "restoring this book",
                   }[status.data],
             }
@@ -3816,6 +3891,124 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  configureExternalLinks: async ({ request }) => {
+    const data = await request.formData();
+    const operation = String(data.get("operation") ?? "")
+      .trim()
+      .toLowerCase();
+
+    if (operation === "add") {
+      const rawLabel = data.get("label");
+      const rawUrl = data.get("urlTemplate") ?? data.get("url_template");
+      const submittedLabel = typeof rawLabel === "string" ? rawLabel : "";
+      const submittedUrl = typeof rawUrl === "string" ? rawUrl : "";
+      const check = validateExternalLinkTemplate(submittedLabel, submittedUrl);
+      if (!check.ok) {
+        return fail(400, {
+          message: check.error,
+          externalLinkFormError: check.error,
+          externalLinkLabel: submittedLabel,
+          externalLinkUrl: submittedUrl,
+        });
+      }
+      try {
+        const saved = await engine<{
+          template?: ExternalLinkTemplate | null;
+          external_link_templates?: ExternalLinkTemplate[];
+        }>("/api/settings/external-links", {
+          method: "POST",
+          body: JSON.stringify({
+            operation: "add",
+            label: check.label,
+            url_template: check.url_template,
+          }),
+        });
+        const templates = normalizeExternalLinkTemplates(
+          saved?.external_link_templates ?? [],
+        );
+        const addedLabel = saved?.template?.label ?? check.label;
+        return {
+          message: `Added ${addedLabel} lookup link.`,
+          delta: {
+            profile: {
+              external_link_templates: templates,
+            },
+          },
+        };
+      } catch (error) {
+        const errMessage = message(error);
+        return fail(engineStatus(error), {
+          message: errMessage,
+          externalLinkFormError: errMessage,
+          externalLinkLabel: submittedLabel,
+          externalLinkUrl: submittedUrl,
+        });
+      }
+    }
+
+    if (operation === "toggle" || operation === "delete") {
+      const templateId = String(
+        data.get("id") ?? data.get("templateId") ?? "",
+      ).trim();
+      if (!templateId) {
+        return fail(400, {
+          message: "External link template ID is required.",
+        });
+      }
+      const payload: Record<string, unknown> = {
+        operation,
+        id: templateId,
+      };
+      if (operation === "toggle") {
+        const rawEnabled = data.get("enabled");
+        if (typeof rawEnabled === "string") {
+          const normalizedEnabled = rawEnabled.trim().toLowerCase();
+          if (normalizedEnabled === "true") {
+            payload.enabled = true;
+          } else if (normalizedEnabled === "false") {
+            payload.enabled = false;
+          }
+        }
+      }
+      try {
+        const saved = await engine<{
+          template?: ExternalLinkTemplate | null;
+          external_link_templates?: ExternalLinkTemplate[];
+        }>("/api/settings/external-links", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        const templates = normalizeExternalLinkTemplates(
+          saved?.external_link_templates ?? [],
+        );
+        const affected = saved?.template;
+        const feedback =
+          operation === "toggle"
+            ? affected
+              ? `${affected.enabled ? "Enabled" : "Disabled"} ${affected.label}.`
+              : "External library links updated."
+            : affected
+              ? `Deleted ${affected.label}.`
+              : templates.length === 0
+                ? "External library links cleared."
+                : "External library links updated.";
+        return {
+          message: feedback,
+          delta: {
+            profile: {
+              external_link_templates: templates,
+            },
+          },
+        };
+      } catch (error) {
+        return fail(engineStatus(error), { message: message(error) });
+      }
+    }
+
+    return fail(400, {
+      message: "Choose a valid external link action (add, toggle, or delete).",
+    });
+  },
   testLibrar: async ({ request }) => {
     const data = await request.formData();
     const url = urlSchema.safeParse(data.get("url"));
@@ -3916,6 +4109,7 @@ export const actions: Actions = {
         id?: number;
         status?: string;
         duplicate?: boolean;
+        saved_at?: string | null;
       }>(
         `/api/recommendations/${id.data}/import`,
         {
@@ -3927,12 +4121,22 @@ export const actions: Actions = {
         typeof result?.status === "string" && result.status
           ? result.status
           : "imported";
+      const savedAt =
+        typeof result?.saved_at === "string" && result.saved_at.trim()
+          ? result.saved_at.trim()
+          : undefined;
       return {
         message: result.duplicate
           ? "Book is already on the Librarr wishlist for this format."
           : "Book added to the Librarr wishlist.",
         delta: {
-          books: [{ id: id.data, status: effectiveStatus }],
+          books: [
+            {
+              id: id.data,
+              status: effectiveStatus,
+              ...(savedAt !== undefined ? { saved_at: savedAt } : {}),
+            },
+          ],
         },
       };
     } catch (error) {

@@ -434,12 +434,12 @@ def prune_stale_and_dismissed_embeddings(
                                      e.occurred_at
                                  ) AS occurred_at
                           FROM recommendation_events e
-                          WHERE e.event_type IN ('save', 'reject', 'maybe_later', 'restore', 'read', 'librarr_import')
+                          WHERE e.event_type IN ('save', 'reject', 'maybe_later', 'dnf', 'restore', 'read', 'librarr_import')
                             AND {event_active_embedding_signal_sql('e', 'uf', 'en', 'ufn')}
                           UNION ALL
                           SELECT f.candidate_id, f.created_at AS occurred_at
                           FROM feedback f
-                          WHERE f.action IN ('save', 'reject', 'maybe_later', 'restore')
+                          WHERE f.action IN ('save', 'reject', 'maybe_later', 'dnf', 'restore')
                             AND {feedback_active_sql('f')}
                             AND NOT EXISTS (
                                 SELECT 1 FROM recommendation_events e

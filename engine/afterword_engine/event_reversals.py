@@ -38,6 +38,7 @@ LIFECYCLE_INTERACTION_EVENT_TYPES: tuple[str, ...] = (
     "save",
     "reject",
     "maybe_later",
+    "dnf",
     "restore",
     "read",
     "librarr_import",
@@ -160,7 +161,7 @@ def event_active_embedding_signal_sql(
         f"AND NOT ("
         f"COALESCE({ev}.event_key, '') GLOB 'undo-feedback:*' "
         f"AND ("
-        f"{ev}.event_type IN ('restore', 'maybe_later') "
+        f"{ev}.event_type IN ('restore', 'maybe_later', 'dnf') "
         f"OR EXISTS ("
         f"SELECT 1 FROM recommendation_events {nw} "
         f"WHERE {nw}.candidate_id = {ev}.candidate_id "
@@ -446,7 +447,7 @@ def filter_active_embedding_signal_events(
             if not isinstance(fb, (Mapping, sqlite3.Row)) or is_feedback_undone(fb):
                 continue
             action = str(_row_get(fb, "action") or "").strip().casefold()
-            if action not in {"save", "reject", "maybe_later", "restore"}:
+            if action not in {"save", "reject", "maybe_later", "dnf", "restore"}:
                 continue
             raw_cid = _row_get(fb, "candidate_id")
             if raw_cid is not None and not isinstance(raw_cid, bool):
@@ -481,7 +482,7 @@ def filter_active_embedding_signal_events(
     for idx, ev in enumerate(active_events):
         if is_undo_compensation_event(ev):
             ev_type = str(ev.get("event_type") or ev.get("action") or "").strip().casefold()
-            if ev_type in {"restore", "maybe_later"}:
+            if ev_type in {"restore", "maybe_later", "dnf"}:
                 continue
             raw_cid = ev.get("candidate_id")
             cid = 0

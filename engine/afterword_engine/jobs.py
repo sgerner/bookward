@@ -51,6 +51,11 @@ _ASSOCIATION_JOB_PROVIDERS: dict[str, str] = {
     "association:google_books": "google_books_associated",
 }
 _INTERRUPTED_ASSOCIATION_RUN_ERROR = "Interrupted before completion"
+_DIGEST_DELIVERY_JOB_KINDS: frozenset[str] = frozenset(
+    {"digest", "digest:manual", "digest:force"}
+)
+_NOTIFICATION_RETRY_JOB_PREFIX = "notification_retry:"
+_INTERRUPTED_DELIVERY_ERROR = "Interrupted before completion"
 _ACTIVE_JOB_CONTEXT: ContextVar[tuple[str, str, Any] | None] = ContextVar(
     "afterword_active_job", default=None
 )
@@ -414,6 +419,77 @@ def _reconcile_interrupted_association_runs(
     )
 
 
+def _reconcile_interrupted_digest_deliveries(
+    con,
+    kind: str | None = None,
+    *,
+    error_message: str = _INTERRUPTED_DELIVERY_ERROR,
+    stale_before: str | None = None,
+) -> int:
+    """Mark orphaned ``pending`` notification_deliveries failed when no active digest job owns them."""
+
+    resolved_error = (
+        str(error_message or "").strip() or _INTERRUPTED_DELIVERY_ERROR
+    )[:1000]
+    if stale_before is not None:
+        return int(
+            con.execute(
+                "UPDATE notification_deliveries "
+                "SET status='failed',"
+                "attempts=COALESCE(attempts, 0)+1,"
+                "error=COALESCE(NULLIF(error, ''), ?),"
+                "updated_at=CURRENT_TIMESTAMP "
+                "WHERE status='pending' "
+                "AND (updated_at IS NULL OR julianday(updated_at) IS NULL "
+                "OR julianday(updated_at) < julianday(?)) "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM jobs WHERE status='running' "
+                "AND (kind IN ('digest','digest:manual','digest:force') "
+                "OR kind = 'notification_retry:' || notification_deliveries.id)"
+                ")",
+                (resolved_error, stale_before),
+            ).rowcount
+        )
+    resolved_kind = str(kind or "")
+    if resolved_kind in _DIGEST_DELIVERY_JOB_KINDS:
+        return int(
+            con.execute(
+                "UPDATE notification_deliveries "
+                "SET status='failed',"
+                "attempts=COALESCE(attempts, 0)+1,"
+                "error=COALESCE(NULLIF(error, ''), ?),"
+                "updated_at=CURRENT_TIMESTAMP "
+                "WHERE status='pending' "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM jobs WHERE status='running' "
+                "AND (kind IN ('digest','digest:manual','digest:force') "
+                "OR kind = 'notification_retry:' || notification_deliveries.id)"
+                ")",
+                (resolved_error,),
+            ).rowcount
+        )
+    if resolved_kind.startswith(_NOTIFICATION_RETRY_JOB_PREFIX):
+        delivery_id = resolved_kind[len(_NOTIFICATION_RETRY_JOB_PREFIX) :]
+        if not delivery_id:
+            return 0
+        return int(
+            con.execute(
+                "UPDATE notification_deliveries "
+                "SET status='failed',"
+                "attempts=COALESCE(attempts, 0)+1,"
+                "error=COALESCE(NULLIF(error, ''), ?),"
+                "updated_at=CURRENT_TIMESTAMP "
+                "WHERE id=? AND status='pending' "
+                "AND NOT EXISTS ("
+                "SELECT 1 FROM jobs WHERE status='running' "
+                "AND (kind IN ('digest','digest:manual','digest:force') OR kind=?)"
+                ")",
+                (resolved_error, delivery_id, resolved_kind),
+            ).rowcount
+        )
+    return 0
+
+
 def _reap_abandoned_jobs() -> int:
     """Recover expired leases, failing jobs after bounded attempts."""
 
@@ -448,7 +524,25 @@ def _reap_abandoned_jobs() -> int:
         for kind, provider in _ASSOCIATION_JOB_PROVIDERS.items()
         if provider in stale_association_providers and kind not in active_running_kinds
     ]
-    if not abandoned and not stale_association_kinds:
+    has_stale_pending_deliveries = False
+    if not (_DIGEST_DELIVERY_JOB_KINDS & active_running_kinds):
+        stale_pending_deliveries = rows(
+            "SELECT id FROM notification_deliveries "
+            "WHERE status='pending' "
+            "AND (updated_at IS NULL OR julianday(updated_at) IS NULL "
+            "OR julianday(updated_at) < julianday(?))",
+            (stale_before,),
+        )
+        has_stale_pending_deliveries = any(
+            f"{_NOTIFICATION_RETRY_JOB_PREFIX}{item['id']}"
+            not in active_running_kinds
+            for item in stale_pending_deliveries
+        )
+    if (
+        not abandoned
+        and not stale_association_kinds
+        and not has_stale_pending_deliveries
+    ):
         return 0
 
     recovered = 0
@@ -513,11 +607,21 @@ def _reap_abandoned_jobs() -> int:
                     item_kind,
                     error_message=reconcile_error,
                 )
+                _reconcile_interrupted_digest_deliveries(
+                    con,
+                    item_kind,
+                    error_message=reconcile_error,
+                )
             recovered += updated
         for kind in stale_association_kinds:
             _reconcile_interrupted_association_runs(
                 con,
                 kind,
+                stale_before=stale_before,
+            )
+        if has_stale_pending_deliveries:
+            _reconcile_interrupted_digest_deliveries(
+                con,
                 stale_before=stale_before,
             )
     return recovered
@@ -768,6 +872,11 @@ def _fail_claimed_job(
                 owned_kind,
                 error_message=error_message,
             )
+            _reconcile_interrupted_digest_deliveries(
+                con,
+                owned_kind,
+                error_message=error_message,
+            )
     return bool(updated)
 
 
@@ -811,9 +920,14 @@ def _requeue_aborted_job(
                     (job_id, lease_token),
                 ).rowcount
             if updated:
+                owned_kind = str(owned["kind"] or "")
                 _reconcile_interrupted_association_runs(
                     con,
-                    str(owned["kind"] or ""),
+                    owned_kind,
+                )
+                _reconcile_interrupted_digest_deliveries(
+                    con,
+                    owned_kind,
                 )
         return bool(updated)
 
@@ -877,6 +991,11 @@ def _expire_aborted_job(
                     ).rowcount
             if updated:
                 _reconcile_interrupted_association_runs(
+                    con,
+                    current_kind,
+                    error_message=reconcile_error,
+                )
+                _reconcile_interrupted_digest_deliveries(
                     con,
                     current_kind,
                     error_message=reconcile_error,

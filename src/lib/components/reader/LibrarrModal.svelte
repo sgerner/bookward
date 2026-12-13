@@ -122,7 +122,7 @@
     announceActionSuccess: (message: string) => void;
     announceActionError?: (message: string) => void;
     onBookImported?: (
-      candidate?: { id?: unknown; status?: unknown },
+      candidate?: { id?: unknown; status?: unknown; saved_at?: unknown },
       options?: { detached?: boolean },
     ) => void;
     onBulkFinished?: () => void;
@@ -729,7 +729,7 @@
         ),
       });
       const payload = (await response.json().catch(() => ({}))) as {
-        candidate?: { id?: unknown; status?: unknown };
+        candidate?: { id?: unknown; status?: unknown; saved_at?: unknown };
         handoff?: LibrarrHandoffRecord;
         message?: string;
         detail?: string;

@@ -172,6 +172,8 @@
     type ReadingHistoryYearFilter,
   } from "#lib/reading-history-taste-summary.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
+  import type { ExternalLinkTemplate } from "#lib/external-links.js";
+  import ExternalLookupControl from "./ExternalLookupControl.svelte";
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
     getOrCreateReadingHistoryCacheEntry,
@@ -203,6 +205,8 @@
     onHistoryItemDateChanged,
     onRequestRemoveRead,
     onFindSimilar,
+    externalLinkTemplates = [],
+    onManageExternalLinks,
     beginScoreMutation,
     onScoreJobQueued,
   }: {
@@ -230,6 +234,8 @@
       modalComponent: typeof RemoveReadModal;
     }) => void;
     onFindSimilar?: (book: { id: number; title: string; author: string }) => void;
+    externalLinkTemplates?: readonly ExternalLinkTemplate[];
+    onManageExternalLinks?: () => void;
     beginScoreMutation?: (actionKey: string) => {
       seq: number;
       finish: () => void;
@@ -1481,6 +1487,21 @@
                 <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Read date</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.read_at)}</dd></div>
                 <div class="flex justify-between gap-3"><dt class="text-surface-600-400">Added to Bookward</dt><dd class="text-right text-surface-800-200">{formatHistoryDate(item.created_at)}</dd></div>
               </dl>
+              {#if externalLinkTemplates.length > 0}
+                <div class="mt-3 flex flex-wrap items-center gap-2">
+                  <ExternalLookupControl
+                    book={{
+                      title: item.title,
+                      author: item.author,
+                      isbn: item.isbn,
+                    }}
+                    templates={externalLinkTemplates}
+                    controlId={`history-${item.id}`}
+                    onManageLinks={onManageExternalLinks}
+                    compact
+                  />
+                </div>
+              {/if}
               <form
                 novalidate
                 data-read-review-field={item.id}

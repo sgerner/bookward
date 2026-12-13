@@ -9,7 +9,7 @@ import { z } from "zod";
 
 const querySchema = z.object({
   view: z.enum(["discover", "saved", "decisions", "sources", "settings"]),
-  filter: z.enum(["all", "maybe_later", "rejected", "read"]).optional(),
+  filter: z.enum(["all", "maybe_later", "rejected", "dnf", "read"]).optional(),
 });
 
 const RESPONSE_HEADERS = {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   formatSavedWaitTime,
+  parsePublishedDateSortKey,
   parseSavedAtMs,
   pickRandomShortlistBook,
   sortShortlistBooks,
@@ -15,6 +16,20 @@ describe("parseSavedAtMs", () => {
     expect(parseSavedAtMs(null)).toBeNull();
     expect(parseSavedAtMs("")).toBeNull();
     expect(parseSavedAtMs("not-a-date")).toBeNull();
+  });
+});
+
+describe("parsePublishedDateSortKey", () => {
+  it("parses full, partial, and year-only publication dates and rejects invalid values", () => {
+    expect(parsePublishedDateSortKey("2025-10-14")).toBe(20251014);
+    expect(parsePublishedDateSortKey("2024-03")).toBe(20240300);
+    expect(parsePublishedDateSortKey("1999")).toBe(19990000);
+    expect(parsePublishedDateSortKey("2025-10-14T00:00:00Z")).toBe(20251014);
+    expect(parsePublishedDateSortKey(null)).toBeNull();
+    expect(parsePublishedDateSortKey("")).toBeNull();
+    expect(parsePublishedDateSortKey("unknown")).toBeNull();
+    expect(parsePublishedDateSortKey("0999-01-01")).toBeNull();
+    expect(parsePublishedDateSortKey("2024-02-30")).toBeNull();
   });
 });
 
@@ -56,6 +71,85 @@ describe("sortShortlistBooks", () => {
     expect(sortShortlistBooks(sample, "score").map((b) => b.id)).toEqual([6, 5, 3, 4, 2, 1]);
     expect(sortShortlistBooks(sample, "title").map((b) => b.id)).toEqual([4, 5, 3, 6, 1, 2]);
     expect(sortShortlistBooks(sample, "author").map((b) => b.id)).toEqual([6, 5, 4, 1, 3, 2]);
+  });
+
+  it("sorts published_newest and published_oldest accurately with undated books last and score/title tie-breaking", () => {
+    const datedSample = [
+      { id: 1, title: "Winter Cartography", author: "Julian Mercer", score: 85, published_on: "2021-06-02" },
+      { id: 2, title: "The Quiet Meridian", author: "Elena Vance", score: 88, published_on: "2025-10-14" },
+      { id: 3, title: "Undated High Score", author: "Anon", score: 99, published_on: null },
+      { id: 4, title: "Alpha Same Date", author: "A", score: 90, published_on: "2024-03-18" },
+      { id: 5, title: "Beta Same Date", author: "B", score: 90, published_on: "2024-03-18" },
+      { id: 6, title: "Top Score Same Date", author: "C", score: 96, published_on: "2024-03-18" },
+      { id: 7, title: "Undated Low Score", author: "Anon", score: 70, published_on: "" },
+      { id: 8, title: "Year Only Classic", author: "Classic", score: 80, published_on: "1985" },
+    ];
+
+    expect(
+      sortShortlistBooks(datedSample, "published_newest").map((b) => b.title),
+    ).toEqual([
+      "The Quiet Meridian",
+      "Top Score Same Date",
+      "Alpha Same Date",
+      "Beta Same Date",
+      "Winter Cartography",
+      "Year Only Classic",
+      "Undated High Score",
+      "Undated Low Score",
+    ]);
+
+    expect(
+      sortShortlistBooks(datedSample, "published_oldest").map((b) => b.title),
+    ).toEqual([
+      "Year Only Classic",
+      "Winter Cartography",
+      "Top Score Same Date",
+      "Alpha Same Date",
+      "Beta Same Date",
+      "The Quiet Meridian",
+      "Undated High Score",
+      "Undated Low Score",
+    ]);
+  });
+
+  it("sorts shortest first, places null/missing page counts last, and breaks ties by score desc then title asc", () => {
+    const withPages = [
+      { id: 1, title: "Dune", author: "Frank Herbert", score: 92, page_count: 688 },
+      { id: 2, title: "Piranesi", author: "Susanna Clarke", score: 95, page_count: 245 },
+      { id: 3, title: "A Psalm for the Wild-Built", author: "Becky Chambers", score: 90, page_count: 160 },
+      { id: 4, title: "All Systems Red", author: "Martha Wells", score: 90, page_count: 160 },
+      { id: 5, title: "Elder Race", author: "Adrian Tchaikovsky", score: 96, page_count: 160 },
+      { id: 6, title: "Mystery Null High", author: "Author A", score: 99, page_count: null },
+      { id: 7, title: "Alpha Unknown", author: "Author B", score: 85, page_count: undefined },
+      { id: 8, title: "Zero Pages", author: "Author C", score: 85, page_count: 0 },
+    ];
+    expect(sortShortlistBooks(withPages, "shortest").map((b) => b.title)).toEqual([
+      "Elder Race", // 160 pages, score 96
+      "A Psalm for the Wild-Built", // 160 pages, score 90, title A P...
+      "All Systems Red", // 160 pages, score 90, title Al...
+      "Piranesi", // 245 pages
+      "Dune", // 688 pages
+      "Mystery Null High", // null, score 99
+      "Alpha Unknown", // undefined, score 85, title A...
+      "Zero Pages", // non-positive treated as unknown, score 85, title Z...
+    ]);
+  });
+
+  it("sorts longest first, places null/missing page counts last, and breaks ties by score desc then title asc", () => {
+    const withPages = [
+      { id: 1, title: "Dune", author: "Frank Herbert", score: 92, page_count: 688 },
+      { id: 2, title: "The Way of Kings", author: "Brandon Sanderson", score: 89, page_count: 688 },
+      { id: 3, title: "Piranesi", author: "Susanna Clarke", score: 95, page_count: 245 },
+      { id: 4, title: "Unknown High", author: "Author A", score: 99, page_count: null },
+      { id: 5, title: "Unknown Low", author: "Author B", score: 70, page_count: undefined },
+    ];
+    expect(sortShortlistBooks(withPages, "longest").map((b) => b.title)).toEqual([
+      "Dune", // 688 pages, score 92
+      "The Way of Kings", // 688 pages, score 89
+      "Piranesi", // 245 pages
+      "Unknown High", // null, score 99
+      "Unknown Low", // undefined, score 70
+    ]);
   });
 });
 

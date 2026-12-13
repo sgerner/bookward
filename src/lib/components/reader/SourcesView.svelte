@@ -222,6 +222,7 @@
         external === "saved" ||
         external === "imported" ||
         external === "maybe_later" ||
+        external === "dnf" ||
         external === "rejected"
       ) {
         return external;
@@ -441,6 +442,7 @@
       case "currently-reading":
         return "Currently reading";
       case "did-not-finish":
+      case "dnf":
         return "Did not finish";
       case "to-read":
         return "Want to read";
@@ -461,7 +463,7 @@
     if (status === "read" || status === "imported") {
       return "preset-tonal-success";
     }
-    if (status === "rejected" || status === "did-not-finish") {
+    if (status === "rejected" || status === "did-not-finish" || status === "dnf") {
       return "preset-tonal-warning";
     }
     return "preset-tonal-primary";

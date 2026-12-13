@@ -35,15 +35,21 @@ const PAGE_BOOK_KEYS = [
   "explanation",
   "genres",
   "id",
+  "is_standalone",
   "metadata_confidence",
   "note",
+  "page_count",
   "published_kind",
   "published_on",
   "quality_status",
   "reason",
   "recommendation_run_id",
   "score",
+  "series_context",
+  "series_continuation",
   "series_label",
+  "series_name",
+  "series_volume",
   "source_enabled",
   "source_id",
   "source_name",
@@ -104,7 +110,9 @@ describe("recommendations endpoint", () => {
     );
     expect(response.headers.get("X-Bookward-Has-More")).toBe("false");
     expect(response.headers.get("X-Bookward-Recommendation-Run")).toBe("run-page-2");
-    expect(Object.keys(payload.items[0]).sort()).toEqual(PAGE_BOOK_KEYS);
+    expect(Object.keys(payload.items[0]).sort()).toEqual(
+      [...PAGE_BOOK_KEYS, "isbn10", "isbn13"].sort(),
+    );
     expect(payload).toEqual({
       items: [
         {
@@ -120,14 +128,22 @@ describe("recommendations endpoint", () => {
           quality_status: null,
           published_on: "2026-10-01",
           published_kind: "day",
+          page_count: null,
           genres: ["Fantasy"],
           series_label: null,
+          series_name: null,
+          series_volume: null,
+          is_standalone: true,
+          series_continuation: false,
+          series_context: null,
           score: 91,
           metadata_confidence: null,
           synopsis: "A description",
           explanation: ["A good match"],
           reason: "A good match",
           status: "recommended",
+          isbn13: "9780000000007",
+          isbn10: "0000000007",
           note: "",
         },
       ],
@@ -183,8 +199,14 @@ describe("recommendations endpoint", () => {
       quality_status: null,
       published_on: null,
       published_kind: "unknown",
+      page_count: null,
       genres: ["Mystery"],
       series_label: null,
+      series_name: null,
+      series_volume: null,
+      is_standalone: true,
+      series_continuation: false,
+      series_context: null,
       score: 77,
       metadata_confidence: 0.52,
       synopsis: "Summary text",
@@ -744,5 +766,76 @@ describe("recommendations endpoint", () => {
       expect(badResponse.status).toBe(400);
       expect(engineWithHeadersMock).not.toHaveBeenCalled();
     }
+  });
+
+  it("forwards valid series_mode filters, omits default all, and rejects invalid values with 400", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
+        {
+          ...recommendation(61),
+          status: "recommended",
+          title: "Dune Messiah (Dune, #2)",
+          author: "Frank Herbert",
+          series_label: "Dune #2",
+          series_name: "Dune",
+          series_volume: "2",
+          is_standalone: false,
+          series_continuation: true,
+          series_context: "Continues Dune (read #1)",
+        },
+      ],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
+
+    const startedRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&series_mode=started_series",
+      ),
+    } as never);
+    expect(startedRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0&series_mode=started_series",
+    );
+    const startedPayload = await startedRes.json();
+    expect(startedPayload.items[0]).toEqual(
+      expect.objectContaining({
+        id: 61,
+        series_label: "Dune #2",
+        series_name: "Dune",
+        series_volume: "2",
+        is_standalone: false,
+        series_continuation: true,
+        series_context: "Continues Dune (read #1)",
+      }),
+    );
+
+    const standaloneRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=saved&limit=8&offset=0&series_mode=standalone",
+      ),
+    } as never);
+    expect(standaloneRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=saved&limit=8&offset=0&series_mode=standalone",
+    );
+
+    const allRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&series_mode=all",
+      ),
+    } as never);
+    expect(allRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0",
+    );
+
+    engineWithHeadersMock.mockClear();
+    const invalidRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&series_mode=trilogy",
+      ),
+    } as never);
+    expect(invalidRes.status).toBe(400);
+    expect(engineWithHeadersMock).not.toHaveBeenCalled();
   });
 });
