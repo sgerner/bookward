@@ -3964,6 +3964,30 @@ def _stage_restored_database(
                         "WHERE status='running'",
                         params,
                     )
+            if "notification_deliveries" in tables:
+                delivery_columns = {
+                    item[1]
+                    for item in con.execute(
+                        "PRAGMA table_info(notification_deliveries)"
+                    )
+                }
+                if "status" in delivery_columns:
+                    delivery_assignments = ["status='failed'"]
+                    delivery_params: list[object] = []
+                    if "attempts" in delivery_columns:
+                        delivery_assignments.append("attempts=COALESCE(attempts, 0)+1")
+                    if "error" in delivery_columns:
+                        delivery_assignments.append(
+                            "error=COALESCE(NULLIF(error, ''), ?)"
+                        )
+                        delivery_params.append("Interrupted before backup restore")
+                    if "updated_at" in delivery_columns:
+                        delivery_assignments.append("updated_at=CURRENT_TIMESTAMP")
+                    con.execute(
+                        f"UPDATE notification_deliveries SET {', '.join(delivery_assignments)} "
+                        "WHERE status='pending'",
+                        delivery_params,
+                    )
             con.execute(
                 "CREATE TABLE IF NOT EXISTS settings ("
                 "key TEXT PRIMARY KEY, value TEXT NOT NULL, "

@@ -6326,3 +6326,120 @@ def test_stage_restored_database_handles_legacy_association_runs_schema(
             check.close()
     finally:
         staged.unlink(missing_ok=True)
+
+
+def test_stage_restored_database_reconciles_pending_notification_deliveries(
+    database, tmp_path: Path
+):
+    import shutil
+
+    snapshot = tmp_path / "pending_deliveries_snapshot.sqlite3"
+    old_ts = "2026-01-01 00:00:00"
+    with db_module.transaction() as con:
+        con.execute(
+            "INSERT INTO notification_deliveries("
+            "id,period_key,channel,status,recipient,payload,candidate_ids,"
+            "attempts,error,created_at,updated_at,sent_at"
+            ") VALUES"
+            "('del-pending','2026-W02','discord','pending','Discord webhook','{}','[1]',0,NULL,?,?,NULL),"
+            "('del-sent','2026-W01','discord','sent','Discord webhook','{}','[1]',1,NULL,?,?,?),"
+            "('del-failed','2026-W01','email','failed','reader@example.com','{}','[1]',2,'SMTP 550',?,?,NULL)",
+            (old_ts, old_ts, old_ts, old_ts, old_ts, old_ts, old_ts),
+        )
+    shutil.copy2(settings.db, snapshot)
+
+    staged, _ = backups._stage_restored_database(
+        snapshot,
+        tmp_path,
+        minimum_epoch=1,
+        migrate=False,
+    )
+    try:
+        con = sqlite3.connect(staged)
+        con.row_factory = sqlite3.Row
+        try:
+            pending = dict(
+                con.execute(
+                    "SELECT status,attempts,error,updated_at "
+                    "FROM notification_deliveries WHERE id='del-pending'"
+                ).fetchone()
+            )
+            assert pending["status"] == "failed"
+            assert pending["attempts"] == 1
+            assert pending["error"] == "Interrupted before backup restore"
+            assert pending["updated_at"] != old_ts
+
+            sent = dict(
+                con.execute(
+                    "SELECT status,attempts,error,updated_at,sent_at "
+                    "FROM notification_deliveries WHERE id='del-sent'"
+                ).fetchone()
+            )
+            assert sent == {
+                "status": "sent",
+                "attempts": 1,
+                "error": None,
+                "updated_at": old_ts,
+                "sent_at": old_ts,
+            }
+
+            failed = dict(
+                con.execute(
+                    "SELECT status,attempts,error,updated_at "
+                    "FROM notification_deliveries WHERE id='del-failed'"
+                ).fetchone()
+            )
+            assert failed == {
+                "status": "failed",
+                "attempts": 2,
+                "error": "SMTP 550",
+                "updated_at": old_ts,
+            }
+        finally:
+            con.close()
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def test_stage_restored_database_handles_legacy_notification_deliveries_schema(
+    database, tmp_path: Path
+):
+    legacy_snapshot = tmp_path / "legacy_deliveries_schema.sqlite3"
+    con = sqlite3.connect(legacy_snapshot)
+    try:
+        con.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+        con.execute("INSERT INTO schema_migrations(version) VALUES(3)")
+        con.execute(
+            "CREATE TABLE notification_deliveries ("
+            "id TEXT PRIMARY KEY, period_key TEXT NOT NULL, "
+            "channel TEXT NOT NULL, status TEXT NOT NULL)"
+        )
+        con.execute(
+            "INSERT INTO notification_deliveries(id,period_key,channel,status) "
+            "VALUES('legacy-pending','2026-W02','discord','pending'), "
+            "      ('legacy-sent','2026-W01','discord','sent')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    staged, _ = backups._stage_restored_database(
+        legacy_snapshot,
+        tmp_path,
+        minimum_epoch=1,
+        migrate=False,
+    )
+    try:
+        check = sqlite3.connect(staged)
+        try:
+            rows_map = dict(
+                check.execute("SELECT id,status FROM notification_deliveries").fetchall()
+            )
+            assert rows_map == {
+                "legacy-pending": "failed",
+                "legacy-sent": "sent",
+            }
+        finally:
+            check.close()
+    finally:
+        staged.unlink(missing_ok=True)
