@@ -902,4 +902,58 @@ describe("recommendations endpoint", () => {
     expect(invalidRes.status).toBe(400);
     expect(engineWithHeadersMock).not.toHaveBeenCalled();
   });
+  it("forwards valid release_status filters, omits default all, and rejects invalid values with 400", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
+        {
+          ...recommendation(71),
+          status: "recommended",
+          title: "The Last Contract of Isako",
+          author: "Fonda Lee",
+          release_date: "2027-01-13",
+          date_kind: "demo",
+        },
+      ],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
+
+    const upcomingRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&release_status=upcoming",
+      ),
+    } as never);
+    expect(upcomingRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0&release_status=upcoming",
+    );
+
+    const publishedRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=saved&limit=8&offset=0&release_status=published",
+      ),
+    } as never);
+    expect(publishedRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=saved&limit=8&offset=0&release_status=published",
+    );
+
+    const allRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&release_status=all",
+      ),
+    } as never);
+    expect(allRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0",
+    );
+
+    engineWithHeadersMock.mockClear();
+    const invalidRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&release_status=forthcoming",
+      ),
+    } as never);
+    expect(invalidRes.status).toBe(400);
+    expect(engineWithHeadersMock).not.toHaveBeenCalled();
+  });
 });

@@ -10,6 +10,7 @@ import {
   type BookStatusDelta,
   type PagedRecommendationsOutcome,
   type AuthorFamiliarity,
+  type ReleaseStatus,
   type SeriesMode,
   type SimilarAnchor,
   type SliceRecommendationRunIds,
@@ -583,6 +584,7 @@ export type DiscoverSessionContext = {
   similarToCandidate?: number | null;
   publishedAfter?: number | null;
   publishedBefore?: number | null;
+  releaseStatus?: ReleaseStatus;
   digestRequested: boolean;
   digestVisible?: boolean;
   ssrRunId: string;
@@ -689,6 +691,7 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedLength?: BookLengthBucket,
     selectedSeriesMode?: SeriesMode,
     selectedAuthorFamiliarity?: AuthorFamiliarity,
+    selectedReleaseStatus?: ReleaseStatus,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1296,6 +1299,7 @@ export function createDiscoverSessionController<
     selectedLength: BookLengthBucket = "",
     selectedSeriesMode: SeriesMode = "all",
     selectedAuthorFamiliarity: AuthorFamiliarity = "all",
+    selectedReleaseStatus: ReleaseStatus = "all",
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1366,6 +1370,9 @@ export function createDiscoverSessionController<
             : {}),
           ...(selectedPublishedBefore !== null
             ? { publishedBefore: selectedPublishedBefore }
+            : {}),
+          ...(selectedReleaseStatus && selectedReleaseStatus !== "all"
+            ? { releaseStatus: selectedReleaseStatus }
             : {}),
         },
         headers: ctx.headers,
@@ -1525,6 +1532,7 @@ export function createDiscoverSessionController<
       ctx.length ?? "",
       ctx.seriesMode ?? "all",
       ctx.authorFamiliarity ?? "all",
+      ctx.releaseStatus ?? "all",
     );
   }
 
@@ -1640,6 +1648,9 @@ export function createDiscoverSessionController<
                 : {}),
               ...(ctx.publishedBefore !== undefined && ctx.publishedBefore !== null
                 ? { publishedBefore: ctx.publishedBefore }
+                : {}),
+              ...(ctx.releaseStatus && ctx.releaseStatus !== "all"
+                ? { releaseStatus: ctx.releaseStatus }
                 : {}),
             }
           : {}),
