@@ -12031,7 +12031,7 @@ def _apply_feedback(
                 previous_status=previous_status,
                 con=con,
             )
-        if status == previous_status:
+        if payload.action != "restore" and status == previous_status:
             return {
                 "id": candidate_id,
                 "status": status,
