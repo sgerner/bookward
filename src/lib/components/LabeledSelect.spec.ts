@@ -183,7 +183,10 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 				label: 'Series',
 				boundState: 'bind:value={() => viewSeriesMode, (next) => setSeriesModeForView(view, next)}',
 			},
-			{ label: 'Sort by', boundState: 'shortlistSort' },
+			{
+				label: 'Sort by',
+				boundState: 'bind:value={() => shortlistSort, (next) => setShortlistSort(next)}',
+			},
 			{ label: 'Rating', boundState: 'readingHistoryRatingFilter' },
 			{ label: 'Source', boundState: 'readingHistorySourceFilter' },
 			{ label: 'Sort by', boundState: 'readingHistorySort' },

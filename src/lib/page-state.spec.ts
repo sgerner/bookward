@@ -4854,6 +4854,32 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(currentUrl.pathname + currentUrl.search).toBe("/");
     expect(state.discoverSearch).toBe("");
     expect(state.discoverGenre).toBe("");
+
+    const reloadDiscoverUrl = buildActiveWorkspaceReloadUrl({
+      baseUrl: new URL("http://bookward.test/?view=discover&q=mars&genre=Science+Fiction"),
+      activeView: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      searchQuery: "mars",
+      genre: "Science Fiction",
+      shortlistSort: "oldest_saved",
+    });
+    expect(reloadDiscoverUrl.searchParams.get("q")).toBe("mars");
+    expect(reloadDiscoverUrl.searchParams.get("genre")).toBe("Science Fiction");
+    expect(reloadDiscoverUrl.searchParams.has("sort")).toBe(false);
+
+    const reloadSavedUrl = buildActiveWorkspaceReloadUrl({
+      baseUrl: new URL("http://bookward.test/?view=saved"),
+      activeView: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      searchQuery: "becky",
+      genre: "Sci-Fi",
+      shortlistSort: "oldest_saved",
+    });
+    expect(reloadSavedUrl.searchParams.get("q")).toBe("becky");
+    expect(reloadSavedUrl.searchParams.get("genre")).toBe("Sci-Fi");
+    expect(reloadSavedUrl.searchParams.get("sort")).toBe("oldest_saved");
   });
 });
 
