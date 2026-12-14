@@ -134,6 +134,86 @@ describe("Did not finish (dnf) frontend state & action workflow", () => {
         decisionsHasMore: true,
       }),
     ).toBe("More did not finish books are available.");
+
+    expect(
+      formatRecommendationStatus({
+        view: "decisions",
+        decisionFilter: "dnf",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: false,
+        digestVisible: false,
+        discoverHasMore: false,
+        decisionsHasMore: false,
+        importedDnfCount: 2,
+      }),
+    ).toBe("Showing 2 imported did not finish books.");
+
+    expect(
+      formatRecommendationStatus({
+        view: "decisions",
+        decisionFilter: "dnf",
+        visibleCount: 1,
+        matchedCount: 1,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 4,
+        hasActiveFilter: false,
+        digestVisible: false,
+        discoverHasMore: false,
+        decisionsHasMore: false,
+        importedDnfCount: 2,
+      }),
+    ).toBe("Showing 1 of 4 past decisions and 2 imported did not finish books.");
+
+    expect(
+      formatRecommendationStatus({
+        view: "decisions",
+        decisionFilter: "dnf",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: false,
+        digestVisible: false,
+        discoverHasMore: false,
+        decisionsHasMore: false,
+        importedDnfLoading: true,
+      }),
+    ).toBe("Loading imported did not finish books…");
+
+    expect(
+      formatRecommendationStatus({
+        view: "decisions",
+        decisionFilter: "dnf",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: false,
+        digestVisible: false,
+        discoverHasMore: false,
+        decisionsHasMore: false,
+        importedDnfError: true,
+      }),
+    ).toBe("");
+
+    expect(
+      formatRecommendationStatus({
+        view: "decisions",
+        decisionFilter: "dnf",
+        visibleCount: 0,
+        matchedCount: 0,
+        shortlistTotalCount: 0,
+        totalDecisionCount: 0,
+        hasActiveFilter: true,
+        digestVisible: false,
+        discoverHasMore: false,
+        decisionsHasMore: false,
+        importedDnfCount: 0,
+      }),
+    ).toBe("No books match these filters.");
   });
 
   it("submits action='dnf' through ?/decide and returns Undo toast metadata", async () => {
