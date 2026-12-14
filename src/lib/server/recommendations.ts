@@ -1,3 +1,5 @@
+import { normalizePersonalTags } from "#lib/personal-tags.js";
+
 export type Recommendation = {
   id: number;
   recommendation_run_id?: string | null;
@@ -30,6 +32,7 @@ export type Recommendation = {
   isbn13?: string | null;
   isbn10?: string | null;
   note?: string;
+  tags?: string[];
 };
 
 export type PageBook = {
@@ -64,6 +67,7 @@ export type PageBook = {
   isbn13?: string | null;
   isbn10?: string | null;
   note: string;
+  tags: string[];
   saved_at?: string | null;
 };
 
@@ -481,6 +485,7 @@ export function toPageBook(book: Recommendation): PageBook {
         ? { isbn10: null }
         : {}),
     note: typeof book.note === "string" ? book.note : "",
+    tags: normalizePersonalTags(book.tags),
     ...(typeof book.saved_at === "string"
       ? { saved_at: book.saved_at.trim() || null }
       : book.saved_at === null

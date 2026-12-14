@@ -100,6 +100,7 @@ describe("filter-presets helpers", () => {
         release_status: "upcoming",
         source_id: 99,
         sort: "oldest_saved",
+        tag: "  staff-picks ",
       }),
     };
     expect(savedPreset.filters).toEqual({
@@ -114,6 +115,7 @@ describe("filter-presets helpers", () => {
       release_status: "upcoming",
       source_id: null,
       sort: "oldest_saved",
+      tag: "staff-picks",
     });
 
     expect(
@@ -129,6 +131,7 @@ describe("filter-presets helpers", () => {
         release_status: "upcoming",
         source_id: null,
         sort: "oldest_saved",
+        tag: "STAFF-PICKS",
       }),
     ).toBe(true);
 
@@ -136,6 +139,13 @@ describe("filter-presets helpers", () => {
       doesPresetMatchCurrentFilters(savedPreset, {
         ...savedPreset.filters,
         sort: "score",
+      }),
+    ).toBe(false);
+
+    expect(
+      doesPresetMatchCurrentFilters(savedPreset, {
+        ...savedPreset.filters,
+        tag: "other-tag",
       }),
     ).toBe(false);
   });

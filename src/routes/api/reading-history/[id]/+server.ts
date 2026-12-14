@@ -14,6 +14,7 @@ import {
   parseReadAtUpdatePayload,
 } from "#lib/reading-history-dates.js";
 import { parseReadReviewPayload } from "#lib/reading-history-reviews.js";
+import { parsePersonalTagsPayload } from "#lib/personal-tags.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 
 type ReadingHistoryRatingResponse = {
@@ -28,6 +29,7 @@ type ReadingHistoryRatingResponse = {
   created_at: string;
   review?: string;
   exclude_from_recommendations?: boolean;
+  tags?: string[];
   job_id: string | null;
 };
 
@@ -72,7 +74,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     record,
     "exclude_from_recommendations",
   );
-  if (!hasRating && !hasReadAt && !hasReview && !hasExclude) {
+  const hasTags = Object.prototype.hasOwnProperty.call(record, "tags");
+  if (!hasRating && !hasReadAt && !hasReview && !hasExclude && !hasTags) {
     return Response.json({ message: RATING_VALIDATION_MESSAGE }, { status: 400 });
   }
 
@@ -81,6 +84,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     read_at?: string | null;
     review?: string;
     exclude_from_recommendations?: boolean;
+    tags?: string[];
     timezone?: string;
   } = {};
   if (hasRating) {
@@ -112,6 +116,13 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       );
     }
     payload.exclude_from_recommendations = record.exclude_from_recommendations;
+  }
+  if (hasTags) {
+    const parsedTags = parsePersonalTagsPayload(record.tags);
+    if (!parsedTags.ok) {
+      return Response.json({ message: parsedTags.message }, { status: 400 });
+    }
+    payload.tags = parsedTags.value;
   }
   if (timezone) payload.timezone = timezone;
 

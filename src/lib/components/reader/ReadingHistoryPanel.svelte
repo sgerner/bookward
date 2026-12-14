@@ -118,7 +118,7 @@
 
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, BookOpen, ChevronDown, RefreshCw, Sparkles, Trash } from "@lucide/svelte";
+  import { ArrowRight, BookOpen, ChevronDown, Plus, RefreshCw, Sparkles, Tag, Trash, X } from "@lucide/svelte";
   import FormField from "#lib/components/FormField.svelte";
   import { focusFirstInvalidControl } from "#lib/form-errors.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
@@ -158,6 +158,15 @@
     normalizeReadReview,
   } from "#lib/reading-history-reviews.js";
   import {
+    MAX_PERSONAL_TAGS,
+    MAX_PERSONAL_TAG_LENGTH,
+    addPersonalTag,
+    collectUniqueTags,
+    hasPersonalTag,
+    normalizePersonalTags,
+    removePersonalTag,
+  } from "#lib/personal-tags.js";
+  import {
     formatReadContributors,
     matchesReadingHistorySearch,
   } from "#lib/reading-history-metadata.js";
@@ -181,6 +190,7 @@
     getSharedRatingSession,
     getSharedReviewSession,
     markCachedReadingHistoryExclusion,
+    markCachedReadingHistoryTags,
     notifyCachedReadingHistoryItems,
     subscribeCachedReadingHistoryItems,
     type ReviewSessionState,
@@ -280,12 +290,17 @@
   let readingHistoryExclusionFilter = $state<"all" | "included" | "excluded">(
     "all",
   );
+  let readingHistoryTagFilter = $state("all");
   let readingHistorySort = $state<ReadingHistorySort>("recent");
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
   let readDateErrors = $state<Record<number, string>>({});
   let pendingExclusionIds = $state<ReadonlySet<number>>(new Set());
   let readExclusionErrors = $state<Record<number, string>>({});
+  let openReadTagsIds = $state<Set<number>>(new Set());
+  let readTagInputs = $state<Record<number, string>>({});
+  let readTagErrors = $state<Record<number, string>>({});
+  let pendingReadTagsIds = $state<Set<number>>(new Set());
 
   function clearReadDateError(id: number) {
     if (!(id in readDateErrors)) return;
@@ -299,6 +314,142 @@
     const nextErrors = { ...readExclusionErrors };
     delete nextErrors[id];
     readExclusionErrors = nextErrors;
+  }
+
+  function clearReadTagError(id: number) {
+    if (!(id in readTagErrors)) return;
+    const nextErrors = { ...readTagErrors };
+    delete nextErrors[id];
+    readTagErrors = nextErrors;
+  }
+
+  async function openReadTagsEditor(item: ReadingHistoryItem) {
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const nextOpen = new Set(openReadTagsIds);
+    nextOpen.add(item.id);
+    openReadTagsIds = nextOpen;
+    if (!Object.prototype.hasOwnProperty.call(readTagInputs, item.id)) {
+      readTagInputs = { ...readTagInputs, [item.id]: "" };
+    }
+    clearReadTagError(item.id);
+    await tick();
+    if (
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey ||
+      !openReadTagsIds.has(item.id)
+    ) {
+      return;
+    }
+    if (typeof document !== "undefined") {
+      document.getElementById(`read-tag-input-${item.id}`)?.focus();
+    }
+  }
+
+  function closeReadTagsEditor(id: number) {
+    if (openReadTagsIds.has(id)) {
+      const nextOpen = new Set(openReadTagsIds);
+      nextOpen.delete(id);
+      openReadTagsIds = nextOpen;
+    }
+    if (id in readTagInputs) {
+      const nextInputs = { ...readTagInputs };
+      delete nextInputs[id];
+      readTagInputs = nextInputs;
+    }
+    clearReadTagError(id);
+  }
+
+  async function persistReadTags(
+    item: ReadingHistoryItem,
+    nextTags: string[],
+    options: { successMessage: string; closeOnSuccess?: boolean },
+  ) {
+    if (pendingReadTagsIds.has(item.id)) return;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const nextPending = new Set(pendingReadTagsIds);
+    nextPending.add(item.id);
+    pendingReadTagsIds = nextPending;
+    clearReadTagError(item.id);
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({ tags: nextTags }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        item?: { tags?: string[]; source?: string };
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Personal tags could not be saved."),
+        );
+      }
+      const persisted = Array.isArray(payload.item?.tags)
+        ? normalizePersonalTags(payload.item.tags)
+        : nextTags;
+      markCachedReadingHistoryTags(
+        requestCacheKey,
+        item.id,
+        persisted,
+        payload.item?.source,
+      );
+      announceActionSuccess(options.successMessage);
+      if (options.closeOnSuccess) {
+        closeReadTagsEditor(item.id);
+      } else if (item.id in readTagInputs) {
+        readTagInputs = { ...readTagInputs, [item.id]: "" };
+      }
+    } catch (error) {
+      if (isStale()) return;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Personal tags could not be saved.",
+      );
+      readTagErrors = { ...readTagErrors, [item.id]: errorMessage };
+      announceActionError(errorMessage);
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingReadTagsIds);
+        remaining.delete(item.id);
+        pendingReadTagsIds = remaining;
+      }
+    }
+  }
+
+  async function submitReadTagAdd(item: ReadingHistoryItem) {
+    const raw = readTagInputs[item.id] ?? "";
+    const result = addPersonalTag(item.tags ?? [], raw);
+    if (!result.ok) {
+      readTagErrors = { ...readTagErrors, [item.id]: result.message };
+      announceActionError(result.message);
+      return;
+    }
+    await persistReadTags(item, result.tags, {
+      successMessage: `Added tag "${result.added}" to ${item.title}.`,
+      closeOnSuccess: true,
+    });
+  }
+
+  async function handleRemoveReadTag(
+    item: ReadingHistoryItem,
+    tagToRemove: string,
+  ) {
+    const nextTags = removePersonalTag(item.tags ?? [], tagToRemove);
+    await persistReadTags(item, nextTags, {
+      successMessage: `Removed tag "${tagToRemove}" from ${item.title}.`,
+      closeOnSuccess: false,
+    });
   }
 
   const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
@@ -513,6 +664,20 @@
       : "all",
   );
 
+  const readingHistoryTags = $derived(
+    collectUniqueTags(synchronizedReadingHistory),
+  );
+
+  const activeReadingHistoryTagFilter = $derived(
+    readingHistoryState !== "ready" ||
+      readingHistoryTagFilter === "all" ||
+      readingHistoryTags.some(
+        (tag) => tag.toLowerCase() === readingHistoryTagFilter.toLowerCase(),
+      )
+      ? readingHistoryTagFilter
+      : "all",
+  );
+
   const tasteSummary = $derived(
     computeReadingHistoryTasteSummary(synchronizedReadingHistory),
   );
@@ -561,7 +726,9 @@
         matchesYearFilter(item, readingHistoryYearFilter) &&
         matchesExclusion &&
         (activeReadingHistorySourceFilter === "all" ||
-          item.source === activeReadingHistorySourceFilter)
+          item.source === activeReadingHistorySourceFilter) &&
+        (activeReadingHistoryTagFilter === "all" ||
+          hasPersonalTag(item.tags, activeReadingHistoryTagFilter))
       );
     });
   });
@@ -662,7 +829,8 @@
         decisionsSearch.trim() ||
           hasActiveTasteFilters ||
           readingHistoryExclusionFilter !== "all" ||
-          activeReadingHistorySourceFilter !== "all",
+          activeReadingHistorySourceFilter !== "all" ||
+          activeReadingHistoryTagFilter !== "all",
       ),
     }),
   );
@@ -1118,12 +1286,17 @@
       readDateErrors = {};
       pendingExclusionIds = new Set();
       readExclusionErrors = {};
+      openReadTagsIds = new Set();
+      readTagInputs = {};
+      readTagErrors = {};
+      pendingReadTagsIds = new Set();
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
       readingHistoryError = entry.error;
       readingHistoryRatingFilter = "all";
       readingHistoryAuthorFilter = null;
       readingHistoryYearFilter = "all";
       readingHistoryExclusionFilter = "all";
+      readingHistoryTagFilter = "all";
       expandedReadingDetails = [];
       unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
         nextCacheKey,
@@ -1355,7 +1528,7 @@
         {/if}
       </section>
     {/if}
-    <div class="mb-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4" role="group" aria-label="Filter and sort read books">
+    <div class={`mb-5 grid gap-3 ${readingHistoryTags.length > 0 ? "sm:grid-cols-2 lg:grid-cols-5" : "sm:grid-cols-2 lg:grid-cols-4"}`} role="group" aria-label="Filter and sort read books">
       <LabeledSelect
         id="reading-history-rating-filter"
         class="block text-sm font-medium text-surface-800-200"
@@ -1385,6 +1558,22 @@
           <option value={source}>{readingSourceLabel(source)}</option>
         {/each}
       </LabeledSelect>
+      {#if readingHistoryTags.length > 0}
+        <LabeledSelect
+          id="reading-history-tag-filter"
+          class="block text-sm font-medium text-surface-800-200"
+          selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryTagFilter !== "all" ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+          label="Tag"
+          srLabel="for read books"
+          bind:value={readingHistoryTagFilter}
+          onchange={() => (immediate = false)}
+        >
+          <option value="all">All tags</option>
+          {#each readingHistoryTags as tag (tag)}
+            <option value={tag}>{tag}</option>
+          {/each}
+        </LabeledSelect>
+      {/if}
       <LabeledSelect
         id="reading-history-recommendations-filter"
         class="block text-sm font-medium text-surface-800-200"
@@ -1438,6 +1627,30 @@
       <button type="button" data-reading-history-retry class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => void loadReadingHistory({ fromRetry: true })}><RefreshCw size={14} /> Try again</button>
     </div>
   {:else if readingHistoryState === "ready" && filteredReadingHistory.length > 0}
+    <datalist id="reading-history-tag-suggestions">
+      {#each readingHistoryTags as suggestion (suggestion)}
+        <option value={suggestion}></option>
+      {/each}
+    </datalist>
+    {#if activeReadingHistoryTagFilter !== "all"}
+      <div
+        data-reading-history-active-tag-bar
+        class="mb-3 flex flex-wrap items-center gap-3 text-xs text-surface-700-300"
+      >
+        <p>
+          Showing {filteredReadingHistory.length} {filteredReadingHistory.length === 1 ? "book" : "books"} tagged <span class="font-semibold text-surface-950-50">{activeReadingHistoryTagFilter}</span>
+        </p>
+        <button
+          type="button"
+          data-clear-reading-history-tag
+          class="focus-ring inline-flex min-h-7 items-center font-medium text-primary-600-400 hover:underline"
+          onclick={() => {
+            readingHistoryTagFilter = "all";
+            immediate = false;
+          }}
+        >Clear tag</button>
+      </div>
+    {/if}
     <p class="mb-3 text-xs text-surface-700-300">Showing {visibleReadingHistory.length} of {filteredReadingHistory.length} books</p>
     <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {#each visibleReadingHistory as item (item.id)}
@@ -1448,6 +1661,11 @@
         {@const reviewUnchanged = normalizeReadReview(reviewDraft) === savedReview}
         {@const excluded = Boolean(item.exclude_from_recommendations)}
         {@const excludePending = pendingExclusionIds.has(item.id)}
+        {@const readTags = item.tags ?? []}
+        {@const readTagsEditorOpen = openReadTagsIds.has(item.id)}
+        {@const readTagInputValue = readTagInputs[item.id] ?? ""}
+        {@const readTagsPending = pendingReadTagsIds.has(item.id)}
+        {@const readTagError = readTagErrors[item.id]}
         <article class="card min-w-0 preset-tonal-success p-4">
           <div class="flex flex-wrap items-start gap-3">
             <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary"><BookOpen size={16} /></span>
@@ -1472,6 +1690,109 @@
             </div>
           </div>
           <div class="mt-3 flex flex-col gap-2 border-t border-surface-300-700/40 pt-3">
+            <div data-read-tags-section={item.id} class="pb-1">
+              <div class="flex flex-wrap items-center gap-1.5">
+                {#each readTags as tag (tag)}
+                  <span
+                    data-read-tag-chip={tag}
+                    class="inline-flex items-center gap-1 rounded-lg border border-surface-300-700/70 bg-surface-100-900/60 px-2 py-0.5 text-xs font-medium text-surface-900-100"
+                  >
+                    <Tag size={11} class="shrink-0 text-surface-600-400" aria-hidden="true" />
+                    <span>{tag}</span>
+                    <button
+                      type="button"
+                      data-remove-read-tag={`${item.id}:${tag}`}
+                      aria-label={`Remove ${tag} tag from ${item.title}`}
+                      disabled={readTagsPending}
+                      class="focus-ring -mr-0.5 inline-flex size-5 items-center justify-center rounded text-surface-600-400 transition-colors hover:text-surface-950-50 disabled:opacity-50"
+                      onclick={() => void handleRemoveReadTag(item, tag)}
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
+                  </span>
+                {/each}
+                {#if !readTagsEditorOpen && readTags.length < MAX_PERSONAL_TAGS}
+                  <button
+                    type="button"
+                    data-add-read-tag={item.id}
+                    disabled={readTagsPending}
+                    class="focus-ring inline-flex min-h-7 items-center gap-1 rounded-lg border border-dashed border-surface-400-600 px-2 py-0.5 text-xs font-medium text-surface-700-300 transition-colors hover:border-primary-500 hover:text-surface-950-50 disabled:opacity-50"
+                    aria-label={`Add personal tag to ${item.title}`}
+                    onclick={() => void openReadTagsEditor(item)}
+                  >
+                    <Plus size={12} aria-hidden="true" />
+                    <span>Add tag</span>
+                  </button>
+                {/if}
+              </div>
+              {#if readTagsEditorOpen}
+                <form
+                  novalidate
+                  data-read-tags-form={item.id}
+                  class="mt-2 rounded-lg border border-surface-300-700/60 bg-surface-100-900/50 p-2.5"
+                  onsubmit={(event) => {
+                    event.preventDefault();
+                    void submitReadTagAdd(item);
+                  }}
+                >
+                  <FormField
+                    id={`read-tag-input-${item.id}`}
+                    label={`Add a personal tag for ${item.title}`}
+                    labelClass="sr-only"
+                    class="grid gap-1"
+                    error={readTagError}
+                    errorRole="alert"
+                    errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                  >
+                    {#snippet children(field)}
+                      <input
+                        {...field}
+                        type="text"
+                        list="reading-history-tag-suggestions"
+                        maxlength={MAX_PERSONAL_TAG_LENGTH}
+                        placeholder="Add a tag…"
+                        value={readTagInputValue}
+                        readonly={readTagsPending}
+                        aria-busy={readTagsPending}
+                        onkeydown={(event) => {
+                          if (event.key === "Escape" && !readTagsPending) {
+                            event.preventDefault();
+                            closeReadTagsEditor(item.id);
+                          }
+                        }}
+                        oninput={(event) => {
+                          if (readTagsPending) return;
+                          readTagInputs = {
+                            ...readTagInputs,
+                            [item.id]: (event.currentTarget as HTMLInputElement).value,
+                          };
+                          clearReadTagError(item.id);
+                        }}
+                        class="input min-h-9 w-full rounded-lg px-2.5 py-1.5 text-xs preset-tonal-surface"
+                      />
+                    {/snippet}
+                  </FormField>
+                  <div class="mt-2 flex flex-wrap items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                      data-cancel-read-tag={item.id}
+                      disabled={readTagsPending}
+                      onclick={() => closeReadTagsEditor(item.id)}
+                    >Cancel</button>
+                    <button
+                      type="submit"
+                      class="btn btn-xs btn-reflow min-h-8 preset-filled-primary-500"
+                      data-save-read-tag={item.id}
+                      disabled={readTagsPending}
+                      aria-busy={readTagsPending}
+                    >Save</button>
+                  </div>
+                </form>
+              {:else if readTagError}
+                <p role="alert" class="mt-1 text-[11px] font-medium leading-4 text-error-600-400">{readTagError}</p>
+              {/if}
+            </div>
             <StarRating
               value={item.rating}
               label={`Rating for ${item.title}`}
@@ -1813,8 +2134,8 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || activeReadingHistorySourceFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || activeReadingHistorySourceFilter !== "all" ? "Change the search, taste, rating, source, or recommendations filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
         {#if hasActiveTasteFilters}
           <button
             type="button"

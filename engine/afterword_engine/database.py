@@ -146,6 +146,7 @@ READS_REVIEW_MIGRATION_VERSION = 48
 CANDIDATES_NOTE_MIGRATION_VERSION = 50
 PAGE_COUNT_MIGRATION_VERSION = 51
 READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION = 52
+PERSONAL_TAGS_MIGRATION_VERSION = 53
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2435,6 +2436,13 @@ MIGRATIONS = [
         READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION,
         """
         ALTER TABLE reads ADD COLUMN exclude_from_recommendations INTEGER NOT NULL DEFAULT 0;
+        """,
+    ),
+    (
+        PERSONAL_TAGS_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidates ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+        ALTER TABLE reads ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
         """,
     ),
 ]
@@ -6298,6 +6306,7 @@ MAX_FILTER_PRESET_NAME_LENGTH = 40
 MAX_FILTER_PRESET_ID_LENGTH = 64
 MAX_FILTER_PRESET_SEARCH_LENGTH = 200
 MAX_FILTER_PRESET_GENRE_LENGTH = 100
+MAX_FILTER_PRESET_TAG_LENGTH = 40
 MAX_FILTER_PRESET_EXCLUDE_GENRES = 20
 MIN_FILTER_PRESET_PUBLICATION_YEAR = 1000
 MAX_FILTER_PRESET_PUBLICATION_YEAR = 2100
@@ -6487,6 +6496,13 @@ def validate_saved_filter_preset(
     if release_status not in VALID_FILTER_PRESET_RELEASE_STATUSES:
         raise ValueError("Release filter must be all, published, or upcoming.")
 
+    tag_raw = filters_map.get("tag")
+    tag = (
+        str(tag_raw).strip()[:MAX_FILTER_PRESET_TAG_LENGTH]
+        if view == "saved" and isinstance(tag_raw, str)
+        else ""
+    )
+
     source_id: int | None = None
     sort: str | None = None
     if view == "discover":
@@ -6519,6 +6535,7 @@ def validate_saved_filter_preset(
             "release_status": release_status,
             "source_id": source_id,
             "sort": sort,
+            "tag": tag,
         },
     }
 

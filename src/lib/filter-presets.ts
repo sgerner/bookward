@@ -16,6 +16,7 @@ import {
   normalizeShortlistSort,
   type ShortlistSort,
 } from "./shortlist-picker.js";
+import { MAX_PERSONAL_TAG_LENGTH } from "./personal-tags.js";
 
 export type FilterPresetView = "discover" | "saved";
 
@@ -31,6 +32,7 @@ export type SavedFilterPresetFilters = {
   release_status: ReleaseStatus;
   source_id: number | null;
   sort: ShortlistSort | null;
+  tag: string;
 };
 
 export type SavedFilterPreset = {
@@ -120,6 +122,10 @@ export function normalizeFilterPresetFilters(
     view === "discover" ? normalizeSourceId(input.source_id) : null;
   const sort =
     view === "saved" ? normalizeShortlistSort(input.sort) : null;
+  const tag =
+    view === "saved"
+      ? cleanString(input.tag).slice(0, MAX_PERSONAL_TAG_LENGTH)
+      : "";
 
   return {
     q,
@@ -133,6 +139,7 @@ export function normalizeFilterPresetFilters(
     release_status,
     source_id,
     sort,
+    tag,
   };
 }
 
@@ -260,6 +267,7 @@ export function doesPresetMatchCurrentFilters(
   if (a.series_mode !== b.series_mode) return false;
   if (a.author_familiarity !== b.author_familiarity) return false;
   if (a.release_status !== b.release_status) return false;
+  if (a.tag.toLowerCase() !== b.tag.toLowerCase()) return false;
   if (preset.view === "discover") {
     if ((a.source_id ?? null) !== (b.source_id ?? null)) return false;
   } else {
