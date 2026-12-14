@@ -288,6 +288,51 @@ describe("Check a book delta reconciliation, override clearing, catalog badge sy
           }
 
           if (req.method === "POST" && req.url.search.includes("/searchBook")) {
+            const query = readMultipartField(req.postData, "q");
+            if (query === "Infinite Jest") {
+              return serializeActionSuccess({
+                message: "Found 2 catalog matches.",
+                bookSearch: {
+                  query: "Infinite Jest",
+                  results: [
+                    {
+                      title: "Infinite Jest",
+                      author: "David Foster Wallace",
+                      description: "A sprawling novel set in a near-future North America.",
+                      cover_url: "",
+                      genres: ["Literary Fiction"],
+                      release_date: "1996-01-01",
+                      date_kind: "year",
+                      publish_year: 1996,
+                      isbn13: "9780316921176",
+                      isbn10: "",
+                      provider: "openlibrary",
+                      provider_id: "/works/OL151411W",
+                      library_status: "did-not-finish",
+                      library_rating: null,
+                      candidate_id: 910,
+                    },
+                    {
+                      title: "The Lathe of Heaven",
+                      author: "Ursula K. Le Guin",
+                      description: "A man whose dreams alter reality.",
+                      cover_url: "",
+                      genres: ["Science Fiction"],
+                      release_date: "1971-01-01",
+                      date_kind: "year",
+                      publish_year: 1971,
+                      isbn13: "9781416556961",
+                      isbn10: "",
+                      provider: "openlibrary",
+                      provider_id: "/works/OL59863W",
+                      library_status: "maybe_later",
+                      library_rating: null,
+                      candidate_id: 911,
+                    },
+                  ],
+                },
+              });
+            }
             return serializeActionSuccess({
               message: "Found 2 catalog matches.",
               bookSearch: {
@@ -333,6 +378,57 @@ describe("Check a book delta reconciliation, override clearing, catalog badge sy
           }
 
           if (req.method === "POST" && req.url.search.includes("/checkBook")) {
+            const title = readMultipartField(req.postData, "title");
+            if (title === "Infinite Jest") {
+              return serializeActionSuccess({
+                message: "Infinite Jest: Good fit (72%).",
+                bookCheck: {
+                  candidate_id: 910,
+                  matched_candidate_id: 910,
+                  candidate_status: "dnf",
+                  title: "Infinite Jest",
+                  author: "David Foster Wallace",
+                  description: "A sprawling novel set in a near-future North America.",
+                  cover_url: "",
+                  genres: ["Literary Fiction"],
+                  release_date: "1996-01-01",
+                  date_kind: "year",
+                  isbn13: "9780316921176",
+                  isbn10: "",
+                  score: 72,
+                  verdict: "Good fit",
+                  explanation: ["Matches your literary fiction tastes."],
+                  has_reads: true,
+                  library_status: "did-not-finish",
+                  library_rating: null,
+                },
+              });
+            }
+            if (title === "The Lathe of Heaven") {
+              return serializeActionSuccess({
+                message: "The Lathe of Heaven: Strong match (88%).",
+                bookCheck: {
+                  candidate_id: 911,
+                  matched_candidate_id: 911,
+                  candidate_status: "maybe_later",
+                  title: "The Lathe of Heaven",
+                  author: "Ursula K. Le Guin",
+                  description: "A man whose dreams alter reality.",
+                  cover_url: "",
+                  genres: ["Science Fiction"],
+                  release_date: "1971-01-01",
+                  date_kind: "year",
+                  isbn13: "9781416556961",
+                  isbn10: "",
+                  score: 88,
+                  verdict: "Strong match",
+                  explanation: ["Matches your classic sci-fi reads."],
+                  has_reads: true,
+                  library_status: "maybe_later",
+                  library_rating: null,
+                },
+              });
+            }
             return serializeActionSuccess({
               message: "Dune Messiah: Strong match (84%).",
               bookCheck: {
@@ -428,6 +524,33 @@ describe("Check a book delta reconciliation, override clearing, catalog badge sy
               status: 200,
               headers: { "content-type": "text/event-stream; charset=utf-8" },
               body: `event: complete\ndata: ${JSON.stringify({ results: [], error: "" })}\n\n`,
+            };
+          }
+
+          if (req.url.pathname === "/api/shelves") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json; charset=utf-8" },
+              body: JSON.stringify({
+                items: [
+                  {
+                    id: 1,
+                    shelf: "did-not-finish",
+                    source: "storygraph_csv",
+                    source_label: "The StoryGraph",
+                    title: "Infinite Jest",
+                    author: "David Foster Wallace",
+                  },
+                ],
+              }),
+            };
+          }
+
+          if (req.url.pathname === "/api/recommendations") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json; charset=utf-8" },
+              body: JSON.stringify({ items: [], has_more: false }),
             };
           }
 
@@ -629,5 +752,82 @@ describe("Check a book delta reconciliation, override clearing, catalog badge sy
     })()`);
     expect(overviewSavedRequests).toBeGreaterThanOrEqual(1);
     expect(await readShortlistBadge()).toBe("12");
+  });
+
+  it("renders View in History links for did-not-finish and maybe_later books and navigates to the matching History filter", async () => {
+    await session.evaluate(
+      `window.__mountReader("http://bookward.test/?view=sources", { hydratedSaved: true })`,
+    );
+
+    const dnfHistoryNav = await session.evaluate<{ href: string; locationSearch: string }>(`(async () => {
+      const waitFor = async (predicate, label) => {
+        for (let i = 0; i < 80; i++) {
+          if (predicate()) return;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        throw new Error("Timed out waiting for " + label);
+      };
+      await waitFor(() => Array.from(document.querySelectorAll("button[role='tab']")).some((b) => /add|import/i.test(b.textContent ?? "")), "import tab");
+      Array.from(document.querySelectorAll("button[role='tab']")).find((b) => /add|import/i.test(b.textContent ?? "")).click();
+      window.__flush();
+      await waitFor(() => Array.from(document.querySelectorAll("button")).some((b) => /check a book/i.test(b.textContent ?? "")), "check a book mode");
+      Array.from(document.querySelectorAll("button")).find((b) => /check a book/i.test(b.textContent ?? "")).click();
+      window.__flush();
+      await waitFor(() => Boolean(document.querySelector('input[name="q"]')), "search input");
+      const input = document.querySelector('input[name="q"]');
+      input.value = "Infinite Jest";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.closest("form").requestSubmit();
+      await waitFor(() => Boolean(document.querySelector('[data-catalog-match="openlibrary:/works/OL151411W"]')), "DNF catalog match");
+      document.querySelector('[data-catalog-match="openlibrary:/works/OL151411W"]').click();
+      await waitFor(() => Boolean(document.querySelector('[data-book-check-detail="910"] [data-check-action="view-history"]')), "DNF view-history link");
+      const link = document.querySelector('[data-book-check-detail="910"] [data-check-action="view-history"]');
+      const href = link.getAttribute("href") ?? "";
+      link.click();
+      window.__flush();
+      await waitFor(() => window.location.search.includes("view=decisions") && window.location.search.includes("filter=dnf"), "DNF history navigation");
+      return { href, locationSearch: window.location.search };
+    })()`);
+
+    expect(dnfHistoryNav.href).toBe("/?view=decisions&filter=dnf");
+    expect(dnfHistoryNav.locationSearch).toContain("view=decisions");
+    expect(dnfHistoryNav.locationSearch).toContain("filter=dnf");
+
+    // Return to Sources, check the maybe_later match, and verify View in History navigates to filter=maybe_later.
+    const maybeLaterHistoryNav = await session.evaluate<{ href: string; locationSearch: string }>(`(async () => {
+      const waitFor = async (predicate, label) => {
+        for (let i = 0; i < 80; i++) {
+          if (predicate()) return;
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        throw new Error("Timed out waiting for " + label);
+      };
+      Array.from(document.querySelectorAll("nav button")).find((b) => /sources/i.test(b.textContent ?? "")).click();
+      window.__flush();
+      await waitFor(() => Array.from(document.querySelectorAll("button[role='tab']")).some((b) => /add|import/i.test(b.textContent ?? "")), "import tab");
+      Array.from(document.querySelectorAll("button[role='tab']")).find((b) => /add|import/i.test(b.textContent ?? "")).click();
+      window.__flush();
+      await waitFor(() => Array.from(document.querySelectorAll("button")).some((b) => /check a book/i.test(b.textContent ?? "")), "check a book mode");
+      Array.from(document.querySelectorAll("button")).find((b) => /check a book/i.test(b.textContent ?? "")).click();
+      window.__flush();
+      await waitFor(() => Boolean(document.querySelector('input[name="q"]')), "search input");
+      const input = document.querySelector('input[name="q"]');
+      input.value = "Infinite Jest";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.closest("form").requestSubmit();
+      await waitFor(() => Boolean(document.querySelector('[data-catalog-match="openlibrary:/works/OL59863W"]')), "maybe_later catalog match");
+      document.querySelector('[data-catalog-match="openlibrary:/works/OL59863W"]').click();
+      await waitFor(() => Boolean(document.querySelector('[data-book-check-detail="911"] [data-check-action="view-history"]')), "maybe_later view-history link");
+      const link = document.querySelector('[data-book-check-detail="911"] [data-check-action="view-history"]');
+      const href = link.getAttribute("href") ?? "";
+      link.click();
+      window.__flush();
+      await waitFor(() => window.location.search.includes("view=decisions") && window.location.search.includes("filter=maybe_later"), "maybe_later history navigation");
+      return { href, locationSearch: window.location.search };
+    })()`);
+
+    expect(maybeLaterHistoryNav.href).toBe("/?view=decisions&filter=maybe_later");
+    expect(maybeLaterHistoryNav.locationSearch).toContain("view=decisions");
+    expect(maybeLaterHistoryNav.locationSearch).toContain("filter=maybe_later");
   });
 });

@@ -12031,6 +12031,11 @@ def _apply_feedback(
                 previous_status=previous_status,
                 con=con,
             )
+        if status == previous_status:
+            return {
+                "id": candidate_id,
+                "status": status,
+            }
         con.execute("UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (status,candidate_id))
         feedback_id = con.execute(
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
