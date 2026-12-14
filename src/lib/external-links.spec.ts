@@ -139,6 +139,86 @@ describe("buildExternalLinkUrl", () => {
     ).toBeNull();
   });
 
+  it("derives {isbn13} and {isbn10} from valid book.isbn values", () => {
+    // 13-digit 978 ISBN-13 -> derives both isbn13 and isbn10 (including X check digit)
+    expect(
+      buildExternalLinkUrl(
+        "https://catalog.example.org/find?i13={isbn13}&i10={isbn10}",
+        {
+          title: "Piranesi",
+          isbn: "9781635575637",
+        },
+      ),
+    ).toBe("https://catalog.example.org/find?i13=9781635575637&i10=163557563X");
+
+    // 10-character ISBN-10 (including lowercase x) -> derives both isbn13 and normalized isbn10
+    expect(
+      buildExternalLinkUrl(
+        "https://catalog.example.org/find?i13={isbn13}&i10={isbn10}",
+        {
+          title: "Piranesi",
+          isbn: "163557563x",
+        },
+      ),
+    ).toBe("https://catalog.example.org/find?i13=9781635575637&i10=163557563X");
+
+    // Hyphenated ISBN-13 and ISBN-10 values
+    expect(
+      buildExternalLinkUrl(
+        "https://catalog.example.org/find?i13={isbn13}&i10={isbn10}",
+        {
+          title: "Station Eleven",
+          isbn: "978-0-14-312774-1",
+        },
+      ),
+    ).toBe("https://catalog.example.org/find?i13=9780143127741&i10=0143127748");
+
+    expect(
+      buildExternalLinkUrl(
+        "https://catalog.example.org/find?i13={isbn13}&i10={isbn10}",
+        {
+          title: "Station Eleven",
+          isbn: "0-14-312774-8",
+        },
+      ),
+    ).toBe("https://catalog.example.org/find?i13=9780143127741&i10=0143127748");
+
+    // 979-prefix ISBN-13 resolves {isbn13} but leaves {isbn10} empty (null)
+    expect(
+      buildExternalLinkUrl("https://catalog.example.org/isbn13/{isbn13}", {
+        title: "Modern Press Book",
+        isbn: "979-8-200-70720-1",
+      }),
+    ).toBe("https://catalog.example.org/isbn13/9798200707201");
+    expect(
+      buildExternalLinkUrl("https://catalog.example.org/isbn10/{isbn10}", {
+        title: "Modern Press Book",
+        isbn: "979-8-200-70720-1",
+      }),
+    ).toBeNull();
+
+    // Malformed or invalid-checksum book.isbn returns null for {isbn13} and {isbn10}
+    for (const invalidIsbn of [
+      "not-an-isbn",
+      "12345",
+      "9781635575630",
+      "0143127749",
+    ]) {
+      expect(
+        buildExternalLinkUrl("https://catalog.example.org/isbn13/{isbn13}", {
+          title: "Malformed",
+          isbn: invalidIsbn,
+        }),
+      ).toBeNull();
+      expect(
+        buildExternalLinkUrl("https://catalog.example.org/isbn10/{isbn10}", {
+          title: "Malformed",
+          isbn: invalidIsbn,
+        }),
+      ).toBeNull();
+    }
+  });
+
   it("never builds links for non-HTTPS or credentialed templates", () => {
     expect(
       buildExternalLinkUrl("http://catalog.example.org/search?q={query}", {
@@ -195,6 +275,56 @@ describe("resolveExternalLinksForBook", () => {
       isbn10: null,
     });
     expect(withoutIsbn.map((link) => link.id)).toEqual(["worldcat"]);
+  });
+
+  it("resolves {isbn13} and {isbn10} templates from item.isbn and skips {isbn10} for 979-prefix ISBNs", () => {
+    const isbnTemplates: ExternalLinkTemplate[] = [
+      {
+        id: "by-isbn13",
+        label: "Catalog (ISBN-13)",
+        url_template: "https://library.example.org/isbn13/{isbn13}",
+        enabled: true,
+      },
+      {
+        id: "by-isbn10",
+        label: "Catalog (ISBN-10)",
+        url_template: "https://library.example.org/isbn10/{isbn10}",
+        enabled: true,
+      },
+    ];
+
+    expect(
+      resolveExternalLinksForBook(isbnTemplates, {
+        title: "Piranesi",
+        author: "Susanna Clarke",
+        isbn: "978-1-63557-563-7",
+      }),
+    ).toEqual([
+      {
+        id: "by-isbn13",
+        label: "Catalog (ISBN-13)",
+        href: "https://library.example.org/isbn13/9781635575637",
+      },
+      {
+        id: "by-isbn10",
+        label: "Catalog (ISBN-10)",
+        href: "https://library.example.org/isbn10/163557563X",
+      },
+    ]);
+
+    expect(
+      resolveExternalLinksForBook(isbnTemplates, {
+        title: "Modern Press Book",
+        author: "Alex Author",
+        isbn: "9798200707201",
+      }),
+    ).toEqual([
+      {
+        id: "by-isbn13",
+        label: "Catalog (ISBN-13)",
+        href: "https://library.example.org/isbn13/9798200707201",
+      },
+    ]);
   });
 });
 
