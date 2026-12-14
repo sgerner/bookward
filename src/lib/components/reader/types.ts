@@ -1,6 +1,7 @@
 import type { SubmitFunction } from "$app/forms";
 import type { BackupStatus } from "#lib/backup-status.js";
 import type { ExternalLinkTemplate } from "#lib/external-links.js";
+import type { SavedFilterPreset } from "#lib/filter-presets.js";
 import type { MutedAuthor } from "#lib/muted-authors.js";
 import type {
   CatalogAuditStatus,
@@ -26,11 +27,15 @@ export type PageSource = ReaderPageData["sources"][number];
 export type PageHistoryItem = ReaderPageData["history"][number];
 export type PageProfile = Omit<
   ReaderPageData["profile"],
-  "default_source_id" | "muted_authors" | "external_link_templates"
+  | "default_source_id"
+  | "muted_authors"
+  | "external_link_templates"
+  | "saved_filter_presets"
 > & {
   default_source_id?: number | null;
   muted_authors?: MutedAuthor[];
   external_link_templates?: ExternalLinkTemplate[];
+  saved_filter_presets?: SavedFilterPreset[];
 };
 export type PageBackupStatus = BackupStatus;
 export type ApiTokenEntry = PageProfile["api_tokens"][number];

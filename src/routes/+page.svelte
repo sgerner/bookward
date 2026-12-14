@@ -45,6 +45,7 @@
   import LogoutMenuForm from "#lib/components/LogoutMenuForm.svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import ExternalLookupControl from "#lib/components/reader/ExternalLookupControl.svelte";
+  import SavedViewsBar from "#lib/components/reader/SavedViewsBar.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import ThemePicker from "#lib/components/ThemePicker.svelte";
@@ -59,10 +60,16 @@
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
     formatSavedWaitTime,
+    normalizeShortlistSort,
     pickRandomShortlistBook,
     sortShortlistBooks,
     type ShortlistSort,
   } from "#lib/shortlist-picker.js";
+  import {
+    normalizeSavedFilterPresets,
+    type SavedFilterPreset,
+    type SavedFilterPresetFilters,
+  } from "#lib/filter-presets.js";
   import {
     EMPTY_CATALOG_QUALITY,
     type CatalogQuality,
@@ -512,10 +519,28 @@
   let removeReadRestoreFocus = $state(true);
   let todayIsoDate = $state(formatLocalIsoDate());
   let browserTimeZone = $state(resolveBrowserTimeZone());
-  let discoverSearch = $state("");
-  let savedSearch = $state("");
+  let discoverSearch = $state(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? (initialUrlState.searchQuery ?? "")
+        : "",
+    ),
+  );
+  let savedSearch = $state(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? (initialUrlState.searchQuery ?? "")
+        : "",
+    ),
+  );
   let decisionsSearch = $state("");
-  let discoverGenre = $state("");
+  let discoverGenre = $state(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? (initialUrlState.genre ?? "")
+        : "",
+    ),
+  );
   let discoverLength = $state<BookLengthBucket>(
     untrack(() =>
       initialUrlState.view === "discover" && !initialUrlState.digestMode
@@ -564,7 +589,11 @@
   let similarToCandidate = $state<number | null>(
     untrack(() => initialUrlState.similarToCandidate),
   );
-  let savedGenre = $state("");
+  let savedGenre = $state(
+    untrack(() =>
+      initialUrlState.view === "saved" ? (initialUrlState.genre ?? "") : "",
+    ),
+  );
   let savedLength = $state<BookLengthBucket>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -601,7 +630,13 @@
     ),
   );
   let decisionsGenre = $state("");
-  let shortlistSort = $state<ShortlistSort>("score");
+  let shortlistSort = $state<ShortlistSort>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizeShortlistSort(initialUrlState.shortlistSort)
+        : "score",
+    ),
+  );
   let spotlightBookId = $state<number | null>(null);
   let spotlightSeenIds = new Set<number>();
   let spotlightPickAnnouncement = $state("");
@@ -1083,12 +1118,20 @@
     }
     if (view === "saved") {
       savedSearch = value;
+      syncViewFilterUrl("saved", { searchQuery: value });
     } else if (view === "decisions") {
       if (decisionFilter !== "read") decisionsLoadError = "";
       decisionsSearch = value;
     } else {
       discoverSearch = value;
+      syncViewFilterUrl("discover", { searchQuery: value });
     }
+  }
+  function setShortlistSort(value: string) {
+    const nextSort = normalizeShortlistSort(value);
+    if (shortlistSort === nextSort) return;
+    shortlistSort = nextSort;
+    syncViewFilterUrl("saved", { shortlistSort: nextSort });
   }
   function genreForView(view: FilterableView) {
     if (view === "saved") return savedGenre;
@@ -1189,6 +1232,10 @@
   function syncViewFilterUrl(
     targetView: "discover" | "saved",
     overrides?: {
+      searchQuery?: string;
+      genre?: string;
+      shortlistSort?: ShortlistSort;
+      discoverSourceId?: number | null;
       excludeGenres?: readonly string[];
       publishedAfter?: number | null;
       publishedBefore?: number | null;
@@ -1201,6 +1248,28 @@
     if (targetView === "discover" && digestMode) return;
     const activeRange =
       targetView === "saved" ? savedPublicationYearRange : discoverPublicationYearRange;
+    const nextSearchQuery =
+      overrides && "searchQuery" in overrides && overrides.searchQuery !== undefined
+        ? overrides.searchQuery
+        : targetView === "saved"
+          ? savedSearch
+          : discoverSearch;
+    const nextGenre =
+      overrides && "genre" in overrides && overrides.genre !== undefined
+        ? overrides.genre
+        : targetView === "saved"
+          ? savedGenre
+          : discoverGenre;
+    const nextShortlistSort =
+      overrides &&
+      "shortlistSort" in overrides &&
+      overrides.shortlistSort !== undefined
+        ? normalizeShortlistSort(overrides.shortlistSort)
+        : shortlistSort;
+    const nextDiscoverSourceId =
+      overrides && "discoverSourceId" in overrides
+        ? overrides.discoverSourceId
+        : effectiveDiscoverSourceId;
     const nextExcludedGenres =
       overrides?.excludeGenres ??
       (targetView === "saved" ? savedExcludedGenres : discoverExcludedGenres);
@@ -1229,9 +1298,12 @@
       view: targetView,
       decisionFilter,
       digestMode: targetView === "discover" ? false : digestMode,
-      discoverSourceId: targetView === "discover" ? effectiveDiscoverSourceId : null,
+      discoverSourceId: targetView === "discover" ? nextDiscoverSourceId : null,
       similarToRead: targetView === "discover" ? similarToRead : null,
       similarToCandidate: targetView === "discover" ? similarToCandidate : null,
+      searchQuery: nextSearchQuery,
+      genre: nextGenre,
+      shortlistSort: targetView === "saved" ? nextShortlistSort : "score",
       excludeGenres: nextExcludedGenres,
       publishedAfter: nextPublishedAfter,
       publishedBefore: nextPublishedBefore,
@@ -1318,29 +1390,33 @@
     const targetNorm = value.trim().toLowerCase();
     if (view === "saved") {
       savedGenre = value;
+      let nextExcluded = savedExcludedGenres;
       if (
         targetNorm &&
         savedExcludedGenres.some((item) => item.trim().toLowerCase() === targetNorm)
       ) {
-        savedExcludedGenres = savedExcludedGenres.filter(
+        nextExcluded = savedExcludedGenres.filter(
           (item) => item.trim().toLowerCase() !== targetNorm,
         );
-        syncExcludedGenresUrl("saved", savedExcludedGenres);
+        savedExcludedGenres = nextExcluded;
       }
+      syncViewFilterUrl("saved", { genre: value, excludeGenres: nextExcluded });
     } else if (view === "decisions") {
       decisionsLoadError = "";
       decisionsGenre = value;
     } else {
       discoverGenre = value;
+      let nextExcluded = discoverExcludedGenres;
       if (
         targetNorm &&
         discoverExcludedGenres.some((item) => item.trim().toLowerCase() === targetNorm)
       ) {
-        discoverExcludedGenres = discoverExcludedGenres.filter(
+        nextExcluded = discoverExcludedGenres.filter(
           (item) => item.trim().toLowerCase() !== targetNorm,
         );
-        syncExcludedGenresUrl("discover", discoverExcludedGenres);
+        discoverExcludedGenres = nextExcluded;
       }
+      syncViewFilterUrl("discover", { genre: value, excludeGenres: nextExcluded });
     }
   }
   function addExcludedGenreForView(view: FilterableView, rawGenre: string) {
@@ -2579,6 +2655,97 @@
   const externalLinkTemplates = $derived(
     workspaceProfile.external_link_templates ?? [],
   );
+  const savedFilterPresets = $derived<SavedFilterPreset[]>(
+    normalizeSavedFilterPresets(workspaceProfile.saved_filter_presets ?? []),
+  );
+  function currentPresetFiltersForView(
+    targetView: "discover" | "saved",
+  ): SavedFilterPresetFilters {
+    if (targetView === "saved") {
+      return {
+        q: savedSearch.trim(),
+        genre: savedGenre.trim(),
+        exclude_genres: [...savedExcludedGenres],
+        published_after: savedPublishedAfter,
+        published_before: savedPublishedBefore,
+        length: savedLength,
+        series_mode: savedSeriesMode,
+        source_id: null,
+        sort: shortlistSort,
+      };
+    }
+    return {
+      q: discoverSearch.trim(),
+      genre: discoverGenre.trim(),
+      exclude_genres: [...discoverExcludedGenres],
+      published_after: discoverPublishedAfter,
+      published_before: discoverPublishedBefore,
+      length: discoverLength,
+      series_mode: discoverSeriesMode,
+      source_id: effectiveDiscoverSourceId,
+      sort: null,
+    };
+  }
+  function applySavedFilterPreset(preset: SavedFilterPreset) {
+    recommendationsImmediate = false;
+    const f = preset.filters;
+    if (preset.view === "saved") {
+      savedSearch = f.q;
+      savedGenre = f.genre;
+      savedExcludedGenres = [...f.exclude_genres];
+      savedPublishedAfterInput =
+        f.published_after !== null ? String(f.published_after) : "";
+      savedPublishedBeforeInput =
+        f.published_before !== null ? String(f.published_before) : "";
+      savedLength = normalizeBookLength(f.length);
+      savedSeriesMode = readSeriesMode(f.series_mode);
+      shortlistSort = normalizeShortlistSort(f.sort);
+      syncViewFilterUrl("saved", {
+        searchQuery: f.q,
+        genre: f.genre,
+        excludeGenres: f.exclude_genres,
+        publishedAfter: f.published_after,
+        publishedBefore: f.published_before,
+        length: f.length,
+        seriesMode: f.series_mode,
+        shortlistSort: normalizeShortlistSort(f.sort),
+      });
+      notifications.announceSuccess(`Applied "${preset.name}" view.`);
+      return;
+    }
+    // Discover preset: cleanly ignore a saved source_id if it no longer exists among active sources
+    const validSourceId =
+      f.source_id !== null &&
+      discoverSources.some((source) => source.id === f.source_id)
+        ? f.source_id
+        : null;
+    discoverSourceNotice = null;
+    similarToRead = null;
+    similarToCandidate = null;
+    discoverSimilarAnchor = null;
+    discoverSearch = f.q;
+    discoverGenre = f.genre;
+    discoverExcludedGenres = [...f.exclude_genres];
+    discoverPublishedAfterInput =
+      f.published_after !== null ? String(f.published_after) : "";
+    discoverPublishedBeforeInput =
+      f.published_before !== null ? String(f.published_before) : "";
+    discoverLength = normalizeBookLength(f.length);
+    discoverSeriesMode = readSeriesMode(f.series_mode);
+    discoverSourceId = validSourceId;
+    discoverLoadError = "";
+    syncViewFilterUrl("discover", {
+      searchQuery: f.q,
+      genre: f.genre,
+      excludeGenres: f.exclude_genres,
+      publishedAfter: f.published_after,
+      publishedBefore: f.published_before,
+      length: f.length,
+      seriesMode: f.series_mode,
+      discoverSourceId: validSourceId,
+    });
+    notifications.announceSuccess(`Applied "${preset.name}" view.`);
+  }
   const hasMoreDiscoverBooks = $derived(
     activeView === "discover" &&
       !digestVisible &&
@@ -2643,13 +2810,15 @@
 
   function clearFiltersForView(view: FilterableView) {
     if (view === "saved") {
-      savedSearch = "";
-      savedGenre = "";
       const hadSavedUrlFilters =
+        Boolean(savedSearch.trim()) ||
+        Boolean(savedGenre.trim()) ||
         savedExcludedGenres.length > 0 ||
         Boolean(savedPublishedAfterInput || savedPublishedBeforeInput) ||
         savedSeriesMode !== "all" ||
         savedLength !== "";
+      savedSearch = "";
+      savedGenre = "";
       savedLength = "";
       savedExcludedGenres = [];
       savedPublishedAfterInput = "";
@@ -2657,6 +2826,8 @@
       savedSeriesMode = "all";
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
+          searchQuery: "",
+          genre: "",
           excludeGenres: [],
           publishedAfter: null,
           publishedBefore: null,
@@ -2674,6 +2845,8 @@
       }
       return;
     }
+    const hadSearch = Boolean(discoverSearch.trim());
+    const hadGenre = Boolean(discoverGenre.trim());
     discoverSearch = "";
     discoverGenre = "";
     const hadLength = discoverLength !== "";
@@ -2700,8 +2873,10 @@
     if (similarToRead !== null || similarToCandidate !== null) {
       selectDiscoverSimilar(null);
     }
-    if (hadExcluded || hadYears || hadSeriesMode || hadLength) {
+    if (hadSearch || hadGenre || hadExcluded || hadYears || hadSeriesMode || hadLength) {
       syncViewFilterUrl("discover", {
+        searchQuery: "",
+        genre: "",
         excludeGenres: [],
         publishedAfter: null,
         publishedBefore: null,
@@ -3381,6 +3556,13 @@
         discoverSourceId,
         similarToRead,
         similarToCandidate,
+        discoverSearch,
+        savedSearch,
+        searchQuery: activeView === "saved" ? savedSearch : discoverSearch,
+        discoverGenre,
+        savedGenre,
+        genre: activeView === "saved" ? savedGenre : discoverGenre,
+        shortlistSort,
         discoverExcludedGenres,
         savedExcludedGenres,
         excludeGenres:
@@ -3420,6 +3602,21 @@
       }
       if (patch.similarToCandidate !== undefined) {
         similarToCandidate = patch.similarToCandidate;
+      }
+      if (patch.discoverSearch !== undefined) {
+        discoverSearch = patch.discoverSearch;
+      }
+      if (patch.savedSearch !== undefined) {
+        savedSearch = patch.savedSearch;
+      }
+      if (patch.discoverGenre !== undefined) {
+        discoverGenre = patch.discoverGenre;
+      }
+      if (patch.savedGenre !== undefined) {
+        savedGenre = patch.savedGenre;
+      }
+      if (patch.shortlistSort !== undefined) {
+        shortlistSort = normalizeShortlistSort(patch.shortlistSort);
       }
       if (patch.discoverExcludedGenres !== undefined) {
         discoverExcludedGenres = [...patch.discoverExcludedGenres];
@@ -3750,6 +3947,9 @@
       decisionFilter,
       digestMode,
       discoverSourceId: effectiveDiscoverSourceId,
+      searchQuery: activeView === "saved" ? savedSearch : discoverSearch,
+      genre: activeView === "saved" ? savedGenre : discoverGenre,
+      shortlistSort: activeView === "saved" ? shortlistSort : "score",
       excludeGenres:
         activeView === "saved" ? savedExcludedGenres : discoverExcludedGenres,
       publishedAfter:
@@ -6882,6 +7082,9 @@
         view: activeView,
         decisionFilter,
         digestMode: false,
+        searchQuery: activeView === "saved" ? savedSearch : discoverSearch,
+        genre: activeView === "saved" ? savedGenre : discoverGenre,
+        shortlistSort: activeView === "saved" ? shortlistSort : "score",
         excludeGenres:
           activeView === "saved" ? savedExcludedGenres : discoverExcludedGenres,
         publishedAfter:
@@ -8239,10 +8442,13 @@
           discoverSourceId: null,
           similarToRead,
           similarToCandidate,
+          searchQuery: discoverSearch,
+          genre: discoverGenre,
           excludeGenres: discoverExcludedGenres,
           publishedAfter: discoverPublishedAfter,
           publishedBefore: discoverPublishedBefore,
           seriesMode: discoverSeriesMode,
+          length: discoverLength,
           clearDigestPeriod: !digestMode,
         });
         if (nextUrl.href !== currentLocation.href) {
@@ -9257,7 +9463,7 @@
                   selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
                   label="Sort by"
                   srLabel="for shortlist"
-                  bind:value={shortlistSort}
+                  bind:value={() => shortlistSort, (next) => setShortlistSort(next)}
                 >
                   <option value="score">Best match</option>
                   <option value="oldest_saved">Longest waiting</option>
@@ -9282,6 +9488,17 @@
               {/if}
           </div>
         </section>
+        {#if (view === "discover" && !digestVisible) || view === "saved"}
+          <SavedViewsBar
+            view={view === "saved" ? "saved" : "discover"}
+            profileId={data.user?.profile_id}
+            allPresets={savedFilterPresets}
+            currentFilters={currentPresetFiltersForView(view === "saved" ? "saved" : "discover")}
+            {isPending}
+            {setPending}
+            onApply={applySavedFilterPreset}
+          />
+        {/if}
         {#if viewSupportsGenreExclusion && viewExcludedGenres.length > 0}
           <section
             aria-label="Excluded genres"

@@ -6,6 +6,10 @@ import {
   parseCalendarDateParts,
   parsePartialCalendarDate,
 } from "./reading-history-dates.js";
+import {
+  normalizeShortlistSort,
+  type ShortlistSort,
+} from "./shortlist-picker.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "dnf" | "read";
@@ -71,6 +75,7 @@ export function matchesBookLength(
 
 export const MAX_EXCLUDE_GENRES = 20;
 export const MAX_EXCLUDE_GENRE_LENGTH = 100;
+export const MAX_URL_SEARCH_QUERY_LENGTH = 200;
 export const MIN_PUBLICATION_YEAR = 1000;
 export const MAX_PUBLICATION_YEAR = 2100;
 
@@ -81,6 +86,13 @@ export type UrlViewState = {
   discoverSourceId?: number | null;
   similarToRead?: number | null;
   similarToCandidate?: number | null;
+  searchQuery?: string;
+  discoverSearch?: string;
+  savedSearch?: string;
+  genre?: string;
+  discoverGenre?: string;
+  savedGenre?: string;
+  shortlistSort?: ShortlistSort;
   excludeGenres?: string[];
   discoverExcludedGenres?: string[];
   savedExcludedGenres?: string[];
@@ -477,6 +489,9 @@ export function readUrlViewState(
   discoverSourceId: number | null;
   similarToRead: number | null;
   similarToCandidate: number | null;
+  searchQuery?: string;
+  genre?: string;
+  shortlistSort?: ShortlistSort;
   excludeGenres?: string[];
   publishedAfter?: number | null;
   publishedBefore?: number | null;
@@ -512,25 +527,32 @@ export function readUrlViewState(
   const rawSimilarToCandidate = bothSimilarProvided
     ? null
     : parsedSimilarToCandidate;
-  const excludeGenres =
-    (view === "discover" && !digestMode) || view === "saved"
-      ? readExcludeGenres(url.searchParams)
-      : [];
-  const { publishedAfter, publishedBefore } =
-    (view === "discover" && !digestMode) || view === "saved"
-      ? normalizePublicationYearBounds(
-          url.searchParams.get("published_after"),
-          url.searchParams.get("published_before"),
-        )
-      : { publishedAfter: null, publishedBefore: null };
-  const seriesMode: SeriesMode =
-    (view === "discover" && !digestMode) || view === "saved"
-      ? readSeriesMode(url.searchParams.get("series"))
-      : "all";
-  const length: BookLengthBucket =
-    (view === "discover" && !digestMode) || view === "saved"
-      ? normalizeBookLength(url.searchParams.get("length"))
-      : "";
+  const supportsViewFilters = (view === "discover" && !digestMode) || view === "saved";
+  const searchQuery = supportsViewFilters
+    ? (url.searchParams.get("q")?.trim() ?? "").slice(0, MAX_URL_SEARCH_QUERY_LENGTH)
+    : "";
+  const genre = supportsViewFilters
+    ? (url.searchParams.get("genre")?.trim() ?? "").slice(0, MAX_EXCLUDE_GENRE_LENGTH)
+    : "";
+  const shortlistSort: ShortlistSort =
+    view === "saved"
+      ? normalizeShortlistSort(url.searchParams.get("sort"))
+      : "score";
+  const excludeGenres = supportsViewFilters
+    ? readExcludeGenres(url.searchParams)
+    : [];
+  const { publishedAfter, publishedBefore } = supportsViewFilters
+    ? normalizePublicationYearBounds(
+        url.searchParams.get("published_after"),
+        url.searchParams.get("published_before"),
+      )
+    : { publishedAfter: null, publishedBefore: null };
+  const seriesMode: SeriesMode = supportsViewFilters
+    ? readSeriesMode(url.searchParams.get("series"))
+    : "all";
+  const length: BookLengthBucket = supportsViewFilters
+    ? normalizeBookLength(url.searchParams.get("length"))
+    : "";
   return {
     view,
     decisionFilter,
@@ -538,6 +560,9 @@ export function readUrlViewState(
     discoverSourceId,
     similarToRead: rawSimilarToRead,
     similarToCandidate: rawSimilarToCandidate,
+    ...(searchQuery ? { searchQuery } : {}),
+    ...(genre ? { genre } : {}),
+    ...(shortlistSort !== "score" ? { shortlistSort } : {}),
     ...(excludeGenres.length > 0 ? { excludeGenres } : {}),
     ...(publishedAfter !== null ? { publishedAfter } : {}),
     ...(publishedBefore !== null ? { publishedBefore } : {}),
@@ -555,6 +580,9 @@ export function buildViewUrl(
     discoverSourceId?: number | null;
     similarToRead?: number | null;
     similarToCandidate?: number | null;
+    searchQuery?: string;
+    genre?: string;
+    shortlistSort?: ShortlistSort;
     excludeGenres?: readonly string[];
     publishedAfter?: number | null;
     publishedBefore?: number | null;
@@ -635,12 +663,33 @@ export function buildViewUrl(
     url.searchParams.delete("similar_to_candidate");
   }
 
+  url.searchParams.delete("q");
+  url.searchParams.delete("genre");
+  url.searchParams.delete("sort");
   url.searchParams.delete("exclude_genre");
   url.searchParams.delete("published_after");
   url.searchParams.delete("published_before");
   url.searchParams.delete("series");
   url.searchParams.delete("length");
   if ((next.view === "discover" && !digestMode) || next.view === "saved") {
+    const normalizedSearch = (next.searchQuery ?? "")
+      .trim()
+      .slice(0, MAX_URL_SEARCH_QUERY_LENGTH);
+    if (normalizedSearch) {
+      url.searchParams.set("q", normalizedSearch);
+    }
+    const normalizedGenre = (next.genre ?? "")
+      .trim()
+      .slice(0, MAX_EXCLUDE_GENRE_LENGTH);
+    if (normalizedGenre) {
+      url.searchParams.set("genre", normalizedGenre);
+    }
+    if (next.view === "saved") {
+      const normalizedSort = normalizeShortlistSort(next.shortlistSort);
+      if (normalizedSort !== "score") {
+        url.searchParams.set("sort", normalizedSort);
+      }
+    }
     for (const genre of normalizeExcludeGenres(next.excludeGenres)) {
       url.searchParams.append("exclude_genre", genre);
     }
@@ -831,10 +880,35 @@ export function createUrlNavigationController(
           similarToCandidate: nextUrlState.similarToCandidate,
         });
       }
+      const nextSearchQuery = nextUrlState.searchQuery ?? "";
+      const nextGenre = nextUrlState.genre ?? "";
+      const nextShortlistSort = normalizeShortlistSort(nextUrlState.shortlistSort);
       const nextExcludedGenres = nextUrlState.excludeGenres ?? [];
       const nextPublishedAfter = nextUrlState.publishedAfter ?? null;
       const nextPublishedBefore = nextUrlState.publishedBefore ?? null;
       if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
+        const previousSearch = (
+          previous.discoverSearch ??
+          previous.searchQuery ??
+          ""
+        ).trim();
+        if (previousSearch !== nextSearchQuery) {
+          options.setState({
+            discoverSearch: nextSearchQuery,
+            searchQuery: nextSearchQuery,
+          });
+        }
+        const previousGenre = (
+          previous.discoverGenre ??
+          previous.genre ??
+          ""
+        ).trim();
+        if (previousGenre !== nextGenre) {
+          options.setState({
+            discoverGenre: nextGenre,
+            genre: nextGenre,
+          });
+        }
         const previousExcluded =
           previous.discoverExcludedGenres ?? previous.excludeGenres ?? [];
         if (!areGenreListsEqual(previousExcluded, nextExcludedGenres)) {
@@ -859,6 +933,32 @@ export function createUrlNavigationController(
           });
         }
       } else if (nextUrlState.view === "saved") {
+        const previousSearch = (
+          previous.savedSearch ??
+          previous.searchQuery ??
+          ""
+        ).trim();
+        if (previousSearch !== nextSearchQuery) {
+          options.setState({
+            savedSearch: nextSearchQuery,
+            searchQuery: nextSearchQuery,
+          });
+        }
+        const previousGenre = (
+          previous.savedGenre ??
+          previous.genre ??
+          ""
+        ).trim();
+        if (previousGenre !== nextGenre) {
+          options.setState({
+            savedGenre: nextGenre,
+            genre: nextGenre,
+          });
+        }
+        const previousSort = normalizeShortlistSort(previous.shortlistSort);
+        if (previousSort !== nextShortlistSort) {
+          options.setState({ shortlistSort: nextShortlistSort });
+        }
         const previousExcluded =
           previous.savedExcludedGenres ?? previous.excludeGenres ?? [];
         if (!areGenreListsEqual(previousExcluded, nextExcludedGenres)) {
@@ -939,6 +1039,14 @@ export function createUrlNavigationController(
         !viewChanged && !exitingDigest && preservedSimilarToRead === null
           ? (current.similarToCandidate ?? null)
           : null;
+      const preservedSearch =
+        !viewChanged && !exitingDigest
+          ? (current.discoverSearch ?? current.searchQuery ?? "").trim()
+          : "";
+      const preservedGenre =
+        !viewChanged && !exitingDigest
+          ? (current.discoverGenre ?? current.genre ?? "").trim()
+          : "";
       const preservedExcludedGenres =
         !viewChanged && !exitingDigest
           ? normalizeExcludeGenres(
@@ -990,6 +1098,8 @@ export function createUrlNavigationController(
           discoverSourceId: normalizedSourceId,
           similarToRead: preservedSimilarToRead,
           similarToCandidate: preservedSimilarToCandidate,
+          searchQuery: preservedSearch,
+          genre: preservedGenre,
           excludeGenres: preservedExcludedGenres,
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
@@ -1027,6 +1137,14 @@ export function createUrlNavigationController(
       const exitingDigest = current.digestMode;
       const preservedSourceId =
         !viewChanged && !exitingDigest ? (current.discoverSourceId ?? null) : null;
+      const preservedSearch =
+        !viewChanged && !exitingDigest
+          ? (current.discoverSearch ?? current.searchQuery ?? "").trim()
+          : "";
+      const preservedGenre =
+        !viewChanged && !exitingDigest
+          ? (current.discoverGenre ?? current.genre ?? "").trim()
+          : "";
       const preservedExcludedGenres =
         !viewChanged && !exitingDigest
           ? normalizeExcludeGenres(
@@ -1078,6 +1196,8 @@ export function createUrlNavigationController(
           discoverSourceId: preservedSourceId,
           similarToRead: nextSimilarToRead,
           similarToCandidate: nextSimilarToCandidate,
+          searchQuery: preservedSearch,
+          genre: preservedGenre,
           excludeGenres: preservedExcludedGenres,
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
@@ -1172,6 +1292,22 @@ export function createUrlNavigationController(
             view === "discover" && !keepDigestMode
               ? (current.similarToCandidate ?? null)
               : null,
+          searchQuery:
+            view === "discover" && !keepDigestMode
+              ? (current.discoverSearch ?? "")
+              : view === "saved"
+                ? (current.savedSearch ?? "")
+                : "",
+          genre:
+            view === "discover" && !keepDigestMode
+              ? (current.discoverGenre ?? "")
+              : view === "saved"
+                ? (current.savedGenre ?? "")
+                : "",
+          shortlistSort:
+            view === "saved"
+              ? normalizeShortlistSort(current.shortlistSort)
+              : "score",
           excludeGenres:
             view === "discover" && !keepDigestMode
               ? (current.discoverExcludedGenres ?? [])
@@ -1227,6 +1363,10 @@ export function createUrlNavigationController(
         discoverSourceId: null,
         similarToRead: null,
         similarToCandidate: null,
+        ...(current.discoverSearch !== undefined ? { discoverSearch: "" } : {}),
+        ...(current.searchQuery !== undefined ? { searchQuery: "" } : {}),
+        ...(current.discoverGenre !== undefined ? { discoverGenre: "" } : {}),
+        ...(current.genre !== undefined ? { genre: "" } : {}),
         ...(current.discoverExcludedGenres !== undefined
           ? { discoverExcludedGenres: [] }
           : {}),

@@ -65,6 +65,8 @@ from .database import (
     external_link_templates_list,
     mutate_external_link_templates,
     save_external_link_templates,
+    mutate_saved_filter_presets,
+    saved_filter_presets_list,
     unmute_author,
     upsert_setting,
     upsert_settings,
@@ -16758,6 +16760,9 @@ def safe_settings(
         "external_link_templates": external_link_templates_list(
             connection=connection, private=private
         ),
+        "saved_filter_presets": saved_filter_presets_list(
+            connection=connection, private=private
+        ),
         "unreadable_secrets": list(unreadable_secrets),
     }
     if include_api_tokens:
@@ -16887,6 +16892,45 @@ def update_external_links(payload: ExternalLinkTemplatesUpdateIn):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"external_link_templates": saved}
+
+
+class SavedFilterPresetFiltersIn(BaseModel):
+    q: str = Field(default="", max_length=200)
+    genre: str = Field(default="", max_length=100)
+    exclude_genres: list[str] = Field(default_factory=list)
+    published_after: int | None = None
+    published_before: int | None = None
+    length: str = Field(default="", max_length=16)
+    series_mode: str = Field(default="all", max_length=32)
+    source_id: int | None = None
+    sort: str | None = None
+
+
+class SavedFilterPresetMutationIn(BaseModel):
+    operation: Literal["add", "delete"]
+    id: str | None = None
+    name: str | None = None
+    view: Literal["discover", "saved"] | None = None
+    filters: SavedFilterPresetFiltersIn | None = None
+
+
+@app.post("/api/settings/filter-presets")
+def mutate_filter_presets(payload: SavedFilterPresetMutationIn):
+    try:
+        affected, updated, changed = mutate_saved_filter_presets(
+            payload.operation,
+            preset_id=payload.id,
+            name=payload.name,
+            view=payload.view,
+            filters=payload.filters.model_dump() if payload.filters is not None else None,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "changed": changed,
+        "preset": affected,
+        "saved_filter_presets": updated,
+    }
 
 
 @app.get("/api/settings")

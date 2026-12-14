@@ -9,6 +9,28 @@ export type ShortlistSort =
   | "title"
   | "author";
 
+export const VALID_SHORTLIST_SORTS: readonly ShortlistSort[] = [
+  "score",
+  "oldest_saved",
+  "newest_saved",
+  "published_newest",
+  "published_oldest",
+  "shortest",
+  "longest",
+  "title",
+  "author",
+] as const;
+
+const VALID_SHORTLIST_SORT_SET = new Set<string>(VALID_SHORTLIST_SORTS);
+
+export function normalizeShortlistSort(value: unknown): ShortlistSort {
+  if (typeof value !== "string") return "score";
+  const normalized = value.trim().toLowerCase();
+  return VALID_SHORTLIST_SORT_SET.has(normalized)
+    ? (normalized as ShortlistSort)
+    : "score";
+}
+
 export type ShortlistSortableBook = {
   title: string;
   author: string;

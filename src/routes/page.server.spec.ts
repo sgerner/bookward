@@ -12013,4 +12013,128 @@ describe("page actions", () => {
     });
     expect(similarPlusExclude.discover_similar_slice?.items).toHaveLength(1);
   });
+
+  it("saves and deletes filter presets via /api/settings/filter-presets and returns profile deltas", async () => {
+    const engineCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const store: Array<{
+      id: string;
+      name: string;
+      view: "discover" | "saved";
+      filters: Record<string, unknown>;
+    }> = [];
+
+    const fetchMock = vi.fn().mockImplementation(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/api/settings/filter-presets") && init?.method === "POST") {
+          const body = JSON.parse(String(init.body ?? "{}")) as {
+            operation: "add" | "delete";
+            id?: string;
+            name?: string;
+            view?: "discover" | "saved";
+            filters?: Record<string, unknown>;
+          };
+          engineCalls.push({ method: "POST", body });
+          if (body.operation === "add") {
+            const added = {
+              id: "quick-sci-fi",
+              name: body.name ?? "",
+              view: body.view ?? "saved",
+              filters: body.filters ?? {},
+            };
+            store.push(added);
+            return new Response(
+              JSON.stringify({
+                changed: true,
+                preset: added,
+                saved_filter_presets: [...store],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          const idx = store.findIndex((item) => item.id === body.id);
+          const [removed] = idx >= 0 ? store.splice(idx, 1) : [null];
+          return new Response(
+            JSON.stringify({
+              changed: Boolean(removed),
+              preset: removed,
+              saved_filter_presets: [...store],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const emptyForm = new FormData();
+    emptyForm.set("name", "   ");
+    emptyForm.set("view", "saved");
+    emptyForm.set("filters", JSON.stringify({ genre: "Sci-Fi" }));
+    const emptyRes = (await actions.saveFilterPreset!({
+      request: new Request("http://localhost/?/saveFilterPreset", {
+        method: "POST",
+        body: emptyForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(emptyRes.status).toBe(400);
+    expect(emptyRes.data.message.toLowerCase()).toContain("name");
+
+    const addForm = new FormData();
+    addForm.set("name", "Quick sci-fi");
+    addForm.set("view", "saved");
+    addForm.set(
+      "filters",
+      JSON.stringify({
+        q: "chambers",
+        genre: "Sci-Fi",
+        exclude_genres: ["Horror"],
+        published_after: 2018,
+        published_before: null,
+        length: "short",
+        series_mode: "standalone",
+        source_id: null,
+        sort: "oldest_saved",
+      }),
+    );
+    const addRes = (await actions.saveFilterPreset!({
+      request: new Request("http://localhost/?/saveFilterPreset", {
+        method: "POST",
+        body: addForm,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: {
+        profile?: {
+          saved_filter_presets?: Array<{ id: string; name: string; view: string }>;
+        };
+      };
+    };
+    expect(addRes.message).toBe('Saved view "Quick sci-fi".');
+    expect(addRes.delta?.profile?.saved_filter_presets).toHaveLength(1);
+    expect(addRes.delta?.profile?.saved_filter_presets?.[0]?.id).toBe(
+      "quick-sci-fi",
+    );
+
+    const deleteForm = new FormData();
+    deleteForm.set("id", "quick-sci-fi");
+    const deleteRes = (await actions.deleteFilterPreset!({
+      request: new Request("http://localhost/?/deleteFilterPreset", {
+        method: "POST",
+        body: deleteForm,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: { profile?: { saved_filter_presets?: unknown[] } };
+    };
+    expect(deleteRes.message).toBe('Removed saved view "Quick sci-fi".');
+    expect(deleteRes.delta?.profile?.saved_filter_presets).toEqual([]);
+    expect(engineCalls).toHaveLength(2);
+  });
 });
