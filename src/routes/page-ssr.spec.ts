@@ -635,6 +635,48 @@ describe("+page.svelte URL state & Read history initial render", () => {
     );
   });
 
+  it("invalidates imported DNF shelf cache, guards empty state on errors, and wires live-status fields", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const pageSource = readFileSync(
+      resolve(process.cwd(), "src/routes/+page.svelte"),
+      "utf8",
+    );
+
+    // invalidateImportedDnfItems aborts in-flight fetch, clears profile cache & error, and reloads if DNF is active
+    expect(pageSource).toMatch(
+      /function invalidateImportedDnfItems\(\)\s*\{[\s\S]*?importedDnfAbortController\?\.abort\(\);[\s\S]*?importedDnfLoadedProfile\s*=\s*null;[\s\S]*?importedDnfError\s*=\s*"";[\s\S]*?activeView\s*===\s*"decisions"\s*&&\s*decisionFilter\s*===\s*"dnf"[\s\S]*?loadImportedDnfItems\(true\);/,
+    );
+
+    // Called from resetReadingHistory, reloadActiveWorkspace, and actionJobCoordinator.refreshDiscoverWorkspace
+    expect(pageSource).toMatch(
+      /function resetReadingHistory\(\)\s*\{[\s\S]*?readingHistoryCacheKey\s*=\s*\{\};[\s\S]*?invalidateImportedDnfItems\(\);/,
+    );
+    expect(pageSource).toMatch(
+      /async function reloadActiveWorkspace\([\s\S]*?if\s*\(\s*!options\.preserveReadingHistory\s*\)\s*\{\s*resetReadingHistory\(\);\s*\}\s*else\s*\{\s*invalidateImportedDnfItems\(\);\s*\}/,
+    );
+    expect(pageSource).toMatch(
+      /refreshDiscoverWorkspace:\s*async\s*\(\{\s*resetPagination,\s*refreshDecisions\s*\}\)\s*=>\s*\{\s*if\s*\(\s*refreshDecisions\s*\)\s*\{\s*invalidateImportedDnfItems\(\);\s*\}/,
+    );
+
+    // Empty-state guard suppresses empty card when importedDnfError is present
+    expect(pageSource).toContain(
+      'view === "decisions" && decisionFilter === "dnf" && (importedDnfLoading || Boolean(importedDnfError) || filteredImportedDnfItems.length > 0)',
+    );
+
+    // Loading, error, and items sections all share the conditional divider spacing class
+    const spacingMatches = pageSource.match(
+      /class=\{viewVisibleBooks\.length > 0 \? "mt-8 border-t border-surface-300-700\/60 pt-8" : "mt-2"\}/g,
+    );
+    expect(spacingMatches?.length).toBeGreaterThanOrEqual(3);
+
+    // Both formatRecommendationStatus calls pass imported DNF state
+    const liveStatusMatches = pageSource.match(
+      /formatRecommendationStatus\(\{[\s\S]*?importedDnfCount:\s*filteredImportedDnfItems\.length,[\s\S]*?importedDnfLoading,[\s\S]*?importedDnfError:\s*Boolean\(importedDnfError\),/g,
+    );
+    expect(liveStatusMatches).toHaveLength(2);
+  });
+
   it("renders personalized Digest Review picks beyond Discover's first page on ?view=discover&digest=1&digest_period=...", async () => {
     mockPage.url = new URL(
       "http://bookward.test/?view=discover&digest=1&digest_period=2026-W39",

@@ -891,6 +891,21 @@
     }
   }
 
+  function invalidateImportedDnfItems() {
+    importedDnfAbortController?.abort();
+    importedDnfAbortController = null;
+    importedDnfLoading = false;
+    importedDnfLoadedProfile = null;
+    importedDnfError = "";
+    if (
+      typeof window !== "undefined" &&
+      activeView === "decisions" &&
+      decisionFilter === "dnf"
+    ) {
+      void loadImportedDnfItems(true);
+    }
+  }
+
   $effect(() => {
     const profileKey = data.user?.profile_id ?? "legacy";
     if (importedDnfLoadedProfile !== null && importedDnfLoadedProfile !== profileKey) {
@@ -3007,6 +3022,8 @@
     decisionQueryAbortController = null;
     if (!options.preserveReadingHistory) {
       resetReadingHistory();
+    } else {
+      invalidateImportedDnfItems();
     }
 
     if (typeof window === "undefined") {
@@ -3131,6 +3148,7 @@
     readingHistoryCacheKey = {};
     readingHistoryStatusMessage = "";
     readingHistoryChunkError = "";
+    invalidateImportedDnfItems();
   }
 
   function requestSourcesView(
@@ -4882,6 +4900,9 @@
       applyActionDelta(delta as unknown as ActionDeltaPayload);
     },
     refreshDiscoverWorkspace: async ({ resetPagination, refreshDecisions }) => {
+      if (refreshDecisions) {
+        invalidateImportedDnfItems();
+      }
       if (!hydratedSlices.discover && !digestRequested) {
         if (
           hydratedSlices.saved ||
@@ -8616,7 +8637,13 @@
             (decisionsLoading &&
               queriedDecisionLoadedKey !== activeDecisionQueryKey))) ||
         viewEmptyRefillLoading);
-    const loading = viewUnhydratedLoading || viewInitialLoading;
+    const loading =
+      viewUnhydratedLoading ||
+      viewInitialLoading ||
+      (view === "decisions" &&
+        decisionFilter === "dnf" &&
+        viewBooks.length === 0 &&
+        importedDnfLoading);
     return {
       message: formatRecommendationStatus({
         view,
@@ -8634,6 +8661,9 @@
         loading: viewInitialLoading,
         hasError: Boolean(viewHydrationError || viewPaginationError),
         emptyDiscoverState,
+        importedDnfCount: filteredImportedDnfItems.length,
+        importedDnfLoading,
+        importedDnfError: Boolean(importedDnfError),
       }),
       loading,
     };
@@ -9129,6 +9159,9 @@
           loading: viewInitialLoading,
           hasError: Boolean(viewHydrationError || viewPaginationError),
           emptyDiscoverState,
+          importedDnfCount: filteredImportedDnfItems.length,
+          importedDnfLoading,
+          importedDnfError: Boolean(importedDnfError),
         })}
         <section class="mb-8 flex min-w-0 flex-col gap-5 px-1 sm:px-0 xl:flex-row xl:items-end xl:justify-between">
           <h1
@@ -10225,7 +10258,7 @@
                   aria-busy={view === "discover" ? discoverSessionStarting || discoverLoading : view === "decisions" ? decisionsLoading : false}
                 ><RefreshCw size={14} class={(view === "discover" && (discoverSessionStarting || discoverLoading)) || (view === "decisions" && decisionsLoading) ? "animate-spin" : ""} aria-hidden="true" /> Try again</button>
               </div>
-            {:else if !(view === "decisions" && decisionFilter === "dnf" && (importedDnfLoading || filteredImportedDnfItems.length > 0))}<div in:scale={{ duration: motionDuration(260) }} class="card col-span-full flex min-h-72 flex-col items-center justify-center gap-4 border-dashed preset-tonal-surface p-8 text-center">
+            {:else if !(view === "decisions" && decisionFilter === "dnf" && (importedDnfLoading || Boolean(importedDnfError) || filteredImportedDnfItems.length > 0))}<div in:scale={{ duration: motionDuration(260) }} class="card col-span-full flex min-h-72 flex-col items-center justify-center gap-4 border-dashed preset-tonal-surface p-8 text-center">
                 <span class="grid size-14 place-items-center rounded-full preset-tonal-primary">
                   {#if view === "discover" && !viewHasFilter && !digestRequested && !digestVisible && isPreparingDiscover}
                     <RefreshCw size={24} class="animate-spin" />
@@ -10336,7 +10369,7 @@
         {#if view === "decisions" && decisionFilter === "dnf"}
           {#if importedDnfLoading}
             <section
-              class="mt-8 border-t border-surface-300-700/60 pt-8"
+              class={viewVisibleBooks.length > 0 ? "mt-8 border-t border-surface-300-700/60 pt-8" : "mt-2"}
               aria-label="Imported from trackers"
               aria-busy="true"
               data-imported-dnf-section
@@ -10348,7 +10381,7 @@
             </section>
           {:else if importedDnfError}
             <section
-              class="mt-8 border-t border-surface-300-700/60 pt-8"
+              class={viewVisibleBooks.length > 0 ? "mt-8 border-t border-surface-300-700/60 pt-8" : "mt-2"}
               aria-label="Imported from trackers"
               data-imported-dnf-section
             >

@@ -895,4 +895,123 @@ describe("status message formatters", () => {
       }),
     ).toBe("No shortlist books match these filters.");
   });
+
+  it("formats imported DNF counts, combined counts, loading, error, and filtered zero-match states", () => {
+    const base = {
+      view: "decisions",
+      decisionFilter: "dnf",
+      visibleCount: 0,
+      matchedCount: 0,
+      shortlistTotalCount: 0,
+      totalDecisionCount: 0,
+      hasActiveFilter: false,
+      digestVisible: false,
+      discoverHasMore: false,
+      decisionsHasMore: false,
+    } as const;
+
+    // Imported-only counts (singular and plural)
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        importedDnfCount: 1,
+      }),
+    ).toBe("Showing 1 imported did not finish book.");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        importedDnfCount: 3,
+      }),
+    ).toBe("Showing 3 imported did not finish books.");
+
+    // Imported-only while a filter is active still announces visible imported matches
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        hasActiveFilter: true,
+        importedDnfCount: 2,
+      }),
+    ).toBe("Showing 2 imported did not finish books.");
+
+    // Combined local + imported counts
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        visibleCount: 2,
+        matchedCount: 2,
+        totalDecisionCount: 5,
+        importedDnfCount: 3,
+      }),
+    ).toBe("Showing 2 of 5 past decisions and 3 imported did not finish books.");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        visibleCount: 1,
+        matchedCount: 1,
+        totalDecisionCount: 0,
+        importedDnfCount: 1,
+      }),
+    ).toBe("Showing 1 past decision and 1 imported did not finish book.");
+
+    // Loading state when no local DNF books matched
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        importedDnfLoading: true,
+        importedDnfCount: 2,
+      }),
+    ).toBe("Loading imported did not finish books…");
+
+    // Error state suppresses false empty announcement when no local DNF books matched
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        importedDnfError: true,
+        importedDnfCount: 2,
+      }),
+    ).toBe("");
+
+    // When local DNF books exist and imported shelf is loading or errored, omit imported count
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        visibleCount: 2,
+        matchedCount: 2,
+        totalDecisionCount: 5,
+        importedDnfCount: 3,
+        importedDnfLoading: true,
+      }),
+    ).toBe("Showing 2 of 5 past decisions.");
+
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        visibleCount: 2,
+        matchedCount: 2,
+        totalDecisionCount: 5,
+        importedDnfCount: 3,
+        importedDnfError: true,
+      }),
+    ).toBe("Showing 2 of 5 past decisions.");
+
+    // Filtered zero-match when neither local nor imported DNF books match
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        hasActiveFilter: true,
+        importedDnfCount: 0,
+      }),
+    ).toBe("No books match these filters.");
+
+    // Other History filters ignore imported DNF fields
+    expect(
+      formatRecommendationStatus({
+        ...base,
+        decisionFilter: "rejected",
+        importedDnfCount: 4,
+      }),
+    ).toBe("No passed books.");
+  });
 });
