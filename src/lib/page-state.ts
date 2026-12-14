@@ -952,6 +952,9 @@ export function buildActiveWorkspaceReloadUrl(params: {
   discoverSourceId?: number | null;
   similarToRead?: number | null;
   similarToCandidate?: number | null;
+  searchQuery?: string;
+  genre?: string;
+  shortlistSort?: ShortlistSort;
   excludeGenres?: readonly string[];
   publishedAfter?: number | null;
   publishedBefore?: number | null;
@@ -968,6 +971,9 @@ export function buildActiveWorkspaceReloadUrl(params: {
     discoverSourceId: params.discoverSourceId,
     similarToRead: params.similarToRead,
     similarToCandidate: params.similarToCandidate,
+    searchQuery: params.searchQuery,
+    genre: params.genre,
+    shortlistSort: params.shortlistSort,
     excludeGenres: params.excludeGenres,
     publishedAfter: params.publishedAfter,
     publishedBefore: params.publishedBefore,

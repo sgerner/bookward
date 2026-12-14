@@ -3460,6 +3460,9 @@
       discoverSourceId,
       similarToRead,
       similarToCandidate,
+      searchQuery: activeView === "saved" ? savedSearch : discoverSearch,
+      genre: activeView === "saved" ? savedGenre : discoverGenre,
+      shortlistSort,
       excludeGenres:
         activeView === "saved" ? savedExcludedGenres : discoverExcludedGenres,
       publishedAfter:
