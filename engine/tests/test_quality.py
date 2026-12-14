@@ -4447,6 +4447,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
         LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION,
         PAGE_COUNT_MIGRATION_VERSION,
         PERSONAL_TAGS_MIGRATION_VERSION,
+        READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION,
         READS_REVIEW_MIGRATION_VERSION,
     )
     from afterword_engine.learning import create_recommendation_run
@@ -4462,6 +4463,7 @@ def test_isolated_overlap_migration_recovers_prior_overlap_rejections_without_ex
     assert CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION <= MIGRATIONS[-1][0]
     assert CANDIDATES_NOTE_MIGRATION_VERSION <= MIGRATIONS[-1][0]
     assert PAGE_COUNT_MIGRATION_VERSION <= MIGRATIONS[-1][0]
+    assert READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION <= MIGRATIONS[-1][0]
     assert PERSONAL_TAGS_MIGRATION_VERSION == MIGRATIONS[-1][0]
     db_module._validate_migrations()
 

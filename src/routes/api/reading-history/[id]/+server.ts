@@ -29,6 +29,7 @@ type ReadingHistoryRatingResponse = {
   created_at: string;
   review?: string;
   tags?: string[];
+  exclude_from_recommendations?: boolean;
   job_id: string | null;
 };
 
@@ -70,7 +71,11 @@ export const PUT: RequestHandler = async ({ params, request }) => {
   const hasReadAt = Object.prototype.hasOwnProperty.call(record, "read_at");
   const hasReview = Object.prototype.hasOwnProperty.call(record, "review");
   const hasTags = Object.prototype.hasOwnProperty.call(record, "tags");
-  if (!hasRating && !hasReadAt && !hasReview && !hasTags) {
+  const hasExclude = Object.prototype.hasOwnProperty.call(
+    record,
+    "exclude_from_recommendations",
+  );
+  if (!hasRating && !hasReadAt && !hasReview && !hasTags && !hasExclude) {
     return Response.json({ message: RATING_VALIDATION_MESSAGE }, { status: 400 });
   }
 
@@ -79,6 +84,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     read_at?: string | null;
     review?: string;
     tags?: string[];
+    exclude_from_recommendations?: boolean;
     timezone?: string;
   } = {};
   if (hasRating) {
@@ -108,6 +114,15 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       return Response.json({ message: parsedTags.message }, { status: 400 });
     }
     payload.tags = parsedTags.value;
+  }
+  if (hasExclude) {
+    if (typeof record.exclude_from_recommendations !== "boolean") {
+      return Response.json(
+        { message: "exclude_from_recommendations must be a boolean." },
+        { status: 400 },
+      );
+    }
+    payload.exclude_from_recommendations = record.exclude_from_recommendations;
   }
   if (timezone) payload.timezone = timezone;
 

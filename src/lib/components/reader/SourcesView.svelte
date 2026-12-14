@@ -469,6 +469,24 @@
     return "preset-tonal-primary";
   }
 
+  function historyFilterForLibraryStatus(
+    status: LibraryStatus | null | undefined,
+  ): DecisionFilter | null {
+    switch (status) {
+      case "read":
+        return "read";
+      case "rejected":
+        return "rejected";
+      case "did-not-finish":
+      case "dnf":
+        return "dnf";
+      case "maybe_later":
+        return "maybe_later";
+      default:
+        return null;
+    }
+  }
+
   const sourceSyncIntervalHours = $derived(
     sourceScheduleOverride ?? profile.source_sync_interval_hours,
   );
@@ -2217,6 +2235,7 @@
                           {@const detailStatus = effectiveLibraryStatus(check.candidate_id, check.library_status)}
                           {@const isShortlisted = detailStatus === "saved" || detailStatus === "imported"}
                           {@const isRead = detailStatus === "read"}
+                          {@const historyFilter = historyFilterForLibraryStatus(detailStatus)}
                           {@const releaseDisplay = formatReleaseDisplay(check.release_date, check.date_kind)}
                           <article
                             transition:slide={{ duration: motionDuration(220) }}
@@ -2311,7 +2330,7 @@
                               </div>
                             {/if}
 
-                            {#if check.candidate_id > 0 || !detailStatus || isShortlisted || isRead || detailStatus === "rejected"}
+                            {#if check.candidate_id > 0 || !detailStatus || isShortlisted || historyFilter !== null}
                               <div class="flex flex-wrap items-center gap-2 border-t border-surface-300-700 pt-3">
                                 {#if check.candidate_id > 0}
                                   <form
@@ -2405,16 +2424,16 @@
                                     <ArrowUpRight size={15} />
                                     View in Shortlist
                                   </a>
-                                {:else if isRead || detailStatus === "rejected"}
+                                {:else if historyFilter}
                                   <a
-                                    href={isRead ? "/?view=decisions&filter=read" : "/?view=decisions&filter=rejected"}
+                                    href={`/?view=decisions&filter=${historyFilter}`}
                                     data-check-action="view-history"
                                     class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
                                     onclick={(event) =>
                                       handleLibraryNavigation(
                                         event,
                                         "decisions",
-                                        isRead ? "read" : "rejected",
+                                        historyFilter,
                                       )}
                                   >
                                     <ArrowUpRight size={15} />

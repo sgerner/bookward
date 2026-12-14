@@ -1626,3 +1626,95 @@ def test_check_book_logs_enrichment_errors_and_surfaces_enrichment_status(
         ok_data = ok_resp.json()
         assert ok_data["enrichment_status"] == "ok"
         assert ok_data["enrichment_warning"] is None
+
+
+def test_shortlisted_and_imported_override_did_not_finish_and_fallback_on_removal(
+    tmp_path, monkeypatch
+):
+    from afterword_engine import scoring
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "afterword.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        con.executemany(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author, isbn) "
+            "VALUES(?, ?, ?, ?, '')",
+            [
+                ("did-not-finish", "storygraph_csv", "Infinite Jest", "David Foster Wallace"),
+                ("did-not-finish", "storygraph_csv", "A Little Life", "Hanya Yanagihara"),
+                ("currently-reading", "goodreads_csv", "Piranesi", "Susanna Clarke"),
+            ],
+        )
+        saved_dnf_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title, author, status, normalized_key) "
+                "VALUES(?, ?, 'saved', 'k-saved-infinite-jest')",
+                ("Infinite Jest", "David Foster Wallace"),
+            ).lastrowid
+            or 0
+        )
+        imported_dnf_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title, author, status, normalized_key) "
+                "VALUES(?, ?, 'imported', 'k-imported-little-life')",
+                ("A Little Life", "Hanya Yanagihara"),
+            ).lastrowid
+            or 0
+        )
+        cr_saved_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title, author, status, normalized_key) "
+                "VALUES(?, ?, 'saved', 'k-saved-piranesi')",
+                ("Piranesi", "Susanna Clarke"),
+            ).lastrowid
+            or 0
+        )
+
+    annotated = scoring.annotate_catalog_matches_with_library_status(
+        [
+            {"title": "Infinite Jest", "author": "David Foster Wallace"},
+            {"title": "A Little Life", "author": "Hanya Yanagihara"},
+            {"title": "Piranesi", "author": "Susanna Clarke"},
+        ]
+    )
+    assert [m["library_status"] for m in annotated] == [
+        "saved",
+        "imported",
+        "currently-reading",
+    ]
+    assert [m["candidate_id"] for m in annotated] == [
+        saved_dnf_cid,
+        imported_dnf_cid,
+        cr_saved_cid,
+    ]
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        check_resp = client.post(
+            "/api/check-book",
+            json={
+                "title": "Infinite Jest",
+                "author": "David Foster Wallace",
+                "description": "A sprawling novel set in a near-future North America.",
+                "genres": ["literary fiction"],
+            },
+        )
+        assert check_resp.status_code == 200, check_resp.text
+        check_data = check_resp.json()
+        assert check_data["library_status"] == "saved"
+        assert check_data["candidate_id"] == saved_dnf_cid
+
+        # Removing from shortlist drops 'saved', falling back to imported 'did-not-finish'.
+        remove_resp = client.post(
+            f"/api/recommendations/{saved_dnf_cid}/feedback",
+            json={"action": "restore"},
+        )
+        assert remove_resp.status_code == 200, remove_resp.text
+        assert remove_resp.json()["status"] in {"recommended", "new"}
+
+    fallback = scoring.annotate_catalog_matches_with_library_status(
+        [{"title": "Infinite Jest", "author": "David Foster Wallace"}]
+    )
+    assert fallback[0]["library_status"] == "did-not-finish"
+    assert fallback[0]["candidate_id"] == saved_dnf_cid
+

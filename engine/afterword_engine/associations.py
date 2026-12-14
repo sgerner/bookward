@@ -146,6 +146,8 @@ def select_seed_reads(
         return []
     eligible = []
     for read in reads:
+        if bool(read.get("exclude_from_recommendations")):
+            continue
         try:
             rating = float(read.get("rating") or 0)
             read_id = int(read.get("id"))

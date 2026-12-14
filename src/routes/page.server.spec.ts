@@ -195,6 +195,7 @@ describe("page actions", () => {
       "is_standalone",
       "isbn10",
       "isbn13",
+      "known_author",
       "metadata_confidence",
       "note",
       "page_count",
@@ -330,6 +331,7 @@ describe("page actions", () => {
         is_standalone: true,
         series_continuation: false,
         series_context: null,
+        known_author: false,
         score: 94,
         metadata_confidence: 0.92,
         synopsis: "Recommended summary",
@@ -365,6 +367,7 @@ describe("page actions", () => {
         is_standalone: true,
         series_continuation: false,
         series_context: null,
+        known_author: false,
         score: 81,
         metadata_confidence: 0.8,
         synopsis: "A description",
@@ -11915,7 +11918,7 @@ describe("page actions", () => {
       }),
     );
 
-    // 1. Exclude-only Discover URL completes in one /api/overview round-trip
+    // 1. Exclude-only Discover URL routes through /api/overview?view=sources + /api/recommendations in parallel
     const excludeOnly = (await load({
       url: new URL("http://afterword.test/?exclude_genre=Romance"),
       locals: { user: null },
@@ -11925,39 +11928,46 @@ describe("page actions", () => {
       recommendations_has_more: boolean;
       recommendation_genres: string[];
       hydrated: { discover: boolean };
-      discover_exclude_slice: {
+      discover_filtered_slice: {
         exclude_genres: string[];
+        length: string;
+        published_after: number | null;
+        published_before: number | null;
+        series_mode: string;
         items: Array<{ id: number; title: string; recommendation_run_id: string }>;
         has_more: boolean;
         recommendation_run_id: string;
       } | null;
+      discover_exclude_slice: unknown;
       discover_source_slice: unknown;
       discover_similar_slice: unknown;
     };
 
-    expect(requestedPaths).toEqual([
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=discover&exclude_genre=Romance",
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/recommendations?status=recommended&limit=24&offset=0&exclude_genre=Romance",
     ]);
     expect(excludeOnly.books).toEqual([]);
     expect(excludeOnly.recommendation_run_id).toBe("");
     expect(excludeOnly.recommendations_has_more).toBe(false);
-    expect(excludeOnly.recommendation_genres).toEqual([
-      "Fantasy",
-      "Romance",
-      "Science Fiction",
-    ]);
+    expect(excludeOnly.recommendation_genres).toEqual([]);
     expect(excludeOnly.hydrated.discover).toBe(true);
     expect(excludeOnly.discover_source_slice).toBeNull();
     expect(excludeOnly.discover_similar_slice).toBeNull();
-    expect(excludeOnly.discover_exclude_slice).toMatchObject({
+    expect(excludeOnly.discover_exclude_slice).toBeNull();
+    expect(excludeOnly.discover_filtered_slice).toMatchObject({
       exclude_genres: ["Romance"],
+      length: "",
+      published_after: null,
+      published_before: null,
+      series_mode: "all",
       has_more: true,
-      recommendation_run_id: "run-exclude-1",
+      recommendation_run_id: "run-combined-1",
     });
-    expect(excludeOnly.discover_exclude_slice?.items[0]).toMatchObject({
+    expect(excludeOnly.discover_filtered_slice?.items[0]).toMatchObject({
       id: 701,
       title: "Orbital Echo",
-      recommendation_run_id: "run-exclude-1",
+      recommendation_run_id: "run-combined-1",
     });
 
     // 2. Combined source + exclude_genre forwards exclude_genre to /api/recommendations
@@ -11974,6 +11984,7 @@ describe("page actions", () => {
         items: Array<{ id: number }>;
       } | null;
       discover_exclude_slice: unknown;
+      discover_filtered_slice: unknown;
     };
 
     expect(requestedPaths.sort()).toEqual([
@@ -11981,6 +11992,7 @@ describe("page actions", () => {
       "/api/recommendations?status=recommended&source_id=14&limit=24&offset=0&exclude_genre=Romance&exclude_genre=Fantasy",
     ]);
     expect(sourcePlusExclude.discover_exclude_slice).toBeNull();
+    expect(sourcePlusExclude.discover_filtered_slice).toBeNull();
     expect(sourcePlusExclude.discover_source_slice).toMatchObject({
       source_id: 14,
       exclude_genres: ["Romance", "Fantasy"],
@@ -12002,6 +12014,7 @@ describe("page actions", () => {
         items: Array<{ id: number }>;
       } | null;
       discover_exclude_slice: unknown;
+      discover_filtered_slice: unknown;
     };
 
     expect(requestedPaths.sort()).toEqual([
@@ -12009,11 +12022,383 @@ describe("page actions", () => {
       "/api/recommendations?status=recommended&limit=24&offset=0&source_id=14&similar_to_read=10&exclude_genre=Romance",
     ]);
     expect(similarPlusExclude.discover_exclude_slice).toBeNull();
+    expect(similarPlusExclude.discover_filtered_slice).toBeNull();
     expect(similarPlusExclude.discover_similar_slice).toMatchObject({
       similar_to_read: 10,
       source_id: 14,
       exclude_genres: ["Romance"],
     });
     expect(similarPlusExclude.discover_similar_slice?.items).toHaveLength(1);
+  });
+
+  it("routes length, publication year, series, and combined Discover URL filters through /api/overview?view=sources and /api/recommendations in parallel", async () => {
+    const requestedPaths: string[] = [];
+    const baseSources = [
+      {
+        id: 14,
+        name: "Tor.com Sci-Fi",
+        url: "https://example.org/tor.xml",
+        kind: "web",
+        lifecycle: "permanent",
+        enabled: 1,
+        is_default: 0,
+        filters: { include_genres: [], exclude_genres: [] },
+      },
+      {
+        id: 19,
+        name: "Paused Speculative Feed",
+        url: "https://example.org/paused.xml",
+        kind: "web",
+        lifecycle: "permanent",
+        enabled: 0,
+        is_default: 0,
+        filters: { include_genres: [], exclude_genres: [] },
+      },
+    ];
+    const baseSettings = {
+      embedding_backend: "local",
+      embedding_model: "hashing-768",
+      embedding_url: "",
+      embedding_api_key_set: false,
+      librarr_url: "",
+      librarr_api_key_set: false,
+      librarr_media_type: "audiobook",
+      digest: {},
+    };
+    const filteredBook = {
+      id: 711,
+      title: "Short Standalone Signal",
+      author: "A. Author",
+      cover_url: "",
+      source_url: "https://example.org/signal",
+      source_id: 14,
+      source_name: "Tor.com Sci-Fi",
+      source_enabled: true,
+      quality_status: "accepted",
+      release_date: "2023-06-15",
+      genres: ["Science Fiction"],
+      score: 92,
+      metadata_confidence: 0.9,
+      description: "Compact sci-fi novel.",
+      explanation: ["Matches your sci-fi reads"],
+      status: "recommended",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const parsed = new URL(typeof input === "string" ? input : input.toString());
+        const pathWithQuery = `${parsed.pathname}${parsed.search}`;
+        requestedPaths.push(pathWithQuery);
+        if (parsed.pathname === "/api/overview") {
+          const isDiscover = parsed.searchParams.get("view") === "discover";
+          return new Response(
+            JSON.stringify({
+              hydrated: {
+                discover: isDiscover,
+                saved: false,
+                decisions: false,
+                history: false,
+              },
+              recommendation_run_id: isDiscover ? "run-unfiltered-1" : "",
+              recommendations: isDiscover ? [filteredBook] : [],
+              recommendations_has_more: false,
+              recommendation_genres: isDiscover ? ["Science Fiction"] : [],
+              decisions: [],
+              history: [],
+              sources: baseSources,
+              settings: baseSettings,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (parsed.pathname === "/api/recommendations") {
+          const headers: Record<string, string> = {
+            "content-type": "application/json",
+            "x-bookward-has-more": "true",
+            "x-bookward-recommendation-run": "run-filtered-1",
+          };
+          if (parsed.searchParams.has("similar_to_candidate")) {
+            headers["x-bookward-similar-anchor"] = JSON.stringify({
+              entity_type: "candidate",
+              entity_id: 42,
+              title: "Solaris",
+              author: "Stanislaw Lem",
+              cache_status: "cached",
+            });
+          }
+          return new Response(JSON.stringify([filteredBook]), {
+            status: 200,
+            headers,
+          });
+        }
+        throw new Error(`Unexpected fetch path: ${pathWithQuery}`);
+      }),
+    );
+
+    // 1. Single length filter
+    const lengthOnly = (await load({
+      url: new URL("http://afterword.test/?length=short"),
+      locals: { user: null },
+    } as never)) as {
+      books: unknown[];
+      recommendation_run_id: string;
+      hydrated: { discover: boolean };
+      discover_filtered_slice: Record<string, unknown> | null;
+      discover_source_slice: unknown;
+      discover_similar_slice: unknown;
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/recommendations?status=recommended&limit=24&offset=0&length=short",
+    ]);
+    expect(lengthOnly.books).toEqual([]);
+    expect(lengthOnly.recommendation_run_id).toBe("");
+    expect(lengthOnly.hydrated.discover).toBe(true);
+    expect(lengthOnly.discover_source_slice).toBeNull();
+    expect(lengthOnly.discover_similar_slice).toBeNull();
+    expect(lengthOnly.discover_filtered_slice).toMatchObject({
+      exclude_genres: [],
+      length: "short",
+      published_after: null,
+      published_before: null,
+      series_mode: "all",
+      has_more: true,
+      recommendation_run_id: "run-filtered-1",
+    });
+
+    // 2. Publication year range + series filter
+    requestedPaths.length = 0;
+    const yearAndSeries = (await load({
+      url: new URL(
+        "http://afterword.test/?published_after=2020&published_before=2025&series=standalone",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      discover_filtered_slice: Record<string, unknown> | null;
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/recommendations?status=recommended&limit=24&offset=0&published_after=2020&published_before=2025&series_mode=standalone",
+    ]);
+    expect(yearAndSeries.discover_filtered_slice).toMatchObject({
+      exclude_genres: [],
+      length: "",
+      published_after: 2020,
+      published_before: 2025,
+      series_mode: "standalone",
+    });
+
+    // 3. Combined source + exclude_genre + length + year + series
+    requestedPaths.length = 0;
+    const sourceCombined = (await load({
+      url: new URL(
+        "http://afterword.test/?source=14&exclude_genre=Romance&length=medium&published_after=2021&published_before=2024&series=started_series",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      discover_source_slice: Record<string, unknown> | null;
+      discover_filtered_slice: unknown;
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/recommendations?status=recommended&source_id=14&limit=24&offset=0&exclude_genre=Romance&length=medium&published_after=2021&published_before=2024&series_mode=started_series",
+    ]);
+    expect(sourceCombined.discover_filtered_slice).toBeNull();
+    expect(sourceCombined.discover_source_slice).toMatchObject({
+      source_id: 14,
+      exclude_genres: ["Romance"],
+      length: "medium",
+      published_after: 2021,
+      published_before: 2024,
+      series_mode: "started_series",
+    });
+
+    // 4. Combined similar_to_candidate + source + exclude_genre + length + year + series
+    requestedPaths.length = 0;
+    const similarCombined = (await load({
+      url: new URL(
+        "http://afterword.test/?source=14&similar_to_candidate=42&exclude_genre=Romance&length=long&published_before=2023&series=standalone",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      discover_similar_slice: Record<string, unknown> | null;
+      discover_source_slice: unknown;
+      discover_filtered_slice: unknown;
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/recommendations?status=recommended&limit=24&offset=0&source_id=14&similar_to_candidate=42&exclude_genre=Romance&length=long&published_before=2023&series_mode=standalone",
+    ]);
+    expect(similarCombined.discover_source_slice).toBeNull();
+    expect(similarCombined.discover_filtered_slice).toBeNull();
+    expect(similarCombined.discover_similar_slice).toMatchObject({
+      similar_to_read: null,
+      similar_to_candidate: 42,
+      source_id: 14,
+      exclude_genres: ["Romance"],
+      length: "long",
+      published_after: null,
+      published_before: 2023,
+      series_mode: "standalone",
+    });
+
+    // 5. Paused source + length still returns discover_source_notice and drops slices
+    requestedPaths.length = 0;
+    const pausedSourceWithLength = (await load({
+      url: new URL("http://afterword.test/?source=19&length=short"),
+      locals: { user: null },
+    } as never)) as {
+      discover_source_notice: unknown;
+      discover_source_slice: unknown;
+      discover_filtered_slice: unknown;
+    };
+    expect(pausedSourceWithLength.discover_source_notice).toEqual({
+      reason: "paused",
+      source_id: 19,
+      label: "Paused Speculative Feed",
+    });
+    expect(pausedSourceWithLength.discover_source_slice).toBeNull();
+    expect(pausedSourceWithLength.discover_filtered_slice).toBeNull();
+
+    // 6. Invalid filter values fall back to unfiltered Discover load
+    requestedPaths.length = 0;
+    const invalidFilters = (await load({
+      url: new URL(
+        "http://afterword.test/?length=epic&series=trilogy&published_after=2025&published_before=2020",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      recommendation_run_id: string;
+      discover_filtered_slice: unknown;
+    };
+    expect(requestedPaths).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=discover",
+    ]);
+    expect(invalidFilters.recommendation_run_id).toBe("run-unfiltered-1");
+    expect(invalidFilters.discover_filtered_slice).toBeNull();
+  });
+  it("saves and deletes filter presets via /api/settings/filter-presets and returns profile deltas", async () => {
+    const engineCalls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const store: Array<{
+      id: string;
+      name: string;
+      view: "discover" | "saved";
+      filters: Record<string, unknown>;
+    }> = [];
+
+    const fetchMock = vi.fn().mockImplementation(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/api/settings/filter-presets") && init?.method === "POST") {
+          const body = JSON.parse(String(init.body ?? "{}")) as {
+            operation: "add" | "delete";
+            id?: string;
+            name?: string;
+            view?: "discover" | "saved";
+            filters?: Record<string, unknown>;
+          };
+          engineCalls.push({ method: "POST", body });
+          if (body.operation === "add") {
+            const added = {
+              id: "quick-sci-fi",
+              name: body.name ?? "",
+              view: body.view ?? "saved",
+              filters: body.filters ?? {},
+            };
+            store.push(added);
+            return new Response(
+              JSON.stringify({
+                changed: true,
+                preset: added,
+                saved_filter_presets: [...store],
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          const idx = store.findIndex((item) => item.id === body.id);
+          const [removed] = idx >= 0 ? store.splice(idx, 1) : [null];
+          return new Response(
+            JSON.stringify({
+              changed: Boolean(removed),
+              preset: removed,
+              saved_filter_presets: [...store],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const emptyForm = new FormData();
+    emptyForm.set("name", "   ");
+    emptyForm.set("view", "saved");
+    emptyForm.set("filters", JSON.stringify({ genre: "Sci-Fi" }));
+    const emptyRes = (await actions.saveFilterPreset!({
+      request: new Request("http://localhost/?/saveFilterPreset", {
+        method: "POST",
+        body: emptyForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(emptyRes.status).toBe(400);
+    expect(emptyRes.data.message.toLowerCase()).toContain("name");
+
+    const addForm = new FormData();
+    addForm.set("name", "Quick sci-fi");
+    addForm.set("view", "saved");
+    addForm.set(
+      "filters",
+      JSON.stringify({
+        q: "chambers",
+        genre: "Sci-Fi",
+        exclude_genres: ["Horror"],
+        published_after: 2018,
+        published_before: null,
+        length: "short",
+        series_mode: "standalone",
+        source_id: null,
+        sort: "oldest_saved",
+      }),
+    );
+    const addRes = (await actions.saveFilterPreset!({
+      request: new Request("http://localhost/?/saveFilterPreset", {
+        method: "POST",
+        body: addForm,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: {
+        profile?: {
+          saved_filter_presets?: Array<{ id: string; name: string; view: string }>;
+        };
+      };
+    };
+    expect(addRes.message).toBe('Saved view "Quick sci-fi".');
+    expect(addRes.delta?.profile?.saved_filter_presets).toHaveLength(1);
+    expect(addRes.delta?.profile?.saved_filter_presets?.[0]?.id).toBe(
+      "quick-sci-fi",
+    );
+
+    const deleteForm = new FormData();
+    deleteForm.set("id", "quick-sci-fi");
+    const deleteRes = (await actions.deleteFilterPreset!({
+      request: new Request("http://localhost/?/deleteFilterPreset", {
+        method: "POST",
+        body: deleteForm,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: { profile?: { saved_filter_presets?: unknown[] } };
+    };
+    expect(deleteRes.message).toBe('Removed saved view "Quick sci-fi".');
+    expect(deleteRes.delta?.profile?.saved_filter_presets).toEqual([]);
+    expect(engineCalls).toHaveLength(2);
   });
 });

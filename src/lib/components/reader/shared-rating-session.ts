@@ -211,6 +211,44 @@ export function markCachedReadingHistoryTags(
   notifyCachedReadingHistoryItems(cacheKey);
 }
 
+export type ExclusionOverridePatch = {
+  exclude_from_recommendations: boolean;
+  source?: string;
+};
+
+export function markCachedReadingHistoryExclusion(
+  cacheKey: object,
+  id: number,
+  patch: ExclusionOverridePatch,
+) {
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry || entry.items.length === 0) return;
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    if (item.id !== id) continue;
+    const currentExcluded = Boolean(item.exclude_from_recommendations);
+    const nextSource = patch.source !== undefined ? patch.source : item.source;
+    if (
+      currentExcluded === patch.exclude_from_recommendations &&
+      item.source === nextSource
+    ) {
+      continue;
+    }
+    if (!nextItems) {
+      nextItems = entry.items.slice();
+    }
+    nextItems[i] = {
+      ...item,
+      exclude_from_recommendations: patch.exclude_from_recommendations,
+      ...(patch.source !== undefined ? { source: patch.source } : {}),
+    };
+  }
+  if (!nextItems) return;
+  entry.items = nextItems;
+  notifyCachedReadingHistoryItems(cacheKey);
+}
+
 export function markCachedReadingHistoryScoreRefreshNeeded(cacheKey: object) {
   const entry = readingHistoryCache.get(cacheKey);
   if (!entry || entry.state !== "ready" || entry.isPanelMounted) return;

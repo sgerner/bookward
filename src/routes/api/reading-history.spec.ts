@@ -241,6 +241,57 @@ describe("reading-history endpoints", () => {
     expect(engineMock).toHaveBeenCalledTimes(1);
   });
 
+  it("updates exclude_from_recommendations via PUT on /api/reading-history/[id] and rejects non-booleans", async () => {
+    engineMock.mockResolvedValueOnce({
+      id: 12,
+      title: "Piranesi",
+      author: "Susanna Clarke",
+      rating: 5,
+      read_at: "2025-01-10",
+      source: "goodreads_csv",
+      created_at: "2025-01-11T00:00:00Z",
+      review: "Favorite",
+      exclude_from_recommendations: true,
+      job_id: "job-score-excl-1",
+    });
+
+    const response = await PUT({
+      params: { id: "12" },
+      request: new Request("http://bookward.test/api/reading-history/12", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ exclude_from_recommendations: true }),
+      }),
+    } as never);
+
+    expect(response.status).toBe(200);
+    expect(engineMock).toHaveBeenCalledWith("/api/reading-history/12", {
+      method: "PUT",
+      body: JSON.stringify({ exclude_from_recommendations: true }),
+    });
+    expect(await response.json()).toEqual({
+      item: expect.objectContaining({
+        id: 12,
+        rating: 5,
+        exclude_from_recommendations: true,
+      }),
+      job_id: "job-score-excl-1",
+    });
+
+    for (const invalidValue of ["true", 1, 0, null, {}]) {
+      const bad = await PUT({
+        params: { id: "12" },
+        request: new Request("http://bookward.test/api/reading-history/12", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ exclude_from_recommendations: invalidValue }),
+        }),
+      } as never);
+      expect(bad.status).toBe(400);
+    }
+    expect(engineMock).toHaveBeenCalledTimes(1);
+  });
+
   it("accepts quarter-star 0.25-increment ratings via PUT on /api/reading-history/[id]", async () => {
     engineMock.mockResolvedValueOnce({
       id: 12,

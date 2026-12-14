@@ -550,7 +550,8 @@ def _filter_rated_reads(read_history) -> list[dict]:
     return [
         dict(row)
         for row in read_history
-        if isinstance(row.get("rating"), (int, float))
+        if not bool(row.get("exclude_from_recommendations"))
+        and isinstance(row.get("rating"), (int, float))
         and not isinstance(row.get("rating"), bool)
         and 0 < row["rating"] <= 5
     ]
@@ -1787,14 +1788,15 @@ def _resolve_library_status_from_context(
         if isinstance(srow, dict):
             shelf_by_name.setdefault(str(srow.get("shelf") or ""), srow)
 
-    for status_name in ("currently-reading", "did-not-finish"):
-        if status_name in shelf_by_name:
-            return status_name, None, shelf_by_name[status_name], matched_candidate_id
-    if "dnf" in cand_by_status:
-        return "did-not-finish", None, cand_by_status["dnf"], int(cand_by_status["dnf"]["id"])
+    if "currently-reading" in shelf_by_name:
+        return "currently-reading", None, shelf_by_name["currently-reading"], matched_candidate_id
     for status_name in ("imported", "saved"):
         if status_name in cand_by_status:
             return status_name, None, cand_by_status[status_name], int(cand_by_status[status_name]["id"])
+    if "did-not-finish" in shelf_by_name:
+        return "did-not-finish", None, shelf_by_name["did-not-finish"], matched_candidate_id
+    if "dnf" in cand_by_status:
+        return "did-not-finish", None, cand_by_status["dnf"], int(cand_by_status["dnf"]["id"])
     if "to-read" in shelf_by_name:
         return "to-read", None, shelf_by_name["to-read"], matched_candidate_id
     for status_name in ("maybe_later", "rejected"):

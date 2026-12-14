@@ -9,6 +9,8 @@ import {
   type BookLengthBucket,
   type BookStatusDelta,
   type PagedRecommendationsOutcome,
+  type AuthorFamiliarity,
+  type ReleaseStatus,
   type SeriesMode,
   type SimilarAnchor,
   type SliceRecommendationRunIds,
@@ -577,10 +579,12 @@ export type DiscoverSessionContext = {
   excludeGenres?: readonly string[];
   sourceId?: number | null;
   seriesMode?: SeriesMode;
+  authorFamiliarity?: AuthorFamiliarity;
   similarToRead?: number | null;
   similarToCandidate?: number | null;
   publishedAfter?: number | null;
   publishedBefore?: number | null;
+  releaseStatus?: ReleaseStatus;
   digestRequested: boolean;
   digestVisible?: boolean;
   ssrRunId: string;
@@ -686,6 +690,8 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedPublishedBefore?: number | null,
     selectedLength?: BookLengthBucket,
     selectedSeriesMode?: SeriesMode,
+    selectedAuthorFamiliarity?: AuthorFamiliarity,
+    selectedReleaseStatus?: ReleaseStatus,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1292,6 +1298,8 @@ export function createDiscoverSessionController<
     selectedPublishedBefore: number | null = null,
     selectedLength: BookLengthBucket = "",
     selectedSeriesMode: SeriesMode = "all",
+    selectedAuthorFamiliarity: AuthorFamiliarity = "all",
+    selectedReleaseStatus: ReleaseStatus = "all",
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1348,6 +1356,9 @@ export function createDiscoverSessionController<
           ...(selectedSeriesMode && selectedSeriesMode !== "all"
             ? { seriesMode: selectedSeriesMode }
             : {}),
+          ...(selectedAuthorFamiliarity && selectedAuthorFamiliarity !== "all"
+            ? { authorFamiliarity: selectedAuthorFamiliarity }
+            : {}),
           ...(normalizedSimilarToRead !== null
             ? { similarToRead: normalizedSimilarToRead }
             : {}),
@@ -1359,6 +1370,9 @@ export function createDiscoverSessionController<
             : {}),
           ...(selectedPublishedBefore !== null
             ? { publishedBefore: selectedPublishedBefore }
+            : {}),
+          ...(selectedReleaseStatus && selectedReleaseStatus !== "all"
+            ? { releaseStatus: selectedReleaseStatus }
             : {}),
         },
         headers: ctx.headers,
@@ -1517,6 +1531,8 @@ export function createDiscoverSessionController<
       ctx.publishedBefore ?? null,
       ctx.length ?? "",
       ctx.seriesMode ?? "all",
+      ctx.authorFamiliarity ?? "all",
+      ctx.releaseStatus ?? "all",
     );
   }
 
@@ -1618,6 +1634,9 @@ export function createDiscoverSessionController<
               ...(ctx.seriesMode && ctx.seriesMode !== "all"
                 ? { seriesMode: ctx.seriesMode }
                 : {}),
+              ...(ctx.authorFamiliarity && ctx.authorFamiliarity !== "all"
+                ? { authorFamiliarity: ctx.authorFamiliarity }
+                : {}),
               ...(normalizedSimilarToRead !== null
                 ? { similarToRead: normalizedSimilarToRead }
                 : {}),
@@ -1629,6 +1648,9 @@ export function createDiscoverSessionController<
                 : {}),
               ...(ctx.publishedBefore !== undefined && ctx.publishedBefore !== null
                 ? { publishedBefore: ctx.publishedBefore }
+                : {}),
+              ...(ctx.releaseStatus && ctx.releaseStatus !== "all"
+                ? { releaseStatus: ctx.releaseStatus }
                 : {}),
             }
           : {}),

@@ -18,6 +18,7 @@ export type Recommendation = {
   is_standalone?: boolean;
   series_continuation?: boolean;
   series_context?: string | null;
+  known_author?: boolean;
   score: number;
   metadata_confidence?: number | null;
   explanation: string[];
@@ -56,6 +57,7 @@ export type PageBook = {
   is_standalone: boolean;
   series_continuation: boolean;
   series_context: string | null;
+  known_author: boolean;
   score: number;
   metadata_confidence: number | null;
   synopsis: string;
@@ -465,6 +467,7 @@ export function toPageBook(book: Recommendation): PageBook {
     is_standalone,
     series_continuation: book.series_continuation === true,
     series_context,
+    known_author: book.known_author === true,
     score: book.score,
     metadata_confidence: book.metadata_confidence ?? null,
     synopsis: book.description,

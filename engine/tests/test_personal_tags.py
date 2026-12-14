@@ -15,10 +15,10 @@ from afterword_engine.main import MAX_PERSONAL_TAG_LENGTH, MAX_PERSONAL_TAGS, ap
 from tests.auth_helpers import authenticated_headers
 
 
-def test_migration_52_adds_tags_column_to_candidates_and_reads(
+def test_migration_53_adds_tags_column_to_candidates_and_reads(
     tmp_path: Path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade52.db"))
+    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade53.db"))
     monkeypatch.setattr(settings, "backup_dir", "")
     full_migrations = list(MIGRATIONS)
     monkeypatch.setattr(

@@ -10,17 +10,21 @@ import {
   buildActiveWorkspaceReloadUrl,
   buildRecommendationsSearchParams,
   buildViewUrl,
+  classifyBookReleaseStatus,
   clearReadingHistoryScores,
   collectShortlistBookIds,
   computeShortlistTotalCount,
   createReadingHistoryScoreController,
   createUrlNavigationController,
   fetchRecommendationsPage,
+  isBookUpcomingRelease,
   isOneTimeSourceCompleted,
   isSameNavigationUrl,
   isScoreReadingHistorySort,
+  matchesBookReleaseStatus,
   normalizeHydratedSlices,
   parseReadingHistoryScoreIds,
+  readReleaseStatus,
   readUrlViewState,
   reconcilePagedBooks,
   resolveNeededHydrationTarget,
@@ -4653,6 +4657,140 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(state.savedSeriesMode).toBe("standalone");
   });
 
+  it("round-trips author_familiarity query param for Discover and Shortlist and omits default all", () => {
+    const readAuthorsDiscover = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      authorFamiliarity: "read_authors",
+    });
+    expect(readAuthorsDiscover.pathname + readAuthorsDiscover.search).toBe(
+      "/?author_familiarity=read_authors",
+    );
+    expect(readUrlViewState(readAuthorsDiscover)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      authorFamiliarity: "read_authors",
+    });
+
+    const newAuthorsShortlist = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      authorFamiliarity: "new_authors",
+    });
+    expect(newAuthorsShortlist.pathname + newAuthorsShortlist.search).toBe(
+      "/?view=saved&author_familiarity=new_authors",
+    );
+    expect(readUrlViewState(newAuthorsShortlist)).toEqual({
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      authorFamiliarity: "new_authors",
+    });
+
+    const resetAll = buildViewUrl(readAuthorsDiscover, {
+      view: "discover",
+      authorFamiliarity: "all",
+    });
+    expect(resetAll.pathname + resetAll.search).toBe("/");
+    expect(readUrlViewState(resetAll).authorFamiliarity).toBeUndefined();
+
+    // Digest mode, invalid values, and non-Discover/Shortlist views drop author_familiarity.
+    expect(
+      readUrlViewState(
+        new URL(
+          "http://bookward.test/?view=discover&digest=1&author_familiarity=read_authors",
+        ),
+      ).authorFamiliarity,
+    ).toBeUndefined();
+    expect(
+      readUrlViewState(
+        new URL("http://bookward.test/?author_familiarity=favorites"),
+      ).authorFamiliarity,
+    ).toBeUndefined();
+    const decisionsUrl = buildViewUrl(newAuthorsShortlist, {
+      view: "decisions",
+      decisionFilter: "rejected",
+      authorFamiliarity: "new_authors",
+    });
+    expect(decisionsUrl.pathname + decisionsUrl.search).toBe(
+      "/?view=decisions&filter=rejected",
+    );
+  });
+
+  it("serializes author_familiarity in buildRecommendationsSearchParams only when non-default", () => {
+    const readParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      authorFamiliarity: "read_authors",
+    });
+    expect(readParams.get("author_familiarity")).toBe("read_authors");
+
+    const newParams = buildRecommendationsSearchParams({
+      status: "saved",
+      limit: 24,
+      offset: 0,
+      authorFamiliarity: "new_authors",
+    });
+    expect(newParams.get("author_familiarity")).toBe("new_authors");
+
+    const defaultParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      authorFamiliarity: "all",
+    });
+    expect(defaultParams.has("author_familiarity")).toBe(false);
+  });
+
+  it("preserves per-view authorFamiliarity across Discover and Shortlist navigation and clears Discover authorFamiliarity on goHome", () => {
+    let currentUrl = new URL(
+      "http://bookward.test/?author_familiarity=read_authors",
+    );
+    let state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      discoverAuthorFamiliarity: "read_authors",
+      savedAuthorFamiliarity: "new_authors",
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL(currentUrl.href),
+      pushUrl: (nextUrl) => {
+        currentUrl = new URL(nextUrl.href);
+      },
+    });
+
+    controller.go("saved");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?view=saved&author_familiarity=new_authors",
+    );
+
+    controller.go("discover");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?author_familiarity=read_authors",
+    );
+
+    controller.goHome();
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverAuthorFamiliarity).toBe("all");
+    expect(state.savedAuthorFamiliarity).toBe("new_authors");
+  });
+
   it("round-trips length query param for Discover and Shortlist and drops invalid or out-of-scope values", () => {
     const shortDiscover = buildViewUrl(new URL("http://bookward.test/"), {
       view: "discover",
@@ -4758,5 +4896,241 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(state.discoverLength).toBe("");
     expect(state.savedLength).toBe("long");
   });
-});
 
+  it("classifies release status accurately across day, demo, month, year, and invalid dates", () => {
+    const ref = new Date(2026, 5, 15); // 2026-06-15
+
+    expect(classifyBookReleaseStatus("2026-06-14", "day", ref)).toBe("published");
+    expect(classifyBookReleaseStatus("2026-06-15", "day", ref)).toBe("published");
+    expect(classifyBookReleaseStatus("2026-06-16", "day", ref)).toBe("upcoming");
+    expect(classifyBookReleaseStatus("2026-07-01", "demo", ref)).toBe("upcoming");
+    expect(classifyBookReleaseStatus("2026-06-15", "demo", ref)).toBe("published");
+
+    expect(classifyBookReleaseStatus("2026-05-01", "month", ref)).toBe("published");
+    expect(classifyBookReleaseStatus("2026-06-01", "month", ref)).toBe("published");
+    expect(classifyBookReleaseStatus("2026-07-01", "month", ref)).toBe("upcoming");
+    expect(classifyBookReleaseStatus("2026-07", "month", ref)).toBe("upcoming");
+
+    expect(classifyBookReleaseStatus("2026-01-01", "year", ref)).toBe("published");
+    expect(classifyBookReleaseStatus("2027-01-01", "year", ref)).toBe("upcoming");
+    expect(classifyBookReleaseStatus("2026", "year", ref)).toBe("published");
+    expect(classifyBookReleaseStatus("2027", "year", ref)).toBe("upcoming");
+
+    expect(classifyBookReleaseStatus(null, "day", ref)).toBeNull();
+    expect(classifyBookReleaseStatus("", "", ref)).toBeNull();
+    expect(classifyBookReleaseStatus("TBA", "day", ref)).toBeNull();
+    expect(classifyBookReleaseStatus("2026-02-30", "day", ref)).toBeNull();
+
+    expect(isBookUpcomingRelease("2026-06-16", "day", ref)).toBe(true);
+    expect(isBookUpcomingRelease("2026-06-15", "day", ref)).toBe(false);
+    expect(isBookUpcomingRelease(null, "day", ref)).toBe(false);
+
+    expect(matchesBookReleaseStatus(null, "", "all", ref)).toBe(true);
+    expect(matchesBookReleaseStatus(null, "", "published", ref)).toBe(false);
+    expect(matchesBookReleaseStatus(null, "", "upcoming", ref)).toBe(false);
+    expect(matchesBookReleaseStatus("2026-09-01", "day", "upcoming", ref)).toBe(true);
+    expect(matchesBookReleaseStatus("2026-09-01", "day", "published", ref)).toBe(false);
+    expect(readReleaseStatus("UPCOMING")).toBe("upcoming");
+    expect(readReleaseStatus("invalid")).toBe("all");
+  });
+
+  it("round-trips release_status in URLs and buildRecommendationsSearchParams and preserves per-view state", () => {
+    const upcomingDiscover = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      releaseStatus: "upcoming",
+    });
+    expect(upcomingDiscover.pathname + upcomingDiscover.search).toBe(
+      "/?release_status=upcoming",
+    );
+    expect(readUrlViewState(upcomingDiscover)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      releaseStatus: "upcoming",
+    });
+
+    const publishedShortlist = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      releaseStatus: "published",
+    });
+    expect(publishedShortlist.pathname + publishedShortlist.search).toBe(
+      "/?view=saved&release_status=published",
+    );
+    expect(readUrlViewState(publishedShortlist).releaseStatus).toBe("published");
+
+    const resetAll = buildViewUrl(upcomingDiscover, {
+      view: "discover",
+      releaseStatus: "all",
+    });
+    expect(resetAll.pathname + resetAll.search).toBe("/");
+    expect(readUrlViewState(resetAll).releaseStatus).toBeUndefined();
+
+    expect(
+      readUrlViewState(
+        new URL("http://bookward.test/?view=discover&digest=1&release_status=upcoming"),
+      ).releaseStatus,
+    ).toBeUndefined();
+
+    const upcomingParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      releaseStatus: "upcoming",
+      publishedAfter: 2026,
+      publishedBefore: 2026,
+    });
+    expect(upcomingParams.get("release_status")).toBe("upcoming");
+    expect(upcomingParams.get("published_after")).toBe("2026");
+    expect(upcomingParams.get("published_before")).toBe("2026");
+
+    const defaultParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      releaseStatus: "all",
+    });
+    expect(defaultParams.has("release_status")).toBe(false);
+
+    let currentUrl = new URL("http://bookward.test/?release_status=upcoming");
+    let state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      discoverReleaseStatus: "upcoming",
+      savedReleaseStatus: "published",
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL(currentUrl.href),
+      pushUrl: (nextUrl) => {
+        currentUrl = new URL(nextUrl.href);
+      },
+    });
+
+    controller.go("saved");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?view=saved&release_status=published",
+    );
+
+    controller.go("discover");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?release_status=upcoming",
+    );
+
+    controller.syncFromUrl(new URL("http://bookward.test/?release_status=published"));
+    expect(state.discoverReleaseStatus).toBe("published");
+    expect(state.savedReleaseStatus).toBe("published");
+
+    controller.goHome();
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverReleaseStatus).toBe("all");
+    expect(state.savedReleaseStatus).toBe("published");
+  });
+  it("synchronizes search text (q), included genre, and Shortlist sort in readUrlViewState, buildViewUrl, and createUrlNavigationController", () => {
+    const discoverUrl = new URL(
+      "http://bookward.test/?q=space+opera&genre=Sci-Fi&exclude_genre=Horror&published_after=2018&published_before=2025&source=5&length=short&series=standalone&sort=oldest_saved",
+    );
+    const discoverState = readUrlViewState(discoverUrl);
+    expect(discoverState.searchQuery).toBe("space opera");
+    expect(discoverState.genre).toBe("Sci-Fi");
+    expect(discoverState.shortlistSort).toBeUndefined();
+    expect(discoverState.discoverSourceId).toBe(5);
+    expect(discoverState.excludeGenres).toEqual(["Horror"]);
+    expect(discoverState.publishedAfter).toBe(2018);
+    expect(discoverState.publishedBefore).toBe(2025);
+    expect(discoverState.length).toBe("short");
+    expect(discoverState.seriesMode).toBe("standalone");
+
+    const savedUrl = new URL(
+      "http://bookward.test/?view=saved&q=becky&genre=Sci-Fi&sort=oldest_saved&length=short&series=standalone",
+    );
+    const savedState = readUrlViewState(savedUrl);
+    expect(savedState.view).toBe("saved");
+    expect(savedState.searchQuery).toBe("becky");
+    expect(savedState.genre).toBe("Sci-Fi");
+    expect(savedState.shortlistSort).toBe("oldest_saved");
+
+    const builtSaved = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      searchQuery: "  chambers ",
+      genre: "Sci-Fi",
+      shortlistSort: "oldest_saved",
+      length: "short",
+      seriesMode: "standalone",
+    });
+    expect(builtSaved.searchParams.get("view")).toBe("saved");
+    expect(builtSaved.searchParams.get("q")).toBe("chambers");
+    expect(builtSaved.searchParams.get("genre")).toBe("Sci-Fi");
+    expect(builtSaved.searchParams.get("sort")).toBe("oldest_saved");
+
+    const builtDefaultSort = buildViewUrl(builtSaved, {
+      view: "saved",
+      searchQuery: "",
+      genre: "",
+      shortlistSort: "score",
+    });
+    expect(builtDefaultSort.searchParams.has("q")).toBe(false);
+    expect(builtDefaultSort.searchParams.has("genre")).toBe(false);
+    expect(builtDefaultSort.searchParams.has("sort")).toBe(false);
+
+    let currentUrl = new URL("http://bookward.test/?q=mars&genre=Sci-Fi");
+    let state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      discoverSearch: "mars",
+      savedSearch: "chambers",
+      discoverGenre: "Sci-Fi",
+      savedGenre: "Fantasy",
+      shortlistSort: "oldest_saved",
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL(currentUrl.href),
+      pushUrl: (nextUrl) => {
+        currentUrl = new URL(nextUrl.href);
+      },
+    });
+
+    controller.go("saved");
+    expect(currentUrl.searchParams.get("q")).toBe("chambers");
+    expect(currentUrl.searchParams.get("genre")).toBe("Fantasy");
+    expect(currentUrl.searchParams.get("sort")).toBe("oldest_saved");
+
+    controller.go("discover");
+    expect(currentUrl.searchParams.get("q")).toBe("mars");
+    expect(currentUrl.searchParams.get("genre")).toBe("Sci-Fi");
+    expect(currentUrl.searchParams.has("sort")).toBe(false);
+
+    controller.syncFromUrl(
+      new URL("http://bookward.test/?view=saved&q=piranesi&genre=Speculative&sort=shortest"),
+    );
+    expect(state.savedSearch).toBe("piranesi");
+    expect(state.savedGenre).toBe("Speculative");
+    expect(state.shortlistSort).toBe("shortest");
+
+    controller.goHome();
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverSearch).toBe("");
+    expect(state.discoverGenre).toBe("");
+  });
+});

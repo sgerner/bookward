@@ -36,6 +36,7 @@ const PAGE_BOOK_KEYS = [
   "genres",
   "id",
   "is_standalone",
+  "known_author",
   "metadata_confidence",
   "note",
   "page_count",
@@ -137,6 +138,7 @@ describe("recommendations endpoint", () => {
           is_standalone: true,
           series_continuation: false,
           series_context: null,
+          known_author: false,
           score: 91,
           metadata_confidence: null,
           synopsis: "A description",
@@ -209,6 +211,7 @@ describe("recommendations endpoint", () => {
       is_standalone: true,
       series_continuation: false,
       series_context: null,
+      known_author: false,
       score: 77,
       metadata_confidence: 0.52,
       synopsis: "Summary text",
@@ -836,6 +839,121 @@ describe("recommendations endpoint", () => {
     const invalidRes = await GET({
       url: new URL(
         "http://bookward.test/api/recommendations?status=recommended&series_mode=trilogy",
+      ),
+    } as never);
+    expect(invalidRes.status).toBe(400);
+    expect(engineWithHeadersMock).not.toHaveBeenCalled();
+  });
+
+  it("forwards valid author_familiarity filters, omits default all, maps known_author, and rejects invalid values with 400", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
+        {
+          ...recommendation(72),
+          status: "recommended",
+          title: "The Mercy of Gods",
+          author: "James S. A. Corey",
+          known_author: true,
+        },
+      ],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
+
+    const readRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&author_familiarity=read_authors",
+      ),
+    } as never);
+    expect(readRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0&author_familiarity=read_authors",
+    );
+    const readPayload = await readRes.json();
+    expect(readPayload.items[0]).toEqual(
+      expect.objectContaining({
+        id: 72,
+        known_author: true,
+      }),
+    );
+
+    const newRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=saved&limit=8&offset=0&author_familiarity=new_authors",
+      ),
+    } as never);
+    expect(newRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=saved&limit=8&offset=0&author_familiarity=new_authors",
+    );
+
+    const allRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&author_familiarity=all",
+      ),
+    } as never);
+    expect(allRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0",
+    );
+
+    engineWithHeadersMock.mockClear();
+    const invalidRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&author_familiarity=favorites",
+      ),
+    } as never);
+    expect(invalidRes.status).toBe(400);
+    expect(engineWithHeadersMock).not.toHaveBeenCalled();
+  });
+  it("forwards valid release_status filters, omits default all, and rejects invalid values with 400", async () => {
+    engineWithHeadersMock.mockResolvedValue({
+      data: [
+        {
+          ...recommendation(71),
+          status: "recommended",
+          title: "The Last Contract of Isako",
+          author: "Fonda Lee",
+          release_date: "2027-01-13",
+          date_kind: "demo",
+        },
+      ],
+      headers: new Headers({ "x-bookward-has-more": "false" }),
+    });
+
+    const upcomingRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&release_status=upcoming",
+      ),
+    } as never);
+    expect(upcomingRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0&release_status=upcoming",
+    );
+
+    const publishedRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=saved&limit=8&offset=0&release_status=published",
+      ),
+    } as never);
+    expect(publishedRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=saved&limit=8&offset=0&release_status=published",
+    );
+
+    const allRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&release_status=all",
+      ),
+    } as never);
+    expect(allRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0",
+    );
+
+    engineWithHeadersMock.mockClear();
+    const invalidRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&release_status=forthcoming",
       ),
     } as never);
     expect(invalidRes.status).toBe(400);

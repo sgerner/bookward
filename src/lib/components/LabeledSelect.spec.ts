@@ -112,7 +112,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		expect(body).toContain('<label for="genre-filter" class="block">Genre');
 	});
 
-	it('wires all eleven filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
+	it('wires all fourteen filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
 		const pageOnlySource = readFileSync(
 			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
 			'utf8',
@@ -125,7 +125,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		);
 		const pageSource = `${pageOnlySource}\n${historyPanelMarkup}`;
 		const selects = collectLabeledSelects(parse(pageSource, { modern: true }).fragment);
-		expect(selects).toHaveLength(11);
+		expect(selects).toHaveLength(14);
 
 		const wiredBindings = selects.map((select) => {
 			expect(
@@ -184,10 +184,25 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 				label: 'Series',
 				boundState: 'bind:value={() => viewSeriesMode, (next) => setSeriesModeForView(view, next)}',
 			},
-			{ label: 'Sort by', boundState: 'shortlistSort' },
+			{
+				label: 'Author',
+				boundState:
+					'bind:value={() => viewAuthorFamiliarity, (next) => setAuthorFamiliarityForView(view, next)}',
+			},
+			{
+				label: 'Release',
+				boundState:
+					'bind:value={() => viewReleaseStatus, (next) => setReleaseStatusForView(view, next)}',
+			},
+			{
+				label: 'Sort by',
+				boundState:
+					'bind:value={() => shortlistSort, (next) => setShortlistSort(next)}',
+			},
 			{ label: 'Rating', boundState: 'readingHistoryRatingFilter' },
 			{ label: 'Source', boundState: 'readingHistorySourceFilter' },
 			{ label: 'Tag', boundState: 'readingHistoryTagFilter' },
+			{ label: 'Recommendations', boundState: 'readingHistoryExclusionFilter' },
 			{ label: 'Sort by', boundState: 'readingHistorySort' },
 		]);
 	});
@@ -618,6 +633,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 			initial: string[];
 			sortedByTitle: string[];
 			selectIds: string[];
+			sortSelectId: string;
 		}>(`
 			(() => {
 				const navButtons = Array.from(document.querySelectorAll('header nav button'));
@@ -627,7 +643,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 
 				const initial = Array.from(document.querySelectorAll('article h2')).map((h) => h.textContent?.trim() ?? '');
 				const selects = Array.from(document.querySelectorAll('main select'));
-				const sortSelect = selects[4];
+				const sortSelect = selects.find((s) => s.querySelector('option[value="title"]'));
 				sortSelect.value = 'title';
 				sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
 				window.__flush();
@@ -636,6 +652,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 					initial,
 					sortedByTitle,
 					selectIds: selects.map((s) => s.id),
+					sortSelectId: sortSelect.id,
 				};
 			})()
 		`);
@@ -651,7 +668,10 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 		const shortlistSeriesAx = await session.getAxSummary(`#${shortlistOrder.selectIds[3]}`);
 		expect(shortlistSeriesAx.name).toBe('Series for shortlist');
 
-		const shortlistSortAx = await session.getAxSummary(`#${shortlistOrder.selectIds[4]}`);
+		const shortlistAuthorAx = await session.getAxSummary(`#${shortlistOrder.selectIds[4]}`);
+		expect(shortlistAuthorAx.name).toBe('Author for shortlist');
+
+		const shortlistSortAx = await session.getAxSummary(`#${shortlistOrder.sortSelectId}`);
 		expect(shortlistSortAx.name).toBe('Sort by for shortlist');
 
 		// 2b. Shortlist genre exclusion: selecting an excluded genre filters cards, shows removable chip, and resolves conflicts with Genre
@@ -735,8 +755,8 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 
 				selects[0].value = 'all';
 				selects[0].dispatchEvent(new Event('change', { bubbles: true }));
-				selects[2].value = 'title';
-				selects[2].dispatchEvent(new Event('change', { bubbles: true }));
+				selects[3].value = 'title';
+				selects[3].dispatchEvent(new Event('change', { bubbles: true }));
 				window.__flush();
 				const sortedByTitle = readTitles();
 
@@ -759,6 +779,9 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 			'Source for read books',
 		);
 		expect((await session.getAxSummary(`#${historyResult.selectIds[2]}`)).name).toBe(
+			'Recommendations for read books',
+		);
+		expect((await session.getAxSummary(`#${historyResult.selectIds[3]}`)).name).toBe(
 			'Sort by for read books',
 		);
 

@@ -324,6 +324,47 @@ describe("SourcesView filter match preview & single-submit URL form", () => {
       if (status === "rejected") {
         expect(body).toContain('data-check-action="view-history"');
         expect(body).toContain("View in History");
+        expect(body).toContain('href="/?view=decisions&amp;filter=rejected"');
+      }
+      if (status === "did-not-finish") {
+        expect(body).toContain('data-check-action="view-history"');
+        expect(body).toContain("View in History");
+        expect(body).toContain('href="/?view=decisions&amp;filter=dnf"');
+      }
+    }
+  });
+
+  it("renders View in History links for DNF and Maybe later books including imported DNF without a candidate_id", () => {
+    const cases = [
+      { status: "did-not-finish" as const, candidateId: 0, filter: "dnf" },
+      { status: "dnf" as const, candidateId: 101, filter: "dnf" },
+      { status: "maybe_later" as const, candidateId: 102, filter: "maybe_later" },
+    ];
+
+    for (const { status, candidateId, filter } of cases) {
+      const { body } = renderSourcesView({
+        bookCheck: {
+          candidate_id: candidateId,
+          matched_candidate_id: candidateId > 0 ? candidateId : null,
+          candidate_status: candidateId > 0 ? status : "checked",
+          title: "Infinite Jest",
+          author: "David Foster Wallace",
+          description: "",
+          cover_url: "",
+          genres: [],
+          score: 70.0,
+          verdict: "Good fit",
+          explanation: [],
+          has_reads: true,
+          library_status: status,
+          library_rating: null,
+        },
+      });
+      expect(body).toContain('data-check-action="view-history"');
+      expect(body).toContain("View in History");
+      expect(body).toContain(`href="/?view=decisions&amp;filter=${filter}"`);
+      if (candidateId === 0) {
+        expect(body).not.toContain('data-check-action="shortlist"');
       }
     }
   });
