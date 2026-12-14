@@ -192,6 +192,9 @@ export type RecommendationStatusInput = {
   loading?: boolean;
   hasError?: boolean;
   emptyDiscoverState?: EmptyDiscoverState;
+  importedDnfCount?: number;
+  importedDnfLoading?: boolean;
+  importedDnfError?: boolean;
 };
 
 export function formatRecommendationStatus({
@@ -210,6 +213,9 @@ export function formatRecommendationStatus({
   loading = false,
   hasError = false,
   emptyDiscoverState = "caught_up",
+  importedDnfCount = 0,
+  importedDnfLoading = false,
+  importedDnfError = false,
 }: RecommendationStatusInput): string {
   if (hasError) return "";
   if (hydrating) {
@@ -225,6 +231,17 @@ export function formatRecommendationStatus({
   }
 
   if (matchedCount === 0) {
+    if (view === "decisions" && decisionFilter === "dnf") {
+      if (importedDnfLoading) {
+        return "Loading imported did not finish books…";
+      }
+      if (importedDnfError) {
+        return "";
+      }
+      if (importedDnfCount > 0) {
+        return `Showing ${importedDnfCount} imported did not finish ${importedDnfCount === 1 ? "book" : "books"}.`;
+      }
+    }
     if (view === "discover" && !digestRequested && !digestVisible && discoverHasMore) {
       return hasActiveFilter
         ? "More matching recommendations are available."
@@ -294,10 +311,20 @@ export function formatRecommendationStatus({
   }
 
   if (view === "decisions") {
-    if ((hasActiveFilter || decisionFilter !== "all") && totalDecisionCount >= matchedCount) {
-      return `Showing ${matchedCount} of ${totalDecisionCount} past ${totalDecisionCount === 1 ? "decision" : "decisions"}.`;
+    const baseDecisionStatus =
+      (hasActiveFilter || decisionFilter !== "all") &&
+      totalDecisionCount >= matchedCount
+        ? `Showing ${matchedCount} of ${totalDecisionCount} past ${totalDecisionCount === 1 ? "decision" : "decisions"}`
+        : `Showing ${matchedCount} past ${matchedCount === 1 ? "decision" : "decisions"}`;
+    if (
+      decisionFilter === "dnf" &&
+      !importedDnfLoading &&
+      !importedDnfError &&
+      importedDnfCount > 0
+    ) {
+      return `${baseDecisionStatus} and ${importedDnfCount} imported did not finish ${importedDnfCount === 1 ? "book" : "books"}.`;
     }
-    return `Showing ${matchedCount} past ${matchedCount === 1 ? "decision" : "decisions"}.`;
+    return `${baseDecisionStatus}.`;
   }
 
   if (hasActiveFilter) {
