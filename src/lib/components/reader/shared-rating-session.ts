@@ -179,6 +179,38 @@ export function markCachedReadingHistoryReview(
   notifyCachedReadingHistoryItems(cacheKey);
 }
 
+export function markCachedReadingHistoryTags(
+  cacheKey: object,
+  id: number,
+  tags: string[],
+  source?: string,
+) {
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry || entry.items.length === 0) return;
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    if (item.id !== id) continue;
+    const currentTags = item.tags ?? [];
+    const nextSource = source !== undefined ? source : item.source;
+    const tagsEqual =
+      currentTags.length === tags.length &&
+      currentTags.every((tag, idx) => tag === tags[idx]);
+    if (tagsEqual && item.source === nextSource) continue;
+    if (!nextItems) {
+      nextItems = entry.items.slice();
+    }
+    nextItems[i] = {
+      ...item,
+      tags: [...tags],
+      ...(source !== undefined ? { source } : {}),
+    };
+  }
+  if (!nextItems) return;
+  entry.items = nextItems;
+  notifyCachedReadingHistoryItems(cacheKey);
+}
+
 export function markCachedReadingHistoryScoreRefreshNeeded(cacheKey: object) {
   const entry = readingHistoryCache.get(cacheKey);
   if (!entry || entry.state !== "ready" || entry.isPanelMounted) return;

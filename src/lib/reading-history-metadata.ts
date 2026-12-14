@@ -213,6 +213,7 @@ export function matchesReadingHistorySearch(
     additional_authors?: string | null;
     isbn?: string | null;
     source: string;
+    tags?: readonly string[] | null;
   },
   rawQuery: string,
 ): boolean {
@@ -228,8 +229,9 @@ export function matchesReadingHistorySearch(
   const sourceProvider = item.source
     ? formatReadingSourceProvider(item.source)
     : "";
+  const tagsText = (item.tags ?? []).join(" ");
   const haystack = normalizeTextKey(
-    `${item.title} ${contributors} ${item.additional_authors ?? ""} ${item.source} ${sourceLabel} ${sourceProvider} ${item.isbn ?? ""}`,
+    `${item.title} ${contributors} ${item.additional_authors ?? ""} ${item.source} ${sourceLabel} ${sourceProvider} ${item.isbn ?? ""} ${tagsText}`,
   );
   if (haystack.includes(normalizedQuery)) {
     return true;

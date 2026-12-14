@@ -56,6 +56,7 @@ const PAGE_BOOK_KEYS = [
   "source_url",
   "status",
   "synopsis",
+  "tags",
   "title",
 ];
 
@@ -145,6 +146,7 @@ describe("recommendations endpoint", () => {
           isbn13: "9780000000007",
           isbn10: "0000000007",
           note: "",
+          tags: [],
         },
       ],
       has_more: false,
@@ -214,6 +216,7 @@ describe("recommendations endpoint", () => {
       reason: "Similar to a 5-star read · Trusted source",
       status: "recommended",
       note: "",
+      tags: [],
     });
   });
 

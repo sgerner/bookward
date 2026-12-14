@@ -25,12 +25,14 @@
     Library,
     Link2,
     NotebookPen,
+    Plus,
     RefreshCw,
     RotateCcwClock,
     Search,
     Settings2,
     Shuffle,
     Sparkles,
+    Tag,
     ThumbsDown,
     Upload,
     VolumeX,
@@ -92,6 +94,15 @@
     MAX_CANDIDATE_NOTE_LENGTH,
     normalizeCandidateNote,
   } from "#lib/reading-history-reviews.js";
+  import {
+    MAX_PERSONAL_TAGS,
+    MAX_PERSONAL_TAG_LENGTH,
+    addPersonalTag,
+    collectUniqueTags,
+    hasPersonalTag,
+    normalizePersonalTags,
+    removePersonalTag,
+  } from "#lib/personal-tags.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import {
     clientFetchErrorMessage,
@@ -565,6 +576,7 @@
     untrack(() => initialUrlState.similarToCandidate),
   );
   let savedGenre = $state("");
+  let savedTag = $state("");
   let savedLength = $state<BookLengthBucket>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -1037,6 +1049,12 @@
   let bookNoteErrors = $state<Record<number, string>>({});
   let pendingBookNoteIds = $state<Set<number>>(new Set());
   let bookNoteEpoch = 0;
+  let bookTagsOverrides = $state<Record<number, string[]>>({});
+  let openBookTagsIds = $state<Set<number>>(new Set());
+  let bookTagInputs = $state<Record<number, string>>({});
+  let bookTagErrors = $state<Record<number, string>>({});
+  let pendingBookTagsIds = $state<Set<number>>(new Set());
+  let bookTagsEpoch = 0;
   let bookSavedAtOverrides = $state<Record<number, string | null>>({});
   const hasUncommittedBookStatusOverrides = $derived(
     Object.keys(bookStatusOverrides).length > 0,
@@ -1430,6 +1448,7 @@
     publishedBefore: number | null = null,
     selectedLength: BookLengthBucket = "",
     selectedSeriesMode: SeriesMode = "all",
+    selectedTag = "",
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
@@ -1457,14 +1476,16 @@
         : selectedSeriesMode === "started_series"
           ? book.series_continuation === true
           : true;
+    const tags = book.tags ?? [];
     return (
       matchesSeriesMode &&
       (!query ||
-        `${book.title} ${book.author} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${book.synopsis} ${book.note ?? ""}`
+        `${book.title} ${book.author} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${tags.join(" ")} ${book.synopsis} ${book.note ?? ""}`
           .toLowerCase()
           .includes(query)) &&
       (!genre ||
         book.genres.some((item) => item.trim().toLowerCase() === genre)) &&
+      (!selectedTag.trim() || hasPersonalTag(tags, selectedTag)) &&
       (!excluded ||
         excluded.size === 0 ||
         !book.genres.some((item) => excluded.has(item.trim().toLowerCase()))) &&
@@ -1480,14 +1501,19 @@
   function withStatusOverride(book: PageBook): PageBook {
     const status = bookStatusOverrides[book.id];
     const note = bookNoteOverrides[book.id];
+    const tags = bookTagsOverrides[book.id];
     const savedAtOverride = bookSavedAtOverrides[book.id];
     const patched =
-      status === undefined && note === undefined && savedAtOverride === undefined
+      status === undefined &&
+      note === undefined &&
+      tags === undefined &&
+      savedAtOverride === undefined
         ? book
         : {
             ...book,
             ...(status !== undefined ? { status } : {}),
             ...(note !== undefined ? { note } : {}),
+            ...(tags !== undefined ? { tags } : {}),
             ...(savedAtOverride !== undefined ? { saved_at: savedAtOverride } : {}),
           };
     return normalizeBookProvenance(patched);
@@ -1500,14 +1526,19 @@
   ): PageBook {
     const status = bookStatusOverrides[book.id];
     const note = bookNoteOverrides[book.id];
+    const tags = bookTagsOverrides[book.id];
     const savedAtOverride = bookSavedAtOverrides[book.id];
     const nextBook =
-      status === undefined && note === undefined && savedAtOverride === undefined
+      status === undefined &&
+      note === undefined &&
+      tags === undefined &&
+      savedAtOverride === undefined
         ? book
         : {
             ...book,
             ...(status !== undefined ? { status } : {}),
             ...(note !== undefined ? { note } : {}),
+            ...(tags !== undefined ? { tags } : {}),
             ...(savedAtOverride !== undefined ? { saved_at: savedAtOverride } : {}),
           };
     if (nextBook.status !== "recommended") {
@@ -1549,6 +1580,134 @@
     bookNoteDrafts = {};
     bookNoteErrors = {};
     pendingBookNoteIds = new Set();
+    bookTagsEpoch += 1;
+    bookTagsOverrides = {};
+    openBookTagsIds = new Set();
+    bookTagInputs = {};
+    bookTagErrors = {};
+    pendingBookTagsIds = new Set();
+  }
+  function clearBookTagError(bookId: number) {
+    if (!(bookId in bookTagErrors)) return;
+    const next = { ...bookTagErrors };
+    delete next[bookId];
+    bookTagErrors = next;
+  }
+  async function openBookTagsEditor(book: PageBook) {
+    const capturedEpoch = bookTagsEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const nextOpen = new Set(openBookTagsIds);
+    nextOpen.add(book.id);
+    openBookTagsIds = nextOpen;
+    if (!Object.prototype.hasOwnProperty.call(bookTagInputs, book.id)) {
+      bookTagInputs = { ...bookTagInputs, [book.id]: "" };
+    }
+    clearBookTagError(book.id);
+    await tick();
+    if (
+      capturedEpoch !== bookTagsEpoch ||
+      capturedProfileId !== data.user?.profile_id ||
+      !openBookTagsIds.has(book.id)
+    ) {
+      return;
+    }
+    if (typeof document !== "undefined") {
+      document.getElementById(`book-tag-input-${book.id}`)?.focus();
+    }
+  }
+  function closeBookTagsEditor(bookId: number) {
+    if (openBookTagsIds.has(bookId)) {
+      const nextOpen = new Set(openBookTagsIds);
+      nextOpen.delete(bookId);
+      openBookTagsIds = nextOpen;
+    }
+    if (bookId in bookTagInputs) {
+      const nextInputs = { ...bookTagInputs };
+      delete nextInputs[bookId];
+      bookTagInputs = nextInputs;
+    }
+    clearBookTagError(bookId);
+  }
+  async function persistBookTags(
+    book: PageBook,
+    nextTags: string[],
+    options: { successMessage: string; closeOnSuccess?: boolean },
+  ) {
+    if (pendingBookTagsIds.has(book.id)) return;
+    const capturedEpoch = bookTagsEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookTagsEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookTagsIds);
+    nextPending.add(book.id);
+    pendingBookTagsIds = nextPending;
+    clearBookTagError(book.id);
+    try {
+      const response = await fetch(`/api/recommendations/${book.id}/tags`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({ tags: nextTags }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        tags?: string[];
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Personal tags could not be saved."),
+        );
+      }
+      const persisted = Array.isArray(payload.tags)
+        ? normalizePersonalTags(payload.tags)
+        : nextTags;
+      bookTagsOverrides = { ...bookTagsOverrides, [book.id]: persisted };
+      announceActionSuccess(options.successMessage);
+      if (options.closeOnSuccess) {
+        closeBookTagsEditor(book.id);
+      } else if (book.id in bookTagInputs) {
+        bookTagInputs = { ...bookTagInputs, [book.id]: "" };
+      }
+    } catch (error) {
+      if (isStale()) return;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Personal tags could not be saved.",
+      );
+      bookTagErrors = { ...bookTagErrors, [book.id]: errorMessage };
+      announceActionError(errorMessage);
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookTagsIds);
+        remaining.delete(book.id);
+        pendingBookTagsIds = remaining;
+      }
+    }
+  }
+  async function submitBookTagAdd(book: PageBook) {
+    const raw = bookTagInputs[book.id] ?? "";
+    const result = addPersonalTag(book.tags ?? [], raw);
+    if (!result.ok) {
+      bookTagErrors = { ...bookTagErrors, [book.id]: result.message };
+      announceActionError(result.message);
+      return;
+    }
+    await persistBookTags(book, result.tags, {
+      successMessage: `Added tag "${result.added}" to ${book.title}.`,
+      closeOnSuccess: true,
+    });
+  }
+  async function handleRemoveBookTag(book: PageBook, tagToRemove: string) {
+    const nextTags = removePersonalTag(book.tags ?? [], tagToRemove);
+    await persistBookTags(book, nextTags, {
+      successMessage: `Removed tag "${tagToRemove}" from ${book.title}.`,
+      closeOnSuccess: false,
+    });
   }
   function isFocusInsideBookNoteForm(bookId: number): boolean {
     if (typeof document === "undefined") return false;
@@ -2248,6 +2407,7 @@
           savedPublishedBefore,
           savedLength,
           savedSeriesMode,
+          savedTag,
         ),
       ),
       shortlistSort,
@@ -2504,6 +2664,8 @@
   const savedGenres = $derived(
     mergeGenres(...savedBooks.map((book) => book.genres)),
   );
+  const savedTags = $derived(collectUniqueTags(savedBooks));
+  const candidateTagSuggestions = $derived(collectUniqueTags(allBooks));
   const decisionGenres = $derived(
     decisionFilter === "read"
       ? []
@@ -2645,6 +2807,7 @@
     if (view === "saved") {
       savedSearch = "";
       savedGenre = "";
+      savedTag = "";
       const hadSavedUrlFilters =
         savedExcludedGenres.length > 0 ||
         Boolean(savedPublishedAfterInput || savedPublishedBeforeInput) ||
@@ -8261,6 +8424,14 @@
   });
 
   $effect(() => {
+    if (!hydratedSlices.saved) return;
+    const selected = savedTag.trim().toLowerCase();
+    if (selected && !savedTags.some((tag) => tag.toLowerCase() === selected)) {
+      savedTag = "";
+    }
+  });
+
+  $effect(() => {
     if (decisionFilter === "read" || !hydratedSlices.decisions) return;
     const selected = decisionsGenre.trim().toLowerCase();
     if (selected && !decisionGenres.some((genre) => genre.toLowerCase() === selected)) {
@@ -8545,6 +8716,7 @@
     const viewHasFilter = Boolean(
       viewSearch.trim() ||
         viewGenre.trim() ||
+        (view === "saved" && savedTag.trim()) ||
         viewLength !== "" ||
         excludedGenresForView(view).length > 0 ||
         (view === "discover" && !digestVisible
@@ -9014,6 +9186,7 @@
         {@const viewHasFilter = Boolean(
           viewSearch.trim() ||
             viewGenre.trim() ||
+            (view === "saved" && savedTag.trim()) ||
             viewLength !== "" ||
             viewExcludedGenres.length > 0 ||
             viewHasYearFilter ||
@@ -9224,6 +9397,18 @@
                   {#each discoverSources as source (source.id)}<option value={String(source.id)} selected={effectiveDiscoverSourceId === source.id}>{source.label}</option>{/each}
                 </LabeledSelect>
               {/if}
+              {#if view === "saved" && savedTags.length > 0}
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass={`select mt-1 min-h-11 w-full ${savedTag ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                  label="Tag"
+                  srLabel="for shortlist"
+                  bind:value={savedTag}
+                >
+                  <option value="">All tags</option>
+                  {#each savedTags as tag (tag)}<option value={tag} selected={savedTag.toLowerCase() === tag.toLowerCase()}>{tag}</option>{/each}
+                </LabeledSelect>
+              {/if}
               {#if viewSupportsLengthFilter}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-56"
@@ -9282,6 +9467,29 @@
               {/if}
           </div>
         </section>
+        {#if view === "saved" && savedTag}
+          <div
+            data-shortlist-active-tag-bar
+            class="mb-4 flex flex-wrap items-center gap-3 px-1 text-sm text-surface-700-300 sm:px-0"
+          >
+            <p>
+              Showing {shortlistBooks.length} {shortlistBooks.length === 1 ? "book" : "books"} tagged <span class="font-semibold text-surface-950-50">{savedTag}</span>
+            </p>
+            <button
+              type="button"
+              data-clear-shortlist-tag
+              class="focus-ring inline-flex min-h-8 items-center text-xs font-medium text-primary-600-400 hover:underline"
+              onclick={() => (savedTag = "")}
+            >Clear tag</button>
+          </div>
+        {/if}
+        {#if view === "saved"}
+          <datalist id="shortlist-tag-suggestions">
+            {#each candidateTagSuggestions as suggestion (suggestion)}
+              <option value={suggestion}></option>
+            {/each}
+          </datalist>
+        {/if}
         {#if viewSupportsGenreExclusion && viewExcludedGenres.length > 0}
           <section
             aria-label="Excluded genres"
@@ -9784,6 +9992,119 @@
                     {/if}
                   </div>
                 </details>
+                {#if book.status === "saved" || book.status === "imported"}
+                  {@const bookTags = book.tags ?? []}
+                  {@const tagsEditorOpen = openBookTagsIds.has(book.id)}
+                  {@const tagInputValue = bookTagInputs[book.id] ?? ""}
+                  {@const tagsPending = pendingBookTagsIds.has(book.id)}
+                  {@const tagError = bookTagErrors[book.id]}
+                  <div
+                    data-book-tags-section={book.id}
+                    class="border-t border-surface-300-700/40 pt-3"
+                  >
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      {#each bookTags as tag (tag)}
+                        <span
+                          data-book-tag-chip={tag}
+                          class="inline-flex items-center gap-1 rounded-lg border border-surface-300-700/70 bg-surface-100-900/60 px-2 py-0.5 text-xs font-medium text-surface-900-100"
+                        >
+                          <Tag size={11} class="shrink-0 text-surface-600-400" aria-hidden="true" />
+                          <span>{tag}</span>
+                          <button
+                            type="button"
+                            data-remove-book-tag={`${book.id}:${tag}`}
+                            aria-label={`Remove ${tag} tag from ${book.title}`}
+                            disabled={tagsPending}
+                            class="focus-ring -mr-0.5 inline-flex size-5 items-center justify-center rounded text-surface-600-400 transition-colors hover:text-surface-950-50 disabled:opacity-50"
+                            onclick={() => void handleRemoveBookTag(book, tag)}
+                          >
+                            <X size={12} aria-hidden="true" />
+                          </button>
+                        </span>
+                      {/each}
+                      {#if !tagsEditorOpen && bookTags.length < MAX_PERSONAL_TAGS}
+                        <button
+                          type="button"
+                          data-add-book-tag={book.id}
+                          disabled={tagsPending}
+                          class="focus-ring inline-flex min-h-7 items-center gap-1 rounded-lg border border-dashed border-surface-400-600 px-2 py-0.5 text-xs font-medium text-surface-700-300 transition-colors hover:border-primary-500 hover:text-surface-950-50 disabled:opacity-50"
+                          aria-label={`Add personal tag to ${book.title}`}
+                          onclick={() => void openBookTagsEditor(book)}
+                        >
+                          <Plus size={12} aria-hidden="true" />
+                          <span>Add tag</span>
+                        </button>
+                      {/if}
+                    </div>
+                    {#if tagsEditorOpen}
+                      <form
+                        novalidate
+                        data-book-tags-form={book.id}
+                        class="mt-2 rounded-lg border border-surface-300-700/60 bg-surface-100-900/50 p-2.5"
+                        onsubmit={(event) => {
+                          event.preventDefault();
+                          void submitBookTagAdd(book);
+                        }}
+                      >
+                        <FormField
+                          id={`book-tag-input-${book.id}`}
+                          label={`Add a personal tag for ${book.title}`}
+                          labelClass="sr-only"
+                          class="grid gap-1"
+                          error={tagError}
+                          errorRole="alert"
+                          errorClass="text-[11px] font-medium leading-4 text-error-600-400"
+                        >
+                          {#snippet children(field)}
+                            <input
+                              {...field}
+                              type="text"
+                              list="shortlist-tag-suggestions"
+                              maxlength={MAX_PERSONAL_TAG_LENGTH}
+                              placeholder="Add a tag…"
+                              value={tagInputValue}
+                              readonly={tagsPending}
+                              aria-busy={tagsPending}
+                              onkeydown={(event) => {
+                                if (event.key === "Escape" && !tagsPending) {
+                                  event.preventDefault();
+                                  closeBookTagsEditor(book.id);
+                                }
+                              }}
+                              oninput={(event) => {
+                                if (tagsPending) return;
+                                bookTagInputs = {
+                                  ...bookTagInputs,
+                                  [book.id]: (event.currentTarget as HTMLInputElement).value,
+                                };
+                                clearBookTagError(book.id);
+                              }}
+                              class="input min-h-9 w-full rounded-lg px-2.5 py-1.5 text-xs preset-tonal-surface"
+                            />
+                          {/snippet}
+                        </FormField>
+                        <div class="mt-2 flex flex-wrap items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                            data-cancel-book-tag={book.id}
+                            disabled={tagsPending}
+                            onclick={() => closeBookTagsEditor(book.id)}
+                          >Cancel</button>
+                          <button
+                            type="submit"
+                            class="btn btn-xs btn-reflow min-h-8 preset-filled-primary-500"
+                            data-save-book-tag={book.id}
+                            disabled={tagsPending}
+                            aria-busy={tagsPending}
+                          >Save</button>
+                        </div>
+                      </form>
+                    {:else if tagError}
+                      <p role="alert" class="mt-1 text-[11px] font-medium leading-4 text-error-600-400">{tagError}</p>
+                    {/if}
+                  </div>
+                {/if}
                 {#if book.status === "saved" || book.status === "imported" || book.status === "maybe_later" || book.status === "rejected" || book.status === "dnf"}
                   {@const savedNote = book.note ?? ""}
                   {@const noteEditorOpen = openBookNoteIds.has(book.id)}

@@ -14,6 +14,7 @@ import {
   parseReadAtUpdatePayload,
 } from "#lib/reading-history-dates.js";
 import { parseReadReviewPayload } from "#lib/reading-history-reviews.js";
+import { parsePersonalTagsPayload } from "#lib/personal-tags.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 
 type ReadingHistoryRatingResponse = {
@@ -27,6 +28,7 @@ type ReadingHistoryRatingResponse = {
   source: string;
   created_at: string;
   review?: string;
+  tags?: string[];
   job_id: string | null;
 };
 
@@ -67,7 +69,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
   const hasRating = Object.prototype.hasOwnProperty.call(record, "rating");
   const hasReadAt = Object.prototype.hasOwnProperty.call(record, "read_at");
   const hasReview = Object.prototype.hasOwnProperty.call(record, "review");
-  if (!hasRating && !hasReadAt && !hasReview) {
+  const hasTags = Object.prototype.hasOwnProperty.call(record, "tags");
+  if (!hasRating && !hasReadAt && !hasReview && !hasTags) {
     return Response.json({ message: RATING_VALIDATION_MESSAGE }, { status: 400 });
   }
 
@@ -75,6 +78,7 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     rating?: number | null;
     read_at?: string | null;
     review?: string;
+    tags?: string[];
     timezone?: string;
   } = {};
   if (hasRating) {
@@ -97,6 +101,13 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       return Response.json({ message: parsedReview.message }, { status: 400 });
     }
     payload.review = parsedReview.value;
+  }
+  if (hasTags) {
+    const parsedTags = parsePersonalTagsPayload(record.tags);
+    if (!parsedTags.ok) {
+      return Response.json({ message: parsedTags.message }, { status: 400 });
+    }
+    payload.tags = parsedTags.value;
   }
   if (timezone) payload.timezone = timezone;
 

@@ -4065,6 +4065,62 @@ def _validate_candidate_note(value: Any) -> str:
     return cleaned
 
 
+MAX_PERSONAL_TAGS = 20
+MAX_PERSONAL_TAG_LENGTH = 40
+PERSONAL_TAGS_TYPE_ERROR = "Personal tags must be a list of strings."
+PERSONAL_TAGS_COUNT_ERROR = f"Use {MAX_PERSONAL_TAGS} personal tags or fewer per book."
+PERSONAL_TAG_LENGTH_ERROR = f"Each personal tag must be {MAX_PERSONAL_TAG_LENGTH} characters or fewer."
+
+
+def normalize_personal_tags(values: Any) -> list[str]:
+    """Trim, collapse spaces, case-insensitively dedupe, and cap stored personal tags."""
+    if not isinstance(values, (list, tuple)):
+        return []
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        if not isinstance(item, str):
+            continue
+        cleaned = re.sub(r"\s+", " ", item).strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > MAX_PERSONAL_TAG_LENGTH:
+            cleaned = cleaned[:MAX_PERSONAL_TAG_LENGTH].rstrip()
+            if not cleaned:
+                continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(cleaned)
+        if len(normalized) >= MAX_PERSONAL_TAGS:
+            break
+    return normalized
+
+
+def _validate_personal_tags(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        raise HTTPException(400, PERSONAL_TAGS_TYPE_ERROR)
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            raise HTTPException(400, PERSONAL_TAGS_TYPE_ERROR)
+        cleaned = re.sub(r"\s+", " ", item).strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > MAX_PERSONAL_TAG_LENGTH:
+            raise HTTPException(400, PERSONAL_TAG_LENGTH_ERROR)
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(cleaned)
+        if len(normalized) > MAX_PERSONAL_TAGS:
+            raise HTTPException(400, PERSONAL_TAGS_COUNT_ERROR)
+    return normalized
+
+
 class CandidateNoteIn(BaseModel):
     note: str | None = None
 
@@ -4077,6 +4133,21 @@ class CandidateNoteIn(BaseModel):
     def require_note_field(self) -> "CandidateNoteIn":
         if "note" not in self.model_fields_set:
             raise HTTPException(400, "Provide note to update")
+        return self
+
+
+class CandidateTagsIn(BaseModel):
+    tags: list[str] | None = None
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def validate_tags(cls, value: Any) -> list[str]:
+        return _validate_personal_tags(value)
+
+    @model_validator(mode="after")
+    def require_tags_field(self) -> "CandidateTagsIn":
+        if "tags" not in self.model_fields_set:
+            raise HTTPException(400, "Provide tags to update")
         return self
 
 
@@ -4115,6 +4186,7 @@ class ReadingHistoryRatingIn(BaseModel):
     read_at: str | None = Field(default=None, max_length=64)
     timezone: str | None = Field(default=None, max_length=64)
     review: str | None = None
+    tags: list[str] | None = None
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -4140,10 +4212,15 @@ class ReadingHistoryRatingIn(BaseModel):
     def validate_review(cls, value: Any) -> str | None:
         return _validate_read_review(value)
 
+    @field_validator("tags", mode="before")
+    @classmethod
+    def validate_tags(cls, value: Any) -> list[str]:
+        return _validate_personal_tags(value)
+
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadingHistoryRatingIn":
-        if not ({"rating", "read_at", "review"} & self.model_fields_set):
-            raise ValueError("Provide rating, read_at, or review to update")
+        if not ({"rating", "read_at", "review", "tags"} & self.model_fields_set):
+            raise ValueError("Provide rating, read_at, review, or tags to update")
         return self
 
 
@@ -4993,6 +5070,7 @@ def _format_recommendation_item(
     formatted["isbn13"] = str(formatted.get("isbn13") or "").strip() or None
     formatted["isbn10"] = str(formatted.get("isbn10") or "").strip() or None
     formatted["note"] = str(formatted.get("note") or "")
+    formatted["tags"] = normalize_personal_tags(_parse_json_list(formatted.get("tags")))
     formatted["page_count"] = parse_page_count(formatted.get("page_count"))
     formatted["explanation"] = normalize_explanation_items(
         _parse_json_list(formatted.get("explanation")),
@@ -8053,7 +8131,7 @@ def reading_history():
             dict(item)
             for item in connection.execute(
                 "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
-                "openlibrary_work_id,additional_authors,review FROM reads "
+                "openlibrary_work_id,additional_authors,review,tags FROM reads "
                 f"ORDER BY {READS_RECENT_ORDER_SQL}"
             ).fetchall()
         ]
@@ -8170,6 +8248,7 @@ def reading_history():
                     "source": raw["source"],
                     "created_at": raw["created_at"],
                     "review": str(raw.get("review") or ""),
+                    "tags": normalize_personal_tags(_parse_json_list(raw.get("tags"))),
                     "rank_score": best_score,
                     "algorithm_score": None,
                     "algorithm_explanation": [],
@@ -8181,12 +8260,13 @@ def reading_history():
 
 @app.put("/api/reading-history/{read_id}")
 def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn):
-    """Set, change, or clear rating, completion date, and/or personal review on an existing read entry."""
+    """Set, change, or clear rating, completion date, personal review, and/or personal tags on an existing read entry."""
     if read_id <= 0:
         raise HTTPException(404, "Read entry not found")
     rating_updated = "rating" in payload.model_fields_set
     read_at_updated = "read_at" in payload.model_fields_set
     review_updated = "review" in payload.model_fields_set
+    tags_updated = "tags" in payload.model_fields_set
     affects_scoring = rating_updated or read_at_updated
     normalized_read_at = (
         _normalize_read_at_input(payload.read_at, payload.timezone)
@@ -8203,14 +8283,20 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         new_rating = payload.rating if rating_updated else existing["rating"]
         new_read_at = normalized_read_at if read_at_updated else existing["read_at"]
         new_review = (payload.review or "") if review_updated else str(existing["review"] or "")
+        new_tags = (
+            list(payload.tags or [])
+            if tags_updated
+            else normalize_personal_tags(_parse_json_list(existing["tags"]))
+        )
+        new_tags_json = json.dumps(new_tags, ensure_ascii=False)
         new_source = str(existing["source"] or "manual")
         if new_source == "demo":
             new_source = "manual_history"
         elif read_at_updated and new_read_at is None and new_source == "manual":
             new_source = "manual_history"
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, source=?, review=? WHERE id=?",
-            (new_rating, new_read_at, new_source, new_review, read_id),
+            "UPDATE reads SET rating=?, read_at=?, source=?, review=?, tags=? WHERE id=?",
+            (new_rating, new_read_at, new_source, new_review, new_tags_json, read_id),
         )
         updated = dict(
             con.execute(
@@ -8251,6 +8337,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         "source": updated.get("source") or "",
         "created_at": updated.get("created_at"),
         "review": str(updated.get("review") or ""),
+        "tags": normalize_personal_tags(_parse_json_list(updated.get("tags"))),
         "job_id": job_id,
     }
 
@@ -11367,6 +11454,7 @@ def recommendation_list(
         raw_genres = _parse_json_list(item.get("genres"))
         item["_raw_genres"] = raw_genres
         item["genres"] = normalize_subjects(raw_genres, limit=8)
+        item["tags"] = normalize_personal_tags(_parse_json_list(item.get("tags")))
         item["explanation"] = normalize_explanation_items(
             _parse_json_list(item.get("explanation")),
             genres=item["genres"],
@@ -11522,6 +11610,7 @@ def _mark_candidate_read_in_connection(
             and _event_marked_historical(ev.get("metadata"))
             for ev in existing_read_events
         )
+    candidate_tags = normalize_personal_tags(_parse_json_list(candidate_dict.get("tags")))
     if not existing_is_real:
         target_source = "manual_history" if historical else "manual"
         target_rating = rating
@@ -11532,9 +11621,9 @@ def _mark_candidate_read_in_connection(
         )
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
-            "openlibrary_work_id,openlibrary_lookup_attempted_at,review) "
+            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,tags) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -11545,6 +11634,7 @@ def _mark_candidate_read_in_connection(
                 openlibrary_work_id,
                 openlibrary_work_id,
                 review or "",
+                json.dumps(candidate_tags, ensure_ascii=False),
             ),
         )
         read_row_id = int(cursor.lastrowid)
@@ -11579,19 +11669,22 @@ def _mark_candidate_read_in_connection(
             if review_provided
             else str(existing.get("review") or "")
         )
+        existing_tags = normalize_personal_tags(_parse_json_list(existing.get("tags")))
+        target_tags = normalize_personal_tags([*existing_tags, *candidate_tags])
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=? WHERE id=?",
+            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, tags=? WHERE id=?",
             (
                 target_rating,
                 target_read_at,
                 target_isbn,
                 target_source,
                 target_review,
+                json.dumps(target_tags, ensure_ascii=False),
                 read_row_id,
             ),
         )
     read = con.execute(
-        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review "
+        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags "
         "FROM reads WHERE id=?",
         (read_row_id,),
     ).fetchone()
@@ -11603,7 +11696,7 @@ def _mark_candidate_read_in_connection(
             (openlibrary_work_id, read["id"]),
         )
         read = con.execute(
-            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review "
+            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags "
             "FROM reads WHERE id=?",
             (read["id"],),
         ).fetchone()
@@ -12144,6 +12237,33 @@ def update_candidate_note(candidate_id: int, payload: CandidateNoteIn):
     }
 
 
+@app.put("/api/recommendations/{candidate_id}/tags")
+def update_candidate_tags(candidate_id: int, payload: CandidateTagsIn):
+    """Save or clear personal tags on an existing candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    normalized_tags = list(payload.tags or [])
+    tags_json = json.dumps(normalized_tags, ensure_ascii=False)
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        con.execute(
+            "UPDATE candidates SET tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (tags_json, candidate_id),
+        )
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "tags": normalized_tags,
+        "status": status,
+        "job_id": None,
+    }
+
+
 def _undo_feedback_in_connection(
     con,
     candidate_id: int,
@@ -12444,7 +12564,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             con, exclude_quarantined=True
         )
         candidate = con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,{quality_projection} "
+            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
             (candidate_id,),
@@ -12543,6 +12663,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "source": read["source"],
         "created_at": read["created_at"],
         "review": str(read["review"] or ""),
+        "tags": normalize_personal_tags(_parse_json_list(read["tags"])),
         "job_id": job_id,
         "read_work_identities_job_id": read_work_identities_job_id,
         "read_metadata_job_id": read_metadata_job_id,
