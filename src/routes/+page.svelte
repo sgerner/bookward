@@ -646,41 +646,118 @@
   const initialDiscoverExcludeKey = buildDiscoverExcludeKey(
     initialDiscoverExcludeGenres,
   );
-  const initialHydratedDiscoverSimilarSlice = untrack(() =>
-    ((initialSimilarToRead !== null &&
-      data.discover_similar_slice?.similar_to_read === initialSimilarToRead) ||
-      (initialSimilarToCandidate !== null &&
-        data.discover_similar_slice?.similar_to_candidate ===
-          initialSimilarToCandidate)) &&
-    buildDiscoverExcludeKey(data.discover_similar_slice?.exclude_genres) ===
-      initialDiscoverExcludeKey
-      ? data.discover_similar_slice
-      : null,
-  );
+  const initialDiscoverPublishedAfter =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? (initialUrlState.publishedAfter ?? null)
+      : null;
+  const initialDiscoverPublishedBefore =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? (initialUrlState.publishedBefore ?? null)
+      : null;
+  const initialDiscoverYearKey = `${initialDiscoverPublishedAfter ?? ""}:${initialDiscoverPublishedBefore ?? ""}`;
+  const initialDiscoverLength: BookLengthBucket =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? normalizeBookLength(initialUrlState.length)
+      : "";
+  const initialDiscoverSeriesMode: SeriesMode =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? readSeriesMode(initialUrlState.seriesMode)
+      : "all";
+  const initialDiscoverSeriesKey =
+    initialDiscoverSeriesMode !== "all" ? initialDiscoverSeriesMode : "";
+  const initialHasDiscoverUrlFilter =
+    initialDiscoverSourceId !== null ||
+    initialSimilarFilterKey !== "" ||
+    initialDiscoverExcludeKey !== "" ||
+    initialDiscoverYearKey !== ":" ||
+    initialDiscoverLength !== "" ||
+    initialDiscoverSeriesKey !== "";
+  type DiscoverSliceFilterFields = {
+    source_id?: number | null;
+    similar_to_read?: number | null;
+    similar_to_candidate?: number | null;
+    exclude_genres?: readonly string[] | null;
+    published_after?: number | null;
+    published_before?: number | null;
+    length?: BookLengthBucket | null;
+    series_mode?: SeriesMode | null;
+  };
+  function buildDiscoverSliceFilterKey(slice: DiscoverSliceFilterFields): string {
+    const seriesMode = readSeriesMode(slice.series_mode ?? undefined);
+    return buildDiscoverFilterKey({
+      sourceId: slice.source_id ?? null,
+      similarToRead: slice.similar_to_read ?? null,
+      similarToCandidate: slice.similar_to_candidate ?? null,
+      excludeGenres: slice.exclude_genres ?? [],
+      yearKey: `${slice.published_after ?? ""}:${slice.published_before ?? ""}`,
+      lengthKey: normalizeBookLength(slice.length ?? ""),
+      seriesKey: seriesMode !== "all" ? seriesMode : "",
+    });
+  }
+  const initialDiscoverFilterKey = initialHasDiscoverUrlFilter
+    ? buildDiscoverFilterKey({
+        sourceId: initialDiscoverSourceId,
+        similarToRead: initialSimilarToRead,
+        similarToCandidate: initialSimilarToCandidate,
+        excludeGenres: initialDiscoverExcludeGenres,
+        yearKey: initialDiscoverYearKey,
+        lengthKey: initialDiscoverLength,
+        seriesKey: initialDiscoverSeriesKey,
+      })
+    : "";
+  const initialHydratedDiscoverSimilarSlice = untrack(() => {
+    const slice = data.discover_similar_slice;
+    if (!slice || initialSimilarFilterKey === "") return null;
+    const expectedKey = buildDiscoverFilterKey({
+      sourceId:
+        data.discover_source_notice !== null ? null : initialDiscoverSourceId,
+      similarToRead: initialSimilarToRead,
+      similarToCandidate: initialSimilarToCandidate,
+      excludeGenres: initialDiscoverExcludeGenres,
+      yearKey: initialDiscoverYearKey,
+      lengthKey: initialDiscoverLength,
+      seriesKey: initialDiscoverSeriesKey,
+    });
+    return buildDiscoverSliceFilterKey(slice) === expectedKey ? slice : null;
+  });
   const initialHydratedDiscoverSourceSlice = untrack(() =>
     !initialHydratedDiscoverSimilarSlice &&
     initialDiscoverSourceId !== null &&
-    data.discover_source_slice?.source_id === initialDiscoverSourceId &&
-    buildDiscoverExcludeKey(data.discover_source_slice?.exclude_genres) ===
-      initialDiscoverExcludeKey
+    data.discover_source_slice &&
+    buildDiscoverSliceFilterKey(data.discover_source_slice) ===
+      initialDiscoverFilterKey
       ? data.discover_source_slice
+      : null,
+  );
+  const initialHydratedDiscoverFilteredSliceCandidate = untrack(() =>
+    !initialHydratedDiscoverSimilarSlice &&
+    !initialHydratedDiscoverSourceSlice &&
+    initialDiscoverSourceId === null &&
+    initialSimilarFilterKey === "" &&
+    initialHasDiscoverUrlFilter &&
+    data.discover_filtered_slice &&
+    buildDiscoverSliceFilterKey(data.discover_filtered_slice) ===
+      initialDiscoverFilterKey
+      ? data.discover_filtered_slice
       : null,
   );
   const initialHydratedDiscoverExcludeSlice = untrack(() =>
     !initialHydratedDiscoverSimilarSlice &&
     !initialHydratedDiscoverSourceSlice &&
+    !initialHydratedDiscoverFilteredSliceCandidate &&
     initialDiscoverSourceId === null &&
     initialSimilarFilterKey === "" &&
-    initialDiscoverExcludeKey !== "" &&
+    initialHasDiscoverUrlFilter &&
     data.discover_exclude_slice &&
-    buildDiscoverExcludeKey(data.discover_exclude_slice.exclude_genres) ===
-      initialDiscoverExcludeKey
+    buildDiscoverSliceFilterKey(data.discover_exclude_slice) ===
+      initialDiscoverFilterKey
       ? data.discover_exclude_slice
       : null,
   );
   const initialHydratedDiscoverFilteredSlice =
     initialHydratedDiscoverSimilarSlice ??
     initialHydratedDiscoverSourceSlice ??
+    initialHydratedDiscoverFilteredSliceCandidate ??
     initialHydratedDiscoverExcludeSlice;
   let discoverSimilarAnchor = $state<SimilarAnchor | null>(
     initialHydratedDiscoverSimilarSlice?.similar_anchor ?? null,
@@ -692,10 +769,10 @@
     untrack(
       () =>
         (Boolean(data.recommendation_run_id) &&
-          !initialHydratedDiscoverExcludeSlice) ||
+          !initialHydratedDiscoverExcludeSlice &&
+          !initialHydratedDiscoverFilteredSliceCandidate) ||
         (initialHydrated.discover &&
-          initialDiscoverSourceId === null &&
-          initialDiscoverExcludeKey === "" &&
+          !initialHasDiscoverUrlFilter &&
           !initialHydratedDiscoverFilteredSlice &&
           !data.discover_source_notice &&
           !initialSplitBooks.discoverBooks.some(
@@ -743,24 +820,9 @@
     Boolean(initialHydratedDiscoverFilteredSlice?.has_more),
   );
   let filteredDiscoverLoadedKey = $state(
-    initialHydratedDiscoverSimilarSlice
-      ? buildDiscoverFilterKey({
-          sourceId: initialHydratedDiscoverSimilarSlice.source_id ?? null,
-          similarToRead: initialHydratedDiscoverSimilarSlice.similar_to_read,
-          similarToCandidate:
-            initialHydratedDiscoverSimilarSlice.similar_to_candidate,
-          excludeGenres: initialHydratedDiscoverSimilarSlice.exclude_genres,
-        })
-      : initialHydratedDiscoverSourceSlice
-        ? buildDiscoverFilterKey({
-            sourceId: initialHydratedDiscoverSourceSlice.source_id,
-            excludeGenres: initialHydratedDiscoverSourceSlice.exclude_genres,
-          })
-        : initialHydratedDiscoverExcludeSlice
-          ? buildDiscoverFilterKey({
-              excludeGenres: initialHydratedDiscoverExcludeSlice.exclude_genres,
-            })
-          : "",
+    initialHydratedDiscoverFilteredSlice
+      ? buildDiscoverSliceFilterKey(initialHydratedDiscoverFilteredSlice)
+      : "",
   );
   let filteredDiscoverCommitted = $state(
     Boolean(initialHydratedDiscoverFilteredSlice),
@@ -958,6 +1020,9 @@
   );
   let previousDataDiscoverSimilarSlice: (typeof data.discover_similar_slice) | null = untrack(
     () => data.discover_similar_slice ?? null,
+  );
+  let previousDataDiscoverFilteredSlice: (typeof data.discover_filtered_slice) | null = untrack(
+    () => data.discover_filtered_slice ?? null,
   );
   let previousDataDiscoverExcludeSlice: (typeof data.discover_exclude_slice) | null = untrack(
     () => data.discover_exclude_slice ?? null,
@@ -7397,9 +7462,14 @@
     const split = splitOverviewBooks(data.books);
     hydratedSlices = nextHydrated;
     discoverSessionInitializedOverride =
-      (Boolean(data.recommendation_run_id) && !data.discover_exclude_slice) ||
+      (Boolean(data.recommendation_run_id) &&
+        !data.discover_exclude_slice &&
+        !data.discover_filtered_slice) ||
       (nextHydrated.discover &&
         !data.discover_exclude_slice &&
+        !data.discover_filtered_slice &&
+        !data.discover_source_slice &&
+        !data.discover_similar_slice &&
         !split.discoverBooks.some((book) => book.status === "recommended") &&
         !data.recommendations_has_more &&
         !(
@@ -7428,6 +7498,7 @@
     previousDataDecisionSlice = data.decision_slice ?? null;
     previousDataDiscoverSourceSlice = data.discover_source_slice ?? null;
     previousDataDiscoverSimilarSlice = data.discover_similar_slice ?? null;
+    previousDataDiscoverFilteredSlice = data.discover_filtered_slice ?? null;
     previousDataDiscoverExcludeSlice = data.discover_exclude_slice ?? null;
     previousDataDiscoverSourceNotice = data.discover_source_notice ?? null;
     discoverSourceNotice = data.discover_source_notice ?? null;
@@ -7578,6 +7649,7 @@
     const nextDecisionSlice = data.decision_slice ?? null;
     const nextDiscoverSourceSlice = data.discover_source_slice ?? null;
     const nextDiscoverSimilarSlice = data.discover_similar_slice ?? null;
+    const nextDiscoverFilteredSlice = data.discover_filtered_slice ?? null;
     const nextDiscoverExcludeSlice = data.discover_exclude_slice ?? null;
     const nextDiscoverSourceNotice = data.discover_source_notice ?? null;
     if (
@@ -7591,6 +7663,7 @@
       previousDataDecisionSlice === nextDecisionSlice &&
       previousDataDiscoverSourceSlice === nextDiscoverSourceSlice &&
       previousDataDiscoverSimilarSlice === nextDiscoverSimilarSlice &&
+      previousDataDiscoverFilteredSlice === nextDiscoverFilteredSlice &&
       previousDataDiscoverExcludeSlice === nextDiscoverExcludeSlice &&
       previousDataDiscoverSourceNotice === nextDiscoverSourceNotice
     ) {
@@ -7621,6 +7694,8 @@
       previousDataDiscoverSourceSlice !== nextDiscoverSourceSlice;
     const discoverSimilarSliceChanged =
       previousDataDiscoverSimilarSlice !== nextDiscoverSimilarSlice;
+    const discoverFilteredSliceChanged =
+      previousDataDiscoverFilteredSlice !== nextDiscoverFilteredSlice;
     const discoverExcludeSliceChanged =
       previousDataDiscoverExcludeSlice !== nextDiscoverExcludeSlice;
     const discoverSourceNoticeChanged =
@@ -7637,6 +7712,7 @@
     previousDataDecisionSlice = nextDecisionSlice;
     previousDataDiscoverSourceSlice = nextDiscoverSourceSlice;
     previousDataDiscoverSimilarSlice = nextDiscoverSimilarSlice;
+    previousDataDiscoverFilteredSlice = nextDiscoverFilteredSlice;
     previousDataDiscoverExcludeSlice = nextDiscoverExcludeSlice;
     previousDataDiscoverSourceNotice = nextDiscoverSourceNotice;
     if (discoverSourceNoticeChanged) {
@@ -7721,23 +7797,16 @@
         unfilteredDiscoverHasMore = nextRecommendationsHasMore;
       }
       const discoverSimilarSliceKey = nextDiscoverSimilarSlice
-        ? buildDiscoverFilterKey({
-            sourceId: nextDiscoverSimilarSlice.source_id ?? null,
-            similarToRead: nextDiscoverSimilarSlice.similar_to_read,
-            similarToCandidate: nextDiscoverSimilarSlice.similar_to_candidate,
-            excludeGenres: nextDiscoverSimilarSlice.exclude_genres,
-          })
+        ? buildDiscoverSliceFilterKey(nextDiscoverSimilarSlice)
         : "";
       const discoverSliceKey = nextDiscoverSourceSlice
-        ? buildDiscoverFilterKey({
-            sourceId: nextDiscoverSourceSlice.source_id,
-            excludeGenres: nextDiscoverSourceSlice.exclude_genres,
-          })
+        ? buildDiscoverSliceFilterKey(nextDiscoverSourceSlice)
+        : "";
+      const discoverFilteredSliceKey = nextDiscoverFilteredSlice
+        ? buildDiscoverSliceFilterKey(nextDiscoverFilteredSlice)
         : "";
       const discoverExcludeSliceKey = nextDiscoverExcludeSlice
-        ? buildDiscoverFilterKey({
-            excludeGenres: nextDiscoverExcludeSlice.exclude_genres,
-          })
+        ? buildDiscoverSliceFilterKey(nextDiscoverExcludeSlice)
         : "";
       const currentDiscoverFilterKey = untrack(() => activeDiscoverFilterKey);
       const currentFilteredOffset = untrack(() => filteredDiscoverOffset);
@@ -7762,6 +7831,17 @@
         filteredDiscoverOffset = nextDiscoverSourceSlice.items.length;
         filteredDiscoverHasMore = Boolean(nextDiscoverSourceSlice.has_more);
         filteredDiscoverLoadedKey = discoverSliceKey;
+        filteredDiscoverCommitted = true;
+        filteredDiscoverPending = false;
+      } else if (
+        nextDiscoverFilteredSlice &&
+        currentDiscoverFilterKey === discoverFilteredSliceKey &&
+        (discoverFilteredSliceChanged || currentFilteredOffset <= 24)
+      ) {
+        filteredDiscoverBooks = nextDiscoverFilteredSlice.items;
+        filteredDiscoverOffset = nextDiscoverFilteredSlice.items.length;
+        filteredDiscoverHasMore = Boolean(nextDiscoverFilteredSlice.has_more);
+        filteredDiscoverLoadedKey = discoverFilteredSliceKey;
         filteredDiscoverCommitted = true;
         filteredDiscoverPending = false;
       } else if (
@@ -8263,6 +8343,7 @@
           excludeGenres: discoverExcludedGenres,
           publishedAfter: discoverPublishedAfter,
           publishedBefore: discoverPublishedBefore,
+          length: discoverLength,
           seriesMode: discoverSeriesMode,
           clearDigestPeriod: !digestMode,
         });

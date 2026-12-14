@@ -4104,4 +4104,296 @@ describe("+page.svelte URL state & Read history initial render", () => {
     },
     30_000,
   );
+
+  it(
+    "hydrates length, publication year, series, and combined SSR slices with zero mount-time re-fetch and preserves length when clearing an invalid source",
+    async () => {
+      const activeSources = [
+        {
+          id: 14,
+          label: "Tor.com Sci-Fi",
+          name: "Tor.com Sci-Fi",
+          url: "https://example.org/tor.xml",
+          kind: "web",
+          lifecycle: "permanent",
+          enabled: 1,
+          is_default: 0,
+          is_custom: true,
+          filters: { include_genres: [], exclude_genres: [] },
+        },
+        {
+          id: 19,
+          label: "Paused Speculative Feed",
+          name: "Paused Speculative Feed",
+          url: "https://example.org/paused.xml",
+          kind: "web",
+          lifecycle: "permanent",
+          enabled: 0,
+          is_default: 0,
+          is_custom: true,
+          filters: { include_genres: [], exclude_genres: [] },
+        },
+      ];
+      const filteredBook = {
+        id: 811,
+        recommendation_run_id: "run-filtered-1",
+        title: "Compact Starfield",
+        author: "A. Novelist",
+        cover_url: "",
+        source_url: "https://example.org/compact-starfield",
+        source_id: 14,
+        source_name: "Tor.com Sci-Fi",
+        source_enabled: true,
+        quality_status: "accepted",
+        published_on: "2023-05-01",
+        published_kind: "publication",
+        genres: ["Science Fiction"],
+        series_label: null,
+        score: 95,
+        metadata_confidence: 0.9,
+        synopsis: "Short standalone sci-fi.",
+        explanation: ["Matches your sci-fi reads"],
+        reason: "Matches your sci-fi reads",
+        status: "recommended",
+      };
+
+      // 1. SSR renders discover_filtered_slice for length + year + series without loading state
+      mockPage.url = new URL(
+        "http://bookward.test/?length=short&published_after=2020&published_before=2025&series=standalone",
+      );
+      mockPage.shallow = null;
+      const filteredSsrData = await load({
+        url: mockPage.url,
+        data: {
+          ...createPageData(),
+          recommendation_run_id: "",
+          books: [],
+          recommendation_genres: [],
+          hydrated: { discover: true, saved: false, decisions: false, history: false },
+          sources: activeSources,
+          discover_filtered_slice: {
+            exclude_genres: [],
+            length: "short",
+            published_after: 2020,
+            published_before: 2025,
+            series_mode: "standalone",
+            items: [filteredBook],
+            has_more: false,
+            recommendation_run_id: "run-filtered-1",
+          },
+          discover_source_slice: null,
+          discover_similar_slice: null,
+          discover_exclude_slice: null,
+          discover_source_notice: null,
+        } as never,
+      } as never);
+      const filteredSsr = render(Page, {
+        props: { data: filteredSsrData as never, form: null },
+      });
+      expect(filteredSsr.body).toContain("Compact Starfield");
+      expect(filteredSsr.body).not.toContain("Searching recommendations");
+      expect(filteredSsr.body).not.toContain("No books match these filters");
+
+      // 2. Client hydration for single length filter and combined source+exclude+length+year+series
+      // fires zero duplicate /api/recommendations fetches on mount, and clearing an invalid source preserves length.
+      const singleLengthData = {
+        ...createPageData(),
+        recommendation_run_id: "",
+        books: [],
+        recommendations_has_more: false,
+        recommendation_genres: [],
+        hydrated: { discover: true, saved: false, decisions: false, history: false },
+        recommendedCandidateCount: 1,
+        sources: activeSources,
+        discover_filtered_slice: {
+          exclude_genres: [],
+          length: "short",
+          published_after: null,
+          published_before: null,
+          series_mode: "all",
+          items: [filteredBook],
+          has_more: false,
+          recommendation_run_id: "run-length-1",
+        },
+        discover_source_slice: null,
+        discover_similar_slice: null,
+        discover_exclude_slice: null,
+        discover_source_notice: null,
+        initialSourcesView: null,
+        initialSettingsView: null,
+      };
+      const combinedSourceData = {
+        ...createPageData(),
+        recommendation_run_id: "",
+        books: [],
+        recommendations_has_more: false,
+        recommendation_genres: [],
+        hydrated: { discover: true, saved: false, decisions: false, history: false },
+        recommendedCandidateCount: 1,
+        sources: activeSources,
+        discover_source_slice: {
+          source_id: 14,
+          exclude_genres: ["Romance"],
+          length: "short",
+          published_after: 2020,
+          published_before: 2025,
+          series_mode: "standalone",
+          items: [filteredBook],
+          has_more: false,
+          recommendation_run_id: "run-combined-1",
+        },
+        discover_filtered_slice: null,
+        discover_similar_slice: null,
+        discover_exclude_slice: null,
+        discover_source_notice: null,
+        initialSourcesView: null,
+        initialSettingsView: null,
+      };
+      const pausedSourceWithLengthData = {
+        ...createPageData(),
+        recommendation_run_id: "",
+        books: [],
+        recommendations_has_more: false,
+        recommendation_genres: [],
+        hydrated: { discover: true, saved: false, decisions: false, history: false },
+        recommendedCandidateCount: 1,
+        sources: activeSources,
+        discover_source_slice: null,
+        discover_filtered_slice: null,
+        discover_similar_slice: null,
+        discover_exclude_slice: null,
+        discover_source_notice: {
+          reason: "paused",
+          source_id: 19,
+          label: "Paused Speculative Feed",
+        },
+        initialSourcesView: null,
+        initialSettingsView: null,
+      };
+
+      const bundle = await compileSvelteClientBundle({
+        entryFile: "src/routes/__discover_filtered_ssr_entry.ts",
+        includeTailwindAndLayoutCss: false,
+        files: {
+          "src/routes/__discover_filtered_ssr_entry.ts": `
+            import { mount, unmount } from 'svelte';
+            import Page from './+page.svelte';
+            import { page } from '$app/state';
+
+            const filteredBook = ${JSON.stringify(filteredBook)};
+            const scenarios = {
+              singleLength: {
+                url: 'http://bookward.test/?length=short',
+                data: ${JSON.stringify(singleLengthData)},
+              },
+              combinedSource: {
+                url: 'http://bookward.test/?source=14&exclude_genre=Romance&length=short&published_after=2020&published_before=2025&series=standalone',
+                data: ${JSON.stringify(combinedSourceData)},
+              },
+              pausedSourceWithLength: {
+                url: 'http://bookward.test/?source=19&length=short&series=standalone',
+                data: ${JSON.stringify(pausedSourceWithLengthData)},
+              },
+            };
+
+            let currentApp = null;
+            window.__recommendationFetches = [];
+            window.fetch = async (input) => {
+              const url = new URL(typeof input === 'string' ? input : input.toString(), window.location.origin);
+              if (url.pathname === '/api/recommendations') {
+                window.__recommendationFetches.push(url.search);
+                return new Response(
+                  JSON.stringify({
+                    items: [filteredBook],
+                    has_more: false,
+                    recommendation_run_id: 'run-client-1',
+                  }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+            };
+            navigator.sendBeacon = () => true;
+
+            window.__mountScenario = (name) => {
+              if (currentApp) {
+                unmount(currentApp);
+                currentApp = null;
+              }
+              window.__recommendationFetches = [];
+              const scenario = scenarios[name];
+              const nextUrl = new URL(scenario.url);
+              window.history.replaceState({}, '', nextUrl.toString());
+              page.url = nextUrl;
+              page.data = scenario.data;
+              const target = document.getElementById('app');
+              target.innerHTML = '';
+              currentApp = mount(Page, {
+                target,
+                props: { data: page.data, form: null },
+              });
+            };
+          `,
+        },
+      });
+
+      const session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+      try {
+        await session.loadBundle(bundle);
+        const result = await session.evaluate<{
+          singleLengthHasBook: boolean;
+          singleLengthFetchesOnMount: number;
+          combinedHasBook: boolean;
+          combinedFetchesOnMount: number;
+          cleanedUrlSearch: string;
+          cleanedHasSourceParam: boolean;
+          cleanedLengthParam: string | null;
+          cleanedSeriesParam: string | null;
+        }>(`
+          (async () => {
+            window.__mountScenario('singleLength');
+            await new Promise((r) => setTimeout(r, 300));
+            const singleLengthHasBook = (document.body.textContent || '').includes('Compact Starfield');
+            const singleLengthFetchesOnMount = window.__recommendationFetches.length;
+
+            window.__mountScenario('combinedSource');
+            await new Promise((r) => setTimeout(r, 300));
+            const combinedHasBook = (document.body.textContent || '').includes('Compact Starfield');
+            const combinedFetchesOnMount = window.__recommendationFetches.length;
+
+            window.__mountScenario('pausedSourceWithLength');
+            const deadline = Date.now() + 3000;
+            while (
+              Date.now() < deadline &&
+              new URL(window.location.href).searchParams.has('source')
+            ) {
+              await new Promise((r) => setTimeout(r, 25));
+            }
+            const cleanedUrl = new URL(window.location.href);
+            return {
+              singleLengthHasBook,
+              singleLengthFetchesOnMount,
+              combinedHasBook,
+              combinedFetchesOnMount,
+              cleanedUrlSearch: cleanedUrl.search,
+              cleanedHasSourceParam: cleanedUrl.searchParams.has('source'),
+              cleanedLengthParam: cleanedUrl.searchParams.get('length'),
+              cleanedSeriesParam: cleanedUrl.searchParams.get('series'),
+            };
+          })()
+        `);
+
+        expect(result.singleLengthHasBook).toBe(true);
+        expect(result.singleLengthFetchesOnMount).toBe(0);
+        expect(result.combinedHasBook).toBe(true);
+        expect(result.combinedFetchesOnMount).toBe(0);
+        expect(result.cleanedHasSourceParam).toBe(false);
+        expect(result.cleanedLengthParam).toBe("short");
+        expect(result.cleanedSeriesParam).toBe("standalone");
+      } finally {
+        await session.close();
+      }
+    },
+    30_000,
+  );
 });
