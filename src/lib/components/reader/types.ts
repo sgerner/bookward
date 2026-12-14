@@ -319,6 +319,7 @@ export type ReadingHistoryItem = {
   source: string;
   created_at: string;
   review?: string;
+  exclude_from_recommendations?: boolean;
   rank_score: number | null;
   algorithm_score: number | null;
   algorithm_explanation: string[];

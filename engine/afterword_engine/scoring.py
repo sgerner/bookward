@@ -550,7 +550,8 @@ def _filter_rated_reads(read_history) -> list[dict]:
     return [
         dict(row)
         for row in read_history
-        if isinstance(row.get("rating"), (int, float))
+        if not bool(row.get("exclude_from_recommendations"))
+        and isinstance(row.get("rating"), (int, float))
         and not isinstance(row.get("rating"), bool)
         and 0 < row["rating"] <= 5
     ]

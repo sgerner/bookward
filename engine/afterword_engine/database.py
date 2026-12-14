@@ -145,6 +145,7 @@ LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION = 47
 READS_REVIEW_MIGRATION_VERSION = 48
 CANDIDATES_NOTE_MIGRATION_VERSION = 50
 PAGE_COUNT_MIGRATION_VERSION = 51
+READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION = 52
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2428,6 +2429,12 @@ MIGRATIONS = [
         """
         ALTER TABLE candidates ADD COLUMN page_count INTEGER;
         ALTER TABLE reads ADD COLUMN page_count INTEGER;
+        """,
+    ),
+    (
+        READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN exclude_from_recommendations INTEGER NOT NULL DEFAULT 0;
         """,
     ),
 ]
