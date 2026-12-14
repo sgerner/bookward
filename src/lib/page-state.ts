@@ -10,6 +10,7 @@ import {
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "dnf" | "read";
 export type SeriesMode = "all" | "standalone" | "started_series";
+export type ReleaseStatus = "all" | "published" | "upcoming";
 export type HydratedOverviewSlices = {
   discover: boolean;
   saved: boolean;
@@ -90,6 +91,9 @@ export type UrlViewState = {
   discoverPublishedBefore?: number | null;
   savedPublishedAfter?: number | null;
   savedPublishedBefore?: number | null;
+  releaseStatus?: ReleaseStatus;
+  discoverReleaseStatus?: ReleaseStatus;
+  savedReleaseStatus?: ReleaseStatus;
   seriesMode?: SeriesMode;
   discoverSeriesMode?: SeriesMode;
   savedSeriesMode?: SeriesMode;
@@ -310,12 +314,134 @@ const VALID_SERIES_MODES = new Set<SeriesMode>([
   "standalone",
   "started_series",
 ]);
+const VALID_RELEASE_STATUSES = new Set<ReleaseStatus>([
+  "all",
+  "published",
+  "upcoming",
+]);
+const RELEASE_DATE_DAY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/;
+const RELEASE_DATE_MONTH_PATTERN = /^(\d{4})-(\d{2})$/;
+const RELEASE_DATE_YEAR_PATTERN = /^(\d{4})$/;
 
 export function readSeriesMode(value: string | null | undefined): SeriesMode {
   const cleaned = value?.trim().toLowerCase() ?? "";
   return VALID_SERIES_MODES.has(cleaned as SeriesMode)
     ? (cleaned as SeriesMode)
     : "all";
+}
+
+export function readReleaseStatus(
+  value: string | null | undefined,
+): ReleaseStatus {
+  const cleaned = value?.trim().toLowerCase() ?? "";
+  return VALID_RELEASE_STATUSES.has(cleaned as ReleaseStatus)
+    ? (cleaned as ReleaseStatus)
+    : "all";
+}
+
+export function classifyBookReleaseStatus(
+  publishedOn: string | null | undefined,
+  publishedKind: string | null | undefined = null,
+  today: Date = new Date(),
+): "published" | "upcoming" | null {
+  if (typeof publishedOn !== "string") return null;
+  const raw = publishedOn.trim();
+  if (!raw) return null;
+  const refYear = today.getFullYear();
+  const refMonth = today.getMonth() + 1;
+  const refDay = today.getDate();
+  const kind =
+    typeof publishedKind === "string"
+      ? publishedKind.trim().toLowerCase()
+      : "";
+
+  const dayMatch = RELEASE_DATE_DAY_PATTERN.exec(raw);
+  if (dayMatch) {
+    const year = Number(dayMatch[1]);
+    const month = Number(dayMatch[2]);
+    const day = Number(dayMatch[3]);
+    if (
+      year < MIN_PUBLICATION_YEAR ||
+      year > MAX_PUBLICATION_YEAR ||
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > 31
+    ) {
+      return null;
+    }
+    const parsed = new Date(year, month - 1, day);
+    if (
+      parsed.getFullYear() !== year ||
+      parsed.getMonth() !== month - 1 ||
+      parsed.getDate() !== day
+    ) {
+      return null;
+    }
+    if (kind === "year") {
+      return year > refYear ? "upcoming" : "published";
+    }
+    if (kind === "month") {
+      return year > refYear || (year === refYear && month > refMonth)
+        ? "upcoming"
+        : "published";
+    }
+    return year > refYear ||
+      (year === refYear &&
+        (month > refMonth || (month === refMonth && day > refDay)))
+      ? "upcoming"
+      : "published";
+  }
+
+  const monthMatch = RELEASE_DATE_MONTH_PATTERN.exec(raw);
+  if (monthMatch) {
+    const year = Number(monthMatch[1]);
+    const month = Number(monthMatch[2]);
+    if (
+      year < MIN_PUBLICATION_YEAR ||
+      year > MAX_PUBLICATION_YEAR ||
+      month < 1 ||
+      month > 12
+    ) {
+      return null;
+    }
+    if (kind === "year") {
+      return year > refYear ? "upcoming" : "published";
+    }
+    return year > refYear || (year === refYear && month > refMonth)
+      ? "upcoming"
+      : "published";
+  }
+
+  const yearMatch = RELEASE_DATE_YEAR_PATTERN.exec(raw);
+  if (yearMatch) {
+    const year = Number(yearMatch[1]);
+    if (year < MIN_PUBLICATION_YEAR || year > MAX_PUBLICATION_YEAR) {
+      return null;
+    }
+    return year > refYear ? "upcoming" : "published";
+  }
+
+  return null;
+}
+
+export function isBookUpcomingRelease(
+  publishedOn: string | null | undefined,
+  publishedKind: string | null | undefined = null,
+  today: Date = new Date(),
+): boolean {
+  return classifyBookReleaseStatus(publishedOn, publishedKind, today) === "upcoming";
+}
+
+export function matchesBookReleaseStatus(
+  publishedOn: string | null | undefined,
+  publishedKind: string | null | undefined,
+  releaseStatus: ReleaseStatus,
+  today: Date = new Date(),
+): boolean {
+  const normalized = readReleaseStatus(releaseStatus);
+  if (normalized === "all") return true;
+  return classifyBookReleaseStatus(publishedOn, publishedKind, today) === normalized;
 }
 
 export function readView(value: string | null): View {
@@ -436,6 +562,7 @@ export function buildDiscoverFilterKey(params: {
   yearKey?: string | null;
   lengthKey?: string | null;
   seriesKey?: string | null;
+  releaseStatusKey?: string | null;
 }): string {
   const search = (params.search ?? "").trim().toLowerCase();
   const genre = (params.genre ?? "").trim().toLowerCase();
@@ -452,7 +579,8 @@ export function buildDiscoverFilterKey(params: {
   const yearKey = params.yearKey ?? ":";
   const lengthKey = params.lengthKey ?? "";
   const seriesKey = params.seriesKey ?? "";
-  return `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}`;
+  const releaseStatusKey = params.releaseStatusKey ?? "";
+  return `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${releaseStatusKey}`;
 }
 
 function areGenreListsEqual(
@@ -523,6 +651,10 @@ export function readUrlViewState(
           url.searchParams.get("published_before"),
         )
       : { publishedAfter: null, publishedBefore: null };
+  const releaseStatus: ReleaseStatus =
+    (view === "discover" && !digestMode) || view === "saved"
+      ? readReleaseStatus(url.searchParams.get("release_status"))
+      : "all";
   const seriesMode: SeriesMode =
     (view === "discover" && !digestMode) || view === "saved"
       ? readSeriesMode(url.searchParams.get("series"))
@@ -541,6 +673,7 @@ export function readUrlViewState(
     ...(excludeGenres.length > 0 ? { excludeGenres } : {}),
     ...(publishedAfter !== null ? { publishedAfter } : {}),
     ...(publishedBefore !== null ? { publishedBefore } : {}),
+    ...(releaseStatus !== "all" ? { releaseStatus } : {}),
     ...(seriesMode !== "all" ? { seriesMode } : {}),
     ...(length ? { length } : {}),
   };
@@ -558,6 +691,7 @@ export function buildViewUrl(
     excludeGenres?: readonly string[];
     publishedAfter?: number | null;
     publishedBefore?: number | null;
+    releaseStatus?: ReleaseStatus;
     seriesMode?: SeriesMode;
     length?: BookLengthBucket;
     clearDigestPeriod?: boolean;
@@ -638,6 +772,7 @@ export function buildViewUrl(
   url.searchParams.delete("exclude_genre");
   url.searchParams.delete("published_after");
   url.searchParams.delete("published_before");
+  url.searchParams.delete("release_status");
   url.searchParams.delete("series");
   url.searchParams.delete("length");
   if ((next.view === "discover" && !digestMode) || next.view === "saved") {
@@ -653,6 +788,10 @@ export function buildViewUrl(
     }
     if (publishedBefore !== null) {
       url.searchParams.set("published_before", String(publishedBefore));
+    }
+    const normalizedReleaseStatus = readReleaseStatus(next.releaseStatus);
+    if (normalizedReleaseStatus !== "all") {
+      url.searchParams.set("release_status", normalizedReleaseStatus);
     }
     const normalizedSeriesMode = readSeriesMode(next.seriesMode);
     if (normalizedSeriesMode !== "all") {
@@ -735,6 +874,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
   excludeGenres?: readonly string[];
   publishedAfter?: number | null;
   publishedBefore?: number | null;
+  releaseStatus?: ReleaseStatus;
   seriesMode?: SeriesMode;
   length?: BookLengthBucket;
   preserveDigestPeriod?: boolean;
@@ -749,6 +889,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
     excludeGenres: params.excludeGenres,
     publishedAfter: params.publishedAfter,
     publishedBefore: params.publishedBefore,
+    releaseStatus: params.releaseStatus,
     seriesMode: params.seriesMode,
     length: params.length,
     clearDigestPeriod: !params.preserveDigestPeriod,
@@ -883,6 +1024,28 @@ export function createUrlNavigationController(
           });
         }
       }
+      const nextReleaseStatus = readReleaseStatus(nextUrlState.releaseStatus);
+      if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
+        const previousReleaseStatus = readReleaseStatus(
+          previous.discoverReleaseStatus ?? previous.releaseStatus,
+        );
+        if (previousReleaseStatus !== nextReleaseStatus) {
+          options.setState({
+            discoverReleaseStatus: nextReleaseStatus,
+            releaseStatus: nextReleaseStatus,
+          });
+        }
+      } else if (nextUrlState.view === "saved") {
+        const previousReleaseStatus = readReleaseStatus(
+          previous.savedReleaseStatus ?? previous.releaseStatus,
+        );
+        if (previousReleaseStatus !== nextReleaseStatus) {
+          options.setState({
+            savedReleaseStatus: nextReleaseStatus,
+            releaseStatus: nextReleaseStatus,
+          });
+        }
+      }
       const nextSeriesMode = readSeriesMode(nextUrlState.seriesMode);
       if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
         const previousSeriesMode = readSeriesMode(
@@ -952,6 +1115,12 @@ export function createUrlNavigationController(
               current.discoverPublishedBefore ?? current.publishedBefore,
             )
           : { publishedAfter: null, publishedBefore: null };
+      const preservedReleaseStatus: ReleaseStatus =
+        !viewChanged && !exitingDigest
+          ? readReleaseStatus(
+              current.discoverReleaseStatus ?? current.releaseStatus,
+            )
+          : "all";
       const preservedSeriesMode: SeriesMode =
         !viewChanged && !exitingDigest
           ? readSeriesMode(current.discoverSeriesMode ?? current.seriesMode)
@@ -993,6 +1162,7 @@ export function createUrlNavigationController(
           excludeGenres: preservedExcludedGenres,
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
+          releaseStatus: preservedReleaseStatus,
           seriesMode: preservedSeriesMode,
           length: preservedLength,
           clearDigestPeriod: true,
@@ -1040,6 +1210,12 @@ export function createUrlNavigationController(
               current.discoverPublishedBefore ?? current.publishedBefore,
             )
           : { publishedAfter: null, publishedBefore: null };
+      const preservedReleaseStatus: ReleaseStatus =
+        !viewChanged && !exitingDigest
+          ? readReleaseStatus(
+              current.discoverReleaseStatus ?? current.releaseStatus,
+            )
+          : "all";
       const preservedSeriesMode: SeriesMode =
         !viewChanged && !exitingDigest
           ? readSeriesMode(current.discoverSeriesMode ?? current.seriesMode)
@@ -1081,6 +1257,7 @@ export function createUrlNavigationController(
           excludeGenres: preservedExcludedGenres,
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
+          releaseStatus: preservedReleaseStatus,
           seriesMode: preservedSeriesMode,
           length: preservedLength,
           clearDigestPeriod: true,
@@ -1190,6 +1367,12 @@ export function createUrlNavigationController(
               : view === "saved"
                 ? (current.savedPublishedBefore ?? null)
                 : null,
+          releaseStatus:
+            view === "discover" && !keepDigestMode
+              ? readReleaseStatus(current.discoverReleaseStatus)
+              : view === "saved"
+                ? readReleaseStatus(current.savedReleaseStatus)
+                : "all",
           seriesMode:
             view === "discover" && !keepDigestMode
               ? readSeriesMode(current.discoverSeriesMode)
@@ -1242,6 +1425,12 @@ export function createUrlNavigationController(
           : {}),
         ...(current.publishedBefore !== undefined
           ? { publishedBefore: null }
+          : {}),
+        ...(current.discoverReleaseStatus !== undefined
+          ? { discoverReleaseStatus: "all" }
+          : {}),
+        ...(current.releaseStatus !== undefined
+          ? { releaseStatus: "all" }
           : {}),
         ...(current.discoverSeriesMode !== undefined
           ? { discoverSeriesMode: "all" }
@@ -1384,6 +1573,7 @@ export type PagedRecommendationsQuery = {
   similarToCandidate?: number | null;
   publishedAfter?: number | null;
   publishedBefore?: number | null;
+  releaseStatus?: ReleaseStatus;
 };
 
 export type PagedRecommendationsResult<T> = {
@@ -1470,6 +1660,10 @@ export function buildRecommendationsSearchParams(
   }
   if (publishedBefore !== null) {
     params.set("published_before", String(publishedBefore));
+  }
+  const releaseStatus = readReleaseStatus(query.releaseStatus);
+  if (releaseStatus !== "all") {
+    params.set("release_status", releaseStatus);
   }
   return params;
 }

@@ -10,17 +10,21 @@ import {
   buildActiveWorkspaceReloadUrl,
   buildRecommendationsSearchParams,
   buildViewUrl,
+  classifyBookReleaseStatus,
   clearReadingHistoryScores,
   collectShortlistBookIds,
   computeShortlistTotalCount,
   createReadingHistoryScoreController,
   createUrlNavigationController,
   fetchRecommendationsPage,
+  isBookUpcomingRelease,
   isOneTimeSourceCompleted,
   isSameNavigationUrl,
   isScoreReadingHistorySort,
+  matchesBookReleaseStatus,
   normalizeHydratedSlices,
   parseReadingHistoryScoreIds,
+  readReleaseStatus,
   readUrlViewState,
   reconcilePagedBooks,
   resolveNeededHydrationTarget,
@@ -4757,6 +4761,147 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(currentUrl.pathname + currentUrl.search).toBe("/");
     expect(state.discoverLength).toBe("");
     expect(state.savedLength).toBe("long");
+  });
+
+  it("classifies release status accurately across day, demo, month, year, and invalid dates", () => {
+    const ref = new Date(2026, 5, 15); // 2026-06-15
+
+    expect(classifyBookReleaseStatus("2026-06-14", "day", ref)).toBe("published");
+    expect(classifyBookReleaseStatus("2026-06-15", "day", ref)).toBe("published");
+    expect(classifyBookReleaseStatus("2026-06-16", "day", ref)).toBe("upcoming");
+    expect(classifyBookReleaseStatus("2026-07-01", "demo", ref)).toBe("upcoming");
+    expect(classifyBookReleaseStatus("2026-06-15", "demo", ref)).toBe("published");
+
+    expect(classifyBookReleaseStatus("2026-05-01", "month", ref)).toBe("published");
+    expect(classifyBookReleaseStatus("2026-06-01", "month", ref)).toBe("published");
+    expect(classifyBookReleaseStatus("2026-07-01", "month", ref)).toBe("upcoming");
+    expect(classifyBookReleaseStatus("2026-07", "month", ref)).toBe("upcoming");
+
+    expect(classifyBookReleaseStatus("2026-01-01", "year", ref)).toBe("published");
+    expect(classifyBookReleaseStatus("2027-01-01", "year", ref)).toBe("upcoming");
+    expect(classifyBookReleaseStatus("2026", "year", ref)).toBe("published");
+    expect(classifyBookReleaseStatus("2027", "year", ref)).toBe("upcoming");
+
+    expect(classifyBookReleaseStatus(null, "day", ref)).toBeNull();
+    expect(classifyBookReleaseStatus("", "", ref)).toBeNull();
+    expect(classifyBookReleaseStatus("TBA", "day", ref)).toBeNull();
+    expect(classifyBookReleaseStatus("2026-02-30", "day", ref)).toBeNull();
+
+    expect(isBookUpcomingRelease("2026-06-16", "day", ref)).toBe(true);
+    expect(isBookUpcomingRelease("2026-06-15", "day", ref)).toBe(false);
+    expect(isBookUpcomingRelease(null, "day", ref)).toBe(false);
+
+    expect(matchesBookReleaseStatus(null, "", "all", ref)).toBe(true);
+    expect(matchesBookReleaseStatus(null, "", "published", ref)).toBe(false);
+    expect(matchesBookReleaseStatus(null, "", "upcoming", ref)).toBe(false);
+    expect(matchesBookReleaseStatus("2026-09-01", "day", "upcoming", ref)).toBe(true);
+    expect(matchesBookReleaseStatus("2026-09-01", "day", "published", ref)).toBe(false);
+    expect(readReleaseStatus("UPCOMING")).toBe("upcoming");
+    expect(readReleaseStatus("invalid")).toBe("all");
+  });
+
+  it("round-trips release_status in URLs and buildRecommendationsSearchParams and preserves per-view state", () => {
+    const upcomingDiscover = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      releaseStatus: "upcoming",
+    });
+    expect(upcomingDiscover.pathname + upcomingDiscover.search).toBe(
+      "/?release_status=upcoming",
+    );
+    expect(readUrlViewState(upcomingDiscover)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      releaseStatus: "upcoming",
+    });
+
+    const publishedShortlist = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      releaseStatus: "published",
+    });
+    expect(publishedShortlist.pathname + publishedShortlist.search).toBe(
+      "/?view=saved&release_status=published",
+    );
+    expect(readUrlViewState(publishedShortlist).releaseStatus).toBe("published");
+
+    const resetAll = buildViewUrl(upcomingDiscover, {
+      view: "discover",
+      releaseStatus: "all",
+    });
+    expect(resetAll.pathname + resetAll.search).toBe("/");
+    expect(readUrlViewState(resetAll).releaseStatus).toBeUndefined();
+
+    expect(
+      readUrlViewState(
+        new URL("http://bookward.test/?view=discover&digest=1&release_status=upcoming"),
+      ).releaseStatus,
+    ).toBeUndefined();
+
+    const upcomingParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      releaseStatus: "upcoming",
+      publishedAfter: 2026,
+      publishedBefore: 2026,
+    });
+    expect(upcomingParams.get("release_status")).toBe("upcoming");
+    expect(upcomingParams.get("published_after")).toBe("2026");
+    expect(upcomingParams.get("published_before")).toBe("2026");
+
+    const defaultParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      releaseStatus: "all",
+    });
+    expect(defaultParams.has("release_status")).toBe(false);
+
+    let currentUrl = new URL("http://bookward.test/?release_status=upcoming");
+    let state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      discoverReleaseStatus: "upcoming",
+      savedReleaseStatus: "published",
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL(currentUrl.href),
+      pushUrl: (nextUrl) => {
+        currentUrl = new URL(nextUrl.href);
+      },
+    });
+
+    controller.go("saved");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?view=saved&release_status=published",
+    );
+
+    controller.go("discover");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?release_status=upcoming",
+    );
+
+    controller.syncFromUrl(new URL("http://bookward.test/?release_status=published"));
+    expect(state.discoverReleaseStatus).toBe("published");
+    expect(state.savedReleaseStatus).toBe("published");
+
+    controller.goHome();
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverReleaseStatus).toBe("all");
+    expect(state.savedReleaseStatus).toBe("published");
   });
 });
 
