@@ -1308,7 +1308,10 @@ def _finish_read_work_identities_job(result: dict[str, Any]) -> None:
 def _rated_publication_years() -> dict[int, tuple[Any, Any]]:
     from .publication_year_metadata import attach_publication_years
 
-    rated = rows("SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id")
+    rated = rows(
+        "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 "
+        "AND COALESCE(exclude_from_recommendations, 0) = 0 ORDER BY id"
+    )
     with connect() as con:
         attach_publication_years(con, rated, [])
     return {
@@ -4115,6 +4118,7 @@ class ReadingHistoryRatingIn(BaseModel):
     read_at: str | None = Field(default=None, max_length=64)
     timezone: str | None = Field(default=None, max_length=64)
     review: str | None = None
+    exclude_from_recommendations: bool | None = None
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -4140,10 +4144,19 @@ class ReadingHistoryRatingIn(BaseModel):
     def validate_review(cls, value: Any) -> str | None:
         return _validate_read_review(value)
 
+    @field_validator("exclude_from_recommendations", mode="before")
+    @classmethod
+    def validate_exclude_from_recommendations(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        raise ValueError("exclude_from_recommendations must be a boolean")
+
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadingHistoryRatingIn":
-        if not ({"rating", "read_at", "review"} & self.model_fields_set):
-            raise ValueError("Provide rating, read_at, or review to update")
+        if not ({"rating", "read_at", "review", "exclude_from_recommendations"} & self.model_fields_set):
+            raise ValueError(
+                "Provide rating, read_at, review, or exclude_from_recommendations to update"
+            )
         return self
 
 
@@ -8053,7 +8066,8 @@ def reading_history():
             dict(item)
             for item in connection.execute(
                 "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
-                "openlibrary_work_id,additional_authors,review FROM reads "
+                "openlibrary_work_id,additional_authors,review,"
+                "exclude_from_recommendations FROM reads "
                 f"ORDER BY {READS_RECENT_ORDER_SQL}"
             ).fetchall()
         ]
@@ -8170,6 +8184,9 @@ def reading_history():
                     "source": raw["source"],
                     "created_at": raw["created_at"],
                     "review": str(raw.get("review") or ""),
+                    "exclude_from_recommendations": bool(
+                        raw.get("exclude_from_recommendations")
+                    ),
                     "rank_score": best_score,
                     "algorithm_score": None,
                     "algorithm_explanation": [],
@@ -8187,7 +8204,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     rating_updated = "rating" in payload.model_fields_set
     read_at_updated = "read_at" in payload.model_fields_set
     review_updated = "review" in payload.model_fields_set
-    affects_scoring = rating_updated or read_at_updated
+    exclude_updated = "exclude_from_recommendations" in payload.model_fields_set
+    affects_scoring = rating_updated or read_at_updated or exclude_updated
     normalized_read_at = (
         _normalize_read_at_input(payload.read_at, payload.timezone)
         if read_at_updated
@@ -8203,14 +8221,20 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         new_rating = payload.rating if rating_updated else existing["rating"]
         new_read_at = normalized_read_at if read_at_updated else existing["read_at"]
         new_review = (payload.review or "") if review_updated else str(existing["review"] or "")
+        new_exclude = (
+            int(bool(payload.exclude_from_recommendations))
+            if exclude_updated
+            else int(bool(existing["exclude_from_recommendations"]))
+        )
         new_source = str(existing["source"] or "manual")
         if new_source == "demo":
             new_source = "manual_history"
         elif read_at_updated and new_read_at is None and new_source == "manual":
             new_source = "manual_history"
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, source=?, review=? WHERE id=?",
-            (new_rating, new_read_at, new_source, new_review, read_id),
+            "UPDATE reads SET rating=?, read_at=?, source=?, review=?, "
+            "exclude_from_recommendations=? WHERE id=?",
+            (new_rating, new_read_at, new_source, new_review, new_exclude, read_id),
         )
         updated = dict(
             con.execute(
@@ -8218,7 +8242,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 (read_id,),
             ).fetchone()
         )
-        if affects_scoring:
+        if rating_updated or read_at_updated:
             try:
                 reconcile_read_outcomes_in_connection(
                     con,
@@ -8251,6 +8275,9 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         "source": updated.get("source") or "",
         "created_at": updated.get("created_at"),
         "review": str(updated.get("review") or ""),
+        "exclude_from_recommendations": bool(
+            updated.get("exclude_from_recommendations")
+        ),
         "job_id": job_id,
     }
 
@@ -9626,7 +9653,8 @@ def _load_reading_history_rater_inputs(
     raw_rated_reads = [
         dict(item)
         for item in connection.execute(
-            "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
+            "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 "
+            "AND COALESCE(exclude_from_recommendations, 0) = 0 ORDER BY id"
         ).fetchall()
     ]
     verified_metadata_rows = load_verified_read_metadata_rows_in_connection(connection)

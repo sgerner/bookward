@@ -112,7 +112,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		expect(body).toContain('<label for="genre-filter" class="block">Genre');
 	});
 
-	it('wires all nine filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
+	it('wires all ten filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
 		const pageOnlySource = readFileSync(
 			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
 			'utf8',
@@ -125,7 +125,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		);
 		const pageSource = `${pageOnlySource}\n${historyPanelMarkup}`;
 		const selects = collectLabeledSelects(parse(pageSource, { modern: true }).fragment);
-		expect(selects).toHaveLength(9);
+		expect(selects).toHaveLength(10);
 
 		const wiredBindings = selects.map((select) => {
 			expect(
@@ -186,6 +186,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 			{ label: 'Sort by', boundState: 'shortlistSort' },
 			{ label: 'Rating', boundState: 'readingHistoryRatingFilter' },
 			{ label: 'Source', boundState: 'readingHistorySourceFilter' },
+			{ label: 'Recommendations', boundState: 'readingHistoryExclusionFilter' },
 			{ label: 'Sort by', boundState: 'readingHistorySort' },
 		]);
 	});
@@ -733,8 +734,8 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 
 				selects[0].value = 'all';
 				selects[0].dispatchEvent(new Event('change', { bubbles: true }));
-				selects[2].value = 'title';
-				selects[2].dispatchEvent(new Event('change', { bubbles: true }));
+				selects[3].value = 'title';
+				selects[3].dispatchEvent(new Event('change', { bubbles: true }));
 				window.__flush();
 				const sortedByTitle = readTitles();
 
@@ -757,6 +758,9 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 			'Source for read books',
 		);
 		expect((await session.getAxSummary(`#${historyResult.selectIds[2]}`)).name).toBe(
+			'Recommendations for read books',
+		);
+		expect((await session.getAxSummary(`#${historyResult.selectIds[3]}`)).name).toBe(
 			'Sort by for read books',
 		);
 
