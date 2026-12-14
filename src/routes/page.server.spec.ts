@@ -216,6 +216,7 @@ describe("page actions", () => {
       "source_url",
       "status",
       "synopsis",
+      "tags",
       "title",
     ];
     const overview = {
@@ -340,6 +341,7 @@ describe("page actions", () => {
         isbn13: "9780000000005",
         isbn10: "0000000005",
         note: "",
+        tags: [],
       },
     ]);
     expect(Object.keys(result.decisions[0]).sort()).toEqual(pageBookKeys);
@@ -375,6 +377,7 @@ describe("page actions", () => {
         isbn13: "9780000000009",
         isbn10: "0000000009",
         note: "",
+        tags: [],
       },
     ]);
     expect(fetchMock.mock.calls[0][0]).toContain("/api/overview?recommendation_limit=24");

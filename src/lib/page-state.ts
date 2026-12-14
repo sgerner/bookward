@@ -10,6 +10,7 @@ import {
   normalizeShortlistSort,
   type ShortlistSort,
 } from "./shortlist-picker.js";
+import { MAX_PERSONAL_TAG_LENGTH } from "./personal-tags.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "dnf" | "read";
@@ -116,6 +117,8 @@ export type UrlViewState = {
   length?: BookLengthBucket;
   discoverLength?: BookLengthBucket;
   savedLength?: BookLengthBucket;
+  tag?: string;
+  savedTag?: string;
 };
 
 export type UrlLike = {
@@ -708,6 +711,10 @@ export function readUrlViewState(
   const length: BookLengthBucket = supportsViewFilters
     ? normalizeBookLength(url.searchParams.get("length"))
     : "";
+  const tag =
+    view === "saved"
+      ? (url.searchParams.get("tag")?.trim() ?? "").slice(0, MAX_PERSONAL_TAG_LENGTH)
+      : "";
   return {
     view,
     decisionFilter,
@@ -725,6 +732,7 @@ export function readUrlViewState(
     ...(seriesMode !== "all" ? { seriesMode } : {}),
     ...(authorFamiliarity !== "all" ? { authorFamiliarity } : {}),
     ...(length ? { length } : {}),
+    ...(tag ? { tag } : {}),
   };
 }
 
@@ -747,6 +755,7 @@ export function buildViewUrl(
     seriesMode?: SeriesMode;
     authorFamiliarity?: AuthorFamiliarity;
     length?: BookLengthBucket;
+    tag?: string;
     clearDigestPeriod?: boolean;
   },
 ): URL {
@@ -832,6 +841,7 @@ export function buildViewUrl(
   url.searchParams.delete("series");
   url.searchParams.delete("author_familiarity");
   url.searchParams.delete("length");
+  url.searchParams.delete("tag");
   if ((next.view === "discover" && !digestMode) || next.view === "saved") {
     const normalizedSearch = (next.searchQuery ?? "")
       .trim()
@@ -881,6 +891,14 @@ export function buildViewUrl(
     const normalizedLength = normalizeBookLength(next.length);
     if (normalizedLength) {
       url.searchParams.set("length", normalizedLength);
+    }
+    if (next.view === "saved") {
+      const normalizedTag = (next.tag ?? "")
+        .trim()
+        .slice(0, MAX_PERSONAL_TAG_LENGTH);
+      if (normalizedTag) {
+        url.searchParams.set("tag", normalizedTag);
+      }
     }
   }
   return url;
@@ -962,6 +980,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
   seriesMode?: SeriesMode;
   authorFamiliarity?: AuthorFamiliarity;
   length?: BookLengthBucket;
+  tag?: string;
   preserveDigestPeriod?: boolean;
 }): URL {
   return buildViewUrl(params.baseUrl, {
@@ -981,6 +1000,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
     seriesMode: params.seriesMode,
     authorFamiliarity: params.authorFamiliarity,
     length: params.length,
+    tag: params.tag,
     clearDigestPeriod: !params.preserveDigestPeriod,
   });
 }
@@ -1232,6 +1252,7 @@ export function createUrlNavigationController(
           });
         }
       }
+      const nextTag = (nextUrlState.tag ?? "").trim();
       const nextLength = normalizeBookLength(nextUrlState.length);
       if (nextUrlState.view === "discover" && !nextUrlState.digestMode) {
         const previousLength = normalizeBookLength(
@@ -1246,6 +1267,12 @@ export function createUrlNavigationController(
         );
         if (previousLength !== nextLength) {
           options.setState({ savedLength: nextLength, length: nextLength });
+        }
+      }
+      if (nextUrlState.view === "saved") {
+        const previousTag = (previous.savedTag ?? previous.tag ?? "").trim();
+        if (previousTag !== nextTag) {
+          options.setState({ savedTag: nextTag, tag: nextTag });
         }
       }
     },
@@ -1605,6 +1632,7 @@ export function createUrlNavigationController(
               : view === "saved"
                 ? normalizeBookLength(current.savedLength)
                 : "",
+          tag: view === "saved" ? (current.savedTag ?? "") : "",
           clearDigestPeriod: !keepDigestMode,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {

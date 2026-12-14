@@ -112,7 +112,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		expect(body).toContain('<label for="genre-filter" class="block">Genre');
 	});
 
-	it('wires all twelve filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
+	it('wires all fourteen filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
 		const pageOnlySource = readFileSync(
 			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
 			'utf8',
@@ -125,7 +125,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		);
 		const pageSource = `${pageOnlySource}\n${historyPanelMarkup}`;
 		const selects = collectLabeledSelects(parse(pageSource, { modern: true }).fragment);
-		expect(selects).toHaveLength(12);
+		expect(selects).toHaveLength(14);
 
 		const wiredBindings = selects.map((select) => {
 			expect(
@@ -176,6 +176,10 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 					'bind:value={() => (effectiveDiscoverSourceId !== null ? String(effectiveDiscoverSourceId) : ""), (next) => selectDiscoverSource(next ? Number(next) : null)}',
 			},
 			{
+				label: 'Tag',
+				boundState: 'bind:value={() => savedTag, (next) => setSavedTag(next)}',
+			},
+			{
 				label: 'Length',
 				boundState: 'bind:value={() => lengthForView(view), (next) => setLengthForView(view, next)}',
 			},
@@ -200,6 +204,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 			},
 			{ label: 'Rating', boundState: 'readingHistoryRatingFilter' },
 			{ label: 'Source', boundState: 'readingHistorySourceFilter' },
+			{ label: 'Tag', boundState: 'readingHistoryTagFilter' },
 			{ label: 'Recommendations', boundState: 'readingHistoryExclusionFilter' },
 			{ label: 'Sort by', boundState: 'readingHistorySort' },
 		]);
