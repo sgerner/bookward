@@ -631,6 +631,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 			initial: string[];
 			sortedByTitle: string[];
 			selectIds: string[];
+			sortSelectId: string;
 		}>(`
 			(() => {
 				const navButtons = Array.from(document.querySelectorAll('header nav button'));
@@ -649,6 +650,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 					initial,
 					sortedByTitle,
 					selectIds: selects.map((s) => s.id),
+					sortSelectId: sortSelect.id,
 				};
 			})()
 		`);
@@ -667,7 +669,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 		const shortlistAuthorAx = await session.getAxSummary(`#${shortlistOrder.selectIds[4]}`);
 		expect(shortlistAuthorAx.name).toBe('Author for shortlist');
 
-		const shortlistSortAx = await session.getAxSummary(`#${shortlistOrder.selectIds[5]}`);
+		const shortlistSortAx = await session.getAxSummary(`#${shortlistOrder.sortSelectId}`);
 		expect(shortlistSortAx.name).toBe('Sort by for shortlist');
 
 		// 2b. Shortlist genre exclusion: selecting an excluded genre filters cards, shows removable chip, and resolves conflicts with Genre
