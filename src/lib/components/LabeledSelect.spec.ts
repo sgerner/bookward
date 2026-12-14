@@ -193,7 +193,11 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 				boundState:
 					'bind:value={() => viewReleaseStatus, (next) => setReleaseStatusForView(view, next)}',
 			},
-			{ label: 'Sort by', boundState: 'shortlistSort' },
+			{
+				label: 'Sort by',
+				boundState:
+					'bind:value={() => shortlistSort, (next) => setShortlistSort(next)}',
+			},
 			{ label: 'Rating', boundState: 'readingHistoryRatingFilter' },
 			{ label: 'Source', boundState: 'readingHistorySourceFilter' },
 			{ label: 'Recommendations', boundState: 'readingHistoryExclusionFilter' },
@@ -636,7 +640,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 
 				const initial = Array.from(document.querySelectorAll('article h2')).map((h) => h.textContent?.trim() ?? '');
 				const selects = Array.from(document.querySelectorAll('main select'));
-				const sortSelect = selects[5];
+				const sortSelect = selects.find((s) => s.querySelector('option[value="title"]'));
 				sortSelect.value = 'title';
 				sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
 				window.__flush();
