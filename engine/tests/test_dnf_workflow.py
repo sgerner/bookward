@@ -255,3 +255,90 @@ def test_check_a_book_shows_did_not_finish_for_imported_and_local_dnf() -> None:
     assert annotated[0]["library_status"] == "did-not-finish"
     assert annotated[0]["candidate_id"] == local_cid
     assert annotated[1]["library_status"] == "did-not-finish"
+
+
+def test_repeat_same_status_feedback_is_idempotent_and_preserves_undo() -> None:
+    initialize(seed_demo=False)
+    cid = _seed_candidate(
+        title="The Ministry of Time",
+        author="Kaliane Bradley",
+        status="recommended",
+    )
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        first_save = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save"},
+            headers=headers,
+        )
+        assert first_save.status_code == 200, first_save.text
+        first_payload = first_save.json()
+        assert first_payload["status"] == "saved"
+        first_decision_id = first_payload["decision_id"]
+        assert isinstance(first_decision_id, int)
+
+        with connect() as con:
+            fb_count_before = con.execute(
+                "SELECT COUNT(*) FROM feedback WHERE candidate_id = ?", (cid,)
+            ).fetchone()[0]
+            ev_count_before = con.execute(
+                "SELECT COUNT(*) FROM recommendation_events WHERE candidate_id = ?",
+                (cid,),
+            ).fetchone()[0]
+
+        repeat_save = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save"},
+            headers=headers,
+        )
+        assert repeat_save.status_code == 200, repeat_save.text
+        assert repeat_save.json() == {"id": cid, "status": "saved"}
+
+        with connect() as con:
+            fb_count_after = con.execute(
+                "SELECT COUNT(*) FROM feedback WHERE candidate_id = ?", (cid,)
+            ).fetchone()[0]
+            ev_count_after = con.execute(
+                "SELECT COUNT(*) FROM recommendation_events WHERE candidate_id = ?",
+                (cid,),
+            ).fetchone()[0]
+        assert fb_count_after == fb_count_before
+        assert ev_count_after == ev_count_before
+
+        # Undo of the original save still restores the prior status.
+        undo_save = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": first_decision_id},
+            headers=headers,
+        )
+        assert undo_save.status_code == 200, undo_save.text
+        assert undo_save.json()["status"] == "recommended"
+
+        # Repeat DNF is also a no-op and preserves undo of the prior DNF transition.
+        first_dnf = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "dnf"},
+            headers=headers,
+        )
+        assert first_dnf.status_code == 200, first_dnf.text
+        dnf_decision_id = first_dnf.json()["decision_id"]
+        assert isinstance(dnf_decision_id, int)
+
+        repeat_dnf = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "dnf"},
+            headers=headers,
+        )
+        assert repeat_dnf.status_code == 200, repeat_dnf.text
+        assert repeat_dnf.json() == {"id": cid, "status": "dnf"}
+
+        undo_dnf = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": dnf_decision_id},
+            headers=headers,
+        )
+        assert undo_dnf.status_code == 200, undo_dnf.text
+        assert undo_dnf.json()["status"] == "recommended"
+

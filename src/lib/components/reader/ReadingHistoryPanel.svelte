@@ -180,6 +180,7 @@
     getSharedDateSession,
     getSharedRatingSession,
     getSharedReviewSession,
+    markCachedReadingHistoryExclusion,
     notifyCachedReadingHistoryItems,
     subscribeCachedReadingHistoryItems,
     type ReviewSessionState,
@@ -276,16 +277,28 @@
   let readingHistoryYearFilter = $state<ReadingHistoryYearFilter>("all");
   let tasteSummaryOpen = $state(true);
   let readingHistorySourceFilter = $state("all");
+  let readingHistoryExclusionFilter = $state<"all" | "included" | "excluded">(
+    "all",
+  );
   let readingHistorySort = $state<ReadingHistorySort>("recent");
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
   let readDateErrors = $state<Record<number, string>>({});
+  let pendingExclusionIds = $state<ReadonlySet<number>>(new Set());
+  let readExclusionErrors = $state<Record<number, string>>({});
 
   function clearReadDateError(id: number) {
     if (!(id in readDateErrors)) return;
     const nextErrors = { ...readDateErrors };
     delete nextErrors[id];
     readDateErrors = nextErrors;
+  }
+
+  function clearReadExclusionError(id: number) {
+    if (!(id in readExclusionErrors)) return;
+    const nextErrors = { ...readExclusionErrors };
+    delete nextErrors[id];
+    readExclusionErrors = nextErrors;
   }
 
   const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
@@ -424,6 +437,7 @@
       readDateDrafts = nextDrafts;
     }
     clearReadDateError(deletedId);
+    clearReadExclusionError(deletedId);
     reviewSession.evictItem(activeCacheKey, deletedId);
     if (removedViaCache || readingHistory.length !== beforeLen) {
       immediate = true;
@@ -535,15 +549,21 @@
   }
 
   const matchingReadingHistory = $derived.by(() => {
-    return synchronizedReadingHistory.filter(
-      (item) =>
+    return synchronizedReadingHistory.filter((item) => {
+      const excluded = Boolean(item.exclude_from_recommendations);
+      const matchesExclusion =
+        readingHistoryExclusionFilter === "all" ||
+        (readingHistoryExclusionFilter === "excluded" ? excluded : !excluded);
+      return (
         matchesReadingHistorySearch(item, decisionsSearch) &&
         matchesRatingFilter(item, readingHistoryRatingFilter) &&
         matchesAuthorFilter(item, readingHistoryAuthorFilter) &&
         matchesYearFilter(item, readingHistoryYearFilter) &&
+        matchesExclusion &&
         (activeReadingHistorySourceFilter === "all" ||
-          item.source === activeReadingHistorySourceFilter),
-    );
+          item.source === activeReadingHistorySourceFilter)
+      );
+    });
   });
 
   const readingHistoryScoresPending = $derived.by(() => {
@@ -641,6 +661,7 @@
       hasActiveFilter: Boolean(
         decisionsSearch.trim() ||
           hasActiveTasteFilters ||
+          readingHistoryExclusionFilter !== "all" ||
           activeReadingHistorySourceFilter !== "all",
       ),
     }),
@@ -965,6 +986,120 @@
     }
   }
 
+  async function toggleReadExclusion(item: ReadingHistoryItem) {
+    if (pendingExclusionIds.has(item.id)) return;
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const previousExcluded = Boolean(item.exclude_from_recommendations);
+    const nextExcluded = !previousExcluded;
+    const actionKey = `reading-history-exclude-${item.id}`;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    clearReadExclusionError(item.id);
+    const nextPending = new Set(pendingExclusionIds);
+    nextPending.add(item.id);
+    pendingExclusionIds = nextPending;
+
+    markCachedReadingHistoryExclusion(requestCacheKey, item.id, {
+      exclude_from_recommendations: nextExcluded,
+    });
+    if (!isStale()) {
+      readingHistory = readingHistory.map((entry) =>
+        entry.id === item.id
+          ? { ...entry, exclude_from_recommendations: nextExcluded }
+          : entry,
+      );
+    }
+
+    const trackedMutation = beginScoreMutation?.(actionKey);
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({ exclude_from_recommendations: nextExcluded }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        item?: {
+          exclude_from_recommendations?: boolean;
+          source?: string;
+        };
+        job_id?: string | null;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Recommendation exclusion could not be saved.",
+          ),
+        );
+      }
+      const committedExcluded =
+        typeof payload.item?.exclude_from_recommendations === "boolean"
+          ? payload.item.exclude_from_recommendations
+          : nextExcluded;
+      const committedSource =
+        typeof payload.item?.source === "string" && payload.item.source
+          ? payload.item.source
+          : undefined;
+      markCachedReadingHistoryExclusion(requestCacheKey, item.id, {
+        exclude_from_recommendations: committedExcluded,
+        ...(committedSource ? { source: committedSource } : {}),
+      });
+      if (!isStale()) {
+        readingHistory = readingHistory.map((entry) =>
+          entry.id === item.id
+            ? {
+                ...entry,
+                exclude_from_recommendations: committedExcluded,
+                ...(committedSource ? { source: committedSource } : {}),
+              }
+            : entry,
+        );
+        invalidateReadingHistoryScores();
+        onScoreJobQueued?.(actionKey, payload, trackedMutation?.seq);
+        announceActionSuccess(
+          committedExcluded
+            ? `Excluded ${item.title} from recommendations.`
+            : `Included ${item.title} in recommendations.`,
+        );
+      }
+    } catch (error) {
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Recommendation exclusion could not be saved.",
+      );
+      markCachedReadingHistoryExclusion(requestCacheKey, item.id, {
+        exclude_from_recommendations: previousExcluded,
+      });
+      if (!isStale()) {
+        readingHistory = readingHistory.map((entry) =>
+          entry.id === item.id
+            ? { ...entry, exclude_from_recommendations: previousExcluded }
+            : entry,
+        );
+        readExclusionErrors = {
+          ...readExclusionErrors,
+          [item.id]: errorMessage,
+        };
+        announceActionError(errorMessage);
+      }
+    } finally {
+      trackedMutation?.finish();
+      if (!isStale()) {
+        const remainingPending = new Set(pendingExclusionIds);
+        remainingPending.delete(item.id);
+        pendingExclusionIds = remainingPending;
+      }
+    }
+  }
+
   $effect(() => {
     const nextCacheKey = cacheKey;
     const currentRefreshVersion = scoreRefreshVersion;
@@ -981,11 +1116,14 @@
       readingHistory = entry.items;
       readDateDrafts = {};
       readDateErrors = {};
+      pendingExclusionIds = new Set();
+      readExclusionErrors = {};
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
       readingHistoryError = entry.error;
       readingHistoryRatingFilter = "all";
       readingHistoryAuthorFilter = null;
       readingHistoryYearFilter = "all";
+      readingHistoryExclusionFilter = "all";
       expandedReadingDetails = [];
       unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
         nextCacheKey,
@@ -1217,7 +1355,7 @@
         {/if}
       </section>
     {/if}
-    <div class="mb-5 grid gap-3 sm:grid-cols-3" role="group" aria-label="Filter and sort read books">
+    <div class="mb-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4" role="group" aria-label="Filter and sort read books">
       <LabeledSelect
         id="reading-history-rating-filter"
         class="block text-sm font-medium text-surface-800-200"
@@ -1246,6 +1384,19 @@
         {#each readingHistorySources as source (source)}
           <option value={source}>{readingSourceLabel(source)}</option>
         {/each}
+      </LabeledSelect>
+      <LabeledSelect
+        id="reading-history-recommendations-filter"
+        class="block text-sm font-medium text-surface-800-200"
+        selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
+        label="Recommendations"
+        srLabel="for read books"
+        bind:value={readingHistoryExclusionFilter}
+        onchange={() => (immediate = false)}
+      >
+        <option value="all">All reads</option>
+        <option value="included">Included in recs</option>
+        <option value="excluded">Excluded from recs</option>
       </LabeledSelect>
       <LabeledSelect
         class="block text-sm font-medium text-surface-800-200"
@@ -1295,6 +1446,8 @@
         {@const reviewDraft = readReviewDrafts[item.id] ?? savedReview}
         {@const reviewPending = pendingReadReviewIds.has(item.id)}
         {@const reviewUnchanged = normalizeReadReview(reviewDraft) === savedReview}
+        {@const excluded = Boolean(item.exclude_from_recommendations)}
+        {@const excludePending = pendingExclusionIds.has(item.id)}
         <article class="card min-w-0 preset-tonal-success p-4">
           <div class="flex flex-wrap items-start gap-3">
             <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary"><BookOpen size={16} /></span>
@@ -1310,6 +1463,12 @@
               {:else}
                 <span class="badge preset-tonal-surface">Unrated</span>
               {/if}
+              {#if excluded}
+                <span
+                  class="badge badge-sm border border-warning-500/40 preset-tonal-warning"
+                  data-excluded-recs-badge={item.id}
+                >Excluded from recs</span>
+              {/if}
             </div>
           </div>
           <div class="mt-3 flex flex-col gap-2 border-t border-surface-300-700/40 pt-3">
@@ -1321,6 +1480,58 @@
               onchange={(nextRating, trigger, clearedViaButton) =>
                 void ratingSession.controller.update(item, nextRating, "history", trigger, clearedViaButton)}
             />
+            <button
+              type="button"
+              data-exclude-recs-toggle={item.id}
+              aria-pressed={excluded}
+              aria-busy={excludePending}
+              aria-disabled={excludePending}
+              aria-label={excluded
+                ? `Excluded from recommendations · Include ${item.title}`
+                : `Exclude from recommendations: ${item.title}`}
+              class={`btn btn-xs btn-reflow min-h-9 w-full justify-center gap-1.5 border ${
+                excluded
+                  ? "border-warning-500/40 preset-tonal-warning"
+                  : "border-surface-400-600/40 preset-tonal-surface"
+              }`}
+              onclick={(event) => {
+                if (excludePending) {
+                  event.preventDefault();
+                  return;
+                }
+                void toggleReadExclusion(item);
+              }}
+            >
+              {#if excluded}
+                <svg
+                  class="size-3.5 shrink-0"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  ></path>
+                  <path d="M3 3l18 18" stroke-linecap="round" stroke-linejoin="round"></path>
+                </svg>
+                <span>Excluded from recommendations · Include</span>
+              {:else}
+                <span>Exclude from recommendations</span>
+              {/if}
+            </button>
+            {#if readExclusionErrors[item.id]}
+              <p
+                role="alert"
+                data-exclude-recs-error={item.id}
+                class="text-[11px] font-medium leading-4 text-error-600-400"
+              >
+                {readExclusionErrors[item.id]}
+              </p>
+            {/if}
             <form
               novalidate
               class="flex flex-wrap items-center gap-1.5"
@@ -1602,8 +1813,8 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || activeReadingHistorySourceFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || activeReadingHistorySourceFilter !== "all" ? "Change the search, taste, rating, or source filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || activeReadingHistorySourceFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || activeReadingHistorySourceFilter !== "all" ? "Change the search, taste, rating, source, or recommendations filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
         {#if hasActiveTasteFilters}
           <button
             type="button"

@@ -1,0 +1,252 @@
+from fastapi.testclient import TestClient
+
+from afterword_engine import main, profiles
+from auth_helpers import authenticated_headers
+
+
+def _discover_preset_payload(name: str = "Recent Sci-Fi") -> dict[str, object]:
+    return {
+        "operation": "add",
+        "name": name,
+        "view": "discover",
+        "filters": {
+            "q": "space",
+            "genre": "Sci-Fi",
+            "exclude_genres": ["Horror", "Romance", "sci-fi"],
+            "published_after": 2018,
+            "published_before": 2026,
+            "length": "short",
+            "series_mode": "standalone",
+            "author_familiarity": "new_authors",
+            "release_status": "upcoming",
+            "source_id": 7,
+            "sort": "oldest_saved",
+        },
+    }
+
+
+def _saved_preset_payload(name: str = "Quick sci-fi") -> dict[str, object]:
+    return {
+        "operation": "add",
+        "name": name,
+        "view": "saved",
+        "filters": {
+            "q": "chambers",
+            "genre": "Sci-Fi",
+            "exclude_genres": ["Horror"],
+            "published_after": 2018,
+            "published_before": None,
+            "length": "short",
+            "series_mode": "standalone",
+            "author_familiarity": "read_authors",
+            "release_status": "published",
+            "source_id": 42,
+            "sort": "oldest_saved",
+        },
+    }
+
+
+def test_filter_presets_add_get_and_delete_round_trip():
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        initial = client.get("/api/settings", headers=headers)
+        assert initial.status_code == 200
+        assert initial.json()["saved_filter_presets"] == []
+
+        added_discover = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json=_discover_preset_payload(),
+        )
+        assert added_discover.status_code == 200
+        discover_body = added_discover.json()
+        assert discover_body["changed"] is True
+        discover_preset = discover_body["preset"]
+        assert discover_preset["id"] == "recent-sci-fi"
+        assert discover_preset["name"] == "Recent Sci-Fi"
+        assert discover_preset["view"] == "discover"
+        # Discover strips shortlist sort and removes included genre from exclude_genres
+        assert discover_preset["filters"] == {
+            "q": "space",
+            "genre": "Sci-Fi",
+            "exclude_genres": ["Horror", "Romance"],
+            "published_after": 2018,
+            "published_before": 2026,
+            "length": "short",
+            "series_mode": "standalone",
+            "author_familiarity": "new_authors",
+            "release_status": "upcoming",
+            "source_id": 7,
+            "sort": None,
+        }
+
+        added_saved = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json=_saved_preset_payload(),
+        )
+        assert added_saved.status_code == 200
+        saved_preset = added_saved.json()["preset"]
+        assert saved_preset["view"] == "saved"
+        # Shortlist strips discover source_id and retains sort
+        assert saved_preset["filters"] == {
+            "q": "chambers",
+            "genre": "Sci-Fi",
+            "exclude_genres": ["Horror"],
+            "published_after": 2018,
+            "published_before": None,
+            "length": "short",
+            "series_mode": "standalone",
+            "author_familiarity": "read_authors",
+            "release_status": "published",
+            "source_id": None,
+            "sort": "oldest_saved",
+        }
+
+        reloaded = client.get("/api/settings", headers=headers)
+        assert reloaded.status_code == 200
+        assert len(reloaded.json()["saved_filter_presets"]) == 2
+
+        deleted = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={"operation": "delete", "id": discover_preset["id"]},
+        )
+        assert deleted.status_code == 200
+        assert deleted.json()["changed"] is True
+        assert deleted.json()["preset"]["id"] == discover_preset["id"]
+        assert [p["id"] for p in deleted.json()["saved_filter_presets"]] == [
+            saved_preset["id"]
+        ]
+
+        missing_delete = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={"operation": "delete", "id": "does-not-exist"},
+        )
+        assert missing_delete.status_code == 200
+        assert missing_delete.json()["changed"] is False
+        assert missing_delete.json()["preset"] is None
+
+
+def test_filter_presets_validation_rejects_empty_long_duplicate_and_invalid_filters():
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+
+        empty_name = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={"operation": "add", "name": "   ", "view": "saved", "filters": {}},
+        )
+        assert empty_name.status_code == 400
+        assert "name" in empty_name.json()["detail"].lower()
+
+        long_name = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={"operation": "add", "name": "a" * 41, "view": "saved", "filters": {}},
+        )
+        assert long_name.status_code == 400
+        assert "40" in long_name.json()["detail"]
+
+        bad_years = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Bad years",
+                "view": "discover",
+                "filters": {"published_after": 2024, "published_before": 2020},
+            },
+        )
+        assert bad_years.status_code == 400
+        assert "year" in bad_years.json()["detail"].lower()
+
+        bad_sort = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Bad sort",
+                "view": "saved",
+                "filters": {"sort": "invalid_sort"},
+            },
+        )
+        assert bad_sort.status_code == 400
+        assert "sort" in bad_sort.json()["detail"].lower()
+
+        first = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json=_saved_preset_payload("Quick sci-fi"),
+        )
+        assert first.status_code == 200
+
+        duplicate = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json=_saved_preset_payload("quick SCI-FI"),
+        )
+        assert duplicate.status_code == 400
+        assert "already exists" in duplicate.json()["detail"].lower()
+
+        # Same name in a different view is allowed and gets a unique ID
+        other_view = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json=_discover_preset_payload("Quick sci-fi"),
+        )
+        assert other_view.status_code == 200
+        assert other_view.json()["preset"]["id"] == "quick-sci-fi-2"
+
+
+def test_filter_presets_enforces_max_twelve_presets_per_profile():
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        for idx in range(1, 13):
+            res = client.post(
+                "/api/settings/filter-presets",
+                headers=headers,
+                json={
+                    "operation": "add",
+                    "name": f"Preset {idx}",
+                    "view": "discover" if idx % 2 else "saved",
+                    "filters": {"length": "short"},
+                },
+            )
+            assert res.status_code == 200
+            assert len(res.json()["saved_filter_presets"]) == idx
+
+        thirteenth = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Preset 13",
+                "view": "discover",
+                "filters": {},
+            },
+        )
+        assert thirteenth.status_code == 400
+        assert "12" in thirteenth.json()["detail"]
+
+
+def test_filter_presets_are_isolated_per_profile():
+    with TestClient(main.app) as client:
+        headers_a = authenticated_headers()
+        second = profiles.create_account("reader-b", "another-secret-pass-123")
+        profiles.update_password(second["id"], "another-secret-pass-123")
+        main._ensure_profile_database(second["profile_id"])
+        session_b, _ = profiles.create_session(second["id"])
+        headers_b = {"x-bookward-session": session_b}
+
+        res_a = client.post(
+            "/api/settings/filter-presets",
+            headers=headers_a,
+            json=_saved_preset_payload("Reader A view"),
+        )
+        assert res_a.status_code == 200
+
+        settings_b = client.get("/api/settings", headers=headers_b)
+        assert settings_b.status_code == 200
+        assert settings_b.json()["saved_filter_presets"] == []

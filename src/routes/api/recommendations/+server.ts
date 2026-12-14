@@ -84,10 +84,22 @@ const querySchema = z
       z.enum(["short", "medium", "long"]).optional(),
     ),
     series_mode: z.enum(["all", "standalone", "started_series"]).optional(),
+    author_familiarity: z.enum(["all", "read_authors", "new_authors"]).optional(),
     similar_to_read: positiveIdSchema.optional(),
     similar_to_candidate: positiveIdSchema.optional(),
     published_after: publicationYearSchema.optional(),
     published_before: publicationYearSchema.optional(),
+    release_status: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.trim().toLowerCase() || undefined
+          : value,
+      z
+        .enum(["all", "published", "upcoming"], {
+          message: "Invalid release_status filter. Choose all, published, or upcoming.",
+        })
+        .optional(),
+    ),
   })
   .refine(
     (data) =>
@@ -120,13 +132,14 @@ export const GET: RequestHandler = async ({ url }) => {
     exclude_genre: url.searchParams.getAll("exclude_genre"),
   });
   if (!parsed.success) {
-    const yearIssue = parsed.error.issues.find(
+    const specificIssue = parsed.error.issues.find(
       (issue) =>
         issue.path[0] === "published_after" ||
-        issue.path[0] === "published_before",
+        issue.path[0] === "published_before" ||
+        issue.path[0] === "release_status",
     );
     return Response.json(
-      { message: yearIssue?.message ?? "Choose a valid recommendation page." },
+      { message: specificIssue?.message ?? "Choose a valid recommendation page." },
       { status: 400 },
     );
   }
@@ -151,6 +164,12 @@ export const GET: RequestHandler = async ({ url }) => {
   if (parsed.data.series_mode && parsed.data.series_mode !== "all") {
     params.set("series_mode", parsed.data.series_mode);
   }
+  if (
+    parsed.data.author_familiarity &&
+    parsed.data.author_familiarity !== "all"
+  ) {
+    params.set("author_familiarity", parsed.data.author_familiarity);
+  }
   if (parsed.data.similar_to_read !== undefined) {
     params.set("similar_to_read", String(parsed.data.similar_to_read));
   }
@@ -162,6 +181,9 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.published_before !== undefined) {
     params.set("published_before", String(parsed.data.published_before));
+  }
+  if (parsed.data.release_status && parsed.data.release_status !== "all") {
+    params.set("release_status", parsed.data.release_status);
   }
   try {
     const { data, headers } = await engineWithHeaders<UpstreamRecommendationsPage>(

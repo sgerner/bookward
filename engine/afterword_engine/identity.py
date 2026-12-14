@@ -2764,6 +2764,7 @@ class ReadIdentityIndex:
     exact_match_keys: frozenset[tuple[str, ...]] = frozenset()
     exact_title_keys: frozenset[str] = frozenset()
     unknown_author_exact_title_keys: frozenset[str] = frozenset()
+    read_author_keys: frozenset[str] = frozenset()
     _rows: tuple[object, ...] | None = field(default=None, repr=False, compare=False)
     _rows_by_match_key: dict[tuple[str, ...], tuple[int, ...]] | None = field(
         default=None, repr=False, compare=False
@@ -2801,6 +2802,7 @@ class ReadIdentityIndex:
         exact_title_keys: set[str] = set()
         unknown_all_titles: set[str] = set()
         unknown_exact_titles: set[str] = set()
+        read_author_keys: set[str] = set()
         retained_rows: list[object] | None = [] if retain_rows else None
         by_match_key: dict[tuple[str, ...], list[int]] | None = {} if retain_rows else None
         by_exact_match_key: dict[tuple[str, ...], list[int]] | None = (
@@ -2821,7 +2823,7 @@ class ReadIdentityIndex:
                 read_prefix,
                 exact_titles,
                 prefix_titles,
-                _author_keys,
+                author_keys,
                 unknown_author_key,
             ) = _parse_row_identity(read)
             if row_keys_out is not None:
@@ -2833,6 +2835,10 @@ class ReadIdentityIndex:
             exact_title_keys.update(exact_titles)
             all_title_keys.update(exact_titles)
             all_title_keys.update(prefix_titles)
+            for author_key in author_keys:
+                folded_author_key = _folded_author_match_key(author_key) or author_key
+                if folded_author_key:
+                    read_author_keys.add(folded_author_key)
             if unknown_author_key is not None:
                 unknown_exact_titles.update(exact_titles)
                 unknown_all_titles.update(exact_titles)
@@ -2872,6 +2878,7 @@ class ReadIdentityIndex:
             exact_match_keys=frozenset(exact_match_keys),
             exact_title_keys=frozenset(exact_title_keys),
             unknown_author_exact_title_keys=frozenset(unknown_exact_titles),
+            read_author_keys=frozenset(read_author_keys),
             _rows=tuple(retained_rows) if retained_rows is not None else None,
             _rows_by_match_key=(
                 {key: tuple(indices) for key, indices in by_match_key.items()}
@@ -2907,6 +2914,37 @@ class ReadIdentityIndex:
                 else None
             ),
         )
+
+    @staticmethod
+    def matches_author_keys(candidate, author_keys: Collection[str]) -> bool:
+        """Return True if any canonical contributor on ``candidate`` is in ``author_keys``."""
+
+        if not author_keys:
+            return False
+        for key in book_row_author_identity_keys_readonly(candidate):
+            if (_folded_author_match_key(key) or key) in author_keys:
+                return True
+        author = _row_value(candidate, "author")
+        additional_authors = _row_value(candidate, "additional_authors")
+        if not (
+            (author is None or (type(author) is str and author.isascii()))
+            and (
+                additional_authors is None
+                or (type(additional_authors) is str and additional_authors.isascii())
+            )
+        ):
+            return any(
+                key in author_keys
+                for key in _folded_author_identity_keys_readonly(
+                    author, additional_authors
+                )
+            )
+        return False
+
+    def has_read_author(self, candidate) -> bool:
+        """Return True if any canonical contributor on ``candidate`` matches a read author."""
+
+        return self.matches_author_keys(candidate, self.read_author_keys)
 
     def matching_rows(
         self,

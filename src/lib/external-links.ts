@@ -1,3 +1,9 @@
+import {
+  canonicalIsbn,
+  isbn10FromCanonicalIsbn13,
+  normalizeIsbnIdentifier,
+} from "./reading-history-metadata.js";
+
 export type ExternalLinkTemplate = {
   id: string;
   label: string;
@@ -265,10 +271,28 @@ export function buildExternalLinkUrl(
     return null;
   }
 
-  const isbn13 = cleanString(book.isbn13);
-  const isbn10 = cleanString(book.isbn10);
+  const explicitIsbn13 = cleanString(book.isbn13);
+  const explicitIsbn10 = cleanString(book.isbn10);
   const fallbackIsbn = cleanString(book.isbn);
-  const isbn = isbn13 || isbn10 || fallbackIsbn;
+  const isbn = explicitIsbn13 || explicitIsbn10 || fallbackIsbn;
+
+  let isbn13 = explicitIsbn13;
+  let isbn10 = explicitIsbn10;
+  if (fallbackIsbn && (!isbn13 || !isbn10)) {
+    const normalizedFallback = normalizeIsbnIdentifier(fallbackIsbn);
+    const canonicalFallback = canonicalIsbn(normalizedFallback);
+    if (canonicalFallback) {
+      if (!isbn13) {
+        isbn13 = canonicalFallback;
+      }
+      if (!isbn10) {
+        isbn10 =
+          normalizedFallback.length === 10
+            ? normalizedFallback
+            : isbn10FromCanonicalIsbn13(canonicalFallback);
+      }
+    }
+  }
   const title = cleanString(book.title);
   const author = cleanString(book.author);
   const query = [title, author].filter(Boolean).join(" ").trim();

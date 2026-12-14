@@ -11,6 +11,11 @@ import {
   type ExternalLinkTemplate,
 } from "#lib/external-links.js";
 import {
+  normalizeSavedFilterPresets,
+  validateNewFilterPreset,
+  type SavedFilterPreset,
+} from "#lib/filter-presets.js";
+import {
   SESSION_COOKIE,
   sessionCookieDeleteOptions,
 } from "#lib/server/cookies.js";
@@ -40,14 +45,18 @@ import {
 import {
   normalizeBookLength,
   normalizePublicationYearBounds,
+  readAuthorFamiliarity,
   readDecisionFilter,
   readDiscoverSourceId,
   readExcludeGenres,
+  readReleaseStatus,
   readSeriesMode,
   readView,
+  type AuthorFamiliarity,
   type BookLengthBucket,
   type CandidateEligibilityPatch,
   type HydratedOverviewSlices,
+  type ReleaseStatus,
   type SeriesMode,
 } from "#lib/page-state.js";
 import {
@@ -127,6 +136,7 @@ type Overview = {
     is_standalone?: boolean;
     series_continuation?: boolean;
     series_context?: string | null;
+    known_author?: boolean;
     score: number;
     metadata_confidence: number;
     explanation: string[];
@@ -212,6 +222,7 @@ type Overview = {
     }>;
     muted_authors?: MutedAuthor[];
     external_link_templates?: ExternalLinkTemplate[];
+    saved_filter_presets?: SavedFilterPreset[];
     unreadable_secrets?: string[];
   };
 };
@@ -452,6 +463,13 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedDiscoverSeriesMode: SeriesMode = isDiscoverFilterEligible
     ? readSeriesMode(url.searchParams.get("series"))
     : "all";
+  const requestedDiscoverAuthorFamiliarity: AuthorFamiliarity =
+    isDiscoverFilterEligible
+      ? readAuthorFamiliarity(url.searchParams.get("author_familiarity"))
+      : "all";
+  const requestedDiscoverReleaseStatus: ReleaseStatus = isDiscoverFilterEligible
+    ? readReleaseStatus(url.searchParams.get("release_status"))
+    : "all";
   const hasRequestedDiscoverUrlFilter =
     requestedDiscoverSourceId !== null ||
     hasRequestedSimilarFilter ||
@@ -459,7 +477,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     requestedDiscoverLength !== "" ||
     requestedDiscoverPublishedAfter !== null ||
     requestedDiscoverPublishedBefore !== null ||
-    requestedDiscoverSeriesMode !== "all";
+    requestedDiscoverSeriesMode !== "all" ||
+    requestedDiscoverAuthorFamiliarity !== "all" ||
+    requestedDiscoverReleaseStatus !== "all";
   const discoverFilteredSliceRequest = hasRequestedDiscoverUrlFilter
     ? (() => {
         const params =
@@ -497,6 +517,15 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         }
         if (requestedDiscoverSeriesMode !== "all") {
           params.set("series_mode", requestedDiscoverSeriesMode);
+        }
+        if (requestedDiscoverAuthorFamiliarity !== "all") {
+          params.set(
+            "author_familiarity",
+            requestedDiscoverAuthorFamiliarity,
+          );
+        }
+        if (requestedDiscoverReleaseStatus !== "all") {
+          params.set("release_status", requestedDiscoverReleaseStatus);
         }
         return engineWithHeaders<UpstreamRecommendationsPage>(
           `/api/recommendations?${params.toString()}`,
@@ -658,6 +687,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           api_tokens: [],
           muted_authors: [] as MutedAuthor[],
           external_link_templates: [] as ExternalLinkTemplate[],
+          saved_filter_presets: [] as SavedFilterPreset[],
           unreadable_secrets: [] as string[],
         },
       };
@@ -1005,6 +1035,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         : [],
       external_link_templates: normalizeExternalLinkTemplates(
         overview.settings.external_link_templates,
+      ),
+      saved_filter_presets: normalizeSavedFilterPresets(
+        overview.settings.saved_filter_presets,
       ),
       unreadable_secrets: Array.isArray(overview.settings.unreadable_secrets)
         ? overview.settings.unreadable_secrets
@@ -4066,6 +4099,109 @@ export const actions: Actions = {
     return fail(400, {
       message: "Choose a valid external link action (add, toggle, or delete).",
     });
+  },
+  saveFilterPreset: async ({ request }) => {
+    const data = await request.formData();
+    const rawName = data.get("name");
+    const rawView = data.get("view");
+    const rawFilters = data.get("filters");
+    const submittedName = typeof rawName === "string" ? rawName : "";
+    let parsedFilters: unknown = {};
+    if (typeof rawFilters === "string" && rawFilters.trim()) {
+      try {
+        parsedFilters = JSON.parse(rawFilters);
+      } catch {
+        return fail(400, {
+          message: "Saved view filters are invalid.",
+          filterPresetFormError: "Saved view filters are invalid.",
+          filterPresetName: submittedName,
+        });
+      }
+    }
+    const check = validateNewFilterPreset({
+      name: submittedName,
+      view: rawView,
+      filters: parsedFilters,
+    });
+    if (!check.ok) {
+      return fail(400, {
+        message: check.error,
+        filterPresetFormError: check.error,
+        filterPresetName: submittedName,
+      });
+    }
+    try {
+      const saved = await engine<{
+        preset?: SavedFilterPreset | null;
+        saved_filter_presets?: SavedFilterPreset[];
+      }>("/api/settings/filter-presets", {
+        method: "POST",
+        body: JSON.stringify({
+          operation: "add",
+          name: check.name,
+          view: check.view,
+          filters: check.filters,
+        }),
+      });
+      const presets = normalizeSavedFilterPresets(
+        saved?.saved_filter_presets ?? [],
+      );
+      const addedName = saved?.preset?.name ?? check.name;
+      return {
+        message: `Saved view "${addedName}".`,
+        delta: {
+          profile: {
+            saved_filter_presets: presets,
+          },
+        },
+      };
+    } catch (error) {
+      const errMessage = message(error);
+      return fail(engineStatus(error), {
+        message: errMessage,
+        filterPresetFormError: errMessage,
+        filterPresetName: submittedName,
+      });
+    }
+  },
+  deleteFilterPreset: async ({ request }) => {
+    const data = await request.formData();
+    const presetId = String(
+      data.get("id") ?? data.get("presetId") ?? "",
+    ).trim();
+    if (!presetId) {
+      return fail(400, {
+        message: "Saved view ID is required.",
+      });
+    }
+    try {
+      const saved = await engine<{
+        preset?: SavedFilterPreset | null;
+        saved_filter_presets?: SavedFilterPreset[];
+      }>("/api/settings/filter-presets", {
+        method: "POST",
+        body: JSON.stringify({
+          operation: "delete",
+          id: presetId,
+        }),
+      });
+      const presets = normalizeSavedFilterPresets(
+        saved?.saved_filter_presets ?? [],
+      );
+      const removed = saved?.preset;
+      return {
+        message: removed
+          ? `Removed saved view "${removed.name}".`
+          : "Saved views updated.",
+        delta: {
+          profile: {
+            saved_filter_presets: presets,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
   },
   testLibrar: async ({ request }) => {
     const data = await request.formData();

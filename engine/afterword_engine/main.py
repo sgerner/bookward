@@ -15,7 +15,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -65,6 +65,8 @@ from .database import (
     external_link_templates_list,
     mutate_external_link_templates,
     save_external_link_templates,
+    mutate_saved_filter_presets,
+    saved_filter_presets_list,
     unmute_author,
     upsert_setting,
     upsert_settings,
@@ -1308,7 +1310,10 @@ def _finish_read_work_identities_job(result: dict[str, Any]) -> None:
 def _rated_publication_years() -> dict[int, tuple[Any, Any]]:
     from .publication_year_metadata import attach_publication_years
 
-    rated = rows("SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id")
+    rated = rows(
+        "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 "
+        "AND COALESCE(exclude_from_recommendations, 0) = 0 ORDER BY id"
+    )
     with connect() as con:
         attach_publication_years(con, rated, [])
     return {
@@ -4115,6 +4120,7 @@ class ReadingHistoryRatingIn(BaseModel):
     read_at: str | None = Field(default=None, max_length=64)
     timezone: str | None = Field(default=None, max_length=64)
     review: str | None = None
+    exclude_from_recommendations: bool | None = None
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -4140,10 +4146,19 @@ class ReadingHistoryRatingIn(BaseModel):
     def validate_review(cls, value: Any) -> str | None:
         return _validate_read_review(value)
 
+    @field_validator("exclude_from_recommendations", mode="before")
+    @classmethod
+    def validate_exclude_from_recommendations(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        raise ValueError("exclude_from_recommendations must be a boolean")
+
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadingHistoryRatingIn":
-        if not ({"rating", "read_at", "review"} & self.model_fields_set):
-            raise ValueError("Provide rating, read_at, or review to update")
+        if not ({"rating", "read_at", "review", "exclude_from_recommendations"} & self.model_fields_set):
+            raise ValueError(
+                "Provide rating, read_at, review, or exclude_from_recommendations to update"
+            )
         return self
 
 
@@ -4844,9 +4859,102 @@ def _matches_length_bucket(page_count: object, length: str) -> bool:
     if length == "long":
         return pages >= 500
     return False
+_VALID_RELEASE_STATUSES = frozenset({"all", "published", "upcoming"})
+_RELEASE_DATE_DAY_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])")
+_RELEASE_DATE_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
+_RELEASE_DATE_YEAR_RE = re.compile(r"^(\d{4})$")
+
+
+def _validate_release_status_query(release_status: str | None) -> str | None:
+    if release_status is None:
+        return None
+    normalized = release_status.strip().lower()
+    if not normalized or normalized == "all":
+        return None
+    if normalized not in _VALID_RELEASE_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid release_status filter. Choose all, published, or upcoming.",
+        )
+    return normalized
+
+
+def _normalize_release_status(release_status: str | None) -> str | None:
+    cleaned = str(release_status or "").strip().lower()
+    if cleaned in {"published", "upcoming"}:
+        return cleaned
+    return None
+
+
+def _classify_release_status(
+    release_date: Any,
+    date_kind: Any = None,
+    *,
+    today: date | None = None,
+) -> Literal["published", "upcoming"] | None:
+    if not isinstance(release_date, str):
+        return None
+    raw = release_date.strip()
+    if not raw:
+        return None
+    reference_today = today if today is not None else date.today()
+    kind = str(date_kind or "").strip().lower()
+
+    day_match = _RELEASE_DATE_DAY_RE.match(raw)
+    if day_match:
+        year = int(day_match.group(1))
+        month = int(day_match.group(2))
+        day = int(day_match.group(3))
+        if not (MIN_PUBLICATION_YEAR <= year <= MAX_PUBLICATION_YEAR):
+            return None
+        try:
+            parsed = date(year, month, day)
+        except ValueError:
+            return None
+        if kind == "year":
+            return "upcoming" if year > reference_today.year else "published"
+        if kind == "month":
+            return (
+                "upcoming"
+                if (year, month) > (reference_today.year, reference_today.month)
+                else "published"
+            )
+        return "upcoming" if parsed > reference_today else "published"
+
+    month_match = _RELEASE_DATE_MONTH_RE.match(raw)
+    if month_match:
+        year = int(month_match.group(1))
+        month = int(month_match.group(2))
+        if not (MIN_PUBLICATION_YEAR <= year <= MAX_PUBLICATION_YEAR) or not (1 <= month <= 12):
+            return None
+        if kind == "year":
+            return "upcoming" if year > reference_today.year else "published"
+        return (
+            "upcoming"
+            if (year, month) > (reference_today.year, reference_today.month)
+            else "published"
+        )
+
+    year_match = _RELEASE_DATE_YEAR_RE.match(raw)
+    if year_match:
+        year = int(year_match.group(1))
+        if not (MIN_PUBLICATION_YEAR <= year <= MAX_PUBLICATION_YEAR):
+            return None
+        return "upcoming" if year > reference_today.year else "published"
+
+    return None
+
+
 def _normalize_series_mode(series_mode: str | None) -> str | None:
     cleaned = str(series_mode or "").strip().casefold()
     if cleaned in {"standalone", "started_series"}:
+        return cleaned
+    return None
+
+
+def _normalize_author_familiarity(author_familiarity: str | None) -> str | None:
+    cleaned = str(author_familiarity or "").strip().casefold()
+    if cleaned in {"read_authors", "new_authors"}:
         return cleaned
     return None
 
@@ -4860,14 +4968,20 @@ def _matches_recommendation_filter(
     source_id: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
+    release_status: str | None = None,
     length: str | None = None,
     series_mode: str | None = None,
     started_series: StartedSeriesIndex | None = None,
+    author_familiarity: str | None = None,
+    read_author_keys: Collection[str] | None = None,
+    today: date | None = None,
 ) -> bool:
     search_norm = (search or "").strip().casefold()
     genre_norm = (genre or "").strip().casefold()
     length_norm = (length or "").strip().lower()
+    clean_release_status = _normalize_release_status(release_status)
     clean_series_mode = _normalize_series_mode(series_mode)
+    clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
     excluded_norms = {
         value.strip().casefold()
         for value in (exclude_genres or ())
@@ -4880,8 +4994,10 @@ def _matches_recommendation_filter(
         and source_id is None
         and published_after is None
         and published_before is None
+        and clean_release_status is None
         and not length_norm
         and clean_series_mode is None
+        and clean_author_familiarity is None
     ):
         return True
     if published_after is not None or published_before is not None:
@@ -4891,6 +5007,14 @@ def _matches_recommendation_filter(
         if published_after is not None and release_year < published_after:
             return False
         if published_before is not None and release_year > published_before:
+            return False
+    if clean_release_status is not None:
+        item_release_status = _classify_release_status(
+            item.get("release_date"),
+            item.get("date_kind"),
+            today=today,
+        )
+        if item_release_status != clean_release_status:
             return False
     if source_id is not None:
         item_source_id = item.get("source_id")
@@ -4930,6 +5054,17 @@ def _matches_recommendation_filter(
             return False
         if clean_series_mode == "started_series" and not is_continuation:
             return False
+    if clean_author_familiarity is not None:
+        if read_author_keys is not None:
+            is_known_author = ReadIdentityIndex.matches_author_keys(
+                item, read_author_keys
+            )
+        else:
+            is_known_author = bool(item.get("known_author", False))
+        if clean_author_familiarity == "read_authors" and not is_known_author:
+            return False
+        if clean_author_familiarity == "new_authors" and is_known_author:
+            return False
     if search_norm:
         if "series_label" in item and item["series_label"] != "":
             series_label = item["series_label"] or ""
@@ -4955,6 +5090,7 @@ def _format_recommendation_item(
     format_urls: bool = True,
     provenance_series_tags: Sequence[str] | None = None,
     started_series: StartedSeriesIndex | None = None,
+    read_author_keys: Collection[str] | None = None,
 ) -> dict[str, Any]:
     formatted = dict(item)
     formatted["source_enabled"] = bool(formatted.get("source_enabled", 1))
@@ -4989,6 +5125,12 @@ def _format_recommendation_item(
     else:
         formatted.setdefault("series_continuation", False)
         formatted.setdefault("series_context", None)
+    if read_author_keys is not None:
+        formatted["known_author"] = ReadIdentityIndex.matches_author_keys(
+            formatted, read_author_keys
+        )
+    else:
+        formatted["known_author"] = bool(formatted.get("known_author", False))
     formatted["genres"] = normalize_subjects(raw_genres, limit=8)
     formatted["isbn13"] = str(formatted.get("isbn13") or "").strip() or None
     formatted["isbn10"] = str(formatted.get("isbn10") or "").strip() or None
@@ -5746,10 +5888,12 @@ def _prepare_tracked_recommendations(
     source_id: int | None = None,
     length: str | None = None,
     series_mode: str | None = None,
+    author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
+    release_status: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -5806,8 +5950,10 @@ def _prepare_tracked_recommendations(
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
     )
+    clean_release_status = _validate_release_status_query(release_status)
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
+    clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
     is_filtered = bool(
         (search and search.strip())
         or (genre and genre.strip())
@@ -5815,9 +5961,11 @@ def _prepare_tracked_recommendations(
         or source_id is not None
         or clean_length is not None
         or clean_series_mode is not None
+        or clean_author_familiarity is not None
         or has_similarity_anchor
         or clean_published_after is not None
         or clean_published_before is not None
+        or clean_release_status is not None
     )
     base_pool = personalized_pool = None
     ranked = None
@@ -6204,10 +6352,12 @@ def _prepare_tracked_recommendations(
             source_id=source_id,
             length=clean_length,
             series_mode=clean_series_mode,
+            author_familiarity=clean_author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=clean_published_after,
             published_before=clean_published_before,
+            release_status=clean_release_status,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -6253,8 +6403,10 @@ def _prepare_tracked_recommendations(
         "source_id": source_id,
         "published_after": clean_published_after,
         "published_before": clean_published_before,
+        "release_status": clean_release_status,
         "length": clean_length,
         "series_mode": clean_series_mode,
+        "author_familiarity": clean_author_familiarity,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
         "page_summary": page_summary,
@@ -6333,11 +6485,17 @@ def _complete_tracked_recommendations(
     source_id = prepared.get("source_id")
     published_after = prepared.get("published_after")
     published_before = prepared.get("published_before")
+    release_status = prepared.get("release_status")
     length = prepared.get("length")
     series_mode = prepared.get("series_mode")
+    author_familiarity = prepared.get("author_familiarity")
     is_filtered = prepared["is_filtered"]
     identity_context = prepared.get("identity_context")
     started_series = _resolve_started_series(
+        identity_context=identity_context,
+        connection=connection,
+    )
+    read_author_keys = _resolve_read_author_keys(
         identity_context=identity_context,
         connection=connection,
     )
@@ -6424,6 +6582,7 @@ def _complete_tracked_recommendations(
             if (
                 published_after is not None
                 or published_before is not None
+                or release_status is not None
                 or length
             ):
                 fallback_recommended = [
@@ -6433,6 +6592,7 @@ def _complete_tracked_recommendations(
                         item,
                         published_after=published_after,
                         published_before=published_before,
+                        release_status=release_status,
                         length=length,
                     )
                 ]
@@ -6443,6 +6603,7 @@ def _complete_tracked_recommendations(
                         item,
                         published_after=published_after,
                         published_before=published_before,
+                        release_status=release_status,
                         length=length,
                     )
                 ]
@@ -6465,6 +6626,25 @@ def _complete_tracked_recommendations(
                     for item in fallback_other
                     if _matches_recommendation_filter(
                         item, series_mode=series_mode, started_series=started_series
+                    )
+                ]
+            if author_familiarity:
+                fallback_recommended = [
+                    item
+                    for item in fallback_recommended
+                    if _matches_recommendation_filter(
+                        item,
+                        author_familiarity=author_familiarity,
+                        read_author_keys=read_author_keys,
+                    )
+                ]
+                fallback_other = [
+                    item
+                    for item in fallback_other
+                    if _matches_recommendation_filter(
+                        item,
+                        author_familiarity=author_familiarity,
+                        read_author_keys=read_author_keys,
                     )
                 ]
             if search and search.strip():
@@ -6687,6 +6867,7 @@ def _complete_tracked_recommendations(
                 if (
                     published_after is not None
                     or published_before is not None
+                    or release_status is not None
                     or length
                 ):
                     recommended = [
@@ -6696,6 +6877,7 @@ def _complete_tracked_recommendations(
                             item,
                             published_after=published_after,
                             published_before=published_before,
+                            release_status=release_status,
                             length=length,
                         )
                     ]
@@ -6706,6 +6888,7 @@ def _complete_tracked_recommendations(
                             item,
                             published_after=published_after,
                             published_before=published_before,
+                            release_status=release_status,
                             length=length,
                         )
                     ]
@@ -6728,6 +6911,25 @@ def _complete_tracked_recommendations(
                         for item in non_recommended
                         if _matches_recommendation_filter(
                             item, series_mode=series_mode, started_series=started_series
+                        )
+                    ]
+                if author_familiarity:
+                    recommended = [
+                        item
+                        for item in recommended
+                        if _matches_recommendation_filter(
+                            item,
+                            author_familiarity=author_familiarity,
+                            read_author_keys=read_author_keys,
+                        )
+                    ]
+                    non_recommended = [
+                        item
+                        for item in non_recommended
+                        if _matches_recommendation_filter(
+                            item,
+                            author_familiarity=author_familiarity,
+                            read_author_keys=read_author_keys,
                         )
                     ]
                 if search and search.strip():
@@ -7161,10 +7363,12 @@ def tracked_recommendations_page(
     source_id: int | None = None,
     length: str | None = None,
     series_mode: str | None = None,
+    author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
+    release_status: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -7190,10 +7394,12 @@ def tracked_recommendations_page(
         source_id=source_id,
         length=length,
         series_mode=series_mode,
+        author_familiarity=author_familiarity,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         published_after=published_after,
         published_before=published_before,
+        release_status=release_status,
         connection=connection,
         recommended_limit=recommended_limit,
         identity_context=identity_context,
@@ -7224,10 +7430,12 @@ def tracked_recommendations(
     source_id: int | None = None,
     length: str | None = None,
     series_mode: str | None = None,
+    author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
+    release_status: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -7256,10 +7464,12 @@ def tracked_recommendations(
             source_id=source_id,
             length=length,
             series_mode=series_mode,
+            author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=published_after,
             published_before=published_before,
+            release_status=release_status,
             connection=connection,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -7294,10 +7504,12 @@ def tracked_recommendations(
             source_id=source_id,
             length=length,
             series_mode=series_mode,
+            author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=published_after,
             published_before=published_before,
+            release_status=release_status,
             connection=read_con,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -8053,7 +8265,8 @@ def reading_history():
             dict(item)
             for item in connection.execute(
                 "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
-                "openlibrary_work_id,additional_authors,review FROM reads "
+                "openlibrary_work_id,additional_authors,review,"
+                "exclude_from_recommendations FROM reads "
                 f"ORDER BY {READS_RECENT_ORDER_SQL}"
             ).fetchall()
         ]
@@ -8170,6 +8383,9 @@ def reading_history():
                     "source": raw["source"],
                     "created_at": raw["created_at"],
                     "review": str(raw.get("review") or ""),
+                    "exclude_from_recommendations": bool(
+                        raw.get("exclude_from_recommendations")
+                    ),
                     "rank_score": best_score,
                     "algorithm_score": None,
                     "algorithm_explanation": [],
@@ -8187,7 +8403,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     rating_updated = "rating" in payload.model_fields_set
     read_at_updated = "read_at" in payload.model_fields_set
     review_updated = "review" in payload.model_fields_set
-    affects_scoring = rating_updated or read_at_updated
+    exclude_updated = "exclude_from_recommendations" in payload.model_fields_set
+    affects_scoring = rating_updated or read_at_updated or exclude_updated
     normalized_read_at = (
         _normalize_read_at_input(payload.read_at, payload.timezone)
         if read_at_updated
@@ -8203,14 +8420,20 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         new_rating = payload.rating if rating_updated else existing["rating"]
         new_read_at = normalized_read_at if read_at_updated else existing["read_at"]
         new_review = (payload.review or "") if review_updated else str(existing["review"] or "")
+        new_exclude = (
+            int(bool(payload.exclude_from_recommendations))
+            if exclude_updated
+            else int(bool(existing["exclude_from_recommendations"]))
+        )
         new_source = str(existing["source"] or "manual")
         if new_source == "demo":
             new_source = "manual_history"
         elif read_at_updated and new_read_at is None and new_source == "manual":
             new_source = "manual_history"
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, source=?, review=? WHERE id=?",
-            (new_rating, new_read_at, new_source, new_review, read_id),
+            "UPDATE reads SET rating=?, read_at=?, source=?, review=?, "
+            "exclude_from_recommendations=? WHERE id=?",
+            (new_rating, new_read_at, new_source, new_review, new_exclude, read_id),
         )
         updated = dict(
             con.execute(
@@ -8218,7 +8441,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 (read_id,),
             ).fetchone()
         )
-        if affects_scoring:
+        if rating_updated or read_at_updated:
             try:
                 reconcile_read_outcomes_in_connection(
                     con,
@@ -8251,6 +8474,9 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         "source": updated.get("source") or "",
         "created_at": updated.get("created_at"),
         "review": str(updated.get("review") or ""),
+        "exclude_from_recommendations": bool(
+            updated.get("exclude_from_recommendations")
+        ),
         "job_id": job_id,
     }
 
@@ -9626,7 +9852,8 @@ def _load_reading_history_rater_inputs(
     raw_rated_reads = [
         dict(item)
         for item in connection.execute(
-            "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
+            "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 "
+            "AND COALESCE(exclude_from_recommendations, 0) = 0 ORDER BY id"
         ).fetchall()
     ]
     verified_metadata_rows = load_verified_read_metadata_rows_in_connection(connection)
@@ -10190,6 +10417,24 @@ def _resolve_started_series(
     except sqlite3.OperationalError:
         pass
     return StartedSeriesIndex.empty()
+
+
+def _resolve_read_author_keys(
+    *,
+    identity_context=None,
+    connection=None,
+) -> frozenset[str]:
+    if identity_context is not None:
+        read_index = identity_context[0]
+        cached = getattr(read_index, "read_author_keys", None)
+        if cached is not None:
+            return cached
+    try:
+        read_index, _ = _load_recommendation_read_context(connection)
+        return read_index.read_author_keys
+    except sqlite3.OperationalError:
+        pass
+    return frozenset()
 
 
 def _recommendation_identity_context(connection=None, *, read_index=None):
@@ -10774,10 +11019,12 @@ def _recommendation_rows(
     source_id: int | None = None,
     length: str | None = None,
     series_mode: str | None = None,
+    author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
+    release_status: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
     include_imported: bool = False,
@@ -10938,11 +11185,16 @@ def _recommendation_rows(
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
     )
+    clean_release_status = _validate_release_status_query(release_status)
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
+    clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
     started_series = (
         getattr(read_identity_index, "started_series", None)
         or StartedSeriesIndex.empty()
+    )
+    read_author_keys = (
+        getattr(read_identity_index, "read_author_keys", None) or frozenset()
     )
     has_filters = bool(
         (search and search.strip())
@@ -10951,8 +11203,10 @@ def _recommendation_rows(
         or source_id is not None
         or clean_published_after is not None
         or clean_published_before is not None
+        or clean_release_status is not None
         or clean_length is not None
         or clean_series_mode is not None
+        or clean_author_familiarity is not None
     )
     visible = []
     seen_recommendations = WorkIdentityIndex()
@@ -11020,6 +11274,12 @@ def _recommendation_rows(
         if candidate_match_keys is not None and item.get("id") is not None:
             candidate_match_keys[int(item["id"])] = (exact_keys, prefix_keys)
         visible.append(item)
+    for item in visible:
+        item["known_author"] = (
+            read_identity_index.has_read_author(item)
+            if read_identity_index is not None
+            else False
+        )
     if has_filters:
         if clean_series_mode is not None:
             _hydrate_recommendation_series_labels(
@@ -11044,9 +11304,12 @@ def _recommendation_rows(
                 ),
                 published_after=clean_published_after,
                 published_before=clean_published_before,
+                release_status=clean_release_status,
                 length=clean_length,
                 series_mode=clean_series_mode,
                 started_series=started_series,
+                author_familiarity=clean_author_familiarity,
+                read_author_keys=read_author_keys,
             )
         ]
     if similar_to_read is not None or similar_to_candidate is not None:
@@ -11265,10 +11528,12 @@ def recommendation_list(
     source_id: int | None = None,
     length: str | None = None,
     series_mode: str | None = None,
+    author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
     published_before: int | None = None,
+    release_status: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
@@ -11299,10 +11564,12 @@ def recommendation_list(
             source_id=source_id,
             length=length,
             series_mode=series_mode,
+            author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=published_after,
             published_before=published_before,
+            release_status=release_status,
             identity_context=identity_context,
             decision_index=decision_index,
             page_summary=page_summary,
@@ -11320,8 +11587,10 @@ def recommendation_list(
                 source_id=source_id,
                 published_after=published_after,
                 published_before=published_before,
+                release_status=release_status,
                 length=length,
                 series_mode=series_mode,
+                author_familiarity=author_familiarity,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 include_imported=effective_include_imported,
@@ -11348,10 +11617,12 @@ def recommendation_list(
             source_id=source_id,
             length=length,
             series_mode=series_mode,
+            author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=published_after,
             published_before=published_before,
+            release_status=release_status,
             identity_context=identity_context,
             decision_index=decision_index,
             include_imported=effective_include_imported,
@@ -11399,10 +11670,12 @@ def recommendations(
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,
     series_mode: Annotated[Literal["all", "standalone", "started_series"] | None, Query()] = None,
+    author_familiarity: Annotated[Literal["all", "read_authors", "new_authors"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
+    release_status: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
         Query(
@@ -11421,6 +11694,7 @@ def recommendations(
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
     )
+    clean_release_status = _validate_release_status_query(release_status)
     clean_length = _validate_length_query(length)
     page_summary: dict[str, Any] = {}
     values, run_id, has_more = tracked_recommendations_page(
@@ -11433,10 +11707,12 @@ def recommendations(
         source_id=source_id,
         length=clean_length,
         series_mode=series_mode,
+        author_familiarity=author_familiarity,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         published_after=clean_published_after,
         published_before=clean_published_before,
+        release_status=clean_release_status,
         include_imported=status in {"saved", "imported", "all"},
         page_summary=page_summary,
         seed_run_id=seed_run_id,
@@ -12031,6 +12307,11 @@ def _apply_feedback(
                 previous_status=previous_status,
                 con=con,
             )
+        if status == previous_status and payload.action != "restore":
+            return {
+                "id": candidate_id,
+                "status": status,
+            }
         con.execute("UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (status,candidate_id))
         feedback_id = con.execute(
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
@@ -16758,6 +17039,9 @@ def safe_settings(
         "external_link_templates": external_link_templates_list(
             connection=connection, private=private
         ),
+        "saved_filter_presets": saved_filter_presets_list(
+            connection=connection, private=private
+        ),
         "unreadable_secrets": list(unreadable_secrets),
     }
     if include_api_tokens:
@@ -16887,6 +17171,47 @@ def update_external_links(payload: ExternalLinkTemplatesUpdateIn):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"external_link_templates": saved}
+
+
+class SavedFilterPresetFiltersIn(BaseModel):
+    q: str = Field(default="", max_length=200)
+    genre: str = Field(default="", max_length=100)
+    exclude_genres: list[str] = Field(default_factory=list)
+    published_after: int | None = None
+    published_before: int | None = None
+    length: str = Field(default="", max_length=16)
+    series_mode: str = Field(default="all", max_length=32)
+    author_familiarity: str = Field(default="all", max_length=32)
+    release_status: str = Field(default="all", max_length=32)
+    source_id: int | None = None
+    sort: str | None = None
+
+
+class SavedFilterPresetMutationIn(BaseModel):
+    operation: Literal["add", "delete"]
+    id: str | None = None
+    name: str | None = None
+    view: Literal["discover", "saved"] | None = None
+    filters: SavedFilterPresetFiltersIn | None = None
+
+
+@app.post("/api/settings/filter-presets")
+def mutate_filter_presets(payload: SavedFilterPresetMutationIn):
+    try:
+        affected, updated, changed = mutate_saved_filter_presets(
+            payload.operation,
+            preset_id=payload.id,
+            name=payload.name,
+            view=payload.view,
+            filters=payload.filters.model_dump() if payload.filters is not None else None,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "changed": changed,
+        "preset": affected,
+        "saved_filter_presets": updated,
+    }
 
 
 @app.get("/api/settings")
@@ -17310,10 +17635,12 @@ def api_recommendations(
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,
     series_mode: Annotated[Literal["all", "standalone", "started_series"] | None, Query()] = None,
+    author_familiarity: Annotated[Literal["all", "read_authors", "new_authors"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
+    release_status: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
         Query(
@@ -17334,10 +17661,12 @@ def api_recommendations(
         source_id=source_id,
         length=length,
         series_mode=series_mode,
+        author_familiarity=author_familiarity,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         published_after=published_after,
         published_before=published_before,
+        release_status=release_status,
         seed_run_id=seed_run_id,
     )
 

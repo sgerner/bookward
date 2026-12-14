@@ -131,7 +131,7 @@ export function canonicalIsbn(value: unknown): string {
   return "";
 }
 
-function isbn10FromCanonicalIsbn13(isbn13: string): string {
+export function isbn10FromCanonicalIsbn13(isbn13: string): string {
   if (!/^978[0-9]{10}$/.test(isbn13)) return "";
   const body = isbn13.slice(3, 12);
   let weighted = 0;
