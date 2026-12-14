@@ -728,7 +728,7 @@
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter) &&
         (activeReadingHistoryTagFilter === "all" ||
-          hasPersonalTag(item.tags, activeReadingHistoryTagFilter)),
+          hasPersonalTag(item.tags, activeReadingHistoryTagFilter))
       );
     });
   });
