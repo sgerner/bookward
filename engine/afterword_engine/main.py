@@ -17306,6 +17306,7 @@ class SavedFilterPresetFiltersIn(BaseModel):
     release_status: str = Field(default="all", max_length=32)
     source_id: int | None = None
     sort: str | None = None
+    tag: str = Field(default="", max_length=40)
 
 
 class SavedFilterPresetMutationIn(BaseModel):

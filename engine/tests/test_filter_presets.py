@@ -21,6 +21,7 @@ def _discover_preset_payload(name: str = "Recent Sci-Fi") -> dict[str, object]:
             "release_status": "upcoming",
             "source_id": 7,
             "sort": "oldest_saved",
+            "tag": "ignored-for-discover",
         },
     }
 
@@ -42,6 +43,7 @@ def _saved_preset_payload(name: str = "Quick sci-fi") -> dict[str, object]:
             "release_status": "published",
             "source_id": 42,
             "sort": "oldest_saved",
+            "tag": " staff-picks ",
         },
     }
 
@@ -78,6 +80,7 @@ def test_filter_presets_add_get_and_delete_round_trip():
             "release_status": "upcoming",
             "source_id": 7,
             "sort": None,
+            "tag": "",
         }
 
         added_saved = client.post(
@@ -101,6 +104,7 @@ def test_filter_presets_add_get_and_delete_round_trip():
             "release_status": "published",
             "source_id": None,
             "sort": "oldest_saved",
+            "tag": "staff-picks",
         }
 
         reloaded = client.get("/api/settings", headers=headers)
