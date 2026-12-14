@@ -17181,6 +17181,8 @@ class SavedFilterPresetFiltersIn(BaseModel):
     published_before: int | None = None
     length: str = Field(default="", max_length=16)
     series_mode: str = Field(default="all", max_length=32)
+    author_familiarity: str = Field(default="all", max_length=32)
+    release_status: str = Field(default="all", max_length=32)
     source_id: int | None = None
     sort: str | None = None
 
