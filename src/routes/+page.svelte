@@ -2449,7 +2449,7 @@
               discoverPublishedBefore === null &&
               discoverLength === "" &&
               discoverSeriesMode === "all" &&
-              discoverAuthorFamiliarity === "all") ||
+              discoverAuthorFamiliarity === "all" &&
               discoverReleaseStatus === "all") ||
               matchesBookFilter(
                 book,
@@ -2471,7 +2471,7 @@
       discoverPublishedBefore === null &&
       discoverLength === "" &&
       discoverSeriesMode === "all" &&
-      discoverAuthorFamiliarity === "all"
+      discoverAuthorFamiliarity === "all" &&
       discoverReleaseStatus === "all"
       ? unfilteredDiscoverBooks
       : unfilteredDiscoverBooks.filter((book) =>
@@ -8631,7 +8631,7 @@
           selectedPublishedBefore !== null ||
           selectedLength !== "" ||
           selectedSeriesMode !== "all" ||
-          selectedAuthorFamiliarity !== "all"))
+          selectedAuthorFamiliarity !== "all" ||
           selectedReleaseStatus !== "all"))
         ? 0
         : yearChanged
