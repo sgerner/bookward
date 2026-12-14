@@ -6304,6 +6304,8 @@ MAX_FILTER_PRESET_PUBLICATION_YEAR = 2100
 VALID_FILTER_PRESET_VIEWS = ("discover", "saved")
 VALID_FILTER_PRESET_LENGTHS = ("", "short", "medium", "long")
 VALID_FILTER_PRESET_SERIES_MODES = ("all", "standalone", "started_series")
+VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = ("all", "read_authors", "new_authors")
+VALID_FILTER_PRESET_RELEASE_STATUSES = ("all", "published", "upcoming")
 VALID_FILTER_PRESET_SHORTLIST_SORTS = (
     "score",
     "oldest_saved",
@@ -6465,6 +6467,26 @@ def validate_saved_filter_preset(
     if series_mode not in VALID_FILTER_PRESET_SERIES_MODES:
         raise ValueError("Series filter must be all, standalone, or started_series.")
 
+    author_familiarity_raw = filters_map.get("author_familiarity")
+    author_familiarity = (
+        str(author_familiarity_raw).strip().lower()
+        if isinstance(author_familiarity_raw, str) and author_familiarity_raw.strip()
+        else "all"
+    )
+    if author_familiarity not in VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES:
+        raise ValueError(
+            "Author filter must be all, read_authors, or new_authors."
+        )
+
+    release_status_raw = filters_map.get("release_status")
+    release_status = (
+        str(release_status_raw).strip().lower()
+        if isinstance(release_status_raw, str) and release_status_raw.strip()
+        else "all"
+    )
+    if release_status not in VALID_FILTER_PRESET_RELEASE_STATUSES:
+        raise ValueError("Release filter must be all, published, or upcoming.")
+
     source_id: int | None = None
     sort: str | None = None
     if view == "discover":
@@ -6493,6 +6515,8 @@ def validate_saved_filter_preset(
             "published_before": published_before,
             "length": length,
             "series_mode": series_mode,
+            "author_familiarity": author_familiarity,
+            "release_status": release_status,
             "source_id": source_id,
             "sort": sort,
         },

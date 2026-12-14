@@ -4,8 +4,12 @@ import {
   normalizeBookLength,
   normalizeExcludeGenres,
   normalizePublicationYearBounds,
+  readAuthorFamiliarity,
+  readReleaseStatus,
   readSeriesMode,
+  type AuthorFamiliarity,
   type BookLengthBucket,
+  type ReleaseStatus,
   type SeriesMode,
 } from "./page-state.js";
 import {
@@ -23,6 +27,8 @@ export type SavedFilterPresetFilters = {
   published_before: number | null;
   length: BookLengthBucket;
   series_mode: SeriesMode;
+  author_familiarity: AuthorFamiliarity;
+  release_status: ReleaseStatus;
   source_id: number | null;
   sort: ShortlistSort | null;
 };
@@ -102,6 +108,14 @@ export function normalizeFilterPresetFilters(
   const series_mode = readSeriesMode(
     typeof input.series_mode === "string" ? input.series_mode : null,
   );
+  const author_familiarity = readAuthorFamiliarity(
+    typeof input.author_familiarity === "string"
+      ? input.author_familiarity
+      : null,
+  );
+  const release_status = readReleaseStatus(
+    typeof input.release_status === "string" ? input.release_status : null,
+  );
   const source_id =
     view === "discover" ? normalizeSourceId(input.source_id) : null;
   const sort =
@@ -115,6 +129,8 @@ export function normalizeFilterPresetFilters(
     published_before: publishedBefore,
     length,
     series_mode,
+    author_familiarity,
+    release_status,
     source_id,
     sort,
   };
@@ -242,6 +258,8 @@ export function doesPresetMatchCurrentFilters(
   if (a.published_before !== b.published_before) return false;
   if (a.length !== b.length) return false;
   if (a.series_mode !== b.series_mode) return false;
+  if (a.author_familiarity !== b.author_familiarity) return false;
+  if (a.release_status !== b.release_status) return false;
   if (preset.view === "discover") {
     if ((a.source_id ?? null) !== (b.source_id ?? null)) return false;
   } else {

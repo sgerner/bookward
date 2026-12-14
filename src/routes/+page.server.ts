@@ -45,14 +45,18 @@ import {
 import {
   normalizeBookLength,
   normalizePublicationYearBounds,
+  readAuthorFamiliarity,
   readDecisionFilter,
   readDiscoverSourceId,
   readExcludeGenres,
+  readReleaseStatus,
   readSeriesMode,
   readView,
+  type AuthorFamiliarity,
   type BookLengthBucket,
   type CandidateEligibilityPatch,
   type HydratedOverviewSlices,
+  type ReleaseStatus,
   type SeriesMode,
 } from "#lib/page-state.js";
 import {
@@ -459,6 +463,13 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedDiscoverSeriesMode: SeriesMode = isDiscoverFilterEligible
     ? readSeriesMode(url.searchParams.get("series"))
     : "all";
+  const requestedDiscoverAuthorFamiliarity: AuthorFamiliarity =
+    isDiscoverFilterEligible
+      ? readAuthorFamiliarity(url.searchParams.get("author_familiarity"))
+      : "all";
+  const requestedDiscoverReleaseStatus: ReleaseStatus = isDiscoverFilterEligible
+    ? readReleaseStatus(url.searchParams.get("release_status"))
+    : "all";
   const hasRequestedDiscoverUrlFilter =
     requestedDiscoverSourceId !== null ||
     hasRequestedSimilarFilter ||
@@ -466,7 +477,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     requestedDiscoverLength !== "" ||
     requestedDiscoverPublishedAfter !== null ||
     requestedDiscoverPublishedBefore !== null ||
-    requestedDiscoverSeriesMode !== "all";
+    requestedDiscoverSeriesMode !== "all" ||
+    requestedDiscoverAuthorFamiliarity !== "all" ||
+    requestedDiscoverReleaseStatus !== "all";
   const discoverFilteredSliceRequest = hasRequestedDiscoverUrlFilter
     ? (() => {
         const params =
@@ -504,6 +517,15 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         }
         if (requestedDiscoverSeriesMode !== "all") {
           params.set("series_mode", requestedDiscoverSeriesMode);
+        }
+        if (requestedDiscoverAuthorFamiliarity !== "all") {
+          params.set(
+            "author_familiarity",
+            requestedDiscoverAuthorFamiliarity,
+          );
+        }
+        if (requestedDiscoverReleaseStatus !== "all") {
+          params.set("release_status", requestedDiscoverReleaseStatus);
         }
         return engineWithHeaders<UpstreamRecommendationsPage>(
           `/api/recommendations?${params.toString()}`,

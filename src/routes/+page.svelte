@@ -2887,6 +2887,8 @@
         published_before: savedPublishedBefore,
         length: savedLength,
         series_mode: savedSeriesMode,
+        author_familiarity: savedAuthorFamiliarity,
+        release_status: savedReleaseStatus,
         source_id: null,
         sort: shortlistSort,
       };
@@ -2899,6 +2901,8 @@
       published_before: discoverPublishedBefore,
       length: discoverLength,
       series_mode: discoverSeriesMode,
+      author_familiarity: discoverAuthorFamiliarity,
+      release_status: discoverReleaseStatus,
       source_id: effectiveDiscoverSourceId,
       sort: null,
     };
@@ -2916,6 +2920,8 @@
         f.published_before !== null ? String(f.published_before) : "";
       savedLength = normalizeBookLength(f.length);
       savedSeriesMode = readSeriesMode(f.series_mode);
+      savedAuthorFamiliarity = readAuthorFamiliarity(f.author_familiarity);
+      savedReleaseStatus = readReleaseStatus(f.release_status);
       shortlistSort = normalizeShortlistSort(f.sort);
       syncViewFilterUrl("saved", {
         searchQuery: f.q,
@@ -2925,6 +2931,8 @@
         publishedBefore: f.published_before,
         length: f.length,
         seriesMode: f.series_mode,
+        authorFamiliarity: savedAuthorFamiliarity,
+        releaseStatus: savedReleaseStatus,
         shortlistSort: normalizeShortlistSort(f.sort),
       });
       notifications.announceSuccess(`Applied "${preset.name}" view.`);
@@ -2949,6 +2957,8 @@
       f.published_before !== null ? String(f.published_before) : "";
     discoverLength = normalizeBookLength(f.length);
     discoverSeriesMode = readSeriesMode(f.series_mode);
+    discoverAuthorFamiliarity = readAuthorFamiliarity(f.author_familiarity);
+    discoverReleaseStatus = readReleaseStatus(f.release_status);
     discoverSourceId = validSourceId;
     discoverLoadError = "";
     syncViewFilterUrl("discover", {
@@ -2959,6 +2969,8 @@
       publishedBefore: f.published_before,
       length: f.length,
       seriesMode: f.series_mode,
+      authorFamiliarity: discoverAuthorFamiliarity,
+      releaseStatus: discoverReleaseStatus,
       discoverSourceId: validSourceId,
     });
     notifications.announceSuccess(`Applied "${preset.name}" view.`);
