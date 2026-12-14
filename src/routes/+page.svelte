@@ -33,6 +33,7 @@
     Sparkles,
     ThumbsDown,
     Upload,
+    UserCheck,
     VolumeX,
     X,
   } from "@lucide/svelte";
@@ -172,6 +173,7 @@
     normalizeExcludeGenres,
     normalizeHydratedSlices,
     parseBookPublicationYear,
+    readAuthorFamiliarity,
     readPublicationYear,
     readSeriesMode,
     readUrlViewState,
@@ -184,6 +186,7 @@
     shouldReloadForSourceToggle,
     shouldResetReadingHistoryAfterAction,
     splitOverviewBooks,
+    type AuthorFamiliarity,
     type BookLengthBucket,
     type BookStatusDelta,
     type DecisionFilter,
@@ -555,6 +558,13 @@
         : "all",
     ),
   );
+  let discoverAuthorFamiliarity = $state<AuthorFamiliarity>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? readAuthorFamiliarity(initialUrlState.authorFamiliarity)
+        : "all",
+    ),
+  );
   let discoverSourceId = $state<number | null>(
     untrack(() => initialUrlState.discoverSourceId),
   );
@@ -597,6 +607,13 @@
     untrack(() =>
       initialUrlState.view === "saved"
         ? readSeriesMode(initialUrlState.seriesMode)
+        : "all",
+    ),
+  );
+  let savedAuthorFamiliarity = $state<AuthorFamiliarity>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? readAuthorFamiliarity(initialUrlState.authorFamiliarity)
         : "all",
     ),
   );
@@ -781,6 +798,10 @@
   let previousDiscoverFilterSeriesMode: SeriesMode =
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? readSeriesMode(initialUrlState.seriesMode)
+      : "all";
+  let previousDiscoverFilterAuthorFamiliarity: AuthorFamiliarity =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? readAuthorFamiliarity(initialUrlState.authorFamiliarity)
       : "all";
   let additionalDecisionBooks = $state<PageBook[]>([]);
   let unfilteredDecisionOffset = $state(untrack(() => workspaceDecisions.length));
@@ -1123,6 +1144,11 @@
     if (view === "discover") return discoverSeriesMode;
     return "all";
   }
+  function authorFamiliarityForView(view: FilterableView): AuthorFamiliarity {
+    if (view === "saved") return savedAuthorFamiliarity;
+    if (view === "discover") return discoverAuthorFamiliarity;
+    return "all";
+  }
   function excludeGenreSelectValue(view: FilterableView): string {
     // Track reactive exclusions so Svelte resets the select back to its placeholder after each pick.
     void excludedGenresForView(view).length;
@@ -1193,6 +1219,7 @@
       publishedAfter?: number | null;
       publishedBefore?: number | null;
       seriesMode?: SeriesMode;
+      authorFamiliarity?: AuthorFamiliarity;
       length?: BookLengthBucket;
     },
   ) {
@@ -1218,6 +1245,14 @@
         : targetView === "saved"
           ? savedSeriesMode
           : discoverSeriesMode;
+    const nextAuthorFamiliarity =
+      overrides &&
+      "authorFamiliarity" in overrides &&
+      overrides.authorFamiliarity !== undefined
+        ? readAuthorFamiliarity(overrides.authorFamiliarity)
+        : targetView === "saved"
+          ? savedAuthorFamiliarity
+          : discoverAuthorFamiliarity;
     const nextLength =
       overrides && "length" in overrides && overrides.length !== undefined
         ? normalizeBookLength(overrides.length)
@@ -1236,6 +1271,7 @@
       publishedAfter: nextPublishedAfter,
       publishedBefore: nextPublishedBefore,
       seriesMode: nextSeriesMode,
+      authorFamiliarity: nextAuthorFamiliarity,
       length: nextLength,
       clearDigestPeriod: !digestMode,
     });
@@ -1312,6 +1348,20 @@
     if (discoverSeriesMode === nextMode) return;
     discoverSeriesMode = nextMode;
     syncViewFilterUrl("discover", { seriesMode: nextMode });
+  }
+  function setAuthorFamiliarityForView(view: FilterableView, value: string) {
+    if (view !== "discover" && view !== "saved") return;
+    const nextFamiliarity = readAuthorFamiliarity(value);
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      if (savedAuthorFamiliarity === nextFamiliarity) return;
+      savedAuthorFamiliarity = nextFamiliarity;
+      syncViewFilterUrl("saved", { authorFamiliarity: nextFamiliarity });
+      return;
+    }
+    if (discoverAuthorFamiliarity === nextFamiliarity) return;
+    discoverAuthorFamiliarity = nextFamiliarity;
+    syncViewFilterUrl("discover", { authorFamiliarity: nextFamiliarity });
   }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
@@ -1430,6 +1480,7 @@
     publishedBefore: number | null = null,
     selectedLength: BookLengthBucket = "",
     selectedSeriesMode: SeriesMode = "all",
+    selectedAuthorFamiliarity: AuthorFamiliarity = "all",
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
@@ -1457,8 +1508,15 @@
         : selectedSeriesMode === "started_series"
           ? book.series_continuation === true
           : true;
+    const matchesAuthorFamiliarity =
+      selectedAuthorFamiliarity === "read_authors"
+        ? book.known_author === true
+        : selectedAuthorFamiliarity === "new_authors"
+          ? book.known_author !== true
+          : true;
     return (
       matchesSeriesMode &&
+      matchesAuthorFamiliarity &&
       (!query ||
         `${book.title} ${book.author} ${book.series_label ?? ""} ${book.series_name ?? ""} ${book.genres.join(" ")} ${book.synopsis} ${book.note ?? ""}`
           .toLowerCase()
@@ -2043,6 +2101,7 @@
           discoverLength !== "" ||
           discoverExcludedGenres.length > 0 ||
           discoverSeriesMode !== "all" ||
+          discoverAuthorFamiliarity !== "all" ||
           effectiveDiscoverSourceId !== null ||
           activeDiscoverSimilarKey !== "" ||
           discoverPublishedAfter !== null ||
@@ -2059,6 +2118,8 @@
       yearKey: discoverYearKey,
       lengthKey: discoverLength,
       seriesKey: discoverSeriesMode !== "all" ? discoverSeriesMode : "",
+      authorFamiliarityKey:
+        discoverAuthorFamiliarity !== "all" ? discoverAuthorFamiliarity : "",
     }),
   );
   const discoverQueryPending = $derived(
@@ -2103,6 +2164,7 @@
               discoverPublishedBefore,
               discoverLength,
               discoverSeriesMode,
+              discoverAuthorFamiliarity,
             ),
         )
         .sort((left, right) => {
@@ -2165,7 +2227,8 @@
               discoverPublishedAfter === null &&
               discoverPublishedBefore === null &&
               discoverLength === "" &&
-              discoverSeriesMode === "all") ||
+              discoverSeriesMode === "all" &&
+              discoverAuthorFamiliarity === "all") ||
               matchesBookFilter(
                 book,
                 discoverSearch,
@@ -2176,6 +2239,7 @@
                 discoverPublishedBefore,
                 discoverLength,
                 discoverSeriesMode,
+                discoverAuthorFamiliarity,
               )),
         );
     }
@@ -2183,7 +2247,8 @@
       discoverPublishedAfter === null &&
       discoverPublishedBefore === null &&
       discoverLength === "" &&
-      discoverSeriesMode === "all"
+      discoverSeriesMode === "all" &&
+      discoverAuthorFamiliarity === "all"
       ? unfilteredDiscoverBooks
       : unfilteredDiscoverBooks.filter((book) =>
           matchesBookFilter(
@@ -2196,6 +2261,7 @@
             discoverPublishedBefore,
             discoverLength,
             discoverSeriesMode,
+            discoverAuthorFamiliarity,
           ),
         );
   });
@@ -2248,6 +2314,7 @@
           savedPublishedBefore,
           savedLength,
           savedSeriesMode,
+          savedAuthorFamiliarity,
         ),
       ),
       shortlistSort,
@@ -2618,6 +2685,7 @@
     discoverPublishedAfterInput = "";
     discoverPublishedBeforeInput = "";
     discoverSeriesMode = "all";
+    discoverAuthorFamiliarity = "all";
     discoverSourceId = null;
     similarToRead = null;
     similarToCandidate = null;
@@ -2649,18 +2717,21 @@
         savedExcludedGenres.length > 0 ||
         Boolean(savedPublishedAfterInput || savedPublishedBeforeInput) ||
         savedSeriesMode !== "all" ||
+        savedAuthorFamiliarity !== "all" ||
         savedLength !== "";
       savedLength = "";
       savedExcludedGenres = [];
       savedPublishedAfterInput = "";
       savedPublishedBeforeInput = "";
       savedSeriesMode = "all";
+      savedAuthorFamiliarity = "all";
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           excludeGenres: [],
           publishedAfter: null,
           publishedBefore: null,
           seriesMode: "all",
+          authorFamiliarity: "all",
           length: "",
         });
       }
@@ -2683,6 +2754,7 @@
       discoverPublishedAfterInput || discoverPublishedBeforeInput,
     );
     const hadSeriesMode = discoverSeriesMode !== "all";
+    const hadAuthorFamiliarity = discoverAuthorFamiliarity !== "all";
     if (hadExcluded) {
       discoverExcludedGenres = [];
     }
@@ -2693,6 +2765,9 @@
     if (hadSeriesMode) {
       discoverSeriesMode = "all";
     }
+    if (hadAuthorFamiliarity) {
+      discoverAuthorFamiliarity = "all";
+    }
     discoverLoadError = "";
     if (discoverSourceId !== null) {
       selectDiscoverSource(null);
@@ -2700,12 +2775,19 @@
     if (similarToRead !== null || similarToCandidate !== null) {
       selectDiscoverSimilar(null);
     }
-    if (hadExcluded || hadYears || hadSeriesMode || hadLength) {
+    if (
+      hadExcluded ||
+      hadYears ||
+      hadSeriesMode ||
+      hadAuthorFamiliarity ||
+      hadLength
+    ) {
       syncViewFilterUrl("discover", {
         excludeGenres: [],
         publishedAfter: null,
         publishedBefore: null,
         seriesMode: "all",
+        authorFamiliarity: "all",
         length: "",
       });
     }
@@ -3034,6 +3116,10 @@
       publishedBefore:
         activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
       seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
+      authorFamiliarity:
+        activeView === "saved"
+          ? savedAuthorFamiliarity
+          : discoverAuthorFamiliarity,
       length: activeView === "saved" ? savedLength : discoverLength,
       preserveDigestPeriod,
     });
@@ -3396,6 +3482,12 @@
         discoverSeriesMode,
         savedSeriesMode,
         seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
+        discoverAuthorFamiliarity,
+        savedAuthorFamiliarity,
+        authorFamiliarity:
+          activeView === "saved"
+            ? savedAuthorFamiliarity
+            : discoverAuthorFamiliarity,
         length: activeView === "saved" ? savedLength : discoverLength,
         discoverLength,
         savedLength,
@@ -3456,6 +3548,16 @@
       }
       if (patch.savedSeriesMode !== undefined) {
         savedSeriesMode = readSeriesMode(patch.savedSeriesMode);
+      }
+      if (patch.discoverAuthorFamiliarity !== undefined) {
+        discoverAuthorFamiliarity = readAuthorFamiliarity(
+          patch.discoverAuthorFamiliarity,
+        );
+      }
+      if (patch.savedAuthorFamiliarity !== undefined) {
+        savedAuthorFamiliarity = readAuthorFamiliarity(
+          patch.savedAuthorFamiliarity,
+        );
       }
       if (patch.discoverLength !== undefined) {
         discoverLength = normalizeBookLength(patch.discoverLength);
@@ -3757,6 +3859,10 @@
       publishedBefore:
         activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
       seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
+      authorFamiliarity:
+        activeView === "saved"
+          ? savedAuthorFamiliarity
+          : discoverAuthorFamiliarity,
       length: activeView === "saved" ? savedLength : discoverLength,
       clearDigestPeriod: !preserveDigestPeriod,
     });
@@ -4169,6 +4275,7 @@
             discoverPublishedBefore,
             discoverLength,
             discoverSeriesMode,
+            discoverAuthorFamiliarity,
           ),
       );
     } else {
@@ -4384,6 +4491,7 @@
             discoverPublishedBefore,
             discoverLength,
             discoverSeriesMode,
+            discoverAuthorFamiliarity,
           ),
         queriedDecisionApiStatus: activeDecisionApiStatus,
         hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
@@ -6354,6 +6462,7 @@
       excludeGenres: discoverExcludedGenres,
       sourceId: effectiveDiscoverSourceId,
       seriesMode: discoverSeriesMode,
+      authorFamiliarity: discoverAuthorFamiliarity,
       similarToRead,
       similarToCandidate,
       publishedAfter: discoverPublishedAfter,
@@ -6399,6 +6508,7 @@
           discoverPublishedBefore,
           discoverLength,
           discoverSeriesMode,
+          discoverAuthorFamiliarity,
         ),
       queriedDecisionApiStatus: activeDecisionApiStatus,
       hasLoadedQueriedDecisions: queriedDecisionLoadedKey !== "",
@@ -6471,6 +6581,7 @@
     selectedPublishedBefore: number | null = null,
     selectedLength: BookLengthBucket = "",
     selectedSeriesMode: SeriesMode = "all",
+    selectedAuthorFamiliarity: AuthorFamiliarity = "all",
   ) {
     await discoverSession.fetchInitialFiltered(
       key,
@@ -6484,6 +6595,7 @@
       selectedPublishedBefore,
       selectedLength,
       selectedSeriesMode,
+      selectedAuthorFamiliarity,
     );
   }
 
@@ -6889,6 +7001,10 @@
         publishedBefore:
           activeView === "saved" ? savedPublishedBefore : discoverPublishedBefore,
         seriesMode: activeView === "saved" ? savedSeriesMode : discoverSeriesMode,
+        authorFamiliarity:
+          activeView === "saved"
+            ? savedAuthorFamiliarity
+            : discoverAuthorFamiliarity,
         length: activeView === "saved" ? savedLength : discoverLength,
         clearDigestPeriod: true,
       });
@@ -7978,6 +8094,7 @@
     const selectedPublishedBefore = discoverPublishedBefore;
     const selectedYearKey = discoverYearKey;
     const selectedSeriesMode = discoverSeriesMode;
+    const selectedAuthorFamiliarity = discoverAuthorFamiliarity;
     const selectedSourceId = effectiveDiscoverSourceId;
     const selectedSimilarToRead = similarToRead;
     const selectedSimilarToCandidate = similarToCandidate;
@@ -8002,6 +8119,7 @@
       previousDiscoverFilterYearKey = selectedYearKey;
       previousDiscoverFilterLength = selectedLength;
       previousDiscoverFilterSeriesMode = selectedSeriesMode;
+      previousDiscoverFilterAuthorFamiliarity = selectedAuthorFamiliarity;
       if (!inDiscover && untrack(() => discoverRunRetryMode) === "pagination") {
         discoverLoading = false;
         discoverLoadError = "";
@@ -8056,10 +8174,13 @@
     previousDiscoverFilterLength = selectedLength;
     const seriesModeChanged =
       previousDiscoverFilterSeriesMode !== selectedSeriesMode;
+    const authorFamiliarityChanged =
+      previousDiscoverFilterAuthorFamiliarity !== selectedAuthorFamiliarity;
     previousDiscoverFilterSourceId = selectedSourceId;
     previousDiscoverFilterSimilarKey = selectedSimilarKey;
     previousDiscoverFilterExcludeKey = selectedExcludeKey;
     previousDiscoverFilterSeriesMode = selectedSeriesMode;
+    previousDiscoverFilterAuthorFamiliarity = selectedAuthorFamiliarity;
     if (discoverSession.getInFlightFilterKey() === key) return;
     if (loadedKey === key) {
       filteredDiscoverPending = false;
@@ -8073,6 +8194,7 @@
       excludeChanged ||
       lengthChanged ||
       seriesModeChanged ||
+      authorFamiliarityChanged ||
       (loadedKey === "" &&
         !searchQuery &&
         !selectedGenre &&
@@ -8082,7 +8204,8 @@
           selectedPublishedAfter !== null ||
           selectedPublishedBefore !== null ||
           selectedLength !== "" ||
-          selectedSeriesMode !== "all"))
+          selectedSeriesMode !== "all" ||
+          selectedAuthorFamiliarity !== "all"))
         ? 0
         : yearChanged
           ? FILTER_DEBOUNCE_MS
@@ -8100,6 +8223,7 @@
         selectedPublishedBefore,
         selectedLength,
         selectedSeriesMode,
+        selectedAuthorFamiliarity,
       );
       return;
     }
@@ -8117,6 +8241,7 @@
         selectedPublishedBefore,
         selectedLength,
         selectedSeriesMode,
+        selectedAuthorFamiliarity,
       );
     }, delay);
     return () => {
@@ -8243,6 +8368,7 @@
           publishedAfter: discoverPublishedAfter,
           publishedBefore: discoverPublishedBefore,
           seriesMode: discoverSeriesMode,
+          authorFamiliarity: discoverAuthorFamiliarity,
           clearDigestPeriod: !digestMode,
         });
         if (nextUrl.href !== currentLocation.href) {
@@ -8553,6 +8679,7 @@
             ? savedPublishedAfter !== null || savedPublishedBefore !== null
             : false) ||
         seriesModeForView(view) !== "all" ||
+        authorFamiliarityForView(view) !== "all" ||
         (view === "discover" &&
           (effectiveDiscoverSourceId !== null || hasActiveDiscoverSimilar)),
     );
@@ -9011,6 +9138,9 @@
         {@const viewSeriesMode = viewSupportsSeriesFilter
           ? seriesModeForView(view)
           : "all"}
+        {@const viewAuthorFamiliarity = viewSupportsSeriesFilter
+          ? authorFamiliarityForView(view)
+          : "all"}
         {@const viewHasFilter = Boolean(
           viewSearch.trim() ||
             viewGenre.trim() ||
@@ -9018,6 +9148,7 @@
             viewExcludedGenres.length > 0 ||
             viewHasYearFilter ||
             viewSeriesMode !== "all" ||
+            viewAuthorFamiliarity !== "all" ||
             (view === "discover" &&
               (effectiveDiscoverSourceId !== null || hasActiveDiscoverSimilar)),
         )}
@@ -9249,6 +9380,17 @@
                   <option value="all">All books</option>
                   <option value="standalone">Standalone only</option>
                   <option value="started_series">Started series</option>
+                </LabeledSelect>
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass={`select mt-1 min-h-11 w-full ${viewAuthorFamiliarity !== "all" ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                  label="Author"
+                  srLabel={view === "saved" ? "for shortlist" : "for books"}
+                  bind:value={() => viewAuthorFamiliarity, (next) => setAuthorFamiliarityForView(view, next)}
+                >
+                  <option value="all">All authors</option>
+                  <option value="read_authors">Read authors</option>
+                  <option value="new_authors">New authors</option>
                 </LabeledSelect>
               {/if}
               {#if view === "saved"}
@@ -9699,6 +9841,10 @@
                       class="badge badge-sm preset-tonal-primary inline-flex min-h-8 max-w-full items-center gap-1 whitespace-normal px-2.5 text-left"
                       data-series-continuity-badge
                     ><BookOpen size={13} aria-hidden="true" class="shrink-0" /><span>{book.series_context}</span></span>{/if}
+                  {#if book.known_author}<span
+                      class="badge badge-sm preset-tonal-primary inline-flex min-h-8 max-w-full items-center gap-1 whitespace-normal px-2.5 text-left"
+                      data-known-author-badge
+                    ><UserCheck size={13} aria-hidden="true" class="shrink-0" /><span>Read author</span></span>{/if}
                   {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => setGenreForView(view, next ? canonicalGenreForView(view, genre) : "")} />{/each}
                   {#if savedWaitLabel}<span data-saved-age class="text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}

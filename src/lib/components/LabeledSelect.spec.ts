@@ -112,7 +112,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		expect(body).toContain('<label for="genre-filter" class="block">Genre');
 	});
 
-	it('wires all nine filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
+	it('wires all ten filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
 		const pageOnlySource = readFileSync(
 			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
 			'utf8',
@@ -125,7 +125,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		);
 		const pageSource = `${pageOnlySource}\n${historyPanelMarkup}`;
 		const selects = collectLabeledSelects(parse(pageSource, { modern: true }).fragment);
-		expect(selects).toHaveLength(9);
+		expect(selects).toHaveLength(10);
 
 		const wiredBindings = selects.map((select) => {
 			expect(
@@ -182,6 +182,11 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 			{
 				label: 'Series',
 				boundState: 'bind:value={() => viewSeriesMode, (next) => setSeriesModeForView(view, next)}',
+			},
+			{
+				label: 'Author',
+				boundState:
+					'bind:value={() => viewAuthorFamiliarity, (next) => setAuthorFamiliarityForView(view, next)}',
 			},
 			{ label: 'Sort by', boundState: 'shortlistSort' },
 			{ label: 'Rating', boundState: 'readingHistoryRatingFilter' },
@@ -625,7 +630,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 
 				const initial = Array.from(document.querySelectorAll('article h2')).map((h) => h.textContent?.trim() ?? '');
 				const selects = Array.from(document.querySelectorAll('main select'));
-				const sortSelect = selects[4];
+				const sortSelect = selects[5];
 				sortSelect.value = 'title';
 				sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
 				window.__flush();
@@ -649,7 +654,10 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 		const shortlistSeriesAx = await session.getAxSummary(`#${shortlistOrder.selectIds[3]}`);
 		expect(shortlistSeriesAx.name).toBe('Series for shortlist');
 
-		const shortlistSortAx = await session.getAxSummary(`#${shortlistOrder.selectIds[4]}`);
+		const shortlistAuthorAx = await session.getAxSummary(`#${shortlistOrder.selectIds[4]}`);
+		expect(shortlistAuthorAx.name).toBe('Author for shortlist');
+
+		const shortlistSortAx = await session.getAxSummary(`#${shortlistOrder.selectIds[5]}`);
 		expect(shortlistSortAx.name).toBe('Sort by for shortlist');
 
 		// 2b. Shortlist genre exclusion: selecting an excluded genre filters cards, shows removable chip, and resolves conflicts with Genre
