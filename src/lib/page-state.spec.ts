@@ -4653,6 +4653,140 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(state.savedSeriesMode).toBe("standalone");
   });
 
+  it("round-trips author_familiarity query param for Discover and Shortlist and omits default all", () => {
+    const readAuthorsDiscover = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      authorFamiliarity: "read_authors",
+    });
+    expect(readAuthorsDiscover.pathname + readAuthorsDiscover.search).toBe(
+      "/?author_familiarity=read_authors",
+    );
+    expect(readUrlViewState(readAuthorsDiscover)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      authorFamiliarity: "read_authors",
+    });
+
+    const newAuthorsShortlist = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      authorFamiliarity: "new_authors",
+    });
+    expect(newAuthorsShortlist.pathname + newAuthorsShortlist.search).toBe(
+      "/?view=saved&author_familiarity=new_authors",
+    );
+    expect(readUrlViewState(newAuthorsShortlist)).toEqual({
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      authorFamiliarity: "new_authors",
+    });
+
+    const resetAll = buildViewUrl(readAuthorsDiscover, {
+      view: "discover",
+      authorFamiliarity: "all",
+    });
+    expect(resetAll.pathname + resetAll.search).toBe("/");
+    expect(readUrlViewState(resetAll).authorFamiliarity).toBeUndefined();
+
+    // Digest mode, invalid values, and non-Discover/Shortlist views drop author_familiarity.
+    expect(
+      readUrlViewState(
+        new URL(
+          "http://bookward.test/?view=discover&digest=1&author_familiarity=read_authors",
+        ),
+      ).authorFamiliarity,
+    ).toBeUndefined();
+    expect(
+      readUrlViewState(
+        new URL("http://bookward.test/?author_familiarity=favorites"),
+      ).authorFamiliarity,
+    ).toBeUndefined();
+    const decisionsUrl = buildViewUrl(newAuthorsShortlist, {
+      view: "decisions",
+      decisionFilter: "rejected",
+      authorFamiliarity: "new_authors",
+    });
+    expect(decisionsUrl.pathname + decisionsUrl.search).toBe(
+      "/?view=decisions&filter=rejected",
+    );
+  });
+
+  it("serializes author_familiarity in buildRecommendationsSearchParams only when non-default", () => {
+    const readParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      authorFamiliarity: "read_authors",
+    });
+    expect(readParams.get("author_familiarity")).toBe("read_authors");
+
+    const newParams = buildRecommendationsSearchParams({
+      status: "saved",
+      limit: 24,
+      offset: 0,
+      authorFamiliarity: "new_authors",
+    });
+    expect(newParams.get("author_familiarity")).toBe("new_authors");
+
+    const defaultParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      authorFamiliarity: "all",
+    });
+    expect(defaultParams.has("author_familiarity")).toBe(false);
+  });
+
+  it("preserves per-view authorFamiliarity across Discover and Shortlist navigation and clears Discover authorFamiliarity on goHome", () => {
+    let currentUrl = new URL(
+      "http://bookward.test/?author_familiarity=read_authors",
+    );
+    let state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      discoverAuthorFamiliarity: "read_authors",
+      savedAuthorFamiliarity: "new_authors",
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL(currentUrl.href),
+      pushUrl: (nextUrl) => {
+        currentUrl = new URL(nextUrl.href);
+      },
+    });
+
+    controller.go("saved");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?view=saved&author_familiarity=new_authors",
+    );
+
+    controller.go("discover");
+    expect(currentUrl.pathname + currentUrl.search).toBe(
+      "/?author_familiarity=read_authors",
+    );
+
+    controller.goHome();
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverAuthorFamiliarity).toBe("all");
+    expect(state.savedAuthorFamiliarity).toBe("new_authors");
+  });
+
   it("round-trips length query param for Discover and Shortlist and drops invalid or out-of-scope values", () => {
     const shortDiscover = buildViewUrl(new URL("http://bookward.test/"), {
       view: "discover",

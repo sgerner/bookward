@@ -127,6 +127,7 @@ type Overview = {
     is_standalone?: boolean;
     series_continuation?: boolean;
     series_context?: string | null;
+    known_author?: boolean;
     score: number;
     metadata_confidence: number;
     explanation: string[];

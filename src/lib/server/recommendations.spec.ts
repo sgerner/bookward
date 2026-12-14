@@ -82,6 +82,7 @@ describe("toPageBook structured series metadata", () => {
         is_standalone: false,
         series_continuation: true,
         series_context: "Continues Dune (read #1)",
+        known_author: true,
       }),
     );
 
@@ -91,6 +92,7 @@ describe("toPageBook structured series metadata", () => {
     expect(pageBook.is_standalone).toBe(false);
     expect(pageBook.series_continuation).toBe(true);
     expect(pageBook.series_context).toBe("Continues Dune (read #1)");
+    expect(pageBook.known_author).toBe(true);
   });
 
   it("derives series_name, series_volume, and is_standalone when engine omits structured fields", () => {
@@ -106,6 +108,7 @@ describe("toPageBook structured series metadata", () => {
     expect(fromTitle.is_standalone).toBe(false);
     expect(fromTitle.series_continuation).toBe(false);
     expect(fromTitle.series_context).toBeNull();
+    expect(fromTitle.known_author).toBe(false);
 
     const standalone = toPageBook(
       makeRecommendation({

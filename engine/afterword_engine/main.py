@@ -15,7 +15,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -4864,6 +4864,13 @@ def _normalize_series_mode(series_mode: str | None) -> str | None:
     return None
 
 
+def _normalize_author_familiarity(author_familiarity: str | None) -> str | None:
+    cleaned = str(author_familiarity or "").strip().casefold()
+    if cleaned in {"read_authors", "new_authors"}:
+        return cleaned
+    return None
+
+
 def _matches_recommendation_filter(
     item: dict[str, Any],
     *,
@@ -4876,11 +4883,14 @@ def _matches_recommendation_filter(
     length: str | None = None,
     series_mode: str | None = None,
     started_series: StartedSeriesIndex | None = None,
+    author_familiarity: str | None = None,
+    read_author_keys: Collection[str] | None = None,
 ) -> bool:
     search_norm = (search or "").strip().casefold()
     genre_norm = (genre or "").strip().casefold()
     length_norm = (length or "").strip().lower()
     clean_series_mode = _normalize_series_mode(series_mode)
+    clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
     excluded_norms = {
         value.strip().casefold()
         for value in (exclude_genres or ())
@@ -4895,6 +4905,7 @@ def _matches_recommendation_filter(
         and published_before is None
         and not length_norm
         and clean_series_mode is None
+        and clean_author_familiarity is None
     ):
         return True
     if published_after is not None or published_before is not None:
@@ -4943,6 +4954,17 @@ def _matches_recommendation_filter(
             return False
         if clean_series_mode == "started_series" and not is_continuation:
             return False
+    if clean_author_familiarity is not None:
+        if read_author_keys is not None:
+            is_known_author = ReadIdentityIndex.matches_author_keys(
+                item, read_author_keys
+            )
+        else:
+            is_known_author = bool(item.get("known_author", False))
+        if clean_author_familiarity == "read_authors" and not is_known_author:
+            return False
+        if clean_author_familiarity == "new_authors" and is_known_author:
+            return False
     if search_norm:
         if "series_label" in item and item["series_label"] != "":
             series_label = item["series_label"] or ""
@@ -4968,6 +4990,7 @@ def _format_recommendation_item(
     format_urls: bool = True,
     provenance_series_tags: Sequence[str] | None = None,
     started_series: StartedSeriesIndex | None = None,
+    read_author_keys: Collection[str] | None = None,
 ) -> dict[str, Any]:
     formatted = dict(item)
     formatted["source_enabled"] = bool(formatted.get("source_enabled", 1))
@@ -5002,6 +5025,12 @@ def _format_recommendation_item(
     else:
         formatted.setdefault("series_continuation", False)
         formatted.setdefault("series_context", None)
+    if read_author_keys is not None:
+        formatted["known_author"] = ReadIdentityIndex.matches_author_keys(
+            formatted, read_author_keys
+        )
+    else:
+        formatted["known_author"] = bool(formatted.get("known_author", False))
     formatted["genres"] = normalize_subjects(raw_genres, limit=8)
     formatted["isbn13"] = str(formatted.get("isbn13") or "").strip() or None
     formatted["isbn10"] = str(formatted.get("isbn10") or "").strip() or None
@@ -5759,6 +5788,7 @@ def _prepare_tracked_recommendations(
     source_id: int | None = None,
     length: str | None = None,
     series_mode: str | None = None,
+    author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
@@ -5821,6 +5851,7 @@ def _prepare_tracked_recommendations(
     )
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
+    clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
     is_filtered = bool(
         (search and search.strip())
         or (genre and genre.strip())
@@ -5828,6 +5859,7 @@ def _prepare_tracked_recommendations(
         or source_id is not None
         or clean_length is not None
         or clean_series_mode is not None
+        or clean_author_familiarity is not None
         or has_similarity_anchor
         or clean_published_after is not None
         or clean_published_before is not None
@@ -6217,6 +6249,7 @@ def _prepare_tracked_recommendations(
             source_id=source_id,
             length=clean_length,
             series_mode=clean_series_mode,
+            author_familiarity=clean_author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=clean_published_after,
@@ -6268,6 +6301,7 @@ def _prepare_tracked_recommendations(
         "published_before": clean_published_before,
         "length": clean_length,
         "series_mode": clean_series_mode,
+        "author_familiarity": clean_author_familiarity,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
         "page_summary": page_summary,
@@ -6348,9 +6382,14 @@ def _complete_tracked_recommendations(
     published_before = prepared.get("published_before")
     length = prepared.get("length")
     series_mode = prepared.get("series_mode")
+    author_familiarity = prepared.get("author_familiarity")
     is_filtered = prepared["is_filtered"]
     identity_context = prepared.get("identity_context")
     started_series = _resolve_started_series(
+        identity_context=identity_context,
+        connection=connection,
+    )
+    read_author_keys = _resolve_read_author_keys(
         identity_context=identity_context,
         connection=connection,
     )
@@ -6478,6 +6517,25 @@ def _complete_tracked_recommendations(
                     for item in fallback_other
                     if _matches_recommendation_filter(
                         item, series_mode=series_mode, started_series=started_series
+                    )
+                ]
+            if author_familiarity:
+                fallback_recommended = [
+                    item
+                    for item in fallback_recommended
+                    if _matches_recommendation_filter(
+                        item,
+                        author_familiarity=author_familiarity,
+                        read_author_keys=read_author_keys,
+                    )
+                ]
+                fallback_other = [
+                    item
+                    for item in fallback_other
+                    if _matches_recommendation_filter(
+                        item,
+                        author_familiarity=author_familiarity,
+                        read_author_keys=read_author_keys,
                     )
                 ]
             if search and search.strip():
@@ -6741,6 +6799,25 @@ def _complete_tracked_recommendations(
                         for item in non_recommended
                         if _matches_recommendation_filter(
                             item, series_mode=series_mode, started_series=started_series
+                        )
+                    ]
+                if author_familiarity:
+                    recommended = [
+                        item
+                        for item in recommended
+                        if _matches_recommendation_filter(
+                            item,
+                            author_familiarity=author_familiarity,
+                            read_author_keys=read_author_keys,
+                        )
+                    ]
+                    non_recommended = [
+                        item
+                        for item in non_recommended
+                        if _matches_recommendation_filter(
+                            item,
+                            author_familiarity=author_familiarity,
+                            read_author_keys=read_author_keys,
                         )
                     ]
                 if search and search.strip():
@@ -7174,6 +7251,7 @@ def tracked_recommendations_page(
     source_id: int | None = None,
     length: str | None = None,
     series_mode: str | None = None,
+    author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
@@ -7203,6 +7281,7 @@ def tracked_recommendations_page(
         source_id=source_id,
         length=length,
         series_mode=series_mode,
+        author_familiarity=author_familiarity,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         published_after=published_after,
@@ -7237,6 +7316,7 @@ def tracked_recommendations(
     source_id: int | None = None,
     length: str | None = None,
     series_mode: str | None = None,
+    author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
@@ -7269,6 +7349,7 @@ def tracked_recommendations(
             source_id=source_id,
             length=length,
             series_mode=series_mode,
+            author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=published_after,
@@ -7307,6 +7388,7 @@ def tracked_recommendations(
             source_id=source_id,
             length=length,
             series_mode=series_mode,
+            author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=published_after,
@@ -10220,6 +10302,24 @@ def _resolve_started_series(
     return StartedSeriesIndex.empty()
 
 
+def _resolve_read_author_keys(
+    *,
+    identity_context=None,
+    connection=None,
+) -> frozenset[str]:
+    if identity_context is not None:
+        read_index = identity_context[0]
+        cached = getattr(read_index, "read_author_keys", None)
+        if cached is not None:
+            return cached
+    try:
+        read_index, _ = _load_recommendation_read_context(connection)
+        return read_index.read_author_keys
+    except sqlite3.OperationalError:
+        pass
+    return frozenset()
+
+
 def _recommendation_identity_context(connection=None, *, read_index=None):
     if read_index is None:
         read_index, _ = _load_recommendation_read_context(connection)
@@ -10802,6 +10902,7 @@ def _recommendation_rows(
     source_id: int | None = None,
     length: str | None = None,
     series_mode: str | None = None,
+    author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
@@ -10968,9 +11069,13 @@ def _recommendation_rows(
     )
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
+    clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
     started_series = (
         getattr(read_identity_index, "started_series", None)
         or StartedSeriesIndex.empty()
+    )
+    read_author_keys = (
+        getattr(read_identity_index, "read_author_keys", None) or frozenset()
     )
     has_filters = bool(
         (search and search.strip())
@@ -10981,6 +11086,7 @@ def _recommendation_rows(
         or clean_published_before is not None
         or clean_length is not None
         or clean_series_mode is not None
+        or clean_author_familiarity is not None
     )
     visible = []
     seen_recommendations = WorkIdentityIndex()
@@ -11048,6 +11154,12 @@ def _recommendation_rows(
         if candidate_match_keys is not None and item.get("id") is not None:
             candidate_match_keys[int(item["id"])] = (exact_keys, prefix_keys)
         visible.append(item)
+    for item in visible:
+        item["known_author"] = (
+            read_identity_index.has_read_author(item)
+            if read_identity_index is not None
+            else False
+        )
     if has_filters:
         if clean_series_mode is not None:
             _hydrate_recommendation_series_labels(
@@ -11075,6 +11187,8 @@ def _recommendation_rows(
                 length=clean_length,
                 series_mode=clean_series_mode,
                 started_series=started_series,
+                author_familiarity=clean_author_familiarity,
+                read_author_keys=read_author_keys,
             )
         ]
     if similar_to_read is not None or similar_to_candidate is not None:
@@ -11293,6 +11407,7 @@ def recommendation_list(
     source_id: int | None = None,
     length: str | None = None,
     series_mode: str | None = None,
+    author_familiarity: str | None = None,
     similar_to_read: int | None = None,
     similar_to_candidate: int | None = None,
     published_after: int | None = None,
@@ -11327,6 +11442,7 @@ def recommendation_list(
             source_id=source_id,
             length=length,
             series_mode=series_mode,
+            author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=published_after,
@@ -11350,6 +11466,7 @@ def recommendation_list(
                 published_before=published_before,
                 length=length,
                 series_mode=series_mode,
+                author_familiarity=author_familiarity,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 include_imported=effective_include_imported,
@@ -11376,6 +11493,7 @@ def recommendation_list(
             source_id=source_id,
             length=length,
             series_mode=series_mode,
+            author_familiarity=author_familiarity,
             similar_to_read=similar_to_read,
             similar_to_candidate=similar_to_candidate,
             published_after=published_after,
@@ -11427,6 +11545,7 @@ def recommendations(
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,
     series_mode: Annotated[Literal["all", "standalone", "started_series"] | None, Query()] = None,
+    author_familiarity: Annotated[Literal["all", "read_authors", "new_authors"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
     published_after: Annotated[str | None, Query()] = None,
@@ -11461,6 +11580,7 @@ def recommendations(
         source_id=source_id,
         length=clean_length,
         series_mode=series_mode,
+        author_familiarity=author_familiarity,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         published_after=clean_published_after,
@@ -17343,6 +17463,7 @@ def api_recommendations(
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,
     series_mode: Annotated[Literal["all", "standalone", "started_series"] | None, Query()] = None,
+    author_familiarity: Annotated[Literal["all", "read_authors", "new_authors"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
     published_after: Annotated[str | None, Query()] = None,
@@ -17367,6 +17488,7 @@ def api_recommendations(
         source_id=source_id,
         length=length,
         series_mode=series_mode,
+        author_familiarity=author_familiarity,
         similar_to_read=similar_to_read,
         similar_to_candidate=similar_to_candidate,
         published_after=published_after,

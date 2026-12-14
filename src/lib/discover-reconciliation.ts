@@ -9,6 +9,7 @@ import {
   type BookLengthBucket,
   type BookStatusDelta,
   type PagedRecommendationsOutcome,
+  type AuthorFamiliarity,
   type SeriesMode,
   type SimilarAnchor,
   type SliceRecommendationRunIds,
@@ -577,6 +578,7 @@ export type DiscoverSessionContext = {
   excludeGenres?: readonly string[];
   sourceId?: number | null;
   seriesMode?: SeriesMode;
+  authorFamiliarity?: AuthorFamiliarity;
   similarToRead?: number | null;
   similarToCandidate?: number | null;
   publishedAfter?: number | null;
@@ -686,6 +688,7 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedPublishedBefore?: number | null,
     selectedLength?: BookLengthBucket,
     selectedSeriesMode?: SeriesMode,
+    selectedAuthorFamiliarity?: AuthorFamiliarity,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1292,6 +1295,7 @@ export function createDiscoverSessionController<
     selectedPublishedBefore: number | null = null,
     selectedLength: BookLengthBucket = "",
     selectedSeriesMode: SeriesMode = "all",
+    selectedAuthorFamiliarity: AuthorFamiliarity = "all",
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1347,6 +1351,9 @@ export function createDiscoverSessionController<
           ...(normalizedSourceId !== null ? { sourceId: normalizedSourceId } : {}),
           ...(selectedSeriesMode && selectedSeriesMode !== "all"
             ? { seriesMode: selectedSeriesMode }
+            : {}),
+          ...(selectedAuthorFamiliarity && selectedAuthorFamiliarity !== "all"
+            ? { authorFamiliarity: selectedAuthorFamiliarity }
             : {}),
           ...(normalizedSimilarToRead !== null
             ? { similarToRead: normalizedSimilarToRead }
@@ -1517,6 +1524,7 @@ export function createDiscoverSessionController<
       ctx.publishedBefore ?? null,
       ctx.length ?? "",
       ctx.seriesMode ?? "all",
+      ctx.authorFamiliarity ?? "all",
     );
   }
 
@@ -1617,6 +1625,9 @@ export function createDiscoverSessionController<
                 : {}),
               ...(ctx.seriesMode && ctx.seriesMode !== "all"
                 ? { seriesMode: ctx.seriesMode }
+                : {}),
+              ...(ctx.authorFamiliarity && ctx.authorFamiliarity !== "all"
+                ? { authorFamiliarity: ctx.authorFamiliarity }
                 : {}),
               ...(normalizedSimilarToRead !== null
                 ? { similarToRead: normalizedSimilarToRead }
