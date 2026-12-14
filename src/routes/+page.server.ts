@@ -43,12 +43,17 @@ import {
   isRestoreFenceMessage,
 } from "#lib/restore-fence.js";
 import {
+  normalizeBookLength,
+  normalizePublicationYearBounds,
   readDecisionFilter,
   readDiscoverSourceId,
   readExcludeGenres,
+  readSeriesMode,
   readView,
+  type BookLengthBucket,
   type CandidateEligibilityPatch,
   type HydratedOverviewSlices,
+  type SeriesMode,
 } from "#lib/page-state.js";
 import {
   RATING_VALIDATION_MESSAGE,
@@ -419,62 +424,64 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     activeView === "discover" &&
     url.searchParams.get("digest") === "1" &&
     !url.searchParams.has("digest_period");
-  const requestedDiscoverSourceId =
+  const isDiscoverFilterEligible =
     activeView === "discover" &&
     !hasDigestReviewOnDiscover &&
-    !isDigestThresholdPreview
-      ? readDiscoverSourceId(url.searchParams.get("source"))
-      : null;
-  const requestedSimilarToRead =
-    activeView === "discover" &&
-    !hasDigestReviewOnDiscover &&
-    !isDigestThresholdPreview
-      ? readDiscoverSourceId(url.searchParams.get("similar_to_read"))
-      : null;
+    !isDigestThresholdPreview;
+  const requestedDiscoverSourceId = isDiscoverFilterEligible
+    ? readDiscoverSourceId(url.searchParams.get("source"))
+    : null;
+  const requestedSimilarToRead = isDiscoverFilterEligible
+    ? readDiscoverSourceId(url.searchParams.get("similar_to_read"))
+    : null;
   const requestedSimilarToCandidate =
-    activeView === "discover" &&
-    !hasDigestReviewOnDiscover &&
-    !isDigestThresholdPreview &&
-    requestedSimilarToRead === null
+    isDiscoverFilterEligible && requestedSimilarToRead === null
       ? readDiscoverSourceId(url.searchParams.get("similar_to_candidate"))
       : null;
   const hasRequestedSimilarFilter =
     requestedSimilarToRead !== null || requestedSimilarToCandidate !== null;
-  const requestedDiscoverExcludeGenres =
-    activeView === "discover" &&
-    !hasDigestReviewOnDiscover &&
-    !isDigestThresholdPreview
-      ? readExcludeGenres(url.searchParams)
-      : [];
-  const isExcludeOnlyDiscoverLoad =
-    requestedDiscoverExcludeGenres.length > 0 &&
-    requestedDiscoverSourceId === null &&
-    !hasRequestedSimilarFilter;
-  const discoverSourceSliceRequest =
-    requestedDiscoverSourceId !== null && !hasRequestedSimilarFilter
-      ? (() => {
-          const params = new URLSearchParams({
-            status: "recommended",
-            source_id: String(requestedDiscoverSourceId),
-            limit: "24",
-            offset: "0",
-          });
-          for (const genre of requestedDiscoverExcludeGenres) {
-            params.append("exclude_genre", genre);
-          }
-          return engineWithHeaders<UpstreamRecommendationsPage>(
-            `/api/recommendations?${params.toString()}`,
-          ).catch(() => null);
-        })()
-      : Promise.resolve(null);
-  const discoverSimilarSliceRequest = hasRequestedSimilarFilter
+  const requestedDiscoverExcludeGenres = isDiscoverFilterEligible
+    ? readExcludeGenres(url.searchParams)
+    : [];
+  const requestedDiscoverLength: BookLengthBucket = isDiscoverFilterEligible
+    ? normalizeBookLength(url.searchParams.get("length"))
+    : "";
+  const {
+    publishedAfter: requestedDiscoverPublishedAfter,
+    publishedBefore: requestedDiscoverPublishedBefore,
+  } = isDiscoverFilterEligible
+    ? normalizePublicationYearBounds(
+        url.searchParams.get("published_after"),
+        url.searchParams.get("published_before"),
+      )
+    : { publishedAfter: null, publishedBefore: null };
+  const requestedDiscoverSeriesMode: SeriesMode = isDiscoverFilterEligible
+    ? readSeriesMode(url.searchParams.get("series"))
+    : "all";
+  const hasRequestedDiscoverUrlFilter =
+    requestedDiscoverSourceId !== null ||
+    hasRequestedSimilarFilter ||
+    requestedDiscoverExcludeGenres.length > 0 ||
+    requestedDiscoverLength !== "" ||
+    requestedDiscoverPublishedAfter !== null ||
+    requestedDiscoverPublishedBefore !== null ||
+    requestedDiscoverSeriesMode !== "all";
+  const discoverFilteredSliceRequest = hasRequestedDiscoverUrlFilter
     ? (() => {
-        const params = new URLSearchParams({
-          status: "recommended",
-          limit: "24",
-          offset: "0",
-        });
-        if (requestedDiscoverSourceId !== null) {
+        const params =
+          requestedDiscoverSourceId !== null && !hasRequestedSimilarFilter
+            ? new URLSearchParams({
+                status: "recommended",
+                source_id: String(requestedDiscoverSourceId),
+                limit: "24",
+                offset: "0",
+              })
+            : new URLSearchParams({
+                status: "recommended",
+                limit: "24",
+                offset: "0",
+              });
+        if (requestedDiscoverSourceId !== null && hasRequestedSimilarFilter) {
           params.set("source_id", String(requestedDiscoverSourceId));
         }
         if (requestedSimilarToRead !== null) {
@@ -485,6 +492,18 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         for (const genre of requestedDiscoverExcludeGenres) {
           params.append("exclude_genre", genre);
         }
+        if (requestedDiscoverLength) {
+          params.set("length", requestedDiscoverLength);
+        }
+        if (requestedDiscoverPublishedAfter !== null) {
+          params.set("published_after", String(requestedDiscoverPublishedAfter));
+        }
+        if (requestedDiscoverPublishedBefore !== null) {
+          params.set("published_before", String(requestedDiscoverPublishedBefore));
+        }
+        if (requestedDiscoverSeriesMode !== "all") {
+          params.set("series_mode", requestedDiscoverSeriesMode);
+        }
         return engineWithHeaders<UpstreamRecommendationsPage>(
           `/api/recommendations?${params.toString()}`,
         ).catch(() => null);
@@ -492,8 +511,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     : Promise.resolve(null);
   const shouldTrackDiscoverRun =
     activeView === "discover" &&
-    requestedDiscoverSourceId === null &&
-    !hasRequestedSimilarFilter &&
+    !hasRequestedDiscoverUrlFilter &&
     !hasDigestReviewOnDiscover &&
     !isDigestThresholdPreview &&
     !isDataRequest &&
@@ -506,10 +524,6 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const overviewPath = buildEngineOverviewPath({
     view: isUntrackedDiscoverLoad ? "sources" : activeView,
     filter: decisionFilter,
-    excludeGenres:
-      isExcludeOnlyDiscoverLoad && !isUntrackedDiscoverLoad
-        ? requestedDiscoverExcludeGenres
-        : undefined,
     recommendationLimit: 24,
     decisionLimit: 24,
     trackImpressions:
@@ -556,7 +570,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         digestDeliveriesRequest,
         digestPreviewRequest,
         decisionSliceRequest,
-        discoverSourceSliceRequest,
+        discoverFilteredSliceRequest,
       ]);
       const backupStatus = initialBackupStatus ?? (await fetchBackupStatus());
       const defaultDigest: DigestSettings = {
@@ -599,6 +613,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         discover_source_slice: null,
         discover_source_notice: null,
         discover_similar_slice: null,
+        discover_filtered_slice: null,
         discover_exclude_slice: null,
         history: [],
         readCount: 0,
@@ -662,16 +677,14 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     rawDigestDeliveries,
     rawDigestPreview,
     rawDecisionSlice,
-    rawDiscoverSourceSlice,
-    rawDiscoverSimilarSlice,
+    rawDiscoverFilteredSlice,
   ] = await Promise.all([
     backupStatusRequest,
     catalogQualityRequest,
     digestDeliveriesRequest,
     digestPreviewRequest,
     decisionSliceRequest,
-    discoverSourceSliceRequest,
-    discoverSimilarSliceRequest,
+    discoverFilteredSliceRequest,
   ]);
   const backupStatus: BackupStatus | null = rawBackupStatus
     ? {
@@ -714,6 +727,10 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   let discoverSourceSlice: {
     source_id: number;
     exclude_genres: string[];
+    length: BookLengthBucket;
+    published_after: number | null;
+    published_before: number | null;
+    series_mode: SeriesMode;
     items: typeof books;
     has_more: boolean;
     recommendation_run_id: string;
@@ -729,15 +746,19 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         ) ?? null);
     if (matchedBuiltIn) {
       if (Boolean(matchedBuiltIn.enabled)) {
-        if (rawDiscoverSourceSlice) {
+        if (!hasRequestedSimilarFilter && rawDiscoverFilteredSlice) {
           const mappedSourceSlice = toRecommendationsPage({
-            data: rawDiscoverSourceSlice.data,
-            headers: rawDiscoverSourceSlice.headers,
+            data: rawDiscoverFilteredSlice.data,
+            headers: rawDiscoverFilteredSlice.headers,
             limit: 24,
           });
           discoverSourceSlice = {
             source_id: requestedDiscoverSourceId,
             exclude_genres: requestedDiscoverExcludeGenres,
+            length: requestedDiscoverLength,
+            published_after: requestedDiscoverPublishedAfter,
+            published_before: requestedDiscoverPublishedBefore,
+            series_mode: requestedDiscoverSeriesMode,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
             recommendation_run_id: mappedSourceSlice.recommendation_run_id,
@@ -752,15 +773,19 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       }
     } else if (matchedSource) {
       if (Boolean(matchedSource.enabled)) {
-        if (rawDiscoverSourceSlice) {
+        if (!hasRequestedSimilarFilter && rawDiscoverFilteredSlice) {
           const mappedSourceSlice = toRecommendationsPage({
-            data: rawDiscoverSourceSlice.data,
-            headers: rawDiscoverSourceSlice.headers,
+            data: rawDiscoverFilteredSlice.data,
+            headers: rawDiscoverFilteredSlice.headers,
             limit: 24,
           });
           discoverSourceSlice = {
             source_id: requestedDiscoverSourceId,
             exclude_genres: requestedDiscoverExcludeGenres,
+            length: requestedDiscoverLength,
+            published_after: requestedDiscoverPublishedAfter,
+            published_before: requestedDiscoverPublishedBefore,
+            series_mode: requestedDiscoverSeriesMode,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
             recommendation_run_id: mappedSourceSlice.recommendation_run_id,
@@ -786,14 +811,18 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     similar_to_candidate: number | null;
     source_id: number | null;
     exclude_genres: string[];
+    length: BookLengthBucket;
+    published_after: number | null;
+    published_before: number | null;
+    series_mode: SeriesMode;
     items: typeof books;
     has_more: boolean;
     similar_anchor: SimilarAnchor | null;
   } | null = null;
-  if (hasRequestedSimilarFilter && rawDiscoverSimilarSlice) {
+  if (hasRequestedSimilarFilter && rawDiscoverFilteredSlice) {
     const mappedSimilarSlice = toRecommendationsPage({
-      data: rawDiscoverSimilarSlice.data,
-      headers: rawDiscoverSimilarSlice.headers,
+      data: rawDiscoverFilteredSlice.data,
+      headers: rawDiscoverFilteredSlice.headers,
       limit: 24,
     });
     discoverSimilarSlice = {
@@ -801,25 +830,57 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       similar_to_candidate: requestedSimilarToCandidate,
       source_id: discoverSourceNotice ? null : requestedDiscoverSourceId,
       exclude_genres: requestedDiscoverExcludeGenres,
+      length: requestedDiscoverLength,
+      published_after: requestedDiscoverPublishedAfter,
+      published_before: requestedDiscoverPublishedBefore,
+      series_mode: requestedDiscoverSeriesMode,
       items: mappedSimilarSlice.items,
       has_more: mappedSimilarSlice.has_more,
       similar_anchor: mappedSimilarSlice.similar_anchor ?? null,
     };
   }
-  const discoverExcludeSlice: {
+  let discoverFilteredSlice: {
     exclude_genres: string[];
+    length: BookLengthBucket;
+    published_after: number | null;
+    published_before: number | null;
+    series_mode: SeriesMode;
     items: typeof books;
     has_more: boolean;
     recommendation_run_id: string;
-  } | null =
-    isExcludeOnlyDiscoverLoad && !isUntrackedDiscoverLoad
-      ? {
-          exclude_genres: requestedDiscoverExcludeGenres,
-          items: books,
-          has_more: mappedOverview.recommendations_has_more,
-          recommendation_run_id: mappedOverview.recommendation_run_id,
-        }
-      : null;
+  } | null = null;
+  if (
+    hasRequestedDiscoverUrlFilter &&
+    !hasRequestedSimilarFilter &&
+    requestedDiscoverSourceId === null &&
+    rawDiscoverFilteredSlice
+  ) {
+    const mappedFilteredSlice = toRecommendationsPage({
+      data: rawDiscoverFilteredSlice.data,
+      headers: rawDiscoverFilteredSlice.headers,
+      limit: 24,
+    });
+    discoverFilteredSlice = {
+      exclude_genres: requestedDiscoverExcludeGenres,
+      length: requestedDiscoverLength,
+      published_after: requestedDiscoverPublishedAfter,
+      published_before: requestedDiscoverPublishedBefore,
+      series_mode: requestedDiscoverSeriesMode,
+      items: mappedFilteredSlice.items,
+      has_more: mappedFilteredSlice.has_more,
+      recommendation_run_id: mappedFilteredSlice.recommendation_run_id,
+    };
+  }
+  const discoverExcludeSlice = null as {
+    exclude_genres: string[];
+    length?: BookLengthBucket;
+    published_after?: number | null;
+    published_before?: number | null;
+    series_mode?: SeriesMode;
+    items: typeof books;
+    has_more: boolean;
+    recommendation_run_id: string;
+  } | null;
   const overviewBooksById = new Map(books.map((book) => [book.id, book]));
   let digestReviewIds: number[] = [];
   let digestReviewBooks: typeof books = [];
@@ -875,13 +936,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     user: locals.user,
     restoreFenced: false,
     restoreFenceDetail: "",
-    recommendation_run_id: discoverExcludeSlice
-      ? ""
-      : mappedOverview.recommendation_run_id,
-    books: discoverExcludeSlice ? [] : books,
-    recommendations_has_more: discoverExcludeSlice
-      ? false
-      : mappedOverview.recommendations_has_more,
+    recommendation_run_id: mappedOverview.recommendation_run_id,
+    books,
+    recommendations_has_more: mappedOverview.recommendations_has_more,
     recommendation_genres: mappedOverview.recommendation_genres,
     decisions: mappedOverview.decisions,
     decisions_has_more: mappedOverview.decisions_has_more,
@@ -890,6 +947,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     discover_source_slice: discoverSourceSlice,
     discover_source_notice: discoverSourceNotice,
     discover_similar_slice: discoverSimilarSlice,
+    discover_filtered_slice: discoverFilteredSlice,
     discover_exclude_slice: discoverExcludeSlice,
     history: mappedOverview.history,
     readCount: mappedOverview.readCount,
