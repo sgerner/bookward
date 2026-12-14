@@ -5037,5 +5037,100 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(state.discoverReleaseStatus).toBe("all");
     expect(state.savedReleaseStatus).toBe("published");
   });
-});
+  it("synchronizes search text (q), included genre, and Shortlist sort in readUrlViewState, buildViewUrl, and createUrlNavigationController", () => {
+    const discoverUrl = new URL(
+      "http://bookward.test/?q=space+opera&genre=Sci-Fi&exclude_genre=Horror&published_after=2018&published_before=2025&source=5&length=short&series=standalone&sort=oldest_saved",
+    );
+    const discoverState = readUrlViewState(discoverUrl);
+    expect(discoverState.searchQuery).toBe("space opera");
+    expect(discoverState.genre).toBe("Sci-Fi");
+    expect(discoverState.shortlistSort).toBeUndefined();
+    expect(discoverState.discoverSourceId).toBe(5);
+    expect(discoverState.excludeGenres).toEqual(["Horror"]);
+    expect(discoverState.publishedAfter).toBe(2018);
+    expect(discoverState.publishedBefore).toBe(2025);
+    expect(discoverState.length).toBe("short");
+    expect(discoverState.seriesMode).toBe("standalone");
 
+    const savedUrl = new URL(
+      "http://bookward.test/?view=saved&q=becky&genre=Sci-Fi&sort=oldest_saved&length=short&series=standalone",
+    );
+    const savedState = readUrlViewState(savedUrl);
+    expect(savedState.view).toBe("saved");
+    expect(savedState.searchQuery).toBe("becky");
+    expect(savedState.genre).toBe("Sci-Fi");
+    expect(savedState.shortlistSort).toBe("oldest_saved");
+
+    const builtSaved = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      searchQuery: "  chambers ",
+      genre: "Sci-Fi",
+      shortlistSort: "oldest_saved",
+      length: "short",
+      seriesMode: "standalone",
+    });
+    expect(builtSaved.searchParams.get("view")).toBe("saved");
+    expect(builtSaved.searchParams.get("q")).toBe("chambers");
+    expect(builtSaved.searchParams.get("genre")).toBe("Sci-Fi");
+    expect(builtSaved.searchParams.get("sort")).toBe("oldest_saved");
+
+    const builtDefaultSort = buildViewUrl(builtSaved, {
+      view: "saved",
+      searchQuery: "",
+      genre: "",
+      shortlistSort: "score",
+    });
+    expect(builtDefaultSort.searchParams.has("q")).toBe(false);
+    expect(builtDefaultSort.searchParams.has("genre")).toBe(false);
+    expect(builtDefaultSort.searchParams.has("sort")).toBe(false);
+
+    let currentUrl = new URL("http://bookward.test/?q=mars&genre=Sci-Fi");
+    let state: UrlViewState = {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      discoverSearch: "mars",
+      savedSearch: "chambers",
+      discoverGenre: "Sci-Fi",
+      savedGenre: "Fantasy",
+      shortlistSort: "oldest_saved",
+    };
+
+    const controller = createUrlNavigationController({
+      getState: () => ({ ...state }),
+      setState: (patch) => {
+        state = { ...state, ...patch };
+      },
+      getDigestReviewRequested: () => false,
+      getCurrentLocationUrl: () => new URL(currentUrl.href),
+      pushUrl: (nextUrl) => {
+        currentUrl = new URL(nextUrl.href);
+      },
+    });
+
+    controller.go("saved");
+    expect(currentUrl.searchParams.get("q")).toBe("chambers");
+    expect(currentUrl.searchParams.get("genre")).toBe("Fantasy");
+    expect(currentUrl.searchParams.get("sort")).toBe("oldest_saved");
+
+    controller.go("discover");
+    expect(currentUrl.searchParams.get("q")).toBe("mars");
+    expect(currentUrl.searchParams.get("genre")).toBe("Sci-Fi");
+    expect(currentUrl.searchParams.has("sort")).toBe(false);
+
+    controller.syncFromUrl(
+      new URL("http://bookward.test/?view=saved&q=piranesi&genre=Speculative&sort=shortest"),
+    );
+    expect(state.savedSearch).toBe("piranesi");
+    expect(state.savedGenre).toBe("Speculative");
+    expect(state.shortlistSort).toBe("shortest");
+
+    controller.goHome();
+    expect(currentUrl.pathname + currentUrl.search).toBe("/");
+    expect(state.discoverSearch).toBe("");
+    expect(state.discoverGenre).toBe("");
+  });
+});

@@ -6292,6 +6292,425 @@ def mutate_external_link_templates(
         return _apply(con)
 
 
+SAVED_FILTER_PRESETS_SETTING_KEY = "saved_filter_presets"
+MAX_SAVED_FILTER_PRESETS = 12
+MAX_FILTER_PRESET_NAME_LENGTH = 40
+MAX_FILTER_PRESET_ID_LENGTH = 64
+MAX_FILTER_PRESET_SEARCH_LENGTH = 200
+MAX_FILTER_PRESET_GENRE_LENGTH = 100
+MAX_FILTER_PRESET_EXCLUDE_GENRES = 20
+MIN_FILTER_PRESET_PUBLICATION_YEAR = 1000
+MAX_FILTER_PRESET_PUBLICATION_YEAR = 2100
+VALID_FILTER_PRESET_VIEWS = ("discover", "saved")
+VALID_FILTER_PRESET_LENGTHS = ("", "short", "medium", "long")
+VALID_FILTER_PRESET_SERIES_MODES = ("all", "standalone", "started_series")
+VALID_FILTER_PRESET_SHORTLIST_SORTS = (
+    "score",
+    "oldest_saved",
+    "newest_saved",
+    "published_newest",
+    "published_oldest",
+    "shortest",
+    "longest",
+    "title",
+    "author",
+)
+_FILTER_PRESET_ID_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
+
+
+def _normalize_filter_preset_id(raw_id: object, name: str, index: int) -> str:
+    candidate = str(raw_id or "").strip().lower()
+    if candidate:
+        cleaned = _FILTER_PRESET_ID_SAFE_RE.sub("-", candidate).strip("-_")
+        if cleaned:
+            return cleaned[:MAX_FILTER_PRESET_ID_LENGTH]
+    slug = _FILTER_PRESET_ID_SAFE_RE.sub("-", name.strip().lower()).strip("-_")
+    if slug:
+        return slug[:MAX_FILTER_PRESET_ID_LENGTH]
+    return f"view-{index + 1}"
+
+
+def _parse_filter_preset_year(raw: object, field_label: str) -> int | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"{field_label} must be a four-digit year between "
+            f"{MIN_FILTER_PRESET_PUBLICATION_YEAR} and {MAX_FILTER_PRESET_PUBLICATION_YEAR}."
+        )
+    if isinstance(raw, int):
+        year = raw
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        if not re.fullmatch(r"\d{4}", cleaned):
+            raise ValueError(
+                f"{field_label} must be a four-digit year between "
+                f"{MIN_FILTER_PRESET_PUBLICATION_YEAR} and {MAX_FILTER_PRESET_PUBLICATION_YEAR}."
+            )
+        year = int(cleaned)
+    else:
+        raise ValueError(
+            f"{field_label} must be a four-digit year between "
+            f"{MIN_FILTER_PRESET_PUBLICATION_YEAR} and {MAX_FILTER_PRESET_PUBLICATION_YEAR}."
+        )
+    if year < MIN_FILTER_PRESET_PUBLICATION_YEAR or year > MAX_FILTER_PRESET_PUBLICATION_YEAR:
+        raise ValueError(
+            f"{field_label} must be between "
+            f"{MIN_FILTER_PRESET_PUBLICATION_YEAR} and {MAX_FILTER_PRESET_PUBLICATION_YEAR}."
+        )
+    return year
+
+
+def _parse_filter_preset_source_id(raw: object) -> int | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise ValueError("Source ID must be a positive integer.")
+    if isinstance(raw, int):
+        source_id = raw
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        if not re.fullmatch(r"[1-9]\d*", cleaned):
+            raise ValueError("Source ID must be a positive integer.")
+        source_id = int(cleaned)
+    else:
+        raise ValueError("Source ID must be a positive integer.")
+    if source_id <= 0:
+        raise ValueError("Source ID must be a positive integer.")
+    return source_id
+
+
+def validate_saved_filter_preset(
+    entry: Mapping[str, object],
+    *,
+    index: int = 0,
+) -> dict[str, object]:
+    """Validate and normalize a single saved filter preset entry."""
+
+    name = str(entry.get("name") or "").strip()
+    if not name:
+        raise ValueError("Enter a name for this saved view.")
+    if len(name) > MAX_FILTER_PRESET_NAME_LENGTH:
+        raise ValueError(
+            f"Saved view name must be {MAX_FILTER_PRESET_NAME_LENGTH} characters or fewer."
+        )
+
+    view = str(entry.get("view") or "").strip().lower()
+    if view not in VALID_FILTER_PRESET_VIEWS:
+        raise ValueError("Saved view must target either discover or saved.")
+
+    raw_filters = entry.get("filters")
+    if raw_filters is None:
+        filters_map: Mapping[str, object] = {}
+    elif isinstance(raw_filters, Mapping):
+        filters_map = raw_filters
+    else:
+        raise ValueError("Saved view filters must be an object.")
+
+    q_raw = filters_map.get("q")
+    q = str(q_raw).strip() if isinstance(q_raw, str) else ""
+    if len(q) > MAX_FILTER_PRESET_SEARCH_LENGTH:
+        q = q[:MAX_FILTER_PRESET_SEARCH_LENGTH]
+
+    genre_raw = filters_map.get("genre")
+    genre = str(genre_raw).strip() if isinstance(genre_raw, str) else ""
+    if len(genre) > MAX_FILTER_PRESET_GENRE_LENGTH:
+        genre = genre[:MAX_FILTER_PRESET_GENRE_LENGTH]
+    genre_lower = genre.lower()
+
+    exclude_raw = filters_map.get("exclude_genres")
+    exclude_genres: list[str] = []
+    seen_excluded: set[str] = set()
+    if isinstance(exclude_raw, list):
+        for item in exclude_raw:
+            if len(exclude_genres) >= MAX_FILTER_PRESET_EXCLUDE_GENRES:
+                break
+            if not isinstance(item, str):
+                continue
+            cleaned = item.strip()[:MAX_FILTER_PRESET_GENRE_LENGTH]
+            lowered = cleaned.lower()
+            if not cleaned or lowered == genre_lower or lowered in seen_excluded:
+                continue
+            seen_excluded.add(lowered)
+            exclude_genres.append(cleaned)
+
+    published_after = _parse_filter_preset_year(
+        filters_map.get("published_after"), "From year"
+    )
+    published_before = _parse_filter_preset_year(
+        filters_map.get("published_before"), "To year"
+    )
+    if (
+        published_after is not None
+        and published_before is not None
+        and published_after > published_before
+    ):
+        raise ValueError("From year must be earlier than or equal to To year.")
+
+    length_raw = filters_map.get("length")
+    length = str(length_raw).strip().lower() if isinstance(length_raw, str) else ""
+    if length not in VALID_FILTER_PRESET_LENGTHS:
+        raise ValueError("Length filter must be empty, short, medium, or long.")
+
+    series_raw = filters_map.get("series_mode")
+    series_mode = (
+        str(series_raw).strip().lower()
+        if isinstance(series_raw, str) and series_raw.strip()
+        else "all"
+    )
+    if series_mode not in VALID_FILTER_PRESET_SERIES_MODES:
+        raise ValueError("Series filter must be all, standalone, or started_series.")
+
+    source_id: int | None = None
+    sort: str | None = None
+    if view == "discover":
+        source_id = _parse_filter_preset_source_id(filters_map.get("source_id"))
+    else:
+        sort_raw = filters_map.get("sort")
+        if sort_raw is None or (isinstance(sort_raw, str) and not sort_raw.strip()):
+            sort = "score"
+        elif isinstance(sort_raw, str):
+            sort_clean = sort_raw.strip().lower()
+            if sort_clean not in VALID_FILTER_PRESET_SHORTLIST_SORTS:
+                raise ValueError("Choose a valid Shortlist sort order.")
+            sort = sort_clean
+        else:
+            raise ValueError("Choose a valid Shortlist sort order.")
+
+    return {
+        "id": _normalize_filter_preset_id(entry.get("id"), name, index),
+        "name": name,
+        "view": view,
+        "filters": {
+            "q": q,
+            "genre": genre,
+            "exclude_genres": exclude_genres,
+            "published_after": published_after,
+            "published_before": published_before,
+            "length": length,
+            "series_mode": series_mode,
+            "source_id": source_id,
+            "sort": sort,
+        },
+    }
+
+
+def parse_saved_filter_presets(raw: object) -> list[dict[str, object]]:
+    """Parse stored saved_filter_presets JSON into validated preset dicts."""
+
+    if raw is None or raw == "":
+        return []
+    parsed: object = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return []
+    if not isinstance(parsed, list):
+        return []
+    result: list[dict[str, object]] = []
+    seen_ids: set[str] = set()
+    seen_names: set[tuple[str, str]] = set()
+    for idx, item in enumerate(parsed):
+        if len(result) >= MAX_SAVED_FILTER_PRESETS:
+            break
+        if not isinstance(item, Mapping):
+            continue
+        try:
+            normalized = validate_saved_filter_preset(item, index=idx)
+        except ValueError:
+            continue
+        name_key = (str(normalized["view"]), str(normalized["name"]).casefold())
+        if name_key in seen_names:
+            continue
+        seen_names.add(name_key)
+        base_id = str(normalized["id"])
+        unique_id = base_id
+        suffix = 2
+        while unique_id in seen_ids:
+            trim_len = MAX_FILTER_PRESET_ID_LENGTH - len(f"-{suffix}")
+            unique_id = f"{base_id[:trim_len]}-{suffix}"
+            suffix += 1
+        normalized["id"] = unique_id
+        seen_ids.add(unique_id)
+        result.append(normalized)
+    return result
+
+
+def saved_filter_presets_list(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> list[dict[str, object]]:
+    """Return the profile's saved filter presets from the settings table."""
+
+    if private is not None:
+        raw = private.get(SAVED_FILTER_PRESETS_SETTING_KEY, "")
+    else:
+        try:
+            if connection is not None:
+                found = connection.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (SAVED_FILTER_PRESETS_SETTING_KEY,),
+                ).fetchone()
+                raw = (
+                    found["value"]
+                    if isinstance(found, Mapping)
+                    else (found[0] if found else "")
+                )
+            else:
+                found = row(
+                    "SELECT value FROM settings WHERE key=?",
+                    (SAVED_FILTER_PRESETS_SETTING_KEY,),
+                )
+                raw = found["value"] if found else ""
+        except sqlite3.OperationalError:
+            return []
+    return parse_saved_filter_presets(raw)
+
+
+def save_saved_filter_presets(
+    presets: Collection[Mapping[str, object]],
+    *,
+    connection=None,
+) -> list[dict[str, object]]:
+    """Validate and save up to 12 profile-scoped filter presets."""
+
+    items = list(presets)
+    if len(items) > MAX_SAVED_FILTER_PRESETS:
+        raise ValueError(
+            f"You can save at most {MAX_SAVED_FILTER_PRESETS} saved views."
+        )
+    normalized_list: list[dict[str, object]] = []
+    seen_ids: set[str] = set()
+    seen_names: set[tuple[str, str]] = set()
+    for idx, item in enumerate(items):
+        normalized = validate_saved_filter_preset(item, index=idx)
+        name_key = (str(normalized["view"]), str(normalized["name"]).casefold())
+        if name_key in seen_names:
+            raise ValueError(
+                f'A saved view named "{normalized["name"]}" already exists.'
+            )
+        seen_names.add(name_key)
+        base_id = str(normalized["id"])
+        unique_id = base_id
+        suffix = 2
+        while unique_id in seen_ids:
+            trim_len = MAX_FILTER_PRESET_ID_LENGTH - len(f"-{suffix}")
+            unique_id = f"{base_id[:trim_len]}-{suffix}"
+            suffix += 1
+        normalized["id"] = unique_id
+        seen_ids.add(unique_id)
+        normalized_list.append(normalized)
+
+    payload = json.dumps(normalized_list, separators=(",", ":"))
+    if connection is not None:
+        upsert_setting(
+            SAVED_FILTER_PRESETS_SETTING_KEY,
+            payload,
+            connection=connection,
+        )
+        return normalized_list
+    with transaction() as con:
+        upsert_setting(
+            SAVED_FILTER_PRESETS_SETTING_KEY,
+            payload,
+            connection=con,
+        )
+    return normalized_list
+
+
+def mutate_saved_filter_presets(
+    operation: str,
+    *,
+    preset_id: str | None = None,
+    name: str | None = None,
+    view: str | None = None,
+    filters: Mapping[str, object] | None = None,
+    connection=None,
+) -> tuple[dict[str, object] | None, list[dict[str, object]], bool]:
+    """Apply a single filter preset mutation (add, delete) atomically against current profile state."""
+
+    op = str(operation or "").strip().lower()
+    if op not in {"add", "delete"}:
+        raise ValueError("Unsupported filter preset operation. Use add or delete.")
+
+    if op == "add":
+        candidate = validate_saved_filter_preset(
+            {
+                "id": preset_id or "",
+                "name": name or "",
+                "view": view or "",
+                "filters": filters if isinstance(filters, Mapping) else {},
+            }
+        )
+    else:
+        target_id = str(preset_id or "").strip()
+        if not target_id:
+            raise ValueError("Saved view ID is required.")
+
+    def _apply(
+        con,
+    ) -> tuple[dict[str, object] | None, list[dict[str, object]], bool]:
+        current = saved_filter_presets_list(connection=con)
+        if op == "add":
+            if len(current) >= MAX_SAVED_FILTER_PRESETS:
+                raise ValueError(
+                    f"You can save at most {MAX_SAVED_FILTER_PRESETS} saved views."
+                )
+            candidate_view = str(candidate["view"])
+            candidate_name_norm = str(candidate["name"]).casefold()
+            for existing in current:
+                if (
+                    str(existing["view"]) == candidate_view
+                    and str(existing["name"]).casefold() == candidate_name_norm
+                ):
+                    raise ValueError(
+                        f'A saved view named "{candidate["name"]}" already exists.'
+                    )
+            existing_ids = {str(item["id"]) for item in current}
+            base_id = str(candidate["id"])
+            unique_id = base_id
+            suffix = 2
+            while unique_id in existing_ids:
+                trim_len = MAX_FILTER_PRESET_ID_LENGTH - len(f"-{suffix}")
+                unique_id = f"{base_id[:trim_len]}-{suffix}"
+                suffix += 1
+            added = {**candidate, "id": unique_id}
+            updated = [*current, added]
+            upsert_setting(
+                SAVED_FILTER_PRESETS_SETTING_KEY,
+                json.dumps(updated, separators=(",", ":")),
+                connection=con,
+            )
+            return added, updated, True
+
+        # op == "delete"
+        removed: dict[str, object] | None = None
+        updated = []
+        for item in current:
+            if removed is None and str(item["id"]) == target_id:
+                removed = item
+                continue
+            updated.append(item)
+        if removed is None:
+            return None, current, False
+        upsert_setting(
+            SAVED_FILTER_PRESETS_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return removed, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
 def row(query: str, params=()):
     with connect() as con:
         found = con.execute(query, params).fetchone()
