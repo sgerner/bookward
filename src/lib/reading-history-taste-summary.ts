@@ -21,6 +21,10 @@ export type ReadingHistoryLengthBucketKey = "short" | "medium" | "long" | "unkno
 export type ReadingHistoryLengthFilter = "all" | ReadingHistoryLengthBucketKey;
 export type ReadingHistoryYearFilter = "all" | "undated" | string;
 
+export type TasteSummaryCompletionLike = {
+  read_at: string | null;
+};
+
 export type StarBandDefinition = {
   readonly key: ReadingHistoryStarBandKey;
   readonly label: string;
@@ -52,6 +56,7 @@ export type TasteSummarySourceItem = {
   additional_authors?: string | null;
   rating: number | null;
   read_at: string | null;
+  completions?: readonly TasteSummaryCompletionLike[];
   page_count?: number | null;
   genres?: readonly string[] | null;
 };
@@ -224,6 +229,17 @@ export function matchesGenreFilter(
   );
 }
 
+function extractItemCompletionYears(
+  item: Pick<TasteSummarySourceItem, "read_at" | "completions">,
+): Array<string | null> {
+  if (Array.isArray(item.completions) && item.completions.length > 0) {
+    return item.completions.map((completion) =>
+      extractCompletionYear(completion.read_at),
+    );
+  }
+  return [extractCompletionYear(item.read_at)];
+}
+
 export function matchesAuthorFilter(
   item: Pick<TasteSummarySourceItem, "author" | "additional_authors">,
   authorKey: string | null,
@@ -239,13 +255,13 @@ export function matchesAuthorFilter(
 }
 
 export function matchesYearFilter(
-  item: Pick<TasteSummarySourceItem, "read_at">,
+  item: Pick<TasteSummarySourceItem, "read_at" | "completions">,
   yearFilter: ReadingHistoryYearFilter,
 ): boolean {
   if (yearFilter === "all") return true;
-  const year = extractCompletionYear(item.read_at);
-  if (yearFilter === "undated") return year === null;
-  return year === yearFilter;
+  const years = extractItemCompletionYears(item);
+  if (yearFilter === "undated") return years.some((year) => year === null);
+  return years.some((year) => year === yearFilter);
 }
 
 export function computeReadingHistoryTasteSummary(
@@ -345,11 +361,12 @@ export function computeReadingHistoryTasteSummary(
       }
     }
 
-    const year = extractCompletionYear(item.read_at);
-    if (year === null) {
-      undatedCount += 1;
-    } else {
-      yearCounts.set(year, (yearCounts.get(year) ?? 0) + 1);
+    for (const year of extractItemCompletionYears(item)) {
+      if (year === null) {
+        undatedCount += 1;
+      } else {
+        yearCounts.set(year, (yearCounts.get(year) ?? 0) + 1);
+      }
     }
   }
 

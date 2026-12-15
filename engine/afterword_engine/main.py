@@ -71,12 +71,17 @@ from .database import (
     muted_author_keys,
     muted_authors_list,
     external_link_templates_list,
+    fetch_read_completions_map,
     mutate_external_link_templates,
     save_external_link_templates,
     MAX_FILTER_PRESET_ID_LENGTH,
     mutate_saved_filter_presets,
     saved_filter_presets_list,
+    serialize_read_completion,
+    sync_latest_completion_from_read,
+    sync_read_from_completions,
     unmute_author,
+    upsert_read_completion,
     upsert_setting,
     upsert_settings,
     verify_restore_fence,
@@ -4334,6 +4339,71 @@ class ReadingHistoryDeleteIn(BaseModel):
     target_status: ReadingHistoryDeleteTarget = "discover"
 
 
+class ReadCompletionCreateIn(BaseModel):
+    read_at: str | None = Field(default=None, max_length=64)
+    rating: int | float | None = None
+    review: str = ""
+    timezone: str | None = Field(default=None, max_length=64)
+
+    @field_validator("rating", mode="before")
+    @classmethod
+    def validate_rating(cls, value: Any) -> int | float | None:
+        return _validate_quarter_star_rating(value, blank_http_400=True)
+
+    @field_validator("read_at", mode="before")
+    @classmethod
+    def validate_read_at_type(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            if value.strip() == "":
+                return None
+            return value
+        raise ValueError("Completion date must be a string (YYYY, YYYY-MM, or YYYY-MM-DD) or null")
+
+    @field_validator("review", mode="before")
+    @classmethod
+    def validate_review(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        validated = _validate_read_review(value)
+        return validated or ""
+
+
+class ReadCompletionUpdateIn(BaseModel):
+    read_at: str | None = Field(default=None, max_length=64)
+    rating: int | float | None = None
+    review: str | None = None
+    timezone: str | None = Field(default=None, max_length=64)
+
+    @field_validator("rating", mode="before")
+    @classmethod
+    def validate_rating(cls, value: Any) -> int | float | None:
+        return _validate_quarter_star_rating(value, blank_http_400=True)
+
+    @field_validator("read_at", mode="before")
+    @classmethod
+    def validate_read_at_type(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            if value.strip() == "":
+                return None
+            return value
+        raise ValueError("Completion date must be a string (YYYY, YYYY-MM, or YYYY-MM-DD) or null")
+
+    @field_validator("review", mode="before")
+    @classmethod
+    def validate_review(cls, value: Any) -> str | None:
+        return _validate_read_review(value)
+
+    @model_validator(mode="after")
+    def require_at_least_one_field(self) -> "ReadCompletionUpdateIn":
+        if not ({"read_at", "rating", "review"} & self.model_fields_set):
+            raise ValueError("Provide read_at, rating, or review to update")
+        return self
+
+
 class TelemetryEventIn(BaseModel):
     event_key: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
     candidate_id: int = Field(gt=0)
@@ -8303,6 +8373,10 @@ def reading_history():
                 if ev_tz:
                     read_timezone_by_read_id[linked_read_id] = ev_tz
 
+        completions_by_read_id = fetch_read_completions_map(
+            connection,
+            [int(raw["id"]) for raw in raw_reads],
+        )
         preceding_impression_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
         items = []
         for raw in raw_reads:
@@ -8378,6 +8452,7 @@ def reading_history():
                     "series_name": series_meta.series_name,
                     "series_volume": series_meta.series_volume,
                     "series_key": series_key,
+                    "completions": completions_by_read_id.get(read_id, []),
                     "rank_score": best_score,
                     "algorithm_score": None,
                     "algorithm_explanation": [],
@@ -8598,12 +8673,25 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             "exclude_from_recommendations=?, tags=? WHERE id=?",
             (new_rating, new_read_at, new_source, new_review, new_exclude, new_tags_json, read_id),
         )
+        if rating_updated or read_at_updated or review_updated:
+            sync_latest_completion_from_read(
+                con,
+                read_id,
+                read_at=new_read_at,
+                rating=new_rating,
+                review=new_review,
+                source=new_source,
+                read_at_updated=read_at_updated,
+                rating_updated=rating_updated,
+                review_updated=review_updated,
+            )
         updated = dict(
             con.execute(
                 "SELECT * FROM reads WHERE id=?",
                 (read_id,),
             ).fetchone()
         )
+        completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
         if rating_updated or read_at_updated:
             try:
                 reconcile_read_outcomes_in_connection(
@@ -8620,6 +8708,16 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         job_id = enqueue_followup_job("score")
     else:
         job_id = None
+    return {
+        **_serialize_reading_history_read_row(updated, completions),
+        "job_id": job_id,
+    }
+
+
+def _serialize_reading_history_read_row(
+    updated: dict[str, Any],
+    completions: list[dict[str, Any]],
+) -> dict[str, Any]:
     raw_rating = updated.get("rating")
     normalized_rating = (
         int(raw_rating)
@@ -8641,6 +8739,222 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             updated.get("exclude_from_recommendations")
         ),
         "tags": normalize_personal_tags(_parse_json_list(updated.get("tags"))),
+        "completions": completions,
+    }
+
+
+@app.post("/api/reading-history/{read_id}/completions", status_code=201)
+def create_reading_history_completion(read_id: int, payload: ReadCompletionCreateIn):
+    """Record a new readthrough completion for an existing book in reading history."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    normalized_read_at = (
+        _normalize_read_at_input(payload.read_at, payload.timezone)
+        if payload.read_at is not None
+        else None
+    )
+    normalized_review = payload.review or ""
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT * FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        old_read_at = existing["read_at"]
+        old_rating = existing["rating"]
+        cursor = con.execute(
+            "INSERT INTO read_completions (read_id, read_at, rating, review, source) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (read_id, normalized_read_at, payload.rating, normalized_review, "manual"),
+        )
+        completion_id = int(cursor.lastrowid or 0)
+        sync_read_from_completions(con, read_id)
+        updated = dict(
+            con.execute(
+                "SELECT * FROM reads WHERE id=?",
+                (read_id,),
+            ).fetchone()
+        )
+        created_row = dict(
+            con.execute(
+                "SELECT id, read_id, read_at, rating, review, source, created_at "
+                "FROM read_completions WHERE id=?",
+                (completion_id,),
+            ).fetchone()
+        )
+        completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
+        read_at_changed = updated.get("read_at") != old_read_at
+        rating_changed = updated.get("rating") != old_rating
+        if read_at_changed or rating_changed:
+            try:
+                reconcile_read_outcomes_in_connection(
+                    con,
+                    updated,
+                    read_at_updated=read_at_changed,
+                    rating_updated=rating_changed,
+                    read_timezone=validated_iana_timezone(payload.timezone),
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+    if read_at_changed or rating_changed:
+        clear_llm_rerank_cache(current_profile_id() or "legacy")
+        job_id = enqueue_followup_job("score")
+    else:
+        job_id = None
+    return {
+        "completion": serialize_read_completion(created_row),
+        "item": _serialize_reading_history_read_row(updated, completions),
+        "job_id": job_id,
+    }
+
+
+@app.put("/api/reading-history/{read_id}/completions/{completion_id}")
+def update_reading_history_completion(
+    read_id: int,
+    completion_id: int,
+    payload: ReadCompletionUpdateIn,
+):
+    """Edit an individual readthrough completion and re-sync parent book fields."""
+    if read_id <= 0 or completion_id <= 0:
+        raise HTTPException(404, "Completion entry not found")
+    read_at_updated = "read_at" in payload.model_fields_set
+    rating_updated = "rating" in payload.model_fields_set
+    review_updated = "review" in payload.model_fields_set
+    normalized_read_at = (
+        _normalize_read_at_input(payload.read_at, payload.timezone)
+        if read_at_updated
+        else None
+    )
+    with transaction() as con:
+        existing_read = con.execute(
+            "SELECT * FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing_read:
+            raise HTTPException(404, "Read entry not found")
+        existing_completion = con.execute(
+            "SELECT id, read_id, read_at, rating, review, source, created_at "
+            "FROM read_completions WHERE id=? AND read_id=?",
+            (completion_id, read_id),
+        ).fetchone()
+        if not existing_completion:
+            raise HTTPException(404, "Completion entry not found")
+        old_read_at = existing_read["read_at"]
+        old_rating = existing_read["rating"]
+        next_read_at = (
+            normalized_read_at if read_at_updated else existing_completion["read_at"]
+        )
+        next_rating = (
+            payload.rating if rating_updated else existing_completion["rating"]
+        )
+        next_review = (
+            (payload.review or "")
+            if review_updated
+            else str(existing_completion["review"] or "")
+        )
+        con.execute(
+            "UPDATE read_completions SET read_at=?, rating=?, review=? WHERE id=? AND read_id=?",
+            (next_read_at, next_rating, next_review, completion_id, read_id),
+        )
+        sync_read_from_completions(con, read_id)
+        updated = dict(
+            con.execute(
+                "SELECT * FROM reads WHERE id=?",
+                (read_id,),
+            ).fetchone()
+        )
+        updated_completion_row = dict(
+            con.execute(
+                "SELECT id, read_id, read_at, rating, review, source, created_at "
+                "FROM read_completions WHERE id=?",
+                (completion_id,),
+            ).fetchone()
+        )
+        completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
+        read_at_changed = updated.get("read_at") != old_read_at
+        rating_changed = updated.get("rating") != old_rating
+        if read_at_changed or rating_changed:
+            try:
+                reconcile_read_outcomes_in_connection(
+                    con,
+                    updated,
+                    read_at_updated=read_at_changed,
+                    rating_updated=rating_changed,
+                    read_timezone=validated_iana_timezone(payload.timezone),
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+    if read_at_changed or rating_changed:
+        clear_llm_rerank_cache(current_profile_id() or "legacy")
+        job_id = enqueue_followup_job("score")
+    else:
+        job_id = None
+    return {
+        "completion": serialize_read_completion(updated_completion_row),
+        "item": _serialize_reading_history_read_row(updated, completions),
+        "job_id": job_id,
+    }
+
+
+@app.delete("/api/reading-history/{read_id}/completions/{completion_id}")
+def delete_reading_history_completion(read_id: int, completion_id: int):
+    """Delete an individual readthrough completion and recalculate parent fields."""
+    if read_id <= 0 or completion_id <= 0:
+        raise HTTPException(404, "Completion entry not found")
+    with transaction() as con:
+        existing_read = con.execute(
+            "SELECT * FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing_read:
+            raise HTTPException(404, "Read entry not found")
+        existing_completion = con.execute(
+            "SELECT id FROM read_completions WHERE id=? AND read_id=?",
+            (completion_id, read_id),
+        ).fetchone()
+        if not existing_completion:
+            raise HTTPException(404, "Completion entry not found")
+        count_row = con.execute(
+            "SELECT COUNT(*) AS count FROM read_completions WHERE read_id=?",
+            (read_id,),
+        ).fetchone()
+        if int(count_row["count"]) <= 1:
+            raise HTTPException(
+                400,
+                "Cannot delete the only readthrough for this book. Remove the book from reading history instead.",
+            )
+        old_read_at = existing_read["read_at"]
+        old_rating = existing_read["rating"]
+        con.execute(
+            "DELETE FROM read_completions WHERE id=? AND read_id=?",
+            (completion_id, read_id),
+        )
+        sync_read_from_completions(con, read_id)
+        updated = dict(
+            con.execute(
+                "SELECT * FROM reads WHERE id=?",
+                (read_id,),
+            ).fetchone()
+        )
+        completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
+        read_at_changed = updated.get("read_at") != old_read_at
+        rating_changed = updated.get("rating") != old_rating
+        if read_at_changed or rating_changed:
+            reconcile_read_outcomes_in_connection(
+                con,
+                updated,
+                read_at_updated=read_at_changed,
+                rating_updated=rating_changed,
+            )
+    if read_at_changed or rating_changed:
+        clear_llm_rerank_cache(current_profile_id() or "legacy")
+        job_id = enqueue_followup_job("score")
+    else:
+        job_id = None
+    return {
+        "deleted_id": completion_id,
+        "item": _serialize_reading_history_read_row(updated, completions),
         "job_id": job_id,
     }
 
@@ -11997,6 +12311,14 @@ def _mark_candidate_read_in_connection(
             ),
         )
         read_row_id = int(cursor.lastrowid)
+        upsert_read_completion(
+            con,
+            read_row_id,
+            read_at=target_read_at,
+            rating=target_rating,
+            review=review or "",
+            source=target_source,
+        )
     else:
         assert existing is not None
         read_row_id = int(existing["id"])
@@ -12041,6 +12363,14 @@ def _mark_candidate_read_in_connection(
                 json.dumps(target_tags, ensure_ascii=False),
                 read_row_id,
             ),
+        )
+        upsert_read_completion(
+            con,
+            read_row_id,
+            read_at=target_read_at,
+            rating=target_rating,
+            review=target_review,
+            source=target_source,
         )
     read = con.execute(
         "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags "

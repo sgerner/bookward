@@ -69,6 +69,8 @@ from .database import (
     private_setting,
     purge_demo_reads,
     recompute_candidate_sources,
+    sync_read_from_completions,
+    upsert_read_completion,
     restore_fence_bypassed,
     row,
     rows,
@@ -2919,6 +2921,143 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
         [*(existing.get("tags") or ()), *(incoming.get("tags") or ())]
     )
 
+    existing_completions = list(existing.get("completions") or ())
+    incoming_completions = list(incoming.get("completions") or ())
+    if existing_completions or incoming_completions:
+        existing["completions"] = _merge_csv_completions(
+            existing_completions, incoming_completions
+        )
+
+
+def _merge_csv_completions(
+    existing_completions: list[dict[str, Any]],
+    incoming_completions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Merge per-row completion dicts without duplicating identical read_at dates."""
+    merged: list[dict[str, Any]] = []
+    by_date: dict[str, dict[str, Any]] = {}
+    undated: dict[str, Any] | None = None
+
+    for comp in (*existing_completions, *incoming_completions):
+        raw_date = comp.get("read_at")
+        date_str = str(raw_date).strip() or None if raw_date is not None else None
+        rating = comp.get("rating")
+        review = normalize_read_review(comp.get("review"), truncate=True)
+        source = str(comp.get("source") or "")
+        if date_str is not None:
+            current = by_date.get(date_str)
+            if current is None:
+                entry = {
+                    "read_at": date_str,
+                    "rating": rating,
+                    "review": review,
+                    "source": source,
+                }
+                by_date[date_str] = entry
+                merged.append(entry)
+            else:
+                if rating is not None:
+                    current["rating"] = rating
+                if review:
+                    current["review"] = review
+                if source and not current.get("source"):
+                    current["source"] = source
+        else:
+            if undated is None:
+                undated = {
+                    "read_at": None,
+                    "rating": rating,
+                    "review": review,
+                    "source": source,
+                }
+            else:
+                if rating is not None:
+                    undated["rating"] = rating
+                if review:
+                    undated["review"] = review
+                if source and not undated.get("source"):
+                    undated["source"] = source
+
+    if undated is not None and not merged:
+        merged.append(undated)
+    elif undated is not None and merged:
+        # Attach undated rating/review to the newest dated completion if it lacks them.
+        newest = max(
+            merged,
+            key=lambda item: (
+                read_day(item["read_at"]).toordinal()
+                if read_day(item["read_at"]) is not None
+                else 0,
+                str(item["read_at"] or ""),
+            ),
+        )
+        if newest.get("rating") is None and undated.get("rating") is not None:
+            newest["rating"] = undated["rating"]
+        if not newest.get("review") and undated.get("review"):
+            newest["review"] = undated["review"]
+
+    merged.sort(
+        key=lambda item: (
+            1 if read_day(item["read_at"]) is not None else 0,
+            read_day(item["read_at"]).toordinal()
+            if read_day(item["read_at"]) is not None
+            else 0,
+            str(item["read_at"] or ""),
+        ),
+        reverse=True,
+    )
+    return merged
+
+
+def _build_row_completions(
+    dates: list[str],
+    *,
+    read_at: str | None,
+    rating: float | None,
+    review: str,
+    source: str,
+) -> list[dict[str, Any]]:
+    """Build per-date completion dicts for a single parsed CSV row."""
+    distinct_dates: list[str] = []
+    seen: set[str] = set()
+    for candidate in dates:
+        cleaned = str(candidate or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            distinct_dates.append(cleaned)
+    if read_at:
+        cleaned_read_at = str(read_at).strip()
+        if cleaned_read_at and cleaned_read_at not in seen:
+            seen.add(cleaned_read_at)
+            distinct_dates.append(cleaned_read_at)
+    if not distinct_dates:
+        return [
+            {
+                "read_at": None,
+                "rating": rating,
+                "review": review,
+                "source": source,
+            }
+        ]
+    distinct_dates.sort(
+        key=lambda value: (
+            read_day(value).toordinal() if read_day(value) is not None else 0,
+            value,
+        ),
+        reverse=True,
+    )
+    completions: list[dict[str, Any]] = []
+    for index, date_str in enumerate(distinct_dates):
+        completions.append(
+            {
+                "read_at": date_str,
+                "rating": rating if index == 0 else None,
+                "review": review if index == 0 else "",
+                "source": source,
+            }
+        )
+    return completions
+
 
 def _storygraph_completion_date_from_entry(entry: str) -> str | None:
     direct = _read_date_value(entry)
@@ -2939,45 +3078,62 @@ def _storygraph_completion_date_from_entry(entry: str) -> str | None:
     return None
 
 
+def _storygraph_read_dates(last_date_read, dates_read) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(value: str | None) -> None:
+        if value is not None and value not in seen:
+            seen.add(value)
+            found.append(value)
+
+    _add(_read_date_value(last_date_read))
+    raw_ranges = str(dates_read or "").strip()
+    if raw_ranges:
+        whole = _read_date_value(raw_ranges)
+        if whole is not None:
+            _add(whole)
+        else:
+            for part in re.split(r"[,;]", raw_ranges):
+                entry = part.strip()
+                if not entry:
+                    continue
+                _add(_storygraph_completion_date_from_entry(entry))
+
+    found.sort(
+        key=lambda value: (
+            read_day(value).toordinal() if read_day(value) is not None else 0,
+            value,
+        ),
+        reverse=True,
+    )
+    return found
+
+
 def _storygraph_read_date(last_date_read, dates_read) -> str | None:
     direct = _read_date_value(last_date_read)
     if direct is not None:
         return direct
-    raw_ranges = str(dates_read or "").strip()
-    if not raw_ranges:
-        return None
-    whole = _read_date_value(raw_ranges)
-    if whole is not None:
-        return whole
-    best_date = None
-    best_day = None
-    for part in re.split(r"[,;]", raw_ranges):
-        entry = part.strip()
-        if not entry:
-            continue
-        candidate = _storygraph_completion_date_from_entry(entry)
-        if candidate is None:
-            continue
-        day = read_day(candidate)
-        if best_date is None or (day is not None and (best_day is None or day >= best_day)):
-            best_date = candidate
-            best_day = day
-    return best_date
+    dates = _storygraph_read_dates(last_date_read, dates_read)
+    return dates[0] if dates else None
 
 
-def _latest_read_date(*values: object) -> str | None:
-    best_date: str | None = None
-    best_day = None
+def _all_read_dates(*values: object) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(value: str | None) -> None:
+        if value is not None and value not in seen:
+            seen.add(value)
+            found.append(value)
+
     for raw in values:
         text = str(raw or "").strip()
         if not text:
             continue
         direct = _read_date_value(text)
         if direct is not None:
-            day = read_day(direct)
-            if best_date is None or (day is not None and (best_day is None or day >= best_day)):
-                best_date = direct
-                best_day = day
+            _add(direct)
             continue
         for chunk in re.split(r"[;,]", text):
             chunk = chunk.strip()
@@ -2997,13 +3153,21 @@ def _latest_read_date(*values: object) -> str | None:
                             break
             else:
                 candidate = _storygraph_completion_date_from_entry(chunk)
-            if candidate is None:
-                continue
-            day = read_day(candidate)
-            if best_date is None or (day is not None and (best_day is None or day >= best_day)):
-                best_date = candidate
-                best_day = day
-    return best_date
+            _add(candidate)
+
+    found.sort(
+        key=lambda value: (
+            read_day(value).toordinal() if read_day(value) is not None else 0,
+            value,
+        ),
+        reverse=True,
+    )
+    return found
+
+
+def _latest_read_date(*values: object) -> str | None:
+    dates = _all_read_dates(*values)
+    return dates[0] if dates else None
 
 
 def _first_present(row_map: dict[str, str], *keys: str) -> str:
@@ -3271,6 +3435,7 @@ def _parse_csv_import(
             pre_parsed_rating_invalid = False
             review_raw = ""
             private_notes_raw = ""
+            row_read_dates: list[str] = []
             raw_tag_values: tuple[str | None, ...] = ()
             if source == "storygraph_csv":
                 author, additional_authors = _storygraph_authors(
@@ -3280,6 +3445,10 @@ def _parse_csv_import(
                 shelf = _classify_exclusive_shelf(raw_shelf_value)
                 isbn = _storygraph_isbn(row_map.get("isbn/uid"))
                 rating_raw = row_map.get("star rating", "")
+                row_read_dates = _storygraph_read_dates(
+                    row_map.get("last date read"),
+                    row_map.get("dates read"),
+                )
                 read_at = _storygraph_read_date(
                     row_map.get("last date read"),
                     row_map.get("dates read"),
@@ -3304,7 +3473,7 @@ def _parse_csv_import(
                     row_map.get("isbn"),
                 )
                 rating_raw = row_map.get("rating", "")
-                read_at = _latest_read_date(
+                row_read_dates = _all_read_dates(
                     row_map.get("finish_dates"),
                     row_map.get("finished_reading"),
                     row_map.get("finish_date"),
@@ -3313,6 +3482,7 @@ def _parse_csv_import(
                     row_map.get("date_read"),
                     row_map.get("date read"),
                 )
+                read_at = row_read_dates[0] if row_read_dates else None
                 added_at = _latest_read_date(
                     row_map.get("shelved_date"),
                     row_map.get("date_added"),
@@ -3656,13 +3826,14 @@ def _parse_csv_import(
                     row_map.get("isbn"),
                 )
                 rating_raw = row_map.get("rating", "")
-                read_at = _latest_read_date(
+                row_read_dates = _all_read_dates(
                     row_map.get("date finished"),
                     row_map.get("date_finished"),
                     row_map.get("date read"),
                     row_map.get("date_read"),
                     row_map.get("last date read"),
                 )
+                read_at = row_read_dates[0] if row_read_dates else None
                 added_at = _latest_read_date(
                     row_map.get("date added"),
                     row_map.get("date_added"),
@@ -3893,6 +4064,13 @@ def _parse_csv_import(
                 "review": review,
                 "page_count": page_count,
                 "tags": tags,
+                "completions": _build_row_completions(
+                    row_read_dates,
+                    read_at=read_at,
+                    rating=rating,
+                    review=review,
+                    source=source,
+                ),
             }
             if work_key in parsed_reads:
                 duplicates_merged += 1
@@ -4830,7 +5008,25 @@ class ExistingReadReconciler:
             raw_review: object = ""
             raw_page_count: object = None
             raw_tags: object = None
-            if len(raw_row) == 12:
+            raw_completions: Sequence[Mapping[str, Any]] | None = None
+            if len(raw_row) == 13:
+                (
+                    title,
+                    author,
+                    additional_authors,
+                    raw_rating,
+                    raw_read_at,
+                    raw_isbn,
+                    source,
+                    raw_allow_isbn_update,
+                    raw_openlibrary_work_id,
+                    raw_review,
+                    raw_page_count,
+                    raw_tags,
+                    raw_completions,
+                ) = raw_row
+                allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
+            elif len(raw_row) == 12:
                 (
                     title,
                     author,
@@ -4845,7 +5041,7 @@ class ExistingReadReconciler:
                     raw_page_count,
                     raw_tags,
                 ) = raw_row
-                allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
+                allow_isbn_update = bool(raw_allow_isbn_update)
             elif len(raw_row) == 11:
                 (
                     title,
@@ -4981,8 +5177,36 @@ class ExistingReadReconciler:
                         incoming_tags_json,
                     ),
                 )
+                inserted_read_id = int(cursor.lastrowid)
+                row_completions = (
+                    list(raw_completions)
+                    if raw_completions
+                    else [
+                        {
+                            "read_at": read_at,
+                            "rating": rating,
+                            "review": review,
+                            "source": source,
+                        }
+                    ]
+                )
+                for comp in row_completions:
+                    upsert_read_completion(
+                        self.con,
+                        inserted_read_id,
+                        read_at=comp.get("read_at"),
+                        rating=comp.get("rating"),
+                        review=normalize_read_review(comp.get("review"), truncate=True),
+                        source=str(comp.get("source") or source),
+                    )
+                if len(row_completions) > 1:
+                    synced = sync_read_from_completions(self.con, inserted_read_id)
+                    if synced is not None:
+                        read_at = synced.get("read_at")
+                        rating = synced.get("rating")
+                        review = str(synced.get("review") or "")
                 inserted = {
-                    "id": int(cursor.lastrowid),
+                    "id": inserted_read_id,
                     "title": title,
                     "author": author,
                     "additional_authors": additional_authors or "",
@@ -5138,6 +5362,36 @@ class ExistingReadReconciler:
                     read_id,
                 ),
             )
+            row_completions = (
+                list(raw_completions)
+                if raw_completions
+                else [
+                    {
+                        "read_at": read_at,
+                        "rating": rating,
+                        "review": review,
+                        "source": source,
+                    }
+                ]
+            )
+            for comp in row_completions:
+                upsert_read_completion(
+                    self.con,
+                    read_id,
+                    read_at=comp.get("read_at"),
+                    rating=comp.get("rating"),
+                    review=normalize_read_review(comp.get("review"), truncate=True),
+                    source=str(comp.get("source") or source),
+                )
+            if len(row_completions) > 1:
+                synced = sync_read_from_completions(self.con, read_id)
+                if synced is not None:
+                    if synced.get("read_at") is not None:
+                        target_read_at = synced.get("read_at")
+                    if synced.get("rating") is not None:
+                        target_rating = synced.get("rating")
+                    if synced.get("review"):
+                        target_review = str(synced.get("review") or "")
             if target_work_id and target_isbn != old_isbn:
                 self.con.execute(
                     "UPDATE reads SET openlibrary_work_id=?,"
@@ -6819,6 +7073,21 @@ ImportedReadRow = (
     | tuple[str, str, str, float | None, str | None, str | None, str, bool]
     | tuple[str, str, str, float | None, str | None, str | None, str, bool, str | None]
     | tuple[str, str, str, float | None, str | None, str | None, str, bool, str | None, str]
+    | tuple[str, str, str, float | None, str | None, str | None, str, bool, str | None, str, int | None]
+    | tuple[
+        str,
+        str,
+        str,
+        float | None,
+        str | None,
+        str | None,
+        str,
+        bool,
+        str | None,
+        str,
+        int | None,
+        Sequence[Mapping[str, Any]],
+    ]
 )
 _GOODREADS_SHELF_SNAPSHOT_COLUMNS: tuple[str, ...] = (
     "shelf",
@@ -7092,7 +7361,40 @@ def _upsert_imported_reads(
 
     normalized_rows: list[tuple] = []
     for raw_item in read_rows:
-        if len(raw_item) == 12:
+        if len(raw_item) == 13:
+            (
+                title,
+                author,
+                additional_authors,
+                rating,
+                read_at,
+                isbn,
+                source,
+                allow_isbn_update,
+                openlibrary_work_id,
+                review,
+                page_count,
+                tags,
+                completions,
+            ) = raw_item
+            normalized_rows.append(
+                (
+                    title,
+                    author,
+                    additional_authors or "",
+                    rating,
+                    read_at or None,
+                    isbn or None,
+                    source,
+                    bool(allow_isbn_update),
+                    book_openlibrary_work_id({"openlibrary_work_id": openlibrary_work_id}),
+                    normalize_read_review(review, truncate=True),
+                    parse_page_count(page_count),
+                    parse_stored_personal_tags(tags),
+                    tuple(completions or ()),
+                )
+            )
+        elif len(raw_item) == 12:
             (
                 title,
                 author,
@@ -7504,6 +7806,7 @@ def _persist_imported_history(
                         entry.get("review") or "",
                         entry.get("page_count"),
                         entry.get("tags") or [],
+                        tuple(entry.get("completions") or ()),
                     )
                     for entry in parsed_read_entries
                 ],

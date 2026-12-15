@@ -258,6 +258,34 @@ describe("reading-history-taste-summary", () => {
     expect(matchesYearFilter(undatedUnrated, "undated")).toBe(true);
   });
 
+  it("counts each completion and includes mixed dated books in the undated filter", () => {
+    const mixedCompletionBook: TasteSummarySourceItem = {
+      author: "Gene Wolfe",
+      rating: 4.5,
+      read_at: "2024-06-08",
+      completions: [{ read_at: "2024-06-08" }, { read_at: null }],
+    };
+    const undatedOnlyBook: TasteSummarySourceItem = {
+      author: "Ursula K. Le Guin",
+      rating: 5,
+      read_at: null,
+      completions: [{ read_at: null }],
+    };
+
+    const summary = computeReadingHistoryTasteSummary([
+      mixedCompletionBook,
+      undatedOnlyBook,
+    ]);
+
+    expect(summary.years.map(({ year, count }) => [year, count])).toEqual([
+      ["2024", 1],
+    ]);
+    expect(summary.undatedCount).toBe(2);
+    expect(matchesYearFilter(mixedCompletionBook, "2024")).toBe(true);
+    expect(matchesYearFilter(mixedCompletionBook, "undated")).toBe(true);
+    expect(matchesYearFilter(undatedOnlyBook, "undated")).toBe(true);
+  });
+
   it("computes total pages, average pages, length buckets, and top genres while ignoring zero/missing pages and deduplicating per-book genres", () => {
     expect(classifyBookLength(299)).toBe("short");
     expect(classifyBookLength(300)).toBe("medium");
@@ -380,5 +408,64 @@ describe("reading-history-taste-summary", () => {
     expect(
       noMeta.lengthBuckets.find((b) => b.key === "unknown")?.count,
     ).toBe(1);
+  });
+
+  it("counts every completion year in Books by year and matches any completion year while keeping book-level totals and ratings per book", () => {
+    const rereadBook: TasteSummarySourceItem = {
+      author: "Susanna Clarke",
+      rating: 5,
+      read_at: "2026-02-14",
+      completions: [
+        { read_at: "2026-02-14" },
+        { read_at: "2024-06-08" },
+        { read_at: "2021-10-03" },
+      ],
+    };
+    const sameYearRereadBook: TasteSummarySourceItem = {
+      author: "Ursula K. Le Guin",
+      rating: 4.5,
+      read_at: "2024-11-20",
+      completions: [
+        { read_at: "2024-11-20" },
+        { read_at: "2024-01-15" },
+      ],
+    };
+    const undatedOnlyBook: TasteSummarySourceItem = {
+      author: "Gene Wolfe",
+      rating: null,
+      read_at: null,
+      completions: [
+        { read_at: null },
+      ],
+    };
+
+    const summary = computeReadingHistoryTasteSummary([
+      rereadBook,
+      sameYearRereadBook,
+      undatedOnlyBook,
+    ]);
+
+    expect(summary.totalBooks).toBe(3);
+    expect(summary.ratedCount).toBe(2);
+    expect(summary.unratedCount).toBe(1);
+    expect(summary.meanRating).toBeCloseTo(4.75, 5);
+    expect(summary.topAuthors.map((entry) => [entry.name, entry.bookCount])).toEqual([
+      ["Susanna Clarke", 1],
+      ["Ursula K. Le Guin", 1],
+      ["Gene Wolfe", 1],
+    ]);
+    expect(summary.years.map((entry) => [entry.year, entry.count])).toEqual([
+      ["2026", 1],
+      ["2024", 3],
+      ["2021", 1],
+    ]);
+    expect(summary.undatedCount).toBe(1);
+
+    expect(matchesYearFilter(rereadBook, "2026")).toBe(true);
+    expect(matchesYearFilter(rereadBook, "2024")).toBe(true);
+    expect(matchesYearFilter(rereadBook, "2021")).toBe(true);
+    expect(matchesYearFilter(rereadBook, "2023")).toBe(false);
+    expect(matchesYearFilter(rereadBook, "undated")).toBe(false);
+    expect(matchesYearFilter(undatedOnlyBook, "undated")).toBe(true);
   });
 });

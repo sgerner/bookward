@@ -16,6 +16,7 @@ import {
 import { parseReadReviewPayload } from "#lib/reading-history-reviews.js";
 import { parsePersonalTagsPayload } from "#lib/personal-tags.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
+import type { ReadCompletion } from "#lib/components/reader/types.js";
 
 type ReadingHistoryRatingResponse = {
   id: number;
@@ -30,6 +31,7 @@ type ReadingHistoryRatingResponse = {
   review?: string;
   exclude_from_recommendations?: boolean;
   tags?: string[];
+  completions?: ReadCompletion[];
   job_id: string | null;
 };
 

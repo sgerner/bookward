@@ -181,6 +181,24 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 							if (parsedBody && 'review' in parsedBody) {
 								itemPatch.review = parsedBody.review ?? '';
 							}
+							if (url.includes('/completions/')) {
+								const completion = {
+									id: 401,
+									read_at: parsedBody?.read_at ?? null,
+									rating: parsedBody?.rating ?? 5,
+									review: parsedBody?.review ?? '',
+									created_at: '2026-03-15T00:00:00Z',
+								};
+								itemPatch.completions = [completion];
+								return new Response(
+									JSON.stringify({
+										item: itemPatch,
+										completion,
+										job_id: null,
+									}),
+									{ status: 200, headers: { 'content-type': 'application/json' } },
+								);
+							}
 							return new Response(
 								JSON.stringify({
 									item: itemPatch,
@@ -206,6 +224,15 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 											algorithm_score: 91.2,
 											algorithm_explanation: [],
 											rank_score: null,
+											completions: [
+												{
+													id: 401,
+													read_at: '2026-03-15',
+													rating: 5,
+													review: isSecondProfile ? 'Profile B review' : '',
+													created_at: '2026-03-15T00:00:00Z',
+												},
+											],
 										},
 									],
 								}),
@@ -375,47 +402,25 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 		)).toBe(true);
 	});
 
-	it('ignores Enter on unchanged #read-date-${id}, submits modified draft via Enter with one PUT, and exposes AX readonly: true and disabled: false while saving', async () => {
+	it('submits modified completion date via Enter with one PUT and exposes AX readonly: true and disabled: false while saving', async () => {
 		await session.evaluate(`
 			(async () => {
 				for (let i = 0; i < 50; i++) {
-					if (document.getElementById('read-date-4')) break;
+					if (document.querySelector('[data-read-history-toggle="4"]')) break;
 					await new Promise((r) => setTimeout(r, 15));
 				}
-				document.getElementById('read-date-4').focus();
+				document.querySelector('[data-read-history-toggle="4"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+				document.querySelector('[data-edit-completion="401"]').click();
+				await new Promise((r) => setTimeout(r, 20));
+				document.getElementById('edit-completion-date-4-401').focus();
 			})()
 		`);
 
-		// 1. Unchanged input: pressing Enter dispatches zero PUT requests and never activates Clear date
-		await session.pressKey('Enter');
-		const unchangedCheck = await session.evaluate<{
-			putCount: number;
-			clearBtnPresent: boolean;
-			inputValue: string;
-			activeId: string;
-		}>(`
-			(async () => {
-				await new Promise((r) => setTimeout(r, 25));
-				const input = document.getElementById('read-date-4');
-				return {
-					putCount: window.__readerHarness.getPutRequests().length,
-					clearBtnPresent: Boolean(document.querySelector('[data-clear-read-date="4"]')),
-					inputValue: input.value,
-					activeId: document.activeElement?.id ?? '',
-				};
-			})()
-		`);
-		expect(unchangedCheck).toEqual({
-			putCount: 0,
-			clearBtnPresent: true,
-			inputValue: '2026-03-15',
-			activeId: 'read-date-4'
-		});
-
-		// 2. Modified draft: pressing Enter inside #read-date-4 dispatches exactly one PUT and keeps focus
+		// Modified draft: pressing Enter inside #edit-completion-date-4-401 dispatches one PUT and exposes readonly + busy
 		await session.evaluate(`
 			(() => {
-				const input = document.getElementById('read-date-4');
+				const input = document.getElementById('edit-completion-date-4-401');
 				input.value = '2026-04-20';
 				input.dispatchEvent(new Event('input', { bubbles: true }));
 				window.__flush();
@@ -432,38 +437,41 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 			ariaBusyAttr: string | null;
 			readOnlyProp: boolean;
 			saveBtnType: string | null;
-			clearBtnType: string | null;
+			cancelBtnType: string | null;
 			activeId: string;
 		}>(`
 			(async () => {
 				await new Promise((r) => setTimeout(r, 20));
 				window.__flush();
-				const input = document.getElementById('read-date-4');
-				const saveBtn = document.querySelector('[data-save-read-date="4"]');
-				const clearBtn = document.querySelector('[data-clear-read-date="4"]');
+				const input = document.getElementById('edit-completion-date-4-401');
+				const saveBtn = document.querySelector('[data-save-edit-completion="401"]');
+				const cancelBtn = document.querySelector('[data-cancel-edit-completion="401"]');
 				return {
 					puts: window.__readerHarness.getPutRequests(),
 					ariaDisabledAttr: input.getAttribute('aria-disabled'),
 					ariaBusyAttr: input.getAttribute('aria-busy'),
 					readOnlyProp: input.readOnly,
 					saveBtnType: saveBtn?.getAttribute('type') ?? null,
-					clearBtnType: clearBtn?.getAttribute('type') ?? null,
+					cancelBtnType: cancelBtn?.getAttribute('type') ?? null,
 					activeId: document.activeElement?.id ?? '',
 				};
 			})()
 		`);
 
 		expect(inFlightDateState).toEqual({
-			puts: [{ url: '/api/reading-history/4', body: { read_at: '2026-04-20', timezone: 'UTC' } }],
+			puts: [{
+				url: '/api/reading-history/4/completions/401',
+				body: { read_at: '2026-04-20', rating: 5, review: '', timezone: 'UTC' }
+			}],
 			ariaDisabledAttr: null,
 			ariaBusyAttr: 'true',
 			readOnlyProp: true,
 			saveBtnType: 'submit',
-			clearBtnType: 'button',
-			activeId: 'read-date-4'
+			cancelBtnType: 'button',
+			activeId: 'edit-completion-date-4-401'
 		});
 
-		expect(await getAxNodeProps('#read-date-4')).toEqual({
+		expect(await getAxNodeProps('#edit-completion-date-4-401')).toEqual({
 			role: 'textbox',
 			disabled: false,
 			busy: true,
@@ -478,16 +486,10 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 			})()
 		`);
 
-		expect(await getAxNodeProps('#read-date-4')).toEqual({
-			role: 'textbox',
-			disabled: false,
-			busy: false,
-			readonly: false
-		});
-		const afterSettleActiveId = await session.evaluate<string>(
-			`document.activeElement?.id ?? ''`
+		const afterSettleText = await session.evaluate<string>(
+			`document.getElementById('read-history-panel-4')?.textContent ?? ''`
 		);
-		expect(afterSettleActiveId).toBe('read-date-4');
+		expect(afterSettleText).toContain('2026-04-20');
 	});
 
 	it('recovers focus to #read-review-${id} when Save review or Clear disables, handles validation and manual Tab, and isolates stale responses across cacheKey switches and unmount', async () => {
@@ -628,18 +630,19 @@ describe('LibrarrModal waitlist sibling Add ARIA states and ReadingHistoryPanel 
 				saveBtn.focus();
 				saveBtn.click();
 				await new Promise((r) => setTimeout(r, 20));
-				// User manually moves focus to #read-date-4 while request is in flight
-				document.getElementById('read-date-4').focus();
+				// User manually moves focus to Read history toggle while request is in flight
+				const toggle = document.querySelector('[data-read-history-toggle="4"]');
+				toggle.focus();
 				window.__readerHarness.resolvePut(true);
 				await new Promise((r) => setTimeout(r, 30));
 				window.__flush();
 				return {
-					activeId: document.activeElement?.id ?? '',
+					activeId: document.activeElement?.getAttribute('data-read-history-toggle') ?? '',
 				};
 			})()
 		`);
 		expect(afterManualMove).toEqual({
-			activeId: 'read-date-4'
+			activeId: '4'
 		});
 
 		// 6. Stale response after cacheKey switch ignores new profile state, announcements, and pendingReadReviewIds

@@ -105,6 +105,15 @@ describe('ReadingHistoryPanel taste summary and star-bucket filter in Chromium',
 							algorithm_score: 85,
 							algorithm_explanation: [],
 							metadata_confidence: 1,
+							completions: [
+								{
+									id: 501,
+									read_at: null,
+									rating: null,
+									review: '',
+									created_at: '2026-01-05T12:00:00Z',
+								},
+							],
 						},
 					];
 
@@ -135,6 +144,36 @@ describe('ReadingHistoryPanel taste summary and star-bucket filter in Chromium',
 								status: 200,
 								headers: { 'content-type': 'application/json' },
 							});
+						}
+						const completionMatch = url.match(/\\/api\\/reading-history\\/(\\d+)\\/completions\\/(\\d+)$/);
+						if (completionMatch && method === 'PUT') {
+							const readId = Number(completionMatch[1]);
+							const completionId = Number(completionMatch[2]);
+							const body = JSON.parse(String(init?.body ?? '{}'));
+							const target = items.find((entry) => entry.id === readId);
+							const updatedCompletion = {
+								id: completionId,
+								read_at: body.read_at ?? null,
+								rating: body.rating ?? null,
+								review: body.review ?? '',
+								created_at: target?.created_at ?? '2026-01-05T12:00:00Z',
+							};
+							return new Response(
+								JSON.stringify({
+									item: {
+										...target,
+										read_at: body.read_at ?? null,
+										source: 'manual',
+										completions: [updatedCompletion],
+									},
+									completion: updatedCompletion,
+									job_id: null,
+								}),
+								{
+									status: 200,
+									headers: { 'content-type': 'application/json' },
+								},
+							);
 						}
 						if (url.includes('/api/reading-history/') && url.endsWith('/read-date') && method === 'PUT') {
 							const body = JSON.parse(String(init?.body ?? '{}'));
@@ -340,11 +379,15 @@ describe('ReadingHistoryPanel taste summary and star-bucket filter in Chromium',
 			star5.click();
 			await new Promise((r) => setTimeout(r, 50));
 
-			const dateInput = document.getElementById('read-date-5');
+			document.querySelector('[data-read-history-toggle="5"]').click();
+			await new Promise((r) => setTimeout(r, 20));
+			document.querySelector('[data-edit-completion="501"]').click();
+			await new Promise((r) => setTimeout(r, 20));
+			const dateInput = document.getElementById('edit-completion-date-5-501');
 			dateInput.value = '2026-03-01';
 			dateInput.dispatchEvent(new Event('input', { bubbles: true }));
 			await new Promise((r) => setTimeout(r, 20));
-			document.querySelector('[data-save-read-date="5"]').click();
+			document.querySelector('[data-save-edit-completion="501"]').click();
 			await new Promise((r) => setTimeout(r, 60));
 
 			return {

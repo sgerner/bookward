@@ -318,6 +318,16 @@ export type BookCheckResult = {
   library_rating?: number | null;
 };
 
+export type ReadCompletion = {
+  id: number;
+  read_id: number;
+  read_at: string | null;
+  rating: number | null;
+  review: string;
+  source: string;
+  created_at: string;
+};
+
 export type ReadingHistoryItem = {
   id: number;
   title: string;
@@ -337,6 +347,7 @@ export type ReadingHistoryItem = {
   series_name?: string | null;
   series_volume?: string | null;
   series_key?: string | null;
+  completions?: ReadCompletion[];
   rank_score: number | null;
   algorithm_score: number | null;
   algorithm_explanation: string[];

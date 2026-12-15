@@ -684,7 +684,7 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
 
           // 13 total items: data.history holds only the top 12 (301..312), while 313 sits outside
           // the initial overview slice until promoted by a completion-date edit.
-          const readingItems = [
+          const rawReadingItems = [
             {
               id: 301,
               title: 'Station Eleven',
@@ -726,6 +726,20 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
               metadata_confidence: 0.92,
             },
           ];
+          const readingItems = rawReadingItems.map((entry) => ({
+            ...entry,
+            completions: [
+              {
+                id: entry.id * 10,
+                read_id: entry.id,
+                read_at: entry.read_at,
+                rating: entry.rating,
+                review: '',
+                source: entry.source,
+                created_at: entry.created_at,
+              },
+            ],
+          }));
 
           // @ts-ignore
           window.__scorePhase = 'initial';
@@ -788,11 +802,17 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
               });
             }
             if (parsed.pathname.startsWith('/api/reading-history/') && method === 'PUT') {
-              const id = Number(parsed.pathname.split('/').pop());
+              const pathParts = parsed.pathname.split('/').filter(Boolean);
+              const isCompletionPut =
+                pathParts.length === 5 && pathParts[3] === 'completions';
+              const id = isCompletionPut
+                ? Number(pathParts[2])
+                : Number(pathParts[pathParts.length - 1]);
+              const completionId = isCompletionPut ? Number(pathParts[4]) : null;
               const body = JSON.parse(String(init?.body ?? '{}'));
               const target = readingItems.find((entry) => entry.id === id);
 
-              if ('rating' in body) {
+              if (!isCompletionPut && 'rating' in body) {
                 return new Response(
                   JSON.stringify({
                     item: { ...target, rating: body.rating },
@@ -801,6 +821,29 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
                   { status: 200, headers: { 'content-type': 'application/json' } },
                 );
               }
+
+              const buildCommittedCompletionPayload = (snapshot) => {
+                const nextSource = body.read_at === null ? 'manual_history' : 'manual';
+                const updatedCompletion = {
+                  id: completionId ?? snapshot.id * 10,
+                  read_id: snapshot.id,
+                  read_at: body.read_at ?? null,
+                  rating: snapshot.rating,
+                  review: body.review ?? '',
+                  source: nextSource,
+                  created_at: snapshot.created_at,
+                };
+                return {
+                  completion: updatedCompletion,
+                  item: {
+                    ...snapshot,
+                    read_at: body.read_at ?? null,
+                    source: nextSource,
+                    completions: [updatedCompletion],
+                  },
+                  job_id: null,
+                };
+              };
 
               // @ts-ignore
               if (window.__datePutMode === 'deferred-commit') {
@@ -812,14 +855,7 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
                     // date commits only patch { read_at, source } and never reset concurrent ratings.
                     resolve(
                       new Response(
-                        JSON.stringify({
-                          item: {
-                            ...preRatingSnapshot,
-                            read_at: body.read_at,
-                            source: body.read_at === null ? 'manual_history' : 'manual',
-                          },
-                          job_id: null,
-                        }),
+                        JSON.stringify(buildCommittedCompletionPayload(preRatingSnapshot)),
                         { status: 200, headers: { 'content-type': 'application/json' } },
                       ),
                     );
@@ -843,14 +879,7 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
               }
 
               return new Response(
-                JSON.stringify({
-                  item: {
-                    ...target,
-                    read_at: body.read_at,
-                    source: body.read_at === null ? 'manual_history' : 'manual',
-                  },
-                  job_id: null,
-                }),
+                JSON.stringify(buildCommittedCompletionPayload(target)),
                 { status: 200, headers: { 'content-type': 'application/json' } },
               );
             }
@@ -991,7 +1020,7 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
         readTabBtn.click();
         window.__flush();
         for (let i = 0; i < 40; i++) {
-          if (document.getElementById('read-date-313')) break;
+          if (document.querySelector('[data-read-history-toggle="313"]')) break;
           await new Promise((r) => setTimeout(r, 15));
           window.__flush();
         }
@@ -1028,11 +1057,15 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
         window.__scorePhase = 'refreshed';
         window.__datePutMode = 'deferred-commit';
 
-        const input313 = document.getElementById('read-date-313');
+        document.querySelector('[data-read-history-toggle="313"]').click();
+        window.__flush();
+        document.querySelector('[data-edit-completion="3130"]').click();
+        window.__flush();
+        const input313 = document.getElementById('edit-completion-date-313-3130');
         input313.value = '2026-11-26';
         input313.dispatchEvent(new Event('input', { bubbles: true }));
         window.__flush();
-        const saveBtn313 = document.querySelector('button[aria-label="Save completion date for The Dispossessed"]');
+        const saveBtn313 = document.querySelector('[data-save-edit-completion="3130"]');
         saveBtn313.click();
         window.__flush();
 
@@ -1108,7 +1141,7 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
         viewHistoryBtn.click();
         window.__flush();
         for (let i = 0; i < 40; i++) {
-          if (document.getElementById('read-date-313')) break;
+          if (document.querySelector('[data-read-history-toggle="313"]')) break;
           await new Promise((r) => setTimeout(r, 15));
           window.__flush();
         }
@@ -1167,11 +1200,15 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
     }>(`
       (async () => {
         window.__datePutMode = 'deferred-fail';
-        const input301 = document.getElementById('read-date-301');
+        document.querySelector('[data-read-history-toggle="301"]').click();
+        window.__flush();
+        document.querySelector('[data-edit-completion="3010"]').click();
+        window.__flush();
+        const input301 = document.getElementById('edit-completion-date-301-3010');
         input301.value = '2026-11-27';
         input301.dispatchEvent(new Event('input', { bubbles: true }));
         window.__flush();
-        const saveBtn301 = document.querySelector('button[aria-label="Save completion date for Station Eleven"]');
+        const saveBtn301 = document.querySelector('[data-save-edit-completion="3010"]');
         saveBtn301.click();
         window.__flush();
 
@@ -1276,7 +1313,7 @@ describe("+page.svelte shared date session & Recent reads synchronization (Chrom
         document.getElementById('recent-reads-view-history').click();
         window.__flush();
         for (let i = 0; i < 40; i++) {
-          if (document.getElementById('read-date-303')) break;
+          if (document.querySelector('[data-read-history-toggle="303"]')) break;
           await new Promise((r) => setTimeout(r, 15));
           window.__flush();
         }

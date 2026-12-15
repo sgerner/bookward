@@ -688,6 +688,7 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
         "series_name",
         "series_volume",
         "series_key",
+        "completions",
         "rank_score",
         "algorithm_score",
         "algorithm_explanation",

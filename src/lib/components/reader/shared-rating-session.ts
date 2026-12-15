@@ -97,6 +97,28 @@ export function markCachedReadingHistoryRating(
   notifyCachedReadingHistoryItems(cacheKey);
 }
 
+export function markCachedReadingHistoryItem(
+  cacheKey: object,
+  id: number,
+  patch: Partial<ReadingHistoryItem>,
+) {
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry || entry.items.length === 0) return;
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    if (item.id === id) {
+      if (!nextItems) {
+        nextItems = entry.items.slice();
+      }
+      nextItems[i] = { ...item, ...patch };
+    }
+  }
+  if (!nextItems) return;
+  entry.items = nextItems;
+  notifyCachedReadingHistoryItems(cacheKey);
+}
+
 export function markCachedReadingHistorySource(
   cacheKey: object,
   id: number,
