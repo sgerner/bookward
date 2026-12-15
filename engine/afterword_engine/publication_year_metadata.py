@@ -12,6 +12,7 @@ from datetime import UTC, date, datetime
 import hashlib
 import json
 import re
+import sqlite3
 import threading
 import time
 from typing import Any
@@ -145,13 +146,18 @@ def _fetch_entity_ledger_rows(db, entity_type: str, entity_ids: Sequence[int]):
         if not batch:
             continue
         marks = ",".join("?" for _ in batch)
-        rows = db.execute(
-            "SELECT entity_id,field,provider,provider_id,source_payload "
-            "FROM metadata_field_provenance WHERE entity_type=? "
-            "AND provider='openlibrary' "
-            f"AND entity_id IN ({marks})",
-            (entity_type, *batch),
-        ).fetchall()
+        try:
+            rows = db.execute(
+                "SELECT entity_id,field,provider,provider_id,source_payload "
+                "FROM metadata_field_provenance WHERE entity_type=? "
+                "AND provider='openlibrary' "
+                f"AND entity_id IN ({marks})",
+                (entity_type, *batch),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table: metadata_field_provenance" not in str(exc).casefold():
+                raise
+            return found
         for idx, row in enumerate(rows):
             if in_worker and idx and idx % 128 == 0:
                 time.sleep(_WORKER_YIELD_SECONDS)

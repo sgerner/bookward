@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -301,3 +302,45 @@ def test_rejects_future_candidate_work_years_beyond_next_year_and_ignores_other_
     assert items[0]["publication_work_id"] == "/works/OL801W"
     assert items[1]["first_publication_year"] is None
     assert items[1]["publication_work_id"] is None
+
+
+def test_attach_publication_years_tolerates_missing_provenance_table():
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute(
+            "CREATE TABLE read_metadata(read_id INTEGER PRIMARY KEY, "
+            "verified_work_id TEXT, identity_hash TEXT, release_date TEXT, "
+            "metadata_provenance TEXT)"
+        )
+        con.execute(
+            "CREATE TABLE candidate_quality(candidate_id INTEGER PRIMARY KEY, "
+            "quality_status TEXT, provider TEXT, work_id TEXT)"
+        )
+        con.execute(
+            "INSERT INTO candidate_quality VALUES(10, 'accepted', 'openlibrary', '/works/OL1W')"
+        )
+        read = {"id": 1, "title": "A Read", "author": "A Writer", "read_at": "2024-01-01"}
+        candidate = {"id": 10, "release_date": "1984-01-01"}
+        attach_publication_years(con, [read], [candidate])
+    finally:
+        con.close()
+    assert read["first_publication_year"] is None
+    assert candidate["first_publication_year"] is None
+    assert candidate["publication_work_id"] is None
+
+
+def test_attach_publication_years_propagates_other_provenance_errors():
+    class _Cursor:
+        def fetchall(self):
+            return []
+
+    class _LockedProvenanceDb:
+        def execute(self, sql, *args):
+            if "candidate_quality" in sql:
+                return _Cursor()
+            raise sqlite3.OperationalError("database is locked")
+
+    candidate = {"id": 10, "release_date": "1984-01-01"}
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        attach_publication_years(_LockedProvenanceDb(), [], [candidate])
