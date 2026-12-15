@@ -196,12 +196,15 @@ export type FormState =
         skipped: number;
         invalidRatings: number;
         importableInvalidRatings: number;
+        uniqueTags?: number;
+        taggedBooks?: number;
         items: Array<{
           title: string;
           author: string;
           rating?: number | null;
           readAt?: string | null;
           isbn?: string;
+          tags?: string[];
         }>;
         truncatedItems?: boolean;
         skipReasons: Array<{
@@ -236,6 +239,8 @@ export type FormState =
         duplicatesMerged: number;
         skipped: number;
         invalidRatings: number;
+        uniqueTags?: number;
+        taggedBooks?: number;
         skipReasons: Array<{
           rowNumber: number;
           title: string;
