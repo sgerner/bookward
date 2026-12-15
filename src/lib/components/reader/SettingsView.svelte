@@ -1403,17 +1403,16 @@
       hasUnreadableDigestSmtp ||
       hasUnreadableDigestWebhook,
   );
-  const digestSettings = $derived(profile.digest);
   const discoverFilterPresets = $derived(
     normalizeSavedFilterPresets(profile.saved_filter_presets ?? []).filter(
       (preset) => preset.view === "discover",
     ),
   );
   const savedDigestFilterPresetId = $derived(
-    String(digestSettings.filter_preset_id ?? "").trim(),
+    String(profile.digest.filter_preset_id ?? "").trim(),
   );
   const savedDigestFilterPresetMissing = $derived(
-    Boolean(digestSettings.filter_preset_missing) ||
+    Boolean(profile.digest.filter_preset_missing) ||
       (savedDigestFilterPresetId !== "" &&
         !discoverFilterPresets.some(
           (preset) => preset.id === savedDigestFilterPresetId,
@@ -1429,8 +1428,8 @@
     discoverFilterPresets.find((preset) => preset.id === digestFilterPresetId) ??
       null,
   );
-  const effectiveDigestSettings = $derived({
-    ...digestSettings,
+  const digestSettings = $derived({
+    ...profile.digest,
     filter_preset_missing: savedDigestFilterPresetMissing,
   });
   const digestEnabled = $derived(
@@ -1510,7 +1509,7 @@
     clearWebhookSecret: digestClearWebhookSecret,
   });
   const digestDirty = $derived(
-    hasUnsavedDigestChanges(effectiveDigestSettings, digestDraft) ||
+    hasUnsavedDigestChanges(digestSettings, digestDraft) ||
       (hasUnreadableDigestDiscord && digestClearDiscord) ||
       (hasUnreadableDigestSmtp && digestClearSmtpCredentials) ||
       (hasUnreadableDigestWebhookUrl && digestClearWebhook) ||
@@ -4432,15 +4431,15 @@
         Preview matching books
       </button>
       {#each ["discord", "email", "webhook"] as const as channel}
-        {#if shouldShowDigestTestButton(effectiveDigestSettings, digestDraft, channel)}<form method="POST" action="?/sendDigestTest" aria-labelledby={`settings-digest-test-${channel}-button`} use:enhance={setPending(`digest-test-${channel}`)}>
+        {#if shouldShowDigestTestButton(digestSettings, digestDraft, channel)}<form method="POST" action="?/sendDigestTest" aria-labelledby={`settings-digest-test-${channel}-button`} use:enhance={setPending(`digest-test-${channel}`)}>
           <ProfileField profileId={data.user?.profile_id} view={activeView} />
           <input type="hidden" name="channel" value={channel} />
-          <button id={`settings-digest-test-${channel}-button`} class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(effectiveDigestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else if channel === "discord"}<MessageCircle size={15} />{:else if channel === "webhook"}<Link2 size={15} />{:else}<Mail size={15} />{/if} Send {channel} test</button>
+          <button id={`settings-digest-test-${channel}-button`} class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else if channel === "discord"}<MessageCircle size={15} />{:else if channel === "webhook"}<Link2 size={15} />{:else}<Mail size={15} />{/if} Send {channel} test</button>
         </form>{/if}
       {/each}
       <form method="POST" action="?/runDigest" aria-labelledby="settings-run-digest-button" use:enhance={setPending("digest-run")} class="sm:ml-auto">
         <ProfileField profileId={data.user?.profile_id} view={activeView} />
-        <button id="settings-run-digest-button" class="btn btn-sm btn-reflow min-h-10 preset-filled-tertiary-500" type="submit" disabled={!canRunDigestNow(effectiveDigestSettings, digestDraft)} aria-disabled={isPending("digest-run")} aria-busy={isPending("digest-run")}>{#if isPending("digest-run")}<RefreshCw size={15} class="animate-spin" />{:else}<Send size={15} />{/if} Run digest now</button>
+        <button id="settings-run-digest-button" class="btn btn-sm btn-reflow min-h-10 preset-filled-tertiary-500" type="submit" disabled={!canRunDigestNow(digestSettings, digestDraft)} aria-disabled={isPending("digest-run")} aria-busy={isPending("digest-run")}>{#if isPending("digest-run")}<RefreshCw size={15} class="animate-spin" />{:else}<Send size={15} />{/if} Run digest now</button>
       </form>
     </div>
     <StatusRegion
