@@ -54,6 +54,7 @@ from .security import (
     PinnedRequestTarget,
     PublicTarget,
     parse_allowed_hosts,
+    pinned_attempt_connect_timeout,
     resolve_pinned_target,
     resolve_pinned_target_async,
     resolve_public_target_addresses,
@@ -70,6 +71,7 @@ DISCORD_WEBHOOK_HOSTS = frozenset(
     {"discord.com", "discordapp.com", "canary.discord.com", "ptb.discord.com"}
 )
 SMTP_SECURITY = {"none", "starttls", "ssl"}
+SMTP_TIMEOUT_SECONDS = 20.0
 MAX_DELIVERY_ATTEMPTS = 3
 _TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
@@ -951,9 +953,37 @@ def _smtp_send(config: dict, subject: str, body: str) -> str:
     security_mode = config["smtp_security"]
     context = ssl.create_default_context()
     attempts = connect_hosts[:PINNED_MAX_CONNECT_ATTEMPTS]
-    deadline = time.monotonic() + 20.0
+    connect_start = time.monotonic()
+    deadline = connect_start + SMTP_TIMEOUT_SECONDS
     client = None
+    last_failure: tuple[OSError, str] | None = None
+
+    def _raise_smtp_error(exc: OSError, failed_host: str) -> None:
+        if failed_host != server_hostname:
+            sanitized = sanitize_pinned_error_message(
+                exc,
+                address=failed_host,
+                hostname=server_hostname,
+            )
+            try:
+                rewritten = type(exc)(sanitized)
+            except TypeError:
+                rewritten = OSError(sanitized)
+            raise rewritten from None
+        raise exc
+
     for index, connect_host in enumerate(attempts):
+        attempt_timeout = pinned_attempt_connect_timeout(
+            deadline,
+            remaining_attempts=len(attempts) - index,
+            now=connect_start if index == 0 else None,
+        )
+        if attempt_timeout is not None and attempt_timeout <= 0:
+            if last_failure is not None:
+                _raise_smtp_error(last_failure[0], last_failure[1])
+            attempt_timeout = SMTP_TIMEOUT_SECONDS
+        elif attempt_timeout is None:
+            attempt_timeout = SMTP_TIMEOUT_SECONDS
         try:
             if security_mode == "ssl":
                 if smtplib.SMTP_SSL is _STDLIB_SMTP_SSL and connect_host != server_hostname:
@@ -961,14 +991,19 @@ def _smtp_send(config: dict, subject: str, body: str) -> str:
                         connect_host,
                         port,
                         server_hostname=server_hostname,
-                        timeout=20,
+                        timeout=attempt_timeout,
                         context=context,
                     )
                 else:
-                    client = smtplib.SMTP_SSL(connect_host, port, timeout=20, context=context)
+                    client = smtplib.SMTP_SSL(
+                        connect_host,
+                        port,
+                        timeout=attempt_timeout,
+                        context=context,
+                    )
                     client._host = server_hostname
             else:
-                client = smtplib.SMTP(connect_host, port, timeout=20)
+                client = smtplib.SMTP(connect_host, port, timeout=attempt_timeout)
                 client._host = server_hostname
             break
         except OSError as exc:
@@ -978,21 +1013,15 @@ def _smtp_send(config: dict, subject: str, body: str) -> str:
                 and time.monotonic() < deadline
             )
             if can_retry:
+                last_failure = (exc, connect_host)
                 continue
-            if connect_host != server_hostname:
-                sanitized = sanitize_pinned_error_message(
-                    exc,
-                    address=connect_host,
-                    hostname=server_hostname,
-                )
-                try:
-                    rewritten = type(exc)(sanitized)
-                except TypeError:
-                    rewritten = OSError(sanitized)
-                raise rewritten from None
-            raise
+            _raise_smtp_error(exc, connect_host)
     assert client is not None
     with client:
+        client.timeout = SMTP_TIMEOUT_SECONDS
+        sock = getattr(client, "sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            sock.settimeout(SMTP_TIMEOUT_SECONDS)
         client.ehlo()
         if security_mode == "starttls":
             client.starttls(context=context)

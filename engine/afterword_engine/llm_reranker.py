@@ -51,12 +51,14 @@ from .security import (
     is_retryable_connect_error,
     looks_like_local_host,
     parse_public_target,
+    pinned_attempt_connect_timeout,
     redact_url,
     resolve_public_target,
     resolve_public_target_addresses,
     safe_error_message,
     sanitize_pinned_error_message,
     validate_public_url,
+    with_connect_timeout,
 )
 
 _DEFAULT_RESOLVE_PUBLIC_TARGET = resolve_public_target
@@ -2669,10 +2671,13 @@ def _build_llm_http_request(
     headers: dict[str, str],
     json_body: dict[str, Any] | None = None,
     extensions: dict[str, str] | None = None,
+    timeout: float | httpx.Timeout | None = None,
 ) -> Any:
     request_kwargs: dict[str, Any] = {"headers": headers}
     if json_body is not None:
         request_kwargs["json"] = json_body
+    if timeout is not None:
+        request_kwargs["timeout"] = timeout
     if extensions:
         try:
             return client.build_request(
@@ -2701,6 +2706,7 @@ def _build_llm_post_request(
     headers: dict[str, str],
     json_body: dict[str, Any],
     extensions: dict[str, str] | None,
+    timeout: float | httpx.Timeout | None = None,
 ) -> Any:
     return _build_llm_http_request(
         client,
@@ -2709,6 +2715,7 @@ def _build_llm_post_request(
         headers=headers,
         json_body=json_body,
         extensions=extensions,
+        timeout=timeout,
     )
 
 
@@ -2857,12 +2864,32 @@ def send_pinned_llm_json_request(
                     )
                     merged_headers = {**base_headers, **host_headers}
                     attempts = target_urls[:PINNED_MAX_CONNECT_ATTEMPTS]
-                    connect_deadline = time.monotonic() + float(timeout)
+                    base_timeout = getattr(client, "timeout", None)
+                    if base_timeout is None:
+                        base_timeout = timeout
+                    connect_start = time.monotonic()
+                    connect_deadline = connect_start + float(timeout)
                     response = None
+                    last_exc: httpx.RequestError | None = None
                     for attempt_idx, target_url in enumerate(attempts):
                         pinned_ip = (
                             (urlparse(target_url).hostname or "") if host_headers else ""
                         )
+                        attempt_timeout: httpx.Timeout | None = None
+                        if host_headers:
+                            connect_slice = pinned_attempt_connect_timeout(
+                                connect_deadline,
+                                remaining_attempts=len(attempts) - attempt_idx,
+                                now=connect_start if attempt_idx == 0 else None,
+                            )
+                            if connect_slice is not None and connect_slice <= 0:
+                                if last_exc is not None:
+                                    raise last_exc
+                            elif connect_slice is not None:
+                                attempt_timeout = with_connect_timeout(
+                                    base_timeout,
+                                    connect_slice,
+                                )
                         if verb == "POST" and active_body is not None:
                             request = _build_llm_post_request(
                                 client,
@@ -2870,6 +2897,7 @@ def send_pinned_llm_json_request(
                                 headers=merged_headers,
                                 json_body=active_body,
                                 extensions=extensions,
+                                timeout=attempt_timeout,
                             )
                         else:
                             request = _build_llm_http_request(
@@ -2879,6 +2907,7 @@ def send_pinned_llm_json_request(
                                 headers=merged_headers,
                                 json_body=active_body,
                                 extensions=extensions,
+                                timeout=attempt_timeout,
                             )
                         try:
                             response = client.send(request, stream=True)
@@ -2891,6 +2920,7 @@ def send_pinned_llm_json_request(
                                 and time.monotonic() < connect_deadline
                             )
                             if can_retry:
+                                last_exc = exc
                                 continue
                             raise
                     assert response is not None
