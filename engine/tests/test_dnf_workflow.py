@@ -1091,6 +1091,3 @@ def test_evaluation_replay_cutoff_preserves_dnf_before_later_restore() -> None:
     after_restore = evaluation.load_rows(settings.db)
     by_cid_after = {int(row["candidate_id"]): row for row in after_restore}
     assert _outcome_pairs(by_cid_after[cid]["observed_outcomes"]) == []
-
-
-

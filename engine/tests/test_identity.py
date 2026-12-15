@@ -1839,29 +1839,29 @@ def test_single_pass_per_row_parsing_across_serving_digest_scoring_and_quality(
 
     monkeypatch.setattr(identity_mod, "_isbn_match_keys", counting_isbn_keys)
 
-    # Cold overview: 2 reads + 2 shortlist (saved/imported) + 3 non-shortlist candidates (rec_one, rec_two, rejected_id) = 7 row parses
+    # Cold overview: 2 reads + 1 suppressed shelf + 2 shortlist (saved/imported) + 3 non-shortlist candidates (rec_one, rec_two, rejected_id) = 8 row parses
     main_mod._READ_IDENTITY_CACHE.clear()
     row_parse_calls = 0
     payload = main_mod.overview_payload(recommendation_limit=24, decision_limit=24)
     assert len(payload["recommendations"]) == 4
-    assert row_parse_calls == 7
+    assert row_parse_calls == 8
 
-    # Warm overview: read index cached (0 reads) + 2 shortlist + 3 non-shortlist candidates = 5 row parses (1x per candidate)
+    # Warm overview: read index cached (0 reads) + 1 suppressed shelf + 2 shortlist + 3 non-shortlist candidates = 6 row parses (1x per candidate)
     row_parse_calls = 0
     main_mod.overview_payload(recommendation_limit=24, decision_limit=24)
-    assert row_parse_calls == 5
+    assert row_parse_calls == 6
 
-    # Warm recommendation_list: 2 shortlist + 2 active non-shortlist candidates = 4 row parses
+    # Warm recommendation_list: 1 suppressed shelf + 2 shortlist + 2 active non-shortlist candidates = 5 row parses
     row_parse_calls = 0
     recs = recommendation_list(limit=24, include_imported=True)
     assert len(recs) == 4
-    assert row_parse_calls == 4
+    assert row_parse_calls == 5
 
-    # Warm digest_review: 2 shortlist + 1 digest candidate = 3 row parses
+    # Warm digest_review: 1 suppressed shelf + 2 shortlist + 1 digest candidate = 4 row parses
     row_parse_calls = 0
     review = main_mod.digest_review(period="2026-W48")
     assert len(review["items"]) == 1
-    assert row_parse_calls == 3
+    assert row_parse_calls == 4
 
     # digest._candidate_rows: 2 reads + 2 shortlist + 2 recommended = 6 row parses (1x per row)
     row_parse_calls = 0
@@ -1872,11 +1872,11 @@ def test_single_pass_per_row_parsing_across_serving_digest_scoring_and_quality(
     assert len(digest_selected) == 2
     assert row_parse_calls == 6
 
-    # quality._dedupe_and_hide: 2 active + 2 reads + 2 shortlist = 6 row parses (active reused across 3 passes)
+    # quality._dedupe_and_hide: 2 active + 2 reads + 2 shortlist + 1 suppressed shelf = 7 row parses (active reused across passes)
     row_parse_calls = 0
     with transaction() as con:
         _dedupe_and_hide(con)
-    assert row_parse_calls == 6
+    assert row_parse_calls == 7
 
     # score_all: 2 reads + 5 eligible candidates (saved, imported, 2 recommended, restorable rejected)
     # + 2 shelf items = 9 row parses (candidates reused across read + 2 shelf checks)

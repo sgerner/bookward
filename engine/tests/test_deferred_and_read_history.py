@@ -5911,3 +5911,421 @@ def test_delete_reading_history_discover_keeps_active_passed_and_deferred_decisi
     assert hidden_overlap_cid not in discover_ids
     assert read_overlap_cid not in discover_ids
 
+
+def test_csv_import_and_removal_enforces_active_shelf_suppression_and_restoration(
+    database,
+) -> None:
+    from afterword_engine.ingestion import import_csv
+    from afterword_engine.main import recommendation_list, tracked_recommendations
+
+    with transaction() as con:
+        src_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled) VALUES('Shelf Import Source','https://example.com/shelf-import','rss',1) RETURNING id"
+            ).fetchone()[0]
+        )
+        dune_cid = _insert_accepted_candidate(
+            con,
+            title="Dune",
+            author="Frank Herbert",
+            score=92.0,
+            status="recommended",
+            source_id=src_id,
+        )
+        hyperion_cid = _insert_accepted_candidate(
+            con,
+            title="Hyperion",
+            author="Dan Simmons",
+            score=88.0,
+            status="new",
+            source_id=src_id,
+        )
+        left_hand_cid = _insert_accepted_candidate(
+            con,
+            title="The Left Hand of Darkness",
+            author="Ursula K. Le Guin",
+            score=85.0,
+            status="recommended",
+            source_id=src_id,
+        )
+        saved_cid = _insert_accepted_candidate(
+            con,
+            title="Piranesi",
+            author="Susanna Clarke",
+            score=82.0,
+            status="saved",
+            source_id=src_id,
+        )
+        imported_cid = _insert_accepted_candidate(
+            con,
+            title="Jonathan Strange & Mr Norrell",
+            author="Susanna Clarke",
+            score=81.0,
+            status="imported",
+            source_id=src_id,
+        )
+        rejected_cid = _insert_accepted_candidate(
+            con,
+            title="Neuromancer",
+            author="William Gibson",
+            score=78.0,
+            status="rejected",
+            source_id=src_id,
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+            (rejected_cid, "reject", "recommended"),
+        )
+        for cid in (
+            dune_cid,
+            hyperion_cid,
+            left_hand_cid,
+            saved_cid,
+            imported_cid,
+            rejected_cid,
+        ):
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (cid, src_id, f"https://example.com/shelf-import/{cid}"),
+            )
+
+    csv_with_shelves = (
+        "Title,Author,My Rating,Exclusive Shelf,Date Read\n"
+        "Dune,Frank Herbert,0,currently-reading,\n"
+        "Hyperion,Dan Simmons,0,did-not-finish,\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,0,to-read,\n"
+        "Piranesi,Susanna Clarke,0,currently-reading,\n"
+        "Jonathan Strange & Mr Norrell,Susanna Clarke,0,did-not-finish,\n"
+        "Neuromancer,William Gibson,0,currently-reading,\n"
+    )
+    import_csv(csv_with_shelves.encode("utf-8"))
+
+    assert row("SELECT status FROM candidates WHERE id=?", (dune_cid,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (hyperion_cid,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (left_hand_cid,))["status"] == "recommended"
+    assert row("SELECT status FROM candidates WHERE id=?", (saved_cid,))["status"] == "saved"
+    assert row("SELECT status FROM candidates WHERE id=?", (imported_cid,))["status"] == "imported"
+    assert row("SELECT status FROM candidates WHERE id=?", (rejected_cid,))["status"] == "rejected"
+
+    for hidden_cid in (dune_cid, hyperion_cid):
+        flags = json.loads(
+            row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (hidden_cid,))[
+                "flags_json"
+            ]
+        )
+        assert "read_overlap" not in flags
+        assert "shortlisted_overlap" not in flags
+
+    discover_ids = {item["id"] for item in recommendation_list(status="recommended")}
+    assert dune_cid not in discover_ids
+    assert hyperion_cid not in discover_ids
+    assert left_hand_cid in discover_ids
+
+    tracked_items, _ = tracked_recommendations(status="recommended", track=False)
+    tracked_ids = {item["id"] for item in tracked_items}
+    assert dune_cid not in tracked_ids
+    assert hyperion_cid not in tracked_ids
+    assert left_hand_cid in tracked_ids
+
+    shortlist_ids = {
+        item["id"] for item in recommendation_list(status="saved", include_imported=True)
+    }
+    assert saved_cid in shortlist_ids
+    assert imported_cid in shortlist_ids
+
+    decision_ids = {item["id"] for item in recommendation_list(status="decisions")}
+    assert rejected_cid in decision_ids
+
+    # Removing Dune and Hyperion from currently-reading / did-not-finish restores them via purge_deleted_shelf_evidence.
+    csv_removed = (
+        "Title,Author,My Rating,Exclusive Shelf,Date Read\n"
+        "The Left Hand of Darkness,Ursula K. Le Guin,0,to-read,\n"
+    )
+    import_csv(csv_removed.encode("utf-8"))
+
+    assert row("SELECT status FROM candidates WHERE id=?", (dune_cid,))["status"] == "new"
+    assert row("SELECT status FROM candidates WHERE id=?", (hyperion_cid,))["status"] == "new"
+
+
+def test_goodreads_rss_shelf_sync_hides_active_candidates_and_restores_on_removal(
+    database,
+) -> None:
+    from afterword_engine.ingestion import _apply_goodreads_shelves
+
+    with transaction() as con:
+        src_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled) VALUES('RSS Shelf Source','https://example.com/rss-shelf','rss',1) RETURNING id"
+            ).fetchone()[0]
+        )
+        rec_cid = _insert_accepted_candidate(
+            con,
+            title="Solaris",
+            author="Stanislaw Lem",
+            score=90.0,
+            status="recommended",
+            source_id=src_id,
+        )
+        new_cid = _insert_accepted_candidate(
+            con,
+            title="Rendezvous with Rama",
+            author="Arthur C. Clarke",
+            score=86.0,
+            status="new",
+            source_id=src_id,
+        )
+        for cid in (rec_cid, new_cid):
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (cid, src_id, f"https://example.com/rss-shelf/{cid}"),
+            )
+
+    _apply_goodreads_shelves(
+        {
+            "currently-reading": [
+                ("currently-reading", "Solaris", "Stanislaw Lem", "", None)
+            ],
+            "did-not-finish": [
+                ("did-not-finish", "Rendezvous with Rama", "Arthur C. Clarke", "", None)
+            ],
+        },
+        shelves=("currently-reading", "did-not-finish"),
+    )
+
+    assert row("SELECT status FROM candidates WHERE id=?", (rec_cid,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (new_cid,))["status"] == "hidden"
+    for cid in (rec_cid, new_cid):
+        flags = json.loads(
+            row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (cid,))[
+                "flags_json"
+            ]
+        )
+        assert "read_overlap" not in flags
+        assert "shortlisted_overlap" not in flags
+
+    _apply_goodreads_shelves(
+        {"currently-reading": [], "did-not-finish": []},
+        shelves=("currently-reading", "did-not-finish"),
+    )
+    assert row("SELECT status FROM candidates WHERE id=?", (rec_cid,))["status"] == "new"
+    assert row("SELECT status FROM candidates WHERE id=?", (new_cid,))["status"] == "new"
+
+
+def test_reconcile_hidden_candidates_hides_active_shelf_matches_without_existing_hidden(
+    database,
+) -> None:
+    from afterword_engine.quality import reconcile_hidden_candidates
+
+    with transaction() as con:
+        src_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled) VALUES('Reconcile Shelf Source','https://example.com/reconcile-shelf','rss',1) RETURNING id"
+            ).fetchone()[0]
+        )
+        rec_cid = _insert_accepted_candidate(
+            con,
+            title="A Fire Upon the Deep",
+            author="Vernor Vinge",
+            score=91.0,
+            status="recommended",
+            source_id=src_id,
+        )
+        new_cid = _insert_accepted_candidate(
+            con,
+            title="A Deepness in the Sky",
+            author="Vernor Vinge",
+            score=89.0,
+            status="new",
+            source_id=src_id,
+        )
+        keep_cid = _insert_accepted_candidate(
+            con,
+            title="Rainbows End",
+            author="Vernor Vinge",
+            score=84.0,
+            status="recommended",
+            source_id=src_id,
+        )
+        for cid in (rec_cid, new_cid, keep_cid):
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (cid, src_id, f"https://example.com/reconcile-shelf/{cid}"),
+            )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) "
+            "VALUES('currently-reading','goodreads_csv','A Fire Upon the Deep','Vernor Vinge')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) "
+            "VALUES('did-not-finish','storygraph_csv','A Deepness in the Sky','Vernor Vinge')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) "
+            "VALUES('to-read','goodreads_csv','Rainbows End','Vernor Vinge')"
+        )
+
+        changed_first = reconcile_hidden_candidates(con)
+        changed_second = reconcile_hidden_candidates(con)
+
+    assert changed_first == 2
+    assert changed_second == 0
+    assert row("SELECT status FROM candidates WHERE id=?", (rec_cid,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (new_cid,))["status"] == "hidden"
+    assert row("SELECT status FROM candidates WHERE id=?", (keep_cid,))["status"] == "recommended"
+    for cid in (rec_cid, new_cid):
+        flags = json.loads(
+            row("SELECT flags_json FROM candidate_quality WHERE candidate_id=?", (cid,))[
+                "flags_json"
+            ]
+        )
+        assert "read_overlap" not in flags
+        assert "shortlisted_overlap" not in flags
+
+
+def test_serving_filters_preexisting_shelf_rows_and_queries_once_with_recommended_limit(
+    database,
+    monkeypatch,
+) -> None:
+    import afterword_engine.main as main_module
+    from afterword_engine.main import recommendation_list, tracked_recommendations
+
+    with transaction() as con:
+        src_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled) VALUES('Preexisting Shelf Source','https://example.com/preexisting-shelf','rss',1) RETURNING id"
+            ).fetchone()[0]
+        )
+        cr_rec_cid = _insert_accepted_candidate(
+            con,
+            title="The Dispossessed",
+            author="Ursula K. Le Guin",
+            score=94.0,
+            status="recommended",
+            source_id=src_id,
+        )
+        dnf_new_cid = _insert_accepted_candidate(
+            con,
+            title="The Lathe of Heaven",
+            author="Ursula K. Le Guin",
+            score=90.0,
+            status="new",
+            source_id=src_id,
+        )
+        visible_rec_cid = _insert_accepted_candidate(
+            con,
+            title="A Wizard of Earthsea",
+            author="Ursula K. Le Guin",
+            score=87.0,
+            status="recommended",
+            source_id=src_id,
+        )
+        saved_cid = _insert_accepted_candidate(
+            con,
+            title="The Tombs of Atuan",
+            author="Ursula K. Le Guin",
+            score=83.0,
+            status="saved",
+            source_id=src_id,
+        )
+        imported_cid = _insert_accepted_candidate(
+            con,
+            title="The Farthest Shore",
+            author="Ursula K. Le Guin",
+            score=82.0,
+            status="imported",
+            source_id=src_id,
+        )
+        rejected_cid = _insert_accepted_candidate(
+            con,
+            title="Tehanu",
+            author="Ursula K. Le Guin",
+            score=80.0,
+            status="rejected",
+            source_id=src_id,
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+            (rejected_cid, "reject", "recommended"),
+        )
+        for cid in (
+            cr_rec_cid,
+            dnf_new_cid,
+            visible_rec_cid,
+            saved_cid,
+            imported_cid,
+            rejected_cid,
+        ):
+            con.execute(
+                "INSERT OR IGNORE INTO candidate_sources(candidate_id,source_id,source_url) VALUES(?,?,?)",
+                (cid, src_id, f"https://example.com/preexisting-shelf/{cid}"),
+            )
+        # Pre-existing shelf rows inserted directly without running reconciliation or score_all.
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) "
+            "VALUES('currently-reading','goodreads_csv','The Dispossessed','Ursula K. Le Guin')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) "
+            "VALUES('did-not-finish','storygraph_csv','The Lathe of Heaven','Ursula K. Le Guin')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) "
+            "VALUES('currently-reading','goodreads_csv','The Tombs of Atuan','Ursula K. Le Guin')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) "
+            "VALUES('did-not-finish','goodreads_csv','The Farthest Shore','Ursula K. Le Guin')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf,source,title,author) "
+            "VALUES('currently-reading','goodreads_csv','Tehanu','Ursula K. Le Guin')"
+        )
+
+    calls = 0
+    original_loader = main_module.suppressed_shelf_identity_index
+
+    def counting_loader(connection=None):
+        nonlocal calls
+        calls += 1
+        return original_loader(connection)
+
+    monkeypatch.setattr(main_module, "suppressed_shelf_identity_index", counting_loader)
+
+    split_items = recommendation_list(recommended_limit=10, include_imported=True)
+    assert calls == 1
+    split_ids = {item["id"] for item in split_items}
+    assert cr_rec_cid not in split_ids
+    assert dnf_new_cid not in split_ids
+    assert visible_rec_cid in split_ids
+    assert saved_cid in split_ids
+    assert imported_cid in split_ids
+
+    tracked_items, _ = tracked_recommendations(status="recommended", track=False)
+    tracked_ids = {item["id"] for item in tracked_items}
+    assert cr_rec_cid not in tracked_ids
+    assert dnf_new_cid not in tracked_ids
+    assert visible_rec_cid in tracked_ids
+
+    calls = 0
+    shortlist_items = recommendation_list(status="saved", include_imported=True)
+    assert calls == 0
+    assert {item["id"] for item in shortlist_items} == {saved_cid, imported_cid}
+
+    calls = 0
+    decision_items = recommendation_list(status="decisions")
+    assert calls == 0
+    assert {item["id"] for item in decision_items} == {rejected_cid}
+
+
+def test_suppressed_shelf_identity_index_handles_missing_table() -> None:
+    import sqlite3
+
+    from afterword_engine.quality import suppressed_shelf_identity_index
+
+    con = sqlite3.connect(":memory:")
+    try:
+        index = suppressed_shelf_identity_index(con)
+        assert not index.matches({"title": "Dune", "author": "Frank Herbert"})
+    finally:
+        con.close()
+

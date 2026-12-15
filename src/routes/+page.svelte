@@ -629,7 +629,9 @@
   );
   let savedTag = $state(
     untrack(() =>
-      initialUrlState.view === "saved" ? (initialUrlState.savedTag ?? "") : "",
+      initialUrlState.view === "saved"
+        ? (initialUrlState.tag ?? initialUrlState.savedTag ?? "")
+        : "",
     ),
   );
   let savedLength = $state<BookLengthBucket>(
@@ -746,20 +748,48 @@
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? normalizeBookLength(initialUrlState.length)
       : "";
+  const initialDiscoverSearch =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? (initialUrlState.searchQuery ?? "")
+      : "";
+  const initialDiscoverGenre =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? (initialUrlState.genre ?? "")
+      : "";
   const initialDiscoverSeriesMode: SeriesMode =
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? readSeriesMode(initialUrlState.seriesMode)
       : "all";
   const initialDiscoverSeriesKey =
     initialDiscoverSeriesMode !== "all" ? initialDiscoverSeriesMode : "";
+  const initialDiscoverAuthorFamiliarity: AuthorFamiliarity =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? readAuthorFamiliarity(initialUrlState.authorFamiliarity)
+      : "all";
+  const initialDiscoverAuthorFamiliarityKey =
+    initialDiscoverAuthorFamiliarity !== "all"
+      ? initialDiscoverAuthorFamiliarity
+      : "";
+  const initialDiscoverReleaseStatus: ReleaseStatus =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? readReleaseStatus(initialUrlState.releaseStatus)
+      : "all";
+  const initialDiscoverReleaseStatusKey =
+    initialDiscoverReleaseStatus !== "all" ? initialDiscoverReleaseStatus : "";
   const initialHasDiscoverUrlFilter =
+    initialDiscoverSearch !== "" ||
+    initialDiscoverGenre !== "" ||
     initialDiscoverSourceId !== null ||
     initialSimilarFilterKey !== "" ||
     initialDiscoverExcludeKey !== "" ||
     initialDiscoverYearKey !== ":" ||
     initialDiscoverLength !== "" ||
-    initialDiscoverSeriesKey !== "";
+    initialDiscoverSeriesKey !== "" ||
+    initialDiscoverAuthorFamiliarityKey !== "" ||
+    initialDiscoverReleaseStatusKey !== "";
   type DiscoverSliceFilterFields = {
+    q?: string | null;
+    genre?: string | null;
     source_id?: number | null;
     similar_to_read?: number | null;
     similar_to_candidate?: number | null;
@@ -768,10 +798,18 @@
     published_before?: number | null;
     length?: BookLengthBucket | null;
     series_mode?: SeriesMode | null;
+    author_familiarity?: AuthorFamiliarity | null;
+    release_status?: ReleaseStatus | null;
   };
   function buildDiscoverSliceFilterKey(slice: DiscoverSliceFilterFields): string {
     const seriesMode = readSeriesMode(slice.series_mode ?? undefined);
+    const authorFamiliarity = readAuthorFamiliarity(
+      slice.author_familiarity ?? undefined,
+    );
+    const releaseStatus = readReleaseStatus(slice.release_status ?? undefined);
     return buildDiscoverFilterKey({
+      search: slice.q ?? "",
+      genre: slice.genre ?? "",
       sourceId: slice.source_id ?? null,
       similarToRead: slice.similar_to_read ?? null,
       similarToCandidate: slice.similar_to_candidate ?? null,
@@ -779,10 +817,15 @@
       yearKey: `${slice.published_after ?? ""}:${slice.published_before ?? ""}`,
       lengthKey: normalizeBookLength(slice.length ?? ""),
       seriesKey: seriesMode !== "all" ? seriesMode : "",
+      authorFamiliarityKey:
+        authorFamiliarity !== "all" ? authorFamiliarity : "",
+      releaseStatusKey: releaseStatus !== "all" ? releaseStatus : "",
     });
   }
   const initialDiscoverFilterKey = initialHasDiscoverUrlFilter
     ? buildDiscoverFilterKey({
+        search: initialDiscoverSearch,
+        genre: initialDiscoverGenre,
         sourceId: initialDiscoverSourceId,
         similarToRead: initialSimilarToRead,
         similarToCandidate: initialSimilarToCandidate,
@@ -790,12 +833,16 @@
         yearKey: initialDiscoverYearKey,
         lengthKey: initialDiscoverLength,
         seriesKey: initialDiscoverSeriesKey,
+        authorFamiliarityKey: initialDiscoverAuthorFamiliarityKey,
+        releaseStatusKey: initialDiscoverReleaseStatusKey,
       })
     : "";
   const initialHydratedDiscoverSimilarSlice = untrack(() => {
     const slice = data.discover_similar_slice;
     if (!slice || initialSimilarFilterKey === "") return null;
     const expectedKey = buildDiscoverFilterKey({
+      search: initialDiscoverSearch,
+      genre: initialDiscoverGenre,
       sourceId:
         data.discover_source_notice !== null ? null : initialDiscoverSourceId,
       similarToRead: initialSimilarToRead,
@@ -804,6 +851,8 @@
       yearKey: initialDiscoverYearKey,
       lengthKey: initialDiscoverLength,
       seriesKey: initialDiscoverSeriesKey,
+      authorFamiliarityKey: initialDiscoverAuthorFamiliarityKey,
+      releaseStatusKey: initialDiscoverReleaseStatusKey,
     });
     return buildDiscoverSliceFilterKey(slice) === expectedKey ? slice : null;
   });
@@ -1915,7 +1964,110 @@
       document.getElementById(`book-tag-input-${book.id}`)?.focus();
     }
   }
-  function closeBookTagsEditor(bookId: number) {
+  function isFocusInsideBookTagsForm(bookId: number): boolean {
+    if (typeof document === "undefined") return false;
+    const active = document.activeElement;
+    if (!(active instanceof Element)) return false;
+    return Boolean(active.closest(`[data-book-tags-form="${bookId}"]`));
+  }
+  function isFocusOnBookTagRemoveButton(bookId: number, tag: string): boolean {
+    if (typeof document === "undefined") return false;
+    const active = document.activeElement;
+    if (!(active instanceof Element)) return false;
+    return active.getAttribute("data-remove-book-tag") === `${bookId}:${tag}`;
+  }
+  async function restoreBookTagsFocus(
+    bookId: number,
+    options: {
+      preferredRemoveTag?: string | null;
+      preferAddButton?: boolean;
+      expectedEpoch?: number;
+      expectedProfileId?: string | undefined;
+    } = {},
+  ) {
+    if (typeof document === "undefined") return;
+    const capturedEpoch = options.expectedEpoch ?? bookTagsEpoch;
+    const capturedProfileId =
+      "expectedProfileId" in options
+        ? options.expectedProfileId
+        : data.user?.profile_id;
+    await tick();
+    if (
+      capturedEpoch !== bookTagsEpoch ||
+      capturedProfileId !== data.user?.profile_id
+    ) {
+      return;
+    }
+    if (
+      document.activeElement &&
+      !isDocumentFocusLost(document, document.activeElement)
+    ) {
+      return;
+    }
+    const preferredRemoveTag = options.preferredRemoveTag ?? null;
+    const findRemoveButtonByTag = () => {
+      if (!preferredRemoveTag) return null;
+      const expectedAttr = `${bookId}:${preferredRemoveTag}`;
+      return (
+        Array.from(
+          document.querySelectorAll<HTMLElement>(
+            `[data-book-tags-section="${bookId}"] button[data-remove-book-tag]`,
+          ),
+        ).find((el) => el.getAttribute("data-remove-book-tag") === expectedAttr) ??
+        null
+      );
+    };
+    const findAnyRemoveButton = () => {
+      const buttons = Array.from(
+        document.querySelectorAll<HTMLElement>(
+          `[data-book-tags-section="${bookId}"] button[data-remove-book-tag]`,
+        ),
+      );
+      if (buttons.length === 0) return null;
+      return options.preferAddButton ? buttons[buttons.length - 1] : buttons;
+    };
+    const cardFocusableFallback = () => {
+      const card = document.querySelector<HTMLElement>(
+        `article[data-book-card="${bookId}"]`,
+      );
+      if (!card) return null;
+      return Array.from(
+        card.querySelectorAll<HTMLElement>(
+          'a[href], area[href], button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), iframe, object, embed, summary, [contenteditable="true"], [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+    };
+    const targets: FocusTarget[] = options.preferAddButton
+      ? [
+          `[data-add-book-tag="${bookId}"]`,
+          findAnyRemoveButton,
+          cardFocusableFallback,
+          "[data-view-heading]",
+        ]
+      : [
+          findRemoveButtonByTag,
+          findAnyRemoveButton,
+          `[data-add-book-tag="${bookId}"]`,
+          cardFocusableFallback,
+          "[data-view-heading]",
+        ];
+    resolveFocusTarget(targets)?.focus({ preventScroll: true });
+  }
+  async function closeBookTagsEditor(
+    bookId: number,
+    options: {
+      restoreFocus?: boolean;
+      expectedEpoch?: number;
+      expectedProfileId?: string | undefined;
+    } = {},
+  ) {
+    const capturedEpoch = options.expectedEpoch ?? bookTagsEpoch;
+    const capturedProfileId =
+      "expectedProfileId" in options
+        ? options.expectedProfileId
+        : data.user?.profile_id;
+    const shouldRestoreFocus =
+      options.restoreFocus ?? isFocusInsideBookTagsForm(bookId);
     if (openBookTagsIds.has(bookId)) {
       const nextOpen = new Set(openBookTagsIds);
       nextOpen.delete(bookId);
@@ -1927,15 +2079,29 @@
       bookTagInputs = nextInputs;
     }
     clearBookTagError(bookId);
+    if (!shouldRestoreFocus) return;
+    await restoreBookTagsFocus(bookId, {
+      preferAddButton: true,
+      expectedEpoch: capturedEpoch,
+      expectedProfileId: capturedProfileId,
+    });
   }
   async function persistBookTags(
     book: PageBook,
     nextTags: string[],
-    options: { successMessage: string; closeOnSuccess?: boolean },
+    options: {
+      successMessage: string;
+      closeOnSuccess?: boolean;
+      restoreFocus?: boolean;
+      preferredRemoveTag?: string | null;
+      fallbackRemoveTagOnError?: string | null;
+    },
   ) {
     if (pendingBookTagsIds.has(book.id)) return;
     const capturedEpoch = bookTagsEpoch;
     const capturedProfileId = data.user?.profile_id;
+    const shouldRestoreFocus =
+      options.restoreFocus ?? isFocusInsideBookTagsForm(book.id);
     const isStale = () =>
       capturedEpoch !== bookTagsEpoch ||
       capturedProfileId !== data.user?.profile_id;
@@ -1943,6 +2109,8 @@
     nextPending.add(book.id);
     pendingBookTagsIds = nextPending;
     clearBookTagError(book.id);
+    let postFocusAction: "close-editor" | "remove-tag" | "error-input" | "error-remove" | null =
+      null;
     try {
       const response = await fetch(`/api/recommendations/${book.id}/tags`, {
         method: "PUT",
@@ -1969,9 +2137,27 @@
       bookTagsOverrides = { ...bookTagsOverrides, [book.id]: persisted };
       announceActionSuccess(options.successMessage);
       if (options.closeOnSuccess) {
-        closeBookTagsEditor(book.id);
-      } else if (book.id in bookTagInputs) {
-        bookTagInputs = { ...bookTagInputs, [book.id]: "" };
+        if (openBookTagsIds.has(book.id)) {
+          const nextOpen = new Set(openBookTagsIds);
+          nextOpen.delete(book.id);
+          openBookTagsIds = nextOpen;
+        }
+        if (book.id in bookTagInputs) {
+          const nextInputs = { ...bookTagInputs };
+          delete nextInputs[book.id];
+          bookTagInputs = nextInputs;
+        }
+        clearBookTagError(book.id);
+        if (shouldRestoreFocus) {
+          postFocusAction = "close-editor";
+        }
+      } else {
+        if (book.id in bookTagInputs) {
+          bookTagInputs = { ...bookTagInputs, [book.id]: "" };
+        }
+        if (shouldRestoreFocus) {
+          postFocusAction = "remove-tag";
+        }
       }
     } catch (error) {
       if (isStale()) return;
@@ -1981,6 +2167,11 @@
       );
       bookTagErrors = { ...bookTagErrors, [book.id]: errorMessage };
       announceActionError(errorMessage);
+      if (shouldRestoreFocus) {
+        postFocusAction = openBookTagsIds.has(book.id)
+          ? "error-input"
+          : "error-remove";
+      }
     } finally {
       if (!isStale()) {
         const remaining = new Set(pendingBookTagsIds);
@@ -1988,25 +2179,80 @@
         pendingBookTagsIds = remaining;
       }
     }
+    if (isStale() || !postFocusAction || typeof document === "undefined") return;
+    if (postFocusAction === "close-editor") {
+      await restoreBookTagsFocus(book.id, {
+        preferAddButton: true,
+        expectedEpoch: capturedEpoch,
+        expectedProfileId: capturedProfileId,
+      });
+    } else if (postFocusAction === "remove-tag") {
+      await restoreBookTagsFocus(book.id, {
+        preferredRemoveTag: options.preferredRemoveTag ?? null,
+        expectedEpoch: capturedEpoch,
+        expectedProfileId: capturedProfileId,
+      });
+    } else if (postFocusAction === "error-input") {
+      await tick();
+      if (isStale()) return;
+      if (
+        isFocusInsideBookTagsForm(book.id) ||
+        isDocumentFocusLost(document, document.activeElement)
+      ) {
+        document.getElementById(`book-tag-input-${book.id}`)?.focus();
+      }
+    } else if (postFocusAction === "error-remove") {
+      await restoreBookTagsFocus(book.id, {
+        preferredRemoveTag: options.fallbackRemoveTagOnError ?? null,
+        expectedEpoch: capturedEpoch,
+        expectedProfileId: capturedProfileId,
+      });
+    }
   }
   async function submitBookTagAdd(book: PageBook) {
+    const capturedEpoch = bookTagsEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const shouldRestoreFocus = isFocusInsideBookTagsForm(book.id);
     const raw = bookTagInputs[book.id] ?? "";
     const result = addPersonalTag(book.tags ?? [], raw);
     if (!result.ok) {
       bookTagErrors = { ...bookTagErrors, [book.id]: result.message };
       announceActionError(result.message);
+      if (shouldRestoreFocus && typeof document !== "undefined") {
+        await tick();
+        if (
+          capturedEpoch !== bookTagsEpoch ||
+          capturedProfileId !== data.user?.profile_id
+        ) {
+          return;
+        }
+        document.getElementById(`book-tag-input-${book.id}`)?.focus();
+      }
       return;
     }
     await persistBookTags(book, result.tags, {
       successMessage: `Added tag "${result.added}" to ${book.title}.`,
       closeOnSuccess: true,
+      restoreFocus: shouldRestoreFocus,
     });
   }
   async function handleRemoveBookTag(book: PageBook, tagToRemove: string) {
-    const nextTags = removePersonalTag(book.tags ?? [], tagToRemove);
+    const currentTags = book.tags ?? [];
+    const removedIndex = currentTags.findIndex(
+      (tag) => tag.toLowerCase() === tagToRemove.toLowerCase(),
+    );
+    const nextTags = removePersonalTag(currentTags, tagToRemove);
+    const preferredNextTag =
+      removedIndex >= 0
+        ? (nextTags[removedIndex] ?? nextTags[removedIndex - 1] ?? null)
+        : (nextTags[0] ?? null);
+    const shouldRestoreFocus = isFocusOnBookTagRemoveButton(book.id, tagToRemove);
     await persistBookTags(book, nextTags, {
       successMessage: `Removed tag "${tagToRemove}" from ${book.title}.`,
       closeOnSuccess: false,
+      restoreFocus: shouldRestoreFocus,
+      preferredRemoveTag: preferredNextTag,
+      fallbackRemoveTagOnError: tagToRemove,
     });
   }
   function isFocusInsideBookNoteForm(bookId: number): boolean {
@@ -8953,7 +9199,15 @@
   });
 
   $effect(() => {
-    if (!digestRequested && !hydratedSlices.discover) return;
+    if (!digestRequested) {
+      if (!hydratedSlices.discover) return;
+      if (
+        workspaceRecommendationGenres.length === 0 &&
+        unfilteredDiscoverBooks.length === 0
+      ) {
+        return;
+      }
+    }
     const selected = discoverGenre.trim().toLowerCase();
     if (selected && !discoverGenres.some((genre) => genre.toLowerCase() === selected)) {
       discoverGenre = "";
@@ -9038,6 +9292,7 @@
     const selected = savedTag.trim().toLowerCase();
     if (selected && !savedTags.some((tag) => tag.toLowerCase() === selected)) {
       savedTag = "";
+      syncViewFilterUrl("saved", { tag: "" });
     }
   });
 
@@ -10693,7 +10948,7 @@
                             data-remove-book-tag={`${book.id}:${tag}`}
                             aria-label={`Remove ${tag} tag from ${book.title}`}
                             disabled={tagsPending}
-                            class="focus-ring -mr-0.5 inline-flex size-5 items-center justify-center rounded text-surface-600-400 transition-colors hover:text-surface-950-50 disabled:opacity-50"
+                            class="focus-ring -mr-0.5 inline-flex size-6 items-center justify-center rounded text-surface-600-400 transition-colors hover:text-surface-950-50 disabled:opacity-50"
                             onclick={() => void handleRemoveBookTag(book, tag)}
                           >
                             <X size={12} aria-hidden="true" />
@@ -10746,7 +11001,7 @@
                               onkeydown={(event) => {
                                 if (event.key === "Escape" && !tagsPending) {
                                   event.preventDefault();
-                                  closeBookTagsEditor(book.id);
+                                  void closeBookTagsEditor(book.id);
                                 }
                               }}
                               oninput={(event) => {
@@ -10767,7 +11022,7 @@
                             class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
                             data-cancel-book-tag={book.id}
                             disabled={tagsPending}
-                            onclick={() => closeBookTagsEditor(book.id)}
+                            onclick={() => void closeBookTagsEditor(book.id)}
                           >Cancel</button>
                           <button
                             type="submit"
