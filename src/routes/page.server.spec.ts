@@ -6348,6 +6348,92 @@ describe("page actions", () => {
     });
   });
 
+  it("clears submitted remote url to empty string when configureEmbeddings posts local or fastembed", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            saved: true,
+            embedding: { ok: true, checked: true, model: "hashing-768" },
+            settings: {
+              embedding_backend: "local",
+              embedding_model: "hashing-768",
+              embedding_url: "",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            saved: true,
+            embedding: { ok: true, checked: true, model: "BAAI/bge-small-en-v1.5" },
+            settings: {
+              embedding_backend: "fastembed",
+              embedding_model: "BAAI/bge-small-en-v1.5",
+              embedding_url: "",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const localBody = new FormData();
+    localBody.set("backend", "local");
+    localBody.set("model", "hashing-768");
+    localBody.set("url", "  http://127.0.0.1:11434  ");
+    localBody.set("apiKey", "");
+    const localResult = await actions.configureEmbeddings!({
+      request: new Request("http://afterword.test", { method: "POST", body: localBody }),
+    } as never);
+
+    expect(localResult).toEqual({
+      message: "Embedding provider saved and checked.",
+      delta: {
+        profile: {
+          embedding_backend: "local",
+          embedding_model: "hashing-768",
+          embedding_url: "",
+        },
+      },
+    });
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      embedding_backend: "local",
+      embedding_model: "hashing-768",
+      embedding_url: "",
+      embedding_api_key: "",
+    });
+
+    const fastembedBody = new FormData();
+    fastembedBody.set("backend", "fastembed");
+    fastembedBody.set("model", "BAAI/bge-small-en-v1.5");
+    fastembedBody.set("url", "http://broken-host.invalid:11434");
+    fastembedBody.set("apiKey", "");
+    const fastembedResult = await actions.configureEmbeddings!({
+      request: new Request("http://afterword.test", { method: "POST", body: fastembedBody }),
+    } as never);
+
+    expect(fastembedResult).toEqual({
+      message: "Embedding provider saved and checked.",
+      delta: {
+        profile: {
+          embedding_backend: "fastembed",
+          embedding_model: "BAAI/bge-small-en-v1.5",
+          embedding_url: "",
+        },
+      },
+    });
+    expect(JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body))).toEqual({
+      embedding_backend: "fastembed",
+      embedding_model: "BAAI/bge-small-en-v1.5",
+      embedding_url: "",
+      embedding_api_key: "",
+    });
+  });
+
   it("reports a queued embedding rebuild when configureEmbeddings changes the active target", async () => {
     const fetchMock = vi.fn().mockResolvedValueOnce(
       new Response(
@@ -6478,7 +6564,7 @@ describe("page actions", () => {
           profile: {
             embedding_backend: "fastembed",
             embedding_model: "BAAI/bge-small-en-v1.5",
-            embedding_url: "http://ollama:11434",
+            embedding_url: "",
           },
         },
       });

@@ -4399,11 +4399,13 @@ export const actions: Actions = {
     const model = z.string().trim().min(2).safeParse(rawModel);
     if (!backend.success || !model.success)
       return fail(400, { message: "Choose an embedding backend and model." });
-    const rawUrl = String(data.get("url") || "");
+    const rawUrl = String(data.get("url") || "").trim();
     const submittedUrl =
-      backend.data === "ollama" && !rawUrl.trim()
-        ? "http://ollama:11434"
-        : rawUrl;
+      backend.data === "local" || backend.data === "fastembed"
+        ? ""
+        : backend.data === "ollama" && !rawUrl
+          ? "http://ollama:11434"
+          : rawUrl;
     const clearApiKey = data.get("clearApiKey") === "on";
     const submittedKey = clearApiKey ? "" : String(data.get("apiKey") || "");
     try {

@@ -4655,12 +4655,17 @@ class EngineSettings(BaseModel):
             _, resolved_model = resolve_embedding_target(self.embedding_backend, self.embedding_model)
             if self.embedding_backend == "openai-compatible" and not resolved_model:
                 raise ValueError("OpenAI-compatible providers require an explicit model name")
-            parsed = urlparse(self.embedding_url) if self.embedding_url else None
-            if parsed and parsed.scheme not in {"http","https"}: raise ValueError("embedding URL must use HTTP or HTTPS")
-            if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment): raise ValueError("embedding URL cannot contain credentials, query parameters, or fragments")
-            if self.embedding_backend in {"ollama","openai-compatible"} and not self.embedding_url: raise ValueError("Remote embedding providers require an endpoint URL")
-            if check_embedding_host and self.embedding_url:
-                _validate_embedding_service_url(self.embedding_url)
+            if self.embedding_backend not in IN_PROCESS_EMBEDDING_BACKENDS:
+                parsed = urlparse(self.embedding_url) if self.embedding_url else None
+                if parsed and parsed.scheme not in {"http","https"}: raise ValueError("embedding URL must use HTTP or HTTPS")
+                if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment): raise ValueError("embedding URL cannot contain credentials, query parameters, or fragments")
+                if self.embedding_backend in {"ollama","openai-compatible"} and not self.embedding_url: raise ValueError("Remote embedding providers require an endpoint URL")
+                if (
+                    check_embedding_host
+                    and self.embedding_backend in {"ollama", "openai-compatible"}
+                    and self.embedding_url
+                ):
+                    _validate_embedding_service_url(self.embedding_url)
         if validate_librarr:
             parsed = urlparse(self.librarr_url) if self.librarr_url else None
             if parsed and parsed.scheme not in {"http","https"}: raise ValueError("Librarr URL must use HTTP or HTTPS")
@@ -17858,6 +17863,9 @@ async def update_settings(payload: EngineSettings, request: Request):
             merged["embedding_api_key"] = base_embedding_key
             return base, merged, True
 
+        if merged["embedding_backend"] in IN_PROCESS_EMBEDDING_BACKENDS:
+            merged["embedding_url"] = ""
+
         same_embedding_target = _saved_embedding_target_matches(
             stored,
             target_backend=merged["embedding_backend"],
@@ -17885,8 +17893,7 @@ async def update_settings(payload: EngineSettings, request: Request):
                 validate_embedding=has_embedding_fields or not effective_fields_set,
                 validate_librarr=has_librarr_fields or not effective_fields_set,
                 check_embedding_host=(
-                    "embedding_url" in effective_fields_set
-                    or values["embedding_backend"] in {"ollama", "openai-compatible"}
+                    values["embedding_backend"] in {"ollama", "openai-compatible"}
                 ),
                 check_librarr_host="librarr_url" in effective_fields_set,
             )
