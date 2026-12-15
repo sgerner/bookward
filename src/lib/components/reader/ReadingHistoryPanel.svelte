@@ -143,6 +143,8 @@
   import {
     applyDateOverrides,
     applyReadingHistoryDatePatch,
+    compareRecentReadsOrder,
+    formatDateRollbackError,
     formatHistoryDate,
     formatLocalIsoDate,
     isReadDateSaveDisabled,
@@ -189,8 +191,10 @@
     getSharedDateSession,
     getSharedRatingSession,
     getSharedReviewSession,
+    markCachedReadingHistoryDate,
     markCachedReadingHistoryExclusion,
     markCachedReadingHistoryItem,
+    markCachedReadingHistoryScoreRefreshNeeded,
     markCachedReadingHistoryTags,
     notifyCachedReadingHistoryItems,
     subscribeCachedReadingHistoryItems,
@@ -431,6 +435,19 @@
     clearEditCompletionError(readId);
   }
 
+  function deriveLatestCompletionReadAt(
+    completions: ReadonlyArray<{ id: number; read_at: string | null }>,
+  ): string | null {
+    let best: { id: number; read_at: string | null } | null = null;
+    for (const entry of completions) {
+      if (!entry.read_at?.trim()) continue;
+      if (!best || compareRecentReadsOrder(entry, best) < 0) {
+        best = entry;
+      }
+    }
+    return best?.read_at ?? null;
+  }
+
   function applyCommittedCompletionItem(
     requestCacheKey: object,
     item: ReadingHistoryItem,
@@ -438,29 +455,60 @@
     jobId: string | null | undefined,
     actionKey: string,
     trackedSeq?: number,
+    options?: {
+      mounted?: boolean;
+      ratingEdited?: boolean;
+      previousOptimisticReadAt?: string | null;
+    },
   ) {
+    const mounted = options?.mounted ?? true;
+    const ratingEdited = options?.ratingEdited ?? true;
+    const shouldPatchRating =
+      ratingEdited ||
+      (committedItem.rating !== undefined && committedItem.rating !== item.rating);
     const patch: Partial<ReadingHistoryItem> = {
       read_at: committedItem.read_at,
-      rating: committedItem.rating,
-      review: committedItem.review ?? "",
+      ...(shouldPatchRating ? { rating: committedItem.rating } : {}),
+      ...(committedItem.review !== undefined
+        ? { review: committedItem.review ?? "" }
+        : {}),
       source: committedItem.source || item.source,
-      completions: committedItem.completions ?? item.completions,
+      ...(committedItem.completions !== undefined
+        ? { completions: committedItem.completions }
+        : {}),
     };
     markCachedReadingHistoryItem(requestCacheKey, item.id, patch);
-    readingHistory = readingHistory.map((entry) =>
-      entry.id === item.id ? { ...entry, ...patch } : entry,
-    );
-    if (committedItem.rating !== item.rating) {
+    if (mounted) {
+      readingHistory = readingHistory.map((entry) =>
+        entry.id === item.id ? { ...entry, ...patch } : entry,
+      );
+    }
+    if (shouldPatchRating && committedItem.rating !== item.rating) {
       onHistoryItemRated?.(item.id, committedItem.rating);
     }
-    if (committedItem.read_at !== item.read_at || committedItem.source !== item.source) {
+    if (
+      committedItem.read_at !== item.read_at ||
+      committedItem.source !== item.source ||
+      (options?.previousOptimisticReadAt !== undefined &&
+        committedItem.read_at !== options.previousOptimisticReadAt)
+    ) {
       onHistoryItemDateChanged?.(item.id, {
         read_at: committedItem.read_at,
-        source: committedItem.source,
+        ...(committedItem.source ? { source: committedItem.source } : {}),
       });
     }
+    const needsScoreRefresh =
+      Boolean(jobId) ||
+      committedItem.read_at !== item.read_at ||
+      (shouldPatchRating && committedItem.rating !== item.rating);
+    if (needsScoreRefresh) {
+      if (mounted) {
+        invalidateReadingHistoryScores();
+      } else {
+        markCachedReadingHistoryScoreRefreshNeeded(requestCacheKey);
+      }
+    }
     if (jobId) {
-      invalidateReadingHistoryScores();
       onScoreJobQueued?.(actionKey, { job_id: jobId }, trackedSeq);
     }
   }
@@ -479,11 +527,22 @@
       rawDate === ""
         ? ({ ok: true, value: null } as const)
         : parseOptionalReadAtInput(rawDate, timeZone);
+    const doc = typeof document !== "undefined" ? document : null;
     if (!parsedDate.ok) {
       newReadthroughErrors = {
         ...newReadthroughErrors,
         [item.id]: parsedDate.message,
       };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      const fieldContainer = doc?.querySelector(
+        `[data-new-readthrough-form="${item.id}"]`,
+      ) as HTMLFormElement | null;
+      if (!focusFirstInvalidControl(fieldContainer)) {
+        doc
+          ?.getElementById(`new-readthrough-date-${item.id}`)
+          ?.focus({ preventScroll: true });
+      }
       return;
     }
     const normalizedNote = normalizeReadReview(draft.review);
@@ -492,6 +551,11 @@
         ...newReadthroughErrors,
         [item.id]: REVIEW_LENGTH_VALIDATION_MESSAGE,
       };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      doc
+        ?.getElementById(`new-readthrough-note-${item.id}`)
+        ?.focus({ preventScroll: true });
       return;
     }
 
@@ -535,18 +599,20 @@
           payloadErrorMessage(payload, "Readthrough could not be saved."),
         );
       }
-      if (!isStale()) {
-        applyCommittedCompletionItem(
-          requestCacheKey,
-          item,
-          payload.item,
-          payload.job_id,
-          actionKey,
-          trackedMutation?.seq,
-        );
+      const mounted = !isStale();
+      applyCommittedCompletionItem(
+        requestCacheKey,
+        item,
+        payload.item,
+        payload.job_id,
+        actionKey,
+        trackedMutation?.seq,
+        { mounted, ratingEdited: draft.rating !== null },
+      );
+      if (mounted) {
         closeNewReadthroughForm(item.id);
-        announceActionSuccess(`Added readthrough for ${item.title}.`);
       }
+      announceActionSuccess(`Added readthrough for ${item.title}.`);
     } catch (error) {
       const message = clientFetchErrorMessage(
         error,
@@ -557,8 +623,8 @@
           ...newReadthroughErrors,
           [item.id]: message,
         };
-        announceActionError(message);
       }
+      announceActionError(formatDateRollbackError(item.title, error));
     } finally {
       trackedMutation?.finish();
       if (!isStale()) {
@@ -581,11 +647,22 @@
       rawDate === ""
         ? ({ ok: true, value: null } as const)
         : parseOptionalReadAtInput(rawDate, timeZone);
+    const doc = typeof document !== "undefined" ? document : null;
     if (!parsedDate.ok) {
       editCompletionErrors = {
         ...editCompletionErrors,
         [item.id]: parsedDate.message,
       };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      const fieldContainer = doc?.querySelector(
+        `[data-edit-completion-form="${item.id}:${draft.id}"]`,
+      ) as HTMLFormElement | null;
+      if (!focusFirstInvalidControl(fieldContainer)) {
+        doc
+          ?.getElementById(`edit-completion-date-${item.id}-${draft.id}`)
+          ?.focus({ preventScroll: true });
+      }
       return;
     }
     const normalizedNote = normalizeReadReview(draft.review);
@@ -594,6 +671,11 @@
         ...editCompletionErrors,
         [item.id]: REVIEW_LENGTH_VALIDATION_MESSAGE,
       };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      doc
+        ?.getElementById(`edit-completion-note-${item.id}-${draft.id}`)
+        ?.focus({ preventScroll: true });
       return;
     }
 
@@ -604,6 +686,25 @@
       requestCacheKey !== activeCacheKey;
     const actionKey = `reading-history-completion-edit-${item.id}-${draft.id}`;
     const trackedMutation = beginScoreMutation?.(actionKey);
+    const editFormEl = doc?.querySelector(
+      `[data-edit-completion-form="${item.id}:${draft.id}"]`,
+    );
+    const hadFocusInsideForm = Boolean(
+      doc?.activeElement && editFormEl?.contains(doc.activeElement),
+    );
+
+    const existingCompletions = getItemCompletions(item);
+    const originalCompletion = existingCompletions.find((c) => c.id === draft.id);
+    const ratingEdited =
+      draft.rating !== (originalCompletion?.rating ?? item.rating);
+    const previousReadAt = item.read_at;
+    const previousSource = item.source;
+    const nextReadAtValue = parsedDate.value ?? null;
+    const optimisticCompletions = existingCompletions.map((c) =>
+      c.id === draft.id ? { ...c, read_at: nextReadAtValue } : c,
+    );
+    const optimisticReadAt = deriveLatestCompletionReadAt(optimisticCompletions);
+    const didOptimisticallyChangeDate = optimisticReadAt !== previousReadAt;
 
     clearEditCompletionError(item.id);
     clearCompletionActionError(item.id);
@@ -611,6 +712,14 @@
     nextPending.add(item.id);
     pendingCompletionReadIds = nextPending;
 
+    if (didOptimisticallyChangeDate) {
+      markCachedReadingHistoryDate(requestCacheKey, item.id, {
+        read_at: optimisticReadAt,
+      });
+      onHistoryItemDateChanged?.(item.id, { read_at: optimisticReadAt });
+    }
+
+    let editSucceeded = false;
     try {
       const response = await fetch(
         `/api/reading-history/${item.id}/completions/${draft.id}`,
@@ -621,7 +730,7 @@
             ...profileHeaders,
           },
           body: JSON.stringify({
-            read_at: parsedDate.value ?? null,
+            read_at: nextReadAtValue,
             rating: draft.rating,
             review: normalizedNote,
             ...(timeZone ? { timezone: timeZone } : {}),
@@ -640,19 +749,38 @@
           payloadErrorMessage(payload, "Readthrough could not be updated."),
         );
       }
-      if (!isStale()) {
-        applyCommittedCompletionItem(
-          requestCacheKey,
-          item,
-          payload.item,
-          payload.job_id,
-          actionKey,
-          trackedMutation?.seq,
-        );
+      editSucceeded = true;
+      const mounted = !isStale();
+      applyCommittedCompletionItem(
+        requestCacheKey,
+        item,
+        payload.item,
+        payload.job_id,
+        actionKey,
+        trackedMutation?.seq,
+        {
+          mounted,
+          ratingEdited,
+          previousOptimisticReadAt: didOptimisticallyChangeDate
+            ? optimisticReadAt
+            : undefined,
+        },
+      );
+      announceActionSuccess(`Updated readthrough for ${item.title}.`);
+      if (mounted) {
         closeEditCompletionForm(item.id);
-        announceActionSuccess(`Updated readthrough for ${item.title}.`);
       }
     } catch (error) {
+      if (didOptimisticallyChangeDate) {
+        markCachedReadingHistoryDate(requestCacheKey, item.id, {
+          read_at: previousReadAt,
+          source: previousSource,
+        });
+        onHistoryItemDateChanged?.(item.id, {
+          read_at: previousReadAt,
+          source: previousSource,
+        });
+      }
       const message = clientFetchErrorMessage(
         error,
         "Readthrough could not be updated.",
@@ -662,14 +790,27 @@
           ...editCompletionErrors,
           [item.id]: message,
         };
-        announceActionError(message);
       }
+      announceActionError(formatDateRollbackError(item.title, error));
     } finally {
       trackedMutation?.finish();
       if (!isStale()) {
         const remaining = new Set(pendingCompletionReadIds);
         remaining.delete(item.id);
         pendingCompletionReadIds = remaining;
+        if (editSucceeded && hadFocusInsideForm) {
+          ensureReadHistoryItemVisible(item.id);
+          await tick();
+          if (!isStale()) {
+            const editBtn = doc?.querySelector(
+              `[data-edit-completion="${draft.id}"]`,
+            ) as HTMLElement | null;
+            const toggleBtn = doc?.querySelector(
+              `[data-read-history-toggle="${item.id}"]`,
+            ) as HTMLElement | null;
+            (editBtn ?? toggleBtn)?.focus({ preventScroll: true });
+          }
+        }
       }
     }
   }
@@ -2375,9 +2516,14 @@
                                 label={`Edit completion date for ${item.title}`}
                                 labelClass="sr-only"
                                 class="min-w-[8rem] flex-1"
+                                hint="Enter YYYY, YYYY-MM, or YYYY-MM-DD. Future dates are not allowed."
+                                hintClass="mt-1 text-[11px] leading-4 text-surface-600-400"
                                 error={editCompletionErrors[item.id]}
                                 errorRole="alert"
                                 errorClass="mt-1 text-[11px] font-medium leading-4 text-error-600-400"
+                                describedBy={item.source === "goodreads_rss"
+                                  ? `read-date-rss-warning-${item.id}`
+                                  : undefined}
                               >
                                 {#snippet children(field)}
                                   <input
@@ -2399,6 +2545,26 @@
                                         },
                                       };
                                       clearEditCompletionError(item.id);
+                                    }}
+                                    onkeydown={(event) => {
+                                      if (
+                                        event.key === "Escape" &&
+                                        !completionPending
+                                      ) {
+                                        event.preventDefault();
+                                        closeEditCompletionForm(item.id);
+                                        return;
+                                      }
+                                      if (
+                                        event.key !== "Enter" ||
+                                        event.isComposing ||
+                                        event.keyCode === 229
+                                      ) {
+                                        return;
+                                      }
+                                      event.preventDefault();
+                                      if (completionPending) return;
+                                      void submitEditCompletion(item);
                                     }}
                                     class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs tabular-nums preset-tonal-surface"
                                   />
@@ -2553,9 +2719,14 @@
                           label={`Readthrough date for ${item.title}`}
                           labelClass="sr-only"
                           class="min-w-[8rem] flex-1"
+                          hint="Enter YYYY, YYYY-MM, or YYYY-MM-DD. Future dates are not allowed."
+                          hintClass="mt-1 text-[11px] leading-4 text-surface-600-400"
                           error={newReadthroughErrors[item.id]}
                           errorRole="alert"
                           errorClass="mt-1 text-[11px] font-medium leading-4 text-error-600-400"
+                          describedBy={item.source === "goodreads_rss"
+                            ? `read-date-rss-warning-${item.id}`
+                            : undefined}
                         >
                           {#snippet children(field)}
                             <input
@@ -2585,7 +2756,18 @@
                                 ) {
                                   event.preventDefault();
                                   closeNewReadthroughForm(item.id);
+                                  return;
                                 }
+                                if (
+                                  event.key !== "Enter" ||
+                                  event.isComposing ||
+                                  event.keyCode === 229
+                                ) {
+                                  return;
+                                }
+                                event.preventDefault();
+                                if (completionPending) return;
+                                void submitNewReadthrough(item);
                               }}
                               class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs tabular-nums preset-tonal-surface"
                             />
