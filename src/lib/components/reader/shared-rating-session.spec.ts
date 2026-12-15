@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getOrCreateReadingHistoryCacheEntry,
   getSharedDateSession,
+  getSharedExclusionSession,
   getSharedRatingSession,
   getSharedReviewSession,
   removeCachedReadingHistoryItem,
@@ -840,5 +841,200 @@ describe("shared reading-history sessions", () => {
     reviewSession.evictItem(cacheKeyB, 12);
     expect(reviewSession.getState(cacheKeyB).drafts).toEqual({});
     expect(reviewSession.getState(cacheKeyB).errors).toEqual({});
+  });
+
+  it("isolates shared exclusion session per cacheKey, prevents duplicate requests, tracks rescore lifecycle across unmount, and rolls back errors", async () => {
+    const sessionKey = {};
+    const cacheKeyA = {};
+    const cacheKeyB = {};
+
+    const entryA = getOrCreateReadingHistoryCacheEntry(cacheKeyA);
+    entryA.items = [
+      makeHistoryItem({
+        id: 14,
+        title: "Piranesi",
+        exclude_from_recommendations: false,
+      }),
+    ];
+    entryA.state = "ready";
+    entryA.isPanelMounted = false;
+
+    const entryB = getOrCreateReadingHistoryCacheEntry(cacheKeyB);
+    entryB.items = [
+      makeHistoryItem({
+        id: 14,
+        title: "The Dispossessed",
+        exclude_from_recommendations: false,
+      }),
+    ];
+    entryB.state = "ready";
+    entryB.isPanelMounted = true;
+
+    const fetchA = deferred<Response>();
+    const fetchB = deferred<Response>();
+    const fetchCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+          string,
+          unknown
+        >;
+        fetchCalls.push({ url: String(input), body });
+        return fetchCalls.length === 1 ? fetchA.promise : fetchB.promise;
+      }),
+    );
+
+    const exclusionSession = getSharedExclusionSession(sessionKey);
+    expect(getSharedExclusionSession(sessionKey)).toBe(exclusionSession);
+
+    let activeCacheKey: object = cacheKeyA;
+    const events: string[] = [];
+    let seqCounter = 10;
+    const unsubRefresh = exclusionSession.subscribeScoreRefresh(() => {
+      events.push("scoreRefresh");
+    });
+
+    exclusionSession.setHandlers({
+      getProfileHeaders: () => ({ "x-bookward-profile": "prof-a" }),
+      getCacheKey: () => activeCacheKey,
+      announceSuccess: (msg) => events.push(`success:${msg}`),
+      announceError: (msg) => events.push(`error:${msg}`),
+      beginScoreMutation: (actionKey) => {
+        const seq = ++seqCounter;
+        events.push(`begin:${actionKey}:${seq}`);
+        return {
+          seq,
+          finish: () => events.push(`finish:${actionKey}:${seq}`),
+        };
+      },
+      onScoreJobQueued: (actionKey, payload, trackedSeq) => {
+        const jobId = (payload as { job_id?: string | null }).job_id ?? "";
+        events.push(`queued:${actionKey}:${jobId}:${String(trackedSeq)}`);
+      },
+    });
+
+    const toggleA = exclusionSession.toggleExclusion({
+      cacheKey: cacheKeyA,
+      id: 14,
+      title: "Piranesi",
+      previousExcluded: false,
+    });
+
+    // Optimistic cache update + duplicate request prevention while in flight
+    expect(entryA.items[0]?.exclude_from_recommendations).toBe(true);
+    expect(exclusionSession.getState(cacheKeyA).pendingIds.has(14)).toBe(true);
+    expect(exclusionSession.getState(cacheKeyB).pendingIds.has(14)).toBe(false);
+    const duplicate = await exclusionSession.toggleExclusion({
+      cacheKey: cacheKeyA,
+      id: 14,
+      title: "Piranesi",
+      previousExcluded: true,
+    });
+    expect(duplicate).toBe(false);
+    expect(fetchCalls).toHaveLength(1);
+
+    // Switch active cacheKey to B while A is still in flight
+    activeCacheKey = cacheKeyB;
+    const toggleB = exclusionSession.toggleExclusion({
+      cacheKey: cacheKeyB,
+      id: 14,
+      title: "The Dispossessed",
+      previousExcluded: false,
+    });
+    expect(entryB.items[0]?.exclude_from_recommendations).toBe(true);
+    expect(exclusionSession.getState(cacheKeyB).pendingIds.has(14)).toBe(true);
+    expect(fetchCalls).toHaveLength(2);
+
+    // Resolve stale profile A: updates cacheA + flags needsScoreRefresh on unmounted A, but does NOT announce or emit scoreRefresh on B
+    fetchA.resolve(
+      jsonResponse(200, {
+        item: {
+          id: 14,
+          exclude_from_recommendations: true,
+          source: "manual",
+        },
+        job_id: "job-excl-a",
+      }),
+    );
+    expect(await toggleA).toBe(true);
+
+    expect(entryA.items[0]?.exclude_from_recommendations).toBe(true);
+    expect(entryA.needsScoreRefresh).toBe(true);
+    expect(exclusionSession.getState(cacheKeyA).pendingIds.size).toBe(0);
+    expect(events).toEqual([
+      "begin:reading-history-exclude-14:11",
+      "begin:reading-history-exclude-14:12",
+      "finish:reading-history-exclude-14:11",
+    ]);
+
+    // Reject active profile B: rolls back cacheB, stores error, announces error
+    fetchB.resolve(
+      jsonResponse(503, { message: "Engine temporarily unavailable." }),
+    );
+    expect(await toggleB).toBe(false);
+
+    expect(entryB.items[0]?.exclude_from_recommendations).toBe(false);
+    expect(exclusionSession.getState(cacheKeyB).errors[14]).toBe(
+      "Engine temporarily unavailable.",
+    );
+    expect(exclusionSession.getState(cacheKeyB).pendingIds.size).toBe(0);
+    expect(events).toEqual([
+      "begin:reading-history-exclude-14:11",
+      "begin:reading-history-exclude-14:12",
+      "finish:reading-history-exclude-14:11",
+      "error:Engine temporarily unavailable.",
+      "finish:reading-history-exclude-14:12",
+    ]);
+
+    // Retry active profile B and succeed: fires onScoreJobQueued, scoreRefresh, and announceSuccess
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(200, {
+          item: {
+            id: 14,
+            exclude_from_recommendations: true,
+            source: "manual",
+          },
+          job_id: "job-excl-b",
+        }),
+      ),
+    );
+    expect(
+      await exclusionSession.toggleExclusion({
+        cacheKey: cacheKeyB,
+        id: 14,
+        title: "The Dispossessed",
+        previousExcluded: false,
+      }),
+    ).toBe(true);
+
+    expect(entryB.items[0]?.exclude_from_recommendations).toBe(true);
+    expect(exclusionSession.getState(cacheKeyB).errors).toEqual({});
+    expect(events.slice(-5)).toEqual([
+      "begin:reading-history-exclude-14:13",
+      "queued:reading-history-exclude-14:job-excl-b:13",
+      "scoreRefresh",
+      "success:Excluded The Dispossessed from recommendations.",
+      "finish:reading-history-exclude-14:13",
+    ]);
+
+    // evictItem clears errors and pendingIds
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse(500, { message: "Failed again." })),
+    );
+    await exclusionSession.toggleExclusion({
+      cacheKey: cacheKeyB,
+      id: 14,
+      title: "The Dispossessed",
+      previousExcluded: true,
+    });
+    expect(exclusionSession.getState(cacheKeyB).errors[14]).toBe("Failed again.");
+    exclusionSession.evictItem(cacheKeyB, 14);
+    expect(exclusionSession.getState(cacheKeyB).errors).toEqual({});
+
+    unsubRefresh();
   });
 });

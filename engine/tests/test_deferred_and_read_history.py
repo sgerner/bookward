@@ -1682,7 +1682,7 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
     ]
     assert disc_cand_after["score_batch_id"] is None
 
-    # #426: librarr_imports rows and 0.7 librarr_import outcome remain intact, while explicit_feedback & read outcomes are gone.
+    # librarr_imports rows remain intact, while explicit_feedback, librarr_import, & read outcomes are cleared on restore.
     assert (
         row(
             "SELECT COUNT(*) count FROM librarr_imports WHERE candidate_id=?",
@@ -1696,10 +1696,7 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
         "WHERE ri.candidate_id=?",
         (discover_saved_cid,),
     )
-    assert len(disc_outcomes) == 1
-    assert disc_outcomes[0]["label"] == 1.0
-    assert disc_outcomes[0]["label_kind"] == "librarr_import"
-    assert disc_outcomes[0]["confidence"] == 0.7
+    assert disc_outcomes == []
 
     disc_latest_fb = row(
         "SELECT id,action,previous_status FROM feedback WHERE candidate_id=? ORDER BY id DESC LIMIT 1",
@@ -1914,7 +1911,7 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
     assert row("SELECT status FROM candidates WHERE id=?", (shortlist_imported_cid,))["status"] == "imported"
 
     # 5. Candidate whose earlier Librarr import was followed by 'restore' and re-'save' before reading
-    # moves to 'saved' (not stale 'imported') while preserving both #426's 0.7 librarr_import outcome and 0.8 save!
+    # moves to 'saved' (not stale 'imported') with the 0.8 save outcome (restore cleared the earlier librarr_import outcome).
     with transaction() as con:
         con.execute(
             "INSERT INTO librarr_imports(candidate_id,idempotency_key,status,remote_id) "
@@ -1962,7 +1959,6 @@ def test_delete_reading_history_coordinates_shared_runs_exact_candidate_states_a
     )
     assert [(o["label_kind"], o["confidence"]) for o in retracted_outcomes] == [
         ("explicit_feedback", 0.8),
-        ("librarr_import", 0.7),
     ]
 
     # 6. Candidate rejected (0.0 explicit_feedback) before reading has its negative outcome retracted
@@ -6332,5 +6328,3 @@ def test_suppressed_shelf_identity_index_handles_missing_table() -> None:
         assert not index.matches({"title": "Dune", "author": "Frank Herbert"})
     finally:
         con.close()
-
-

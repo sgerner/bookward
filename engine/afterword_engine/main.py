@@ -6,7 +6,6 @@ import logging
 import math
 import base64
 import hmac
-import random
 import re
 import secrets
 import sqlite3
@@ -127,7 +126,6 @@ from .embeddings import (
     embedding_target_fence_from_settings,
     embedding_target_fence_scope,
     get_embedder,
-    normalize_embedding_url,
     read_embedding_target_fence,
     resolve_embedding_target,
     sanitize_embedding_error,
@@ -246,7 +244,7 @@ from .librarr import (
     test_connection as librarr_test_connection,
     wishlist_idempotency_key,
 )
-from .exploration import epsilon_tail_explore
+from .exploration import epsilon_tail_explore, exploration_rng
 from .impression_fatigue import (
     apply_impression_fatigue,
     load_unacted_visible_impression_counts,
@@ -271,6 +269,7 @@ from .decision_evidence import (
     retract_recommendation_outcome_evidence,
 )
 from .event_reversals import (
+    FEEDBACK_DECISION_OUTCOME_LABEL_KINDS,
     SHORTLIST_OUTCOME_LABEL_KINDS,
     active_rejected_candidate_sql,
     event_not_undo_compensation_sql,
@@ -4531,9 +4530,7 @@ def _embedding_targets_match(
     if not norm_source_backend or norm_source_backend != norm_target_backend:
         return False
     if norm_target_backend in IN_PROCESS_EMBEDDING_BACKENDS:
-        return normalize_embedding_url(source_url) == normalize_embedding_url(
-            target_url
-        )
+        return True
     source_key = canonical_embedding_endpoint_key(
         source_url, norm_source_backend
     )
@@ -4656,12 +4653,17 @@ class EngineSettings(BaseModel):
             _, resolved_model = resolve_embedding_target(self.embedding_backend, self.embedding_model)
             if self.embedding_backend == "openai-compatible" and not resolved_model:
                 raise ValueError("OpenAI-compatible providers require an explicit model name")
-            parsed = urlparse(self.embedding_url) if self.embedding_url else None
-            if parsed and parsed.scheme not in {"http","https"}: raise ValueError("embedding URL must use HTTP or HTTPS")
-            if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment): raise ValueError("embedding URL cannot contain credentials, query parameters, or fragments")
-            if self.embedding_backend in {"ollama","openai-compatible"} and not self.embedding_url: raise ValueError("Remote embedding providers require an endpoint URL")
-            if check_embedding_host and self.embedding_url:
-                _validate_embedding_service_url(self.embedding_url)
+            if self.embedding_backend not in IN_PROCESS_EMBEDDING_BACKENDS:
+                parsed = urlparse(self.embedding_url) if self.embedding_url else None
+                if parsed and parsed.scheme not in {"http","https"}: raise ValueError("embedding URL must use HTTP or HTTPS")
+                if parsed and (parsed.username or parsed.password or parsed.query or parsed.fragment): raise ValueError("embedding URL cannot contain credentials, query parameters, or fragments")
+                if self.embedding_backend in {"ollama","openai-compatible"} and not self.embedding_url: raise ValueError("Remote embedding providers require an endpoint URL")
+                if (
+                    check_embedding_host
+                    and self.embedding_backend in {"ollama", "openai-compatible"}
+                    and self.embedding_url
+                ):
+                    _validate_embedding_service_url(self.embedding_url)
         if validate_librarr:
             parsed = urlparse(self.librarr_url) if self.librarr_url else None
             if parsed and parsed.scheme not in {"http","https"}: raise ValueError("Librarr URL must use HTTP or HTTPS")
@@ -4928,6 +4930,21 @@ def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
             if cleaned:
                 seen.setdefault(cleaned.casefold(), cleaned)
     return sorted(seen.values(), key=lambda value: (value.casefold(), value))
+
+
+def _overview_recommendation_genres(connection: sqlite3.Connection) -> list[str]:
+    rows = connection.execute(
+        """
+        SELECT c.genres
+        FROM candidates c
+        JOIN candidate_quality q ON q.candidate_id = c.id
+        JOIN sources s ON s.id = c.source_id
+        WHERE c.status = 'recommended'
+          AND q.quality_status = 'accepted'
+          AND s.enabled = 1
+        """
+    ).fetchall()
+    return _distinct_genres([{"genres": row["genres"]} for row in rows])
 
 
 MAX_EXCLUDE_GENRES = 20
@@ -5765,13 +5782,6 @@ def _resolve_exploration_seed(
         ):
             return owned_seed
     return _caller_fallback_seed()
-
-
-def _exploration_rng(scope: str, exploration_seed: str) -> random.Random:
-    digest = hashlib.sha256(
-        f"bookward-tail-explore:v1:{scope}:{exploration_seed}".encode("utf-8")
-    ).digest()
-    return random.Random(int.from_bytes(digest, "big"))
 
 
 def _load_llm_rerank_inputs(
@@ -6665,7 +6675,7 @@ def _complete_tracked_recommendations(
                 fallback_recommended,
                 epsilon=settings.exploration_epsilon,
                 stable_top_k=settings.exploration_stable_top_k,
-                rng=_exploration_rng(exploration_scope, exploration_seed),
+                rng=exploration_rng(exploration_scope, exploration_seed),
             )
         (
             fb_recommendations,
@@ -7010,7 +7020,7 @@ def _complete_tracked_recommendations(
                         diversified,
                         epsilon=settings.exploration_epsilon,
                         stable_top_k=settings.exploration_stable_top_k,
-                        rng=_exploration_rng(exploration_scope, exploration_seed),
+                        rng=exploration_rng(exploration_scope, exploration_seed),
                     )
                 recommended = diversified
             else:
@@ -7160,6 +7170,7 @@ def _complete_tracked_recommendations(
                 "exploration_epsilon": settings.exploration_epsilon,
                 "exploration_stable_top_k": settings.exploration_stable_top_k,
                 "exploration_seed": exploration_seed,
+                "exploration_scope": exploration_scope,
                 **({"surface": surface} if surface else {}),
             },
             visible_day_counts=visible_day_counts,
@@ -7790,6 +7801,7 @@ def overview_payload(
     track_recommendations: bool = True,
     track_impressions: bool = True,
     slice_only: bool = False,
+    include_recommendation_genres: bool = False,
 ):
     if slice_only and view not in _OVERVIEW_VIEWS:
         raise HTTPException(400, "slice_only requires a valid view parameter")
@@ -8021,6 +8033,10 @@ def overview_payload(
             hydrated["history"] = True
         else:
             counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
+            if view == "sources" and include_recommendation_genres:
+                pool_summary["recommendation_genres"] = _overview_recommendation_genres(
+                    connection
+                )
         if not slice_only:
             sources_list = [
                 _serialize_source(item)
@@ -8089,6 +8105,9 @@ def overview_payload(
     ]
     if view in (None, "discover"):
         recommendation_genres = list(pool_summary.get("recommendation_genres") or [])
+    elif view == "sources" and include_recommendation_genres:
+        recommendations_has_more = False
+        recommendation_genres = list(pool_summary.get("recommendation_genres") or [])
     else:
         recommendations_has_more = False
         recommendation_genres = []
@@ -8148,6 +8167,7 @@ def overview(
     track_recommendations: Annotated[bool, Query()] = True,
     track_impressions: Annotated[bool, Query()] = True,
     slice_only: Annotated[bool, Query()] = False,
+    include_recommendation_genres: Annotated[bool, Query()] = False,
 ):
     return overview_payload(
         recommendation_limit=recommendation_limit,
@@ -8158,6 +8178,7 @@ def overview(
         track_recommendations=track_recommendations,
         track_impressions=track_impressions,
         slice_only=slice_only,
+        include_recommendation_genres=include_recommendation_genres,
     )
 
 
@@ -9360,6 +9381,10 @@ def delete_reading_history_entry(
         if not existing_row:
             raise HTTPException(404, "Read entry not found")
         deleted_read = dict(existing_row)
+        deleted_read_tags = normalize_personal_tags(
+            _parse_json_list(deleted_read.get("tags"))
+        )
+        deleted_read_tags_json = json.dumps(deleted_read_tags, ensure_ascii=False)
 
         target_meta_rows = [
             dict(item)
@@ -9531,6 +9556,7 @@ def delete_reading_history_entry(
                 unmatched_candidates.append(cand)
 
         already_shortlisted_candidates: list[dict[str, Any]] = []
+        already_shortlisted_existing_tags: dict[int, Any] = {}
         if effective_target == "shortlist" and not unmatched_candidates:
             catalog_candidates = [
                 dict(item)
@@ -9583,6 +9609,7 @@ def delete_reading_history_entry(
                     already_shortlisted_candidates.append(
                         {"id": cid, "status": str(cand["status"])}
                     )
+                    already_shortlisted_existing_tags[cid] = cand.get("tags")
                     continue
                 if is_intrinsically_rejected_candidate(cand, check_local_defects=True):
                     if str(cand["status"]) == "hidden":
@@ -9813,9 +9840,24 @@ def delete_reading_history_entry(
                 [(rcid,) for rcid in suppressed_read_ids],
             )
 
+        for shortlisted in already_shortlisted_candidates:
+            scid = int(shortlisted["id"])
+            existing_shortlist_tags = normalize_personal_tags(
+                _parse_json_list(already_shortlisted_existing_tags.get(scid))
+            )
+            merged_shortlist_tags = normalize_personal_tags(
+                [*existing_shortlist_tags, *deleted_read_tags]
+            )
+            if merged_shortlist_tags != existing_shortlist_tags:
+                con.execute(
+                    "UPDATE candidates SET tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (json.dumps(merged_shortlist_tags, ensure_ascii=False), scid),
+                )
         restored_candidates.extend(already_shortlisted_candidates)
+        unmatched_candidate_ids: set[int] = set()
         for cand in unmatched_candidates:
             cid = int(cand["id"])
+            unmatched_candidate_ids.add(cid)
             if int(cand.get("has_quality_row") or 0) == 1:
                 stripped_flags = _strip_dynamic_flags(cand.get("flags_json"))
                 if stripped_flags != str(cand.get("flags_json") or "[]"):
@@ -9828,9 +9870,9 @@ def delete_reading_history_entry(
                 if cid in imported_candidate_ids:
                     next_status = "imported"
                     con.execute(
-                        "UPDATE candidates SET status='imported', score_batch_id=NULL, "
+                        "UPDATE candidates SET status='imported', tags=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (cid,),
+                        (deleted_read_tags_json, cid),
                     )
                     _retract_negative_explicit_feedback_outcomes(
                         con,
@@ -9884,9 +9926,9 @@ def delete_reading_history_entry(
                 else:
                     next_status = "saved"
                     con.execute(
-                        "UPDATE candidates SET status='saved', score_batch_id=NULL, "
+                        "UPDATE candidates SET status='saved', tags=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (cid,),
+                        (deleted_read_tags_json, cid),
                     )
                     _retract_negative_explicit_feedback_outcomes(
                         con,
@@ -9911,6 +9953,14 @@ def delete_reading_history_entry(
                             event_type="save",
                             source="ui",
                         )
+                    _clear_explicit_feedback_outcomes(
+                        con,
+                        cid,
+                        event_type="save",
+                        source="ui",
+                        label_kinds=("dnf",),
+                        delete_live=True,
+                    )
                     feedback_id = int(
                         con.execute(
                             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
@@ -9939,22 +9989,23 @@ def delete_reading_history_entry(
                 if _is_candidate_restorable(cand, con=con) and float(cand.get("score") or 0) > 0:
                     next_status = "recommended"
                     con.execute(
-                        "UPDATE candidates SET status='recommended', score_batch_id=NULL, "
+                        "UPDATE candidates SET status='recommended', tags=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (cid,),
+                        (deleted_read_tags_json, cid),
                     )
                 else:
                     next_status = "new"
                     con.execute(
-                        "UPDATE candidates SET status='new', score=0, explanation='[]', "
+                        "UPDATE candidates SET status='new', tags=?, score=0, explanation='[]', "
                         "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (cid,),
+                        (deleted_read_tags_json, cid),
                     )
                 _clear_explicit_feedback_outcomes(
                     con,
                     cid,
                     event_type="restore",
                     source="ui",
+                    label_kinds=FEEDBACK_DECISION_OUTCOME_LABEL_KINDS,
                 )
                 feedback_id = int(
                     con.execute(
@@ -10019,6 +10070,11 @@ def delete_reading_history_entry(
                     prior_status = initial_statuses.get(cid, "hidden")
                     if final_status != prior_status:
                         updated_candidate_ids.append(cid)
+                    if final_status in {"recommended", "new"} and cid not in unmatched_candidate_ids:
+                        con.execute(
+                            "UPDATE candidates SET tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                            (deleted_read_tags_json, cid),
+                        )
                     if final_status in {"recommended", "new", "saved", "imported"}:
                         restored_candidates.append({"id": cid, "status": final_status})
 
@@ -12840,20 +12896,14 @@ def _apply_feedback(
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
             (candidate_id, payload.action, previous_status),
         ).lastrowid
-        if payload.action == "maybe_later":
+        if payload.action in {"maybe_later", "restore"}:
             _clear_explicit_feedback_outcomes(
                 con,
                 candidate_id,
                 event_type=payload.action,
                 source=source,
-                label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
-            )
-        elif payload.action == "restore":
-            _clear_explicit_feedback_outcomes(
-                con,
-                candidate_id,
-                event_type=payload.action,
-                source=source,
+                label_kinds=FEEDBACK_DECISION_OUTCOME_LABEL_KINDS,
+                delete_live=True,
             )
         elif payload.action == "reject":
             _clear_explicit_feedback_outcomes(
@@ -12864,6 +12914,14 @@ def _apply_feedback(
                 label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
                 delete_live=False,
             )
+            _clear_explicit_feedback_outcomes(
+                con,
+                candidate_id,
+                event_type=payload.action,
+                source=source,
+                label_kinds=("dnf",),
+                delete_live=True,
+            )
         elif payload.action == "save":
             _clear_explicit_feedback_outcomes(
                 con,
@@ -12871,6 +12929,14 @@ def _apply_feedback(
                 event_type="save",
                 source=source,
                 delete_live=False,
+            )
+            _clear_explicit_feedback_outcomes(
+                con,
+                candidate_id,
+                event_type="save",
+                source=source,
+                label_kinds=("dnf",),
+                delete_live=True,
             )
         if payload.action == "save":
             label: float | None = 1.0
@@ -13495,6 +13561,8 @@ def _apply_bulk_feedback(
                     candidate_id,
                     event_type=payload.action,
                     source=source,
+                    label_kinds=FEEDBACK_DECISION_OUTCOME_LABEL_KINDS,
+                    delete_live=True,
                 )
             elif payload.action == "reject":
                 _clear_explicit_feedback_outcomes(
@@ -13505,6 +13573,14 @@ def _apply_bulk_feedback(
                     label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
                     delete_live=False,
                 )
+                _clear_explicit_feedback_outcomes(
+                    con,
+                    candidate_id,
+                    event_type=payload.action,
+                    source=source,
+                    label_kinds=("dnf",),
+                    delete_live=True,
+                )
             elif payload.action == "save":
                 _clear_explicit_feedback_outcomes(
                     con,
@@ -13512,6 +13588,14 @@ def _apply_bulk_feedback(
                     event_type="save",
                     source=source,
                     delete_live=False,
+                )
+                _clear_explicit_feedback_outcomes(
+                    con,
+                    candidate_id,
+                    event_type="save",
+                    source=source,
+                    label_kinds=("dnf",),
+                    delete_live=True,
                 )
             req_run = requested_runs.get(candidate_id)
             candidate_run_id = (
@@ -17875,6 +17959,9 @@ async def update_settings(payload: EngineSettings, request: Request):
             merged["embedding_api_key"] = base_embedding_key
             return base, merged, True
 
+        if merged["embedding_backend"] in IN_PROCESS_EMBEDDING_BACKENDS:
+            merged["embedding_url"] = ""
+
         same_embedding_target = _saved_embedding_target_matches(
             stored,
             target_backend=merged["embedding_backend"],
@@ -17902,8 +17989,7 @@ async def update_settings(payload: EngineSettings, request: Request):
                 validate_embedding=has_embedding_fields or not effective_fields_set,
                 validate_librarr=has_librarr_fields or not effective_fields_set,
                 check_embedding_host=(
-                    "embedding_url" in effective_fields_set
-                    or values["embedding_backend"] in {"ollama", "openai-compatible"}
+                    values["embedding_backend"] in {"ollama", "openai-compatible"}
                 ),
                 check_librarr_host="librarr_url" in effective_fields_set,
             )

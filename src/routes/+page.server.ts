@@ -43,6 +43,8 @@ import {
   isRestoreFenceMessage,
 } from "#lib/restore-fence.js";
 import {
+  MAX_EXCLUDE_GENRE_LENGTH,
+  MAX_URL_SEARCH_QUERY_LENGTH,
   normalizeBookLength,
   normalizePublicationYearBounds,
   readAuthorFamiliarity,
@@ -436,6 +438,18 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     activeView === "discover" &&
     !hasDigestReviewOnDiscover &&
     !isDigestThresholdPreview;
+  const requestedDiscoverSearch = isDiscoverFilterEligible
+    ? (url.searchParams.get("q")?.trim() ?? "").slice(
+        0,
+        MAX_URL_SEARCH_QUERY_LENGTH,
+      )
+    : "";
+  const requestedDiscoverGenre = isDiscoverFilterEligible
+    ? (url.searchParams.get("genre")?.trim() ?? "").slice(
+        0,
+        MAX_EXCLUDE_GENRE_LENGTH,
+      )
+    : "";
   const requestedDiscoverSourceId = isDiscoverFilterEligible
     ? readDiscoverSourceId(url.searchParams.get("source"))
     : null;
@@ -474,6 +488,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     ? readReleaseStatus(url.searchParams.get("release_status"))
     : "all";
   const hasRequestedDiscoverUrlFilter =
+    requestedDiscoverSearch !== "" ||
+    requestedDiscoverGenre !== "" ||
     requestedDiscoverSourceId !== null ||
     hasRequestedSimilarFilter ||
     requestedDiscoverExcludeGenres.length > 0 ||
@@ -498,6 +514,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
                 limit: "24",
                 offset: "0",
               });
+        if (requestedDiscoverSearch) {
+          params.set("search", requestedDiscoverSearch);
+        }
+        if (requestedDiscoverGenre) {
+          params.set("genre", requestedDiscoverGenre);
+        }
         if (requestedDiscoverSourceId !== null && hasRequestedSimilarFilter) {
           params.set("source_id", String(requestedDiscoverSourceId));
         }
@@ -557,6 +579,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         ? shouldTrackDiscoverRun
         : undefined,
     trackRecommendations: !hasDigestReview,
+    includeRecommendationGenres:
+      isUntrackedDiscoverLoad && hasRequestedDiscoverUrlFilter ? true : undefined,
   });
   const overviewRequest = engine<Overview>(overviewPath);
   const isDigestPreviewRequested =
@@ -752,11 +776,15 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   };
   let discoverSourceSlice: {
     source_id: number;
+    q: string;
+    genre: string;
     exclude_genres: string[];
     length: BookLengthBucket;
     published_after: number | null;
     published_before: number | null;
     series_mode: SeriesMode;
+    author_familiarity: AuthorFamiliarity;
+    release_status: ReleaseStatus;
     items: typeof books;
     has_more: boolean;
     recommendation_run_id: string;
@@ -780,11 +808,15 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           });
           discoverSourceSlice = {
             source_id: requestedDiscoverSourceId,
+            q: requestedDiscoverSearch,
+            genre: requestedDiscoverGenre,
             exclude_genres: requestedDiscoverExcludeGenres,
             length: requestedDiscoverLength,
             published_after: requestedDiscoverPublishedAfter,
             published_before: requestedDiscoverPublishedBefore,
             series_mode: requestedDiscoverSeriesMode,
+            author_familiarity: requestedDiscoverAuthorFamiliarity,
+            release_status: requestedDiscoverReleaseStatus,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
             recommendation_run_id: mappedSourceSlice.recommendation_run_id,
@@ -807,11 +839,15 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           });
           discoverSourceSlice = {
             source_id: requestedDiscoverSourceId,
+            q: requestedDiscoverSearch,
+            genre: requestedDiscoverGenre,
             exclude_genres: requestedDiscoverExcludeGenres,
             length: requestedDiscoverLength,
             published_after: requestedDiscoverPublishedAfter,
             published_before: requestedDiscoverPublishedBefore,
             series_mode: requestedDiscoverSeriesMode,
+            author_familiarity: requestedDiscoverAuthorFamiliarity,
+            release_status: requestedDiscoverReleaseStatus,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
             recommendation_run_id: mappedSourceSlice.recommendation_run_id,
@@ -836,11 +872,15 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     similar_to_read: number | null;
     similar_to_candidate: number | null;
     source_id: number | null;
+    q: string;
+    genre: string;
     exclude_genres: string[];
     length: BookLengthBucket;
     published_after: number | null;
     published_before: number | null;
     series_mode: SeriesMode;
+    author_familiarity: AuthorFamiliarity;
+    release_status: ReleaseStatus;
     items: typeof books;
     has_more: boolean;
     similar_anchor: SimilarAnchor | null;
@@ -855,22 +895,30 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       similar_to_read: requestedSimilarToRead,
       similar_to_candidate: requestedSimilarToCandidate,
       source_id: discoverSourceNotice ? null : requestedDiscoverSourceId,
+      q: requestedDiscoverSearch,
+      genre: requestedDiscoverGenre,
       exclude_genres: requestedDiscoverExcludeGenres,
       length: requestedDiscoverLength,
       published_after: requestedDiscoverPublishedAfter,
       published_before: requestedDiscoverPublishedBefore,
       series_mode: requestedDiscoverSeriesMode,
+      author_familiarity: requestedDiscoverAuthorFamiliarity,
+      release_status: requestedDiscoverReleaseStatus,
       items: mappedSimilarSlice.items,
       has_more: mappedSimilarSlice.has_more,
       similar_anchor: mappedSimilarSlice.similar_anchor ?? null,
     };
   }
   let discoverFilteredSlice: {
+    q: string;
+    genre: string;
     exclude_genres: string[];
     length: BookLengthBucket;
     published_after: number | null;
     published_before: number | null;
     series_mode: SeriesMode;
+    author_familiarity: AuthorFamiliarity;
+    release_status: ReleaseStatus;
     items: typeof books;
     has_more: boolean;
     recommendation_run_id: string;
@@ -887,22 +935,30 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       limit: 24,
     });
     discoverFilteredSlice = {
+      q: requestedDiscoverSearch,
+      genre: requestedDiscoverGenre,
       exclude_genres: requestedDiscoverExcludeGenres,
       length: requestedDiscoverLength,
       published_after: requestedDiscoverPublishedAfter,
       published_before: requestedDiscoverPublishedBefore,
       series_mode: requestedDiscoverSeriesMode,
+      author_familiarity: requestedDiscoverAuthorFamiliarity,
+      release_status: requestedDiscoverReleaseStatus,
       items: mappedFilteredSlice.items,
       has_more: mappedFilteredSlice.has_more,
       recommendation_run_id: mappedFilteredSlice.recommendation_run_id,
     };
   }
   const discoverExcludeSlice = null as {
+    q?: string;
+    genre?: string;
     exclude_genres: string[];
     length?: BookLengthBucket;
     published_after?: number | null;
     published_before?: number | null;
     series_mode?: SeriesMode;
+    author_familiarity?: AuthorFamiliarity;
+    release_status?: ReleaseStatus;
     items: typeof books;
     has_more: boolean;
     recommendation_run_id: string;
@@ -4399,11 +4455,13 @@ export const actions: Actions = {
     const model = z.string().trim().min(2).safeParse(rawModel);
     if (!backend.success || !model.success)
       return fail(400, { message: "Choose an embedding backend and model." });
-    const rawUrl = String(data.get("url") || "");
+    const rawUrl = String(data.get("url") || "").trim();
     const submittedUrl =
-      backend.data === "ollama" && !rawUrl.trim()
-        ? "http://ollama:11434"
-        : rawUrl;
+      backend.data === "local" || backend.data === "fastembed"
+        ? ""
+        : backend.data === "ollama" && !rawUrl
+          ? "http://ollama:11434"
+          : rawUrl;
     const clearApiKey = data.get("clearApiKey") === "on";
     const submittedKey = clearApiKey ? "" : String(data.get("apiKey") || "");
     try {

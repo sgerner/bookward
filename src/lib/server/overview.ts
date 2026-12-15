@@ -107,6 +107,7 @@ export function buildEngineOverviewPath(
     trackImpressions?: boolean;
     trackRecommendations?: boolean;
     sliceOnly?: boolean;
+    includeRecommendationGenres?: boolean;
   } = {},
 ): string {
   const params = new URLSearchParams({
@@ -130,6 +131,9 @@ export function buildEngineOverviewPath(
   }
   if (options.sliceOnly) {
     params.set("slice_only", "true");
+  }
+  if (options.includeRecommendationGenres) {
+    params.set("include_recommendation_genres", "true");
   }
   return `/api/overview?${params.toString()}`;
 }

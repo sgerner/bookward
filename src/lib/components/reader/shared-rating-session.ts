@@ -1001,3 +1001,258 @@ export function getSharedReviewSession(
   reviewSessions.set(sessionKey, session);
   return session;
 }
+
+export type ExclusionSessionState = {
+  errors: Record<number, string>;
+  pendingIds: ReadonlySet<number>;
+};
+
+type ExclusionSessionListener = (state: ExclusionSessionState) => void;
+
+type ExclusionCacheBucket = {
+  errors: Record<number, string>;
+  pendingIds: Set<number>;
+  listeners: Set<ExclusionSessionListener>;
+};
+
+type ExclusionSessionHandlers = {
+  getProfileHeaders: () => Record<string, string>;
+  getCacheKey?: () => object | undefined;
+  announceSuccess: (message: string) => void;
+  announceError: (message: string) => void;
+  beginScoreMutation?: (actionKey: string) => {
+    seq: number;
+    finish: () => void;
+  };
+  onScoreJobQueued?: (
+    actionKey: string,
+    payload: unknown,
+    trackedSeq?: number,
+  ) => void;
+};
+
+export type SharedExclusionSession = {
+  setHandlers: (handlers: ExclusionSessionHandlers) => void;
+  getState: (cacheKey: object) => ExclusionSessionState;
+  subscribeState: (
+    cacheKey: object,
+    listener: ExclusionSessionListener,
+  ) => () => void;
+  subscribeScoreRefresh: (listener: ScoreRefreshListener) => () => void;
+  clearError: (cacheKey: object, id: number) => void;
+  evictItem: (cacheKey: object, id: number) => void;
+  toggleExclusion: (params: {
+    cacheKey: object;
+    id: number;
+    title: string;
+    previousExcluded: boolean;
+    profileHeaders?: Record<string, string>;
+  }) => Promise<boolean>;
+};
+
+const exclusionCacheBuckets = new WeakMap<object, ExclusionCacheBucket>();
+const exclusionSessions = new WeakMap<object, SharedExclusionSession>();
+
+function getOrCreateExclusionBucket(cacheKey: object): ExclusionCacheBucket {
+  let bucket = exclusionCacheBuckets.get(cacheKey);
+  if (!bucket) {
+    bucket = {
+      errors: {},
+      pendingIds: new Set<number>(),
+      listeners: new Set<ExclusionSessionListener>(),
+    };
+    exclusionCacheBuckets.set(cacheKey, bucket);
+  }
+  return bucket;
+}
+
+function emitExclusionBucket(bucket: ExclusionCacheBucket) {
+  const snapshot: ExclusionSessionState = {
+    errors: bucket.errors,
+    pendingIds: bucket.pendingIds,
+  };
+  for (const listener of bucket.listeners) {
+    listener(snapshot);
+  }
+}
+
+export function getSharedExclusionSession(
+  sessionKey: object,
+): SharedExclusionSession {
+  let session = exclusionSessions.get(sessionKey);
+  if (session) return session;
+
+  let handlers: ExclusionSessionHandlers = {
+    getProfileHeaders: () => ({} as Record<string, string>),
+    announceSuccess: (_message: string) => {},
+    announceError: (_message: string) => {},
+  };
+  const scoreRefreshListeners = createListenerSet<[]>();
+
+  session = {
+    setHandlers: (nextHandlers) => {
+      handlers = nextHandlers;
+    },
+    getState: (cacheKey) => {
+      const bucket = getOrCreateExclusionBucket(cacheKey);
+      return {
+        errors: bucket.errors,
+        pendingIds: bucket.pendingIds,
+      };
+    },
+    subscribeState: (cacheKey, listener) => {
+      const bucket = getOrCreateExclusionBucket(cacheKey);
+      bucket.listeners.add(listener);
+      listener({
+        errors: bucket.errors,
+        pendingIds: bucket.pendingIds,
+      });
+      return () => {
+        bucket.listeners.delete(listener);
+      };
+    },
+    subscribeScoreRefresh: scoreRefreshListeners.subscribe,
+    clearError: (cacheKey, id) => {
+      const bucket = exclusionCacheBuckets.get(cacheKey);
+      if (!bucket || !(id in bucket.errors)) return;
+      const nextErrors = { ...bucket.errors };
+      delete nextErrors[id];
+      bucket.errors = nextErrors;
+      emitExclusionBucket(bucket);
+    },
+    evictItem: (cacheKey, id) => {
+      const bucket = exclusionCacheBuckets.get(cacheKey);
+      if (!bucket) return;
+      let changed = false;
+      if (id in bucket.errors) {
+        const nextErrors = { ...bucket.errors };
+        delete nextErrors[id];
+        bucket.errors = nextErrors;
+        changed = true;
+      }
+      if (bucket.pendingIds.has(id)) {
+        const nextPending = new Set(bucket.pendingIds);
+        nextPending.delete(id);
+        bucket.pendingIds = nextPending;
+        changed = true;
+      }
+      if (changed) {
+        emitExclusionBucket(bucket);
+      }
+    },
+    toggleExclusion: async ({
+      cacheKey: requestCacheKey,
+      id,
+      title,
+      previousExcluded,
+      profileHeaders,
+    }) => {
+      const bucket = getOrCreateExclusionBucket(requestCacheKey);
+      if (bucket.pendingIds.has(id)) return false;
+
+      const nextExcluded = !previousExcluded;
+      const actionKey = `reading-history-exclude-${id}`;
+
+      if (id in bucket.errors) {
+        const nextErrors = { ...bucket.errors };
+        delete nextErrors[id];
+        bucket.errors = nextErrors;
+      }
+      const nextPending = new Set(bucket.pendingIds);
+      nextPending.add(id);
+      bucket.pendingIds = nextPending;
+      emitExclusionBucket(bucket);
+
+      markCachedReadingHistoryExclusion(requestCacheKey, id, {
+        exclude_from_recommendations: nextExcluded,
+      });
+
+      const requestHeaders = profileHeaders ?? handlers.getProfileHeaders();
+      const trackedMutation = handlers.beginScoreMutation?.(actionKey);
+      try {
+        const response = await fetch(`/api/reading-history/${id}`, {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...requestHeaders,
+          },
+          body: JSON.stringify({ exclude_from_recommendations: nextExcluded }),
+        });
+        const payload = (await response.json().catch(() => ({}))) as {
+          item?: {
+            exclude_from_recommendations?: boolean;
+            source?: string;
+          };
+          job_id?: string | null;
+          message?: string;
+          detail?: string;
+        };
+        if (!response.ok) {
+          throw new Error(
+            payloadErrorMessage(
+              payload,
+              "Recommendation exclusion could not be saved.",
+            ),
+          );
+        }
+        const committedExcluded =
+          typeof payload.item?.exclude_from_recommendations === "boolean"
+            ? payload.item.exclude_from_recommendations
+            : nextExcluded;
+        const committedSource =
+          typeof payload.item?.source === "string" && payload.item.source
+            ? payload.item.source
+            : undefined;
+        markCachedReadingHistoryExclusion(requestCacheKey, id, {
+          exclude_from_recommendations: committedExcluded,
+          ...(committedSource ? { source: committedSource } : {}),
+        });
+        markCachedReadingHistoryScoreRefreshNeeded(requestCacheKey);
+        if (id in bucket.errors) {
+          const nextErrors = { ...bucket.errors };
+          delete nextErrors[id];
+          bucket.errors = nextErrors;
+        }
+        const remainingPending = new Set(bucket.pendingIds);
+        remainingPending.delete(id);
+        bucket.pendingIds = remainingPending;
+        emitExclusionBucket(bucket);
+        if (handlers.getCacheKey?.() === requestCacheKey) {
+          handlers.onScoreJobQueued?.(actionKey, payload, trackedMutation?.seq);
+          scoreRefreshListeners.emit();
+          handlers.announceSuccess(
+            committedExcluded
+              ? `Excluded ${title} from recommendations.`
+              : `Included ${title} in recommendations.`,
+          );
+        }
+        return true;
+      } catch (error) {
+        const errorMessage = clientFetchErrorMessage(
+          error,
+          "Recommendation exclusion could not be saved.",
+        );
+        markCachedReadingHistoryExclusion(requestCacheKey, id, {
+          exclude_from_recommendations: previousExcluded,
+        });
+        bucket.errors = {
+          ...bucket.errors,
+          [id]: errorMessage,
+        };
+        const remainingPending = new Set(bucket.pendingIds);
+        remainingPending.delete(id);
+        bucket.pendingIds = remainingPending;
+        emitExclusionBucket(bucket);
+        if (handlers.getCacheKey?.() === requestCacheKey) {
+          handlers.announceError(errorMessage);
+        }
+        return false;
+      } finally {
+        trackedMutation?.finish();
+      }
+    },
+  };
+
+  exclusionSessions.set(sessionKey, session);
+  return session;
+}

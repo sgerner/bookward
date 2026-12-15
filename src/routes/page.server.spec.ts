@@ -6348,6 +6348,92 @@ describe("page actions", () => {
     });
   });
 
+  it("clears submitted remote url to empty string when configureEmbeddings posts local or fastembed", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            saved: true,
+            embedding: { ok: true, checked: true, model: "hashing-768" },
+            settings: {
+              embedding_backend: "local",
+              embedding_model: "hashing-768",
+              embedding_url: "",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            saved: true,
+            embedding: { ok: true, checked: true, model: "BAAI/bge-small-en-v1.5" },
+            settings: {
+              embedding_backend: "fastembed",
+              embedding_model: "BAAI/bge-small-en-v1.5",
+              embedding_url: "",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const localBody = new FormData();
+    localBody.set("backend", "local");
+    localBody.set("model", "hashing-768");
+    localBody.set("url", "  http://127.0.0.1:11434  ");
+    localBody.set("apiKey", "");
+    const localResult = await actions.configureEmbeddings!({
+      request: new Request("http://afterword.test", { method: "POST", body: localBody }),
+    } as never);
+
+    expect(localResult).toEqual({
+      message: "Embedding provider saved and checked.",
+      delta: {
+        profile: {
+          embedding_backend: "local",
+          embedding_model: "hashing-768",
+          embedding_url: "",
+        },
+      },
+    });
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      embedding_backend: "local",
+      embedding_model: "hashing-768",
+      embedding_url: "",
+      embedding_api_key: "",
+    });
+
+    const fastembedBody = new FormData();
+    fastembedBody.set("backend", "fastembed");
+    fastembedBody.set("model", "BAAI/bge-small-en-v1.5");
+    fastembedBody.set("url", "http://broken-host.invalid:11434");
+    fastembedBody.set("apiKey", "");
+    const fastembedResult = await actions.configureEmbeddings!({
+      request: new Request("http://afterword.test", { method: "POST", body: fastembedBody }),
+    } as never);
+
+    expect(fastembedResult).toEqual({
+      message: "Embedding provider saved and checked.",
+      delta: {
+        profile: {
+          embedding_backend: "fastembed",
+          embedding_model: "BAAI/bge-small-en-v1.5",
+          embedding_url: "",
+        },
+      },
+    });
+    expect(JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body))).toEqual({
+      embedding_backend: "fastembed",
+      embedding_model: "BAAI/bge-small-en-v1.5",
+      embedding_url: "",
+      embedding_api_key: "",
+    });
+  });
+
   it("reports a queued embedding rebuild when configureEmbeddings changes the active target", async () => {
     const fetchMock = vi.fn().mockResolvedValueOnce(
       new Response(
@@ -6478,7 +6564,7 @@ describe("page actions", () => {
           profile: {
             embedding_backend: "fastembed",
             embedding_model: "BAAI/bge-small-en-v1.5",
-            embedding_url: "http://ollama:11434",
+            embedding_url: "",
           },
         },
       });
@@ -8711,7 +8797,7 @@ describe("page actions", () => {
     };
 
     expect(requestedPaths.sort()).toEqual([
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
       "/api/recommendations?status=recommended&source_id=14&limit=24&offset=0",
     ]);
     expect(result.books).toEqual([]);
@@ -10404,6 +10490,14 @@ describe("page actions", () => {
           }),
           { status: 401, headers: { "content-type": "application/json" } },
         ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: "Librarr connection test failed: connection refused",
+          }),
+          { status: 502, headers: { "content-type": "application/json" } },
+        ),
       );
     vi.stubGlobal("fetch", fetchMock);
 
@@ -10443,6 +10537,21 @@ describe("page actions", () => {
     } as never)) as { status: number; data: { message: string } };
     expect(failed.status).toBe(401);
     expect(failed.data.message).toContain("HTTP 401");
+
+    const unreachableForm = new FormData();
+    unreachableForm.set("url", "http://librarr:5050");
+    unreachableForm.set("apiKey", "librarr-k1");
+    unreachableForm.set("mediaType", "ebook");
+    const failed502 = (await actions.testLibrar!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: unreachableForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(failed502.status).toBe(502);
+    expect(failed502.data.message).toBe(
+      "Librarr connection test failed: connection refused",
+    );
   });
 
   it("reports singular and plural source error counts when a sync completes with errors", async () => {
@@ -11971,6 +12080,9 @@ describe("page actions", () => {
         requestedPaths.push(pathWithQuery);
         if (parsed.pathname === "/api/overview") {
           const isDiscover = parsed.searchParams.get("view") === "discover";
+          const includeGenres =
+            isDiscover ||
+            parsed.searchParams.get("include_recommendation_genres") === "true";
           return new Response(
             JSON.stringify({
               hydrated: {
@@ -11982,7 +12094,7 @@ describe("page actions", () => {
               recommendation_run_id: isDiscover ? "run-exclude-1" : "",
               recommendations: isDiscover ? [sciFiBook] : [],
               recommendations_has_more: isDiscover,
-              recommendation_genres: isDiscover
+              recommendation_genres: includeGenres
                 ? ["Fantasy", "Romance", "Science Fiction"]
                 : [],
               decisions: [],
@@ -12043,13 +12155,17 @@ describe("page actions", () => {
     };
 
     expect(requestedPaths.sort()).toEqual([
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
       "/api/recommendations?status=recommended&limit=24&offset=0&exclude_genre=Romance",
     ]);
     expect(excludeOnly.books).toEqual([]);
     expect(excludeOnly.recommendation_run_id).toBe("");
     expect(excludeOnly.recommendations_has_more).toBe(false);
-    expect(excludeOnly.recommendation_genres).toEqual([]);
+    expect(excludeOnly.recommendation_genres).toEqual([
+      "Fantasy",
+      "Romance",
+      "Science Fiction",
+    ]);
     expect(excludeOnly.hydrated.discover).toBe(true);
     expect(excludeOnly.discover_source_slice).toBeNull();
     expect(excludeOnly.discover_similar_slice).toBeNull();
@@ -12087,7 +12203,7 @@ describe("page actions", () => {
     };
 
     expect(requestedPaths.sort()).toEqual([
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
       "/api/recommendations?status=recommended&source_id=14&limit=24&offset=0&exclude_genre=Romance&exclude_genre=Fantasy",
     ]);
     expect(sourcePlusExclude.discover_exclude_slice).toBeNull();
@@ -12117,7 +12233,7 @@ describe("page actions", () => {
     };
 
     expect(requestedPaths.sort()).toEqual([
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
       "/api/recommendations?status=recommended&limit=24&offset=0&source_id=14&similar_to_read=10&exclude_genre=Romance",
     ]);
     expect(similarPlusExclude.discover_exclude_slice).toBeNull();
@@ -12248,7 +12364,7 @@ describe("page actions", () => {
       discover_similar_slice: unknown;
     };
     expect(requestedPaths.sort()).toEqual([
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
       "/api/recommendations?status=recommended&limit=24&offset=0&length=short",
     ]);
     expect(lengthOnly.books).toEqual([]);
@@ -12277,7 +12393,7 @@ describe("page actions", () => {
       discover_filtered_slice: Record<string, unknown> | null;
     };
     expect(requestedPaths.sort()).toEqual([
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
       "/api/recommendations?status=recommended&limit=24&offset=0&published_after=2020&published_before=2025&series_mode=standalone",
     ]);
     expect(yearAndSeries.discover_filtered_slice).toMatchObject({
@@ -12300,7 +12416,7 @@ describe("page actions", () => {
       discover_filtered_slice: unknown;
     };
     expect(requestedPaths.sort()).toEqual([
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
       "/api/recommendations?status=recommended&source_id=14&limit=24&offset=0&exclude_genre=Romance&length=medium&published_after=2021&published_before=2024&series_mode=started_series",
     ]);
     expect(sourceCombined.discover_filtered_slice).toBeNull();
@@ -12326,7 +12442,7 @@ describe("page actions", () => {
       discover_filtered_slice: unknown;
     };
     expect(requestedPaths.sort()).toEqual([
-      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false",
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
       "/api/recommendations?status=recommended&limit=24&offset=0&source_id=14&similar_to_candidate=42&exclude_genre=Romance&length=long&published_before=2023&series_mode=standalone",
     ]);
     expect(similarCombined.discover_source_slice).toBeNull();
@@ -12376,6 +12492,234 @@ describe("page actions", () => {
     ]);
     expect(invalidFilters.recommendation_run_id).toBe("run-unfiltered-1");
     expect(invalidFilters.discover_filtered_slice).toBeNull();
+  });
+
+  it("forwards author_familiarity, release_status, genre, and q to /api/recommendations, serializes them into Discover slices, and requests overview recommendation_genres", async () => {
+    const requestedPaths: string[] = [];
+    const baseSources = [
+      {
+        id: 14,
+        name: "Tor.com Sci-Fi",
+        url: "https://example.org/tor.xml",
+        kind: "web",
+        lifecycle: "permanent",
+        enabled: 1,
+        is_default: 0,
+        filters: { include_genres: [], exclude_genres: [] },
+      },
+      {
+        id: 19,
+        name: "Paused Speculative Feed",
+        url: "https://example.org/paused.xml",
+        kind: "rss",
+        lifecycle: "permanent",
+        enabled: 0,
+        is_default: 0,
+        filters: { include_genres: [], exclude_genres: [] },
+      },
+    ];
+    const baseSettings = {
+      goodreads_url: "",
+      librar_url: "",
+      librar_connected: 0,
+      embedding_backend: "local",
+      embedding_model: "",
+      embedding_url: "",
+      embedding_api_key_set: false,
+      librarr_url: "",
+      librarr_api_key_set: false,
+      nyt_api_key_set: false,
+      librarr_media_type: "audiobook",
+      google_books_api_key_set: false,
+      source_sync_interval_hours: 24,
+      digest: {},
+      llm_rerank: {},
+      api_tokens: [],
+      muted_authors: [],
+      external_link_templates: [],
+      saved_filter_presets: [],
+      unreadable_secrets: [],
+    };
+    const filteredBook = {
+      id: 901,
+      title: "Starlight Citadel",
+      author: "New Author",
+      cover_url: "",
+      source_url: "https://example.org/starlight-citadel",
+      description: "Upcoming fantasy debut.",
+      explanation: ["Matches your fantasy reads"],
+      score: 94,
+      status: "recommended",
+      source_id: 14,
+      genres: ["Fantasy"],
+      published_on: "2027-02-01",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const parsed = new URL(typeof input === "string" ? input : input.toString());
+        const pathWithQuery = `${parsed.pathname}${parsed.search}`;
+        requestedPaths.push(pathWithQuery);
+        if (parsed.pathname === "/api/overview") {
+          const isDiscover = parsed.searchParams.get("view") === "discover";
+          const includeGenres =
+            isDiscover ||
+            parsed.searchParams.get("include_recommendation_genres") === "true";
+          return new Response(
+            JSON.stringify({
+              hydrated: {
+                discover: isDiscover,
+                saved: false,
+                decisions: false,
+                history: false,
+              },
+              recommendation_run_id: isDiscover ? "run-unfiltered-9" : "",
+              recommendations: isDiscover ? [filteredBook] : [],
+              recommendations_has_more: false,
+              recommendation_genres: includeGenres
+                ? ["Fantasy", "Mystery", "Romance", "Science Fiction"]
+                : [],
+              decisions: [],
+              history: [],
+              sources: baseSources,
+              settings: baseSettings,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (parsed.pathname === "/api/recommendations") {
+          const headers: Record<string, string> = {
+            "content-type": "application/json",
+            "x-bookward-has-more": "true",
+            "x-bookward-recommendation-run": "run-unified-1",
+          };
+          if (parsed.searchParams.has("similar_to_read")) {
+            headers["x-bookward-similar-anchor"] = JSON.stringify({
+              entity_type: "read",
+              entity_id: 10,
+              title: "Dune",
+              author: "Frank Herbert",
+              cache_status: "cached",
+            });
+          }
+          return new Response(JSON.stringify([filteredBook]), {
+            status: 200,
+            headers,
+          });
+        }
+        throw new Error(`Unexpected fetch path: ${pathWithQuery}`);
+      }),
+    );
+
+    // 1. Combined genre + q + author_familiarity + release_status -> discover_filtered_slice
+    const combinedFiltered = (await load({
+      url: new URL(
+        "http://afterword.test/?genre=Fantasy&q=starlight&author_familiarity=new_authors&release_status=upcoming",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      recommendation_genres: string[];
+      hydrated: { discover: boolean };
+      discover_filtered_slice: Record<string, unknown> | null;
+      discover_source_slice: unknown;
+      discover_similar_slice: unknown;
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
+      "/api/recommendations?status=recommended&limit=24&offset=0&search=starlight&genre=Fantasy&author_familiarity=new_authors&release_status=upcoming",
+    ]);
+    expect(combinedFiltered.hydrated.discover).toBe(true);
+    expect(combinedFiltered.recommendation_genres).toEqual([
+      "Fantasy",
+      "Mystery",
+      "Romance",
+      "Science Fiction",
+    ]);
+    expect(combinedFiltered.discover_source_slice).toBeNull();
+    expect(combinedFiltered.discover_similar_slice).toBeNull();
+    expect(combinedFiltered.discover_filtered_slice).toMatchObject({
+      q: "starlight",
+      genre: "Fantasy",
+      author_familiarity: "new_authors",
+      release_status: "upcoming",
+      has_more: true,
+      recommendation_run_id: "run-unified-1",
+    });
+
+    // 2. Combined source + genre + q + author_familiarity + release_status -> discover_source_slice
+    requestedPaths.length = 0;
+    const sourceSlice = (await load({
+      url: new URL(
+        "http://afterword.test/?source=14&genre=Fantasy&q=starlight&author_familiarity=read_authors&release_status=published",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      discover_source_slice: Record<string, unknown> | null;
+      discover_filtered_slice: unknown;
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
+      "/api/recommendations?status=recommended&source_id=14&limit=24&offset=0&search=starlight&genre=Fantasy&author_familiarity=read_authors&release_status=published",
+    ]);
+    expect(sourceSlice.discover_filtered_slice).toBeNull();
+    expect(sourceSlice.discover_source_slice).toMatchObject({
+      source_id: 14,
+      q: "starlight",
+      genre: "Fantasy",
+      author_familiarity: "read_authors",
+      release_status: "published",
+    });
+
+    // 3. Combined similar_to_read + source + genre + q + author_familiarity + release_status -> discover_similar_slice
+    requestedPaths.length = 0;
+    const similarSlice = (await load({
+      url: new URL(
+        "http://afterword.test/?source=14&similar_to_read=10&genre=Fantasy&q=starlight&author_familiarity=new_authors&release_status=upcoming",
+      ),
+      locals: { user: null },
+    } as never)) as {
+      discover_similar_slice: Record<string, unknown> | null;
+      discover_source_slice: unknown;
+      discover_filtered_slice: unknown;
+    };
+    expect(requestedPaths.sort()).toEqual([
+      "/api/overview?recommendation_limit=24&decision_limit=24&view=sources&track_impressions=false&include_recommendation_genres=true",
+      "/api/recommendations?status=recommended&limit=24&offset=0&search=starlight&genre=Fantasy&source_id=14&similar_to_read=10&author_familiarity=new_authors&release_status=upcoming",
+    ]);
+    expect(similarSlice.discover_source_slice).toBeNull();
+    expect(similarSlice.discover_filtered_slice).toBeNull();
+    expect(similarSlice.discover_similar_slice).toMatchObject({
+      source_id: 14,
+      similar_to_read: 10,
+      q: "starlight",
+      genre: "Fantasy",
+      author_familiarity: "new_authors",
+      release_status: "upcoming",
+    });
+
+    // 4. Paused source + genre still populates recommendation_genres
+    requestedPaths.length = 0;
+    const pausedSourceWithGenre = (await load({
+      url: new URL("http://afterword.test/?source=19&genre=Fantasy"),
+      locals: { user: null },
+    } as never)) as {
+      recommendation_genres: string[];
+      discover_source_notice: unknown;
+      discover_source_slice: unknown;
+    };
+    expect(pausedSourceWithGenre.recommendation_genres).toEqual([
+      "Fantasy",
+      "Mystery",
+      "Romance",
+      "Science Fiction",
+    ]);
+    expect(pausedSourceWithGenre.discover_source_notice).toEqual({
+      reason: "paused",
+      source_id: 19,
+      label: "Paused Speculative Feed",
+    });
+    expect(pausedSourceWithGenre.discover_source_slice).toBeNull();
   });
   it("saves and deletes filter presets via /api/settings/filter-presets and returns profile deltas", async () => {
     const engineCalls: Array<{ method: string; body: Record<string, unknown> }> = [];

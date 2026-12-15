@@ -1415,7 +1415,7 @@ def _reconstruct_impression_outcomes(
     if non_completion_events:
         candidate_impressions = context.get("candidate_impressions", ())
         non_completion_for_state = sorted(
-            non_completion_events,
+            (*non_completion_events, *shortlist_events),
             key=lambda item: (
                 _time_sort_key(item["event"].get("occurred_at"))[0],
                 abs(_outcome_seq(item["event"])),
@@ -1427,10 +1427,11 @@ def _reconstruct_impression_outcomes(
             if _is_at_or_after(ev.get("occurred_at"), cutoff):
                 continue
             ev_type = str(ev.get("event_type") or "")
-            if ev_type != "dnf":
-                continue
             if _is_undo_compensation_event(ev):
-                if active_non_completion is not None:
+                if ev_type in {"restore", "save", "reject", "maybe_later"}:
+                    active_non_completion = None
+                    continue
+                if ev_type != "dnf" or active_non_completion is not None:
                     continue
                 stored = item.get("outcome")
                 archived = item.get("archived_outcome")
@@ -1469,6 +1470,12 @@ def _reconstruct_impression_outcomes(
 
             decision_id = item.get("decision_id")
             if _is_decision_undone_at(decision_id, undo_by_decision, cutoff):
+                continue
+
+            if ev_type in {"restore", "save", "reject", "maybe_later"}:
+                active_non_completion = None
+                continue
+            if ev_type != "dnf":
                 continue
 
             stored = item.get("outcome")
