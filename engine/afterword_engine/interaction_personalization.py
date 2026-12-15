@@ -127,6 +127,121 @@ _NONINFORMATIVE_SUBJECTS = NOISE_SUBJECTS | {
 }
 
 
+_MAX_SQLITE_INT64 = (1 << 63) - 1
+_READ_EXCLUSION_BATCH_SIZE = 500
+
+
+def _parse_positive_ascii_int64(token: str) -> int | None:
+    if not token or not token.isascii() or not token.isdigit():
+        return None
+    parsed = int(token)
+    if parsed <= 0 or parsed > _MAX_SQLITE_INT64:
+        return None
+    return parsed
+
+
+def _parse_read_id_from_event_key(event_key: object) -> int | None:
+    key = str(event_key or "").strip()
+    if not key:
+        return None
+    if key.startswith("read:"):
+        parts = key.split(":")
+        if len(parts) >= 2:
+            return _parse_positive_ascii_int64(parts[1])
+        return None
+    if key.startswith("manual-read:"):
+        parts = key.split(":")
+        if len(parts) >= 3:
+            return _parse_positive_ascii_int64(parts[-1])
+        return None
+    return None
+
+
+def _annotate_read_event_exclusions(
+    loaded_events: list[dict[str, Any]],
+    fetch,
+) -> list[dict[str, Any]]:
+    read_events = [
+        event
+        for event in loaded_events
+        if str(event.get("event_type") or "").casefold() == "read"
+    ]
+    if not read_events:
+        return loaded_events
+
+    event_ids: list[int] = []
+    for event in read_events:
+        raw_id = event.get("id")
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool) and 0 < raw_id <= _MAX_SQLITE_INT64:
+            event_ids.append(raw_id)
+
+    outcome_read_ids_by_event: dict[int, set[int]] = defaultdict(set)
+    unique_event_ids = sorted(set(event_ids))
+    for start in range(0, len(unique_event_ids), _READ_EXCLUSION_BATCH_SIZE):
+        batch = unique_event_ids[start : start + _READ_EXCLUSION_BATCH_SIZE]
+        if not batch:
+            continue
+        marks = ",".join("?" for _ in batch)
+        try:
+            outcome_rows = fetch(
+                f"SELECT event_id,read_id FROM recommendation_outcomes "
+                f"WHERE read_id IS NOT NULL AND event_id IN ({marks})",
+                tuple(batch),
+            )
+        except sqlite3.OperationalError:
+            break
+        for item in outcome_rows:
+            ev_id = item.get("event_id")
+            rid = item.get("read_id")
+            if (
+                isinstance(ev_id, int)
+                and not isinstance(ev_id, bool)
+                and isinstance(rid, int)
+                and not isinstance(rid, bool)
+                and 0 < rid <= _MAX_SQLITE_INT64
+            ):
+                outcome_read_ids_by_event[ev_id].add(rid)
+
+    linked_read_ids_per_event: list[set[int]] = []
+    all_read_ids: set[int] = set()
+    for event in read_events:
+        linked: set[int] = set()
+        raw_id = event.get("id")
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+            linked.update(outcome_read_ids_by_event.get(raw_id, ()))
+        key_read_id = _parse_read_id_from_event_key(event.get("event_key"))
+        if key_read_id is not None:
+            linked.add(key_read_id)
+        linked_read_ids_per_event.append(linked)
+        all_read_ids.update(linked)
+
+    excluded_read_ids: set[int] = set()
+    sorted_read_ids = sorted(all_read_ids)
+    for start in range(0, len(sorted_read_ids), _READ_EXCLUSION_BATCH_SIZE):
+        batch = sorted_read_ids[start : start + _READ_EXCLUSION_BATCH_SIZE]
+        if not batch:
+            continue
+        marks = ",".join("?" for _ in batch)
+        try:
+            excluded_rows = fetch(
+                f"SELECT id FROM reads "
+                f"WHERE COALESCE(exclude_from_recommendations, 0) != 0 AND id IN ({marks})",
+                tuple(batch),
+            )
+        except sqlite3.OperationalError:
+            break
+        for item in excluded_rows:
+            rid = item.get("id")
+            if isinstance(rid, int) and not isinstance(rid, bool):
+                excluded_read_ids.add(rid)
+
+    for event, linked in zip(read_events, linked_read_ids_per_event, strict=True):
+        event["exclude_from_recommendations"] = any(
+            rid in excluded_read_ids for rid in linked
+        )
+    return loaded_events
+
+
 def load_interaction_events(
     connection=None,
     *,
@@ -172,9 +287,13 @@ def load_interaction_events(
         ) DESC,id DESC
         LIMIT ?
     """
-    if connection is not None:
-        return [dict(item) for item in connection.execute(query, values).fetchall()]
-    return rows(query, values)
+    fetch = (
+        (lambda sql, params=(): [dict(item) for item in connection.execute(sql, params).fetchall()])
+        if connection is not None
+        else rows
+    )
+    loaded = fetch(query, values)
+    return _annotate_read_event_exclusions(loaded, fetch)
 
 
 class _CachedCandidateVectorMap(dict[int, np.ndarray]):
@@ -413,6 +532,11 @@ def _event_label(event: dict[str, Any]) -> tuple[float | None, float]:
         # Acquisition is meaningful intent, but weaker evidence of enjoyment.
         return 1.0, 0.7
     if event_type == "read":
+        if bool(event.get("exclude_from_recommendations")):
+            # Excluded reads remain in _latest_observations so they supersede
+            # earlier saves or imports for the same work without contributing
+            # rating, author, or subject signals.
+            return None, 0.0
         try:
             rating = float(event.get("value"))
         except (TypeError, ValueError):

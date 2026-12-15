@@ -110,7 +110,8 @@ def _fixture_connection(snapshot: Mapping[str, Any]) -> sqlite3.Connection:
             id INTEGER PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL,
             additional_authors TEXT NOT NULL DEFAULT '',
             rating REAL, read_at TEXT, isbn TEXT, source TEXT NOT NULL DEFAULT '',
-            created_at TEXT, openlibrary_work_id TEXT
+            created_at TEXT, openlibrary_work_id TEXT,
+            exclude_from_recommendations INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE read_metadata (
             read_id INTEGER PRIMARY KEY, verified_work_id TEXT NOT NULL DEFAULT '',
@@ -194,8 +195,9 @@ def _fixture_connection(snapshot: Mapping[str, Any]) -> sqlite3.Connection:
     )
     con.executemany(
         """INSERT INTO reads(
-            id,title,author,additional_authors,rating,read_at,isbn,source,created_at,openlibrary_work_id
-        ) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            id,title,author,additional_authors,rating,read_at,isbn,source,created_at,openlibrary_work_id,
+            exclude_from_recommendations
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
         [
             (
                 int(item["id"]), str(item.get("title") or ""),
@@ -203,6 +205,7 @@ def _fixture_connection(snapshot: Mapping[str, Any]) -> sqlite3.Connection:
                 item.get("rating"), item.get("read_at"),
                 item.get("isbn"), str(item.get("source") or ""), item.get("created_at"),
                 item.get("openlibrary_work_id"),
+                int(bool(item.get("exclude_from_recommendations"))),
             )
             for item in snapshot.get("reads", [])
         ],
@@ -672,7 +675,8 @@ def _recomputed_arms(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     rated_reads = [
         dict(item) for item in connection.execute(
-            "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
+            "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 "
+            "AND COALESCE(exclude_from_recommendations, 0) = 0 ORDER BY id"
         ).fetchall()
     ]
     active = _score_eligible_candidates(connection)
@@ -1068,7 +1072,8 @@ def _run_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             events = load_interaction_events(connection)
             rated_reads = [
                 dict(item) for item in connection.execute(
-                    "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 ORDER BY id"
+                    "SELECT * FROM reads WHERE rating > 0 AND rating <= 5 "
+                    "AND COALESCE(exclude_from_recommendations, 0) = 0 ORDER BY id"
                 ).fetchall()
             ]
             active = _score_eligible_candidates(connection)

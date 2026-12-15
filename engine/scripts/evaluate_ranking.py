@@ -394,8 +394,17 @@ def prepare(data, backend, model, min_history=100):
         data.get("read_metadata", []),
     )
     valid = []
-    excluded = {"unrated": 0, "undated": 0, "missing_or_stale_vector": 0, "duplicate_work": 0}
+    excluded = {
+        "excluded_from_recommendations": 0,
+        "unrated": 0,
+        "undated": 0,
+        "missing_or_stale_vector": 0,
+        "duplicate_work": 0,
+    }
     for item in projected_reads:
+        if bool(item.get("exclude_from_recommendations")):
+            excluded["excluded_from_recommendations"] += 1
+            continue
         if item.get("rating") is None or not 0 < float(item["rating"]) <= 5:
             excluded["unrated"] += 1
             continue

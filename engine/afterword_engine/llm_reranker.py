@@ -1298,6 +1298,9 @@ def _resolve_active_discovery_decisions(
                     "genres": winner["genres"] or merged_genres,
                     "raw_event": {**merged_raw, **winner["raw_event"]},
                     "is_fallback": False,
+                    "exclude_from_recommendations": bool(
+                        winner.get("exclude_from_recommendations")
+                    ),
                 }
             )
             continue
@@ -1314,6 +1317,9 @@ def _resolve_active_discovery_decisions(
                 "genres": merged_genres,
                 "raw_event": merged_raw,
                 "is_fallback": is_fallback,
+                "exclude_from_recommendations": bool(
+                    event.get("exclude_from_recommendations")
+                ),
             }
         )
 
@@ -1394,6 +1400,8 @@ def _build_rerank_prompt_data(
         if seen_reads.matches_index(r_keys):
             continue
         seen_reads.update(r_keys)
+        if bool(r.get("exclude_from_recommendations")):
+            continue
         rating = _safe_float(r.get("rating"))
         if rating is None:
             continue
@@ -1446,6 +1454,11 @@ def _build_rerank_prompt_data(
             continue
         author = decision["author"]
         if event_type == "read":
+            if bool(decision.get("exclude_from_recommendations")) or bool(
+                (decision.get("raw_event") or {}).get("exclude_from_recommendations")
+            ):
+                seen_reads.update(decision["keys"])
+                continue
             rating = decision["value"]
             if rating is not None and not seen_reads.matches_index(decision["keys"]):
                 seen_reads.update(decision["keys"])
@@ -2427,6 +2440,7 @@ def _build_cache_key(
             str(r.get("author") or ""),
             _safe_float(r.get("rating")),
             str(r.get("read_at") or ""),
+            bool(r.get("exclude_from_recommendations")),
         )
         for r in reads
         if isinstance(r, Mapping)
@@ -2443,6 +2457,10 @@ def _build_cache_key(
             d["value"],
             d["title"],
             d["author"],
+            bool(
+                d.get("exclude_from_recommendations")
+                or (d.get("raw_event") or {}).get("exclude_from_recommendations")
+            ),
         )
         for d in resolved_decisions
     ]

@@ -30,7 +30,12 @@ from afterword_engine.scoring import document
 
 
 def audit(capture: dict, provenance: dict) -> dict:
-    reads = [dict(item) for item in capture['reads'] if 1 <= float(item.get('rating') or 0) <= 5]
+    reads = [
+        dict(item)
+        for item in capture['reads']
+        if not bool(item.get('exclude_from_recommendations'))
+        and 1 <= float(item.get('rating') or 0) <= 5
+    ]
     excluded = ReadIdentityIndex.from_reads(
         read_identity_rows_with_current_verified_work_ids(
             capture['reads'], capture.get('read_metadata', [])

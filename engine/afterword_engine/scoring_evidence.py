@@ -85,6 +85,7 @@ _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 READ_FIELDS = (
     "id", "title", "author", "additional_authors", "rating", "read_at", "isbn",
     "openlibrary_work_id", "genres", "description", "first_publication_year", "publication_work_id",
+    "exclude_from_recommendations",
 )
 IDENTITY_READ_FIELDS = (
     "id", "title", "author", "additional_authors", "isbn", "openlibrary_work_id",
