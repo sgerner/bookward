@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from typing import Any
 from urllib.parse import quote, urlsplit
 from .config import settings
 from .covers import (
@@ -40,6 +41,7 @@ from .identity import (
     normalize_key,
 )
 from .isbn import isbn_parts_from_amazon_url
+from .read_dates import read_day
 from .secret_diagnostics import decode_setting_value, diagnose_private_settings
 from .overlap_migration import (
     REVERSIBLE_OVERLAP_MIGRATION_MARKER,
@@ -147,6 +149,7 @@ CANDIDATES_NOTE_MIGRATION_VERSION = 50
 PAGE_COUNT_MIGRATION_VERSION = 51
 READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION = 52
 PERSONAL_TAGS_MIGRATION_VERSION = 53
+READ_COMPLETIONS_MIGRATION_VERSION = 54
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2443,6 +2446,28 @@ MIGRATIONS = [
         """
         ALTER TABLE candidates ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
         ALTER TABLE reads ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+        """,
+    ),
+    (
+        READ_COMPLETIONS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS read_completions (
+            id INTEGER PRIMARY KEY,
+            read_id INTEGER NOT NULL REFERENCES reads(id) ON DELETE CASCADE,
+            read_at TEXT,
+            rating REAL,
+            review TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_read_completions_read_id_read_at
+            ON read_completions(read_id, read_at DESC);
+        INSERT INTO read_completions (read_id, read_at, rating, review, source, created_at)
+        SELECT r.id, r.read_at, r.rating, COALESCE(r.review, ''), r.source, r.created_at
+        FROM reads r
+        WHERE NOT EXISTS (
+            SELECT 1 FROM read_completions rc WHERE rc.read_id = r.id
+        );
         """,
     ),
 ]
@@ -5154,6 +5179,13 @@ def initialize(*, seed_demo: bool = True):
                 VALUES(?,?,?,?,?,?,?, ?,?,?,?,'recommended',?)""", (item["title"], item["author"], item["description"], fallback_cover_url(item["title"], item["author"], item.get("cover_url", ""), item.get("source_url", "")), canonical_book_source_url(item["title"], item["author"], item.get("source_url", "")), builtin_id, release_date, "demo", json.dumps(item["genres"]), item["score"], json.dumps(item["explanation"]), normalize_key(item["title"], item["author"])))
             for title, author, rating in [("Sea of Tranquility","Emily St. John Mandel",5),("The Fifth Season","N. K. Jemisin",5),("Piranesi","Susanna Clarke",4.5),("The Only Good Indians","Stephen Graham Jones",4)]:
                 con.execute("INSERT OR IGNORE INTO reads(title,author,rating,source) VALUES(?,?,?,'demo')", (title,author,rating))
+            if _table_exists(con, "read_completions"):
+                con.execute(
+                    "INSERT INTO read_completions (read_id, read_at, rating, review, source, created_at) "
+                    "SELECT r.id, r.read_at, r.rating, COALESCE(r.review, ''), r.source, r.created_at "
+                    "FROM reads r "
+                    "WHERE NOT EXISTS (SELECT 1 FROM read_completions rc WHERE rc.read_id = r.id)"
+                )
         # Built-in demo rows are curated and do not need an external catalog
         # round-trip before the first recommendation is visible.  All rows
         # discovered from a source remain pending until the quality worker
@@ -7079,3 +7111,243 @@ def reset_profile_history(
         "score_job_id": score_job_id,
         **purged,
     }
+
+
+def _table_exists(con: sqlite3.Connection, table_name: str) -> bool:
+    return (
+        con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+            (table_name,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _normalize_completion_rating(raw: object) -> int | float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        numeric = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if numeric != numeric or numeric <= 0:
+        return None
+    return int(numeric) if numeric.is_integer() else numeric
+
+
+def serialize_read_completion(row: Mapping[str, Any]) -> dict[str, Any]:
+    raw_read_at = row.get("read_at")
+    read_at_value = str(raw_read_at).strip() or None if raw_read_at is not None else None
+    return {
+        "id": int(row["id"]),
+        "read_id": int(row["read_id"]),
+        "read_at": read_at_value,
+        "rating": _normalize_completion_rating(row.get("rating")),
+        "review": str(row.get("review") or ""),
+        "source": str(row.get("source") or ""),
+        "created_at": str(row.get("created_at") or ""),
+    }
+
+
+def completion_recency_key(row: Mapping[str, Any]) -> tuple[int, int, str, str, int]:
+    """Sort key where larger tuples represent newer completions."""
+    raw_read_at = row.get("read_at")
+    read_at_str = str(raw_read_at).strip() if raw_read_at is not None else ""
+    day = read_day(read_at_str) if read_at_str else None
+    has_date = 1 if day is not None else 0
+    ordinal = day.toordinal() if day is not None else 0
+    created_at = str(row.get("created_at") or "")
+    row_id = int(row.get("id") or 0)
+    return (has_date, ordinal, read_at_str, created_at, row_id)
+
+
+def fetch_read_completions_map(
+    con: sqlite3.Connection,
+    read_ids: Collection[int] | None = None,
+) -> dict[int, list[dict[str, Any]]]:
+    """Batch-load read_completions grouped by read_id, ordered newest first."""
+    if not _table_exists(con, "read_completions"):
+        return {}
+    if read_ids is not None:
+        unique_ids = sorted({int(rid) for rid in read_ids if int(rid) > 0})
+        if not unique_ids:
+            return {}
+        fetched: list[sqlite3.Row] = []
+        chunk_size = 500
+        for start in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            fetched.extend(
+                con.execute(
+                    "SELECT id, read_id, read_at, rating, review, source, created_at "
+                    f"FROM read_completions WHERE read_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+            )
+    else:
+        fetched = con.execute(
+            "SELECT id, read_id, read_at, rating, review, source, created_at "
+            "FROM read_completions"
+        ).fetchall()
+
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for row in fetched:
+        serialized = serialize_read_completion(dict(row))
+        grouped.setdefault(serialized["read_id"], []).append(serialized)
+    for completions in grouped.values():
+        completions.sort(key=completion_recency_key, reverse=True)
+    return grouped
+
+
+def sync_read_from_completions(
+    con: sqlite3.Connection,
+    read_id: int,
+) -> dict[str, Any] | None:
+    """Synchronize reads.read_at, reads.rating, and reads.review from the newest completion."""
+    if not _table_exists(con, "read_completions"):
+        return None
+    completion_rows = [
+        dict(row)
+        for row in con.execute(
+            "SELECT id, read_id, read_at, rating, review, source, created_at "
+            "FROM read_completions WHERE read_id=?",
+            (read_id,),
+        ).fetchall()
+    ]
+    if not completion_rows:
+        return None
+    completion_rows.sort(key=completion_recency_key, reverse=True)
+    newest = completion_rows[0]
+    effective_rating = next(
+        (row.get("rating") for row in completion_rows if row.get("rating") is not None),
+        None,
+    )
+    effective_review = next(
+        (str(row.get("review") or "") for row in completion_rows if str(row.get("review") or "").strip()),
+        "",
+    )
+    con.execute(
+        "UPDATE reads SET read_at=?, rating=?, review=? WHERE id=?",
+        (
+            newest.get("read_at"),
+            effective_rating,
+            effective_review,
+            read_id,
+        ),
+    )
+    synced = serialize_read_completion(newest)
+    synced["rating"] = _normalize_completion_rating(effective_rating)
+    synced["review"] = effective_review
+    return synced
+
+
+def upsert_read_completion(
+    con: sqlite3.Connection,
+    read_id: int,
+    *,
+    read_at: str | None,
+    rating: float | None,
+    review: str,
+    source: str,
+) -> tuple[int, bool]:
+    """Insert or deduplicate a read_completions row for ``read_id``.
+
+    Returns ``(completion_id, created)``.
+    """
+    if not _table_exists(con, "read_completions"):
+        return 0, False
+    normalized_read_at = str(read_at).strip() or None if read_at is not None else None
+    normalized_review = str(review or "")
+    existing_rows = [
+        dict(row)
+        for row in con.execute(
+            "SELECT id, read_id, read_at, rating, review, source, created_at "
+            "FROM read_completions WHERE read_id=?",
+            (read_id,),
+        ).fetchall()
+    ]
+
+    match: dict[str, Any] | None = None
+    if normalized_read_at is not None:
+        for row in existing_rows:
+            existing_read_at = (
+                str(row["read_at"]).strip() or None if row.get("read_at") is not None else None
+            )
+            if existing_read_at == normalized_read_at:
+                match = row
+                break
+        if (
+            match is None
+            and len(existing_rows) == 1
+            and not (str(existing_rows[0].get("read_at") or "").strip())
+            and not str(existing_rows[0].get("review") or "").strip()
+            and (
+                existing_rows[0].get("rating") is None
+                or rating is None
+                or float(existing_rows[0]["rating"]) == float(rating)
+            )
+        ):
+            # Upgrade a single undated placeholder row when a dated completion arrives.
+            match = existing_rows[0]
+    else:
+        if existing_rows:
+            existing_rows.sort(key=completion_recency_key, reverse=True)
+            match = existing_rows[0]
+
+    if match is not None:
+        target_read_at = normalized_read_at if normalized_read_at is not None else match.get("read_at")
+        target_rating = rating if rating is not None else match.get("rating")
+        target_review = normalized_review if normalized_review else str(match.get("review") or "")
+        con.execute(
+            "UPDATE read_completions SET read_at=?, rating=?, review=? WHERE id=?",
+            (target_read_at, target_rating, target_review, int(match["id"])),
+        )
+        return int(match["id"]), False
+
+    cursor = con.execute(
+        "INSERT INTO read_completions (read_id, read_at, rating, review, source) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (read_id, normalized_read_at, rating, normalized_review, str(source or "manual")),
+    )
+    return int(cursor.lastrowid or 0), True
+
+
+def sync_latest_completion_from_read(
+    con: sqlite3.Connection,
+    read_id: int,
+    *,
+    read_at: str | None,
+    rating: float | None,
+    review: str,
+    source: str,
+    read_at_updated: bool = False,
+    rating_updated: bool = False,
+    review_updated: bool = False,
+) -> None:
+    """Keep the newest read_completions row synced with PUT /api/reading-history/{read_id}."""
+    if not _table_exists(con, "read_completions"):
+        return
+    existing_rows = [
+        dict(row)
+        for row in con.execute(
+            "SELECT id, read_id, read_at, rating, review, source, created_at "
+            "FROM read_completions WHERE read_id=?",
+            (read_id,),
+        ).fetchall()
+    ]
+    if not existing_rows:
+        con.execute(
+            "INSERT INTO read_completions (read_id, read_at, rating, review, source) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (read_id, read_at, rating, str(review or ""), str(source or "manual")),
+        )
+        return
+    newest = max(existing_rows, key=completion_recency_key)
+    next_read_at = read_at if read_at_updated else newest.get("read_at")
+    next_rating = rating if rating_updated else newest.get("rating")
+    next_review = str(review or "") if review_updated else str(newest.get("review") or "")
+    con.execute(
+        "UPDATE read_completions SET read_at=?, rating=?, review=? WHERE id=?",
+        (next_read_at, next_rating, next_review, int(newest["id"])),
+    )
+

@@ -1,4 +1,5 @@
 import type { RequestHandler } from "./$types";
+import type { ReadCompletion } from "#lib/components/reader/types.js";
 import { engineStatus, engine } from "#lib/server/engine.js";
 
 type ReadingHistoryItem = {
@@ -13,6 +14,7 @@ type ReadingHistoryItem = {
   created_at: string;
   review?: string;
   tags?: string[];
+  completions?: ReadCompletion[];
   rank_score: number | null;
   algorithm_score: number | null;
   algorithm_explanation: string[];

@@ -32,11 +32,16 @@ export const STAR_BAND_DEFINITIONS: readonly StarBandDefinition[] = [
   { key: "unrated", label: "Unrated" },
 ] as const;
 
+export type TasteSummaryCompletionLike = {
+  read_at: string | null;
+};
+
 export type TasteSummarySourceItem = {
   author: string;
   additional_authors?: string | null;
   rating: number | null;
   read_at: string | null;
+  completions?: readonly TasteSummaryCompletionLike[];
 };
 
 export type RatingBandSummary = {
@@ -154,14 +159,27 @@ export function matchesAuthorFilter(
   );
 }
 
+function extractItemCompletionYears(
+  item: Pick<TasteSummarySourceItem, "read_at" | "completions">,
+): Array<string | null> {
+  if (Array.isArray(item.completions) && item.completions.length > 0) {
+    return item.completions.map((completion) =>
+      extractCompletionYear(completion.read_at),
+    );
+  }
+  return [extractCompletionYear(item.read_at)];
+}
+
 export function matchesYearFilter(
-  item: Pick<TasteSummarySourceItem, "read_at">,
+  item: Pick<TasteSummarySourceItem, "read_at" | "completions">,
   yearFilter: ReadingHistoryYearFilter,
 ): boolean {
   if (yearFilter === "all") return true;
-  const year = extractCompletionYear(item.read_at);
-  if (yearFilter === "undated") return year === null;
-  return year === yearFilter;
+  const years = extractItemCompletionYears(item);
+  if (yearFilter === "undated") {
+    return years.every((year) => year === null);
+  }
+  return years.some((year) => year === yearFilter);
 }
 
 export function computeReadingHistoryTasteSummary(
@@ -225,11 +243,13 @@ export function computeReadingHistoryTasteSummary(
       }
     }
 
-    const year = extractCompletionYear(item.read_at);
-    if (year === null) {
-      undatedCount += 1;
-    } else {
-      yearCounts.set(year, (yearCounts.get(year) ?? 0) + 1);
+    const itemYears = extractItemCompletionYears(item);
+    for (const year of itemYears) {
+      if (year === null) {
+        undatedCount += 1;
+      } else {
+        yearCounts.set(year, (yearCounts.get(year) ?? 0) + 1);
+      }
     }
   }
 

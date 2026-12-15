@@ -682,6 +682,7 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
         "review",
         "exclude_from_recommendations",
         "tags",
+        "completions",
         "rank_score",
         "algorithm_score",
         "algorithm_explanation",

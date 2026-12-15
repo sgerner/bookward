@@ -1209,6 +1209,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         MIGRATIONS,
         PAGE_COUNT_MIGRATION_VERSION,
         PERSONAL_TAGS_MIGRATION_VERSION,
+        READ_COMPLETIONS_MIGRATION_VERSION,
         READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION,
         READS_REVIEW_MIGRATION_VERSION,
         rows,
@@ -1227,6 +1228,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         < PAGE_COUNT_MIGRATION_VERSION
         < READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION
         < PERSONAL_TAGS_MIGRATION_VERSION
+        < READ_COMPLETIONS_MIGRATION_VERSION
         == MIGRATIONS[-1][0]
         == len(MIGRATIONS)
     )

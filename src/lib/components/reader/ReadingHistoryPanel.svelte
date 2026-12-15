@@ -118,7 +118,7 @@
 
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, BookOpen, ChevronDown, Plus, RefreshCw, Sparkles, Tag, Trash, X } from "@lucide/svelte";
+  import { ArrowRight, BookOpen, ChevronDown, ChevronUp, Pencil, Plus, RefreshCw, Sparkles, Star, Tag, Trash, X } from "@lucide/svelte";
   import FormField from "#lib/components/FormField.svelte";
   import { focusFirstInvalidControl } from "#lib/form-errors.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
@@ -190,12 +190,13 @@
     getSharedRatingSession,
     getSharedReviewSession,
     markCachedReadingHistoryExclusion,
+    markCachedReadingHistoryItem,
     markCachedReadingHistoryTags,
     notifyCachedReadingHistoryItems,
     subscribeCachedReadingHistoryItems,
     type ReviewSessionState,
   } from "./shared-rating-session.js";
-  import type { RemoveReadBookItem } from "./types.js";
+  import type { ReadCompletion, RemoveReadBookItem } from "./types.js";
 
   let {
     cacheKey,
@@ -301,6 +302,454 @@
   let readTagInputs = $state<Record<number, string>>({});
   let readTagErrors = $state<Record<number, string>>({});
   let pendingReadTagsIds = $state<Set<number>>(new Set());
+  let openReadHistoryIds = $state<Set<number>>(new Set());
+  let openNewReadthroughIds = $state<Set<number>>(new Set());
+  let newReadthroughDrafts = $state<
+    Record<number, { read_at: string; rating: number | null; review: string }>
+  >({});
+  let newReadthroughErrors = $state<Record<number, string>>({});
+  let editingCompletionByReadId = $state<
+    Record<number, { id: number; read_at: string; rating: number | null; review: string }>
+  >({});
+  let editCompletionErrors = $state<Record<number, string>>({});
+  let completionActionErrors = $state<Record<number, string>>({});
+  let pendingCompletionReadIds = $state<Set<number>>(new Set());
+
+  function getItemCompletions(item: ReadingHistoryItem): ReadCompletion[] {
+    if (Array.isArray(item.completions) && item.completions.length > 0) {
+      return item.completions;
+    }
+    return [
+      {
+        id: 0,
+        read_id: item.id,
+        read_at: item.read_at,
+        rating: item.rating,
+        review: item.review ?? "",
+        source: item.source,
+        created_at: item.created_at,
+      },
+    ];
+  }
+
+  function toggleReadHistoryPanel(readId: number) {
+    const next = new Set(openReadHistoryIds);
+    if (next.has(readId)) {
+      next.delete(readId);
+    } else {
+      next.add(readId);
+    }
+    openReadHistoryIds = next;
+  }
+
+  async function openNewReadthroughForm(item: ReadingHistoryItem) {
+    const nextOpenHistory = new Set(openReadHistoryIds);
+    nextOpenHistory.add(item.id);
+    openReadHistoryIds = nextOpenHistory;
+
+    const nextOpenForm = new Set(openNewReadthroughIds);
+    nextOpenForm.add(item.id);
+    openNewReadthroughIds = nextOpenForm;
+
+    if (!Object.prototype.hasOwnProperty.call(newReadthroughDrafts, item.id)) {
+      newReadthroughDrafts = {
+        ...newReadthroughDrafts,
+        [item.id]: {
+          read_at: formatLocalIsoDate(),
+          rating: item.rating,
+          review: "",
+        },
+      };
+    }
+    clearNewReadthroughError(item.id);
+    clearCompletionActionError(item.id);
+    await tick();
+    if (typeof document !== "undefined") {
+      document.getElementById(`new-readthrough-date-${item.id}`)?.focus();
+    }
+  }
+
+  function closeNewReadthroughForm(readId: number) {
+    if (openNewReadthroughIds.has(readId)) {
+      const next = new Set(openNewReadthroughIds);
+      next.delete(readId);
+      openNewReadthroughIds = next;
+    }
+    if (readId in newReadthroughDrafts) {
+      const nextDrafts = { ...newReadthroughDrafts };
+      delete nextDrafts[readId];
+      newReadthroughDrafts = nextDrafts;
+    }
+    clearNewReadthroughError(readId);
+  }
+
+  function clearNewReadthroughError(readId: number) {
+    if (!(readId in newReadthroughErrors)) return;
+    const next = { ...newReadthroughErrors };
+    delete next[readId];
+    newReadthroughErrors = next;
+  }
+
+  function clearEditCompletionError(readId: number) {
+    if (!(readId in editCompletionErrors)) return;
+    const next = { ...editCompletionErrors };
+    delete next[readId];
+    editCompletionErrors = next;
+  }
+
+  function clearCompletionActionError(readId: number) {
+    if (!(readId in completionActionErrors)) return;
+    const next = { ...completionActionErrors };
+    delete next[readId];
+    completionActionErrors = next;
+  }
+
+  async function openEditCompletionForm(item: ReadingHistoryItem, completion: ReadCompletion) {
+    editingCompletionByReadId = {
+      ...editingCompletionByReadId,
+      [item.id]: {
+        id: completion.id,
+        read_at: toReadAtInputValue(completion.read_at),
+        rating: completion.rating,
+        review: completion.review ?? "",
+      },
+    };
+    clearEditCompletionError(item.id);
+    clearCompletionActionError(item.id);
+    await tick();
+    if (typeof document !== "undefined") {
+      document.getElementById(`edit-completion-date-${item.id}-${completion.id}`)?.focus();
+    }
+  }
+
+  function closeEditCompletionForm(readId: number) {
+    if (readId in editingCompletionByReadId) {
+      const next = { ...editingCompletionByReadId };
+      delete next[readId];
+      editingCompletionByReadId = next;
+    }
+    clearEditCompletionError(readId);
+  }
+
+  function applyCommittedCompletionItem(
+    requestCacheKey: object,
+    item: ReadingHistoryItem,
+    committedItem: ReadingHistoryItem,
+    jobId: string | null | undefined,
+    actionKey: string,
+    trackedSeq?: number,
+  ) {
+    const patch: Partial<ReadingHistoryItem> = {
+      read_at: committedItem.read_at,
+      rating: committedItem.rating,
+      review: committedItem.review ?? "",
+      source: committedItem.source || item.source,
+      completions: committedItem.completions ?? item.completions,
+    };
+    markCachedReadingHistoryItem(requestCacheKey, item.id, patch);
+    readingHistory = readingHistory.map((entry) =>
+      entry.id === item.id ? { ...entry, ...patch } : entry,
+    );
+    if (committedItem.rating !== item.rating) {
+      onHistoryItemRated?.(item.id, committedItem.rating);
+    }
+    if (committedItem.read_at !== item.read_at || committedItem.source !== item.source) {
+      onHistoryItemDateChanged?.(item.id, {
+        read_at: committedItem.read_at,
+        source: committedItem.source,
+      });
+    }
+    if (jobId) {
+      invalidateReadingHistoryScores();
+      onScoreJobQueued?.(actionKey, { job_id: jobId }, trackedSeq);
+    }
+  }
+
+  async function submitNewReadthrough(item: ReadingHistoryItem) {
+    if (pendingCompletionReadIds.has(item.id)) return;
+    const draft = newReadthroughDrafts[item.id] ?? {
+      read_at: "",
+      rating: null,
+      review: "",
+    };
+    onRefreshToday?.();
+    const timeZone = resolveBrowserTimeZone() || browserTimeZone;
+    const rawDate = draft.read_at.trim();
+    const parsedDate =
+      rawDate === ""
+        ? ({ ok: true, value: null } as const)
+        : parseOptionalReadAtInput(rawDate, timeZone);
+    if (!parsedDate.ok) {
+      newReadthroughErrors = {
+        ...newReadthroughErrors,
+        [item.id]: parsedDate.message,
+      };
+      return;
+    }
+    const normalizedNote = normalizeReadReview(draft.review);
+    if (normalizedNote.length > MAX_READ_REVIEW_LENGTH) {
+      newReadthroughErrors = {
+        ...newReadthroughErrors,
+        [item.id]: REVIEW_LENGTH_VALIDATION_MESSAGE,
+      };
+      return;
+    }
+
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const actionKey = `reading-history-completion-add-${item.id}`;
+    const trackedMutation = beginScoreMutation?.(actionKey);
+
+    clearNewReadthroughError(item.id);
+    clearCompletionActionError(item.id);
+    const nextPending = new Set(pendingCompletionReadIds);
+    nextPending.add(item.id);
+    pendingCompletionReadIds = nextPending;
+
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          read_at: parsedDate.value ?? null,
+          rating: draft.rating,
+          review: normalizedNote,
+          ...(timeZone ? { timezone: timeZone } : {}),
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        completion?: ReadCompletion;
+        item?: ReadingHistoryItem;
+        job_id?: string | null;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok || !payload.item) {
+        throw new Error(
+          payloadErrorMessage(payload, "Readthrough could not be saved."),
+        );
+      }
+      if (!isStale()) {
+        applyCommittedCompletionItem(
+          requestCacheKey,
+          item,
+          payload.item,
+          payload.job_id,
+          actionKey,
+          trackedMutation?.seq,
+        );
+        closeNewReadthroughForm(item.id);
+        announceActionSuccess(`Added readthrough for ${item.title}.`);
+      }
+    } catch (error) {
+      const message = clientFetchErrorMessage(
+        error,
+        "Readthrough could not be saved.",
+      );
+      if (!isStale()) {
+        newReadthroughErrors = {
+          ...newReadthroughErrors,
+          [item.id]: message,
+        };
+        announceActionError(message);
+      }
+    } finally {
+      trackedMutation?.finish();
+      if (!isStale()) {
+        const remaining = new Set(pendingCompletionReadIds);
+        remaining.delete(item.id);
+        pendingCompletionReadIds = remaining;
+      }
+    }
+  }
+
+  async function submitEditCompletion(item: ReadingHistoryItem) {
+    if (pendingCompletionReadIds.has(item.id)) return;
+    const draft = editingCompletionByReadId[item.id];
+    if (!draft) return;
+
+    onRefreshToday?.();
+    const timeZone = resolveBrowserTimeZone() || browserTimeZone;
+    const rawDate = draft.read_at.trim();
+    const parsedDate =
+      rawDate === ""
+        ? ({ ok: true, value: null } as const)
+        : parseOptionalReadAtInput(rawDate, timeZone);
+    if (!parsedDate.ok) {
+      editCompletionErrors = {
+        ...editCompletionErrors,
+        [item.id]: parsedDate.message,
+      };
+      return;
+    }
+    const normalizedNote = normalizeReadReview(draft.review);
+    if (normalizedNote.length > MAX_READ_REVIEW_LENGTH) {
+      editCompletionErrors = {
+        ...editCompletionErrors,
+        [item.id]: REVIEW_LENGTH_VALIDATION_MESSAGE,
+      };
+      return;
+    }
+
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const actionKey = `reading-history-completion-edit-${item.id}-${draft.id}`;
+    const trackedMutation = beginScoreMutation?.(actionKey);
+
+    clearEditCompletionError(item.id);
+    clearCompletionActionError(item.id);
+    const nextPending = new Set(pendingCompletionReadIds);
+    nextPending.add(item.id);
+    pendingCompletionReadIds = nextPending;
+
+    try {
+      const response = await fetch(
+        `/api/reading-history/${item.id}/completions/${draft.id}`,
+        {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify({
+            read_at: parsedDate.value ?? null,
+            rating: draft.rating,
+            review: normalizedNote,
+            ...(timeZone ? { timezone: timeZone } : {}),
+          }),
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        completion?: ReadCompletion;
+        item?: ReadingHistoryItem;
+        job_id?: string | null;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok || !payload.item) {
+        throw new Error(
+          payloadErrorMessage(payload, "Readthrough could not be updated."),
+        );
+      }
+      if (!isStale()) {
+        applyCommittedCompletionItem(
+          requestCacheKey,
+          item,
+          payload.item,
+          payload.job_id,
+          actionKey,
+          trackedMutation?.seq,
+        );
+        closeEditCompletionForm(item.id);
+        announceActionSuccess(`Updated readthrough for ${item.title}.`);
+      }
+    } catch (error) {
+      const message = clientFetchErrorMessage(
+        error,
+        "Readthrough could not be updated.",
+      );
+      if (!isStale()) {
+        editCompletionErrors = {
+          ...editCompletionErrors,
+          [item.id]: message,
+        };
+        announceActionError(message);
+      }
+    } finally {
+      trackedMutation?.finish();
+      if (!isStale()) {
+        const remaining = new Set(pendingCompletionReadIds);
+        remaining.delete(item.id);
+        pendingCompletionReadIds = remaining;
+      }
+    }
+  }
+
+  async function deleteReadCompletion(
+    item: ReadingHistoryItem,
+    completion: ReadCompletion,
+  ) {
+    if (pendingCompletionReadIds.has(item.id)) return;
+    const completions = getItemCompletions(item);
+    if (completions.length <= 1 || completion.id <= 0) return;
+
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const actionKey = `reading-history-completion-delete-${item.id}-${completion.id}`;
+    const trackedMutation = beginScoreMutation?.(actionKey);
+
+    clearCompletionActionError(item.id);
+    const nextPending = new Set(pendingCompletionReadIds);
+    nextPending.add(item.id);
+    pendingCompletionReadIds = nextPending;
+
+    try {
+      const response = await fetch(
+        `/api/reading-history/${item.id}/completions/${completion.id}`,
+        {
+          method: "DELETE",
+          headers: profileHeaders,
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        deleted_id?: number;
+        item?: ReadingHistoryItem;
+        job_id?: string | null;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok || !payload.item) {
+        throw new Error(
+          payloadErrorMessage(payload, "Readthrough could not be deleted."),
+        );
+      }
+      if (!isStale()) {
+        if (editingCompletionByReadId[item.id]?.id === completion.id) {
+          closeEditCompletionForm(item.id);
+        }
+        applyCommittedCompletionItem(
+          requestCacheKey,
+          item,
+          payload.item,
+          payload.job_id,
+          actionKey,
+          trackedMutation?.seq,
+        );
+        announceActionSuccess(`Removed readthrough for ${item.title}.`);
+      }
+    } catch (error) {
+      const message = clientFetchErrorMessage(
+        error,
+        "Readthrough could not be deleted.",
+      );
+      if (!isStale()) {
+        completionActionErrors = {
+          ...completionActionErrors,
+          [item.id]: message,
+        };
+        announceActionError(message);
+      }
+    } finally {
+      trackedMutation?.finish();
+      if (!isStale()) {
+        const remaining = new Set(pendingCompletionReadIds);
+        remaining.delete(item.id);
+        pendingCompletionReadIds = remaining;
+      }
+    }
+  }
 
   function clearReadDateError(id: number) {
     if (!(id in readDateErrors)) return;
@@ -1666,6 +2115,12 @@
         {@const readTagInputValue = readTagInputs[item.id] ?? ""}
         {@const readTagsPending = pendingReadTagsIds.has(item.id)}
         {@const readTagError = readTagErrors[item.id]}
+        {@const itemCompletions = getItemCompletions(item)}
+        {@const readHistoryOpen = openReadHistoryIds.has(item.id)}
+        {@const newReadthroughOpen = openNewReadthroughIds.has(item.id)}
+        {@const newReadthroughDraft = newReadthroughDrafts[item.id] ?? { read_at: "", rating: null, review: "" }}
+        {@const editingCompletion = editingCompletionByReadId[item.id]}
+        {@const completionPending = pendingCompletionReadIds.has(item.id)}
         <article class="card min-w-0 preset-tonal-success p-4">
           <div class="flex flex-wrap items-start gap-3">
             <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary"><BookOpen size={16} /></span>
@@ -1675,7 +2130,7 @@
               <p class="mt-2 text-xs text-surface-700-300">Bookward score <span class="font-semibold text-surface-950-50">{item.algorithm_score === null ? isReadingHistoryItemScorePending(item) ? "Calculating…" : "Unavailable" : `${item.algorithm_score.toFixed(1)} / 100`}</span></p>
             </div>
             <div class="ml-auto flex shrink-0 flex-col items-end gap-2">
-              <span class="badge badge-sm preset-tonal-success">Read</span>
+              <span class="badge badge-sm preset-tonal-success tabular-nums" data-read-count-badge={item.id}>{itemCompletions.length > 1 ? `Read ${itemCompletions.length}×` : "Read"}</span>
               {#if item.rating !== null && item.rating > 0}
                 <StarRatingBadge rating={item.rating} />
               {:else}
@@ -1853,97 +2308,376 @@
                 {readExclusionErrors[item.id]}
               </p>
             {/if}
-            <form
-              novalidate
-              class="flex flex-wrap items-center gap-1.5"
-              onsubmit={(event) => {
-                event.preventDefault();
-                void saveReadHistoryDate(item, undefined, event.submitter);
-              }}
-            >
-              <div data-read-date-field={item.id}>
-                <FormField
-                  id={`read-date-${item.id}`}
-                  label={`Completion date for ${item.title}`}
-                  labelClass="sr-only"
-                  class="grid gap-1"
-                  hint="Enter YYYY, YYYY-MM, or YYYY-MM-DD. Future dates are not allowed."
-                  hintClass="text-[11px] leading-4 text-surface-600-400"
-                  error={readDateErrors[item.id]}
-                  errorRole="alert"
-                  errorClass="text-[11px] font-medium leading-4 text-error-600-400"
-                  describedBy={item.source === "goodreads_rss"
-                    ? `read-date-rss-warning-${item.id}`
-                    : undefined}
+            <div data-read-history-section={item.id} class="mt-1">
+              {#if !readHistoryOpen}
+                <button
+                  type="button"
+                  data-read-history-toggle={item.id}
+                  aria-expanded="false"
+                  aria-controls={`read-history-panel-${item.id}`}
+                  aria-label={`Read history (${itemCompletions.length}) for ${item.title}`}
+                  class="focus-ring flex min-h-9 w-full items-center justify-between rounded-xl border border-surface-300-700/60 bg-surface-50-950/70 px-3 py-2 text-xs font-medium text-surface-900-100 transition-colors hover:bg-surface-50-950"
+                  onclick={() => toggleReadHistoryPanel(item.id)}
                 >
-                  {#snippet children(field)}
-                    <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="tabular-nums">Read history ({itemCompletions.length})</span>
+                  <ChevronDown size={15} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                </button>
+              {:else}
+                <div
+                  id={`read-history-panel-${item.id}`}
+                  class="overflow-hidden rounded-xl border border-surface-300-700/70 bg-surface-50-950/80"
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-surface-300-700/50 bg-surface-50-950 px-3 py-2">
+                    <button
+                      type="button"
+                      data-read-history-toggle={item.id}
+                      aria-expanded="true"
+                      aria-controls={`read-history-panel-${item.id}`}
+                      aria-label={`Collapse read history (${itemCompletions.length}) for ${item.title}`}
+                      class="focus-ring inline-flex min-h-8 items-center gap-1.5 rounded text-xs font-medium text-surface-950-50 transition-colors hover:text-primary-600-400"
+                      onclick={() => toggleReadHistoryPanel(item.id)}
+                    >
+                      <ChevronUp size={15} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                      <span class="tabular-nums">Read history ({itemCompletions.length})</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-add-readthrough={item.id}
+                      disabled={completionPending}
+                      class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold preset-tonal-success transition-colors hover:opacity-90 disabled:opacity-50"
+                      aria-label={`Add readthrough for ${item.title}`}
+                      onclick={() => void openNewReadthroughForm(item)}
+                    >
+                      <Plus size={12} aria-hidden="true" />
+                      <span>Add readthrough</span>
+                    </button>
+                  </div>
+                  <div class="divide-y divide-surface-300-700/50">
+                    {#each itemCompletions as completion, compIndex (completion.id || `fallback-${item.id}-${compIndex}`)}
+                      {@const isEditingThis = editingCompletion?.id === completion.id && completion.id > 0}
+                      <div
+                        data-completion-entry={completion.id || `fallback-${compIndex}`}
+                        class="px-3 py-2.5"
+                      >
+                        {#if isEditingThis && editingCompletion}
+                          <form
+                            novalidate
+                            data-edit-completion-form={`${item.id}:${completion.id}`}
+                            class="space-y-2"
+                            onsubmit={(event) => {
+                              event.preventDefault();
+                              void submitEditCompletion(item);
+                            }}
+                          >
+                            <div class="flex flex-wrap items-center gap-2">
+                              <FormField
+                                id={`edit-completion-date-${item.id}-${completion.id}`}
+                                label={`Edit completion date for ${item.title}`}
+                                labelClass="sr-only"
+                                class="min-w-[8rem] flex-1"
+                                error={editCompletionErrors[item.id]}
+                                errorRole="alert"
+                                errorClass="mt-1 text-[11px] font-medium leading-4 text-error-600-400"
+                              >
+                                {#snippet children(field)}
+                                  <input
+                                    {...field}
+                                    type="text"
+                                    autocomplete="off"
+                                    placeholder="YYYY-MM-DD"
+                                    value={editingCompletion.read_at}
+                                    readonly={completionPending}
+                                    aria-busy={completionPending}
+                                    onfocus={() => onRefreshToday?.()}
+                                    oninput={(event) => {
+                                      if (completionPending) return;
+                                      editingCompletionByReadId = {
+                                        ...editingCompletionByReadId,
+                                        [item.id]: {
+                                          ...editingCompletion,
+                                          read_at: (event.currentTarget as HTMLInputElement).value,
+                                        },
+                                      };
+                                      clearEditCompletionError(item.id);
+                                    }}
+                                    class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs tabular-nums preset-tonal-surface"
+                                  />
+                                {/snippet}
+                              </FormField>
+                              <div
+                                role="group"
+                                aria-label={`Edit rating for ${item.title}`}
+                                class="flex items-center gap-0.5"
+                              >
+                                {#each [1, 2, 3, 4, 5] as star (star)}
+                                  {@const selected = (editingCompletion.rating ?? 0) >= star}
+                                  <button
+                                    type="button"
+                                    disabled={completionPending}
+                                    aria-label={`Set readthrough rating to ${star} ${star === 1 ? "star" : "stars"}`}
+                                    aria-pressed={editingCompletion.rating === star}
+                                    class={`focus-ring inline-flex size-7 items-center justify-center rounded transition-colors ${
+                                      selected
+                                        ? "text-warning-500"
+                                        : "text-surface-400-600 hover:text-warning-500"
+                                    }`}
+                                    onclick={() => {
+                                      editingCompletionByReadId = {
+                                        ...editingCompletionByReadId,
+                                        [item.id]: {
+                                          ...editingCompletion,
+                                          rating: editingCompletion.rating === star ? null : star,
+                                        },
+                                      };
+                                    }}
+                                  >
+                                    <Star
+                                      size={14}
+                                      aria-hidden="true"
+                                      fill={selected ? "currentColor" : "none"}
+                                    />
+                                  </button>
+                                {/each}
+                              </div>
+                            </div>
+                            <input
+                              id={`edit-completion-note-${item.id}-${completion.id}`}
+                              type="text"
+                              aria-label={`Edit readthrough note for ${item.title}`}
+                              maxlength={MAX_READ_REVIEW_LENGTH}
+                              placeholder="Add a short note…"
+                              value={editingCompletion.review}
+                              readonly={completionPending}
+                              oninput={(event) => {
+                                if (completionPending) return;
+                                editingCompletionByReadId = {
+                                  ...editingCompletionByReadId,
+                                  [item.id]: {
+                                    ...editingCompletion,
+                                    review: (event.currentTarget as HTMLInputElement).value,
+                                  },
+                                };
+                                clearEditCompletionError(item.id);
+                              }}
+                              class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                            />
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="submit"
+                                data-save-edit-completion={completion.id}
+                                disabled={completionPending}
+                                aria-busy={completionPending}
+                                class="btn btn-xs btn-reflow min-h-8 preset-filled-primary-500"
+                              >Save</button>
+                              <button
+                                type="button"
+                                data-cancel-edit-completion={completion.id}
+                                disabled={completionPending}
+                                class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                                onclick={() => closeEditCompletionForm(item.id)}
+                              >Cancel</button>
+                            </div>
+                          </form>
+                        {:else}
+                          <div class="flex items-start justify-between gap-2">
+                            <div class="min-w-0 flex-1">
+                              <div class="flex flex-wrap items-center gap-1 text-xs font-medium text-surface-950-50 tabular-nums">
+                                <span>{completion.read_at ? completion.read_at : "Undated"}</span>
+                                {#if completion.rating !== null && completion.rating > 0}
+                                  <span aria-hidden="true" class="text-surface-500">·</span>
+                                  <span class="inline-flex items-center gap-0.5">
+                                    <span>{completion.rating}</span>
+                                    <Star
+                                      size={12}
+                                      aria-hidden="true"
+                                      class="text-warning-500"
+                                      fill="currentColor"
+                                    />
+                                  </span>
+                                {/if}
+                              </div>
+                              {#if completion.review}
+                                <p class="mt-0.5 text-xs leading-4 text-surface-700-300 text-reflow">
+                                  {completion.review}
+                                </p>
+                              {/if}
+                            </div>
+                            {#if completion.id > 0}
+                              <div class="flex shrink-0 items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  data-edit-completion={completion.id}
+                                  disabled={completionPending}
+                                  aria-label={`Edit readthrough ${completion.read_at ?? "undated"} for ${item.title}`}
+                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-600-400 transition-colors hover:bg-surface-200-800 hover:text-surface-950-50 disabled:opacity-40"
+                                  onclick={() => void openEditCompletionForm(item, completion)}
+                                >
+                                  <Pencil size={13} aria-hidden="true" />
+                                </button>
+                                <button
+                                  type="button"
+                                  data-delete-completion={completion.id}
+                                  disabled={completionPending || itemCompletions.length <= 1}
+                                  title={itemCompletions.length <= 1
+                                    ? "Remove the book from reading history to delete the only readthrough."
+                                    : "Delete readthrough"}
+                                  aria-label={`Delete readthrough ${completion.read_at ?? "undated"} for ${item.title}`}
+                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-600-400 transition-colors hover:bg-surface-200-800 hover:text-error-600-400 disabled:opacity-40"
+                                  onclick={() => void deleteReadCompletion(item, completion)}
+                                >
+                                  <Trash size={13} aria-hidden="true" />
+                                </button>
+                              </div>
+                            {/if}
+                          </div>
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                  {#if newReadthroughOpen}
+                    <form
+                      novalidate
+                      data-new-readthrough-form={item.id}
+                      class="space-y-2 border-t border-surface-300-700/60 bg-surface-100-900/50 px-3 py-2.5"
+                      onsubmit={(event) => {
+                        event.preventDefault();
+                        void submitNewReadthrough(item);
+                      }}
+                    >
+                      <div class="text-[11px] font-semibold text-surface-700-300">
+                        New readthrough
+                      </div>
+                      <div class="flex flex-wrap items-center gap-2">
+                        <FormField
+                          id={`new-readthrough-date-${item.id}`}
+                          label={`Readthrough date for ${item.title}`}
+                          labelClass="sr-only"
+                          class="min-w-[8rem] flex-1"
+                          error={newReadthroughErrors[item.id]}
+                          errorRole="alert"
+                          errorClass="mt-1 text-[11px] font-medium leading-4 text-error-600-400"
+                        >
+                          {#snippet children(field)}
+                            <input
+                              {...field}
+                              type="text"
+                              autocomplete="off"
+                              placeholder="YYYY-MM-DD"
+                              value={newReadthroughDraft.read_at}
+                              readonly={completionPending}
+                              aria-busy={completionPending}
+                              onfocus={() => onRefreshToday?.()}
+                              oninput={(event) => {
+                                if (completionPending) return;
+                                newReadthroughDrafts = {
+                                  ...newReadthroughDrafts,
+                                  [item.id]: {
+                                    ...newReadthroughDraft,
+                                    read_at: (event.currentTarget as HTMLInputElement).value,
+                                  },
+                                };
+                                clearNewReadthroughError(item.id);
+                              }}
+                              onkeydown={(event) => {
+                                if (
+                                  event.key === "Escape" &&
+                                  !completionPending
+                                ) {
+                                  event.preventDefault();
+                                  closeNewReadthroughForm(item.id);
+                                }
+                              }}
+                              class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs tabular-nums preset-tonal-surface"
+                            />
+                          {/snippet}
+                        </FormField>
+                        <div
+                          role="group"
+                          aria-label={`Select rating for ${item.title} readthrough`}
+                          class="flex items-center gap-0.5"
+                        >
+                          {#each [1, 2, 3, 4, 5] as star (star)}
+                            {@const selected = (newReadthroughDraft.rating ?? 0) >= star}
+                            <button
+                              type="button"
+                              disabled={completionPending}
+                              aria-label={`Rate readthrough ${star} ${star === 1 ? "star" : "stars"}`}
+                              aria-pressed={newReadthroughDraft.rating === star}
+                              class={`focus-ring inline-flex size-7 items-center justify-center rounded transition-colors ${
+                                selected
+                                  ? "text-warning-500"
+                                  : "text-surface-400-600 hover:text-warning-500"
+                              }`}
+                              onclick={() => {
+                                newReadthroughDrafts = {
+                                  ...newReadthroughDrafts,
+                                  [item.id]: {
+                                    ...newReadthroughDraft,
+                                    rating: newReadthroughDraft.rating === star ? null : star,
+                                  },
+                                };
+                              }}
+                            >
+                              <Star
+                                size={14}
+                                aria-hidden="true"
+                                fill={selected ? "currentColor" : "none"}
+                              />
+                            </button>
+                          {/each}
+                        </div>
+                      </div>
                       <input
-                        {...field}
-                        class="input min-h-9 w-auto min-w-[9.5rem] flex-1 px-2.5 py-1 text-xs preset-tonal-surface"
+                        id={`new-readthrough-note-${item.id}`}
                         type="text"
-                        autocomplete="off"
-                        placeholder="YYYY, YYYY-MM, or YYYY-MM-DD"
-                        value={readDateDrafts[item.id] ?? toReadAtInputValue(item.read_at)}
-                        readonly={pendingReadDateIds.has(item.id)}
-                        aria-busy={pendingReadDateIds.has(item.id)}
-                        onfocus={() => onRefreshToday?.()}
+                        aria-label={`Readthrough note for ${item.title}`}
+                        maxlength={MAX_READ_REVIEW_LENGTH}
+                        placeholder="Add a short note…"
+                        value={newReadthroughDraft.review}
+                        readonly={completionPending}
                         oninput={(event) => {
-                          if (pendingReadDateIds.has(item.id)) return;
-                          readDateDrafts = {
-                            ...readDateDrafts,
-                            [item.id]: (event.currentTarget as HTMLInputElement).value,
+                          if (completionPending) return;
+                          newReadthroughDrafts = {
+                            ...newReadthroughDrafts,
+                            [item.id]: {
+                              ...newReadthroughDraft,
+                              review: (event.currentTarget as HTMLInputElement).value,
+                            },
                           };
-                          clearReadDateError(item.id);
+                          clearNewReadthroughError(item.id);
                         }}
-                        onkeydown={(event) => {
-                          if (
-                            event.key !== "Enter" ||
-                            event.isComposing ||
-                            event.keyCode === 229
-                          ) {
-                            return;
-                          }
-                          event.preventDefault();
-                          if (pendingReadDateIds.has(item.id)) return;
-                          void saveReadHistoryDate(item, undefined, event.currentTarget);
-                        }}
+                        class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
                       />
-                      <button
-                        type="submit"
-                        class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
-                        aria-label={`Save completion date for ${item.title}`}
-                        data-save-read-date={item.id}
-                        disabled={isReadDateSaveDisabled({
-                          savedReadAt: item.read_at,
-                          draftValue: readDateDrafts[item.id],
-                          pending: false,
-                        }) && !pendingReadDateIds.has(item.id)}
-                        aria-disabled={pendingReadDateIds.has(item.id)}
-                        aria-busy={pendingReadDateIds.has(item.id)}
-                      >Save date</button>
-                      {#if item.read_at}
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="submit"
+                          data-save-new-readthrough={item.id}
+                          disabled={completionPending}
+                          aria-busy={completionPending}
+                          class="btn btn-xs btn-reflow min-h-8 preset-filled-primary-500"
+                        >Save readthrough</button>
                         <button
                           type="button"
-                          class="btn btn-xs btn-reflow min-h-9 preset-tonal-surface"
-                          aria-label={`Clear completion date for ${item.title}`}
-                          data-clear-read-date={item.id}
-                          aria-disabled={pendingReadDateIds.has(item.id)}
-                          aria-busy={pendingReadDateIds.has(item.id)}
-                          onclick={(event) => {
-                            if (pendingReadDateIds.has(item.id)) {
-                              event.preventDefault();
-                              return;
-                            }
-                            void saveReadHistoryDate(item, null, event.currentTarget);
-                          }}
-                        >Clear date</button>
-                      {/if}
-                    </div>
-                  {/snippet}
-                </FormField>
-              </div>
-            </form>
+                          data-cancel-new-readthrough={item.id}
+                          disabled={completionPending}
+                          class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                          onclick={() => closeNewReadthroughForm(item.id)}
+                        >Cancel</button>
+                      </div>
+                    </form>
+                  {/if}
+                  {#if completionActionErrors[item.id]}
+                    <p
+                      role="alert"
+                      data-read-history-error={item.id}
+                      class="border-t border-surface-300-700/50 px-3 py-2 text-[11px] font-medium leading-4 text-error-600-400"
+                    >
+                      {completionActionErrors[item.id]}
+                    </p>
+                  {/if}
+                </div>
+              {/if}
+            </div>
             {#if item.source === "goodreads_rss"}
               <p id={`read-date-rss-warning-${item.id}`} class="text-[11px] leading-4 text-surface-600-400">
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
@@ -2152,6 +2886,8 @@
 
 <style>
   section :global(input[id^="read-date-"][aria-invalid="true"]),
+  section :global(input[id^="new-readthrough-date-"][aria-invalid="true"]),
+  section :global(input[id^="edit-completion-date-"][aria-invalid="true"]),
   section :global(textarea[id^="read-review-"][aria-invalid="true"]) {
     --tw-ring-color: var(--color-error-500);
     border-color: var(--color-error-500);
