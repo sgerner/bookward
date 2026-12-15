@@ -10404,6 +10404,14 @@ describe("page actions", () => {
           }),
           { status: 401, headers: { "content-type": "application/json" } },
         ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            detail: "Librarr connection test failed: connection refused",
+          }),
+          { status: 502, headers: { "content-type": "application/json" } },
+        ),
       );
     vi.stubGlobal("fetch", fetchMock);
 
@@ -10443,6 +10451,21 @@ describe("page actions", () => {
     } as never)) as { status: number; data: { message: string } };
     expect(failed.status).toBe(401);
     expect(failed.data.message).toContain("HTTP 401");
+
+    const unreachableForm = new FormData();
+    unreachableForm.set("url", "http://librarr:5050");
+    unreachableForm.set("apiKey", "librarr-k1");
+    unreachableForm.set("mediaType", "ebook");
+    const failed502 = (await actions.testLibrar!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: unreachableForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(failed502.status).toBe(502);
+    expect(failed502.data.message).toBe(
+      "Librarr connection test failed: connection refused",
+    );
   });
 
   it("reports singular and plural source error counts when a sync completes with errors", async () => {

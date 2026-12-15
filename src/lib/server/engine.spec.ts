@@ -167,6 +167,23 @@ describe('private engine client', () => {
 		expect(sanitizeEngineMessage('Librarr search failed: HTTP 401 Unauthorized', 502)).toBe(
 			'Librarr search failed: HTTP 401 Unauthorized'
 		);
+		expect(
+			sanitizeEngineMessage('Librarr connection test failed: connection refused', 502)
+		).toBe('Librarr connection test failed: connection refused');
+		expect(
+			sanitizeEngineMessage(
+				'Librarr connection test failed: upstream rejected Bearer tok123 at https://user:pw@librarr.local',
+				502
+			)
+		).toBe(
+			'Librarr connection test failed: upstream rejected Bearer [redacted] at https://[redacted]@librarr.local'
+		);
+		expect(
+			sanitizeEngineMessage('Librarr connection test failed: connection refused', 500)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
+		expect(
+			sanitizeEngineMessage('Librarr connection test failed: connection refused', 503)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
 		expect(sanitizeEngineMessage('Unable to fetch models.dev catalog: timed out', 502)).toBe(
 			'Unable to fetch models.dev catalog: timed out'
 		);
@@ -205,6 +222,18 @@ describe('private engine client', () => {
 		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
 		expect(
 			sanitizeEngineMessage('Librarr request failed: FileNotFoundError /var/run/librarr.sock', 502)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
+		expect(
+			sanitizeEngineMessage(
+				'Librarr connection test failed: FileNotFoundError /var/run/librarr.sock',
+				502
+			)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
+		expect(
+			sanitizeEngineMessage(
+				'Librarr connection test failed: Traceback (most recent call last)\n  File "/app/main.py", line 1',
+				502
+			)
 		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
 	});
 
