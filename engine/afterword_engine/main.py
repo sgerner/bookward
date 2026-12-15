@@ -359,6 +359,7 @@ from .quality import (
     reconcile_reenabled_sources,
     _projected_verified_identity_row,
     active_decision_identity_index,
+    suppressed_shelf_identity_index,
 )
 from . import llm_reranker
 from .llm_reranker import (
@@ -11505,6 +11506,7 @@ def _recommendation_rows(
     release_status: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
+    suppressed_shelf_index: WorkIdentityIndex | None = None,
     include_imported: bool = False,
     page_summary: dict[str, Any] | None = None,
     candidate_match_keys: dict[
@@ -11653,6 +11655,8 @@ def _recommendation_rows(
         read_identity_index, shortlisted_index = identity_context
         if not is_decision_archive and decision_index is None:
             decision_index = active_decision_identity_index(connection)
+        if not is_decision_archive and suppressed_shelf_index is None:
+            suppressed_shelf_index = suppressed_shelf_identity_index(connection)
     visible_shortlist_ids = getattr(shortlisted_index, "visible_shortlist_ids", None)
     muted_keys = (
         frozenset()
@@ -11741,6 +11745,13 @@ def _recommendation_rows(
             not is_decision_archive
             and decision_index is not None
             and decision_index.matches_keys(exact_keys, prefix_keys)
+        ):
+            continue
+        if (
+            not is_decision_archive
+            and suppressed_shelf_index is not None
+            and item.get("status") in {"recommended", "new"}
+            and suppressed_shelf_index.matches_keys(exact_keys, prefix_keys)
         ):
             continue
         if item["status"] == "recommended" and seen_recommendations.matches_keys(
@@ -12021,6 +12032,7 @@ def recommendation_list(
     recommended_limit: int | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
+    suppressed_shelf_index: WorkIdentityIndex | None = None,
     include_imported: bool = False,
     candidate_ids: Sequence[int] | None = None,
     retain_digest_duplicates: bool = False,
@@ -12038,6 +12050,8 @@ def recommendation_list(
     if recommended_limit is not None and status is None and offset == 0:
         if decision_index is None:
             decision_index = active_decision_identity_index(connection)
+        if suppressed_shelf_index is None:
+            suppressed_shelf_index = suppressed_shelf_identity_index(connection)
         result = _recommendation_rows(
             connection,
             statuses=("recommended",),
@@ -12056,6 +12070,7 @@ def recommendation_list(
             release_status=release_status,
             identity_context=identity_context,
             decision_index=decision_index,
+            suppressed_shelf_index=suppressed_shelf_index,
             page_summary=page_summary,
             candidate_match_keys=candidate_match_keys,
             candidate_ids=candidate_ids,
@@ -12077,6 +12092,7 @@ def recommendation_list(
                 author_familiarity=author_familiarity,
                 identity_context=identity_context,
                 decision_index=decision_index,
+                suppressed_shelf_index=suppressed_shelf_index,
                 include_imported=effective_include_imported,
                 candidate_match_keys=candidate_match_keys,
                 candidate_ids=candidate_ids,
@@ -12109,6 +12125,7 @@ def recommendation_list(
             release_status=release_status,
             identity_context=identity_context,
             decision_index=decision_index,
+            suppressed_shelf_index=suppressed_shelf_index,
             include_imported=effective_include_imported,
             page_summary=page_summary,
             candidate_match_keys=candidate_match_keys,

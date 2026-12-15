@@ -997,10 +997,11 @@ def test_decoupled_openlibrary_work_id_and_unverified_v6_isbns_in_decisions_and_
             audit_version=QUALITY_VERSION,
         )
         # Shelf currently-reading recovery respects decoupled openlibrary_work_id and v6 isbn_verified=0.
+        shelf_box_set_isbn = "9780553588484"
         con.execute(
             "INSERT INTO goodreads_shelf_items(shelf,source,title,author,isbn,openlibrary_work_id) VALUES"
             "('currently-reading','goodreads_rss','Left Hand','U. K. Le Guin',?,'/works/OL59864W')",
-            (box_set_isbn,),
+            (shelf_box_set_isbn,),
         )
         hidden_matching_decoupled_work_id = _insert_candidate(
             con,
@@ -1024,7 +1025,7 @@ def test_decoupled_openlibrary_work_id_and_unverified_v6_isbns_in_decisions_and_
             provider_id="/works/OL257958W",
             work_id="/works/OL257958W",
             openlibrary_work_id="/works/OL257958W",
-            quality_isbn13=box_set_isbn,
+            quality_isbn13=shelf_box_set_isbn,
             isbn_verified=0,
             audit_version=QUALITY_VERSION,
         )
