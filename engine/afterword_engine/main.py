@@ -8519,16 +8519,43 @@ def reading_history():
       then ``recommendation_impressions.id DESC`` via
       ``_latest_preceding_impression_before_cutoff`` and ``_impression_sort_key``.
     """
+    reads_recent_order_prefixed = (
+        READS_RECENT_ORDER_SQL.replace("read_at", "r.read_at")
+        .replace("created_at", "r.created_at")
+        .replace("id DESC", "r.id DESC")
+    )
     with connect() as connection:
-        raw_reads = [
-            dict(item)
-            for item in connection.execute(
-                "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
-                "openlibrary_work_id,additional_authors,review,"
-                "exclude_from_recommendations,tags FROM reads "
-                f"ORDER BY {READS_RECENT_ORDER_SQL}"
-            ).fetchall()
-        ]
+        try:
+            raw_reads = [
+                dict(item)
+                for item in connection.execute(
+                    "SELECT r.id,r.title,r.author,r.rating,r.read_at,r.isbn,"
+                    "r.source,r.created_at,r.openlibrary_work_id,"
+                    "r.additional_authors,r.review,"
+                    "r.exclude_from_recommendations,r.tags,r.page_count,"
+                    "m.read_id AS rm_read_id,"
+                    "m.verified_work_id AS rm_verified_work_id,"
+                    "m.identity_provider AS rm_identity_provider,"
+                    "m.identity_provider_id AS rm_identity_provider_id,"
+                    "m.identity_hash AS rm_identity_hash,"
+                    "m.description AS rm_description,m.genres AS rm_genres "
+                    "FROM reads r "
+                    "LEFT JOIN read_metadata m ON m.read_id=r.id "
+                    f"ORDER BY {reads_recent_order_prefixed}"
+                ).fetchall()
+            ]
+        except sqlite3.OperationalError as exc:
+            if "no such table: read_metadata" not in str(exc).casefold():
+                raise
+            raw_reads = [
+                dict(item)
+                for item in connection.execute(
+                    "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
+                    "openlibrary_work_id,additional_authors,review,"
+                    "exclude_from_recommendations,tags,page_count FROM reads "
+                    f"ORDER BY {READS_RECENT_ORDER_SQL}"
+                ).fetchall()
+            ]
         projected_reads = read_identity_rows_with_current_verified_work_ids(
             raw_reads, _load_read_metadata_work_id_rows(connection)
         )
@@ -8630,6 +8657,12 @@ def reading_history():
                         ):
                             best_exposure_key = exposure_key
                             best_score = float(impression["score"])
+            verified_meta = _verified_read_metadata_for_scoring(raw)
+            verified_genres = (
+                normalize_subjects(verified_meta["genres"], limit=8)
+                if verified_meta is not None
+                else []
+            )
             items.append(
                 {
                     "id": raw["id"],
@@ -8646,6 +8679,8 @@ def reading_history():
                         raw.get("exclude_from_recommendations")
                     ),
                     "tags": normalize_personal_tags(_parse_json_list(raw.get("tags"))),
+                    "page_count": parse_page_count(raw.get("page_count")),
+                    "genres": verified_genres,
                     "rank_score": best_score,
                     "algorithm_score": None,
                     "algorithm_explanation": [],

@@ -682,6 +682,8 @@ def test_reading_history_attributes_rank_score_only_to_bounded_impressions_with_
         "review",
         "exclude_from_recommendations",
         "tags",
+        "page_count",
+        "genres",
         "rank_score",
         "algorithm_score",
         "algorithm_explanation",
@@ -1554,3 +1556,110 @@ def test_reading_history_scores_additional_authors_invalidates_profile_cache_and
     assert prepare_calls == 2
     assert after_scores[r2_id] > before_scores[r2_id]
     assert after_scores[r1_id] > before_scores[r1_id]
+
+
+def test_reading_history_returns_page_count_and_verified_genres(database):
+    with transaction() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM read_metadata")
+
+        verified_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,isbn,source,openlibrary_work_id,page_count) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "The Left Hand of Darkness",
+                    "Ursula K. Le Guin",
+                    5,
+                    "2025-02-28",
+                    "9780441478125",
+                    "manual",
+                    "/works/OL59863W",
+                    304,
+                ),
+            ).lastrowid
+        )
+        stale_hash_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source,openlibrary_work_id,page_count) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    "Piranesi",
+                    "Susanna Clarke",
+                    4.5,
+                    "2025-03-14",
+                    "manual",
+                    "/works/OL20829402W",
+                    0,
+                ),
+            ).lastrowid
+        )
+        missing_meta_id = int(
+            con.execute(
+                "INSERT INTO reads(title,author,rating,read_at,source,page_count) "
+                "VALUES(?,?,?,?,?,?)",
+                (
+                    "Exhalation",
+                    "Ted Chiang",
+                    4.5,
+                    "2025-02-11",
+                    "manual",
+                    None,
+                ),
+            ).lastrowid
+        )
+
+        verified_row = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (verified_id,)).fetchone()
+        )
+        con.execute(
+            "INSERT INTO read_metadata("
+            "read_id,verified_work_id,identity_provider,identity_provider_id,"
+            "identity_hash,description,genres"
+            ") VALUES(?,?,?,?,?,?,?)",
+            (
+                verified_id,
+                "/works/OL59863W",
+                "openlibrary",
+                "/works/OL59863W",
+                read_metadata_identity_hash(verified_row),
+                "An envoy visits Winter.",
+                json.dumps(
+                    [
+                        "Science Fiction",
+                        "nyt:hardcover-fiction=2020-01-01",
+                        "Classic Literature",
+                    ]
+                ),
+            ),
+        )
+        con.execute(
+            "INSERT INTO read_metadata("
+            "read_id,verified_work_id,identity_provider,identity_provider_id,"
+            "identity_hash,description,genres"
+            ") VALUES(?,?,?,?,?,?,?)",
+            (
+                stale_hash_id,
+                "/works/OL20829402W",
+                "openlibrary",
+                "/works/OL20829402W",
+                "stale-identity-hash",
+                "Old description.",
+                json.dumps(["Fantasy", "Mystery"]),
+            ),
+        )
+
+    with TestClient(main.app) as client:
+        response = client.get("/api/reading-history", headers=authenticated_headers())
+        assert response.status_code == 200
+        by_id = {entry["id"]: entry for entry in response.json()}
+
+    assert by_id[verified_id]["page_count"] == 304
+    assert by_id[verified_id]["genres"] == ["Science Fiction", "Classic Literature"]
+
+    assert by_id[stale_hash_id]["page_count"] is None
+    assert by_id[stale_hash_id]["genres"] == []
+
+    assert by_id[missing_meta_id]["page_count"] is None
+    assert by_id[missing_meta_id]["genres"] == []
+

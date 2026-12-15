@@ -366,3 +366,265 @@ describe('ReadingHistoryPanel taste summary and star-bucket filter in Chromium',
 		expect(afterInlineEdits.undatedExists).toBe(false);
 	});
 });
+
+describe('ReadingHistoryPanel year-scoped taste stats, book length, and top genres in Chromium', () => {
+	let session: CdpBrowserSession;
+
+	beforeAll(async () => {
+		const bundle = await compileSvelteClientBundle({
+			entryFile: 'src/lib/components/reader/__virtual_taste_year_scope_entry.ts',
+			files: {
+				'src/lib/components/reader/__virtual_TasteYearScopeHost.svelte': `
+					<script lang="ts">
+						import ReadingHistoryPanel from './ReadingHistoryPanel.svelte';
+
+						const cacheKey = {};
+						const sessionKey = {};
+					</script>
+
+					<main>
+						<ReadingHistoryPanel
+							{cacheKey}
+							{sessionKey}
+							isOpen={true}
+							serverHistory={[]}
+							decisionsSearch=""
+							browserTimeZone="UTC"
+							profileHeaders={{}}
+							announceActionSuccess={() => {}}
+							announceActionError={() => {}}
+						/>
+					</main>
+				`,
+				'src/lib/components/reader/__virtual_taste_year_scope_entry.ts': `
+					import { mount } from 'svelte';
+					import Host from './__virtual_TasteYearScopeHost.svelte';
+
+					let historyGetCount = 0;
+					const items = [
+						{
+							id: 11,
+							title: 'The Left Hand of Darkness',
+							author: 'Ursula K. Le Guin',
+							additional_authors: '',
+							rating: 5,
+							read_at: '2025-02-28',
+							source: 'manual',
+							created_at: '2025-02-28T12:00:00Z',
+							page_count: 304,
+							genres: ['Science Fiction', 'Classic Literature'],
+							rank_score: null,
+							algorithm_score: 96,
+							algorithm_explanation: [],
+							metadata_confidence: 1,
+						},
+						{
+							id: 12,
+							title: 'Dune',
+							author: 'Frank Herbert',
+							additional_authors: '',
+							rating: 4.5,
+							read_at: '2025-06-12',
+							source: 'manual',
+							created_at: '2025-06-12T12:00:00Z',
+							page_count: 688,
+							genres: ['Science Fiction'],
+							rank_score: null,
+							algorithm_score: 94,
+							algorithm_explanation: [],
+							metadata_confidence: 1,
+						},
+						{
+							id: 13,
+							title: 'Piranesi',
+							author: 'Susanna Clarke',
+							additional_authors: '',
+							rating: 4,
+							read_at: '2025-03-14',
+							source: 'goodreads_csv',
+							created_at: '2025-03-14T12:00:00Z',
+							page_count: 245,
+							genres: ['Fantasy'],
+							rank_score: null,
+							algorithm_score: 92,
+							algorithm_explanation: [],
+							metadata_confidence: 1,
+						},
+						{
+							id: 14,
+							title: 'Wolf Hall',
+							author: 'Hilary Mantel',
+							additional_authors: '',
+							rating: 4.5,
+							read_at: '2024-09-10',
+							source: 'goodreads_csv',
+							created_at: '2024-09-10T12:00:00Z',
+							page_count: 604,
+							genres: ['Historical Fiction'],
+							rank_score: null,
+							algorithm_score: 90,
+							algorithm_explanation: [],
+							metadata_confidence: 1,
+						},
+						{
+							id: 15,
+							title: 'Undated Essay Collection',
+							author: 'Joan Didion',
+							additional_authors: '',
+							rating: null,
+							read_at: null,
+							source: 'manual',
+							created_at: '2025-01-01T12:00:00Z',
+							page_count: null,
+							genres: [],
+							rank_score: null,
+							algorithm_score: 85,
+							algorithm_explanation: [],
+							metadata_confidence: 1,
+						},
+					];
+
+					(window as unknown as Record<string, unknown>).__tasteYearHarness = {
+						getHistoryGetCount: () => historyGetCount,
+					};
+
+					window.fetch = async (input, init) => {
+						const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+						const method = (init?.method ?? 'GET').toUpperCase();
+						if (url.includes('/api/reading-history/scores')) {
+							return new Response(JSON.stringify({ scores: [] }), {
+								status: 200,
+								headers: { 'content-type': 'application/json' },
+							});
+						}
+						if (url.includes('/api/reading-history') && method === 'GET') {
+							historyGetCount += 1;
+							return new Response(JSON.stringify({ items }), {
+								status: 200,
+								headers: { 'content-type': 'application/json' },
+							});
+						}
+						return new Response(JSON.stringify({ ok: true }), {
+							status: 200,
+							headers: { 'content-type': 'application/json' },
+						});
+					};
+
+					mount(Host, { target: document.getElementById('app')! });
+				`,
+			},
+		});
+
+		session = await CdpBrowserSession.launch();
+		await session.loadBundle(bundle);
+	}, 60_000);
+
+	afterAll(async () => {
+		await session?.close();
+	});
+
+	it('scopes header stats, lengths, genres, and authors to the selected year while keeping all years visible and supports length/genre filtering', async () => {
+		const initial = await session.evaluate<{
+			scope: string;
+			stats: string;
+			yearCount: number;
+			getCount: number;
+		}>(`(async () => {
+			for (let i = 0; i < 40 && !document.querySelector('[data-taste-summary]'); i++) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			return {
+				scope: document.querySelector('[data-taste-scope]')?.textContent?.trim() ?? '',
+				stats: document.querySelector('[data-taste-summary-stats]')?.textContent?.trim() ?? '',
+				yearCount: document.querySelectorAll('[data-taste-year]').length,
+				getCount: window.__tasteYearHarness.getHistoryGetCount(),
+			};
+		})()`);
+
+		expect(initial.getCount).toBe(1);
+		expect(initial.scope).toBe('All time');
+		expect(initial.stats).toContain('5 books read');
+		expect(initial.stats).toContain('1,841 pages (4 of 5)');
+		expect(initial.stats).toContain('460 avg pages');
+		expect(initial.yearCount).toBe(3); // 2025, 2024, Undated
+
+		// Select 2025 -> header & all breakdown sections update for 2025 while Books by year keeps all 3 rows
+		const scoped2025 = await session.evaluate<{
+			scope: string;
+			stats: string;
+			yearCount: number;
+			longCount: string;
+			genreKeys: string[];
+			authorKeys: string[];
+			titles: Array<string | undefined>;
+			getCount: number;
+		}>(`(async () => {
+			document.querySelector('[data-taste-year="2025"]').click();
+			await new Promise((r) => setTimeout(r, 30));
+			return {
+				scope: document.querySelector('[data-taste-scope]')?.textContent?.trim() ?? '',
+				stats: document.querySelector('[data-taste-summary-stats]')?.textContent?.trim() ?? '',
+				yearCount: document.querySelectorAll('[data-taste-year]').length,
+				longCount: document.querySelector('[data-taste-length="long"]')?.textContent?.trim() ?? '',
+				genreKeys: Array.from(document.querySelectorAll('[data-taste-genre]')).map((el) => el.getAttribute('data-taste-genre') ?? ''),
+				authorKeys: Array.from(document.querySelectorAll('[data-taste-author]')).map((el) => el.getAttribute('data-taste-author') ?? ''),
+				titles: Array.from(document.querySelectorAll('section[aria-label="Read books"] article h2')).map((el) => el.textContent?.trim()),
+				getCount: window.__tasteYearHarness.getHistoryGetCount(),
+			};
+		})()`);
+
+		expect(scoped2025.getCount).toBe(1);
+		expect(scoped2025.scope).toBe('2025');
+		expect(scoped2025.stats).toContain('3 books read');
+		expect(scoped2025.stats).toContain('1,237 pages');
+		expect(scoped2025.stats).not.toContain('(3 of 3)');
+		expect(scoped2025.stats).toContain('412 avg pages');
+		expect(scoped2025.yearCount).toBe(3);
+		expect(scoped2025.longCount).toContain('1');
+		expect(scoped2025.genreKeys).toContain('science fiction');
+		expect(scoped2025.genreKeys).not.toContain('historical fiction');
+		expect(scoped2025.authorKeys).not.toContain('hilary mantel');
+		expect(scoped2025.titles).toHaveLength(3);
+
+		// Click Long (500p+) and Science Fiction inside 2025
+		const filtered = await session.evaluate<{
+			lengthPressed: string | null;
+			genrePressed: string | null;
+			titlesAfterLength: Array<string | undefined>;
+			titlesAfterGenre: Array<string | undefined>;
+			restoredScope: string;
+			restoredCount: number;
+		}>(`(async () => {
+			const longBtn = document.querySelector('[data-taste-length="long"]');
+			longBtn.click();
+			await new Promise((r) => setTimeout(r, 30));
+			const titlesAfterLength = Array.from(document.querySelectorAll('section[aria-label="Read books"] article h2')).map((el) => el.textContent?.trim());
+
+			const sciFiBtn = document.querySelector('[data-taste-genre="science fiction"]');
+			sciFiBtn.click();
+			await new Promise((r) => setTimeout(r, 30));
+			const titlesAfterGenre = Array.from(document.querySelectorAll('section[aria-label="Read books"] article h2')).map((el) => el.textContent?.trim());
+
+			const lengthPressed = longBtn.getAttribute('aria-pressed');
+			const genrePressed = sciFiBtn.getAttribute('aria-pressed');
+
+			document.querySelector('[data-clear-taste-filters]').click();
+			await new Promise((r) => setTimeout(r, 30));
+			return {
+				lengthPressed,
+				genrePressed,
+				titlesAfterLength,
+				titlesAfterGenre,
+				restoredScope: document.querySelector('[data-taste-scope]')?.textContent?.trim() ?? '',
+				restoredCount: document.querySelectorAll('section[aria-label="Read books"] article').length,
+			};
+		})()`);
+
+		expect(filtered.lengthPressed).toBe('true');
+		expect(filtered.genrePressed).toBe('true');
+		expect(filtered.titlesAfterLength).toEqual(['Dune']);
+		expect(filtered.titlesAfterGenre).toEqual(['Dune']);
+		expect(filtered.restoredScope).toBe('All time');
+		expect(filtered.restoredCount).toBe(5);
+	});
+});

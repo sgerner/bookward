@@ -326,6 +326,8 @@ export type ReadingHistoryItem = {
   review?: string;
   exclude_from_recommendations?: boolean;
   tags?: string[];
+  page_count: number | null;
+  genres: string[];
   rank_score: number | null;
   algorithm_score: number | null;
   algorithm_explanation: string[];
