@@ -6559,3 +6559,329 @@ def test_restore_checkpoint_lock_leaves_live_db_unfenced_and_skips_rollback(
         assert "Uncheckpointed WAL row" in titles
     assert "Snapshot only book" not in titles
 
+
+def _damage_sqlite_file(path: Path, mode: str) -> None:
+    if mode == "corrupt":
+        path.write_bytes(b"not a valid sqlite database payload" * 16)
+    elif mode == "truncated_64":
+        raw = path.read_bytes()
+        assert len(raw) >= 64
+        path.write_bytes(raw[:64])
+    elif mode == "missing":
+        path.unlink(missing_ok=True)
+    else:
+        raise ValueError(f"Unknown damage mode: {mode}")
+    backups._remove_sidecars(path)
+
+
+@pytest.mark.parametrize("damage_mode", ["corrupt", "truncated_64", "missing"])
+def test_restore_auth_backup_tolerates_corrupt_truncated_and_missing_live_db(
+    database, damage_mode: str
+):
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("restore-admin", f"cred-{uuid.uuid4().hex}")
+    snapshot = backups.create_auth_backup()
+    later = profiles.create_account("later-user", f"cred-{uuid.uuid4().hex}")
+    before_files = {p.name for p in backups.auth_backup_directory().glob("*.sqlite3")}
+
+    live_auth = profiles.auth_path()
+    _damage_sqlite_file(live_auth, damage_mode)
+
+    result = backups.restore_auth_backup(snapshot["id"])
+
+    assert result == {
+        "restored": True,
+        "sessions_revoked": True,
+        "api_tokens_revoked": True,
+    }
+    assert profiles.account_by_id(admin["id"]) is not None
+    assert profiles.account_by_id(later["id"]) is None
+    assert {p.name for p in backups.auth_backup_directory().glob("*.sqlite3")} == before_files
+
+
+def test_restore_auth_backup_skips_safety_snapshot_on_corruption_and_fails_closed_on_transient_errors(
+    database, monkeypatch, caplog
+):
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("snap-admin", f"cred-{uuid.uuid4().hex}")
+    snapshot = backups.create_auth_backup()
+    later = profiles.create_account("snap-later", f"cred-{uuid.uuid4().hex}")
+
+    # Lock and disk-space errors during safety snapshot must fail closed with BackupError.
+    def fail_locked(*, prune: bool = True):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(backups, "_create_auth_backup_unlocked", fail_locked)
+    with pytest.raises(backups.BackupError, match="safety snapshot"):
+        backups.restore_auth_backup(snapshot["id"])
+    assert profiles.account_by_id(later["id"]) is not None
+
+    def fail_disk_full(*, prune: bool = True):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(backups, "_create_auth_backup_unlocked", fail_disk_full)
+    with pytest.raises(backups.BackupError, match="safety snapshot"):
+        backups.restore_auth_backup(snapshot["id"])
+    assert profiles.account_by_id(later["id"]) is not None
+
+    def fail_permission(*, prune: bool = True):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(backups, "_create_auth_backup_unlocked", fail_permission)
+    with pytest.raises(PermissionError):
+        backups.restore_auth_backup(snapshot["id"])
+    assert profiles.account_by_id(later["id"]) is not None
+
+    # Corruption error during safety snapshot logs a warning and continues with safety_backup=None.
+    def fail_corrupt(*, prune: bool = True):
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(backups, "_create_auth_backup_unlocked", fail_corrupt)
+    caplog.set_level(logging.WARNING, logger="afterword_engine.backups")
+    result = backups.restore_auth_backup(snapshot["id"])
+    assert result["restored"] is True
+    assert profiles.account_by_id(admin["id"]) is not None
+    assert profiles.account_by_id(later["id"]) is None
+    assert any(
+        "Skipping pre-restore safety snapshot for corrupt identity registry" in rec.message
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.parametrize("damage_mode", ["corrupt", "truncated_64", "missing"])
+def test_auth_admin_restore_succeeds_on_corrupt_truncated_and_missing_auth_db(
+    database, capsys, damage_mode: str
+):
+    from afterword_engine import auth_admin
+
+    profiles.initialize_auth()
+    admin = profiles.create_first_admin("cli-admin", f"cred-{uuid.uuid4().hex}")
+    snapshot = backups.create_auth_backup()
+    later = profiles.create_account("cli-later", f"cred-{uuid.uuid4().hex}")
+
+    _damage_sqlite_file(profiles.auth_path(), damage_mode)
+
+    auth_admin.main(["restore", snapshot["id"], "--confirm"])
+
+    captured = capsys.readouterr()
+    assert "Identity registry restored." in captured.out
+    assert "Traceback" not in captured.err
+    assert profiles.account_by_id(admin["id"]) is not None
+    assert profiles.account_by_id(later["id"]) is None
+
+
+def test_auth_admin_restore_never_exits_with_raw_sqlite_traceback(
+    database, monkeypatch, capsys
+):
+    from afterword_engine import auth_admin
+
+    profiles.initialize_auth()
+    profiles.create_first_admin("cli-err-admin", f"cred-{uuid.uuid4().hex}")
+    snapshot = backups.create_auth_backup()
+
+    def raise_raw_sqlite(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(backups, "_replace_auth_registry", raise_raw_sqlite)
+
+    with pytest.raises(SystemExit) as exc_info:
+        auth_admin.main(["restore", snapshot["id"], "--confirm"])
+
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "Identity registry restore failed" in captured.err
+
+
+@pytest.mark.parametrize("damage_mode", ["corrupt", "truncated_64", "missing"])
+def test_restore_backup_tolerates_corrupt_truncated_and_missing_live_profile_db(
+    database, caplog, damage_mode: str
+):
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,?,?)",
+            ("Restored Anchor Book", "Anchor Author", 5, "test"),
+        )
+    selected = backups.create_backup()
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,?,?)",
+            ("Diverged Live Book", "Diverged Author", 3, "test"),
+        )
+
+    live_path = profile_database_path()
+    _damage_sqlite_file(live_path, damage_mode)
+
+    caplog.set_level(logging.WARNING, logger="afterword_engine.backups")
+    result = backups.restore_backup(selected["id"])
+
+    assert result["restored_backup"] == selected["id"]
+    assert result["safety_backup"]["id"] == selected["id"]
+    assert backups.has_restore_journal() is False
+    with connect() as con:
+        titles = {
+            item["title"]
+            for item in con.execute("SELECT title FROM reads").fetchall()
+        }
+    assert "Restored Anchor Book" in titles
+    assert "Diverged Live Book" not in titles
+    assert any(
+        "skipping safety snapshot" in rec.message.lower()
+        or "skipping pre-restore safety snapshot" in rec.message.lower()
+        for rec in caplog.records
+    )
+
+
+def test_restore_backup_healthy_live_db_still_creates_distinct_safety_snapshot(database):
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,?,?)",
+            ("Baseline Book", "Author", 5, "test"),
+        )
+    selected = backups.create_backup()
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,?,?)",
+            ("Pre-Restore Healthy Book", "Author", 4, "test"),
+        )
+
+    result = backups.restore_backup(selected["id"])
+
+    assert result["restored_backup"] == selected["id"]
+    assert result["safety_backup"]["id"] != selected["id"]
+    assert result["safety_backup"]["trigger"] == "safety"
+
+
+def test_restore_backup_tolerates_live_integrity_failure_and_fails_closed_on_transient_error(
+    database, monkeypatch, caplog
+):
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,?,?)",
+            ("Integrity Anchor", "Author", 5, "test"),
+        )
+    selected = backups.create_backup()
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,?,?)",
+            ("Unrestored Live Row", "Author", 4, "test"),
+        )
+
+    def fail_disk_full(*, trigger=None):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(backups, "_create_snapshot_unlocked", fail_disk_full)
+    with pytest.raises(backups.BackupError, match="database or disk is full"):
+        backups.restore_backup(selected["id"])
+    assert row("SELECT 1 FROM reads WHERE title='Unrestored Live Row'") is not None
+
+    def fail_integrity(*, trigger=None):
+        raise backups.BackupError("SQLite could not verify the completed backup.")
+
+    monkeypatch.setattr(backups, "_create_snapshot_unlocked", fail_integrity)
+    caplog.set_level(logging.WARNING, logger="afterword_engine.backups")
+    result = backups.restore_backup(selected["id"])
+
+    assert result["restored_backup"] == selected["id"]
+    assert result["safety_backup"]["id"] == selected["id"]
+    assert row("SELECT 1 FROM reads WHERE title='Integrity Anchor'") is not None
+    assert row("SELECT 1 FROM reads WHERE title='Unrestored Live Row'") is None
+
+
+def test_replace_live_database_and_auth_registry_corruption_and_lock_handling(
+    database, monkeypatch, caplog
+):
+    # --- _replace_live_database(rollback=False) ---
+    live_profile = profile_database_path()
+    backup_snap = backups.create_backup()
+    backup_path = backups._backup_path(backup_snap["id"])
+
+    # Missing live profile DB: skips WAL checkpoint and swaps cleanly.
+    live_profile.unlink()
+    backups._remove_sidecars(live_profile)
+    staged_missing = backups._copy_to_stage(backup_path, live_profile.parent)
+    backups._replace_live_database(staged_missing, rollback=False)
+    assert live_profile.is_file()
+
+    # Corrupt live profile DB: logs warning, ignores corruption with rollback=False, swaps cleanly.
+    _damage_sqlite_file(live_profile, "corrupt")
+    staged_corrupt = backups._copy_to_stage(backup_path, live_profile.parent)
+    caplog.set_level(logging.WARNING, logger="afterword_engine.backups")
+    backups._replace_live_database(staged_corrupt, rollback=False)
+    assert any(
+        "Skipping WAL checkpoint for corrupt profile database" in rec.message
+        for rec in caplog.records
+    )
+
+    # Locked live profile DB: raises BackupError and leaves live file intact.
+    real_connect = sqlite3.connect
+
+    def clamped_connect(*args, **kwargs):
+        if "timeout" in kwargs and kwargs["timeout"] > 0.05:
+            kwargs["timeout"] = 0.05
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(backups.sqlite3, "connect", clamped_connect)
+    staged_locked = backups._copy_to_stage(backup_path, live_profile.parent)
+    locker = real_connect(live_profile, timeout=5, isolation_level=None)
+    try:
+        locker.execute("BEGIN IMMEDIATE")
+        with pytest.raises(
+            backups.BackupError,
+            match=r"The active database could not be safely closed for restore\.",
+        ):
+            backups._replace_live_database(staged_locked, rollback=False)
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+        staged_locked.unlink(missing_ok=True)
+
+    # --- _replace_auth_registry ---
+    profiles.initialize_auth()
+    profiles.create_first_admin("replace-admin", f"cred-{uuid.uuid4().hex}")
+    auth_snap = backups.create_auth_backup()
+    auth_snap_path = backups.auth_backup_directory() / f"{auth_snap['id']}.sqlite3"
+    live_auth = profiles.auth_path()
+
+    # Corrupt live auth DB: logs warning, ignores corruption, swaps cleanly.
+    _damage_sqlite_file(live_auth, "corrupt")
+    staged_auth_corrupt = backups._copy_to_stage(auth_snap_path, live_auth.parent)
+    backups._replace_auth_registry(staged_auth_corrupt, live_auth)
+    assert any(
+        "Skipping WAL checkpoint for corrupt identity registry" in rec.message
+        for rec in caplog.records
+    )
+
+    # Locked live auth DB: raises BackupError.
+    staged_auth_locked = backups._copy_to_stage(auth_snap_path, live_auth.parent)
+    auth_locker = real_connect(live_auth, timeout=5, isolation_level=None)
+    try:
+        auth_locker.execute("PRAGMA journal_mode=WAL")
+        auth_locker.execute("BEGIN IMMEDIATE")
+        with pytest.raises(
+            backups.BackupError,
+            match=r"The active identity registry could not be safely closed for restore\.",
+        ):
+            backups._replace_auth_registry(staged_auth_locked, live_auth)
+    finally:
+        auth_locker.execute("ROLLBACK")
+        auth_locker.close()
+        staged_auth_locked.unlink(missing_ok=True)
+
+    # Non-corruption sqlite3.Error during auth checkpoint: wraps in BackupError.
+    staged_auth_io = backups._copy_to_stage(auth_snap_path, live_auth.parent)
+
+    def fail_io_connect(*_args, **_kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(backups.sqlite3, "connect", fail_io_connect)
+    try:
+        with pytest.raises(
+            backups.BackupError,
+            match=r"The active identity registry could not be safely closed for restore\.",
+        ):
+            backups._replace_auth_registry(staged_auth_io, live_auth)
+    finally:
+        staged_auth_io.unlink(missing_ok=True)
+
+
