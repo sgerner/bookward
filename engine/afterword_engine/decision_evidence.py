@@ -166,6 +166,7 @@ REQUEST_FIELDS = (
     "status", "limit", "offset", "recommended_limit", "surface", "build_id",
     "engine_revision", "pipeline_version", "ranking_at", "exploration_enabled",
     "exploration_epsilon", "exploration_stable_top_k",
+    "exploration_seed", "exploration_scope",
 )
 RANKING_DIAGNOSTIC_FIELDS = (
     "mode", "scope", "applied", "observed_books", "qualified_features",
@@ -415,6 +416,11 @@ def _safe_context(context: Mapping[str, Any] | None) -> dict[str, Any]:
         value = context[key]
         if key in {"build_id", "engine_revision", "pipeline_version", "surface"}:
             output[key] = _safe_identifier(value)
+        elif key in {"exploration_seed", "exploration_scope"}:
+            if value is None:
+                output[key] = None
+            elif isinstance(value, str):
+                output[key] = _json_value(value)
         else:
             output[key] = _json_value(value)
     return output
@@ -2509,6 +2515,7 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
         diversify_discovery_slate,
         empty_diagnostics as empty_slate_diagnostics,
     )
+    from .exploration import epsilon_tail_explore, exploration_rng
     from .impression_fatigue import apply_impression_fatigue
     from .interaction_personalization import personalize_recommendations
     from .llm_reranker import apply_llm_rerank_adjustments, apply_llm_rerank_order
@@ -2631,6 +2638,29 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
                 ),
             )
 
+    exploration_enabled = bool(request_context.get("exploration_enabled", False))
+    exploration_seed = request_context.get("exploration_seed")
+    exploration_scope = request_context.get("exploration_scope")
+    exploration_epsilon_raw = request_context.get("exploration_epsilon")
+    exploration_stable_top_k_raw = request_context.get("exploration_stable_top_k")
+    exploration_epsilon = (
+        float(settings.exploration_epsilon)
+        if exploration_epsilon_raw is None
+        else float(exploration_epsilon_raw)
+    )
+    exploration_stable_top_k = (
+        int(settings.exploration_stable_top_k)
+        if exploration_stable_top_k_raw is None
+        else int(exploration_stable_top_k_raw)
+    )
+    has_exploration_seed = isinstance(exploration_seed, str) and bool(exploration_seed.strip())
+    has_exploration_scope = isinstance(exploration_scope, str) and bool(exploration_scope.strip())
+    exploration_diag: dict[str, Any] = {
+        "applied": False,
+        "replayable": True,
+        "reason": "disabled",
+    }
+
     recommended = [
         item for item in replayed_personalized if item.get("status") == "recommended"
     ]
@@ -2670,6 +2700,11 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
                     else SLATE_POLICY_VERSION
                 ),
             )
+            exploration_diag = {
+                "applied": False,
+                "replayable": True,
+                "reason": "digest_review",
+            }
             replayed_final = recommended + [
                 item for item in replayed_personalized if item.get("status") != "recommended"
             ]
@@ -2697,6 +2732,25 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
                 v2_author_keys=use_v2_slate,
                 v3_slate_policy=use_v3_slate,
             )
+            if exploration_enabled:
+                if has_exploration_seed and has_exploration_scope:
+                    diversified = epsilon_tail_explore(
+                        diversified,
+                        epsilon=exploration_epsilon,
+                        stable_top_k=exploration_stable_top_k,
+                        rng=exploration_rng(exploration_scope, exploration_seed),
+                    )
+                    exploration_diag = {
+                        "applied": True,
+                        "replayable": True,
+                        "reason": "applied",
+                    }
+                else:
+                    exploration_diag = {
+                        "applied": False,
+                        "replayable": False,
+                        "reason": "missing_seed_or_scope",
+                    }
             replayed_final = diversified + [
                 item for item in replayed_personalized if item.get("status") != "recommended"
             ]
@@ -2713,6 +2767,12 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
                 else SLATE_POLICY_VERSION
             ),
         )
+        if exploration_enabled:
+            exploration_diag = {
+                "applied": False,
+                "replayable": True,
+                "reason": "no_recommended_candidates",
+            }
         replayed_final = list(replayed_personalized)
 
     req_status = request_context.get("status")
@@ -2739,6 +2799,13 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
         base_pool, list(pools.get("final") or [])
     )
 
+    def _propensity_matches(left: Any, right: Any) -> bool:
+        if left is None and right is None:
+            return True
+        if left is None or right is None:
+            return False
+        return math.isclose(float(left), float(right), rel_tol=1e-9, abs_tol=1e-12)
+
     def _pool_parity(replayed_items: list[dict[str, Any]], archived_items: list[Mapping[str, Any]]):
         ids_match = [int(i["id"]) for i in replayed_items] == [
             int(i["id"]) for i in archived_items
@@ -2760,14 +2827,19 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
             or [r.get("fatigue_penalty") for r in replayed_items]
             == [a.get("fatigue_penalty") for a in archived_items]
         )
-        return ids_match, scores_match, explanations_match, fatigue_match, max_drift
+        propensities_match = ids_match and all(
+            _propensity_matches(r.get("propensity"), a.get("propensity"))
+            for r, a in zip(replayed_items, archived_items)
+        )
+        return ids_match, scores_match, explanations_match, fatigue_match, propensities_match, max_drift
 
-    p_ids, p_scores, p_exp, p_fat, p_drift = _pool_parity(
+    p_ids, p_scores, p_exp, p_fat, _p_prop, p_drift = _pool_parity(
         replayed_personalized, archived_personalized
     )
-    f_ids, f_scores, f_exp, f_fat, f_drift = _pool_parity(
+    f_ids, f_scores, f_exp, f_fat, f_prop, f_drift = _pool_parity(
         replayed_final, archived_final
     )
+    final_propensities_match = f_prop if exploration_enabled else True
     max_score_drift = max(p_drift, f_drift)
     verification = {
         "personalized_ids_match": p_ids,
@@ -2778,6 +2850,7 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
         "final_scores_match": f_scores,
         "final_explanations_match": f_exp,
         "final_fatigue_penalties_match": f_fat,
+        "final_propensities_match": final_propensities_match,
         "max_personalized_score_drift": p_drift,
         "max_final_score_drift": f_drift,
         "max_score_drift": max_score_drift,
@@ -2790,6 +2863,7 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
             and f_scores
             and f_exp
             and f_fat
+            and final_propensities_match
             and max_score_drift == 0.0
         ),
     }
@@ -2807,6 +2881,7 @@ def replay_decision_evidence(record_or_decision: Mapping[str, Any]) -> dict[str,
             "llm_rerank": {
                 k: v for k, v in llm_diag.items() if k not in {"adjustments", "rankings"}
             },
+            "exploration": exploration_diag,
         },
         "verification": verification,
     }

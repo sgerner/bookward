@@ -14,38 +14,45 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 
 						const cacheKey = {};
 						const sessionKey = {};
+						let mounted = $state(true);
 						const announcements: Array<{ kind: string; message: string }> = [];
 						const queuedJobs: string[] = [];
 
 						(window as unknown as Record<string, unknown>).__exclusionCallbacks = {
 							getAnnouncements: () => announcements.map((entry) => ({ ...entry })),
 							getQueuedJobs: () => [...queuedJobs],
+							setMounted: (next: boolean) => {
+								mounted = next;
+							},
 						};
 					</script>
 
 					<main>
-						<ReadingHistoryPanel
-							{cacheKey}
-							{sessionKey}
-							isOpen={true}
-							serverHistory={[]}
-							decisionsSearch=""
-							browserTimeZone="UTC"
-							profileHeaders={{}}
-							announceActionSuccess={(message) => {
-								announcements.push({ kind: 'success', message });
-							}}
-							announceActionError={(message) => {
-								announcements.push({ kind: 'error', message });
-							}}
-							onScoreJobQueued={(_key, payload) => {
-								const jobId =
-									payload && typeof payload === 'object' && 'job_id' in payload
-										? String((payload as { job_id?: string | null }).job_id ?? '')
-										: '';
-								if (jobId) queuedJobs.push(jobId);
-							}}
-						/>
+						<h1 data-view-heading tabindex="-1">Read history</h1>
+						{#if mounted}
+							<ReadingHistoryPanel
+								{cacheKey}
+								{sessionKey}
+								isOpen={true}
+								serverHistory={[]}
+								decisionsSearch=""
+								browserTimeZone="UTC"
+								profileHeaders={{}}
+								announceActionSuccess={(message) => {
+									announcements.push({ kind: 'success', message });
+								}}
+								announceActionError={(message) => {
+									announcements.push({ kind: 'error', message });
+								}}
+								onScoreJobQueued={(_key, payload) => {
+									const jobId =
+										payload && typeof payload === 'object' && 'job_id' in payload
+											? String((payload as { job_id?: string | null }).job_id ?? '')
+											: '';
+									if (jobId) queuedJobs.push(jobId);
+								}}
+							/>
+						{/if}
 					</main>
 				`,
 				'src/lib/components/reader/__virtual_exclusion_entry.ts': `
@@ -55,6 +62,7 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 					let failNextPut = false;
 					let holdNextPut = false;
 					let releaseHeldPut: (() => void) | null = null;
+					let scoreFetchCount = 0;
 					const putBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
 
 					const items = [
@@ -121,6 +129,7 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 							fn?.();
 						},
 						getPutBodies: () => putBodies,
+						getScoreFetchCount: () => scoreFetchCount,
 					};
 
 					window.fetch = async (input, init) => {
@@ -128,6 +137,7 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 						const method = (init?.method ?? 'GET').toUpperCase();
 
 						if (url.includes('/api/reading-history/scores')) {
+							scoreFetchCount += 1;
 							return new Response(JSON.stringify({ scores: [] }), {
 								status: 200,
 								headers: { 'content-type': 'application/json' },
@@ -326,6 +336,202 @@ describe('ReadingHistoryPanel per-read recommendation exclusion in Chromium', ()
 				kind: 'error',
 				message: 'Engine temporarily unavailable.',
 			},
+		});
+	});
+
+	it('recovers focus to the adjacent toggle and then to #reading-history-recommendations-filter when filtered cards unmount', async () => {
+		// Switch to Excluded filter: Piranesi (id=1) and Sea of Tranquility (id=2) are visible
+		const adjacentFocus = await session.evaluate<{
+			visibleTitlesBefore: string[];
+			activeToggleAfterFirst: string | null;
+			visibleTitlesAfterFirst: string[];
+		}>(`(async () => {
+			const select = document.getElementById('reading-history-recommendations-filter');
+			select.value = 'excluded';
+			select.dispatchEvent(new Event('change', { bubbles: true }));
+			await new Promise((r) => setTimeout(r, 20));
+			const visibleTitlesBefore = Array.from(
+				document.querySelectorAll('section[aria-label="Read books"] article h2')
+			).map((el) => el.textContent?.trim() ?? '');
+
+			const toggle1 = document.querySelector('[data-exclude-recs-toggle="1"]');
+			toggle1.focus();
+			toggle1.click();
+			await new Promise((r) => setTimeout(r, 40));
+
+			return {
+				visibleTitlesBefore,
+				activeToggleAfterFirst: document.activeElement?.getAttribute('data-exclude-recs-toggle') ?? null,
+				visibleTitlesAfterFirst: Array.from(
+					document.querySelectorAll('section[aria-label="Read books"] article h2')
+				).map((el) => el.textContent?.trim() ?? ''),
+			};
+		})()`);
+
+		expect(adjacentFocus).toEqual({
+			visibleTitlesBefore: ['Piranesi', 'Sea of Tranquility'],
+			activeToggleAfterFirst: '2',
+			visibleTitlesAfterFirst: ['Sea of Tranquility'],
+		});
+
+		// Toggle the last remaining card (id=2): focus falls back to #reading-history-recommendations-filter
+		const lastCardFocus = await session.evaluate<{
+			activeElementId: string | null;
+			visibleCount: number;
+		}>(`(async () => {
+			const toggle2 = document.querySelector('[data-exclude-recs-toggle="2"]');
+			toggle2.focus();
+			toggle2.click();
+			await new Promise((r) => setTimeout(r, 40));
+			return {
+				activeElementId: document.activeElement?.id ?? null,
+				visibleCount: document.querySelectorAll('section[aria-label="Read books"] article').length,
+			};
+		})()`);
+
+		expect(lastCardFocus).toEqual({
+			activeElementId: 'reading-history-recommendations-filter',
+			visibleCount: 0,
+		});
+
+		// Reset filter back to all
+		await session.evaluate(`(async () => {
+			const select = document.getElementById('reading-history-recommendations-filter');
+			select.value = 'all';
+			select.dispatchEvent(new Event('change', { bubbles: true }));
+			await new Promise((r) => setTimeout(r, 20));
+		})()`);
+	});
+
+	it('keeps exclusion saves, rescore tracking, pending state, score invalidation, and rollback errors alive across unmount and remount', async () => {
+		const midFlightRemount = await session.evaluate<{
+			busyAfterRemount: string | null;
+			pressedAfterRemount: string | null;
+			duplicateBlocked: boolean;
+		}>(`(async () => {
+			const putCountBefore = window.__exclusionHarness.getPutBodies().length;
+			window.__exclusionHarness.setHoldNextPut(true);
+			document.querySelector('[data-exclude-recs-toggle="1"]').click();
+			await new Promise((r) => setTimeout(r, 20));
+
+			// Unmount mid-save, then remount while still in flight
+			window.__exclusionCallbacks.setMounted(false);
+			await new Promise((r) => setTimeout(r, 20));
+			window.__exclusionCallbacks.setMounted(true);
+			for (let i = 0; i < 40 && !document.querySelector('[data-exclude-recs-toggle="1"]'); i++) {
+				await new Promise((r) => setTimeout(r, 20));
+			}
+
+			const toggle = document.querySelector('[data-exclude-recs-toggle="1"]');
+			const busyAfterRemount = toggle?.getAttribute('aria-busy') ?? null;
+			const pressedAfterRemount = toggle?.getAttribute('aria-pressed') ?? null;
+			toggle?.click();
+			await new Promise((r) => setTimeout(r, 20));
+			const duplicateBlocked = window.__exclusionHarness.getPutBodies().length === putCountBefore + 1;
+
+			return { busyAfterRemount, pressedAfterRemount, duplicateBlocked };
+		})()`);
+
+		expect(midFlightRemount).toEqual({
+			busyAfterRemount: 'true',
+			pressedAfterRemount: 'true',
+			duplicateBlocked: true,
+		});
+
+		// Unmount again and let the save finish while unmounted, then remount and verify score invalidation
+		const unmountedCompletion = await session.evaluate<{
+			queuedWhileUnmounted: boolean;
+			lastAnnouncement: { kind: string; message: string } | undefined;
+			scoreFetchIncreasedOnRemount: boolean;
+			pressedAfterRemount: string | null;
+			busyAfterRemount: string | null;
+		}>(`(async () => {
+			const jobsBefore = window.__exclusionCallbacks.getQueuedJobs().length;
+			window.__exclusionCallbacks.setMounted(false);
+			await new Promise((r) => setTimeout(r, 20));
+
+			window.__exclusionHarness.releaseHeldPut();
+			for (let i = 0; i < 40 && window.__exclusionCallbacks.getQueuedJobs().length === jobsBefore; i++) {
+				await new Promise((r) => setTimeout(r, 20));
+			}
+			const queuedWhileUnmounted =
+				window.__exclusionCallbacks.getQueuedJobs().at(-1) === 'job-score-excl-1';
+			const lastAnnouncement = window.__exclusionCallbacks.getAnnouncements().at(-1);
+
+			const scoreFetchesBeforeRemount = window.__exclusionHarness.getScoreFetchCount();
+			window.__exclusionCallbacks.setMounted(true);
+			for (let i = 0; i < 40 && window.__exclusionHarness.getScoreFetchCount() === scoreFetchesBeforeRemount; i++) {
+				await new Promise((r) => setTimeout(r, 20));
+			}
+
+			const toggle = document.querySelector('[data-exclude-recs-toggle="1"]');
+			return {
+				queuedWhileUnmounted,
+				lastAnnouncement,
+				scoreFetchIncreasedOnRemount:
+					window.__exclusionHarness.getScoreFetchCount() > scoreFetchesBeforeRemount,
+				pressedAfterRemount: toggle?.getAttribute('aria-pressed') ?? null,
+				busyAfterRemount: toggle?.getAttribute('aria-busy') ?? null,
+			};
+		})()`);
+
+		expect(unmountedCompletion).toEqual({
+			queuedWhileUnmounted: true,
+			lastAnnouncement: {
+				kind: 'success',
+				message: 'Excluded Piranesi from recommendations.',
+			},
+			scoreFetchIncreasedOnRemount: true,
+			pressedAfterRemount: 'true',
+			busyAfterRemount: 'false',
+		});
+
+		// Failure while unmounted rolls back cache, announces error, and surfaces alert on remount
+		const unmountedRollback = await session.evaluate<{
+			lastAnnouncement: { kind: string; message: string } | undefined;
+			pressedAfterRemount: string | null;
+			badgeVisibleAfterRemount: boolean;
+			errorRole: string | null;
+			errorText: string;
+		}>(`(async () => {
+			const announcementsBefore = window.__exclusionCallbacks.getAnnouncements().length;
+			window.__exclusionHarness.setHoldNextPut(true);
+			window.__exclusionHarness.setFailNextPut(true);
+			document.querySelector('[data-exclude-recs-toggle="2"]').click();
+			await new Promise((r) => setTimeout(r, 20));
+
+			window.__exclusionCallbacks.setMounted(false);
+			await new Promise((r) => setTimeout(r, 20));
+
+			window.__exclusionHarness.releaseHeldPut();
+			for (let i = 0; i < 40 && window.__exclusionCallbacks.getAnnouncements().length === announcementsBefore; i++) {
+				await new Promise((r) => setTimeout(r, 20));
+			}
+			const lastAnnouncement = window.__exclusionCallbacks.getAnnouncements().at(-1);
+
+			window.__exclusionCallbacks.setMounted(true);
+			for (let i = 0; i < 40 && !document.querySelector('[data-exclude-recs-toggle="2"]'); i++) {
+				await new Promise((r) => setTimeout(r, 20));
+			}
+			return {
+				lastAnnouncement,
+				pressedAfterRemount:
+					document.querySelector('[data-exclude-recs-toggle="2"]')?.getAttribute('aria-pressed') ?? null,
+				badgeVisibleAfterRemount: Boolean(document.querySelector('[data-excluded-recs-badge="2"]')),
+				errorRole: document.querySelector('[data-exclude-recs-error="2"]')?.getAttribute('role') ?? null,
+				errorText: document.querySelector('[data-exclude-recs-error="2"]')?.textContent?.trim() ?? '',
+			};
+		})()`);
+
+		expect(unmountedRollback).toEqual({
+			lastAnnouncement: {
+				kind: 'error',
+				message: 'Engine temporarily unavailable.',
+			},
+			pressedAfterRemount: 'false',
+			badgeVisibleAfterRemount: false,
+			errorRole: 'alert',
+			errorText: 'Engine temporarily unavailable.',
 		});
 	});
 });

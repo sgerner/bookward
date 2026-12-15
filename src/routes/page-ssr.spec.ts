@@ -4396,4 +4396,340 @@ describe("+page.svelte URL state & Read history initial render", () => {
     },
     30_000,
   );
+
+  it(
+    "hydrates author_familiarity, release_status, genre, q, and combined Discover slices without empty flash, duplicate fetches, or genre reset",
+    async () => {
+      const { load } = await import("./+page.ts");
+      const activeSources = [
+        {
+          id: 14,
+          name: "Tor.com Sci-Fi",
+          url: "https://example.org/tor.xml",
+          kind: "web",
+          lifecycle: "permanent",
+          enabled: 1,
+          is_default: 0,
+          filters: { include_genres: [], exclude_genres: [] },
+        },
+        {
+          id: 19,
+          name: "Paused Speculative Feed",
+          url: "https://example.org/paused.xml",
+          kind: "rss",
+          lifecycle: "permanent",
+          enabled: 0,
+          is_default: 0,
+          filters: { include_genres: [], exclude_genres: [] },
+        },
+      ];
+      const filteredBook = {
+        id: 901,
+        title: "Starlight Citadel",
+        author: "N. Debut",
+        cover_url: "",
+        source_url: "https://example.org/starlight-citadel",
+        source_id: 14,
+        source_name: "Tor.com Sci-Fi",
+        source_enabled: true,
+        quality_status: "accepted",
+        published_on: "2027-02-01",
+        published_kind: "publication",
+        genres: ["Fantasy"],
+        series_label: null,
+        score: 94,
+        metadata_confidence: 0.9,
+        synopsis: "Upcoming fantasy debut.",
+        explanation: ["Matches your fantasy reads"],
+        reason: "Matches your fantasy reads",
+        status: "recommended",
+      };
+      const workspaceGenres = ["Fantasy", "Mystery", "Romance", "Science Fiction"];
+
+      // 1. SSR renders combined genre + q + author_familiarity + release_status without loading/empty flash
+      mockPage.url = new URL(
+        "http://bookward.test/?genre=Fantasy&q=starlight&author_familiarity=new_authors&release_status=upcoming",
+      );
+      mockPage.shallow = null;
+      const combinedSsrData = await load({
+        url: mockPage.url,
+        data: {
+          ...createPageData(),
+          recommendation_run_id: "",
+          books: [],
+          recommendation_genres: workspaceGenres,
+          hydrated: { discover: true, saved: false, decisions: false, history: false },
+          sources: activeSources,
+          discover_filtered_slice: {
+            q: "starlight",
+            genre: "Fantasy",
+            exclude_genres: [],
+            length: "",
+            published_after: null,
+            published_before: null,
+            series_mode: "all",
+            author_familiarity: "new_authors",
+            release_status: "upcoming",
+            items: [filteredBook],
+            has_more: false,
+            recommendation_run_id: "run-unified-ssr-1",
+          },
+          discover_source_slice: null,
+          discover_similar_slice: null,
+          discover_exclude_slice: null,
+          discover_source_notice: null,
+        } as never,
+      } as never);
+      const combinedSsr = render(Page, {
+        props: { data: combinedSsrData as never, form: null },
+      });
+      expect(combinedSsr.body).toContain("Starlight Citadel");
+      expect(combinedSsr.body).not.toContain("Searching recommendations");
+      expect(combinedSsr.body).not.toContain("No books match these filters");
+
+      // 2. Client hydration checks across individual and combined filters + genre pickers + empty-catalog guard
+      const makeScenarioData = (overrides: Record<string, unknown>) => ({
+        ...createPageData(),
+        recommendation_run_id: "",
+        books: [],
+        recommendations_has_more: false,
+        recommendation_genres: workspaceGenres,
+        hydrated: { discover: true, saved: false, decisions: false, history: false },
+        recommendedCandidateCount: 4,
+        sources: activeSources,
+        discover_filtered_slice: null,
+        discover_source_slice: null,
+        discover_similar_slice: null,
+        discover_exclude_slice: null,
+        discover_source_notice: null,
+        initialSourcesView: null,
+        initialSettingsView: null,
+        ...overrides,
+      });
+
+      const authorFamiliarityData = makeScenarioData({
+        discover_filtered_slice: {
+          q: "",
+          genre: "",
+          exclude_genres: [],
+          length: "",
+          published_after: null,
+          published_before: null,
+          series_mode: "all",
+          author_familiarity: "new_authors",
+          release_status: "all",
+          items: [filteredBook],
+          has_more: false,
+          recommendation_run_id: "run-author-1",
+        },
+      });
+      const releaseStatusData = makeScenarioData({
+        discover_filtered_slice: {
+          q: "",
+          genre: "",
+          exclude_genres: [],
+          length: "",
+          published_after: null,
+          published_before: null,
+          series_mode: "all",
+          author_familiarity: "all",
+          release_status: "upcoming",
+          items: [filteredBook],
+          has_more: false,
+          recommendation_run_id: "run-release-1",
+        },
+      });
+      const combinedGenreData = makeScenarioData({
+        discover_filtered_slice: {
+          q: "starlight",
+          genre: "Fantasy",
+          exclude_genres: [],
+          length: "",
+          published_after: null,
+          published_before: null,
+          series_mode: "all",
+          author_familiarity: "new_authors",
+          release_status: "upcoming",
+          items: [filteredBook],
+          has_more: false,
+          recommendation_run_id: "run-combined-genre-1",
+        },
+      });
+      const emptyCatalogGenreData = makeScenarioData({
+        recommendation_genres: [],
+        discover_filtered_slice: {
+          q: "",
+          genre: "Fantasy",
+          exclude_genres: [],
+          length: "",
+          published_after: null,
+          published_before: null,
+          series_mode: "all",
+          author_familiarity: "new_authors",
+          release_status: "all",
+          items: [],
+          has_more: false,
+          recommendation_run_id: "run-empty-catalog-1",
+        },
+      });
+
+      const bundle = await compileSvelteClientBundle({
+        entryFile: "src/routes/__discover_unified_ssr_entry.ts",
+        includeTailwindAndLayoutCss: false,
+        files: {
+          "src/routes/__discover_unified_ssr_entry.ts": `
+            import { mount, unmount } from 'svelte';
+            import Page from './+page.svelte';
+            import { page } from '$app/state';
+
+            const filteredBook = ${JSON.stringify(filteredBook)};
+            const scenarios = {
+              authorFamiliarity: {
+                url: 'http://bookward.test/?author_familiarity=new_authors',
+                data: ${JSON.stringify(authorFamiliarityData)},
+              },
+              releaseStatus: {
+                url: 'http://bookward.test/?release_status=upcoming',
+                data: ${JSON.stringify(releaseStatusData)},
+              },
+              combinedGenre: {
+                url: 'http://bookward.test/?genre=Fantasy&q=starlight&author_familiarity=new_authors&release_status=upcoming',
+                data: ${JSON.stringify(combinedGenreData)},
+              },
+              emptyCatalogGenre: {
+                url: 'http://bookward.test/?genre=Fantasy&author_familiarity=new_authors',
+                data: ${JSON.stringify(emptyCatalogGenreData)},
+              },
+            };
+
+            let currentApp = null;
+            window.__recommendationFetches = [];
+            window.fetch = async (input) => {
+              const url = new URL(typeof input === 'string' ? input : input.toString(), window.location.origin);
+              if (url.pathname === '/api/recommendations') {
+                window.__recommendationFetches.push(url.search);
+                return new Response(
+                  JSON.stringify({
+                    items: [filteredBook],
+                    has_more: false,
+                    recommendation_run_id: 'run-client-unexpected',
+                  }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                );
+              }
+              return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+            };
+            navigator.sendBeacon = () => true;
+
+            window.__mountScenario = (name) => {
+              if (currentApp) {
+                unmount(currentApp);
+                currentApp = null;
+              }
+              window.__recommendationFetches = [];
+              const scenario = scenarios[name];
+              const nextUrl = new URL(scenario.url);
+              window.history.replaceState({}, '', nextUrl.toString());
+              page.url = nextUrl;
+              page.data = scenario.data;
+              const target = document.getElementById('app');
+              target.innerHTML = '';
+              currentApp = mount(Page, {
+                target,
+                props: { data: page.data, form: null },
+              });
+            };
+          `,
+        },
+      });
+
+      const session = await CdpBrowserSession.launch({ width: 1280, height: 900 });
+      try {
+        await session.loadBundle(bundle);
+        const result = await session.evaluate<{
+          authorHasBook: boolean;
+          authorFetches: number;
+          releaseHasBook: boolean;
+          releaseFetches: number;
+          combinedHasBook: boolean;
+          combinedFetches: number;
+          combinedGenreValue: string;
+          combinedGenreOptions: string[];
+          combinedExcludeGenreOptions: string[];
+          emptyCatalogFetches: number;
+          emptyCatalogGenreParam: string | null;
+        }>(`
+          (async () => {
+            window.__mountScenario('authorFamiliarity');
+            await new Promise((r) => setTimeout(r, 300));
+            const authorHasBook = (document.body.textContent || '').includes('Starlight Citadel');
+            const authorFetches = window.__recommendationFetches.length;
+
+            window.__mountScenario('releaseStatus');
+            await new Promise((r) => setTimeout(r, 300));
+            const releaseHasBook = (document.body.textContent || '').includes('Starlight Citadel');
+            const releaseFetches = window.__recommendationFetches.length;
+
+            window.__mountScenario('combinedGenre');
+            await new Promise((r) => setTimeout(r, 300));
+            const combinedHasBook = (document.body.textContent || '').includes('Starlight Citadel');
+            const combinedFetches = window.__recommendationFetches.length;
+            const selects = Array.from(document.querySelectorAll('select'));
+            const labelText = (el) =>
+              (el.labels?.[0]?.textContent || el.getAttribute('aria-label') || '')
+                .replace(/\\s+/g, ' ')
+                .trim()
+                .toLowerCase();
+            const genreSelect = selects.find((el) =>
+              labelText(el).includes('genre for books'),
+            );
+            const excludeSelect = selects.find((el) =>
+              labelText(el).includes('exclude genre'),
+            );
+            const combinedGenreValue = genreSelect ? genreSelect.value : '';
+            const combinedGenreOptions = genreSelect
+              ? Array.from(genreSelect.options).map((o) => o.value).filter(Boolean)
+              : [];
+            const combinedExcludeGenreOptions = excludeSelect
+              ? Array.from(excludeSelect.options).map((o) => o.value).filter(Boolean)
+              : [];
+
+            window.__mountScenario('emptyCatalogGenre');
+            await new Promise((r) => setTimeout(r, 300));
+            const emptyCatalogFetches = window.__recommendationFetches.length;
+            const emptyCatalogGenreParam = new URL(window.location.href).searchParams.get('genre');
+
+            return {
+              authorHasBook,
+              authorFetches,
+              releaseHasBook,
+              releaseFetches,
+              combinedHasBook,
+              combinedFetches,
+              combinedGenreValue,
+              combinedGenreOptions,
+              combinedExcludeGenreOptions,
+              emptyCatalogFetches,
+              emptyCatalogGenreParam,
+            };
+          })()
+        `);
+
+        expect(result.authorHasBook).toBe(true);
+        expect(result.authorFetches).toBe(0);
+        expect(result.releaseHasBook).toBe(true);
+        expect(result.releaseFetches).toBe(0);
+        expect(result.combinedHasBook).toBe(true);
+        expect(result.combinedFetches).toBe(0);
+        expect(result.combinedGenreValue).toBe("Fantasy");
+        expect(result.combinedGenreOptions).toEqual(workspaceGenres);
+        expect(result.combinedExcludeGenreOptions).toEqual(workspaceGenres);
+        expect(result.emptyCatalogFetches).toBe(0);
+        expect(result.emptyCatalogGenreParam).toBe("Fantasy");
+      } finally {
+        await session.close();
+      }
+    },
+    30_000,
+  );
 });

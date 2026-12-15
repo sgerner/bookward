@@ -9,12 +9,22 @@ callers can persist it with the impression for inverse-propensity evaluation.
 
 from __future__ import annotations
 
+import hashlib
 import random
 from collections.abc import Iterable, MutableMapping
 from typing import Any
 
 
 DEFAULT_STABLE_TOP_K = 4
+
+
+def exploration_rng(scope: str, exploration_seed: str) -> random.Random:
+    """Derive a deterministic RNG for tail exploration from scope and seed."""
+
+    digest = hashlib.sha256(
+        f"bookward-tail-explore:v1:{scope}:{exploration_seed}".encode("utf-8")
+    ).digest()
+    return random.Random(int.from_bytes(digest, "big"))
 
 
 def epsilon_tail_explore(

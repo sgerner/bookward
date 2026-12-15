@@ -324,4 +324,20 @@ describe("mobile target sizes and modal bounds", () => {
     );
     expect(getRawAttrSlice(source, perResultAdd!.element, "class")).toContain("min-w-11");
   });
+
+  it("sizes personal tag remove buttons to 24x24px (size-6) on Shortlist and Reading History", () => {
+    const { source, fragment } = readReaderSurface();
+    const removeTagButtons = collectElements(fragment, "button").filter(({ element }) => {
+      const bookTagAttr = getRawAttrSlice(source, element, "data-remove-book-tag");
+      const readTagAttr = getRawAttrSlice(source, element, "data-remove-read-tag");
+      return Boolean(bookTagAttr || readTagAttr);
+    });
+
+    expect(removeTagButtons.length).toBe(2);
+    for (const { element } of removeTagButtons) {
+      const cls = getRawAttrSlice(source, element, "class");
+      expect(cls, "personal tag remove button must be 24x24px (size-6)").toContain("size-6");
+      expect(cls, "personal tag remove button must not use size-5").not.toMatch(/\bsize-5\b/);
+    }
+  });
 });

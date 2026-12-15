@@ -89,7 +89,7 @@ def test_unallowlisted_private_loopback_link_local_and_metadata_targets_fail_wit
     catch_all = respx.route().mock(return_value=httpx.Response(200, json={"embeddings": [[1.0]]}))
 
     with TestClient(app, headers=authenticated_headers()) as client:
-        for backend in ("ollama", "openai-compatible", "local"):
+        for backend in ("ollama", "openai-compatible"):
             resp = client.put(
                 "/api/settings",
                 json={
@@ -114,6 +114,139 @@ def test_unallowlisted_private_loopback_link_local_and_metadata_targets_fail_wit
             )
         )
     assert catch_all.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("target_backend", "target_model"),
+    [
+        ("local", "hashing-768"),
+        ("fastembed", "BAAI/bge-small-en-v1.5"),
+    ],
+)
+@pytest.mark.parametrize(
+    "retained_url",
+    [
+        "http://127.0.0.1:11434",
+        "http://broken-host.invalid:11434",
+        "http://169.254.169.254/latest/meta-data",
+        "ftp://malformed.example:21",
+    ],
+)
+@respx.mock
+def test_in_process_backends_allow_fallback_from_broken_or_blocked_remote_url_and_clear_url(
+    database,
+    monkeypatch,
+    target_backend: str,
+    target_model: str,
+    retained_url: str,
+) -> None:
+    monkeypatch.setattr(settings, "embedding_allowed_hosts", "ollama")
+    catch_all = respx.route().mock(return_value=httpx.Response(200, json={"embeddings": [[1.0]]}))
+
+    def fail_dns(*_args, **_kwargs):
+        raise socket.gaierror("DNS resolution failed")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail_dns)
+
+    # Seed a stored remote backend pointing at a broken/unallowlisted host.
+    with transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('embedding_backend','ollama',0)"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('embedding_model','qwen3-embedding:0.6b',0)"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('embedding_url',?,0)",
+            (retained_url,),
+        )
+
+    if target_backend == "fastembed":
+        class StubFastEmbedder:
+            name = "fastembed"
+            model = target_model
+
+            async def health(self):
+                return {"ok": True, "backend": self.name, "model": self.model, "dimensions": 384}
+
+        monkeypatch.setattr(main, "get_embedder", lambda *_args, **_kwargs: StubFastEmbedder())
+
+    # Direct EngineSettings validation skips scheme and host checks for in-process backends.
+    EngineSettings(
+        embedding_backend=target_backend,
+        embedding_model=target_model,
+        embedding_url=retained_url,
+    ).validate_values(check_embedding_host=True)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        resp = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": target_backend,
+                "embedding_model": target_model,
+                "embedding_url": retained_url,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["saved"] is True
+        assert body["settings"]["embedding_backend"] == target_backend
+        assert body["settings"]["embedding_model"] == target_model
+        assert body["settings"]["embedding_url"] == ""
+
+    assert catch_all.call_count == 0
+    saved = private_settings()
+    assert saved["embedding_backend"] == target_backend
+    assert saved["embedding_model"] == target_model
+    assert saved["embedding_url"] == ""
+
+
+@respx.mock
+def test_partial_embedding_url_update_still_validates_remote_backend_and_librarr_only_preserves_embedding(
+    database, monkeypatch
+) -> None:
+    monkeypatch.setattr(settings, "embedding_allowed_hosts", "ollama")
+    monkeypatch.setattr(settings, "librarr_allowed_hosts", "librarr")
+    catch_all = respx.route().mock(return_value=httpx.Response(200, json={"embeddings": [[1.0]]}))
+
+    with transaction() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('embedding_backend','ollama',0)"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('embedding_model','qwen3-embedding:0.6b',0)"
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO settings(key,value,secret) VALUES('embedding_url','http://ollama:11434',0)"
+        )
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        # Partial update of only embedding_url while stored backend is remote must still reject blocked hosts.
+        rejected = client.put(
+            "/api/settings",
+            json={"embedding_url": "http://127.0.0.1:11434"},
+        )
+        assert rejected.status_code == 400
+        assert "allowed" in rejected.json()["detail"].lower()
+
+        # Librarr-only update leaves stored embedding fields untouched.
+        librarr_only = client.put(
+            "/api/settings",
+            json={
+                "librarr_url": "http://librarr:8787",
+                "librarr_api_key": "librarr-secret",
+                "librarr_media_type": "ebook",
+            },
+        )
+        assert librarr_only.status_code == 200
+        assert librarr_only.json()["settings"]["embedding_backend"] == "ollama"
+        assert librarr_only.json()["settings"]["embedding_url"] == "http://ollama:11434"
+
+    assert catch_all.call_count == 0
+    saved = private_settings()
+    assert saved["embedding_backend"] == "ollama"
+    assert saved["embedding_url"] == "http://ollama:11434"
+    assert saved["librarr_url"] == "http://librarr:8787"
 
 
 @respx.mock
