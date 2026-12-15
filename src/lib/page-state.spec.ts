@@ -23,6 +23,7 @@ import {
   isScoreReadingHistorySort,
   matchesBookReleaseStatus,
   normalizeHydratedSlices,
+  parseBookPublicationYear,
   parseReadingHistoryScoreIds,
   readReleaseStatus,
   readUrlViewState,
@@ -4932,6 +4933,46 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(matchesBookReleaseStatus("2026-09-01", "day", "published", ref)).toBe(false);
     expect(readReleaseStatus("UPCOMING")).toBe("upcoming");
     expect(readReleaseStatus("invalid")).toBe("all");
+  });
+
+  it("prefers firstPublicationYear and ignores source timestamps in publication year and release status helpers", () => {
+    const ref = new Date(2026, 5, 15); // 2026-06-15
+
+    // Reissued 1965 classic with 2024 edition release_date
+    const classicYear = parseBookPublicationYear("2024-10-01", "day", 1965);
+    expect(classicYear).toBe(1965);
+    expect(classicYear !== null && classicYear >= 2020).toBe(false);
+    expect(classicYear !== null && classicYear <= 1980).toBe(true);
+
+    // 1937 classic with 2027 reissue edition date
+    expect(classifyBookReleaseStatus("2027-03-15", "day", ref, 1937)).toBe("published");
+    expect(isBookUpcomingRelease("2027-03-15", "day", ref, 1937)).toBe(false);
+    expect(matchesBookReleaseStatus("2027-03-15", "day", "upcoming", ref, 1937)).toBe(false);
+    expect(matchesBookReleaseStatus("2027-03-15", "day", "published", ref, 1937)).toBe(true);
+
+    // Source/RSS timestamp with no verified first_publication_year
+    expect(parseBookPublicationYear("2026-12-01", "source", null)).toBeNull();
+    expect(classifyBookReleaseStatus("2026-12-01", "source", ref, null)).toBeNull();
+    expect(isBookUpcomingRelease("2026-12-01", "source", ref, null)).toBe(false);
+    expect(matchesBookReleaseStatus("2026-12-01", "source", "upcoming", ref, null)).toBe(false);
+    expect(matchesBookReleaseStatus("2026-12-01", "source", "published", ref, null)).toBe(false);
+    expect(matchesBookReleaseStatus("2026-12-01", "source", "all", ref, null)).toBe(true);
+
+    // Source/RSS timestamp WITH verified first_publication_year uses the verified work year
+    expect(parseBookPublicationYear("2026-12-01", "source", 1813)).toBe(1813);
+    expect(classifyBookReleaseStatus("2026-12-01", "source", ref, 1813)).toBe("published");
+
+    // Forthcoming book without first_publication_year still classifies as upcoming
+    expect(parseBookPublicationYear("2027-03-15", "day", null)).toBe(2027);
+    expect(classifyBookReleaseStatus("2027-03-15", "day", ref, null)).toBe("upcoming");
+    expect(isBookUpcomingRelease("2027-03-15", "day", ref, null)).toBe(true);
+
+    // Same-year first_publication_year refines only with non-source matching-year release_date
+    expect(classifyBookReleaseStatus("2026-09-15", "day", ref, 2026)).toBe("upcoming");
+    expect(classifyBookReleaseStatus("2026-03-15", "day", ref, 2026)).toBe("published");
+    expect(classifyBookReleaseStatus("2026-09-15", "source", ref, 2026)).toBe("published");
+    expect(classifyBookReleaseStatus("2027-03-15", "day", ref, 2026)).toBe("published");
+    expect(classifyBookReleaseStatus(null, "day", ref, 2027)).toBe("upcoming");
   });
 
   it("round-trips release_status in URLs and buildRecommendationsSearchParams and preserves per-view state", () => {

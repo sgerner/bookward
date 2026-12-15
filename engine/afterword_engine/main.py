@@ -4793,7 +4793,26 @@ _PUBLICATION_YEAR_PREFIX_RE = re.compile(r"^\s*(\d{4})(?:$|[^\d])")
 _PUBLICATION_YEAR_EXACT_RE = re.compile(r"^\d{4}$")
 
 
-def _parse_publication_year(value: Any) -> int | None:
+def _normalize_first_publication_year(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if MIN_PUBLICATION_YEAR <= value <= MAX_PUBLICATION_YEAR:
+        return value
+    return None
+
+
+def _parse_publication_year(
+    value: Any,
+    date_kind: Any = None,
+    *,
+    first_publication_year: Any = None,
+) -> int | None:
+    verified_year = _normalize_first_publication_year(first_publication_year)
+    if verified_year is not None:
+        return verified_year
+    kind = str(date_kind or "").strip().lower()
+    if kind == "source":
+        return None
     if not isinstance(value, str):
         return None
     match = _PUBLICATION_YEAR_PREFIX_RE.match(value)
@@ -4963,19 +4982,18 @@ def _normalize_release_status(release_status: str | None) -> str | None:
     return None
 
 
-def _classify_release_status(
+def _classify_release_date_status(
     release_date: Any,
-    date_kind: Any = None,
+    kind: str,
+    reference_today: date,
     *,
-    today: date | None = None,
+    required_year: int | None = None,
 ) -> Literal["published", "upcoming"] | None:
-    if not isinstance(release_date, str):
+    if kind == "source" or not isinstance(release_date, str):
         return None
     raw = release_date.strip()
     if not raw:
         return None
-    reference_today = today if today is not None else date.today()
-    kind = str(date_kind or "").strip().lower()
 
     day_match = _RELEASE_DATE_DAY_RE.match(raw)
     if day_match:
@@ -4983,6 +5001,8 @@ def _classify_release_status(
         month = int(day_match.group(2))
         day = int(day_match.group(3))
         if not (MIN_PUBLICATION_YEAR <= year <= MAX_PUBLICATION_YEAR):
+            return None
+        if required_year is not None and year != required_year:
             return None
         try:
             parsed = date(year, month, day)
@@ -5004,6 +5024,8 @@ def _classify_release_status(
         month = int(month_match.group(2))
         if not (MIN_PUBLICATION_YEAR <= year <= MAX_PUBLICATION_YEAR) or not (1 <= month <= 12):
             return None
+        if required_year is not None and year != required_year:
+            return None
         if kind == "year":
             return "upcoming" if year > reference_today.year else "published"
         return (
@@ -5017,9 +5039,41 @@ def _classify_release_status(
         year = int(year_match.group(1))
         if not (MIN_PUBLICATION_YEAR <= year <= MAX_PUBLICATION_YEAR):
             return None
+        if required_year is not None and year != required_year:
+            return None
         return "upcoming" if year > reference_today.year else "published"
 
     return None
+
+
+def _classify_release_status(
+    release_date: Any,
+    date_kind: Any = None,
+    *,
+    first_publication_year: Any = None,
+    today: date | None = None,
+) -> Literal["published", "upcoming"] | None:
+    reference_today = today if today is not None else date.today()
+    kind = str(date_kind or "").strip().lower()
+    verified_year = _normalize_first_publication_year(first_publication_year)
+    if verified_year is not None:
+        if verified_year < reference_today.year:
+            return "published"
+        if verified_year > reference_today.year:
+            return "upcoming"
+        if kind != "source":
+            refined = _classify_release_date_status(
+                release_date,
+                kind,
+                reference_today,
+                required_year=verified_year,
+            )
+            if refined is not None:
+                return refined
+        return "published"
+    if kind == "source":
+        return None
+    return _classify_release_date_status(release_date, kind, reference_today)
 
 
 def _normalize_series_mode(series_mode: str | None) -> str | None:
@@ -5078,7 +5132,11 @@ def _matches_recommendation_filter(
     ):
         return True
     if published_after is not None or published_before is not None:
-        release_year = _parse_publication_year(item.get("release_date"))
+        release_year = _parse_publication_year(
+            item.get("release_date"),
+            item.get("date_kind"),
+            first_publication_year=item.get("first_publication_year"),
+        )
         if release_year is None:
             return False
         if published_after is not None and release_year < published_after:
@@ -5089,6 +5147,7 @@ def _matches_recommendation_filter(
         item_release_status = _classify_release_status(
             item.get("release_date"),
             item.get("date_kind"),
+            first_publication_year=item.get("first_publication_year"),
             today=today,
         )
         if item_release_status != clean_release_status:
@@ -5213,6 +5272,9 @@ def _format_recommendation_item(
     formatted["isbn10"] = str(formatted.get("isbn10") or "").strip() or None
     formatted["note"] = str(formatted.get("note") or "")
     formatted["tags"] = normalize_personal_tags(_parse_json_list(formatted.get("tags")))
+    formatted["first_publication_year"] = _normalize_first_publication_year(
+        formatted.get("first_publication_year")
+    )
     formatted["page_count"] = parse_page_count(formatted.get("page_count"))
     formatted["explanation"] = normalize_explanation_items(
         _parse_json_list(formatted.get("explanation")),
@@ -11367,6 +11429,12 @@ def _recommendation_rows(
             if read_identity_index is not None
             else False
         )
+    if visible:
+        if connection is not None:
+            attach_publication_years(connection, [], visible)
+        else:
+            with connect() as pub_con:
+                attach_publication_years(pub_con, [], visible)
     if has_filters:
         if clean_series_mode is not None:
             _hydrate_recommendation_series_labels(

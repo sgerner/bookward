@@ -70,6 +70,49 @@ describe("toPageBook page_count forwarding", () => {
   });
 });
 
+describe("toPageBook first_publication_year forwarding", () => {
+  it("preserves valid integer first_publication_year and normalizes invalid or missing values to null", () => {
+    expect(
+      toPageBook(makeRecommendation({ first_publication_year: 1965 }))
+        .first_publication_year,
+    ).toBe(1965);
+    expect(
+      toPageBook(makeRecommendation({ first_publication_year: 1813 }))
+        .first_publication_year,
+    ).toBe(1813);
+    expect(
+      toPageBook(makeRecommendation({ first_publication_year: null }))
+        .first_publication_year,
+    ).toBeNull();
+    expect(
+      toPageBook(makeRecommendation()).first_publication_year,
+    ).toBeNull();
+    expect(
+      toPageBook(makeRecommendation({ first_publication_year: 999 }))
+        .first_publication_year,
+    ).toBeNull();
+    expect(
+      toPageBook(makeRecommendation({ first_publication_year: 2101 }))
+        .first_publication_year,
+    ).toBeNull();
+    expect(
+      toPageBook(makeRecommendation({ first_publication_year: 1965.5 }))
+        .first_publication_year,
+    ).toBeNull();
+    expect(
+      toPageBook(
+        makeRecommendation({
+          first_publication_year: "1965" as unknown as number,
+        }),
+      ).first_publication_year,
+    ).toBeNull();
+    expect(
+      toPageBook(makeRecommendation({ first_publication_year: Number.NaN }))
+        .first_publication_year,
+    ).toBeNull();
+  });
+});
+
 describe("toPageBook structured series metadata", () => {
   it("forwards structured series fields and continuity badge context from the engine", () => {
     const pageBook = toPageBook(
