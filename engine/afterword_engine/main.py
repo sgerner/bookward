@@ -17,7 +17,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlparse
@@ -2268,6 +2268,45 @@ async def handle_job(kind: str):
         }
     raise ValueError(f"Unsupported job kind: {kind}")
 
+_BACKGROUND_LOOP_NAMES: tuple[str, ...] = (
+    "worker_loop",
+    "source_scheduler_loop",
+    "digest_scheduler_loop",
+    "goodreads_rss_scheduler_loop",
+    "backup_scheduler_loop",
+)
+
+
+def _on_background_loop_done(
+    task: asyncio.Task[Any],
+    *,
+    loop_name: str,
+    stop_event: asyncio.Event,
+    loop_liveness: dict[str, str],
+) -> None:
+    if stop_event.is_set():
+        return
+    loop_liveness[loop_name] = "failed"
+    if task.cancelled():
+        LOGGER.error(
+            "Background loop %s was cancelled unexpectedly while engine was running",
+            loop_name,
+        )
+        return
+    exc = task.exception()
+    if exc is not None:
+        LOGGER.error(
+            "Background loop %s crashed unexpectedly",
+            loop_name,
+            exc_info=exc,
+        )
+        return
+    LOGGER.error(
+        "Background loop %s exited unexpectedly without an error",
+        loop_name,
+    )
+
+
 @asynccontextmanager
 async def lifespan(app):
     install_access_log_redaction()
@@ -2278,6 +2317,7 @@ async def lifespan(app):
 
 @asynccontextmanager
 async def _engine_lifespan(app):
+    app.state.background_loop_liveness = {}
     _reset_service_auth_warning_state()
     _reset_oidc_warning_state()
     validate_startup_secret_key()
@@ -2358,9 +2398,12 @@ async def _engine_lifespan(app):
         try:
             yield
         finally:
+            app.state.background_loop_liveness = {}
             shutdown_opml_resolver()
         return
     stop = asyncio.Event()
+    loop_liveness: dict[str, str] = {name: "running" for name in _BACKGROUND_LOOP_NAMES}
+    app.state.background_loop_liveness = loop_liveness
     worker_params = inspect.signature(worker_loop).parameters
     worker_kwargs = (
         {"max_concurrency": settings.worker_max_concurrency}
@@ -2372,10 +2415,50 @@ async def _engine_lifespan(app):
         else {}
     )
     worker = asyncio.create_task(worker_loop(handle_job, stop, **worker_kwargs))
+    worker.add_done_callback(
+        partial(
+            _on_background_loop_done,
+            loop_name="worker_loop",
+            stop_event=stop,
+            loop_liveness=loop_liveness,
+        )
+    )
     scheduler = asyncio.create_task(source_scheduler_loop(stop))
+    scheduler.add_done_callback(
+        partial(
+            _on_background_loop_done,
+            loop_name="source_scheduler_loop",
+            stop_event=stop,
+            loop_liveness=loop_liveness,
+        )
+    )
     digest_scheduler = asyncio.create_task(digest_scheduler_loop(stop))
+    digest_scheduler.add_done_callback(
+        partial(
+            _on_background_loop_done,
+            loop_name="digest_scheduler_loop",
+            stop_event=stop,
+            loop_liveness=loop_liveness,
+        )
+    )
     goodreads_scheduler = asyncio.create_task(goodreads_rss_scheduler_loop(stop))
+    goodreads_scheduler.add_done_callback(
+        partial(
+            _on_background_loop_done,
+            loop_name="goodreads_rss_scheduler_loop",
+            stop_event=stop,
+            loop_liveness=loop_liveness,
+        )
+    )
     backup_scheduler = asyncio.create_task(backup_scheduler_loop(stop))
+    backup_scheduler.add_done_callback(
+        partial(
+            _on_background_loop_done,
+            loop_name="backup_scheduler_loop",
+            stop_event=stop,
+            loop_liveness=loop_liveness,
+        )
+    )
     background_tasks = (
         scheduler,
         digest_scheduler,
@@ -2383,6 +2466,13 @@ async def _engine_lifespan(app):
         backup_scheduler,
         worker,
     )
+    task_names = {
+        scheduler: "source_scheduler_loop",
+        digest_scheduler: "digest_scheduler_loop",
+        goodreads_scheduler: "goodreads_rss_scheduler_loop",
+        backup_scheduler: "backup_scheduler_loop",
+        worker: "worker_loop",
+    }
     # Backfill older rows in the worker so catalog lookups never delay API
     # startup. The dedupe flag keeps restarts from creating duplicate work.
     for profile_id in identity_store.profile_ids():
@@ -2417,41 +2507,46 @@ async def _engine_lifespan(app):
     try:
         yield
     finally:
-        shutdown_opml_resolver()
-        stop.set()
         try:
-            done, pending = await asyncio.wait(
-                background_tasks,
-                timeout=max(0.0, float(LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS)),
-            )
-        except asyncio.CancelledError:
-            for task in background_tasks:
-                if not task.done():
+            shutdown_opml_resolver()
+            stop.set()
+            try:
+                done, pending = await asyncio.wait(
+                    background_tasks,
+                    timeout=max(0.0, float(LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS)),
+                )
+            except asyncio.CancelledError:
+                for task in background_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*background_tasks, return_exceptions=True)
+                raise
+            if pending:
+                LOGGER.warning(
+                    "Cancelling %d background loop(s) after %.1fs shutdown drain window",
+                    len(pending),
+                    LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS,
+                )
+                for task in pending:
                     task.cancel()
-            await asyncio.gather(*background_tasks, return_exceptions=True)
-            raise
-        if pending:
-            LOGGER.warning(
-                "Cancelling %d background loop(s) after %.1fs shutdown drain window",
-                len(pending),
-                LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS,
-            )
-            for task in pending:
-                task.cancel()
-            pending_results = await asyncio.gather(*pending, return_exceptions=True)
-            for result in pending_results:
-                if isinstance(result, Exception) and not isinstance(
-                    result, asyncio.CancelledError
-                ):
-                    LOGGER.error(
-                        "Background loop raised during forced shutdown",
-                        exc_info=result,
-                    )
-        for task in done:
-            if not task.cancelled():
-                exc = task.exception()
-                if exc is not None:
-                    raise exc
+                pending_results = await asyncio.gather(*pending, return_exceptions=True)
+                for result in pending_results:
+                    if isinstance(result, Exception) and not isinstance(
+                        result, asyncio.CancelledError
+                    ):
+                        LOGGER.error(
+                            "Background loop raised during forced shutdown",
+                            exc_info=result,
+                        )
+            for task in done:
+                if loop_liveness.get(task_names[task]) == "failed":
+                    continue
+                if not task.cancelled():
+                    exc = task.exception()
+                    if exc is not None:
+                        raise exc
+        finally:
+            app.state.background_loop_liveness = {}
 
 app = FastAPI(title="Bookward Engine", version="0.1.0", lifespan=lifespan)
 
@@ -8192,11 +8287,27 @@ def overview_payload(
 
 
 @app.get("/api/health")
-async def health():
+async def health(request: Request):
     try:
         validate_startup_secret_key()
     except ValueError as exc:
         raise HTTPException(503, str(exc)) from exc
+    loop_liveness = getattr(request.app.state, "background_loop_liveness", None)
+    if isinstance(loop_liveness, dict):
+        failed_loops = sorted(
+            name
+            for name in _BACKGROUND_LOOP_NAMES
+            if loop_liveness.get(name) == "failed"
+        )
+        if failed_loops:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "detail": "One or more background loops stopped unexpectedly.",
+                    "failed_loops": failed_loops,
+                },
+                status_code=503,
+            )
     return {"ok": True}
 
 
@@ -9151,7 +9262,7 @@ def delete_reading_history_entry(
                     "FROM candidates c "
                     "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                     "LEFT JOIN sources s ON s.id=c.source_id "
-                    "WHERE c.status IN ('saved', 'imported', 'recommended', 'maybe_later', 'new', 'rejected') "
+                    "WHERE c.status IN ('saved', 'imported', 'recommended', 'maybe_later', 'new', 'rejected', 'dnf') "
                     f"OR (c.status='hidden' AND ({_HIDDEN_USER_DISMISSAL_GUARD_SQL})) "
                     "ORDER BY CASE c.status "
                     "WHEN 'saved' THEN 0 WHEN 'imported' THEN 0 "
@@ -12410,7 +12521,7 @@ def _apply_feedback(
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
             (candidate_id, payload.action, previous_status),
         ).lastrowid
-        if payload.action in {"maybe_later", "dnf"}:
+        if payload.action == "maybe_later":
             _clear_explicit_feedback_outcomes(
                 con,
                 candidate_id,
@@ -12442,7 +12553,18 @@ def _apply_feedback(
                 source=source,
                 delete_live=False,
             )
-        label = 1.0 if payload.action == "save" else 0.0 if payload.action == "reject" else None
+        if payload.action == "save":
+            label: float | None = 1.0
+            label_kind: str | None = "explicit_feedback"
+        elif payload.action == "reject":
+            label = 0.0
+            label_kind = "explicit_feedback"
+        elif payload.action == "dnf":
+            label = 0.0
+            label_kind = "dnf"
+        else:
+            label = None
+            label_kind = None
         try:
             record_event_in_connection(
                 con,
@@ -12452,7 +12574,7 @@ def _apply_feedback(
                 run_id=payload.run_id,
                 source=source,
                 label=label,
-                label_kind="explicit_feedback" if label is not None else None,
+                label_kind=label_kind,
                 confidence=0.8 if payload.run_id and label is not None else 0.5,
             )
         except ValueError as exc:
@@ -12649,12 +12771,19 @@ def _undo_feedback_in_connection(
         else "dnf" if previous_status == "dnf"
         else "restore"
     )
+    undo_clear_label_kinds: tuple[str, ...] = (
+        ("dnf",)
+        if decision["action"] == "dnf"
+        else (*SHORTLIST_OUTCOME_LABEL_KINDS, "dnf")
+        if compensation == "dnf"
+        else SHORTLIST_OUTCOME_LABEL_KINDS
+    )
     _clear_explicit_feedback_outcomes(
         con,
         candidate_id,
         event_type=compensation,
         source=source,
-        label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
+        label_kinds=undo_clear_label_kinds,
     )
     undone_event = con.execute(
         "SELECT id,run_id FROM recommendation_events WHERE event_key=?",
@@ -12673,7 +12802,7 @@ def _undo_feedback_in_connection(
     undo_label_kind: str | None = None
     undo_confidence: float | None = None
 
-    if compensation in {"save", "reject", "maybe_later", "dnf"}:
+    if decision["action"] != "dnf" and compensation in {"save", "reject", "maybe_later", "dnf"}:
         prior_event = con.execute(
             "SELECT e.id,e.event_key,e.run_id,e.event_type "
             "FROM recommendation_events e "
@@ -12690,13 +12819,14 @@ def _undo_feedback_in_connection(
             )
             if prior_run_id and _run_impression(con, prior_run_id, candidate_id) is None:
                 prior_run_id = None
-            if compensation in {"save", "reject"}:
+            if compensation in {"save", "reject", "dnf"}:
+                expected_label_kind = "dnf" if compensation == "dnf" else "explicit_feedback"
                 archived_prior = con.execute(
                     "SELECT run_id,confidence "
                     "FROM recommendation_evidence_outcomes "
-                    "WHERE event_key=? AND label_kind='explicit_feedback' "
+                    "WHERE event_key=? AND label_kind=? "
                     "ORDER BY event_revision DESC, id DESC LIMIT 1",
-                    (str(prior_event["event_key"]),),
+                    (str(prior_event["event_key"]), expected_label_kind),
                 ).fetchone()
                 if (
                     prior_run_id is None
@@ -12708,7 +12838,7 @@ def _undo_feedback_in_connection(
                     prior_run_id = str(archived_prior["run_id"])
                 undo_run_id = prior_run_id
                 undo_label = 1.0 if compensation == "save" else 0.0
-                undo_label_kind = "explicit_feedback"
+                undo_label_kind = expected_label_kind
                 if (
                     archived_prior is not None
                     and prior_run_id == str(archived_prior["run_id"])
@@ -12718,7 +12848,7 @@ def _undo_feedback_in_connection(
                     undo_confidence = 0.8 if prior_run_id else 0.5
             else:
                 undo_run_id = undone_run_id or prior_run_id
-        elif prior_event is None and compensation in {"save", "reject"}:
+        elif prior_event is None and compensation in {"save", "reject", "dnf"}:
             legacy_prior = con.execute(
                 f"SELECT id,action FROM feedback f "
                 f"WHERE f.candidate_id=? AND {feedback_active_sql('f')} "
@@ -12728,9 +12858,9 @@ def _undo_feedback_in_connection(
             if legacy_prior is not None and str(legacy_prior["action"]) == compensation:
                 undo_run_id = None
                 undo_label = 1.0 if compensation == "save" else 0.0
-                undo_label_kind = "explicit_feedback"
+                undo_label_kind = "dnf" if compensation == "dnf" else "explicit_feedback"
                 undo_confidence = 0.5
-    elif compensation == "librarr_import":
+    elif decision["action"] != "dnf" and compensation == "librarr_import":
         prior_import = con.execute(
             "SELECT e.id,e.event_key,e.run_id FROM recommendation_events e "
             "WHERE e.candidate_id=? AND e.event_type='librarr_import' "
@@ -17693,8 +17823,8 @@ def api_root():
 
 
 @api_v1.get("/health")
-async def api_health():
-    return await health()
+async def api_health(request: Request):
+    return await health(request)
 
 
 @api_v1.get("/me")

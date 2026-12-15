@@ -1520,3 +1520,347 @@ def test_run_association_provider_sanitizes_association_runs_error(
     for secret in forbidden:
         assert secret not in failed["error"]
 
+
+@pytest.mark.parametrize("failure_mode", ["timeout", "http_503"])
+@respx.mock
+def test_librarything_consecutive_openlibrary_failures_trip_breaker_and_record_failed_run(
+    database, monkeypatch, failure_mode
+):
+    from afterword_engine.association_sources.librarything import (
+        LIBRARYTHING_METADATA_PROVIDER,
+        LIBRARYTHING_PROVIDER,
+        LibraryThingProvider,
+        librarything_requests_today,
+    )
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    if failure_mode == "timeout":
+        search = respx.get("https://93.184.216.34/search.json").mock(
+            side_effect=httpx.ConnectTimeout("connect timed out")
+        )
+        expected_exc = httpx.ConnectTimeout
+    else:
+        search = respx.get("https://93.184.216.34/search.json").mock(
+            return_value=httpx.Response(503, json={"error": "unavailable"})
+        )
+        expected_exc = httpx.HTTPStatusError
+
+    class FixtureLibraryThingClient:
+        async def recommendations(self, _isbns, **_kwargs):
+            return {
+                "request": [{"isbn": "9781111111111", "work": "seed-work"}],
+                "recommendations": [
+                    {
+                        "rank": i,
+                        "work": f"rec-work-{i}",
+                        "fromworks": ["seed-work"],
+                        "isbns": [f"97800000000{i:02d}"],
+                    }
+                    for i in range(1, 11)
+                ],
+            }
+
+    provider = LibraryThingProvider(
+        "fixture-key",
+        client=FixtureLibraryThingClient(),
+        metadata_client=OpenLibraryClient(
+            rate_limiter=RateLimiter(0),
+            request_provider=LIBRARYTHING_METADATA_PROVIDER,
+        ),
+    )
+    reads = [
+        {
+            "id": 1,
+            "title": "Seed Book",
+            "author": "Seed Author",
+            "rating": 5,
+            "isbn": "9781111111111",
+        }
+    ]
+
+    with pytest.raises(expected_exc):
+        asyncio.run(run_association_provider(provider, reads, persist=True))
+
+    assert search.call_count == 3
+    failed_run = row(
+        "SELECT status,error FROM association_runs WHERE provider=?",
+        (LIBRARYTHING_PROVIDER,),
+    )
+    assert failed_run is not None
+    assert failed_run["status"] == "failed"
+    assert failed_run["error"]
+    source = row(
+        "SELECT last_status FROM sources WHERE url=?",
+        (f"association://{LIBRARYTHING_PROVIDER}",),
+    )
+    assert source is not None
+    assert source["last_status"].startswith("error:")
+    assert row(
+        "SELECT COUNT(*) AS count FROM association_requests WHERE provider=? AND status='error'",
+        (LIBRARYTHING_METADATA_PROVIDER,),
+    ) == {"count": 3}
+    assert librarything_requests_today() == 0
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 429])
+@respx.mock
+def test_librarything_fatal_openlibrary_status_aborts_after_first_request(
+    database, monkeypatch, status_code
+):
+    from afterword_engine.association_sources.librarything import (
+        LIBRARYTHING_METADATA_PROVIDER,
+        LIBRARYTHING_PROVIDER,
+        LibraryThingProvider,
+    )
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    search = respx.get("https://93.184.216.34/search.json").mock(
+        return_value=httpx.Response(status_code, json={"error": "blocked"})
+    )
+
+    class FixtureLibraryThingClient:
+        async def recommendations(self, _isbns, **_kwargs):
+            return {
+                "request": [{"isbn": "9781111111111", "work": "seed-work"}],
+                "recommendations": [
+                    {
+                        "rank": i,
+                        "work": f"rec-work-{i}",
+                        "fromworks": ["seed-work"],
+                        "isbns": [f"97800000001{i:02d}"],
+                    }
+                    for i in range(1, 6)
+                ],
+            }
+
+    provider = LibraryThingProvider(
+        "fixture-key",
+        client=FixtureLibraryThingClient(),
+        metadata_client=OpenLibraryClient(
+            rate_limiter=RateLimiter(0),
+            request_provider=LIBRARYTHING_METADATA_PROVIDER,
+        ),
+    )
+    reads = [
+        {
+            "id": 1,
+            "title": "Seed Book",
+            "author": "Seed Author",
+            "rating": 5,
+            "isbn": "9781111111111",
+        }
+    ]
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(run_association_provider(provider, reads, persist=True))
+
+    assert search.call_count == 1
+    failed_run = row(
+        "SELECT status,error FROM association_runs WHERE provider=?",
+        (LIBRARYTHING_PROVIDER,),
+    )
+    assert failed_run is not None
+    assert failed_run["status"] == "failed"
+    assert failed_run["error"]
+
+
+def test_librarything_wall_clock_budget_aborts_remaining_lookups(monkeypatch):
+    from afterword_engine.association_sources import common as common_module
+    from afterword_engine.association_sources.librarything import LibraryThingProvider
+
+    now = [10.0]
+    monkeypatch.setattr(common_module.time, "monotonic", lambda: now[0])
+
+    calls = 0
+
+    class FixtureLibraryThingClient:
+        async def recommendations(self, _isbns, **_kwargs):
+            return {
+                "request": [{"isbn": "9781111111111", "work": "seed-work"}],
+                "recommendations": [
+                    {
+                        "rank": i,
+                        "work": f"rec-work-{i}",
+                        "fromworks": ["seed-work"],
+                        "isbns": [f"97800000002{i:02d}"],
+                    }
+                    for i in range(1, 10)
+                ],
+            }
+
+    class SlowMetadataClient:
+        async def get_json(self, _path, _params=None):
+            nonlocal calls
+            calls += 1
+            now[0] += 70.0
+            raise httpx.ConnectTimeout("slow timeout")
+
+    provider = LibraryThingProvider(
+        "fixture-key",
+        client=FixtureLibraryThingClient(),
+        metadata_client=SlowMetadataClient(),
+        max_consecutive_failures=10,
+        max_run_seconds=120.0,
+    )
+    reads = [
+        {
+            "id": 1,
+            "title": "Seed Book",
+            "author": "Seed Author",
+            "rating": 5,
+            "isbn": "9781111111111",
+        }
+    ]
+
+    with pytest.raises(httpx.ConnectTimeout):
+        asyncio.run(provider.collect(reads))
+
+    # First lookup advances clock to 80 (< 130); second advances to 150 (>= 130) and trips.
+    assert calls == 2
+
+
+def test_librarything_partial_failure_preserves_evidence_and_resets_counter():
+    from afterword_engine.association_sources.librarything import LibraryThingProvider
+
+    calls = 0
+
+    class FixtureLibraryThingClient:
+        async def recommendations(self, _isbns, **_kwargs):
+            return {
+                "request": [{"isbn": "9781111111111", "work": "seed-work"}],
+                "recommendations": [
+                    {
+                        "rank": i,
+                        "work": f"rec-work-{i}",
+                        "fromworks": ["seed-work"],
+                        "isbns": [f"97800000003{i:02d}"],
+                    }
+                    for i in range(1, 6)
+                ],
+            }
+
+    class MixedMetadataClient:
+        async def get_json(self, _path, params=None):
+            nonlocal calls
+            calls += 1
+            isbn = (params or {}).get("isbn")
+            if isbn in {"9780000000301", "9780000000302", "9780000000304"}:
+                raise httpx.ConnectTimeout("transient timeout")
+            if isbn == "9780000000303":
+                return {
+                    "docs": [
+                        {
+                            "key": "/works/OL303W",
+                            "title": "Healthy Pick",
+                            "author_name": ["Good Author"],
+                        }
+                    ]
+                }
+            return {"docs": []}
+
+    provider = LibraryThingProvider(
+        "fixture-key",
+        client=FixtureLibraryThingClient(),
+        metadata_client=MixedMetadataClient(),
+        max_consecutive_failures=3,
+    )
+    reads = [
+        {
+            "id": 1,
+            "title": "Seed Book",
+            "author": "Seed Author",
+            "rating": 5,
+            "isbn": "9781111111111",
+        }
+    ]
+
+    result = asyncio.run(provider.collect(reads))
+
+    assert [(item.title, item.author) for item in result] == [
+        ("Healthy Pick", "Good Author")
+    ]
+    # Lookups 1 & 2 failed (2 consecutive), 3 succeeded (reset to 0), 4 failed (1), 5 succeeded (None).
+    assert calls == 5
+
+
+@respx.mock
+def test_librarything_clean_empty_200_completes_as_empty(database, monkeypatch):
+    from afterword_engine.association_sources.librarything import (
+        LIBRARYTHING_METADATA_PROVIDER,
+        LIBRARYTHING_PROVIDER,
+        LibraryThingProvider,
+    )
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
+    respx.get("https://93.184.216.34/search.json").mock(
+        return_value=httpx.Response(200, json={"docs": []})
+    )
+
+    class FixtureLibraryThingClient:
+        async def recommendations(self, _isbns, **_kwargs):
+            return {
+                "request": [{"isbn": "9781111111111", "work": "seed-work"}],
+                "recommendations": [
+                    {
+                        "rank": i,
+                        "work": f"rec-work-{i}",
+                        "fromworks": ["seed-work"],
+                        "isbns": [f"97800000004{i:02d}"],
+                    }
+                    for i in range(1, 4)
+                ],
+            }
+
+    provider = LibraryThingProvider(
+        "fixture-key",
+        client=FixtureLibraryThingClient(),
+        metadata_client=OpenLibraryClient(
+            rate_limiter=RateLimiter(0),
+            request_provider=LIBRARYTHING_METADATA_PROVIDER,
+        ),
+    )
+    reads = [
+        {
+            "id": 1,
+            "title": "Seed Book",
+            "author": "Seed Author",
+            "rating": 5,
+            "isbn": "9781111111111",
+        }
+    ]
+
+    result = asyncio.run(run_association_provider(provider, reads, persist=True))
+
+    assert result.status == "complete"
+    assert result.edges == 0
+    assert row(
+        "SELECT status,error FROM association_runs WHERE provider=?",
+        (LIBRARYTHING_PROVIDER,),
+    ) == {
+        "status": "complete",
+        "error": None,
+    }
+    assert row(
+        "SELECT last_status FROM sources WHERE url=?",
+        (f"association://{LIBRARYTHING_PROVIDER}",),
+    ) == {"last_status": "empty:0"}
+
+

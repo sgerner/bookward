@@ -71,13 +71,13 @@ INTEREST_KINDS = CARD_INSPECTION_KINDS | EXPLICIT_REJECTION_KINDS
 RATING_KINDS = frozenset({"rating_positive", "rating_neutral", "rating_negative"})
 UNRATED_COMPLETION_KINDS = frozenset({"completed_unrated", "read"})
 READ_COMPLETION_KINDS = UNRATED_COMPLETION_KINDS | RATING_KINDS
-COMPLETION_KINDS = READ_COMPLETION_KINDS | EXPLICIT_REJECTION_KINDS
+NON_COMPLETION_KINDS = frozenset({"dnf"})
+COMPLETION_KINDS = READ_COMPLETION_KINDS | NON_COMPLETION_KINDS | EXPLICIT_REJECTION_KINDS
 SHORTLIST_INTENT_KINDS = frozenset({
     "explicit_feedback",
     "save",
     "reject",
     "maybe_later",
-    "dnf",
     "restore",
     "librarr_import",
     "librarr_search",
@@ -161,7 +161,7 @@ def _outcome_priority(item: Mapping[str, Any]) -> int:
     kind = str(item.get("label_kind") or "")
     if kind in RATING_KINDS:
         return 3
-    if kind in UNRATED_COMPLETION_KINDS:
+    if kind in UNRATED_COMPLETION_KINDS or kind in NON_COMPLETION_KINDS:
         return 2
     if kind in SHORTLIST_INTENT_KINDS and kind not in CARD_INSPECTION_KINDS:
         return 1
@@ -253,7 +253,11 @@ def _matches_facet_outcome(
     if facet_name == "interest":
         return kind in CARD_INSPECTION_KINDS or _is_explicit_rejection(outcome)
     if facet_name == "completion":
-        return kind in READ_COMPLETION_KINDS or _is_explicit_rejection(outcome)
+        return (
+            kind in READ_COMPLETION_KINDS
+            or kind in NON_COMPLETION_KINDS
+            or _is_explicit_rejection(outcome)
+        )
     return kind in allowed_kinds
 
 
@@ -1307,7 +1311,7 @@ def _reconstruct_impression_outcomes(
                 continue
             ev_type = str(ev.get("event_type") or "")
             if _is_undo_compensation_event(ev):
-                if ev_type in {"restore", "maybe_later", "dnf", "librarr_import"}:
+                if ev_type in {"restore", "maybe_later", "librarr_import"}:
                     active_explicit = None
                     continue
                 if ev_type not in {"save", "reject"} or active_explicit is not None:
@@ -1352,7 +1356,7 @@ def _reconstruct_impression_outcomes(
             if _is_decision_undone_at(decision_id, undo_by_decision, cutoff):
                 continue
 
-            if ev_type in {"restore", "maybe_later", "dnf"}:
+            if ev_type in {"restore", "maybe_later"}:
                 active_explicit = None
                 continue
             if ev_type not in {"save", "reject"}:
@@ -1406,6 +1410,110 @@ def _reconstruct_impression_outcomes(
             )
         if active_explicit is not None and active_explicit[0] == impression_id:
             outcomes.append(active_explicit[1])
+
+    non_completion_events = context.get("candidate_non_completion_events", ())
+    if non_completion_events:
+        candidate_impressions = context.get("candidate_impressions", ())
+        non_completion_for_state = sorted(
+            non_completion_events,
+            key=lambda item: (
+                _time_sort_key(item["event"].get("occurred_at"))[0],
+                abs(_outcome_seq(item["event"])),
+            ),
+        )
+        active_non_completion: tuple[Any, dict[str, Any]] | None = None
+        for item in non_completion_for_state:
+            ev = item["event"]
+            if _is_at_or_after(ev.get("occurred_at"), cutoff):
+                continue
+            ev_type = str(ev.get("event_type") or "")
+            if ev_type != "dnf":
+                continue
+            if _is_undo_compensation_event(ev):
+                if active_non_completion is not None:
+                    continue
+                stored = item.get("outcome")
+                archived = item.get("archived_outcome")
+                target_imp_id = (
+                    stored.get("impression_id")
+                    if stored is not None and stored.get("impression_id") is not None
+                    else _resolve_candidate_impression_id(
+                        candidate_impressions,
+                        ev,
+                        cutoff=cutoff,
+                    )
+                )
+                if target_imp_id is None:
+                    continue
+                confidence = (
+                    stored.get("confidence")
+                    if stored is not None and stored.get("confidence") is not None
+                    else (
+                        archived.get("confidence")
+                        if archived is not None and archived.get("confidence") is not None
+                        else (0.8 if ev.get("run_id") is not None else 0.5)
+                    )
+                )
+                active_non_completion = (
+                    target_imp_id,
+                    {
+                        "impression_id": target_imp_id,
+                        "event_id": ev.get("id"),
+                        "label": 0.0,
+                        "label_kind": "dnf",
+                        "confidence": confidence,
+                        "attributed_at": ev.get("occurred_at"),
+                    },
+                )
+                continue
+
+            decision_id = item.get("decision_id")
+            if _is_decision_undone_at(decision_id, undo_by_decision, cutoff):
+                continue
+
+            stored = item.get("outcome")
+            archived = item.get("archived_outcome")
+            effective_ev = ev
+            if (
+                ev.get("run_id") is None
+                and archived is not None
+                and archived.get("run_id") is not None
+            ):
+                effective_ev = {**ev, "run_id": archived.get("run_id")}
+            if stored is not None and stored.get("impression_id") is not None:
+                target_imp_id = stored.get("impression_id")
+            else:
+                target_imp_id = _resolve_candidate_impression_id(
+                    candidate_impressions,
+                    effective_ev,
+                    cutoff=cutoff,
+                )
+            if target_imp_id is None:
+                active_non_completion = None
+                continue
+            confidence = (
+                stored.get("confidence")
+                if stored is not None and stored.get("confidence") is not None
+                else (
+                    archived.get("confidence")
+                    if archived is not None and archived.get("confidence") is not None
+                    else (0.8 if effective_ev.get("run_id") is not None else 0.5)
+                )
+            )
+            active_non_completion = (
+                target_imp_id,
+                {
+                    "impression_id": target_imp_id,
+                    "event_id": ev.get("id"),
+                    "label": 0.0,
+                    "label_kind": "dnf",
+                    "confidence": confidence,
+                    "attributed_at": ev.get("occurred_at")
+                    or (stored.get("attributed_at") if stored is not None else None),
+                },
+            )
+        if active_non_completion is not None and active_non_completion[0] == impression_id:
+            outcomes.append(active_non_completion[1])
 
     for item in context.get("read_histories", ()):
         completion_at = item.get("completion_at")
@@ -1868,13 +1976,15 @@ def load_rows(
 
     archived_outcomes_by_key_rev: dict[tuple[str, int], dict[str, Any]] = {}
     archived_explicit_by_event_key: dict[str, dict[str, Any]] = {}
+    archived_dnf_by_event_key: dict[str, dict[str, Any]] = {}
     for arch_out in data.get("recommendation_evidence_outcomes", ()):
         ev_key = str(arch_out.get("event_key") or "")
         if not ev_key:
             continue
         rev_num = _outcome_seq({"id": arch_out.get("event_revision")})
         archived_outcomes_by_key_rev[(ev_key, rev_num)] = dict(arch_out)
-        if str(arch_out.get("label_kind") or "") == "explicit_feedback":
+        arch_kind = str(arch_out.get("label_kind") or "")
+        if arch_kind == "explicit_feedback":
             prev_arch = archived_explicit_by_event_key.get(ev_key)
             if prev_arch is None or (
                 _outcome_seq({"id": arch_out.get("event_revision")}),
@@ -1884,6 +1994,16 @@ def load_rows(
                 _outcome_seq(prev_arch),
             ):
                 archived_explicit_by_event_key[ev_key] = dict(arch_out)
+        elif arch_kind == "dnf":
+            prev_arch = archived_dnf_by_event_key.get(ev_key)
+            if prev_arch is None or (
+                _outcome_seq({"id": arch_out.get("event_revision")}),
+                _outcome_seq(arch_out),
+            ) >= (
+                _outcome_seq({"id": prev_arch.get("event_revision")}),
+                _outcome_seq(prev_arch),
+            ):
+                archived_dnf_by_event_key[ev_key] = dict(arch_out)
 
     undo_by_decision: dict[int, dict[str, Any]] = {}
     feedback_rows_by_id: dict[int, dict[str, Any]] = {}
@@ -1937,6 +2057,7 @@ def load_rows(
     inspection_and_import_by_imp: dict[Any, list[dict[str, Any]]] = defaultdict(list)
     primary_import_times_by_cand: dict[Any, list[Any]] = defaultdict(list)
     shortlist_events_by_cand: dict[Any, list[dict[str, Any]]] = defaultdict(list)
+    non_completion_events_by_cand: dict[Any, list[dict[str, Any]]] = defaultdict(list)
     read_events_by_id: dict[Any, dict[str, Any]] = {}
     read_events_by_read_id: dict[int, list[dict[str, Any]]] = defaultdict(list)
     rating_edits_raw: list[dict[str, Any]] = []
@@ -1969,7 +2090,7 @@ def load_rows(
                     inspection_and_import_by_imp[target_imp_id].append(
                         {"event": ev, "outcome": None}
                     )
-        elif ev_type in {"save", "reject", "maybe_later", "dnf", "restore"}:
+        elif ev_type in {"save", "reject", "maybe_later", "restore"}:
             if ev_id is not None:
                 handled_event_ids.add(ev_id)
             stored = dict(linked_outcomes[-1]) if linked_outcomes else None
@@ -1979,6 +2100,19 @@ def load_rows(
                     "event": ev,
                     "outcome": stored,
                     "archived_outcome": archived_explicit_by_event_key.get(ev_key),
+                    "decision_id": _feedback_decision_id(ev_key),
+                }
+            )
+        elif ev_type == "dnf":
+            if ev_id is not None:
+                handled_event_ids.add(ev_id)
+            stored = dict(linked_outcomes[-1]) if linked_outcomes else None
+            ev_key = str(ev.get("event_key") or "")
+            non_completion_events_by_cand[cand_id].append(
+                {
+                    "event": ev,
+                    "outcome": stored,
+                    "archived_outcome": archived_dnf_by_event_key.get(ev_key),
                     "decision_id": _feedback_decision_id(ev_key),
                 }
             )
@@ -2167,6 +2301,7 @@ def load_rows(
         if cutoff_dt is not None and run_or_presented is not None and _is_at_or_after(run_or_presented, cutoff_dt):
             continue
         has_shortlist_events = bool(shortlist_events_by_cand.get(cand_id))
+        has_non_completion_events = bool(non_completion_events_by_cand.get(cand_id))
 
         def _is_handled_read_outcome(item: Mapping[str, Any]) -> bool:
             raw_rid = item.get("read_id")
@@ -2186,6 +2321,10 @@ def load_rows(
                 has_shortlist_events
                 and str(item.get("label_kind") or "") in {"explicit_feedback", "save", "reject"}
             )
+            and not (
+                has_non_completion_events
+                and str(item.get("label_kind") or "") in NON_COMPLETION_KINDS
+            )
         ]
         event_context = {
             "impression_id": imp_id,
@@ -2193,6 +2332,7 @@ def load_rows(
             "inspection_and_import_events": inspection_and_import_by_imp.get(imp_id, []),
             "candidate_primary_import_times": primary_import_times_by_cand.get(cand_id, []),
             "candidate_shortlist_events": shortlist_events_by_cand.get(cand_id, []),
+            "candidate_non_completion_events": non_completion_events_by_cand.get(cand_id, []),
             "undo_by_decision": undo_by_decision,
             "read_histories": [
                 {
