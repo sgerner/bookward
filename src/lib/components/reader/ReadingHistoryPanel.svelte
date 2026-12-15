@@ -131,11 +131,16 @@
     sortReadingHistory,
   } from "#lib/page-state.js";
   import {
+    resolveFocusTarget,
+    type FocusTarget,
+  } from "#lib/actions/modal-focus.js";
+  import {
     buildReadHistoryDateFocusFallbacks,
     buildReadHistoryReviewFocusFallbacks,
     captureReadHistoryDateFocus,
     captureReadHistoryReviewFocus,
     captureRetryFocusContext,
+    isDocumentFocusLost,
     reconcileReadHistoryDateFocus,
     reconcileReadHistoryReviewFocus,
     reconcileRetryFocusAfterUpdate,
@@ -952,7 +957,107 @@
     }
   }
 
-  function closeReadTagsEditor(id: number) {
+  function isFocusInsideReadTagsForm(id: number): boolean {
+    if (typeof document === "undefined") return false;
+    const active = document.activeElement;
+    if (!(active instanceof Element)) return false;
+    return Boolean(active.closest(`[data-read-tags-form="${id}"]`));
+  }
+
+  function isFocusOnReadTagRemoveButton(id: number, tag: string): boolean {
+    if (typeof document === "undefined") return false;
+    const active = document.activeElement;
+    if (!(active instanceof Element)) return false;
+    return active.getAttribute("data-remove-read-tag") === `${id}:${tag}`;
+  }
+
+  async function restoreReadTagsFocus(
+    id: number,
+    options: {
+      preferredRemoveTag?: string | null;
+      preferAddButton?: boolean;
+      expectedGeneration?: number;
+      expectedCacheKey?: object;
+    } = {},
+  ) {
+    if (typeof document === "undefined") return;
+    const generation = options.expectedGeneration ?? readingHistoryGeneration;
+    const requestCacheKey = options.expectedCacheKey ?? activeCacheKey;
+    await tick();
+    if (
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey
+    ) {
+      return;
+    }
+    if (
+      document.activeElement &&
+      !isDocumentFocusLost(document, document.activeElement)
+    ) {
+      return;
+    }
+    const preferredRemoveTag = options.preferredRemoveTag ?? null;
+    const findRemoveButtonByTag = () => {
+      if (!preferredRemoveTag) return null;
+      const expectedAttr = `${id}:${preferredRemoveTag}`;
+      return (
+        Array.from(
+          document.querySelectorAll<HTMLElement>(
+            `[data-read-tags-section="${id}"] button[data-remove-read-tag]`,
+          ),
+        ).find((el) => el.getAttribute("data-remove-read-tag") === expectedAttr) ??
+        null
+      );
+    };
+    const findAnyRemoveButton = () => {
+      const buttons = Array.from(
+        document.querySelectorAll<HTMLElement>(
+          `[data-read-tags-section="${id}"] button[data-remove-read-tag]`,
+        ),
+      );
+      if (buttons.length === 0) return null;
+      return options.preferAddButton ? buttons[buttons.length - 1] : buttons;
+    };
+    const cardFocusableFallback = () => {
+      const card = document
+        .querySelector<HTMLElement>(`[data-read-tags-section="${id}"]`)
+        ?.closest<HTMLElement>("article");
+      if (!card) return null;
+      return Array.from(
+        card.querySelectorAll<HTMLElement>(
+          'a[href], area[href], button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), iframe, object, embed, summary, [contenteditable="true"], [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+    };
+    const targets: FocusTarget[] = options.preferAddButton
+      ? [
+          `[data-add-read-tag="${id}"]`,
+          findAnyRemoveButton,
+          cardFocusableFallback,
+          "[data-view-heading]",
+        ]
+      : [
+          findRemoveButtonByTag,
+          findAnyRemoveButton,
+          `[data-add-read-tag="${id}"]`,
+          cardFocusableFallback,
+          "[data-view-heading]",
+        ];
+    resolveFocusTarget(targets)?.focus({ preventScroll: true });
+  }
+
+  async function closeReadTagsEditor(
+    id: number,
+    options: {
+      restoreFocus?: boolean;
+      expectedGeneration?: number;
+      expectedCacheKey?: object;
+    } = {},
+  ) {
+    const generation = options.expectedGeneration ?? readingHistoryGeneration;
+    const requestCacheKey = options.expectedCacheKey ?? activeCacheKey;
+    const shouldRestoreFocus =
+      options.restoreFocus ?? isFocusInsideReadTagsForm(id);
     if (openReadTagsIds.has(id)) {
       const nextOpen = new Set(openReadTagsIds);
       nextOpen.delete(id);
@@ -964,16 +1069,30 @@
       readTagInputs = nextInputs;
     }
     clearReadTagError(id);
+    if (!shouldRestoreFocus) return;
+    await restoreReadTagsFocus(id, {
+      preferAddButton: true,
+      expectedGeneration: generation,
+      expectedCacheKey: requestCacheKey,
+    });
   }
 
   async function persistReadTags(
     item: ReadingHistoryItem,
     nextTags: string[],
-    options: { successMessage: string; closeOnSuccess?: boolean },
+    options: {
+      successMessage: string;
+      closeOnSuccess?: boolean;
+      restoreFocus?: boolean;
+      preferredRemoveTag?: string | null;
+      fallbackRemoveTagOnError?: string | null;
+    },
   ) {
     if (pendingReadTagsIds.has(item.id)) return;
     const generation = readingHistoryGeneration;
     const requestCacheKey = activeCacheKey;
+    const shouldRestoreFocus =
+      options.restoreFocus ?? isFocusInsideReadTagsForm(item.id);
     const isStale = () =>
       generation !== readingHistoryGeneration ||
       requestCacheKey !== activeCacheKey;
@@ -981,6 +1100,8 @@
     nextPending.add(item.id);
     pendingReadTagsIds = nextPending;
     clearReadTagError(item.id);
+    let postFocusAction: "close-editor" | "remove-tag" | "error-input" | "error-remove" | null =
+      null;
     try {
       const response = await fetch(`/api/reading-history/${item.id}`, {
         method: "PUT",
@@ -1012,9 +1133,27 @@
       );
       announceActionSuccess(options.successMessage);
       if (options.closeOnSuccess) {
-        closeReadTagsEditor(item.id);
-      } else if (item.id in readTagInputs) {
-        readTagInputs = { ...readTagInputs, [item.id]: "" };
+        if (openReadTagsIds.has(item.id)) {
+          const nextOpen = new Set(openReadTagsIds);
+          nextOpen.delete(item.id);
+          openReadTagsIds = nextOpen;
+        }
+        if (item.id in readTagInputs) {
+          const nextInputs = { ...readTagInputs };
+          delete nextInputs[item.id];
+          readTagInputs = nextInputs;
+        }
+        clearReadTagError(item.id);
+        if (shouldRestoreFocus) {
+          postFocusAction = "close-editor";
+        }
+      } else {
+        if (item.id in readTagInputs) {
+          readTagInputs = { ...readTagInputs, [item.id]: "" };
+        }
+        if (shouldRestoreFocus) {
+          postFocusAction = "remove-tag";
+        }
       }
     } catch (error) {
       if (isStale()) return;
@@ -1024,6 +1163,11 @@
       );
       readTagErrors = { ...readTagErrors, [item.id]: errorMessage };
       announceActionError(errorMessage);
+      if (shouldRestoreFocus) {
+        postFocusAction = openReadTagsIds.has(item.id)
+          ? "error-input"
+          : "error-remove";
+      }
     } finally {
       if (!isStale()) {
         const remaining = new Set(pendingReadTagsIds);
@@ -1031,19 +1175,62 @@
         pendingReadTagsIds = remaining;
       }
     }
+    if (isStale() || !postFocusAction || typeof document === "undefined") return;
+    if (postFocusAction === "close-editor") {
+      await restoreReadTagsFocus(item.id, {
+        preferAddButton: true,
+        expectedGeneration: generation,
+        expectedCacheKey: requestCacheKey,
+      });
+    } else if (postFocusAction === "remove-tag") {
+      await restoreReadTagsFocus(item.id, {
+        preferredRemoveTag: options.preferredRemoveTag ?? null,
+        expectedGeneration: generation,
+        expectedCacheKey: requestCacheKey,
+      });
+    } else if (postFocusAction === "error-input") {
+      await tick();
+      if (isStale()) return;
+      if (
+        isFocusInsideReadTagsForm(item.id) ||
+        isDocumentFocusLost(document, document.activeElement)
+      ) {
+        document.getElementById(`read-tag-input-${item.id}`)?.focus();
+      }
+    } else if (postFocusAction === "error-remove") {
+      await restoreReadTagsFocus(item.id, {
+        preferredRemoveTag: options.fallbackRemoveTagOnError ?? null,
+        expectedGeneration: generation,
+        expectedCacheKey: requestCacheKey,
+      });
+    }
   }
 
   async function submitReadTagAdd(item: ReadingHistoryItem) {
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const shouldRestoreFocus = isFocusInsideReadTagsForm(item.id);
     const raw = readTagInputs[item.id] ?? "";
     const result = addPersonalTag(item.tags ?? [], raw);
     if (!result.ok) {
       readTagErrors = { ...readTagErrors, [item.id]: result.message };
       announceActionError(result.message);
+      if (shouldRestoreFocus && typeof document !== "undefined") {
+        await tick();
+        if (
+          generation !== readingHistoryGeneration ||
+          requestCacheKey !== activeCacheKey
+        ) {
+          return;
+        }
+        document.getElementById(`read-tag-input-${item.id}`)?.focus();
+      }
       return;
     }
     await persistReadTags(item, result.tags, {
       successMessage: `Added tag "${result.added}" to ${item.title}.`,
       closeOnSuccess: true,
+      restoreFocus: shouldRestoreFocus,
     });
   }
 
@@ -1051,10 +1238,22 @@
     item: ReadingHistoryItem,
     tagToRemove: string,
   ) {
-    const nextTags = removePersonalTag(item.tags ?? [], tagToRemove);
+    const currentTags = item.tags ?? [];
+    const removedIndex = currentTags.findIndex(
+      (tag) => tag.toLowerCase() === tagToRemove.toLowerCase(),
+    );
+    const nextTags = removePersonalTag(currentTags, tagToRemove);
+    const preferredNextTag =
+      removedIndex >= 0
+        ? (nextTags[removedIndex] ?? nextTags[removedIndex - 1] ?? null)
+        : (nextTags[0] ?? null);
+    const shouldRestoreFocus = isFocusOnReadTagRemoveButton(item.id, tagToRemove);
     await persistReadTags(item, nextTags, {
       successMessage: `Removed tag "${tagToRemove}" from ${item.title}.`,
       closeOnSuccess: false,
+      restoreFocus: shouldRestoreFocus,
+      preferredRemoveTag: preferredNextTag,
+      fallbackRemoveTagOnError: tagToRemove,
     });
   }
 
@@ -1290,6 +1489,15 @@
       ? readingHistoryTagFilter
       : "all",
   );
+
+  $effect(() => {
+    if (
+      readingHistoryState === "ready" &&
+      activeReadingHistoryTagFilter !== readingHistoryTagFilter
+    ) {
+      readingHistoryTagFilter = "all";
+    }
+  });
 
   const allTimeTasteSummary = $derived(
     computeReadingHistoryTasteSummary(synchronizedReadingHistory),
@@ -2709,7 +2917,7 @@
                       data-remove-read-tag={`${item.id}:${tag}`}
                       aria-label={`Remove ${tag} tag from ${item.title}`}
                       disabled={readTagsPending}
-                      class="focus-ring -mr-0.5 inline-flex size-5 items-center justify-center rounded text-surface-600-400 transition-colors hover:text-surface-950-50 disabled:opacity-50"
+                      class="focus-ring -mr-0.5 inline-flex size-6 items-center justify-center rounded text-surface-600-400 transition-colors hover:text-surface-950-50 disabled:opacity-50"
                       onclick={() => void handleRemoveReadTag(item, tag)}
                     >
                       <X size={12} aria-hidden="true" />
@@ -2762,7 +2970,7 @@
                         onkeydown={(event) => {
                           if (event.key === "Escape" && !readTagsPending) {
                             event.preventDefault();
-                            closeReadTagsEditor(item.id);
+                            void closeReadTagsEditor(item.id);
                           }
                         }}
                         oninput={(event) => {
@@ -2783,7 +2991,7 @@
                       class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
                       data-cancel-read-tag={item.id}
                       disabled={readTagsPending}
-                      onclick={() => closeReadTagsEditor(item.id)}
+                      onclick={() => void closeReadTagsEditor(item.id)}
                     >Cancel</button>
                     <button
                       type="submit"

@@ -9359,6 +9359,10 @@ def delete_reading_history_entry(
         if not existing_row:
             raise HTTPException(404, "Read entry not found")
         deleted_read = dict(existing_row)
+        deleted_read_tags = normalize_personal_tags(
+            _parse_json_list(deleted_read.get("tags"))
+        )
+        deleted_read_tags_json = json.dumps(deleted_read_tags, ensure_ascii=False)
 
         target_meta_rows = [
             dict(item)
@@ -9530,6 +9534,7 @@ def delete_reading_history_entry(
                 unmatched_candidates.append(cand)
 
         already_shortlisted_candidates: list[dict[str, Any]] = []
+        already_shortlisted_existing_tags: dict[int, Any] = {}
         if effective_target == "shortlist" and not unmatched_candidates:
             catalog_candidates = [
                 dict(item)
@@ -9582,6 +9587,7 @@ def delete_reading_history_entry(
                     already_shortlisted_candidates.append(
                         {"id": cid, "status": str(cand["status"])}
                     )
+                    already_shortlisted_existing_tags[cid] = cand.get("tags")
                     continue
                 if is_intrinsically_rejected_candidate(cand, check_local_defects=True):
                     if str(cand["status"]) == "hidden":
@@ -9812,9 +9818,24 @@ def delete_reading_history_entry(
                 [(rcid,) for rcid in suppressed_read_ids],
             )
 
+        for shortlisted in already_shortlisted_candidates:
+            scid = int(shortlisted["id"])
+            existing_shortlist_tags = normalize_personal_tags(
+                _parse_json_list(already_shortlisted_existing_tags.get(scid))
+            )
+            merged_shortlist_tags = normalize_personal_tags(
+                [*existing_shortlist_tags, *deleted_read_tags]
+            )
+            if merged_shortlist_tags != existing_shortlist_tags:
+                con.execute(
+                    "UPDATE candidates SET tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (json.dumps(merged_shortlist_tags, ensure_ascii=False), scid),
+                )
         restored_candidates.extend(already_shortlisted_candidates)
+        unmatched_candidate_ids: set[int] = set()
         for cand in unmatched_candidates:
             cid = int(cand["id"])
+            unmatched_candidate_ids.add(cid)
             if int(cand.get("has_quality_row") or 0) == 1:
                 stripped_flags = _strip_dynamic_flags(cand.get("flags_json"))
                 if stripped_flags != str(cand.get("flags_json") or "[]"):
@@ -9827,9 +9848,9 @@ def delete_reading_history_entry(
                 if cid in imported_candidate_ids:
                     next_status = "imported"
                     con.execute(
-                        "UPDATE candidates SET status='imported', score_batch_id=NULL, "
+                        "UPDATE candidates SET status='imported', tags=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (cid,),
+                        (deleted_read_tags_json, cid),
                     )
                     _retract_negative_explicit_feedback_outcomes(
                         con,
@@ -9883,9 +9904,9 @@ def delete_reading_history_entry(
                 else:
                     next_status = "saved"
                     con.execute(
-                        "UPDATE candidates SET status='saved', score_batch_id=NULL, "
+                        "UPDATE candidates SET status='saved', tags=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (cid,),
+                        (deleted_read_tags_json, cid),
                     )
                     _retract_negative_explicit_feedback_outcomes(
                         con,
@@ -9938,16 +9959,16 @@ def delete_reading_history_entry(
                 if _is_candidate_restorable(cand, con=con) and float(cand.get("score") or 0) > 0:
                     next_status = "recommended"
                     con.execute(
-                        "UPDATE candidates SET status='recommended', score_batch_id=NULL, "
+                        "UPDATE candidates SET status='recommended', tags=?, score_batch_id=NULL, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (cid,),
+                        (deleted_read_tags_json, cid),
                     )
                 else:
                     next_status = "new"
                     con.execute(
-                        "UPDATE candidates SET status='new', score=0, explanation='[]', "
+                        "UPDATE candidates SET status='new', tags=?, score=0, explanation='[]', "
                         "score_batch_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (cid,),
+                        (deleted_read_tags_json, cid),
                     )
                 _clear_explicit_feedback_outcomes(
                     con,
@@ -10018,6 +10039,11 @@ def delete_reading_history_entry(
                     prior_status = initial_statuses.get(cid, "hidden")
                     if final_status != prior_status:
                         updated_candidate_ids.append(cid)
+                    if final_status in {"recommended", "new"} and cid not in unmatched_candidate_ids:
+                        con.execute(
+                            "UPDATE candidates SET tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                            (deleted_read_tags_json, cid),
+                        )
                     if final_status in {"recommended", "new", "saved", "imported"}:
                         restored_candidates.append({"id": cid, "status": final_status})
 
