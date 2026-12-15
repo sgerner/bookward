@@ -127,7 +127,6 @@ from .embeddings import (
     embedding_target_fence_from_settings,
     embedding_target_fence_scope,
     get_embedder,
-    normalize_embedding_url,
     read_embedding_target_fence,
     resolve_embedding_target,
     sanitize_embedding_error,
@@ -4530,9 +4529,7 @@ def _embedding_targets_match(
     if not norm_source_backend or norm_source_backend != norm_target_backend:
         return False
     if norm_target_backend in IN_PROCESS_EMBEDDING_BACKENDS:
-        return normalize_embedding_url(source_url) == normalize_embedding_url(
-            target_url
-        )
+        return True
     source_key = canonical_embedding_endpoint_key(
         source_url, norm_source_backend
     )
