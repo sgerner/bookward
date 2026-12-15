@@ -172,6 +172,7 @@ class OpenLibraryClient:
         contact: str | None = None,
         cache_ttl_seconds: float = 7 * 24 * 60 * 60,
         timeout_seconds: float | None = None,
+        request_provider: str = OPEN_LIBRARY_LISTS_PROVIDER,
     ):
         self.cache = cache or AssociationCache(max_entries=512)
         self.rate_limiter = rate_limiter or RateLimiter(1 / 3)
@@ -181,6 +182,7 @@ class OpenLibraryClient:
         )
         self.cache_ttl_seconds = max(1.0, float(cache_ttl_seconds))
         self.timeout_seconds = timeout_seconds or min(settings.source_timeout_seconds, 15.0)
+        self.request_provider = _clean(request_provider, 100) or OPEN_LIBRARY_LISTS_PROVIDER
 
     def _cache_key(self, path: str, params: Mapping[str, Any]) -> str:
         values = [(str(key), str(value)) for key, value in sorted(params.items()) if value is not None]
@@ -204,7 +206,7 @@ class OpenLibraryClient:
         )
         payload, _ = await fetch_pinned_association_json(
             httpx.URL(OPEN_LIBRARY_BASE).join(path),
-            provider=OPEN_LIBRARY_LISTS_PROVIDER,
+            provider=self.request_provider,
             request_key=cache_key,
             source_label="Open Library",
             params=params,

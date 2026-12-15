@@ -15,6 +15,7 @@ import tempfile
 import threading
 import uuid
 import weakref
+from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
@@ -3749,6 +3750,7 @@ def _replace_live_database(
     *,
     rollback: bool = False,
     clear_generated_key: bool = False,
+    before_swap: Callable[[], None] | None = None,
 ) -> None:
     live = profile_database_path()
     staged_key = None
@@ -3799,6 +3801,8 @@ def _replace_live_database(
             finally:
                 if checkpoint is not None:
                     checkpoint.close()
+        if before_swap is not None:
+            before_swap()
         _remove_sidecars(live)
         if staged_key is not None or (rollback and clear_generated_key):
             # Secondary profiles resolve to `profiles/<id>.sqlite3.secret.key`
@@ -4218,9 +4222,17 @@ def restore_backup(backup_id: str) -> dict:
                     else:
                         with _snapshot_trigger_scope("safety"):
                             safety_backup = _create_snapshot_unlocked()
-                        _write_restore_journal(safety_backup, source)
-                        replaced = True
-                        _replace_live_database(staged, live_selected_key)
+
+                        def _begin_live_swap() -> None:
+                            nonlocal replaced
+                            _write_restore_journal(safety_backup, source)
+                            replaced = True
+
+                        _replace_live_database(
+                            staged,
+                            live_selected_key,
+                            before_swap=_begin_live_swap,
+                        )
                     staged = None
                     record_restore_epoch(next_epoch, live_path)
                     _clear_active_llm_rerank_cache()

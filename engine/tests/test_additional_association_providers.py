@@ -20,6 +20,7 @@ from afterword_engine.association_sources.google_books import (
     GoogleBooksClient,
 )
 from afterword_engine.association_sources.librarything import (
+    LIBRARYTHING_METADATA_PROVIDER,
     LIBRARYTHING_PROVIDER,
     LIBRARYTHING_USER_AGENT,
     LibraryThingClient,
@@ -222,6 +223,113 @@ def test_librarything_persisted_daily_quota_blocks_network(database, monkeypatch
     with pytest.raises(RuntimeError, match="daily request limit"):
         asyncio.run(client.recommendations(["9781111111111"]))
     assert route.call_count == 0
+
+
+@respx.mock
+def test_librarything_default_metadata_client_attributes_requests_without_consuming_quota(
+    database, monkeypatch
+):
+    public_dns(monkeypatch)
+    librarything = respx.get(
+        "https://93.184.216.34/api/multirecommendations.php"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "request": [{"isbn": "9781111111111", "work": "seed-work"}],
+                "recommendations": [
+                    {
+                        "rank": 1,
+                        "work": "recommended-work-1",
+                        "fromworks": ["seed-work"],
+                        "isbns": ["9782222222222"],
+                    },
+                    {
+                        "rank": 2,
+                        "work": "recommended-work-2",
+                        "fromworks": ["seed-work"],
+                        "isbns": ["9783333333333"],
+                    },
+                ],
+            },
+        )
+    )
+    metadata = respx.get("https://93.184.216.34/search.json").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL22W",
+                            "title": "Recommended Book One",
+                            "author_name": ["Author One"],
+                        }
+                    ]
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {
+                            "key": "/works/OL33W",
+                            "title": "Recommended Book Two",
+                            "author_name": ["Author Two"],
+                        }
+                    ]
+                },
+            ),
+        ]
+    )
+    provider = LibraryThingProvider(
+        "lt-secret",
+        client=LibraryThingClient("lt-secret", rate_limiter=RateLimiter(0)),
+    )
+    provider.metadata_client.rate_limiter = RateLimiter(0)
+    assert provider.metadata_client.request_provider == LIBRARYTHING_METADATA_PROVIDER
+
+    reads = [
+        {
+            "id": 1,
+            "title": "Loved Book",
+            "author": "Loved Author",
+            "rating": 5,
+            "isbn": "9781111111111",
+        }
+    ]
+    result = asyncio.run(provider.collect(reads))
+
+    assert len(result) == 2
+    assert librarything.call_count == 1
+    assert metadata.call_count == 2
+    assert librarything_requests_today() == 1
+    assert row(
+        "SELECT COUNT(*) AS count FROM association_requests WHERE provider=?",
+        (LIBRARYTHING_PROVIDER,),
+    ) == {"count": 1}
+    assert row(
+        "SELECT COUNT(*) AS count FROM association_requests WHERE provider=?",
+        (LIBRARYTHING_METADATA_PROVIDER,),
+    ) == {"count": 2}
+    assert row(
+        "SELECT COUNT(*) AS count FROM association_requests WHERE provider='openlibrary_lists'"
+    ) == {"count": 0}
+
+    # A default OpenLibraryClient reuses the cached metadata response without another HTTP call.
+    default_ol_client = OpenLibraryClient(rate_limiter=RateLimiter(0))
+    cached_payload = asyncio.run(
+        default_ol_client.get_json(
+            "/search.json",
+            {
+                "isbn": "9782222222222",
+                "limit": 5,
+                "fields": "key,title,author_name,isbn,isbn13",
+            },
+        )
+    )
+    assert cached_payload["docs"][0]["title"] == "Recommended Book One"
+    assert metadata.call_count == 2
 
 
 @respx.mock

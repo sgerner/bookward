@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 import socket
@@ -1204,3 +1205,206 @@ def test_lifespan_isolates_profile_error_during_orphaned_job_recovery(
     assert legacy_row["status"] == "running"
     assert alice_row["status"] == "queued"
     assert alice_row["lease_token"] is None
+
+
+def test_background_loop_runtime_crash_logs_immediately_and_fails_health_with_503(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(settings, "db", str(tmp_path / "loop-crash.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(settings, "enable_background_loops", True)
+    monkeypatch.setattr(settings, "service_secret", f"health-probe-{os.urandom(8).hex()}")
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    worker_crashed = threading.Event()
+    drained: list[str] = []
+
+    async def crashing_worker_loop(_handler, _stop: asyncio.Event) -> None:
+        try:
+            await asyncio.sleep(0)
+            raise RuntimeError("internal-worker-crash-marker")
+        finally:
+            worker_crashed.set()
+
+    def make_healthy_scheduler(name: str):
+        async def _scheduler(stop: asyncio.Event) -> None:
+            await stop.wait()
+            drained.append(name)
+
+        return _scheduler
+
+    monkeypatch.setattr(main_module, "worker_loop", crashing_worker_loop)
+    scheduler_names = (
+        "source_scheduler_loop",
+        "digest_scheduler_loop",
+        "goodreads_rss_scheduler_loop",
+        "backup_scheduler_loop",
+    )
+    for name in scheduler_names:
+        monkeypatch.setattr(main_module, name, make_healthy_scheduler(name))
+
+    with caplog.at_level(logging.ERROR, logger="afterword_engine.main"):
+        with TestClient(app) as client:
+            assert worker_crashed.wait(timeout=2.0)
+
+            deadline = time.monotonic() + 2.0
+            health = client.get("/api/health")
+            while health.status_code != 503 and time.monotonic() < deadline:
+                time.sleep(0.01)
+                health = client.get("/api/health")
+
+            assert health.status_code == 503
+            assert health.json() == {
+                "ok": False,
+                "detail": "One or more background loops stopped unexpectedly.",
+                "failed_loops": ["worker_loop"],
+            }
+            assert "internal-worker-crash-marker" not in health.text
+            assert "RuntimeError" not in health.text
+            assert "Traceback" not in health.text
+
+            assert app.state.background_loop_liveness == {
+                "worker_loop": "failed",
+                "source_scheduler_loop": "running",
+                "digest_scheduler_loop": "running",
+                "goodreads_rss_scheduler_loop": "running",
+                "backup_scheduler_loop": "running",
+            }
+
+            crash_records_before_shutdown = [
+                record
+                for record in caplog.records
+                if record.levelno == logging.ERROR and "worker_loop" in record.getMessage()
+            ]
+            assert len(crash_records_before_shutdown) == 1
+            assert crash_records_before_shutdown[0].exc_info is not None
+            assert isinstance(crash_records_before_shutdown[0].exc_info[1], RuntimeError)
+            assert "internal-worker-crash-marker" in str(
+                crash_records_before_shutdown[0].exc_info[1]
+            )
+
+            shutdown_started = time.monotonic()
+
+        shutdown_elapsed = time.monotonic() - shutdown_started
+        assert shutdown_elapsed < main_module.LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS
+        assert set(drained) == set(scheduler_names)
+
+        crash_records_after_shutdown = [
+            record
+            for record in caplog.records
+            if record.levelno == logging.ERROR and "worker_loop" in record.getMessage()
+        ]
+        assert len(crash_records_after_shutdown) == 1
+
+    # Teardown clears app.state so probes outside lifespan and subsequent restarts stay isolated.
+    assert app.state.background_loop_liveness == {}
+    direct_health = TestClient(app).get("/api/health")
+    assert direct_health.status_code == 200
+    assert direct_health.json() == {"ok": True}
+
+    async def healthy_worker_loop(_handler, stop: asyncio.Event) -> None:
+        await stop.wait()
+
+    monkeypatch.setattr(main_module, "worker_loop", healthy_worker_loop)
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="afterword_engine.main"):
+        with TestClient(app) as client:
+            healthy = client.get("/api/health")
+            assert healthy.status_code == 200
+            assert healthy.json() == {"ok": True}
+    assert caplog.records == []
+    assert app.state.background_loop_liveness == {}
+
+
+def test_background_loop_unexpected_clean_exit_and_multiple_failures_report_sorted_503(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(settings, "db", str(tmp_path / "loop-multi-fail.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    monkeypatch.setattr(settings, "enable_background_loops", True)
+    monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
+
+    clean_exited = threading.Event()
+    backup_crashed = threading.Event()
+
+    async def healthy_worker_loop(_handler, stop: asyncio.Event) -> None:
+        await stop.wait()
+
+    async def early_return_source_scheduler(_stop: asyncio.Event) -> None:
+        await asyncio.sleep(0)
+        clean_exited.set()
+
+    async def crashing_backup_scheduler(_stop: asyncio.Event) -> None:
+        try:
+            await asyncio.sleep(0)
+            raise ValueError("internal-backup-failure-text")
+        finally:
+            backup_crashed.set()
+
+    async def healthy_scheduler(stop: asyncio.Event) -> None:
+        await stop.wait()
+
+    monkeypatch.setattr(main_module, "worker_loop", healthy_worker_loop)
+    monkeypatch.setattr(
+        main_module, "source_scheduler_loop", early_return_source_scheduler
+    )
+    monkeypatch.setattr(main_module, "digest_scheduler_loop", healthy_scheduler)
+    monkeypatch.setattr(main_module, "goodreads_rss_scheduler_loop", healthy_scheduler)
+    monkeypatch.setattr(main_module, "backup_scheduler_loop", crashing_backup_scheduler)
+
+    with caplog.at_level(logging.ERROR, logger="afterword_engine.main"):
+        with TestClient(app) as client:
+            assert clean_exited.wait(timeout=2.0)
+            assert backup_crashed.wait(timeout=2.0)
+
+            deadline = time.monotonic() + 2.0
+            health = client.get("/api/health")
+            while (
+                health.status_code != 503
+                or len(health.json().get("failed_loops", [])) < 2
+            ) and time.monotonic() < deadline:
+                time.sleep(0.01)
+                health = client.get("/api/health")
+
+            assert health.status_code == 503
+            assert health.json() == {
+                "ok": False,
+                "detail": "One or more background loops stopped unexpectedly.",
+                "failed_loops": ["backup_scheduler_loop", "source_scheduler_loop"],
+            }
+            assert "internal-backup-failure-text" not in health.text
+            assert "ValueError" not in health.text
+
+            error_messages = [
+                record.getMessage()
+                for record in caplog.records
+                if record.levelno == logging.ERROR
+            ]
+            assert any("source_scheduler_loop" in msg for msg in error_messages)
+            assert any("backup_scheduler_loop" in msg for msg in error_messages)
+
+            clean_exit_records = [
+                record
+                for record in caplog.records
+                if record.levelno == logging.ERROR
+                and "source_scheduler_loop" in record.getMessage()
+            ]
+            assert len(clean_exit_records) == 1
+            assert clean_exit_records[0].exc_info is None
+
+            backup_crash_records = [
+                record
+                for record in caplog.records
+                if record.levelno == logging.ERROR
+                and "backup_scheduler_loop" in record.getMessage()
+            ]
+            assert len(backup_crash_records) == 1
+            assert backup_crash_records[0].exc_info is not None
+            assert isinstance(backup_crash_records[0].exc_info[1], ValueError)
+
+    assert app.state.background_loop_liveness == {}
+

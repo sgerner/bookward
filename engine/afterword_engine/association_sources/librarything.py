@@ -32,6 +32,7 @@ from ..isbn import normalize_isbn_identifier
 from ..jobs import run_fenced_write_stage
 from .openlibrary import OpenLibraryClient
 from .common import (
+    AssociationRunCircuitBreaker,
     DEFAULT_USER_AGENT,
     clean as _clean,
     fetch_pinned_association_json,
@@ -39,6 +40,7 @@ from .common import (
 
 
 LIBRARYTHING_PROVIDER = "librarything_multirecommendations"
+LIBRARYTHING_METADATA_PROVIDER = "librarything_openlibrary_metadata"
 LIBRARYTHING_BASE = "https://www.librarything.com"
 LIBRARYTHING_PATH = "/api/multirecommendations.php"
 LIBRARYTHING_MAX_DAILY_REQUESTS = 25
@@ -168,13 +170,21 @@ class LibraryThingProvider:
         max_per_author: int = 2,
         max_items: int = 50,
         max_metadata_lookups: int = 50,
+        max_consecutive_failures: int = 3,
+        max_run_seconds: float | None = 120.0,
     ):
         self.client = client or LibraryThingClient(api_key)
-        self.metadata_client = metadata_client or OpenLibraryClient()
+        self.metadata_client = metadata_client or OpenLibraryClient(
+            request_provider=LIBRARYTHING_METADATA_PROVIDER
+        )
         self.max_seeds = max(1, int(max_seeds))
         self.max_per_author = max(1, int(max_per_author))
         self.max_items = max(1, int(max_items))
         self.max_metadata_lookups = max(0, int(max_metadata_lookups))
+        self.max_consecutive_failures = max(1, int(max_consecutive_failures))
+        self.max_run_seconds = (
+            max(0.0, float(max_run_seconds)) if max_run_seconds is not None else None
+        )
 
     async def _metadata_for_isbn(self, isbn: str) -> tuple[str, str, str] | None:
         payload = await self.metadata_client.get_json(
@@ -233,10 +243,16 @@ class LibraryThingProvider:
         output: list[Association] = []
         seen: set[tuple[int, str]] = set()
         lookups = 0
+        breaker = AssociationRunCircuitBreaker(
+            max_consecutive_failures=self.max_consecutive_failures,
+            max_run_seconds=self.max_run_seconds,
+        )
         recommendations = payload.get("recommendations", []) if isinstance(payload, Mapping) else []
         for fallback_rank, recommendation in enumerate(
             recommendations if isinstance(recommendations, list) else [], start=1
         ):
+            if breaker.should_stop():
+                break
             if not isinstance(recommendation, Mapping):
                 continue
             isbns = recommendation.get("isbns")
@@ -253,8 +269,11 @@ class LibraryThingProvider:
             lookups += 1
             try:
                 resolved = await self._metadata_for_isbn(candidate_isbn)
-            except (httpx.HTTPError, ValueError, json.JSONDecodeError):
+            except (httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
+                if breaker.record_failure(exc):
+                    break
                 continue
+            breaker.record_success()
             if resolved is None:
                 continue
             title, author, open_library_id = resolved
@@ -305,4 +324,5 @@ class LibraryThingProvider:
                         },
                     )
                 )
+        breaker.raise_if_total_failure()
         return output
