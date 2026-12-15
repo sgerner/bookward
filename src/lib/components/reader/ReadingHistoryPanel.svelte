@@ -132,11 +132,14 @@
   } from "#lib/page-state.js";
   import {
     buildReadHistoryDateFocusFallbacks,
+    buildReadHistoryExclusionFocusFallbacks,
     buildReadHistoryReviewFocusFallbacks,
     captureReadHistoryDateFocus,
+    captureReadHistoryExclusionFocus,
     captureReadHistoryReviewFocus,
     captureRetryFocusContext,
     reconcileReadHistoryDateFocus,
+    reconcileReadHistoryExclusionFocus,
     reconcileReadHistoryReviewFocus,
     reconcileRetryFocusAfterUpdate,
   } from "#lib/pending-focus.js";
@@ -193,15 +196,16 @@
   import {
     getOrCreateReadingHistoryCacheEntry,
     getSharedDateSession,
+    getSharedExclusionSession,
     getSharedRatingSession,
     getSharedReviewSession,
     markCachedReadingHistoryDate,
-    markCachedReadingHistoryExclusion,
     markCachedReadingHistoryItem,
     markCachedReadingHistoryScoreRefreshNeeded,
     markCachedReadingHistoryTags,
     notifyCachedReadingHistoryItems,
     subscribeCachedReadingHistoryItems,
+    type ExclusionSessionState,
     type ReviewSessionState,
   } from "./shared-rating-session.js";
   import type {
@@ -316,8 +320,6 @@
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
   let readDateErrors = $state<Record<number, string>>({});
-  let pendingExclusionIds = $state<ReadonlySet<number>>(new Set());
-  let readExclusionErrors = $state<Record<number, string>>({});
   let openReadTagsIds = $state<Set<number>>(new Set());
   let readTagInputs = $state<Record<number, string>>({});
   let readTagErrors = $state<Record<number, string>>({});
@@ -915,13 +917,6 @@
     readDateErrors = nextErrors;
   }
 
-  function clearReadExclusionError(id: number) {
-    if (!(id in readExclusionErrors)) return;
-    const nextErrors = { ...readExclusionErrors };
-    delete nextErrors[id];
-    readExclusionErrors = nextErrors;
-  }
-
   function clearReadTagError(id: number) {
     if (!(id in readTagErrors)) return;
     const nextErrors = { ...readTagErrors };
@@ -1081,6 +1076,14 @@
   let pendingReadReviewIds = $state<ReadonlySet<number>>(
     initialReviewState.pendingIds,
   );
+  const exclusionSession = untrack(() => getSharedExclusionSession(sessionKey));
+  const initialExclusionState = exclusionSession.getState(activeCacheKey);
+  let readExclusionErrors = $state<Record<number, string>>(
+    initialExclusionState.errors,
+  );
+  let pendingExclusionIds = $state<ReadonlySet<number>>(
+    initialExclusionState.pendingIds,
+  );
   const pendingRemovedCacheIds = new Set<number>();
 
   function handleCachedItemsUpdate(items: ReadingHistoryItem[]) {
@@ -1106,6 +1109,14 @@
     pendingReadReviewIds = pendingIds;
   }
 
+  function handleExclusionStateUpdate({
+    errors,
+    pendingIds,
+  }: ExclusionSessionState) {
+    readExclusionErrors = errors;
+    pendingExclusionIds = pendingIds;
+  }
+
   let unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
     activeCacheKey,
     handleCachedItemsUpdate,
@@ -1114,6 +1125,14 @@
     activeCacheKey,
     handleReviewStateUpdate,
   );
+  let unsubscribeExclusionState = exclusionSession.subscribeState(
+    activeCacheKey,
+    handleExclusionStateUpdate,
+  );
+  const unsubscribeExclusionScoreRefresh =
+    exclusionSession.subscribeScoreRefresh(() => {
+      invalidateReadingHistoryScores();
+    });
 
   function syncCacheSnapshot() {
     const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
@@ -1159,6 +1178,17 @@
   });
 
   $effect(() => {
+    exclusionSession.setHandlers({
+      getProfileHeaders: () => profileHeaders,
+      getCacheKey: () => activeCacheKey,
+      announceSuccess: announceActionSuccess,
+      announceError: announceActionError,
+      beginScoreMutation,
+      onScoreJobQueued,
+    });
+  });
+
+  $effect(() => {
     ratingSession.reconcileHistoryIfChanged(serverHistory);
     dateSession.reconcileHistoryIfChanged(serverHistory);
   });
@@ -1194,7 +1224,7 @@
       readDateDrafts = nextDrafts;
     }
     clearReadDateError(deletedId);
-    clearReadExclusionError(deletedId);
+    exclusionSession.evictItem(activeCacheKey, deletedId);
     reviewSession.evictItem(activeCacheKey, deletedId);
     if (removedViaCache || readingHistory.length !== beforeLen) {
       immediate = true;
@@ -1510,6 +1540,8 @@
     detachScoreHost();
     unsubscribeCachedItems();
     unsubscribeReviewState();
+    unsubscribeExclusionState();
+    unsubscribeExclusionScoreRefresh();
     unsubscribeState();
     unsubscribeItem();
     unsubscribeSource();
@@ -1910,114 +1942,56 @@
 
   async function toggleReadExclusion(item: ReadingHistoryItem) {
     if (pendingExclusionIds.has(item.id)) return;
+    const doc = typeof document !== "undefined" ? document : null;
     const requestCacheKey = activeCacheKey;
     const generation = readingHistoryGeneration;
-    const previousExcluded = Boolean(item.exclude_from_recommendations);
-    const nextExcluded = !previousExcluded;
-    const actionKey = `reading-history-exclude-${item.id}`;
     const isStale = () =>
       generation !== readingHistoryGeneration ||
       requestCacheKey !== activeCacheKey;
-
-    clearReadExclusionError(item.id);
-    const nextPending = new Set(pendingExclusionIds);
-    nextPending.add(item.id);
-    pendingExclusionIds = nextPending;
-
-    markCachedReadingHistoryExclusion(requestCacheKey, item.id, {
-      exclude_from_recommendations: nextExcluded,
+    const hadFocus = captureReadHistoryExclusionFocus(doc, item.id);
+    const listIds = visibleReadingHistory.map((entry) => entry.id);
+    const idx = listIds.indexOf(item.id);
+    const nextFocusId =
+      idx >= 0
+        ? (listIds[idx + 1] ?? listIds[idx - 1] ?? null)
+        : (listIds.find((id) => id !== item.id) ?? null);
+    const focusFallbacks = buildReadHistoryExclusionFocusFallbacks({
+      itemId: item.id,
+      nextFocusId,
     });
-    if (!isStale()) {
-      readingHistory = readingHistory.map((entry) =>
-        entry.id === item.id
-          ? { ...entry, exclude_from_recommendations: nextExcluded }
-          : entry,
-      );
-    }
 
-    const trackedMutation = beginScoreMutation?.(actionKey);
+    const togglePromise = exclusionSession.toggleExclusion({
+      cacheKey: requestCacheKey,
+      id: item.id,
+      title: item.title,
+      previousExcluded: Boolean(item.exclude_from_recommendations),
+      profileHeaders,
+    });
+    if (hadFocus) {
+      void tick().then(() => {
+        if (!isStale()) {
+          reconcileReadHistoryExclusionFocus({
+            doc,
+            itemId: item.id,
+            hadFocus,
+            fallback: focusFallbacks,
+          });
+        }
+      });
+    }
     try {
-      const response = await fetch(`/api/reading-history/${item.id}`, {
-        method: "PUT",
-        headers: {
-          "content-type": "application/json",
-          ...profileHeaders,
-        },
-        body: JSON.stringify({ exclude_from_recommendations: nextExcluded }),
-      });
-      const payload = (await response.json().catch(() => ({}))) as {
-        item?: {
-          exclude_from_recommendations?: boolean;
-          source?: string;
-        };
-        job_id?: string | null;
-        message?: string;
-        detail?: string;
-      };
-      if (!response.ok) {
-        throw new Error(
-          payloadErrorMessage(
-            payload,
-            "Recommendation exclusion could not be saved.",
-          ),
-        );
-      }
-      const committedExcluded =
-        typeof payload.item?.exclude_from_recommendations === "boolean"
-          ? payload.item.exclude_from_recommendations
-          : nextExcluded;
-      const committedSource =
-        typeof payload.item?.source === "string" && payload.item.source
-          ? payload.item.source
-          : undefined;
-      markCachedReadingHistoryExclusion(requestCacheKey, item.id, {
-        exclude_from_recommendations: committedExcluded,
-        ...(committedSource ? { source: committedSource } : {}),
-      });
-      if (!isStale()) {
-        readingHistory = readingHistory.map((entry) =>
-          entry.id === item.id
-            ? {
-                ...entry,
-                exclude_from_recommendations: committedExcluded,
-                ...(committedSource ? { source: committedSource } : {}),
-              }
-            : entry,
-        );
-        invalidateReadingHistoryScores();
-        onScoreJobQueued?.(actionKey, payload, trackedMutation?.seq);
-        announceActionSuccess(
-          committedExcluded
-            ? `Excluded ${item.title} from recommendations.`
-            : `Included ${item.title} in recommendations.`,
-        );
-      }
-    } catch (error) {
-      const errorMessage = clientFetchErrorMessage(
-        error,
-        "Recommendation exclusion could not be saved.",
-      );
-      markCachedReadingHistoryExclusion(requestCacheKey, item.id, {
-        exclude_from_recommendations: previousExcluded,
-      });
-      if (!isStale()) {
-        readingHistory = readingHistory.map((entry) =>
-          entry.id === item.id
-            ? { ...entry, exclude_from_recommendations: previousExcluded }
-            : entry,
-        );
-        readExclusionErrors = {
-          ...readExclusionErrors,
-          [item.id]: errorMessage,
-        };
-        announceActionError(errorMessage);
-      }
+      await togglePromise;
     } finally {
-      trackedMutation?.finish();
-      if (!isStale()) {
-        const remainingPending = new Set(pendingExclusionIds);
-        remainingPending.delete(item.id);
-        pendingExclusionIds = remainingPending;
+      if (hadFocus && !isStale()) {
+        await tick();
+        if (!isStale()) {
+          reconcileReadHistoryExclusionFocus({
+            doc,
+            itemId: item.id,
+            hadFocus,
+            fallback: focusFallbacks,
+          });
+        }
       }
     }
   }
@@ -2029,6 +2003,7 @@
       detachScoreHost();
       unsubscribeCachedItems();
       unsubscribeReviewState();
+      unsubscribeExclusionState();
       pendingRemovedCacheIds.clear();
       activeScoreBundle.controller.reset();
       activeCacheKey = nextCacheKey;
@@ -2040,8 +2015,6 @@
       readingHistory = entry.items;
       readDateDrafts = {};
       readDateErrors = {};
-      pendingExclusionIds = new Set();
-      readExclusionErrors = {};
       openReadTagsIds = new Set();
       readTagInputs = {};
       readTagErrors = {};
@@ -2064,6 +2037,10 @@
       unsubscribeReviewState = reviewSession.subscribeState(
         nextCacheKey,
         handleReviewStateUpdate,
+      );
+      unsubscribeExclusionState = exclusionSession.subscribeState(
+        nextCacheKey,
+        handleExclusionStateUpdate,
       );
       detachScoreHost = activeScoreBundle.attach(mountedScoreHost);
     }
