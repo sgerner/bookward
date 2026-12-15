@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
 import sys
 
@@ -9,11 +11,19 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from auth_helpers import authenticated_headers
-from afterword_engine import profiles
+from afterword_engine import evaluation, profiles
+from afterword_engine.config import settings
 from afterword_engine.database import connect, initialize, normalize_key
 from afterword_engine.interaction_personalization import _event_label
-from afterword_engine.main import app
-from afterword_engine.scoring import annotate_catalog_matches_with_library_status
+from afterword_engine.learning import (
+    create_recommendation_run,
+    record_event_in_connection,
+)
+from afterword_engine.main import _record_librarr_import_in_connection, app
+from afterword_engine.scoring import (
+    annotate_catalog_matches_with_library_status,
+    score_all,
+)
 
 
 def _seed_candidate(
@@ -341,4 +351,406 @@ def test_repeat_same_status_feedback_is_idempotent_and_preserves_undo() -> None:
         )
         assert undo_dnf.status_code == 200, undo_dnf.text
         assert undo_dnf.json()["status"] == "recommended"
+
+
+def _seed_discover_run(candidate_ids: list[int], *, scores: dict[int, float] | None = None) -> str:
+    items = [
+        {
+            "id": cid,
+            "score": (scores or {}).get(cid, 88.0),
+            "propensity": 1.0,
+            "rank": idx + 1,
+        }
+        for idx, cid in enumerate(candidate_ids)
+    ]
+    return create_recommendation_run(
+        items,
+        status="recommended",
+        surface="discover",
+    )
+
+
+def _outcomes_for_candidate(candidate_id: int) -> list[dict[str, object]]:
+    with connect() as con:
+        rows = con.execute(
+            "SELECT o.impression_id, i.run_id, o.label, o.label_kind, o.confidence "
+            "FROM recommendation_outcomes o "
+            "JOIN recommendation_impressions i ON i.id = o.impression_id "
+            "WHERE i.candidate_id = ? "
+            "ORDER BY o.id ASC",
+            (candidate_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def test_save_then_dnf_preserves_shortlist_outcome_and_undo_scopes_to_dnf() -> None:
+    initialize(seed_demo=False)
+    cid = _seed_candidate(
+        title="The Ministry of Time",
+        author="Kaliane Bradley",
+        status="recommended",
+    )
+    run_id_1 = _seed_discover_run([cid])
+    run_id_2 = _seed_discover_run([cid])
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        save_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save", "run_id": run_id_1},
+            headers=headers,
+        )
+        assert save_res.status_code == 200, save_res.text
+
+        # Mark DNF from Shortlist without run_id; prefer_active_save attributes to run_id_1.
+        dnf_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "dnf"},
+            headers=headers,
+        )
+        assert dnf_res.status_code == 200, dnf_res.text
+        dnf_decision_id = dnf_res.json()["decision_id"]
+
+        outcomes = _outcomes_for_candidate(cid)
+        assert len(outcomes) == 2
+        by_kind = {item["label_kind"]: item for item in outcomes}
+        assert set(by_kind) == {"explicit_feedback", "dnf"}
+        assert by_kind["explicit_feedback"]["label"] == 1.0
+        assert by_kind["explicit_feedback"]["run_id"] == run_id_1
+        assert by_kind["dnf"]["label"] == 0.0
+        assert by_kind["dnf"]["confidence"] == 0.5
+        assert by_kind["dnf"]["run_id"] == run_id_1
+        assert by_kind["dnf"]["run_id"] != run_id_2
+
+        # Undo DNF removes only the dnf outcome and preserves the prior save outcome.
+        undo_res = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": dnf_decision_id},
+            headers=headers,
+        )
+        assert undo_res.status_code == 200, undo_res.text
+        assert undo_res.json()["status"] == "saved"
+
+        after_undo = _outcomes_for_candidate(cid)
+        assert len(after_undo) == 1
+        assert after_undo[0]["label_kind"] == "explicit_feedback"
+        assert after_undo[0]["label"] == 1.0
+        assert after_undo[0]["run_id"] == run_id_1
+
+
+def test_librarr_import_then_dnf_preserves_import_outcome_and_undo_restores_imported() -> None:
+    initialize(seed_demo=False)
+    cid = _seed_candidate(
+        title="Piranesi",
+        author="Susanna Clarke",
+        status="recommended",
+    )
+    run_id = _seed_discover_run([cid])
+    with connect() as con:
+        con.execute("UPDATE candidates SET status='imported' WHERE id=?", (cid,))
+        _record_librarr_import_in_connection(con, cid, run_id=run_id)
+        con.commit()
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        dnf_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "dnf", "run_id": run_id},
+            headers=headers,
+        )
+        assert dnf_res.status_code == 200, dnf_res.text
+        dnf_decision_id = dnf_res.json()["decision_id"]
+
+        outcomes = _outcomes_for_candidate(cid)
+        assert len(outcomes) == 2
+        by_kind = {item["label_kind"]: item for item in outcomes}
+        assert set(by_kind) == {"librarr_import", "dnf"}
+        assert by_kind["librarr_import"]["label"] == 1.0
+        assert by_kind["dnf"]["label"] == 0.0
+        assert by_kind["dnf"]["confidence"] == 0.8
+
+        undo_res = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": dnf_decision_id},
+            headers=headers,
+        )
+        assert undo_res.status_code == 200, undo_res.text
+        assert undo_res.json()["status"] == "imported"
+
+        after_undo = _outcomes_for_candidate(cid)
+        assert len(after_undo) == 1
+        assert after_undo[0]["label_kind"] == "librarr_import"
+        assert after_undo[0]["label"] == 1.0
+
+
+def test_undo_newer_decision_back_to_dnf_restores_dnf_outcome() -> None:
+    initialize(seed_demo=False)
+    cid = _seed_candidate(
+        title="A Memory Called Empire",
+        author="Arkady Martine",
+        status="recommended",
+    )
+    run_id = _seed_discover_run([cid])
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        dnf_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "dnf", "run_id": run_id},
+            headers=headers,
+        )
+        assert dnf_res.status_code == 200, dnf_res.text
+
+        save_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save", "run_id": run_id},
+            headers=headers,
+        )
+        assert save_res.status_code == 200, save_res.text
+        save_decision_id = save_res.json()["decision_id"]
+
+        undo_save = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": save_decision_id},
+            headers=headers,
+        )
+        assert undo_save.status_code == 200, undo_save.text
+        assert undo_save.json()["status"] == "dnf"
+
+        outcomes = _outcomes_for_candidate(cid)
+        assert len(outcomes) == 1
+        assert outcomes[0]["label_kind"] == "dnf"
+        assert outcomes[0]["label"] == 0.0
+        assert outcomes[0]["confidence"] == 0.8
+        assert outcomes[0]["run_id"] == run_id
+
+
+def test_evaluation_replay_and_facets_keep_shortlist_completion_and_enjoyment_distinct() -> None:
+    initialize(seed_demo=False)
+    c_save_dnf = _seed_candidate(
+        title="Saved Then DNF",
+        author="Author One",
+        status="recommended",
+    )
+    c_import_dnf = _seed_candidate(
+        title="Imported Then DNF",
+        author="Author Two",
+        status="recommended",
+    )
+    c_dnf_then_read = _seed_candidate(
+        title="DNF Then Completed",
+        author="Author Three",
+        status="recommended",
+    )
+    run_id = _seed_discover_run([c_save_dnf, c_import_dnf, c_dnf_then_read])
+
+    with connect() as con:
+        con.execute("UPDATE candidates SET status='imported' WHERE id=?", (c_import_dnf,))
+        _record_librarr_import_in_connection(con, c_import_dnf, run_id=run_id)
+        con.commit()
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        assert (
+            client.post(
+                f"/api/recommendations/{c_save_dnf}/feedback",
+                json={"action": "save", "run_id": run_id},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/recommendations/{c_save_dnf}/feedback",
+                json={"action": "dnf", "run_id": run_id},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/recommendations/{c_import_dnf}/feedback",
+                json={"action": "dnf", "run_id": run_id},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/recommendations/{c_dnf_then_read}/feedback",
+                json={"action": "dnf", "run_id": run_id},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+
+    # Record a later unrated read on c_dnf_then_read to confirm it supersedes dnf in completion.
+    with connect() as con:
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, source) "
+                "VALUES(?, ?, NULL, '2099-01-01', 'manual')",
+                ("DNF Then Completed", "Author Three"),
+            ).lastrowid
+            or 0
+        )
+        record_event_in_connection(
+            con,
+            event_key=f"manual-read:{c_dnf_then_read}:{read_id}",
+            candidate_id=c_dnf_then_read,
+            event_type="read",
+            run_id=run_id,
+            source="manual",
+            occurred_at="2099-01-01T12:00:00+00:00",
+            label=1.0,
+            label_kind="completed_unrated",
+            confidence=0.9,
+            read_id=read_id,
+        )
+        con.commit()
+
+    loaded = evaluation.load_rows(settings.db)
+    by_cid = {int(row["candidate_id"]): row for row in loaded}
+
+    assert {o["label_kind"] for o in by_cid[c_save_dnf]["observed_outcomes"]} == {
+        "explicit_feedback",
+        "dnf",
+    }
+    assert {o["label_kind"] for o in by_cid[c_import_dnf]["observed_outcomes"]} == {
+        "librarr_import",
+        "dnf",
+    }
+
+    shortlist_rows = {
+        int(r["candidate_id"]): r
+        for r in evaluation._facet_rows(loaded, "shortlist_intent")
+    }
+    assert shortlist_rows[c_save_dnf]["label"] == 1.0
+    assert shortlist_rows[c_save_dnf]["label_kind"] == "explicit_feedback"
+    assert shortlist_rows[c_import_dnf]["label"] == 1.0
+    assert shortlist_rows[c_import_dnf]["label_kind"] == "librarr_import"
+    assert c_dnf_then_read not in shortlist_rows
+
+    completion_rows = {
+        int(r["candidate_id"]): r
+        for r in evaluation._facet_rows(loaded, "completion")
+    }
+    assert completion_rows[c_save_dnf]["label"] == 0.0
+    assert completion_rows[c_save_dnf]["label_kind"] == "dnf"
+    assert completion_rows[c_import_dnf]["label"] == 0.0
+    assert completion_rows[c_import_dnf]["label_kind"] == "dnf"
+    assert completion_rows[c_dnf_then_read]["label"] == 1.0
+    assert completion_rows[c_dnf_then_read]["label_kind"] == "completed_unrated"
+
+    enjoyment_rows = evaluation._facet_rows(loaded, "enjoyment")
+    assert enjoyment_rows == []
+
+
+def test_score_all_updates_active_dnf_candidate_without_reexposing_in_discover() -> None:
+    initialize(seed_demo=False)
+    dnf_cid = _seed_candidate(
+        title="The Ministry of Time",
+        author="Kaliane Bradley",
+        status="recommended",
+        score=0.0,
+    )
+    active_cid = _seed_candidate(
+        title="Piranesi",
+        author="Susanna Clarke",
+        status="recommended",
+        score=0.0,
+    )
+    with connect() as con:
+        con.execute(
+            "INSERT INTO reads(title, author, rating, source) "
+            "VALUES(?, ?, 5.0, 'manual')",
+            (
+                "Station Eleven",
+                "Emily St. John Mandel",
+            ),
+        )
+        con.commit()
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        res = client.post(
+            f"/api/recommendations/{dnf_cid}/feedback",
+            json={"action": "dnf"},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+
+    class _SimpleEmbedder:
+        name = "local"
+        model = "test-model"
+
+        async def embed(self, texts):
+            return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+    scored_count = asyncio.run(score_all(embedder=_SimpleEmbedder()))
+    assert scored_count == 2
+
+    with connect() as con:
+        dnf_row = con.execute(
+            "SELECT status, score, explanation FROM candidates WHERE id=?",
+            (dnf_cid,),
+        ).fetchone()
+        active_row = con.execute(
+            "SELECT status, score FROM candidates WHERE id=?",
+            (active_cid,),
+        ).fetchone()
+    assert dnf_row["status"] == "dnf"
+    assert float(dnf_row["score"]) > 0
+    assert json.loads(dnf_row["explanation"]) != []
+    assert active_row["status"] == "recommended"
+    assert float(active_row["score"]) > 0
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        disc_ids = [
+            item["id"]
+            for item in client.get("/api/recommendations?status=recommended", headers=headers).json()
+        ]
+        assert active_cid in disc_ids
+        assert dnf_cid not in disc_ids
+
+
+def test_delete_read_with_shortlist_target_promotes_matching_dnf_candidate() -> None:
+    initialize(seed_demo=False)
+    dnf_cid = _seed_candidate(
+        title="The Left Hand of Darkness",
+        author="Ursula K. Le Guin",
+        status="dnf",
+    )
+    with connect() as con:
+        read_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source) "
+                "VALUES(?, ?, 4.0, 'manual')",
+                (
+                    "The Left Hand of Darkness",
+                    "Ursula K. Le Guin",
+                ),
+            ).lastrowid
+            or 0
+        )
+        con.commit()
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        res = client.delete(
+            f"/api/reading-history/{read_id}?target_status=shortlist",
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+
+    with connect() as con:
+        status = con.execute(
+            "SELECT status FROM candidates WHERE id=?", (dnf_cid,)
+        ).fetchone()["status"]
+    assert status == "saved"
+
 

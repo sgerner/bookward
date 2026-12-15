@@ -506,7 +506,7 @@ def active_save_run_ids_in_connection(
             "SELECT e.candidate_id, e.event_type, e.run_id "
             "FROM recommendation_events e "
             f"WHERE e.candidate_id IN ({placeholders}) "
-            "AND e.event_type IN ('save', 'restore', 'reject', 'maybe_later', 'dnf') "
+            "AND e.event_type IN ('save', 'restore', 'reject', 'maybe_later') "
             f"AND {event_not_undo_compensation_sql('e', include_source=True)} "
             f"AND {event_not_undone_feedback_sql('e', 'f')} "
             f"ORDER BY e.candidate_id ASC, datetime({normalized_date_sql('e.occurred_at')}) DESC, e.id DESC",
@@ -754,7 +754,7 @@ def record_event_in_connection(
                 con,
                 candidate_id,
                 effective_run_id,
-                prefer_active_save=event_type in {"librarr_import", "read"},
+                prefer_active_save=event_type in {"librarr_import", "read", "dnf"},
             )
             if event_type == "read":
                 if impression is None:

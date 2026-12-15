@@ -9151,7 +9151,7 @@ def delete_reading_history_entry(
                     "FROM candidates c "
                     "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
                     "LEFT JOIN sources s ON s.id=c.source_id "
-                    "WHERE c.status IN ('saved', 'imported', 'recommended', 'maybe_later', 'new', 'rejected') "
+                    "WHERE c.status IN ('saved', 'imported', 'recommended', 'maybe_later', 'new', 'rejected', 'dnf') "
                     f"OR (c.status='hidden' AND ({_HIDDEN_USER_DISMISSAL_GUARD_SQL})) "
                     "ORDER BY CASE c.status "
                     "WHEN 'saved' THEN 0 WHEN 'imported' THEN 0 "
@@ -12410,7 +12410,7 @@ def _apply_feedback(
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
             (candidate_id, payload.action, previous_status),
         ).lastrowid
-        if payload.action in {"maybe_later", "dnf"}:
+        if payload.action == "maybe_later":
             _clear_explicit_feedback_outcomes(
                 con,
                 candidate_id,
@@ -12442,7 +12442,18 @@ def _apply_feedback(
                 source=source,
                 delete_live=False,
             )
-        label = 1.0 if payload.action == "save" else 0.0 if payload.action == "reject" else None
+        if payload.action == "save":
+            label: float | None = 1.0
+            label_kind: str | None = "explicit_feedback"
+        elif payload.action == "reject":
+            label = 0.0
+            label_kind = "explicit_feedback"
+        elif payload.action == "dnf":
+            label = 0.0
+            label_kind = "dnf"
+        else:
+            label = None
+            label_kind = None
         try:
             record_event_in_connection(
                 con,
@@ -12452,7 +12463,7 @@ def _apply_feedback(
                 run_id=payload.run_id,
                 source=source,
                 label=label,
-                label_kind="explicit_feedback" if label is not None else None,
+                label_kind=label_kind,
                 confidence=0.8 if payload.run_id and label is not None else 0.5,
             )
         except ValueError as exc:
@@ -12649,12 +12660,19 @@ def _undo_feedback_in_connection(
         else "dnf" if previous_status == "dnf"
         else "restore"
     )
+    undo_clear_label_kinds: tuple[str, ...] = (
+        ("dnf",)
+        if decision["action"] == "dnf"
+        else (*SHORTLIST_OUTCOME_LABEL_KINDS, "dnf")
+        if compensation == "dnf"
+        else SHORTLIST_OUTCOME_LABEL_KINDS
+    )
     _clear_explicit_feedback_outcomes(
         con,
         candidate_id,
         event_type=compensation,
         source=source,
-        label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
+        label_kinds=undo_clear_label_kinds,
     )
     undone_event = con.execute(
         "SELECT id,run_id FROM recommendation_events WHERE event_key=?",
@@ -12673,7 +12691,7 @@ def _undo_feedback_in_connection(
     undo_label_kind: str | None = None
     undo_confidence: float | None = None
 
-    if compensation in {"save", "reject", "maybe_later", "dnf"}:
+    if decision["action"] != "dnf" and compensation in {"save", "reject", "maybe_later", "dnf"}:
         prior_event = con.execute(
             "SELECT e.id,e.event_key,e.run_id,e.event_type "
             "FROM recommendation_events e "
@@ -12690,13 +12708,14 @@ def _undo_feedback_in_connection(
             )
             if prior_run_id and _run_impression(con, prior_run_id, candidate_id) is None:
                 prior_run_id = None
-            if compensation in {"save", "reject"}:
+            if compensation in {"save", "reject", "dnf"}:
+                expected_label_kind = "dnf" if compensation == "dnf" else "explicit_feedback"
                 archived_prior = con.execute(
                     "SELECT run_id,confidence "
                     "FROM recommendation_evidence_outcomes "
-                    "WHERE event_key=? AND label_kind='explicit_feedback' "
+                    "WHERE event_key=? AND label_kind=? "
                     "ORDER BY event_revision DESC, id DESC LIMIT 1",
-                    (str(prior_event["event_key"]),),
+                    (str(prior_event["event_key"]), expected_label_kind),
                 ).fetchone()
                 if (
                     prior_run_id is None
@@ -12708,7 +12727,7 @@ def _undo_feedback_in_connection(
                     prior_run_id = str(archived_prior["run_id"])
                 undo_run_id = prior_run_id
                 undo_label = 1.0 if compensation == "save" else 0.0
-                undo_label_kind = "explicit_feedback"
+                undo_label_kind = expected_label_kind
                 if (
                     archived_prior is not None
                     and prior_run_id == str(archived_prior["run_id"])
@@ -12718,7 +12737,7 @@ def _undo_feedback_in_connection(
                     undo_confidence = 0.8 if prior_run_id else 0.5
             else:
                 undo_run_id = undone_run_id or prior_run_id
-        elif prior_event is None and compensation in {"save", "reject"}:
+        elif prior_event is None and compensation in {"save", "reject", "dnf"}:
             legacy_prior = con.execute(
                 f"SELECT id,action FROM feedback f "
                 f"WHERE f.candidate_id=? AND {feedback_active_sql('f')} "
@@ -12728,9 +12747,9 @@ def _undo_feedback_in_connection(
             if legacy_prior is not None and str(legacy_prior["action"]) == compensation:
                 undo_run_id = None
                 undo_label = 1.0 if compensation == "save" else 0.0
-                undo_label_kind = "explicit_feedback"
+                undo_label_kind = "dnf" if compensation == "dnf" else "explicit_feedback"
                 undo_confidence = 0.5
-    elif compensation == "librarr_import":
+    elif decision["action"] != "dnf" and compensation == "librarr_import":
         prior_import = con.execute(
             "SELECT e.id,e.event_key,e.run_id FROM recommendation_events e "
             "WHERE e.candidate_id=? AND e.event_type='librarr_import' "
