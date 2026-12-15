@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -3998,5 +3999,189 @@ def test_replay_decision_evidence_legacy_v3_and_v4_explanation_and_post_clamp_pa
         loaded_v4_order = load_decision_evidence(con, v4_order_run_id)
     assert loaded_v4_order is not None
     assert verify_decision_evidence_replay(loaded_v4_order)["matches_archived"] is True
+
+
+@pytest.mark.parametrize(
+    "epsilon,stable_top_k,limit,offset",
+    [
+        (1.0, 2, 4, 1),
+        (0.0, 2, 4, 1),
+    ],
+    ids=["epsilon-1-paginated", "epsilon-0-paginated"],
+)
+def test_tail_exploration_replay_reproduces_order_propensities_and_pagination(
+    database, monkeypatch, epsilon, stable_top_k, limit, offset
+):
+    monkeypatch.setattr(settings, "exploration_enabled", True)
+    monkeypatch.setattr(settings, "exploration_epsilon", epsilon)
+    monkeypatch.setattr(settings, "exploration_stable_top_k", stable_top_k)
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='excluded'")
+        visible = [
+            _candidate(con, f"Explore Book {idx}", f"Author {idx}", score=90.0 - idx)
+            for idx in range(1, 7)
+        ]
+        saved_item = _candidate(con, "Explore Saved", "Saved Author", score=15.0)
+        con.execute("UPDATE candidates SET status='saved' WHERE id=?", (saved_item["id"],))
+        all_items = visible + [saved_item]
+        vectors = {
+            int(item["id"]): np.asarray([index + 1, 3, 1], dtype=np.float32)
+            for index, item in enumerate(all_items)
+        }
+        _set_embeddings(con, all_items, vectors)
+
+    with connect() as con:
+        served, run_id = tracked_recommendations(
+            status=None,
+            limit=limit,
+            offset=offset,
+            session_id="explore-replay-session",
+            connection=con,
+        )
+    with connect() as con:
+        record = load_decision_evidence(con, run_id)
+
+    assert record is not None
+    assert record["capture_status"] == "complete"
+    request_context = record["decision"]["request_context"]
+    assert request_context["exploration_enabled"] is True
+    assert request_context["exploration_epsilon"] == epsilon
+    assert request_context["exploration_stable_top_k"] == stable_top_k
+    assert isinstance(request_context.get("exploration_seed"), str)
+    assert request_context["exploration_seed"]
+    assert isinstance(request_context.get("exploration_scope"), str)
+    assert request_context["exploration_scope"]
+
+    replayed = replay_decision_evidence(record)
+    assert replayed["diagnostics"]["exploration"] == {
+        "applied": True,
+        "replayable": True,
+        "reason": "applied",
+    }
+
+    archived_final = decision_evidence_module._resolve_stage_pool(
+        record["decision"]["pools"]["base"],
+        record["decision"]["pools"]["final"],
+    )
+    replayed_final = replayed["pools"]["final"]
+    assert [int(item["id"]) for item in replayed_final] == [
+        int(item["id"]) for item in archived_final
+    ]
+    assert [item.get("propensity") for item in replayed_final] == [
+        item.get("propensity") for item in archived_final
+    ]
+
+    # Stable top-k items always have propensity 1.0; tail items have exact marginal propensity;
+    # non-recommended items are not explored and keep propensity None.
+    replayed_recommended = [
+        item for item in replayed_final if item.get("status") == "recommended"
+    ]
+    replayed_non_recommended = [
+        item for item in replayed_final if item.get("status") != "recommended"
+    ]
+    assert all(
+        item["propensity"] == pytest.approx(1.0)
+        for item in replayed_recommended[:stable_top_k]
+    )
+    tail_size = len(replayed_recommended) - stable_top_k
+    if epsilon == 1.0:
+        assert all(
+            item["propensity"] == pytest.approx(1.0 / tail_size)
+            for item in replayed_recommended[stable_top_k:]
+        )
+    else:
+        assert all(
+            item["propensity"] == pytest.approx(1.0)
+            for item in replayed_recommended[stable_top_k:]
+        )
+    assert replayed_non_recommended
+    assert all(item.get("propensity") is None for item in replayed_non_recommended)
+
+    replayed_served = replayed["pools"]["served"]
+    assert [int(item["id"]) for item in replayed_served] == [
+        int(item["id"]) for item in served
+    ]
+    assert [item.get("propensity") for item in replayed_served] == [
+        item.get("propensity") for item in served
+    ]
+
+    verification = verify_decision_evidence_replay(record)
+    assert verification["final_ids_match"] is True
+    assert verification["final_propensities_match"] is True
+    assert verification["max_final_score_drift"] == 0.0
+    assert verification["matches_archived"] is True
+
+    # Mutating an archived propensity must fail propensity parity and overall verification.
+    tampered = copy.deepcopy(record)
+    tampered["decision"]["pools"]["final"][0]["propensity"] = 0.123456
+    tampered_ver = verify_decision_evidence_replay(tampered)
+    assert tampered_ver["final_ids_match"] is True
+    assert tampered_ver["final_propensities_match"] is False
+    assert tampered_ver["matches_archived"] is False
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    ["exploration_seed", "exploration_scope", "empty_seed"],
+    ids=["missing-seed", "missing-scope", "empty-seed"],
+)
+def test_tail_exploration_replay_legacy_archive_missing_seed_or_scope_skips_system_random(
+    database, monkeypatch, missing_field
+):
+    import random
+
+    monkeypatch.setattr(settings, "exploration_enabled", True)
+    monkeypatch.setattr(settings, "exploration_epsilon", 1.0)
+    monkeypatch.setattr(settings, "exploration_stable_top_k", 2)
+
+    with transaction() as con:
+        con.execute("UPDATE candidates SET status='excluded'")
+        visible = [
+            _candidate(con, f"Legacy Explore {idx}", f"Legacy Author {idx}", score=85.0 - idx)
+            for idx in range(1, 7)
+        ]
+        vectors = {
+            int(item["id"]): np.asarray([index + 1, 2, 1], dtype=np.float32)
+            for index, item in enumerate(visible)
+        }
+        _set_embeddings(con, visible, vectors)
+
+    with connect() as con:
+        _, run_id = tracked_recommendations(
+            status="recommended",
+            limit=6,
+            offset=0,
+            session_id="legacy-explore-session",
+            connection=con,
+        )
+    with connect() as con:
+        record = load_decision_evidence(con, run_id)
+
+    assert record is not None
+    legacy_record = copy.deepcopy(record)
+    if missing_field == "empty_seed":
+        legacy_record["decision"]["request_context"]["exploration_seed"] = ""
+    else:
+        legacy_record["decision"]["request_context"].pop(missing_field, None)
+
+    def _forbid_system_random(*args, **kwargs):
+        pytest.fail("random.SystemRandom must not be called during offline replay")
+
+    monkeypatch.setattr(random, "SystemRandom", _forbid_system_random)
+
+    first_replay = replay_decision_evidence(legacy_record)
+    second_replay = replay_decision_evidence(legacy_record)
+    assert [int(i["id"]) for i in first_replay["pools"]["final"]] == [
+        int(i["id"]) for i in second_replay["pools"]["final"]
+    ]
+    assert first_replay["diagnostics"]["exploration"] == {
+        "applied": False,
+        "replayable": False,
+        "reason": "missing_seed_or_scope",
+    }
+    assert first_replay["verification"]["final_propensities_match"] is False
+    assert first_replay["verification"]["matches_archived"] is False
+
 
 

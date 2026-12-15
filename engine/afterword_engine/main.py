@@ -6,7 +6,6 @@ import logging
 import math
 import base64
 import hmac
-import random
 import re
 import secrets
 import sqlite3
@@ -246,7 +245,7 @@ from .librarr import (
     test_connection as librarr_test_connection,
     wishlist_idempotency_key,
 )
-from .exploration import epsilon_tail_explore
+from .exploration import epsilon_tail_explore, exploration_rng
 from .impression_fatigue import (
     apply_impression_fatigue,
     load_unacted_visible_impression_counts,
@@ -5766,13 +5765,6 @@ def _resolve_exploration_seed(
     return _caller_fallback_seed()
 
 
-def _exploration_rng(scope: str, exploration_seed: str) -> random.Random:
-    digest = hashlib.sha256(
-        f"bookward-tail-explore:v1:{scope}:{exploration_seed}".encode("utf-8")
-    ).digest()
-    return random.Random(int.from_bytes(digest, "big"))
-
-
 def _load_llm_rerank_inputs(
     connection, interaction_events: list[dict[str, Any]], *, projected_reads=None
 ):
@@ -6664,7 +6656,7 @@ def _complete_tracked_recommendations(
                 fallback_recommended,
                 epsilon=settings.exploration_epsilon,
                 stable_top_k=settings.exploration_stable_top_k,
-                rng=_exploration_rng(exploration_scope, exploration_seed),
+                rng=exploration_rng(exploration_scope, exploration_seed),
             )
         (
             fb_recommendations,
@@ -7009,7 +7001,7 @@ def _complete_tracked_recommendations(
                         diversified,
                         epsilon=settings.exploration_epsilon,
                         stable_top_k=settings.exploration_stable_top_k,
-                        rng=_exploration_rng(exploration_scope, exploration_seed),
+                        rng=exploration_rng(exploration_scope, exploration_seed),
                     )
                 recommended = diversified
             else:
@@ -7159,6 +7151,7 @@ def _complete_tracked_recommendations(
                 "exploration_epsilon": settings.exploration_epsilon,
                 "exploration_stable_top_k": settings.exploration_stable_top_k,
                 "exploration_seed": exploration_seed,
+                "exploration_scope": exploration_scope,
                 **({"surface": surface} if surface else {}),
             },
             visible_day_counts=visible_day_counts,
