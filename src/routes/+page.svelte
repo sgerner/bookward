@@ -183,6 +183,7 @@
     createUrlNavigationController,
     isBookUpcomingRelease,
     isOneTimeSourceCompleted,
+    isSeriesStarter,
     isShortlistBookStatus,
     matchesBookLength,
     matchesBookReleaseStatus,
@@ -1765,7 +1766,9 @@
         ? isStandalone
         : selectedSeriesMode === "started_series"
           ? book.series_continuation === true
-          : true;
+          : selectedSeriesMode === "series_starter"
+            ? isSeriesStarter(book)
+            : true;
     const matchesAuthorFamiliarity =
       selectedAuthorFamiliarity === "read_authors"
         ? book.known_author === true
@@ -4392,6 +4395,15 @@
       trackedUrl.searchParams.set("view", "discover");
       void goto(trackedUrl, { replace: true, reset: false, refreshAll: true });
     }
+  }
+  function openStartedSeriesInView(
+    targetView: "discover" | "saved",
+    seriesName: string,
+  ) {
+    const cleaned = seriesName.trim();
+    if (!cleaned) return;
+    go(targetView);
+    setSearchForView(targetView, cleaned);
   }
   function go(view: View, nextDecisionFilter?: DecisionFilter) {
     if (restoreFenced && view !== "settings") {
@@ -10047,7 +10059,7 @@
               {/if}
               {#if viewSupportsSeriesFilter}
                 <LabeledSelect
-                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-56"
                   selectClass={`select mt-1 min-h-11 w-full ${viewSeriesMode !== "all" ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
                   label="Series"
                   srLabel={view === "saved" ? "for shortlist" : "for books"}
@@ -10056,6 +10068,7 @@
                   <option value="all">All books</option>
                   <option value="standalone">Standalone only</option>
                   <option value="started_series">Started series</option>
+                  <option value="series_starter">Book 1 (series starters)</option>
                 </LabeledSelect>
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
@@ -11415,6 +11428,7 @@
                 title: book.title,
                 author: book.author,
               })}
+            onOpenSeriesInView={openStartedSeriesInView}
             {externalLinkTemplates}
             onManageExternalLinks={goToExternalLinksSettings}
             beginScoreMutation={beginReaderScoreMutation}

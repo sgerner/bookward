@@ -6312,7 +6312,7 @@ MIN_FILTER_PRESET_PUBLICATION_YEAR = 1000
 MAX_FILTER_PRESET_PUBLICATION_YEAR = 2100
 VALID_FILTER_PRESET_VIEWS = ("discover", "saved")
 VALID_FILTER_PRESET_LENGTHS = ("", "short", "medium", "long")
-VALID_FILTER_PRESET_SERIES_MODES = ("all", "standalone", "started_series")
+VALID_FILTER_PRESET_SERIES_MODES = ("all", "standalone", "started_series", "series_starter")
 VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = ("all", "read_authors", "new_authors")
 VALID_FILTER_PRESET_RELEASE_STATUSES = ("all", "published", "upcoming")
 VALID_FILTER_PRESET_SHORTLIST_SORTS = (
@@ -6474,7 +6474,7 @@ def validate_saved_filter_preset(
         else "all"
     )
     if series_mode not in VALID_FILTER_PRESET_SERIES_MODES:
-        raise ValueError("Series filter must be all, standalone, or started_series.")
+        raise ValueError("Series filter must be all, standalone, started_series, or series_starter.")
 
     author_familiarity_raw = filters_map.get("author_familiarity")
     author_familiarity = (

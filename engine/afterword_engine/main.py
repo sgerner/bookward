@@ -353,13 +353,17 @@ from .identity import (
     StartedSeriesIndex,
     WorkIdentityIndex,
     _isbn_match_keys,
+    _series_volume_sort_key,
     book_author_identity_key,
     book_identity,
     book_openlibrary_work_id,
     book_row_exact_and_prefix_match_keys,
     candidate_quality_identity_projection,
+    canonical_series_key,
     derive_series_label,
+    derive_series_metadata,
     derive_series_metadata_from_label,
+    is_series_starter_volume,
     match_candidates_by_read_id,
     read_metadata_identity_hash,
 )
@@ -5173,7 +5177,7 @@ def _classify_release_status(
 
 def _normalize_series_mode(series_mode: str | None) -> str | None:
     cleaned = str(series_mode or "").strip().casefold()
-    if cleaned in {"standalone", "started_series"}:
+    if cleaned in {"standalone", "started_series", "series_starter"}:
         return cleaned
     return None
 
@@ -5268,11 +5272,19 @@ def _matches_recommendation_filter(
         if "is_standalone" in item and "series_continuation" in item:
             is_standalone = bool(item["is_standalone"])
             is_continuation = bool(item["series_continuation"])
+            if "series_volume" in item:
+                series_volume = item["series_volume"]
+            else:
+                series_volume = derive_series_metadata_from_label(
+                    item.get("series_label")
+                    or derive_series_label(item.get("title"), series_sources)
+                ).series_volume
         else:
             meta = derive_series_metadata_from_label(
                 derive_series_label(item.get("title"), series_sources)
             )
             is_standalone = meta.is_standalone
+            series_volume = meta.series_volume
             if started_series is not None:
                 is_continuation, _ = started_series.match_candidate(
                     item,
@@ -5284,6 +5296,10 @@ def _matches_recommendation_filter(
         if clean_series_mode == "standalone" and not is_standalone:
             return False
         if clean_series_mode == "started_series" and not is_continuation:
+            return False
+        if clean_series_mode == "series_starter" and (
+            is_standalone or not is_series_starter_volume(series_volume)
+        ):
             return False
     if clean_author_familiarity is not None:
         if read_author_keys is not None:
@@ -8630,6 +8646,13 @@ def reading_history():
                         ):
                             best_exposure_key = exposure_key
                             best_score = float(impression["score"])
+            series_meta = derive_series_metadata(raw.get("title"))
+            series_key = (
+                canonical_series_key(
+                    series_meta.series_name, series_label=series_meta.series_label
+                )
+                or None
+            )
             items.append(
                 {
                     "id": raw["id"],
@@ -8646,6 +8669,10 @@ def reading_history():
                         raw.get("exclude_from_recommendations")
                     ),
                     "tags": normalize_personal_tags(_parse_json_list(raw.get("tags"))),
+                    "series_label": series_meta.series_label,
+                    "series_name": series_meta.series_name,
+                    "series_volume": series_meta.series_volume,
+                    "series_key": series_key,
                     "rank_score": best_score,
                     "algorithm_score": None,
                     "algorithm_explanation": [],
@@ -8653,6 +8680,170 @@ def reading_history():
                 }
             )
     return items
+
+
+@app.get("/api/reading-history/started-series")
+def reading_history_started_series():
+    """Return a grouped read-only overview of started series across reads and unread candidates."""
+    with connect() as connection:
+        raw_reads = [
+            dict(item)
+            for item in connection.execute(
+                "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
+                "openlibrary_work_id,additional_authors,review,"
+                "exclude_from_recommendations,tags FROM reads "
+                f"ORDER BY {READS_RECENT_ORDER_SQL}"
+            ).fetchall()
+        ]
+        if not raw_reads:
+            return []
+
+        started_series = StartedSeriesIndex.from_reads(raw_reads)
+        if not started_series.entries:
+            return []
+
+        read_counts: dict[str, int] = {}
+        author_counts: dict[str, dict[str, int]] = {}
+        for raw in raw_reads:
+            meta = derive_series_metadata(raw.get("title"))
+            if not meta.series_name:
+                continue
+            series_key = canonical_series_key(
+                meta.series_name, series_label=meta.series_label
+            )
+            if not series_key or series_key not in started_series.entries:
+                continue
+            read_counts[series_key] = read_counts.get(series_key, 0) + 1
+            author_text = str(raw.get("author") or "").strip()
+            if author_text:
+                counts_for_series = author_counts.setdefault(series_key, {})
+                counts_for_series[author_text] = (
+                    counts_for_series.get(author_text, 0) + 1
+                )
+
+        discover_rows = _recommendation_rows(
+            connection,
+            statuses=("recommended",),
+            limit=None,
+        )
+        shortlist_rows = _recommendation_rows(
+            connection,
+            statuses=("saved", "imported"),
+            limit=None,
+        )
+        all_candidates = [*discover_rows, *shortlist_rows]
+        if all_candidates:
+            _hydrate_recommendation_series_labels(
+                all_candidates,
+                connection=connection,
+                started_series=started_series,
+            )
+
+        discover_counts: dict[str, int] = {}
+        shortlist_counts: dict[str, int] = {}
+        upcoming_counts: dict[str, int] = {}
+        series_candidates: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        seen_candidate_ids: set[int] = set()
+
+        for bucket_rank, rows_list in ((1, discover_rows), (0, shortlist_rows)):
+            is_shortlist = bucket_rank == 0
+            for candidate in rows_list:
+                cand_id = int(candidate["id"])
+                if cand_id in seen_candidate_ids:
+                    continue
+                seen_candidate_ids.add(cand_id)
+                if not candidate.get("series_continuation"):
+                    continue
+                cand_key = canonical_series_key(
+                    candidate.get("series_name"),
+                    series_label=candidate.get("series_label"),
+                )
+                if not cand_key or cand_key not in started_series.entries:
+                    continue
+                if is_shortlist:
+                    shortlist_counts[cand_key] = shortlist_counts.get(cand_key, 0) + 1
+                else:
+                    discover_counts[cand_key] = discover_counts.get(cand_key, 0) + 1
+                release_status = _classify_release_status(
+                    candidate.get("release_date"),
+                    candidate.get("date_kind"),
+                    first_publication_year=candidate.get("first_publication_year"),
+                )
+                if release_status == "upcoming":
+                    upcoming_counts[cand_key] = upcoming_counts.get(cand_key, 0) + 1
+                series_candidates.setdefault(cand_key, []).append(
+                    (bucket_rank, candidate)
+                )
+
+        results: list[dict[str, Any]] = []
+        for series_key, entry in started_series.entries.items():
+            counts_for_series = author_counts.get(series_key, {})
+            primary_author = (
+                max(counts_for_series.items(), key=lambda pair: pair[1])[0]
+                if counts_for_series
+                else ""
+            )
+            sorted_volumes = sorted(entry.volumes, key=_series_volume_sort_key)
+            latest_volume = entry.latest_volume
+            latest_key = (
+                _series_volume_sort_key(latest_volume)
+                if latest_volume is not None
+                else None
+            )
+
+            next_title: str | None = None
+            next_volume: str | None = None
+            candidates_for_series = series_candidates.get(series_key, [])
+            if candidates_for_series:
+                higher_volume_candidates: list[
+                    tuple[tuple[int, float, str], int, dict[str, Any]]
+                ] = []
+                any_volume_candidates: list[
+                    tuple[tuple[int, float, str], int, dict[str, Any]]
+                ] = []
+                for bucket_rank, cand in candidates_for_series:
+                    cand_vol = cand.get("series_volume")
+                    if isinstance(cand_vol, str) and cand_vol.strip():
+                        vol_key = _series_volume_sort_key(cand_vol.strip())
+                        any_volume_candidates.append((vol_key, bucket_rank, cand))
+                        if latest_key is None or vol_key > latest_key:
+                            higher_volume_candidates.append(
+                                (vol_key, bucket_rank, cand)
+                            )
+                if higher_volume_candidates:
+                    higher_volume_candidates.sort(key=lambda item: (item[0], item[1]))
+                    chosen = higher_volume_candidates[0][2]
+                elif any_volume_candidates:
+                    any_volume_candidates.sort(key=lambda item: (item[0], item[1]))
+                    chosen = any_volume_candidates[0][2]
+                else:
+                    chosen = min(
+                        candidates_for_series, key=lambda item: item[0]
+                    )[1]
+                next_title = str(chosen.get("title") or "").strip() or None
+                raw_next_vol = chosen.get("series_volume")
+                next_volume = (
+                    str(raw_next_vol).strip() or None
+                    if raw_next_vol is not None
+                    else None
+                )
+
+            results.append(
+                {
+                    "series_key": series_key,
+                    "display_name": entry.display_name,
+                    "author": primary_author,
+                    "read_volumes": sorted_volumes,
+                    "latest_volume": latest_volume,
+                    "read_count": read_counts.get(series_key, 0),
+                    "discover_count": discover_counts.get(series_key, 0),
+                    "shortlist_count": shortlist_counts.get(series_key, 0),
+                    "upcoming_count": upcoming_counts.get(series_key, 0),
+                    "next_candidate_title": next_title,
+                    "next_candidate_volume": next_volume,
+                }
+            )
+    return results
 
 
 @app.put("/api/reading-history/{read_id}")
@@ -11944,7 +12135,7 @@ def recommendations(
     exclude_genre: Annotated[list[str] | None, Query()] = None,
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,
-    series_mode: Annotated[Literal["all", "standalone", "started_series"] | None, Query()] = None,
+    series_mode: Annotated[Literal["all", "standalone", "started_series", "series_starter"] | None, Query()] = None,
     author_familiarity: Annotated[Literal["all", "read_authors", "new_authors"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
@@ -17962,7 +18153,7 @@ def api_recommendations(
     exclude_genre: Annotated[list[str] | None, Query()] = None,
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,
-    series_mode: Annotated[Literal["all", "standalone", "started_series"] | None, Query()] = None,
+    series_mode: Annotated[Literal["all", "standalone", "started_series", "series_starter"] | None, Query()] = None,
     author_familiarity: Annotated[Literal["all", "read_authors", "new_authors"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,

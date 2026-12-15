@@ -14,7 +14,7 @@ import { MAX_PERSONAL_TAG_LENGTH } from "./personal-tags.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "dnf" | "read";
-export type SeriesMode = "all" | "standalone" | "started_series";
+export type SeriesMode = "all" | "standalone" | "started_series" | "series_starter";
 export type AuthorFamiliarity = "all" | "read_authors" | "new_authors";
 export type ReleaseStatus = "all" | "published" | "upcoming";
 export type HydratedOverviewSlices = {
@@ -332,6 +332,7 @@ const VALID_SERIES_MODES = new Set<SeriesMode>([
   "all",
   "standalone",
   "started_series",
+  "series_starter",
 ]);
 const VALID_AUTHOR_FAMILIARITIES = new Set<AuthorFamiliarity>([
   "all",
@@ -346,6 +347,26 @@ const VALID_RELEASE_STATUSES = new Set<ReleaseStatus>([
 const RELEASE_DATE_DAY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/;
 const RELEASE_DATE_MONTH_PATTERN = /^(\d{4})-(\d{2})$/;
 const RELEASE_DATE_YEAR_PATTERN = /^(\d{4})$/;
+
+const SERIES_STARTER_NUMERIC_PATTERN = /^\d+(?:\.\d+)?$/;
+
+export function isSeriesStarter(book: {
+  is_standalone?: boolean | null;
+  series_label?: string | null;
+  series_name?: string | null;
+  series_volume?: string | null;
+}): boolean {
+  const isStandalone =
+    typeof book.is_standalone === "boolean"
+      ? book.is_standalone
+      : !book.series_label && !book.series_name && !book.series_volume;
+  if (isStandalone) return false;
+  const raw =
+    typeof book.series_volume === "string" ? book.series_volume.trim() : "";
+  if (!raw || !SERIES_STARTER_NUMERIC_PATTERN.test(raw)) return false;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed === 1;
+}
 
 export function readSeriesMode(value: string | null | undefined): SeriesMode {
   const cleaned = value?.trim().toLowerCase() ?? "";
