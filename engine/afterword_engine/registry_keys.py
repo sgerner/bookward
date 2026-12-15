@@ -21,6 +21,7 @@ import threading
 from cryptography.fernet import Fernet
 
 from .config import configured_secret_key, settings
+from .file_permissions import chmod_private_file, fchmod_private_fd
 
 LOGGER = logging.getLogger(__name__)
 AUTH_REGISTRY_KEY_FILENAME = "auth_registry.secret.key"
@@ -294,6 +295,7 @@ def write_private_key_atomic(
     *,
     replace_existing: bool,
     restrict_parent_mode: bool = False,
+    logger: logging.Logger = LOGGER,
 ) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if restrict_parent_mode:
@@ -305,15 +307,29 @@ def write_private_key_atomic(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
     )
     tmp_path = Path(tmp_name)
+    descriptor_open = True
     try:
-        os.fchmod(descriptor, 0o600)
+        fchmod_private_fd(
+            descriptor,
+            label=f"key temporary file {path.name}",
+            logger=logger,
+            require_private_mode=True,
+        )
         with os.fdopen(descriptor, "wb") as handle:
+            descriptor_open = False
             handle.write(key_bytes)
             handle.flush()
             os.fsync(handle.fileno())
         if replace_existing:
             os.replace(tmp_path, path)
-            os.chmod(path, 0o600)
+            chmod_private_file(
+                path,
+                label=f"key file {path.name}",
+                logger=logger,
+                access_flags=os.R_OK,
+                symlink_error_message="Secret key file cannot be a symlink",
+                require_private_mode=True,
+            )
         else:
             try:
                 os.link(tmp_path, path)
@@ -321,16 +337,34 @@ def write_private_key_atomic(
                 pass
             except OSError:
                 try:
-                    excl_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    os.fchmod(excl_fd, 0o600)
-                    with os.fdopen(excl_fd, "wb") as excl_handle:
-                        excl_handle.write(key_bytes)
-                        excl_handle.flush()
-                        os.fsync(excl_handle.fileno())
+                    excl_fd: int | None = os.open(
+                        path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                    )
                 except FileExistsError:
-                    pass
+                    excl_fd = None
+                if excl_fd is not None:
+                    excl_fd_open = True
+                    try:
+                        fchmod_private_fd(
+                            excl_fd,
+                            label=f"key file {path.name}",
+                            logger=logger,
+                            require_private_mode=True,
+                        )
+                        with os.fdopen(excl_fd, "wb") as excl_handle:
+                            excl_fd_open = False
+                            excl_handle.write(key_bytes)
+                            excl_handle.flush()
+                            os.fsync(excl_handle.fileno())
+                    except BaseException:
+                        if excl_fd_open:
+                            os.close(excl_fd)
+                        path.unlink(missing_ok=True)
+                        raise
         _fsync_parent_directory(path.parent)
     finally:
+        if descriptor_open:
+            os.close(descriptor)
         tmp_path.unlink(missing_ok=True)
 
 
@@ -351,6 +385,7 @@ def read_or_create_private_key_file(
                 Fernet.generate_key(),
                 replace_existing=False,
                 restrict_parent_mode=restrict_parent_mode,
+                logger=logger,
             )
         else:
             _restrict_existing_key_permissions(path, logger=logger)
