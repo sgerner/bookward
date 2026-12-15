@@ -42,6 +42,7 @@ from .catalog_guards import (
     catalog_title_allowed,
 )
 from .config import settings
+from .personal_tags import normalize_personal_tags, parse_stored_personal_tags
 from . import covers as covers_module
 from .covers import (
     METADATA_GENRE_LIMIT,
@@ -2157,6 +2158,12 @@ CUSTOM_CSV_ISBN_HEADERS: tuple[str, ...] = (
     "isbn",
     "isbn10",
 )
+CUSTOM_CSV_TAG_HEADERS: tuple[str, ...] = (
+    "tags",
+    "tag",
+    "shelves",
+    "bookshelves",
+)
 SHELF_CAPABLE_HEADERS_BY_SOURCE: dict[str, frozenset[str]] = {
     "goodreads_csv": frozenset({"exclusive shelf", "shelf"}),
     "storygraph_csv": frozenset({"read status"}),
@@ -2260,6 +2267,13 @@ _UNREAD_STATUS_VALUES = frozenset(
         "not_read",
         "paused",
     }
+)
+_BUILTIN_STATUS_TAG_VALUES = (
+    _COMPLETED_STATUS_VALUES
+    | _TO_READ_STATUS_VALUES
+    | _CURRENTLY_READING_STATUS_VALUES
+    | _ABANDONED_STATUS_VALUES
+    | _UNREAD_STATUS_VALUES
 )
 _CALIBRE_GENRE_TAGS = frozenset(
     {
@@ -2903,6 +2917,9 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
         existing["openlibrary_work_id"] = incoming_work_id
     elif existing_work_id:
         existing["openlibrary_work_id"] = existing_work_id
+    existing["tags"] = normalize_personal_tags(
+        [*(existing.get("tags") or ()), *(incoming.get("tags") or ())]
+    )
 
     existing_completions = list(existing.get("completions") or ())
     incoming_completions = list(incoming.get("completions") or ())
@@ -3172,6 +3189,27 @@ def _split_tokens(raw: str) -> list[str]:
     return [re.sub(r"\s+", " ", token).strip().casefold() for token in tokens if token.strip()]
 
 
+def _extract_csv_tags(*raw_values: str | None) -> list[str]:
+    candidates: list[str] = []
+    for raw in raw_values:
+        if not raw:
+            continue
+        raw_tokens = (
+            raw.split("|||||")
+            if "|||||" in raw
+            else re.split(r"[,;|]", raw)
+        )
+        for token in raw_tokens:
+            cleaned = re.sub(r"\s+", " ", token).strip()
+            if not cleaned:
+                continue
+            lowered = cleaned.casefold()
+            if lowered in _BUILTIN_STATUS_TAG_VALUES or _is_abandoned_goodreads_shelf(lowered):
+                continue
+            candidates.append(cleaned)
+    return normalize_personal_tags(candidates)
+
+
 def _classify_exclusive_shelf(raw: str) -> str:
     if not raw:
         return "neutral"
@@ -3398,6 +3436,7 @@ def _parse_csv_import(
             review_raw = ""
             private_notes_raw = ""
             row_read_dates: list[str] = []
+            raw_tag_values: tuple[str | None, ...] = ()
             if source == "storygraph_csv":
                 author, additional_authors = _storygraph_authors(
                     row_map.get("authors"), row_map.get("contributors")
@@ -3419,6 +3458,7 @@ def _parse_csv_import(
                 private_notes_raw = _first_present(
                     row_map, "private notes", "private_notes", "notes"
                 )
+                raw_tag_values = (row_map.get("tags"),)
             elif source == "bookwyrm_csv":
                 author, additional_authors = _split_author_contributors(
                     _first_present(row_map, "author_text", "author text", "authors", "author")
@@ -3479,6 +3519,7 @@ def _parse_csv_import(
                     )
                 else:
                     shelf = _classify_exclusive_shelf(shelf_raw)
+                raw_tag_values = (row_map.get("shelves"), row_map.get("shelf_name"))
             elif source == "calibre_csv":
                 author, additional_authors = _calibre_authors(
                     row_map.get("authors", ""),
@@ -3575,6 +3616,7 @@ def _parse_csv_import(
                         shelf = "skip"
                     else:
                         shelf = tag_shelf
+                raw_tag_values = (tags_raw,)
             elif source == "openlibrary_csv":
                 author, additional_authors = _split_author_contributors(
                     _first_present(row_map, "authors", "author")
@@ -3620,6 +3662,7 @@ def _parse_csv_import(
                 private_notes_raw = _first_present(
                     row_map, "private notes", "private_notes", "notes"
                 )
+                raw_tag_values = (row_map.get("bookshelf"), row_map.get("tags"))
             elif source == "openreads_csv":
                 author, additional_authors = _split_author_contributors(
                     _first_present(row_map, "author", "authors")
@@ -3669,6 +3712,7 @@ def _parse_csv_import(
                     shelf = _classify_exclusive_shelf(status_raw)
                 else:
                     shelf = _classify_tags_only(row_map.get("tags", ""))
+                raw_tag_values = (row_map.get("tags"),)
             elif source == "librarything_tsv":
                 author, additional_authors = _librarything_authors(row_map)
                 isbn = _extract_canonical_isbn(
@@ -3767,6 +3811,7 @@ def _parse_csv_import(
                     )
                 else:
                     shelf = "skip"
+                raw_tag_values = (raw_collections, raw_tags)
             elif source == "hardcover_csv":
                 author, additional_authors = _split_author_contributors(
                     _first_present(row_map, "authors", "author")
@@ -3801,6 +3846,7 @@ def _parse_csv_import(
                 private_notes_raw = _first_present(
                     row_map, "private notes", "private_notes", "notes"
                 )
+                raw_tag_values = (row_map.get("tags"),)
             elif source == "fable_csv":
                 author, additional_authors = _split_author_contributors(
                     _first_present(row_map, "author", "authors")
@@ -3829,6 +3875,7 @@ def _parse_csv_import(
                 private_notes_raw = _first_present(
                     row_map, "private_notes", "private notes", "notes"
                 )
+                raw_tag_values = (row_map.get("bookshelves"),)
             elif source == "custom_csv":
                 title = _first_present(row_map, *CUSTOM_CSV_TITLE_HEADERS)[:500]
                 author, additional_authors = _split_author_contributors(
@@ -3855,6 +3902,9 @@ def _parse_csv_import(
                 review_raw = _first_present(row_map, "review", "my review", "my_review")
                 private_notes_raw = _first_present(
                     row_map, "private notes", "private_notes", "notes"
+                )
+                raw_tag_values = tuple(
+                    row_map.get(header) for header in CUSTOM_CSV_TAG_HEADERS
                 )
             else:
                 author = row_map.get("author", "")[:300]
@@ -3887,6 +3937,7 @@ def _parse_csv_import(
                 private_notes_raw = _first_present(
                     row_map, "private notes", "private_notes", "notes"
                 )
+                raw_tag_values = (row_map.get("bookshelves"),)
             if not title or not author:
                 skipped += 1
                 missing_reason = (
@@ -4000,6 +4051,7 @@ def _parse_csv_import(
                     "page_count",
                 )
             )
+            tags = _extract_csv_tags(*raw_tag_values)
             entry = {
                 "title": title,
                 "author": author,
@@ -4011,6 +4063,7 @@ def _parse_csv_import(
                 "source": source,
                 "review": review,
                 "page_count": page_count,
+                "tags": tags,
                 "completions": _build_row_completions(
                     row_read_dates,
                     read_at=read_at,
@@ -4052,6 +4105,14 @@ def _parse_csv_import(
     importable_invalid_ratings = sum(
         1 for key in importable_invalid_work_keys if key not in parsed_reads
     )
+    tagged_books = sum(1 for entry in parsed_reads.values() if entry.get("tags"))
+    unique_tags = len(
+        {
+            tag.casefold()
+            for entry in parsed_reads.values()
+            for tag in (entry.get("tags") or ())
+        }
+    )
     return {
         "source": source,
         "has_shelf_column": has_shelf_column,
@@ -4065,6 +4126,8 @@ def _parse_csv_import(
         "skipped": skipped,
         "invalid_ratings": invalid_ratings,
         "importable_invalid_ratings": importable_invalid_ratings,
+        "unique_tags": unique_tags,
+        "tagged_books": tagged_books,
         "skip_reasons": skip_reasons,
         "truncated_skips": skipped > len(skip_reasons),
         "invalid_rating_rows": invalid_rating_rows,
@@ -4084,6 +4147,7 @@ def preview_csv(content: bytes) -> dict[str, Any]:
             "rating": entry["rating"],
             "read_at": entry["read_at"],
             **({"isbn": entry["isbn"]} if entry.get("isbn") else {}),
+            **({"tags": list(entry["tags"])} if entry.get("tags") else {}),
         }
         for entry in list(parsed_reads.values())[:MAX_CSV_PREVIEW_ITEMS]
     ]
@@ -4098,6 +4162,8 @@ def preview_csv(content: bytes) -> dict[str, Any]:
         "skipped": parsed["skipped"],
         "invalid_ratings": parsed["invalid_ratings"],
         "importable_invalid_ratings": parsed["importable_invalid_ratings"],
+        "unique_tags": parsed["unique_tags"],
+        "tagged_books": parsed["tagged_books"],
         "items": items,
         "truncated_items": parsed["ready_to_import"] > len(items),
         "skip_reasons": parsed["skip_reasons"],
@@ -4148,6 +4214,8 @@ def import_csv(
                 "duplicates_merged": parsed["duplicates_merged"],
                 "skipped": parsed["skipped"],
                 "invalid_ratings": parsed["invalid_ratings"],
+                "unique_tags": parsed["unique_tags"],
+                "tagged_books": parsed["tagged_books"],
                 "skip_reasons": parsed["skip_reasons"],
                 "truncated_skips": parsed["truncated_skips"],
                 "invalid_rating_rows": parsed["invalid_rating_rows"],
@@ -4939,8 +5007,9 @@ class ExistingReadReconciler:
             raw_openlibrary_work_id: object = ""
             raw_review: object = ""
             raw_page_count: object = None
+            raw_tags: object = None
             raw_completions: Sequence[Mapping[str, Any]] | None = None
-            if len(raw_row) == 12:
+            if len(raw_row) == 13:
                 (
                     title,
                     author,
@@ -4953,9 +5022,26 @@ class ExistingReadReconciler:
                     raw_openlibrary_work_id,
                     raw_review,
                     raw_page_count,
+                    raw_tags,
                     raw_completions,
                 ) = raw_row
                 allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
+            elif len(raw_row) == 12:
+                (
+                    title,
+                    author,
+                    additional_authors,
+                    raw_rating,
+                    raw_read_at,
+                    raw_isbn,
+                    source,
+                    raw_allow_isbn_update,
+                    raw_openlibrary_work_id,
+                    raw_review,
+                    raw_page_count,
+                    raw_tags,
+                ) = raw_row
+                allow_isbn_update = bool(raw_allow_isbn_update)
             elif len(raw_row) == 11:
                 (
                     title,
@@ -5048,6 +5134,8 @@ class ExistingReadReconciler:
             )
             review = normalize_read_review(raw_review, truncate=True)
             page_count = parse_page_count(raw_page_count)
+            incoming_tags = parse_stored_personal_tags(raw_tags)
+            incoming_tags_json = json.dumps(incoming_tags, ensure_ascii=False)
             incoming = {
                 "title": title,
                 "author": author,
@@ -5059,6 +5147,7 @@ class ExistingReadReconciler:
                 "source": source,
                 "review": review,
                 "page_count": page_count,
+                "tags": incoming_tags_json,
             }
             shelf_delete_keys.append((str(title), str(author)))
             self._touched_items.append(incoming)
@@ -5070,9 +5159,9 @@ class ExistingReadReconciler:
                 cursor = self.con.execute(
                     "INSERT INTO reads("
                     "title,author,additional_authors,rating,read_at,isbn,source,"
-                    "openlibrary_work_id,openlibrary_lookup_attempted_at,review,page_count"
+                    "openlibrary_work_id,openlibrary_lookup_attempted_at,review,page_count,tags"
                     ") VALUES(?,?,?,?,?,?,?,?,"
-                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?)",
+                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?)",
                     (
                         title,
                         author,
@@ -5085,6 +5174,7 @@ class ExistingReadReconciler:
                         openlibrary_work_id,
                         review,
                         page_count,
+                        incoming_tags_json,
                     ),
                 )
                 inserted_read_id = int(cursor.lastrowid)
@@ -5131,6 +5221,7 @@ class ExistingReadReconciler:
                     ),
                     "review": review,
                     "page_count": page_count,
+                    "tags": incoming_tags_json,
                 }
                 projected = self._project_row(inserted)
                 idx = self._matcher.add(projected)
@@ -5250,9 +5341,13 @@ class ExistingReadReconciler:
             else:
                 target_page_count = page_count
 
+            existing_tags = parse_stored_personal_tags(matched.get("tags"))
+            target_tags = normalize_personal_tags([*existing_tags, *incoming_tags])
+            target_tags_json = json.dumps(target_tags, ensure_ascii=False)
+
             self.con.execute(
                 "UPDATE reads SET additional_authors=?,rating=?,read_at=?,"
-                "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=?,review=?,page_count=? "
+                "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=?,review=?,page_count=?,tags=? "
                 "WHERE id=?",
                 (
                     target_additional,
@@ -5263,6 +5358,7 @@ class ExistingReadReconciler:
                     target_isbn,
                     target_review,
                     target_page_count,
+                    target_tags_json,
                     read_id,
                 ),
             )
@@ -5318,6 +5414,7 @@ class ExistingReadReconciler:
                 isbn=target_isbn,
                 review=target_review,
                 page_count=target_page_count,
+                tags=target_tags_json,
             )
             projected = self._project_row(updated)
             self.items[match_idx] = projected
@@ -7264,7 +7361,7 @@ def _upsert_imported_reads(
 
     normalized_rows: list[tuple] = []
     for raw_item in read_rows:
-        if len(raw_item) == 12:
+        if len(raw_item) == 13:
             (
                 title,
                 author,
@@ -7277,6 +7374,7 @@ def _upsert_imported_reads(
                 openlibrary_work_id,
                 review,
                 page_count,
+                tags,
                 completions,
             ) = raw_item
             normalized_rows.append(
@@ -7292,7 +7390,39 @@ def _upsert_imported_reads(
                     book_openlibrary_work_id({"openlibrary_work_id": openlibrary_work_id}),
                     normalize_read_review(review, truncate=True),
                     parse_page_count(page_count),
+                    parse_stored_personal_tags(tags),
                     tuple(completions or ()),
+                )
+            )
+        elif len(raw_item) == 12:
+            (
+                title,
+                author,
+                additional_authors,
+                rating,
+                read_at,
+                isbn,
+                source,
+                allow_isbn_update,
+                openlibrary_work_id,
+                review,
+                page_count,
+                tags,
+            ) = raw_item
+            normalized_rows.append(
+                (
+                    title,
+                    author,
+                    additional_authors or "",
+                    rating,
+                    read_at or None,
+                    isbn or None,
+                    source,
+                    bool(allow_isbn_update),
+                    book_openlibrary_work_id({"openlibrary_work_id": openlibrary_work_id}),
+                    normalize_read_review(review, truncate=True),
+                    parse_page_count(page_count),
+                    parse_stored_personal_tags(tags),
                 )
             )
         elif len(raw_item) == 11:
@@ -7675,6 +7805,7 @@ def _persist_imported_history(
                         entry.get("openlibrary_work_id") or "",
                         entry.get("review") or "",
                         entry.get("page_count"),
+                        entry.get("tags") or [],
                         tuple(entry.get("completions") or ()),
                     )
                     for entry in parsed_read_entries
