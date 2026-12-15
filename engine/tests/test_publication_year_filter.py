@@ -287,3 +287,152 @@ def test_api_direct_listing_attaches_and_forwards_first_publication_year():
         assert [item["title"] for item in older.json()] == ["Dune"]
         assert older.json()[0]["first_publication_year"] == 1965
 
+
+def test_personalized_path_reuses_recommendation_rows_years_and_keeps_event_lookup(monkeypatch):
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        initialize(seed_demo=False)
+        with connect() as con:
+            con.execute("DELETE FROM candidates")
+            con.execute("DELETE FROM feedback")
+            con.execute("DELETE FROM recommendation_events")
+            con.execute(
+                "INSERT INTO sources(name, url, enabled, kind, is_default) VALUES(?, ?, 1, 'rss', 0)",
+                ("Personalized Provenance Feed", "https://example.test/personalized.xml"),
+            )
+            source_id = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+            ranked_id = int(
+                con.execute(
+                    """
+                    INSERT INTO candidates(
+                        source_id, normalized_key, title, author, description, cover_url, source_url,
+                        release_date, date_kind, genres, score, explanation, status
+                    ) VALUES (?, 'dune::frank herbert', 'Dune', 'Frank Herbert', '', '', '', '2024-10-01', 'day', '["Science Fiction"]', 95.0, '["Match"]', 'recommended')
+                    """,
+                    (source_id,),
+                ).lastrowid
+            )
+            ranked_work = "/works/OL893415W"
+            con.execute(
+                """
+                INSERT OR REPLACE INTO candidate_quality(
+                    candidate_id, quality_status, metadata_confidence, provider, provider_id, work_id
+                ) VALUES (?, 'accepted', 0.95, 'openlibrary', ?, ?)
+                """,
+                (ranked_id, ranked_work, ranked_work),
+            )
+            con.execute(
+                """
+                INSERT INTO metadata_field_provenance(
+                    entity_type, entity_id, field, provider, provider_id, source_payload
+                ) VALUES ('candidate', ?, 'release_date', 'openlibrary', ?, ?)
+                """,
+                (
+                    ranked_id,
+                    ranked_work,
+                    json.dumps(
+                        {
+                            "field": "release_date",
+                            "field_provenance": {
+                                "provider": "openlibrary",
+                                "provider_id": ranked_work,
+                                "source_field": "release_date",
+                            },
+                            "payload": {
+                                "key": ranked_work,
+                                "publication_date": "1965",
+                                "publication_date_source_field": "first_publish_date",
+                            },
+                        },
+                        sort_keys=True,
+                    ),
+                ),
+            )
+
+            event_id = int(
+                con.execute(
+                    """
+                    INSERT INTO candidates(
+                        source_id, normalized_key, title, author, description, cover_url, source_url,
+                        release_date, date_kind, genres, score, explanation, status
+                    ) VALUES (?, 'kindred::octavia e butler', 'Kindred', 'Octavia E. Butler', '', '', '', '2025-02-01', 'day', '["Science Fiction"]', 90.0, '["Match"]', 'saved')
+                    """,
+                    (source_id,),
+                ).lastrowid
+            )
+            event_work = "/works/OL1532005W"
+            con.execute(
+                """
+                INSERT OR REPLACE INTO candidate_quality(
+                    candidate_id, quality_status, metadata_confidence, provider, provider_id, work_id
+                ) VALUES (?, 'accepted', 0.95, 'openlibrary', ?, ?)
+                """,
+                (event_id, event_work, event_work),
+            )
+            con.execute(
+                """
+                INSERT INTO metadata_field_provenance(
+                    entity_type, entity_id, field, provider, provider_id, source_payload
+                ) VALUES ('candidate', ?, 'release_date', 'openlibrary', ?, ?)
+                """,
+                (
+                    event_id,
+                    event_work,
+                    json.dumps(
+                        {
+                            "field": "release_date",
+                            "field_provenance": {
+                                "provider": "openlibrary",
+                                "provider_id": event_work,
+                                "source_field": "release_date",
+                            },
+                            "payload": {
+                                "key": event_work,
+                                "publication_date": "1979",
+                                "publication_date_source_field": "first_publish_date",
+                            },
+                        },
+                        sort_keys=True,
+                    ),
+                ),
+            )
+            con.execute(
+                "INSERT INTO feedback(candidate_id, action, created_at) VALUES (?, 'save', '2026-06-01T00:00:00Z')",
+                (event_id,),
+            )
+
+        calls: list[list[int]] = []
+        observed_events: list[dict[str, object]] = []
+        real_attach = main.attach_publication_years
+        real_personalize = main.personalize_recommendations
+
+        def spy_attach(db, reads, candidates):
+            calls.append([int(item["id"]) for item in candidates if item.get("id") is not None])
+            return real_attach(db, reads, candidates)
+
+        def spy_personalize(candidates, interaction_events, *args, **kwargs):
+            observed_events.extend(dict(event) for event in interaction_events)
+            return real_personalize(candidates, interaction_events, *args, **kwargs)
+
+        monkeypatch.setattr(main, "attach_publication_years", spy_attach)
+        monkeypatch.setattr(main, "personalize_recommendations", spy_personalize)
+
+        resp = client.get("/api/recommendations?status=recommended", headers=headers)
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert [item["title"] for item in payload] == ["Dune"]
+        assert payload[0]["first_publication_year"] == 1965
+
+        # Ranked candidate provenance is loaded once in _recommendation_rows,
+        # while the personalized path still looks up interaction-event candidates.
+        assert [batch for batch in calls if ranked_id in batch] == [[ranked_id]]
+        assert [batch for batch in calls if event_id in batch] == [[event_id]]
+        assert any(
+            event.get("candidate_id") == event_id
+            and event.get("first_publication_year") == 1979
+            and event.get("publication_work_id") == event_work
+            for event in observed_events
+        )
+
+

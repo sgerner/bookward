@@ -313,4 +313,47 @@ describe("recommendation card presentation", () => {
     expect(body).toContain("Dark academia");
     expect(body).not.toContain("series:alex_stern");
   });
+
+  it("suppresses the Upcoming badge on decision archive cards for reissued classics with verified first_publication_year", () => {
+    mockedView = "decisions";
+    const futureDate = `${new Date().getFullYear() + 1}-03-15`;
+    const { body } = render(Page, {
+      props: {
+        data: basePageData({
+          decisions: [
+            sampleBook({
+              id: 401,
+              title: "The Hobbit",
+              author: "J.R.R. Tolkien",
+              status: "maybe_later",
+              published_on: futureDate,
+              published_kind: "day",
+              first_publication_year: 1937,
+            }),
+            sampleBook({
+              id: 402,
+              title: "Forthcoming Novel",
+              author: "New Author",
+              status: "rejected",
+              published_on: futureDate,
+              published_kind: "day",
+              first_publication_year: null,
+            }),
+          ],
+        }) as never,
+        form: null,
+      },
+    });
+
+    expect(body).toContain("The Hobbit");
+    expect(body).toContain("Forthcoming Novel");
+    const upcomingBadges = body.match(/data-upcoming-badge/g) ?? [];
+    expect(upcomingBadges).toHaveLength(1);
+    const hobbitIndex = body.indexOf("The Hobbit");
+    const forthcomingIndex = body.indexOf("Forthcoming Novel");
+    const badgeIndex = body.indexOf("data-upcoming-badge");
+    expect(hobbitIndex).toBeGreaterThan(-1);
+    expect(forthcomingIndex).toBeGreaterThan(hobbitIndex);
+    expect(badgeIndex).toBeGreaterThan(forthcomingIndex);
+  });
 });

@@ -6322,14 +6322,20 @@ def _prepare_tracked_recommendations(
                 {**event, "id": event["candidate_id"]}
                 for event in interaction_events
             ]
-            if ranked or cache_events:
+            unattached_ranked = [
+                item
+                for item in ranked
+                if "first_publication_year" not in item
+                or "publication_work_id" not in item
+            ]
+            attach_targets = [*unattached_ranked, *cache_events]
+            if attach_targets:
                 if connection is not None:
-                    attach_publication_years(connection, [], [*ranked, *cache_events])
+                    attach_publication_years(connection, [], attach_targets)
                 else:
                     with connect() as pub_con:
-                        attach_publication_years(
-                            pub_con, [], [*ranked, *cache_events]
-                        )
+                        attach_publication_years(pub_con, [], attach_targets)
+            if cache_events:
                 for event, cache_event in zip(interaction_events, cache_events):
                     event["first_publication_year"] = cache_event.get(
                         "first_publication_year"
@@ -7952,6 +7958,8 @@ def _overview_decision_archive_in_snapshot(
             item.pop("active_decision_at", None)
             item.pop("active_decision_id", None)
             page_rows.append(item)
+        if page_rows:
+            attach_publication_years(connection, [], page_rows)
         for item in _attach_enabled_candidate_cover_urls(
             _enrich_decision_archive_rows(page_rows, connection=connection),
             connection=connection,

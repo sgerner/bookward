@@ -507,3 +507,109 @@ def test_api_release_status_uses_attached_first_publication_year_and_ignores_sou
         assert [item["title"] for item in published_resp.json()] == ["The Hobbit"]
         assert published_resp.json()[0]["first_publication_year"] == 1937
 
+
+def test_api_overview_decision_archive_attaches_first_publication_year_for_reissued_title():
+    future_date = f"{date.today().year + 1}-03-15"
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        initialize(seed_demo=False)
+        with connect() as con:
+            con.execute("DELETE FROM candidates")
+            con.execute("DELETE FROM feedback")
+            con.execute(
+                "INSERT INTO sources(name, url, enabled, kind, is_default) VALUES(?, ?, 1, 'rss', 0)",
+                ("Archive Reissue Feed", "https://example.test/archive-reissues.xml"),
+            )
+            source_id = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+            classic_id = int(
+                con.execute(
+                    """
+                    INSERT INTO candidates(
+                        source_id, normalized_key, title, author, description, cover_url, source_url,
+                        release_date, date_kind, genres, score, explanation, status
+                    ) VALUES (?, 'the hobbit::j.r.r. tolkien', 'The Hobbit', 'J.R.R. Tolkien', '', '', '', ?, 'day', '["Fantasy"]', 95.0, '["Match"]', 'maybe_later')
+                    """,
+                    (source_id, future_date),
+                ).lastrowid
+            )
+            work_id = "/works/OL262758W"
+            con.execute(
+                """
+                INSERT OR REPLACE INTO candidate_quality(
+                    candidate_id, quality_status, metadata_confidence, provider, provider_id, work_id
+                ) VALUES (?, 'accepted', 0.95, 'openlibrary', ?, ?)
+                """,
+                (classic_id, work_id, work_id),
+            )
+            con.execute(
+                """
+                INSERT INTO metadata_field_provenance(
+                    entity_type, entity_id, field, provider, provider_id, source_payload
+                ) VALUES ('candidate', ?, 'release_date', 'openlibrary', ?, ?)
+                """,
+                (
+                    classic_id,
+                    work_id,
+                    json.dumps(
+                        {
+                            "field": "release_date",
+                            "field_provenance": {
+                                "provider": "openlibrary",
+                                "provider_id": work_id,
+                                "source_field": "release_date",
+                            },
+                            "payload": {
+                                "key": work_id,
+                                "publication_date": "1937",
+                                "publication_date_source_field": "first_publish_date",
+                            },
+                        },
+                        sort_keys=True,
+                    ),
+                ),
+            )
+
+            forthcoming_id = int(
+                con.execute(
+                    """
+                    INSERT INTO candidates(
+                        source_id, normalized_key, title, author, description, cover_url, source_url,
+                        release_date, date_kind, genres, score, explanation, status
+                    ) VALUES (?, 'forthcoming-novel::new author', 'Forthcoming Novel', 'New Author', '', '', '', ?, 'day', '["Fiction"]', 90.0, '["Match"]', 'maybe_later')
+                    """,
+                    (source_id, future_date),
+                ).lastrowid
+            )
+            con.execute(
+                """
+                INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status, metadata_confidence)
+                VALUES (?, 'accepted', 0.9)
+                """,
+                (forthcoming_id,),
+            )
+
+        overview_resp = client.get("/api/overview", headers=headers)
+        assert overview_resp.status_code == 200
+        decisions = {item["title"]: item for item in overview_resp.json()["decisions"]}
+        assert set(decisions) == {"The Hobbit", "Forthcoming Novel"}
+        assert decisions["The Hobbit"]["first_publication_year"] == 1937
+        assert (
+            main._classify_release_status(
+                decisions["The Hobbit"]["release_date"],
+                decisions["The Hobbit"]["date_kind"],
+                first_publication_year=decisions["The Hobbit"]["first_publication_year"],
+            )
+            == "published"
+        )
+        assert decisions["Forthcoming Novel"]["first_publication_year"] is None
+        assert (
+            main._classify_release_status(
+                decisions["Forthcoming Novel"]["release_date"],
+                decisions["Forthcoming Novel"]["date_kind"],
+                first_publication_year=decisions["Forthcoming Novel"]["first_publication_year"],
+            )
+            == "upcoming"
+        )
+
+
