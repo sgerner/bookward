@@ -13,6 +13,12 @@ type ReadingHistoryItem = {
   created_at: string;
   review?: string;
   tags?: string[];
+  page_count: number | null;
+  genres: string[];
+  series_label?: string | null;
+  series_name?: string | null;
+  series_volume?: string | null;
+  series_key?: string | null;
   rank_score: number | null;
   algorithm_score: number | null;
   algorithm_explanation: string[];

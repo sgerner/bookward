@@ -775,6 +775,24 @@ def canonical_series_key(series_name: object = None, *, series_label: object = N
     return canonical_part(stripped)
 
 
+_SERIES_STARTER_NUMERIC_RE = re.compile(r"^\d+(?:\.\d+)?$")
+
+
+def is_series_starter_volume(series_volume: object) -> bool:
+    """Return True when `series_volume` parses as numeric 1 (e.g. '1', '1.0'), excluding novellas like '0.5' or '1.5'."""
+
+    if series_volume is None:
+        return False
+    raw = str(series_volume).strip()
+    if not raw or not _SERIES_STARTER_NUMERIC_RE.fullmatch(raw):
+        return False
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return False
+    return value == 1.0
+
+
 def _series_volume_sort_key(volume: str) -> tuple[int, float, str]:
     try:
         return (1, float(volume), volume)

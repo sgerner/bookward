@@ -21,6 +21,7 @@ import {
   isOneTimeSourceCompleted,
   isSameNavigationUrl,
   isScoreReadingHistorySort,
+  isSeriesStarter,
   matchesBookReleaseStatus,
   normalizeHydratedSlices,
   parseBookPublicationYear,
@@ -4608,6 +4609,14 @@ describe("genre exclusion URL state and query serialization", () => {
     });
     expect(startedParams.get("series_mode")).toBe("started_series");
 
+    const starterParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      seriesMode: "series_starter",
+    });
+    expect(starterParams.get("series_mode")).toBe("series_starter");
+
     const defaultParams = buildRecommendationsSearchParams({
       status: "recommended",
       limit: 24,
@@ -4615,6 +4624,66 @@ describe("genre exclusion URL state and query serialization", () => {
       seriesMode: "all",
     });
     expect(defaultParams.has("series_mode")).toBe(false);
+  });
+
+  it("reads, builds URLs for, and matches series_starter books (Book 1 only)", () => {
+    const parsed = readUrlViewState(
+      new URL("http://bookward.test/?series=series_starter"),
+    );
+    expect(parsed.seriesMode).toBe("series_starter");
+
+    const built = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "saved",
+      decisionFilter: "all",
+      digestMode: false,
+      seriesMode: "series_starter",
+    });
+    expect(built.pathname + built.search).toBe(
+      "/?view=saved&series=series_starter",
+    );
+
+    expect(
+      isSeriesStarter({
+        is_standalone: false,
+        series_name: "The Locked Tomb",
+        series_volume: "1",
+      }),
+    ).toBe(true);
+    expect(
+      isSeriesStarter({
+        is_standalone: false,
+        series_name: "The Locked Tomb",
+        series_volume: "1.0",
+      }),
+    ).toBe(true);
+    expect(
+      isSeriesStarter({
+        is_standalone: false,
+        series_name: "The Locked Tomb",
+        series_volume: "0.5",
+      }),
+    ).toBe(false);
+    expect(
+      isSeriesStarter({
+        is_standalone: false,
+        series_name: "The Locked Tomb",
+        series_volume: "1.5",
+      }),
+    ).toBe(false);
+    expect(
+      isSeriesStarter({
+        is_standalone: false,
+        series_name: "The Locked Tomb",
+        series_volume: "2",
+      }),
+    ).toBe(false);
+    expect(
+      isSeriesStarter({
+        is_standalone: true,
+        series_name: null,
+        series_volume: "1",
+      }),
+    ).toBe(false);
   });
 
   it("preserves per-view seriesMode across Discover and Shortlist navigation and clears Discover seriesMode on goHome", () => {

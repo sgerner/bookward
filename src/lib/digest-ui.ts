@@ -1,3 +1,5 @@
+import type { SavedFilterPreset } from "./filter-presets.js";
+
 export type DigestChannel = "discord" | "email" | "webhook";
 export type WebhookFormat = "json" | "text";
 
@@ -31,6 +33,9 @@ export type SavedDigestSettings = {
   minimum_score: number;
   maximum_books: number;
   only_new: boolean;
+  filter_preset_id?: string | null;
+  filter_preset_name?: string | null;
+  filter_preset_missing?: boolean;
   app_url: string;
   discord_webhook_set: boolean;
   email_to: string;
@@ -63,6 +68,7 @@ export type DigestFormDraft = {
   minimumScore: string;
   maximumBooks: string;
   onlyNew: boolean;
+  filterPresetId?: string;
   appUrl: string;
   discordWebhook: string;
   clearDiscord: boolean;
@@ -150,6 +156,14 @@ export function hasUnsavedDigestChanges(
   if (!minScore || Number(minScore) !== Number(saved.minimum_score)) return true;
   const maxBooks = draft.maximumBooks.trim();
   if (!maxBooks || Number(maxBooks) !== Number(saved.maximum_books)) return true;
+  const savedPresetId = saved.filter_preset_missing
+    ? ""
+    : String(saved.filter_preset_id ?? "").trim();
+  const draftPresetId =
+    draft.filterPresetId !== undefined
+      ? String(draft.filterPresetId).trim()
+      : savedPresetId;
+  if (draftPresetId !== savedPresetId) return true;
   if (normalizeUrl(draft.appUrl) !== normalizeUrl(String(saved.app_url ?? ""))) return true;
   if (draft.discordWebhook.trim() !== "" || draft.clearDiscord) {
     return true;
@@ -309,4 +323,33 @@ export function sentDigestEditions(
     }
   }
   return [...byPeriod.values()];
+}
+
+export function formatDigestPresetSummary(preset: SavedFilterPreset): string {
+  const f = preset.filters;
+  const parts: string[] = [];
+  if (f.release_status === "upcoming") parts.push("Upcoming");
+  else if (f.release_status === "published") parts.push("Published");
+  if (f.author_familiarity === "read_authors") parts.push("Read authors");
+  else if (f.author_familiarity === "new_authors") parts.push("New authors");
+  if (f.series_mode === "standalone") parts.push("Standalone");
+  else if (f.series_mode === "started_series") parts.push("Started series");
+  if (f.genre) parts.push(f.genre);
+  if (f.exclude_genres.length === 1) parts.push(`Excludes ${f.exclude_genres[0]}`);
+  else if (f.exclude_genres.length > 1)
+    parts.push(`Excludes ${f.exclude_genres.length} genres`);
+  if (f.length === "short") parts.push("Short (<300 pages)");
+  else if (f.length === "medium") parts.push("Medium (300–499 pages)");
+  else if (f.length === "long") parts.push("Long (500+ pages)");
+  if (f.published_after !== null && f.published_before !== null) {
+    parts.push(`${f.published_after}–${f.published_before}`);
+  } else if (f.published_after !== null) {
+    parts.push(`From ${f.published_after}`);
+  } else if (f.published_before !== null) {
+    parts.push(`Through ${f.published_before}`);
+  }
+  if (f.q) parts.push(`Search “${f.q}”`);
+  if (f.source_id !== null) parts.push("Specific source");
+  parts.push("Matches your Discover saved view");
+  return parts.join(" · ");
 }

@@ -148,6 +148,16 @@ describe("filter-presets helpers", () => {
         tag: "other-tag",
       }),
     ).toBe(false);
+
+    const starterResult = validateNewFilterPreset({
+      name: "Series starters",
+      view: "discover",
+      filters: { series_mode: "series_starter" },
+    });
+    expect(starterResult.ok).toBe(true);
+    if (starterResult.ok) {
+      expect(starterResult.filters.series_mode).toBe("series_starter");
+    }
   });
 
   it("deduplicates and bounds normalized presets from untrusted payloads", () => {

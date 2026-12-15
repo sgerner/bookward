@@ -1076,6 +1076,8 @@ describe("reading history controller & cache unchanged notifications", () => {
         read_at: "2026-08-01" as string | null,
         source: "goodreads_csv",
         created_at: "2026-08-01 00:00:00",
+        page_count: null,
+        genres: [],
         rank_score: null,
         algorithm_score: null,
         algorithm_explanation: [],
