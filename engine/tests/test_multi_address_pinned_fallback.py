@@ -872,3 +872,438 @@ def test_async_dns_offload_does_not_stall_event_loop_heartbeat(
     assert ticks_discover >= 3, (
         f"Event loop stalled during _discover_best_html_feed DNS: {ticks_discover} ticks"
     )
+
+
+def test_pinned_attempt_connect_timeout_and_with_connect_timeout_helpers() -> None:
+    assert security.pinned_attempt_connect_timeout(None, remaining_attempts=2) is None
+    assert security.pinned_attempt_connect_timeout(100.0, remaining_attempts=2, now=100.0) == 0.0
+    assert security.pinned_attempt_connect_timeout(100.0, remaining_attempts=2, now=101.5) == 0.0
+
+    # Equal share when multiple attempts remain; full remaining budget on final attempt.
+    assert security.pinned_attempt_connect_timeout(
+        110.0, remaining_attempts=4, now=100.0
+    ) == pytest.approx(2.5)
+    assert security.pinned_attempt_connect_timeout(
+        110.0, remaining_attempts=2, now=105.0
+    ) == pytest.approx(2.5)
+    assert security.pinned_attempt_connect_timeout(
+        110.0, remaining_attempts=1, now=107.5
+    ) == pytest.approx(2.5)
+
+    # Small budgets (such as 0.2s) divide evenly without an oversized fixed floor.
+    assert security.pinned_attempt_connect_timeout(
+        10.2, remaining_attempts=2, now=10.0
+    ) == pytest.approx(0.1)
+    assert security.pinned_attempt_connect_timeout(
+        10.2, remaining_attempts=4, now=10.0
+    ) == pytest.approx(0.05)
+
+    # with_connect_timeout overrides only connect while keeping read/write/pool unchanged.
+    assert security.with_connect_timeout(30.0, None) is None
+    base_obj = httpx.Timeout(connect=10.0, read=45.0, write=25.0, pool=7.0)
+    sliced_obj = security.with_connect_timeout(base_obj, 2.5)
+    assert sliced_obj == httpx.Timeout(connect=2.5, read=45.0, write=25.0, pool=7.0)
+
+    sliced_float = security.with_connect_timeout(12.0, 3.0)
+    assert sliced_float == httpx.Timeout(connect=3.0, read=12.0, write=12.0, pool=12.0)
+
+    sliced_none = security.with_connect_timeout(None, 3.0)
+    assert sliced_none == httpx.Timeout(connect=3.0, read=None, write=None, pool=None)
+
+
+def test_security_async_pinned_loops_slice_connect_timeout_for_ipv6_blackhole(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        _dual_stack_getaddrinfo([IPV6_UNREACHABLE], [IPV4_REACHABLE]),
+    )
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(security.time, "monotonic", lambda: clock["now"])
+
+    seen: list[tuple[str, str, dict[str, float | None]]] = []
+
+    def blackhole_ipv6_handler(request: httpx.Request) -> httpx.Response:
+        timeout_ext = dict(request.extensions.get("timeout", {}))
+        seen.append((request.url.path, request.url.host, timeout_ext))
+        connect_timeout = timeout_ext["connect"]
+        assert connect_timeout is not None and connect_timeout > 0
+        if request.url.host == IPV6_UNREACHABLE:
+            clock["now"] += connect_timeout
+            raise httpx.ConnectTimeout(
+                f"Timed out connecting to [{IPV6_UNREACHABLE}]",
+                request=request,
+            )
+        if request.url.path == "/json":
+            return httpx.Response(200, json={"ok": True}, request=request)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/plain"},
+            content=b"ok-body",
+            request=request,
+        )
+
+    async def run_bounded_and_pinned_stream() -> None:
+        # 1. send_pinned_bytes_async with explicit httpx.Timeout
+        bytes_timeout = httpx.Timeout(connect=10.0, read=45.0, write=25.0, pool=7.0)
+        start = clock["now"]
+        async with httpx.AsyncClient(
+            timeout=bytes_timeout,
+            transport=httpx.MockTransport(blackhole_ipv6_handler),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            _resp, body = await security.send_pinned_bytes_async(
+                "GET",
+                "https://blackhole.example.test/bytes",
+                client=client,
+                max_bytes=1024,
+            )
+        assert body == b"ok-body"
+        assert clock["now"] - start == pytest.approx(5.0)
+
+        # 2. send_pinned_json_async with small 0.2s timeout
+        start = clock["now"]
+        async with httpx.AsyncClient(
+            timeout=0.2,
+            transport=httpx.MockTransport(blackhole_ipv6_handler),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            _resp, payload = await security.send_pinned_json_async(
+                "GET",
+                "https://blackhole.example.test/json",
+                client=client,
+                max_bytes=1024,
+            )
+        assert payload == {"ok": True}
+        assert clock["now"] - start == pytest.approx(0.1)
+
+        # 3. pinned_stream_async with explicit httpx.Timeout
+        stream_timeout = httpx.Timeout(connect=8.0, read=60.0, write=20.0, pool=6.0)
+        start = clock["now"]
+        async with httpx.AsyncClient(
+            timeout=stream_timeout,
+            transport=httpx.MockTransport(blackhole_ipv6_handler),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            async with security.pinned_stream_async(
+                client,
+                "GET",
+                "https://blackhole.example.test/pinned-stream",
+            ) as (resp, active_addr):
+                assert active_addr == IPV4_REACHABLE
+                assert await resp.aread() == b"ok-body"
+        assert clock["now"] - start == pytest.approx(4.0)
+
+    asyncio.run(run_bounded_and_pinned_stream())
+
+    # 4. open_pinned_stream_async
+    real_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        security.httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: real_async_client(
+            *args,
+            transport=httpx.MockTransport(blackhole_ipv6_handler),
+            **kwargs,
+        ),
+    )
+
+    async def run_open_stream() -> None:
+        start = clock["now"]
+        stream_client, resp = await security.open_pinned_stream_async(
+            "GET",
+            "https://blackhole.example.test/open-stream",
+            timeout=6.0,
+        )
+        try:
+            assert await resp.aread() == b"ok-body"
+        finally:
+            await resp.aclose()
+            await stream_client.aclose()
+        assert clock["now"] - start == pytest.approx(3.0)
+
+    asyncio.run(run_open_stream())
+
+    assert [entry[:2] for entry in seen] == [
+        ("/bytes", IPV6_UNREACHABLE),
+        ("/bytes", IPV4_REACHABLE),
+        ("/json", IPV6_UNREACHABLE),
+        ("/json", IPV4_REACHABLE),
+        ("/pinned-stream", IPV6_UNREACHABLE),
+        ("/pinned-stream", IPV4_REACHABLE),
+        ("/open-stream", IPV6_UNREACHABLE),
+        ("/open-stream", IPV4_REACHABLE),
+    ]
+    # Verify per-attempt connect slicing and preservation of read/write/pool timeouts.
+    assert seen[0][2] == {"connect": 5.0, "read": 45.0, "write": 25.0, "pool": 7.0}
+    assert seen[1][2] == {"connect": 5.0, "read": 45.0, "write": 25.0, "pool": 7.0}
+    assert seen[2][2]["connect"] == pytest.approx(0.1)
+    assert seen[2][2]["read"] == pytest.approx(0.2)
+    assert seen[3][2]["connect"] == pytest.approx(0.1)
+    assert seen[3][2]["read"] == pytest.approx(0.2)
+    assert seen[4][2] == {"connect": 4.0, "read": 60.0, "write": 20.0, "pool": 6.0}
+    assert seen[5][2] == {"connect": 4.0, "read": 60.0, "write": 20.0, "pool": 6.0}
+    assert seen[6][2] == {"connect": 3.0, "read": 6.0, "write": 6.0, "pool": 6.0}
+    assert seen[7][2] == {"connect": 3.0, "read": 6.0, "write": 6.0, "pool": 6.0}
+
+
+def test_llm_reranker_slices_connect_timeout_for_ipv6_blackhole_and_preserves_read_timeout(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        _dual_stack_getaddrinfo([IPV6_UNREACHABLE], [IPV4_REACHABLE]),
+    )
+
+    clock = {"now": 2000.0}
+    monkeypatch.setattr(llm_reranker.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(security.time, "monotonic", lambda: clock["now"])
+
+    seen_timeouts: list[tuple[str, dict[str, float | None]]] = []
+    real_client = httpx.Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        timeout_ext = dict(request.extensions.get("timeout", {}))
+        seen_timeouts.append((request.url.host, timeout_ext))
+        connect_timeout = timeout_ext["connect"]
+        assert connect_timeout is not None and connect_timeout > 0
+        if request.url.host == IPV6_UNREACHABLE:
+            clock["now"] += connect_timeout
+            raise httpx.ConnectTimeout(
+                f"Timed out connecting to [{IPV6_UNREACHABLE}]",
+                request=request,
+            )
+        return httpx.Response(200, json={"ok": True}, request=request)
+
+    monkeypatch.setattr(
+        llm_reranker.httpx,
+        "Client",
+        lambda *args, **kwargs: real_client(
+            *args,
+            transport=httpx.MockTransport(handler),
+            **kwargs,
+        ),
+    )
+
+    start = clock["now"]
+    result = llm_reranker.send_pinned_llm_json_request(
+        method="POST",
+        api_url="https://llm.example.test/v1/chat/completions",
+        api_key="sk-secret-key-1234567890",
+        json_body={"model": "gpt-4o-mini"},
+        timeout_seconds=12.0,
+        mode="cloud",
+        endpoint="chat",
+    )
+    assert result == {"ok": True}
+    assert clock["now"] - start == pytest.approx(6.0)
+    assert seen_timeouts == [
+        (IPV6_UNREACHABLE, {"connect": 6.0, "read": 12.0, "write": 12.0, "pool": 12.0}),
+        (IPV4_REACHABLE, {"connect": 6.0, "read": 12.0, "write": 12.0, "pool": 12.0}),
+    ]
+
+
+def test_digest_smtp_slices_connect_timeout_and_restores_20s_socket_timeout(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        _dual_stack_getaddrinfo([IPV6_UNREACHABLE], [IPV4_REACHABLE]),
+    )
+
+    clock = {"now": 3000.0}
+    monkeypatch.setattr(digest.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(security.time, "monotonic", lambda: clock["now"])
+
+    class FakeSocket:
+        def __init__(self, initial_timeout: float) -> None:
+            self.timeout = initial_timeout
+            self.settimeout_calls: list[float] = []
+
+        def settimeout(self, value: float) -> None:
+            self.timeout = value
+            self.settimeout_calls.append(value)
+
+    # 1. STARTTLS mode
+    starttls_attempts: list[tuple[str, float]] = []
+    starttls_events: list[tuple[str, float, float]] = []
+
+    class BlackholeSMTP:
+        def __init__(self, host, port, timeout=None):
+            assert timeout is not None
+            starttls_attempts.append((host, timeout))
+            if host == IPV6_UNREACHABLE:
+                clock["now"] += timeout
+                raise TimeoutError(f"timed out connecting to {host}")
+            self._host = host
+            self.timeout = timeout
+            self.sock = FakeSocket(timeout)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def ehlo(self):
+            starttls_events.append(("ehlo", self.timeout, self.sock.timeout))
+            return (250, b"ok")
+
+        def starttls(self, context=None):
+            starttls_events.append(("starttls", self.timeout, self.sock.timeout))
+
+        def login(self, username, password):
+            starttls_events.append(("login", self.timeout, self.sock.timeout))
+
+        def send_message(self, message):
+            starttls_events.append(("send_message", self.timeout, self.sock.timeout))
+
+    monkeypatch.setattr(smtplib, "SMTP", BlackholeSMTP)
+    start = clock["now"]
+    recipient = digest._smtp_send(
+        {
+            "smtp_host": "smtp.example.test",
+            "smtp_port": 587,
+            "smtp_security": "starttls",
+            "smtp_username": "user",
+            "smtp_password": "secret",
+            "email_from": "bookward@example.com",
+            "email_to": "reader@example.com",
+        },
+        "Weekly Digest",
+        "Hello",
+    )
+    assert recipient == "reader@example.com"
+    assert clock["now"] - start == pytest.approx(10.0)
+    assert starttls_attempts == [
+        (IPV6_UNREACHABLE, 10.0),
+        (IPV4_REACHABLE, 10.0),
+    ]
+    assert starttls_events == [
+        ("ehlo", 20.0, 20.0),
+        ("starttls", 20.0, 20.0),
+        ("ehlo", 20.0, 20.0),
+        ("login", 20.0, 20.0),
+        ("send_message", 20.0, 20.0),
+    ]
+
+    # 2. Implicit SSL mode (_PinnedSMTP_SSL)
+    ssl_attempts: list[tuple[str, float, str]] = []
+    ssl_events: list[tuple[str, float, float]] = []
+
+    class BlackholePinnedSMTPSSL:
+        def __init__(self, connect_host, port, *, server_hostname, timeout, context):
+            ssl_attempts.append((connect_host, timeout, server_hostname))
+            if connect_host == IPV6_UNREACHABLE:
+                clock["now"] += timeout
+                raise TimeoutError(f"timed out connecting to [{connect_host}]")
+            self.timeout = timeout
+            self.sock = FakeSocket(timeout)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def ehlo(self):
+            ssl_events.append(("ehlo", self.timeout, self.sock.timeout))
+            return (250, b"ok")
+
+        def login(self, username, password):
+            ssl_events.append(("login", self.timeout, self.sock.timeout))
+
+        def send_message(self, message):
+            ssl_events.append(("send_message", self.timeout, self.sock.timeout))
+
+    monkeypatch.setattr(digest, "_PinnedSMTP_SSL", BlackholePinnedSMTPSSL)
+    start = clock["now"]
+    recipient = digest._smtp_send(
+        {
+            "smtp_host": "smtp.example.test",
+            "smtp_port": 465,
+            "smtp_security": "ssl",
+            "smtp_username": "user",
+            "smtp_password": "secret",
+            "email_from": "bookward@example.com",
+            "email_to": "reader@example.com",
+        },
+        "Weekly Digest SSL",
+        "Hello SSL",
+    )
+    assert recipient == "reader@example.com"
+    assert clock["now"] - start == pytest.approx(10.0)
+    assert ssl_attempts == [
+        (IPV6_UNREACHABLE, 10.0, "smtp.example.test"),
+        (IPV4_REACHABLE, 10.0, "smtp.example.test"),
+    ]
+    assert ssl_events == [
+        ("ehlo", 20.0, 20.0),
+        ("login", 20.0, 20.0),
+        ("send_message", 20.0, 20.0),
+    ]
+
+
+def test_all_blackholed_addresses_stay_within_connect_budget_and_sanitize(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        _dual_stack_getaddrinfo(
+            [IPV6_UNREACHABLE, IPV6_UNREACHABLE_2],
+            [IPV4_REACHABLE, IPV4_SECOND],
+        ),
+    )
+
+    clock = {"now": 4000.0}
+    monkeypatch.setattr(security.time, "monotonic", lambda: clock["now"])
+
+    attempt_slices: list[tuple[str, float]] = []
+
+    def always_timeout(request: httpx.Request) -> httpx.Response:
+        connect_timeout = request.extensions["timeout"]["connect"]
+        attempt_slices.append((request.url.host, connect_timeout))
+        clock["now"] += connect_timeout
+        raise httpx.ConnectTimeout(
+            f"Timed out connecting to {request.url.host}",
+            request=request,
+        )
+
+    async def run() -> None:
+        start = clock["now"]
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=10.0),
+            transport=httpx.MockTransport(always_timeout),
+            follow_redirects=False,
+            trust_env=False,
+        ) as client:
+            with pytest.raises(httpx.ConnectTimeout) as exc_info:
+                await security.send_pinned_bytes_async(
+                    "GET",
+                    "https://unreachable.example.test/feed",
+                    client=client,
+                    max_bytes=1024,
+                )
+        elapsed = clock["now"] - start
+        assert elapsed == pytest.approx(10.0)
+        msg = str(exc_info.value)
+        for ip in (IPV6_UNREACHABLE, IPV4_REACHABLE, IPV6_UNREACHABLE_2, IPV4_SECOND):
+            assert ip not in msg
+        assert "unreachable.example.test" in msg
+
+    asyncio.run(run())
+    assert attempt_slices == [
+        (IPV6_UNREACHABLE, pytest.approx(2.5)),
+        (IPV4_REACHABLE, pytest.approx(2.5)),
+        (IPV6_UNREACHABLE_2, pytest.approx(2.5)),
+        (IPV4_SECOND, pytest.approx(2.5)),
+    ]
+

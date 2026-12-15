@@ -492,13 +492,70 @@ def is_retryable_connect_error(exc: BaseException) -> bool:
     return True
 
 
-def _connect_budget_seconds(
+def pinned_attempt_connect_timeout(
+    deadline: float | None,
+    *,
+    remaining_attempts: int,
+    now: float | None = None,
+) -> float | None:
+    """Compute the per-attempt connect timeout slice from a monotonic deadline.
+
+    Returns ``None`` when no deadline is active, ``0.0`` once the deadline is
+    exhausted, all remaining seconds on the final attempt, or an equal share
+    ``remaining / remaining_attempts`` when multiple attempts remain.
+    """
+
+    if deadline is None:
+        return None
+    current = time.monotonic() if now is None else now
+    remaining = deadline - current
+    if remaining <= 0:
+        return 0.0
+    attempts_left = max(1, int(remaining_attempts))
+    if attempts_left <= 1:
+        return remaining
+    return remaining / attempts_left
+
+
+def with_connect_timeout(
+    base_timeout: float | httpx.Timeout | None,
+    connect_timeout: float | None,
+) -> httpx.Timeout | None:
+    """Return an httpx.Timeout overriding only ``connect`` while preserving other fields."""
+
+    if connect_timeout is None:
+        return None
+    if isinstance(base_timeout, httpx.Timeout):
+        return httpx.Timeout(
+            connect=connect_timeout,
+            read=base_timeout.read,
+            write=base_timeout.write,
+            pool=base_timeout.pool,
+        )
+    if isinstance(base_timeout, (int, float)):
+        return httpx.Timeout(float(base_timeout), connect=connect_timeout)
+    return httpx.Timeout(None, connect=connect_timeout)
+
+
+def _effective_httpx_timeout(
     client: httpx.AsyncClient | None,
     timeout: float | httpx.Timeout | None,
-) -> float | None:
+    request_kwargs: Mapping[str, Any] | None = None,
+) -> float | httpx.Timeout | None:
+    if request_kwargs and "timeout" in request_kwargs:
+        return request_kwargs["timeout"]
     effective = getattr(client, "timeout", None) if client is not None else timeout
     if effective is None:
         effective = timeout
+    return effective
+
+
+def _connect_budget_seconds(
+    client: httpx.AsyncClient | None,
+    timeout: float | httpx.Timeout | None,
+    request_kwargs: Mapping[str, Any] | None = None,
+) -> float | None:
+    effective = _effective_httpx_timeout(client, timeout, request_kwargs)
     if isinstance(effective, httpx.Timeout):
         candidate = effective.connect
         if candidate is None:
@@ -665,8 +722,11 @@ async def _send_pinned_bounded_async(
 
     async def _execute(active_client: httpx.AsyncClient) -> tuple[Any, Any]:
         attempts = pinned_attempt_addresses(resolved)
-        budget = _connect_budget_seconds(active_client, timeout)
-        deadline = (time.monotonic() + budget) if budget is not None else None
+        base_timeout = _effective_httpx_timeout(active_client, timeout, request_kwargs)
+        budget = _connect_budget_seconds(active_client, timeout, request_kwargs)
+        connect_start = time.monotonic()
+        deadline = (connect_start + budget) if budget is not None else None
+        last_failure: tuple[httpx.RequestError, httpx.Request, str | None] | None = None
         for index, attempt_address in enumerate(attempts):
             req_url, call_kwargs, public_request = _prepare_pinned_request(
                 active_client,
@@ -677,6 +737,25 @@ async def _send_pinned_bounded_async(
                 headers=headers,
                 request_kwargs=request_kwargs,
             )
+            if attempt_address is not None and deadline is not None:
+                connect_slice = pinned_attempt_connect_timeout(
+                    deadline,
+                    remaining_attempts=len(attempts) - index,
+                    now=connect_start if index == 0 else None,
+                )
+                if connect_slice is not None and connect_slice <= 0:
+                    if last_failure is not None:
+                        prev_exc, prev_public_request, prev_address = last_failure
+                        raise _rewrite_pinned_request_error(
+                            prev_exc,
+                            target=resolved,
+                            public_request=prev_public_request,
+                            address=prev_address,
+                        ) from None
+                elif connect_slice is not None:
+                    sliced_timeout = with_connect_timeout(base_timeout, connect_slice)
+                    if sliced_timeout is not None:
+                        call_kwargs["timeout"] = sliced_timeout
             requester_kwargs: dict[str, Any] = {
                 "max_bytes": max_bytes,
                 "allowed_content_types": allowed_content_types,
@@ -705,6 +784,7 @@ async def _send_pinned_bounded_async(
                     and (deadline is None or time.monotonic() < deadline)
                 )
                 if can_retry:
+                    last_failure = (exc, public_request, attempt_address)
                     continue
                 raise _rewrite_pinned_request_error(
                     exc,
@@ -735,8 +815,11 @@ async def _send_pinned_stream_on_client_async(
     request_kwargs: Mapping[str, Any] | None = None,
 ) -> tuple[httpx.Response, httpx.Request, str | None]:
     attempts = pinned_attempt_addresses(resolved)
-    budget = _connect_budget_seconds(client, timeout)
-    deadline = (time.monotonic() + budget) if budget is not None else None
+    base_timeout = _effective_httpx_timeout(client, timeout, request_kwargs)
+    budget = _connect_budget_seconds(client, timeout, request_kwargs)
+    connect_start = time.monotonic()
+    deadline = (connect_start + budget) if budget is not None else None
+    last_failure: tuple[httpx.RequestError, httpx.Request, str | None] | None = None
     for index, attempt_address in enumerate(attempts):
         req_url, call_kwargs, public_request = _prepare_pinned_request(
             client,
@@ -747,6 +830,25 @@ async def _send_pinned_stream_on_client_async(
             headers=headers,
             request_kwargs=request_kwargs,
         )
+        if attempt_address is not None and deadline is not None:
+            connect_slice = pinned_attempt_connect_timeout(
+                deadline,
+                remaining_attempts=len(attempts) - index,
+                now=connect_start if index == 0 else None,
+            )
+            if connect_slice is not None and connect_slice <= 0:
+                if last_failure is not None:
+                    prev_exc, prev_public_request, prev_address = last_failure
+                    raise _rewrite_pinned_request_error(
+                        prev_exc,
+                        target=resolved,
+                        public_request=prev_public_request,
+                        address=prev_address,
+                    ) from None
+            elif connect_slice is not None:
+                sliced_timeout = with_connect_timeout(base_timeout, connect_slice)
+                if sliced_timeout is not None:
+                    call_kwargs["timeout"] = sliced_timeout
         request = client.build_request(method, req_url, **call_kwargs)
         try:
             response = await client.send(request, stream=True, follow_redirects=False)
@@ -758,6 +860,7 @@ async def _send_pinned_stream_on_client_async(
                 and (deadline is None or time.monotonic() < deadline)
             )
             if can_retry:
+                last_failure = (exc, public_request, attempt_address)
                 continue
             raise _rewrite_pinned_request_error(
                 exc,
