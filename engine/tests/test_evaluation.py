@@ -41,7 +41,13 @@ def test_prepare_deduplicates_works_and_rejects_stale_vectors():
     records, selected, excluded = evaluation.prepare({"reads": reads, "embeddings": embeddings}, None, None)
     assert len(records) == 101
     assert selected == ("test", "fixed")
-    assert excluded == {"unrated": 1, "undated": 0, "missing_or_stale_vector": 1, "duplicate_work": 1}
+    assert excluded == {
+        "excluded_from_recommendations": 0,
+        "unrated": 1,
+        "undated": 0,
+        "missing_or_stale_vector": 1,
+        "duplicate_work": 1,
+    }
     assert 101 not in {item["id"] for _, item, _ in records}
 
 
