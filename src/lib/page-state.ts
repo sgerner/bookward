@@ -372,21 +372,29 @@ export function readReleaseStatus(
     : "all";
 }
 
-export function classifyBookReleaseStatus(
+function normalizeFirstPublicationYear(
+  value: number | null | undefined,
+): number | null {
+  return typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= MIN_PUBLICATION_YEAR &&
+    value <= MAX_PUBLICATION_YEAR
+    ? value
+    : null;
+}
+
+function classifyReleaseDateStatus(
   publishedOn: string | null | undefined,
-  publishedKind: string | null | undefined = null,
-  today: Date = new Date(),
+  kind: string,
+  today: Date,
+  requiredYear: number | null = null,
 ): "published" | "upcoming" | null {
-  if (typeof publishedOn !== "string") return null;
+  if (kind === "source" || typeof publishedOn !== "string") return null;
   const raw = publishedOn.trim();
   if (!raw) return null;
   const refYear = today.getFullYear();
   const refMonth = today.getMonth() + 1;
   const refDay = today.getDate();
-  const kind =
-    typeof publishedKind === "string"
-      ? publishedKind.trim().toLowerCase()
-      : "";
 
   const dayMatch = RELEASE_DATE_DAY_PATTERN.exec(raw);
   if (dayMatch) {
@@ -401,6 +409,9 @@ export function classifyBookReleaseStatus(
       day < 1 ||
       day > 31
     ) {
+      return null;
+    }
+    if (requiredYear !== null && year !== requiredYear) {
       return null;
     }
     const parsed = new Date(year, month - 1, day);
@@ -438,6 +449,9 @@ export function classifyBookReleaseStatus(
     ) {
       return null;
     }
+    if (requiredYear !== null && year !== requiredYear) {
+      return null;
+    }
     if (kind === "year") {
       return year > refYear ? "upcoming" : "published";
     }
@@ -452,18 +466,59 @@ export function classifyBookReleaseStatus(
     if (year < MIN_PUBLICATION_YEAR || year > MAX_PUBLICATION_YEAR) {
       return null;
     }
+    if (requiredYear !== null && year !== requiredYear) {
+      return null;
+    }
     return year > refYear ? "upcoming" : "published";
   }
 
   return null;
 }
 
+export function classifyBookReleaseStatus(
+  publishedOn: string | null | undefined,
+  publishedKind: string | null | undefined = null,
+  today: Date = new Date(),
+  firstPublicationYear: number | null | undefined = null,
+): "published" | "upcoming" | null {
+  const refYear = today.getFullYear();
+  const kind =
+    typeof publishedKind === "string"
+      ? publishedKind.trim().toLowerCase()
+      : "";
+  const verifiedYear = normalizeFirstPublicationYear(firstPublicationYear);
+  if (verifiedYear !== null) {
+    if (verifiedYear < refYear) return "published";
+    if (verifiedYear > refYear) return "upcoming";
+    if (kind !== "source") {
+      const refined = classifyReleaseDateStatus(
+        publishedOn,
+        kind,
+        today,
+        verifiedYear,
+      );
+      if (refined !== null) return refined;
+    }
+    return "published";
+  }
+  if (kind === "source") return null;
+  return classifyReleaseDateStatus(publishedOn, kind, today);
+}
+
 export function isBookUpcomingRelease(
   publishedOn: string | null | undefined,
   publishedKind: string | null | undefined = null,
   today: Date = new Date(),
+  firstPublicationYear: number | null | undefined = null,
 ): boolean {
-  return classifyBookReleaseStatus(publishedOn, publishedKind, today) === "upcoming";
+  return (
+    classifyBookReleaseStatus(
+      publishedOn,
+      publishedKind,
+      today,
+      firstPublicationYear,
+    ) === "upcoming"
+  );
 }
 
 export function matchesBookReleaseStatus(
@@ -471,10 +526,18 @@ export function matchesBookReleaseStatus(
   publishedKind: string | null | undefined,
   releaseStatus: ReleaseStatus,
   today: Date = new Date(),
+  firstPublicationYear: number | null | undefined = null,
 ): boolean {
   const normalized = readReleaseStatus(releaseStatus);
   if (normalized === "all") return true;
-  return classifyBookReleaseStatus(publishedOn, publishedKind, today) === normalized;
+  return (
+    classifyBookReleaseStatus(
+      publishedOn,
+      publishedKind,
+      today,
+      firstPublicationYear,
+    ) === normalized
+  );
 }
 
 export function readView(value: string | null): View {
@@ -522,7 +585,16 @@ export function readPublicationYear(
 
 export function parseBookPublicationYear(
   value: string | null | undefined,
+  publishedKind: string | null | undefined = null,
+  firstPublicationYear: number | null | undefined = null,
 ): number | null {
+  const verifiedYear = normalizeFirstPublicationYear(firstPublicationYear);
+  if (verifiedYear !== null) return verifiedYear;
+  const kind =
+    typeof publishedKind === "string"
+      ? publishedKind.trim().toLowerCase()
+      : "";
+  if (kind === "source") return null;
   if (typeof value !== "string") return null;
   const match = PUBLICATION_YEAR_PREFIX_PATTERN.exec(value);
   if (!match) return null;

@@ -10,6 +10,7 @@ export type Recommendation = {
   source_url: string;
   release_date: string | null;
   date_kind: string;
+  first_publication_year?: number | null;
   page_count?: number | null;
   genres: string[];
   series_label?: string | null;
@@ -49,6 +50,7 @@ export type PageBook = {
   quality_status: string | null;
   published_on: string | null;
   published_kind: string;
+  first_publication_year: number | null;
   page_count: number | null;
   genres: string[];
   series_label: string | null;
@@ -424,6 +426,17 @@ const publicUrl = (value: string) => {
   }
 };
 
+const MIN_PUBLICATION_YEAR = 1000;
+const MAX_PUBLICATION_YEAR = 2100;
+
+const normalizeFirstPublicationYear = (value: unknown): number | null =>
+  typeof value === "number" &&
+  Number.isSafeInteger(value) &&
+  value >= MIN_PUBLICATION_YEAR &&
+  value <= MAX_PUBLICATION_YEAR
+    ? value
+    : null;
+
 const normalizePageCount = (value: unknown): number | null =>
   typeof value === "number" && Number.isInteger(value) && value > 0
     ? value
@@ -459,6 +472,9 @@ export function toPageBook(book: Recommendation): PageBook {
     quality_status: book.quality_status ?? null,
     published_on: book.release_date,
     published_kind: book.date_kind,
+    first_publication_year: normalizeFirstPublicationYear(
+      book.first_publication_year,
+    ),
     page_count: normalizePageCount(book.page_count),
     genres,
     series_label,

@@ -1,4 +1,5 @@
 from datetime import date, timedelta
+import json
 
 from fastapi.testclient import TestClient
 
@@ -257,3 +258,252 @@ def test_seeded_demo_books_match_release_status_upcoming():
         )
         assert published_resp.status_code == 200
         assert published_resp.json() == []
+
+
+def test_classify_release_status_respects_first_publication_year_and_source_dates():
+    ref = date(2026, 6, 15)
+
+    # 1937 classic with future 2027 reissue edition date classifies as published
+    assert (
+        main._classify_release_status(
+            "2027-03-15",
+            "day",
+            first_publication_year=1937,
+            today=ref,
+        )
+        == "published"
+    )
+    assert (
+        main._matches_recommendation_filter(
+            {
+                "release_date": "2027-03-15",
+                "date_kind": "day",
+                "first_publication_year": 1937,
+            },
+            release_status="upcoming",
+            today=ref,
+        )
+        is False
+    )
+    assert (
+        main._matches_recommendation_filter(
+            {
+                "release_date": "2027-03-15",
+                "date_kind": "day",
+                "first_publication_year": 1937,
+            },
+            release_status="published",
+            today=ref,
+        )
+        is True
+    )
+
+    # date_kind="source" with no first_publication_year returns None
+    assert (
+        main._classify_release_status(
+            "2026-12-01",
+            "source",
+            first_publication_year=None,
+            today=ref,
+        )
+        is None
+    )
+    assert (
+        main._matches_recommendation_filter(
+            {
+                "release_date": "2026-12-01",
+                "date_kind": "source",
+                "first_publication_year": None,
+            },
+            release_status="upcoming",
+            today=ref,
+        )
+        is False
+    )
+    assert (
+        main._matches_recommendation_filter(
+            {
+                "release_date": "2026-12-01",
+                "date_kind": "source",
+                "first_publication_year": None,
+            },
+            release_status="published",
+            today=ref,
+        )
+        is False
+    )
+
+    # Forthcoming book with no first_publication_year and catalog date still classifies as upcoming
+    assert (
+        main._classify_release_status(
+            "2027-03-15",
+            "day",
+            first_publication_year=None,
+            today=ref,
+        )
+        == "upcoming"
+    )
+
+    # Same-year first_publication_year refines only with non-source matching-year release_date
+    assert (
+        main._classify_release_status(
+            "2026-09-15",
+            "day",
+            first_publication_year=2026,
+            today=ref,
+        )
+        == "upcoming"
+    )
+    assert (
+        main._classify_release_status(
+            "2026-03-15",
+            "day",
+            first_publication_year=2026,
+            today=ref,
+        )
+        == "published"
+    )
+    assert (
+        main._classify_release_status(
+            "2026-09-15",
+            "source",
+            first_publication_year=2026,
+            today=ref,
+        )
+        == "published"
+    )
+    assert (
+        main._classify_release_status(
+            "2027-03-15",
+            "day",
+            first_publication_year=2026,
+            today=ref,
+        )
+        == "published"
+    )
+    assert (
+        main._classify_release_status(
+            None,
+            "source",
+            first_publication_year=2027,
+            today=ref,
+        )
+        == "upcoming"
+    )
+
+
+def test_api_release_status_uses_attached_first_publication_year_and_ignores_source_dates():
+    future_date = f"{date.today().year + 1}-03-15"
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        initialize(seed_demo=False)
+        with connect() as con:
+            con.execute("DELETE FROM candidates")
+            con.execute(
+                "INSERT INTO sources(name, url, enabled, kind, is_default) VALUES(?, ?, 1, 'rss', 0)",
+                ("Release Status Classic Feed", "https://example.test/release-classics.xml"),
+            )
+            source_id = int(con.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+            classic_id = int(
+                con.execute(
+                    """
+                    INSERT INTO candidates(
+                        source_id, normalized_key, title, author, description, cover_url, source_url,
+                        release_date, date_kind, genres, score, explanation, status
+                    ) VALUES (?, 'the hobbit::j.r.r. tolkien', 'The Hobbit', 'J.R.R. Tolkien', '', '', '', ?, 'day', '["Fantasy"]', 95.0, '["Match"]', 'recommended')
+                    """,
+                    (source_id, future_date),
+                ).lastrowid
+            )
+            work_id = "/works/OL262758W"
+            con.execute(
+                """
+                INSERT OR REPLACE INTO candidate_quality(
+                    candidate_id, quality_status, metadata_confidence, provider, provider_id, work_id
+                ) VALUES (?, 'accepted', 0.95, 'openlibrary', ?, ?)
+                """,
+                (classic_id, work_id, work_id),
+            )
+            con.execute(
+                """
+                INSERT INTO metadata_field_provenance(
+                    entity_type, entity_id, field, provider, provider_id, source_payload
+                ) VALUES ('candidate', ?, 'release_date', 'openlibrary', ?, ?)
+                """,
+                (
+                    classic_id,
+                    work_id,
+                    json.dumps(
+                        {
+                            "field": "release_date",
+                            "field_provenance": {
+                                "provider": "openlibrary",
+                                "provider_id": work_id,
+                                "source_field": "release_date",
+                            },
+                            "payload": {
+                                "key": work_id,
+                                "publication_date": "1937",
+                                "publication_date_source_field": "first_publish_date",
+                            },
+                        },
+                        sort_keys=True,
+                    ),
+                ),
+            )
+
+            source_id_cand = int(
+                con.execute(
+                    """
+                    INSERT INTO candidates(
+                        source_id, normalized_key, title, author, description, cover_url, source_url,
+                        release_date, date_kind, genres, score, explanation, status
+                    ) VALUES (?, 'rss-future::blog author', 'RSS Future Post', 'Blog Author', '', '', '', ?, 'source', '["Fiction"]', 91.0, '["Match"]', 'recommended')
+                    """,
+                    (source_id, future_date),
+                ).lastrowid
+            )
+            con.execute(
+                """
+                INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status, metadata_confidence)
+                VALUES (?, 'accepted', 0.9)
+                """,
+                (source_id_cand,),
+            )
+
+            forthcoming_id = int(
+                con.execute(
+                    """
+                    INSERT INTO candidates(
+                        source_id, normalized_key, title, author, description, cover_url, source_url,
+                        release_date, date_kind, genres, score, explanation, status
+                    ) VALUES (?, 'forthcoming-novel::new author', 'Forthcoming Novel', 'New Author', '', '', '', ?, 'day', '["Fiction"]', 90.0, '["Match"]', 'recommended')
+                    """,
+                    (source_id, future_date),
+                ).lastrowid
+            )
+            con.execute(
+                """
+                INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status, metadata_confidence)
+                VALUES (?, 'accepted', 0.9)
+                """,
+                (forthcoming_id,),
+            )
+
+        upcoming_resp = client.get(
+            "/api/recommendations?status=recommended&release_status=upcoming",
+            headers=headers,
+        )
+        assert upcoming_resp.status_code == 200
+        assert [item["title"] for item in upcoming_resp.json()] == ["Forthcoming Novel"]
+        assert upcoming_resp.json()[0]["first_publication_year"] is None
+
+        published_resp = client.get(
+            "/api/recommendations?status=recommended&release_status=published",
+            headers=headers,
+        )
+        assert published_resp.status_code == 200
+        assert [item["title"] for item in published_resp.json()] == ["The Hobbit"]
+        assert published_resp.json()[0]["first_publication_year"] == 1937
+

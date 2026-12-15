@@ -1736,7 +1736,11 @@
           )
         : null;
     if (publishedAfter !== null || publishedBefore !== null) {
-      const releaseYear = parseBookPublicationYear(book.published_on);
+      const releaseYear = parseBookPublicationYear(
+        book.published_on,
+        book.published_kind,
+        book.first_publication_year,
+      );
       if (releaseYear === null) return false;
       if (publishedAfter !== null && releaseYear < publishedAfter) return false;
       if (publishedBefore !== null && releaseYear > publishedBefore) return false;
@@ -1746,6 +1750,8 @@
         book.published_on,
         book.published_kind,
         selectedReleaseStatus,
+        undefined,
+        book.first_publication_year,
       )
     ) {
       return false;
@@ -10366,7 +10372,7 @@
         {/if}
         {#if view === "saved" && spotlightBook}
           {@const spotlightRelease = formatRelease(spotlightBook.published_on, spotlightBook.published_kind)}
-          {@const spotlightIsUpcoming = isBookUpcomingRelease(spotlightBook.published_on, spotlightBook.published_kind)}
+          {@const spotlightIsUpcoming = isBookUpcomingRelease(spotlightBook.published_on, spotlightBook.published_kind, undefined, spotlightBook.first_publication_year)}
           {@const spotlightPageCount = typeof spotlightBook.page_count === "number" && spotlightBook.page_count > 0 ? `${spotlightBook.page_count} pages` : null}
           {@const spotlightWait = formatSavedWaitTime(spotlightBook.saved_at)}
           {@const spotlightSynopsis = (spotlightBook.synopsis ?? "").trim()}
@@ -10490,7 +10496,7 @@
         >
           {#each viewVisibleBooks as book, index (book.id)}
             {@const releaseLabel = formatRelease(book.published_on, book.published_kind)}
-            {@const isUpcomingRelease = isBookUpcomingRelease(book.published_on, book.published_kind)}
+            {@const isUpcomingRelease = isBookUpcomingRelease(book.published_on, book.published_kind, undefined, book.first_publication_year)}
             {@const pageCountLabel = (view === "discover" || view === "saved") && typeof book.page_count === "number" && book.page_count > 0 ? `${book.page_count} pages` : null}
             {@const savedWaitLabel = view === "saved" ? formatSavedWaitTime(book.saved_at) : null}
             {@const decisionLabel = book.status === "maybe_later" ? "Maybe later" : book.status === "rejected" ? "Passed" : book.status === "dnf" ? "Did not finish" : "Read"}
