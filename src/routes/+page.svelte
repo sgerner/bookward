@@ -746,20 +746,48 @@
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? normalizeBookLength(initialUrlState.length)
       : "";
+  const initialDiscoverSearch =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? (initialUrlState.searchQuery ?? "")
+      : "";
+  const initialDiscoverGenre =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? (initialUrlState.genre ?? "")
+      : "";
   const initialDiscoverSeriesMode: SeriesMode =
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? readSeriesMode(initialUrlState.seriesMode)
       : "all";
   const initialDiscoverSeriesKey =
     initialDiscoverSeriesMode !== "all" ? initialDiscoverSeriesMode : "";
+  const initialDiscoverAuthorFamiliarity: AuthorFamiliarity =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? readAuthorFamiliarity(initialUrlState.authorFamiliarity)
+      : "all";
+  const initialDiscoverAuthorFamiliarityKey =
+    initialDiscoverAuthorFamiliarity !== "all"
+      ? initialDiscoverAuthorFamiliarity
+      : "";
+  const initialDiscoverReleaseStatus: ReleaseStatus =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? readReleaseStatus(initialUrlState.releaseStatus)
+      : "all";
+  const initialDiscoverReleaseStatusKey =
+    initialDiscoverReleaseStatus !== "all" ? initialDiscoverReleaseStatus : "";
   const initialHasDiscoverUrlFilter =
+    initialDiscoverSearch !== "" ||
+    initialDiscoverGenre !== "" ||
     initialDiscoverSourceId !== null ||
     initialSimilarFilterKey !== "" ||
     initialDiscoverExcludeKey !== "" ||
     initialDiscoverYearKey !== ":" ||
     initialDiscoverLength !== "" ||
-    initialDiscoverSeriesKey !== "";
+    initialDiscoverSeriesKey !== "" ||
+    initialDiscoverAuthorFamiliarityKey !== "" ||
+    initialDiscoverReleaseStatusKey !== "";
   type DiscoverSliceFilterFields = {
+    q?: string | null;
+    genre?: string | null;
     source_id?: number | null;
     similar_to_read?: number | null;
     similar_to_candidate?: number | null;
@@ -768,10 +796,18 @@
     published_before?: number | null;
     length?: BookLengthBucket | null;
     series_mode?: SeriesMode | null;
+    author_familiarity?: AuthorFamiliarity | null;
+    release_status?: ReleaseStatus | null;
   };
   function buildDiscoverSliceFilterKey(slice: DiscoverSliceFilterFields): string {
     const seriesMode = readSeriesMode(slice.series_mode ?? undefined);
+    const authorFamiliarity = readAuthorFamiliarity(
+      slice.author_familiarity ?? undefined,
+    );
+    const releaseStatus = readReleaseStatus(slice.release_status ?? undefined);
     return buildDiscoverFilterKey({
+      search: slice.q ?? "",
+      genre: slice.genre ?? "",
       sourceId: slice.source_id ?? null,
       similarToRead: slice.similar_to_read ?? null,
       similarToCandidate: slice.similar_to_candidate ?? null,
@@ -779,10 +815,15 @@
       yearKey: `${slice.published_after ?? ""}:${slice.published_before ?? ""}`,
       lengthKey: normalizeBookLength(slice.length ?? ""),
       seriesKey: seriesMode !== "all" ? seriesMode : "",
+      authorFamiliarityKey:
+        authorFamiliarity !== "all" ? authorFamiliarity : "",
+      releaseStatusKey: releaseStatus !== "all" ? releaseStatus : "",
     });
   }
   const initialDiscoverFilterKey = initialHasDiscoverUrlFilter
     ? buildDiscoverFilterKey({
+        search: initialDiscoverSearch,
+        genre: initialDiscoverGenre,
         sourceId: initialDiscoverSourceId,
         similarToRead: initialSimilarToRead,
         similarToCandidate: initialSimilarToCandidate,
@@ -790,12 +831,16 @@
         yearKey: initialDiscoverYearKey,
         lengthKey: initialDiscoverLength,
         seriesKey: initialDiscoverSeriesKey,
+        authorFamiliarityKey: initialDiscoverAuthorFamiliarityKey,
+        releaseStatusKey: initialDiscoverReleaseStatusKey,
       })
     : "";
   const initialHydratedDiscoverSimilarSlice = untrack(() => {
     const slice = data.discover_similar_slice;
     if (!slice || initialSimilarFilterKey === "") return null;
     const expectedKey = buildDiscoverFilterKey({
+      search: initialDiscoverSearch,
+      genre: initialDiscoverGenre,
       sourceId:
         data.discover_source_notice !== null ? null : initialDiscoverSourceId,
       similarToRead: initialSimilarToRead,
@@ -804,6 +849,8 @@
       yearKey: initialDiscoverYearKey,
       lengthKey: initialDiscoverLength,
       seriesKey: initialDiscoverSeriesKey,
+      authorFamiliarityKey: initialDiscoverAuthorFamiliarityKey,
+      releaseStatusKey: initialDiscoverReleaseStatusKey,
     });
     return buildDiscoverSliceFilterKey(slice) === expectedKey ? slice : null;
   });
@@ -8953,7 +9000,15 @@
   });
 
   $effect(() => {
-    if (!digestRequested && !hydratedSlices.discover) return;
+    if (!digestRequested) {
+      if (!hydratedSlices.discover) return;
+      if (
+        workspaceRecommendationGenres.length === 0 &&
+        unfilteredDiscoverBooks.length === 0
+      ) {
+        return;
+      }
+    }
     const selected = discoverGenre.trim().toLowerCase();
     if (selected && !discoverGenres.some((genre) => genre.toLowerCase() === selected)) {
       discoverGenre = "";

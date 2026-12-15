@@ -4929,6 +4929,21 @@ def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
     return sorted(seen.values(), key=lambda value: (value.casefold(), value))
 
 
+def _overview_recommendation_genres(connection: sqlite3.Connection) -> list[str]:
+    rows = connection.execute(
+        """
+        SELECT c.genres
+        FROM candidates c
+        JOIN candidate_quality q ON q.candidate_id = c.id
+        JOIN sources s ON s.id = c.source_id
+        WHERE c.status = 'recommended'
+          AND q.quality_status = 'accepted'
+          AND s.enabled = 1
+        """
+    ).fetchall()
+    return _distinct_genres([{"genres": row["genres"]} for row in rows])
+
+
 MAX_EXCLUDE_GENRES = 20
 MAX_EXCLUDE_GENRE_LENGTH = 100
 _PUBLICATION_YEAR_EXACT_RE = re.compile(r"^\d{4}$")
@@ -7789,6 +7804,7 @@ def overview_payload(
     track_recommendations: bool = True,
     track_impressions: bool = True,
     slice_only: bool = False,
+    include_recommendation_genres: bool = False,
 ):
     if slice_only and view not in _OVERVIEW_VIEWS:
         raise HTTPException(400, "slice_only requires a valid view parameter")
@@ -8020,6 +8036,10 @@ def overview_payload(
             hydrated["history"] = True
         else:
             counts["shortlist_candidates"] = _shortlist_candidate_count(connection)
+            if view == "sources" and include_recommendation_genres:
+                pool_summary["recommendation_genres"] = _overview_recommendation_genres(
+                    connection
+                )
         if not slice_only:
             sources_list = [
                 _serialize_source(item)
@@ -8088,6 +8108,9 @@ def overview_payload(
     ]
     if view in (None, "discover"):
         recommendation_genres = list(pool_summary.get("recommendation_genres") or [])
+    elif view == "sources" and include_recommendation_genres:
+        recommendations_has_more = False
+        recommendation_genres = list(pool_summary.get("recommendation_genres") or [])
     else:
         recommendations_has_more = False
         recommendation_genres = []
@@ -8147,6 +8170,7 @@ def overview(
     track_recommendations: Annotated[bool, Query()] = True,
     track_impressions: Annotated[bool, Query()] = True,
     slice_only: Annotated[bool, Query()] = False,
+    include_recommendation_genres: Annotated[bool, Query()] = False,
 ):
     return overview_payload(
         recommendation_limit=recommendation_limit,
@@ -8157,6 +8181,7 @@ def overview(
         track_recommendations=track_recommendations,
         track_impressions=track_impressions,
         slice_only=slice_only,
+        include_recommendation_genres=include_recommendation_genres,
     )
 
 
