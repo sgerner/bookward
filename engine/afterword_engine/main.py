@@ -17,7 +17,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, urlparse
@@ -2268,6 +2268,45 @@ async def handle_job(kind: str):
         }
     raise ValueError(f"Unsupported job kind: {kind}")
 
+_BACKGROUND_LOOP_NAMES: tuple[str, ...] = (
+    "worker_loop",
+    "source_scheduler_loop",
+    "digest_scheduler_loop",
+    "goodreads_rss_scheduler_loop",
+    "backup_scheduler_loop",
+)
+
+
+def _on_background_loop_done(
+    task: asyncio.Task[Any],
+    *,
+    loop_name: str,
+    stop_event: asyncio.Event,
+    loop_liveness: dict[str, str],
+) -> None:
+    if stop_event.is_set():
+        return
+    loop_liveness[loop_name] = "failed"
+    if task.cancelled():
+        LOGGER.error(
+            "Background loop %s was cancelled unexpectedly while engine was running",
+            loop_name,
+        )
+        return
+    exc = task.exception()
+    if exc is not None:
+        LOGGER.error(
+            "Background loop %s crashed unexpectedly",
+            loop_name,
+            exc_info=exc,
+        )
+        return
+    LOGGER.error(
+        "Background loop %s exited unexpectedly without an error",
+        loop_name,
+    )
+
+
 @asynccontextmanager
 async def lifespan(app):
     install_access_log_redaction()
@@ -2278,6 +2317,7 @@ async def lifespan(app):
 
 @asynccontextmanager
 async def _engine_lifespan(app):
+    app.state.background_loop_liveness = {}
     _reset_service_auth_warning_state()
     _reset_oidc_warning_state()
     validate_startup_secret_key()
@@ -2358,9 +2398,12 @@ async def _engine_lifespan(app):
         try:
             yield
         finally:
+            app.state.background_loop_liveness = {}
             shutdown_opml_resolver()
         return
     stop = asyncio.Event()
+    loop_liveness: dict[str, str] = {name: "running" for name in _BACKGROUND_LOOP_NAMES}
+    app.state.background_loop_liveness = loop_liveness
     worker_params = inspect.signature(worker_loop).parameters
     worker_kwargs = (
         {"max_concurrency": settings.worker_max_concurrency}
@@ -2372,10 +2415,50 @@ async def _engine_lifespan(app):
         else {}
     )
     worker = asyncio.create_task(worker_loop(handle_job, stop, **worker_kwargs))
+    worker.add_done_callback(
+        partial(
+            _on_background_loop_done,
+            loop_name="worker_loop",
+            stop_event=stop,
+            loop_liveness=loop_liveness,
+        )
+    )
     scheduler = asyncio.create_task(source_scheduler_loop(stop))
+    scheduler.add_done_callback(
+        partial(
+            _on_background_loop_done,
+            loop_name="source_scheduler_loop",
+            stop_event=stop,
+            loop_liveness=loop_liveness,
+        )
+    )
     digest_scheduler = asyncio.create_task(digest_scheduler_loop(stop))
+    digest_scheduler.add_done_callback(
+        partial(
+            _on_background_loop_done,
+            loop_name="digest_scheduler_loop",
+            stop_event=stop,
+            loop_liveness=loop_liveness,
+        )
+    )
     goodreads_scheduler = asyncio.create_task(goodreads_rss_scheduler_loop(stop))
+    goodreads_scheduler.add_done_callback(
+        partial(
+            _on_background_loop_done,
+            loop_name="goodreads_rss_scheduler_loop",
+            stop_event=stop,
+            loop_liveness=loop_liveness,
+        )
+    )
     backup_scheduler = asyncio.create_task(backup_scheduler_loop(stop))
+    backup_scheduler.add_done_callback(
+        partial(
+            _on_background_loop_done,
+            loop_name="backup_scheduler_loop",
+            stop_event=stop,
+            loop_liveness=loop_liveness,
+        )
+    )
     background_tasks = (
         scheduler,
         digest_scheduler,
@@ -2383,6 +2466,13 @@ async def _engine_lifespan(app):
         backup_scheduler,
         worker,
     )
+    task_names = {
+        scheduler: "source_scheduler_loop",
+        digest_scheduler: "digest_scheduler_loop",
+        goodreads_scheduler: "goodreads_rss_scheduler_loop",
+        backup_scheduler: "backup_scheduler_loop",
+        worker: "worker_loop",
+    }
     # Backfill older rows in the worker so catalog lookups never delay API
     # startup. The dedupe flag keeps restarts from creating duplicate work.
     for profile_id in identity_store.profile_ids():
@@ -2417,41 +2507,46 @@ async def _engine_lifespan(app):
     try:
         yield
     finally:
-        shutdown_opml_resolver()
-        stop.set()
         try:
-            done, pending = await asyncio.wait(
-                background_tasks,
-                timeout=max(0.0, float(LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS)),
-            )
-        except asyncio.CancelledError:
-            for task in background_tasks:
-                if not task.done():
+            shutdown_opml_resolver()
+            stop.set()
+            try:
+                done, pending = await asyncio.wait(
+                    background_tasks,
+                    timeout=max(0.0, float(LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS)),
+                )
+            except asyncio.CancelledError:
+                for task in background_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*background_tasks, return_exceptions=True)
+                raise
+            if pending:
+                LOGGER.warning(
+                    "Cancelling %d background loop(s) after %.1fs shutdown drain window",
+                    len(pending),
+                    LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS,
+                )
+                for task in pending:
                     task.cancel()
-            await asyncio.gather(*background_tasks, return_exceptions=True)
-            raise
-        if pending:
-            LOGGER.warning(
-                "Cancelling %d background loop(s) after %.1fs shutdown drain window",
-                len(pending),
-                LIFESPAN_SHUTDOWN_TIMEOUT_SECONDS,
-            )
-            for task in pending:
-                task.cancel()
-            pending_results = await asyncio.gather(*pending, return_exceptions=True)
-            for result in pending_results:
-                if isinstance(result, Exception) and not isinstance(
-                    result, asyncio.CancelledError
-                ):
-                    LOGGER.error(
-                        "Background loop raised during forced shutdown",
-                        exc_info=result,
-                    )
-        for task in done:
-            if not task.cancelled():
-                exc = task.exception()
-                if exc is not None:
-                    raise exc
+                pending_results = await asyncio.gather(*pending, return_exceptions=True)
+                for result in pending_results:
+                    if isinstance(result, Exception) and not isinstance(
+                        result, asyncio.CancelledError
+                    ):
+                        LOGGER.error(
+                            "Background loop raised during forced shutdown",
+                            exc_info=result,
+                        )
+            for task in done:
+                if loop_liveness.get(task_names[task]) == "failed":
+                    continue
+                if not task.cancelled():
+                    exc = task.exception()
+                    if exc is not None:
+                        raise exc
+        finally:
+            app.state.background_loop_liveness = {}
 
 app = FastAPI(title="Bookward Engine", version="0.1.0", lifespan=lifespan)
 
@@ -8192,11 +8287,27 @@ def overview_payload(
 
 
 @app.get("/api/health")
-async def health():
+async def health(request: Request):
     try:
         validate_startup_secret_key()
     except ValueError as exc:
         raise HTTPException(503, str(exc)) from exc
+    loop_liveness = getattr(request.app.state, "background_loop_liveness", None)
+    if isinstance(loop_liveness, dict):
+        failed_loops = sorted(
+            name
+            for name in _BACKGROUND_LOOP_NAMES
+            if loop_liveness.get(name) == "failed"
+        )
+        if failed_loops:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "detail": "One or more background loops stopped unexpectedly.",
+                    "failed_loops": failed_loops,
+                },
+                status_code=503,
+            )
     return {"ok": True}
 
 
