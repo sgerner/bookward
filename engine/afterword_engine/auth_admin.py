@@ -3,6 +3,7 @@
 import argparse
 import getpass
 import logging
+import sqlite3
 import sys
 
 from .auth_unlock import (
@@ -478,6 +479,8 @@ def main(argv: list[str] | None = None):
         restore_auth_backup(args.snapshot_id)
     except BackupError as exc:
         parser.error(str(exc))
+    except sqlite3.Error as exc:
+        parser.error(f"Identity registry restore failed: {_sanitize_log_field(exc)}")
     print("Identity registry restored. All sessions and API tokens were revoked.")
 
 

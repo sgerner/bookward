@@ -2226,13 +2226,37 @@ def _replace_auth_registry(staged: Path, live: Path, on_replace=None) -> None:
     from .profiles import invalidate_auth_caches
 
     if live.is_file():
-        checkpoint = sqlite3.connect(live, timeout=30)
+        checkpoint = None
         try:
+            checkpoint = sqlite3.connect(live, timeout=30)
             result = checkpoint.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if result and result[0] != 0:
-                raise BackupError("The active identity registry could not be safely closed for restore.")
+                raise BackupError(
+                    "The active identity registry could not be safely closed for restore."
+                )
+        except BackupError:
+            raise
+        except sqlite3.DatabaseError as exc:
+            if _is_sqlite_lock_error(exc):
+                raise BackupError(
+                    "The active identity registry could not be safely closed for restore."
+                ) from exc
+            if _is_sqlite_corruption_error(exc):
+                LOGGER.warning(
+                    "Skipping WAL checkpoint for corrupt identity registry before restore: %s",
+                    safe_error_message(exc, limit=160),
+                )
+            else:
+                raise BackupError(
+                    "The active identity registry could not be safely closed for restore."
+                ) from exc
+        except sqlite3.Error as exc:
+            raise BackupError(
+                "The active identity registry could not be safely closed for restore."
+            ) from exc
         finally:
-            checkpoint.close()
+            if checkpoint is not None:
+                checkpoint.close()
     _remove_sidecars(live)
     os.replace(staged, live)
     invalidate_auth_caches(clear_all=True)
@@ -2518,9 +2542,27 @@ def _restore_auth_backup_unlocked(backup_id: str) -> dict:
         can_snapshot_live = (
             live.is_file() and _file_size(live) > 0 and live_hold is not True
         )
-        safety_backup = (
-            _create_auth_backup_unlocked(prune=False) if can_snapshot_live else None
-        )
+        if can_snapshot_live:
+            try:
+                safety_backup = _create_auth_backup_unlocked(prune=False)
+            except Exception as exc:
+                if _is_sqlite_corruption_error(exc) or (
+                    isinstance(exc, BackupError)
+                    and str(exc) in _AUTH_SNAPSHOT_INTEGRITY_ERRORS
+                ):
+                    LOGGER.warning(
+                        "Skipping pre-restore safety snapshot for corrupt identity registry: %s",
+                        safe_error_message(exc, limit=160),
+                    )
+                    safety_backup = None
+                elif isinstance(exc, sqlite3.Error):
+                    raise BackupError(
+                        "Could not create a pre-restore identity-registry safety snapshot."
+                    ) from exc
+                else:
+                    raise
+        else:
+            safety_backup = None
         # Persist account tombstones and pending auth-backup scrub obligations
         # before swapping auth.sqlite3 so an interrupted restore never loses
         # tombstone markers or leaves imported snapshots unscrubbed; live
@@ -3659,6 +3701,19 @@ _INTEGRITY_CORRUPTION_BACKUP_ERRORS = frozenset(
     }
 )
 
+_AUTH_SNAPSHOT_INTEGRITY_ERRORS = frozenset(
+    {
+        "The identity registry backup could not be verified.",
+    }
+)
+
+_LIVE_SNAPSHOT_INTEGRITY_ERRORS = frozenset(
+    {
+        "SQLite could not verify the completed backup.",
+        "The database has unresolved references; backup stopped.",
+    }
+)
+
 
 def _is_sqlite_corruption_error(exc: Exception) -> bool:
     if isinstance(exc, sqlite3.Error):
@@ -3780,7 +3835,7 @@ def _replace_live_database(
     try:
         if live.is_symlink():
             raise BackupError("The active database path is invalid.")
-        if not rollback or live.exists():
+        if live.exists():
             checkpoint = None
             try:
                 checkpoint = sqlite3.connect(live, timeout=0.1 if rollback else 30)
@@ -3796,7 +3851,12 @@ def _replace_live_database(
                     raise BackupError(
                         "The active database could not be safely closed for restore."
                     ) from exc
-                if not rollback:
+                if _is_sqlite_corruption_error(exc):
+                    LOGGER.warning(
+                        "Skipping WAL checkpoint for corrupt profile database before restore: %s",
+                        safe_error_message(exc, limit=160),
+                    )
+                elif not rollback:
                     raise
             finally:
                 if checkpoint is not None:
@@ -4220,8 +4280,28 @@ def restore_backup(backup_id: str) -> dict:
                                 staged, unfence_live_key, rollback=True
                             )
                     else:
-                        with _snapshot_trigger_scope("safety"):
-                            safety_backup = _create_snapshot_unlocked()
+                        if not live_path.exists() and not live_path.is_symlink():
+                            LOGGER.warning(
+                                "Live profile database is missing before restore; "
+                                "skipping safety snapshot and using selected backup as fallback."
+                            )
+                            safety_backup = source
+                        else:
+                            try:
+                                with _snapshot_trigger_scope("safety"):
+                                    safety_backup = _create_snapshot_unlocked()
+                            except Exception as exc:
+                                if _is_sqlite_corruption_error(exc) or (
+                                    isinstance(exc, BackupError)
+                                    and str(exc) in _LIVE_SNAPSHOT_INTEGRITY_ERRORS
+                                ):
+                                    LOGGER.warning(
+                                        "Skipping pre-restore safety snapshot for corrupt live profile database: %s",
+                                        safe_error_message(exc, limit=160),
+                                    )
+                                    safety_backup = source
+                                else:
+                                    raise
 
                         def _begin_live_swap() -> None:
                             nonlocal replaced

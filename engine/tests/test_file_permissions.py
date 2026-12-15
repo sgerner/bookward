@@ -7,6 +7,8 @@ import errno
 import logging
 import os
 from pathlib import Path
+import stat
+import tempfile
 
 from cryptography.fernet import Fernet
 import pytest
@@ -15,6 +17,7 @@ from afterword_engine import (
     backups,
     database as db_module,
     file_permissions,
+    registry_keys,
     secret_migration,
     snapshot_manifests,
 )
@@ -434,3 +437,290 @@ def test_fchmod_private_fd_require_private_mode_allows_private_and_rejects_broad
                 unsafe_mode_error_message="Temp file permissions must not grant group or other access",
             )
     assert len(caplog.records) == 1
+
+
+def _open_fd_count() -> int | None:
+    fd_dir = Path("/proc/self/fd")
+    if not fd_dir.is_dir():
+        return None
+    return len(os.listdir(fd_dir))
+
+
+def _assert_fd_closed(fd: int) -> None:
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(fd)
+    assert exc_info.value.errno == errno.EBADF
+
+
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_read_or_create_private_key_file_tolerates_host_mount_chmod_when_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err_code: int
+):
+    key_path = tmp_path / "secret.key"
+    real_chmod = Path.chmod
+
+    def deny_fchmod(fd: int, mode: int) -> None:
+        raise OSError(err_code, "fchmod blocked on restricted mount")
+
+    def deny_chmod(self: Path, mode: int, *, follow_symlinks: bool = True) -> None:
+        if self.parent == tmp_path:
+            raise OSError(err_code, "chmod blocked on restricted mount")
+        real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "fchmod", deny_fchmod)
+    monkeypatch.setattr(Path, "chmod", deny_chmod)
+
+    before_fds = _open_fd_count()
+    created = registry_keys.read_or_create_private_key_file(key_path)
+    assert _open_fd_count() == before_fds
+
+    Fernet(created)
+    assert key_path.read_bytes().strip() == created
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    assert [p.name for p in tmp_path.iterdir()] == ["secret.key"]
+
+
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_read_or_create_private_key_file_rejects_permissive_temp_mode_without_leaking_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err_code: int
+):
+    key_path = tmp_path / "secret.key"
+    real_mkstemp = tempfile.mkstemp
+    real_fchmod = os.fchmod
+    captured_fds: list[int] = []
+
+    def permissive_mkstemp(*args, **kwargs):
+        fd, name = real_mkstemp(*args, **kwargs)
+        real_fchmod(fd, 0o644)
+        captured_fds.append(fd)
+        return fd, name
+
+    def deny_fchmod(fd: int, mode: int) -> None:
+        raise OSError(err_code, "fchmod blocked on restricted mount")
+
+    monkeypatch.setattr(tempfile, "mkstemp", permissive_mkstemp)
+    monkeypatch.setattr(os, "fchmod", deny_fchmod)
+
+    before_fds = _open_fd_count()
+    with pytest.raises(PermissionError, match="insecure permissions"):
+        registry_keys.read_or_create_private_key_file(key_path)
+    assert _open_fd_count() == before_fds
+
+    assert len(captured_fds) == 1
+    _assert_fd_closed(captured_fds[0])
+    assert not key_path.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_ensure_auth_registry_key_file_create_and_repair_tolerates_host_mount_chmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err_code: int
+):
+    db_path = tmp_path / "afterword.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    registry_keys.clear_auth_registry_key_cache()
+    key_path = registry_keys.auth_registry_key_path()
+    real_chmod = Path.chmod
+
+    def deny_fchmod(fd: int, mode: int) -> None:
+        raise OSError(err_code, "fchmod blocked on restricted mount")
+
+    def deny_chmod(self: Path, mode: int, *, follow_symlinks: bool = True) -> None:
+        if self.parent == tmp_path:
+            raise OSError(err_code, "chmod blocked on restricted mount")
+        real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "fchmod", deny_fchmod)
+    monkeypatch.setattr(Path, "chmod", deny_chmod)
+
+    before_fds = _open_fd_count()
+    created = registry_keys.ensure_auth_registry_key_file(key_path)
+    assert _open_fd_count() == before_fds
+    Fernet(created)
+    assert key_path.read_bytes().strip() == created
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+
+    # Repairing a damaged 0-byte key file takes the replace_existing=True + chmod_private_file path.
+    key_path.write_bytes(b"")
+    repaired = registry_keys.ensure_auth_registry_key_file(key_path)
+    assert _open_fd_count() == before_fds
+    Fernet(repaired)
+    assert key_path.read_bytes().strip() == repaired
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    assert [p.name for p in tmp_path.iterdir()] == [key_path.name]
+
+
+def test_ensure_auth_registry_key_file_repair_rejects_permissive_mode_and_untolerated_errno(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    db_path = tmp_path / "afterword.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    registry_keys.clear_auth_registry_key_cache()
+    key_path = registry_keys.auth_registry_key_path()
+
+    # Case 1: post-replace chmod fails with EOPNOTSUPP while file has permissive mode 0o640.
+    key_path.write_bytes(b"")
+    key_path.chmod(0o600)
+    real_chmod = Path.chmod
+    eopnotsupp = getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)
+
+    def permissive_and_deny_chmod(
+        self: Path, mode: int, *, follow_symlinks: bool = True
+    ) -> None:
+        if self == key_path:
+            real_chmod(self, 0o640, follow_symlinks=follow_symlinks)
+            raise OSError(eopnotsupp, "chmod blocked on restricted mount")
+        real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(Path, "chmod", permissive_and_deny_chmod)
+        before_fds = _open_fd_count()
+        with pytest.raises(PermissionError, match="insecure permissions"):
+            registry_keys.ensure_auth_registry_key_file(key_path)
+        assert _open_fd_count() == before_fds
+
+    # Case 2: untolerated EIO on fchmod re-raises without leaking the temp FD.
+    key_path.write_bytes(b"")
+    real_mkstemp = tempfile.mkstemp
+    captured_fds: list[int] = []
+
+    def tracking_mkstemp(*args, **kwargs):
+        fd, name = real_mkstemp(*args, **kwargs)
+        captured_fds.append(fd)
+        return fd, name
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(tempfile, "mkstemp", tracking_mkstemp)
+        ctx.setattr(
+            os,
+            "fchmod",
+            lambda fd, mode: (_ for _ in ()).throw(OSError(errno.EIO, "I/O error")),
+        )
+        before_fds = _open_fd_count()
+        with pytest.raises(OSError) as exc_info:
+            registry_keys.ensure_auth_registry_key_file(key_path)
+        assert exc_info.value.errno == errno.EIO
+        assert _open_fd_count() == before_fds
+
+    assert len(captured_fds) == 1
+    _assert_fd_closed(captured_fds[0])
+    assert [p.name for p in tmp_path.iterdir()] == [key_path.name]
+
+
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_write_private_key_atomic_o_excl_fallback_private_mode_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, err_code: int
+):
+    key_path = tmp_path / "secret.key"
+    key_bytes = Fernet.generate_key()
+
+    def deny_link(src, dst) -> None:
+        raise OSError(errno.EPERM, "hard link not supported")
+
+    def deny_fchmod(fd: int, mode: int) -> None:
+        raise OSError(err_code, "fchmod blocked on restricted mount")
+
+    monkeypatch.setattr(os, "link", deny_link)
+    monkeypatch.setattr(os, "fchmod", deny_fchmod)
+
+    before_fds = _open_fd_count()
+    registry_keys.write_private_key_atomic(
+        key_path, key_bytes, replace_existing=False
+    )
+    assert _open_fd_count() == before_fds
+
+    assert key_path.read_bytes() == key_bytes
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    assert [p.name for p in tmp_path.iterdir()] == ["secret.key"]
+
+
+@pytest.mark.parametrize(
+    ("err_code", "file_mode", "expected_exc"),
+    [
+        (errno.EPERM, 0o644, PermissionError),
+        (getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), 0o640, PermissionError),
+        (errno.EIO, 0o600, OSError),
+    ],
+)
+def test_write_private_key_atomic_o_excl_fallback_cleans_up_fd_and_empty_file_on_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    err_code: int,
+    file_mode: int,
+    expected_exc: type[Exception],
+):
+    key_path = tmp_path / "secret.key"
+    key_bytes = Fernet.generate_key()
+    real_open = os.open
+    real_fchmod = os.fchmod
+    captured_excl_fds: list[int] = []
+
+    def deny_link(src, dst) -> None:
+        raise OSError(errno.EPERM, "hard link not supported")
+
+    def tracking_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if Path(path) == key_path and (flags & os.O_EXCL):
+            real_fchmod(fd, file_mode)
+            captured_excl_fds.append(fd)
+        return fd
+
+    def selective_fchmod(fd: int, mode: int) -> None:
+        if fd in captured_excl_fds:
+            raise OSError(err_code, "fchmod failed in O_EXCL fallback")
+        real_fchmod(fd, mode)
+
+    monkeypatch.setattr(os, "link", deny_link)
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "fchmod", selective_fchmod)
+
+    before_fds = _open_fd_count()
+    with pytest.raises(expected_exc) as exc_info:
+        registry_keys.write_private_key_atomic(
+            key_path, key_bytes, replace_existing=False
+        )
+    assert _open_fd_count() == before_fds
+
+    if expected_exc is OSError:
+        assert isinstance(exc_info.value, OSError)
+        assert exc_info.value.errno == err_code
+    assert len(captured_excl_fds) == 1
+    _assert_fd_closed(captured_excl_fds[0])
+    assert not key_path.exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_write_private_key_atomic_o_excl_fallback_preserves_existing_file_on_file_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    key_path = tmp_path / "secret.key"
+    existing_key = Fernet.generate_key()
+    key_path.write_bytes(existing_key)
+    key_path.chmod(0o600)
+
+    def deny_link(src, dst) -> None:
+        raise OSError(errno.EPERM, "hard link not supported")
+
+    monkeypatch.setattr(os, "link", deny_link)
+
+    before_fds = _open_fd_count()
+    registry_keys.write_private_key_atomic(
+        key_path, Fernet.generate_key(), replace_existing=False
+    )
+    assert _open_fd_count() == before_fds
+
+    assert key_path.is_file()
+    assert key_path.read_bytes() == existing_key
+    assert [p.name for p in tmp_path.iterdir()] == ["secret.key"]

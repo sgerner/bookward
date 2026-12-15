@@ -4218,6 +4218,27 @@ def active_decision_identity_index(
 active_decision_identity_lookup = active_decision_identity_index
 
 
+def suppressed_shelf_identity_index(connection=None) -> WorkIdentityIndex:
+    """Build a two-tier work index of imported currently-reading and did-not-finish shelf items."""
+
+    sql = (
+        "SELECT title, author, additional_authors, isbn, openlibrary_work_id "
+        "FROM goodreads_shelf_items "
+        "WHERE shelf IN ('currently-reading', 'did-not-finish')"
+    )
+    try:
+        shelf_rows = (
+            [dict(item) for item in connection.execute(sql).fetchall()]
+            if connection is not None
+            else rows(sql)
+        )
+    except sqlite3.OperationalError as exc:
+        if "no such table: goodreads_shelf_items" not in str(exc).casefold():
+            raise
+        return WorkIdentityIndex()
+    return WorkIdentityIndex.from_items(shelf_rows)
+
+
 def recover_stale_hidden_candidates(
     con,
     *,
@@ -4749,21 +4770,8 @@ def _dedupe_and_hide(
             shortlisted_index.add_keys(*s_keys)
 
     dismissed_work_index = active_decision_identity_index(con)
-    any_hidden_or_recoverable = any(
-        str(item["status"]) == "hidden" for item in pool
-    ) or bool(legacy_recoverable_rejected)
-    if any_hidden_or_recoverable:
-        currently_reading_rows: list[dict[str, Any]] = []
-        try:
-            for shelf_row in con.execute(
-                "SELECT title, author, additional_authors, isbn, openlibrary_work_id "
-                "FROM goodreads_shelf_items WHERE shelf IN ('currently-reading', 'did-not-finish')"
-            ).fetchall():
-                currently_reading_rows.append(dict(shelf_row))
-        except sqlite3.OperationalError as exc:
-            if "no such table: goodreads_shelf_items" not in str(exc).casefold():
-                raise
-        currently_reading_index = WorkIdentityIndex.from_items(currently_reading_rows)
+    if pool or legacy_recoverable_rejected:
+        currently_reading_index = suppressed_shelf_identity_index(con)
     else:
         currently_reading_index = WorkIdentityIndex()
     _dedupe_checkpoint()
@@ -4793,7 +4801,7 @@ def _dedupe_and_hide(
             if is_hidden:
                 hide_candidate(item, None)
             continue
-        if is_hidden and currently_reading_index.matches_keys(exact_keys, prefix_keys):
+        if currently_reading_index.matches_keys(exact_keys, prefix_keys):
             hide_candidate(item, None)
             continue
         eligible.append((item, cand_keys))

@@ -410,3 +410,67 @@ export function reconcileReadHistoryReviewFocus(params: {
 		preventScroll: true
 	});
 }
+
+export function captureReadHistoryExclusionFocus(
+	doc: PendingFocusDocumentLike | null | undefined,
+	itemId: number
+): boolean {
+	if (!doc || !doc.activeElement) return false;
+	const toggleButton = doc.querySelector(`[data-exclude-recs-toggle="${itemId}"]`);
+	return Boolean(toggleButton && doc.activeElement === toggleButton);
+}
+
+export function buildReadHistoryExclusionFocusFallbacks(params: {
+	itemId: number;
+	nextFocusId?: number | null;
+}): string[] {
+	const { itemId, nextFocusId = null } = params;
+	const targets: string[] = [];
+	if (nextFocusId !== null && nextFocusId !== itemId) {
+		targets.push(`[data-exclude-recs-toggle="${nextFocusId}"]`);
+	}
+	targets.push(
+		`[data-exclude-recs-toggle]:not([data-exclude-recs-toggle="${itemId}"])`,
+		'#reading-history-recommendations-filter',
+		'#reading-history-source-filter',
+		'#reading-history-rating-filter',
+		'[aria-label="Filter and sort read books"] select',
+		'[aria-label="History filters"] button[aria-pressed="true"]',
+		'[aria-label="Filter history"] button[aria-pressed="true"]',
+		'[data-view-heading]'
+	);
+	return targets;
+}
+
+export function reconcileReadHistoryExclusionFocus(params: {
+	doc: PendingFocusDocumentLike | null | undefined;
+	itemId: number;
+	hadFocus: boolean;
+	fallback?: FocusTarget | readonly FocusTarget[];
+}): void {
+	const { doc, itemId, hadFocus, fallback } = params;
+	if (!doc || !hadFocus) return;
+
+	const primarySelector = `[data-exclude-recs-toggle="${itemId}"]`;
+	const primary = doc.querySelector<HTMLElement>(primarySelector);
+	const active = doc.activeElement;
+
+	if (primary && active === primary && isFocusableTarget(primary)) {
+		return;
+	}
+
+	if (active && !isDocumentFocusLost(doc, active)) {
+		return;
+	}
+
+	const candidates: FocusTarget[] = [primary];
+	if (Array.isArray(fallback)) {
+		candidates.push(...fallback);
+	} else if (fallback !== undefined) {
+		candidates.push(fallback as FocusTarget);
+	}
+
+	resolveFocusTarget(candidates, doc as unknown as ParentNode)?.focus({
+		preventScroll: true
+	});
+}

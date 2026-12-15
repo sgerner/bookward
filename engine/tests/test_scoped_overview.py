@@ -798,3 +798,119 @@ def test_discover_overview_exclude_genre_empty_result_and_validation_and_non_dis
         unscoped_ids = {item["id"] for item in unscoped_res.json()["recommendations"]}
         assert rec_2 in unscoped_ids
 
+
+def test_sources_overview_opt_in_recommendation_genres_is_lightweight_and_filtered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_workspace(tmp_path, monkeypatch)
+    headers = authenticated_headers()
+
+    with transaction() as con:
+        enabled_source_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,is_default) "
+                "VALUES('Active Feed','https://example.org/active.xml','rss',1,0)"
+            ).lastrowid
+        )
+        disabled_source_id = int(
+            con.execute(
+                "INSERT INTO sources(name,url,kind,enabled,is_default) "
+                "VALUES('Paused Feed','https://example.org/paused.xml','rss',0,0)"
+            ).lastrowid
+        )
+        _seed_candidate(
+            con,
+            title="Paused Source Pick",
+            author="Paused Author",
+            score=96.0,
+            source_id=disabled_source_id,
+            status="recommended",
+            genres=["Disabled Source Genre"],
+        )
+        quarantined_id = _seed_candidate(
+            con,
+            title="Quarantined Pick",
+            author="Quarantined Author",
+            score=94.0,
+            source_id=enabled_source_id,
+            status="recommended",
+            genres=["Quarantined Genre"],
+        )
+        con.execute(
+            "UPDATE candidate_quality SET quality_status='quarantine' WHERE candidate_id=?",
+            (quarantined_id,),
+        )
+
+    llm_calls: list[Any] = []
+
+    def fail_llm(*args, **kwargs):
+        llm_calls.append((args, kwargs))
+        raise AssertionError("view=sources overview must never call LLM reranking")
+
+    monkeypatch.setattr(main_module, "rerank_with_llm_sync", fail_llm)
+    monkeypatch.setattr(llm_reranker, "rerank_with_llm_sync", fail_llm)
+
+    connections = []
+    original_connect = main_module.connect
+    write_transactions = 0
+    original_transaction = engine_database.transaction
+
+    def tracking_connect():
+        con = original_connect()
+        connections.append(con)
+        return con
+
+    def tracking_transaction(*args, **kwargs):
+        nonlocal write_transactions
+        write_transactions += 1
+        return original_transaction(*args, **kwargs)
+
+    monkeypatch.setattr(main_module, "connect", tracking_connect)
+    monkeypatch.setattr(engine_database, "transaction", tracking_transaction)
+    monkeypatch.setattr(main_module, "transaction", tracking_transaction)
+
+    before_counts = _table_counts()
+    with TestClient(app, headers=headers) as client:
+        connections.clear()
+        write_transactions = 0
+        opt_in_res = client.get(
+            "/api/overview",
+            params={
+                "view": "sources",
+                "track_impressions": "false",
+                "include_recommendation_genres": "true",
+            },
+        )
+        default_res = client.get(
+            "/api/overview",
+            params={
+                "view": "sources",
+                "track_impressions": "false",
+            },
+        )
+
+    assert opt_in_res.status_code == 200
+    opt_in_payload = opt_in_res.json()
+    assert opt_in_payload["recommendations"] == []
+    assert opt_in_payload["recommendations_has_more"] is False
+    assert opt_in_payload["recommendation_run_id"] == ""
+    assert opt_in_payload["hydrated"] == {
+        "discover": False,
+        "saved": False,
+        "decisions": False,
+        "history": False,
+    }
+    assert opt_in_payload["recommendation_genres"] == [
+        "Fantasy",
+        "Science Fiction",
+        "Space Opera",
+    ]
+
+    assert default_res.status_code == 200
+    assert default_res.json()["recommendation_genres"] == []
+
+    assert llm_calls == []
+    assert write_transactions == 0
+    assert len(connections) == 2  # One connection per /api/overview request
+    assert _table_counts() == before_counts
+

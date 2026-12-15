@@ -464,34 +464,23 @@ def test_shortlist_restore_decoupled_from_librarr_handoffs_and_coordinates_outco
         assert removed_one.status_code == 200
         restore_decision_id = removed_one.json()["decision_id"]
 
-        # Explicit save outcome is retracted on restore, while librarr_imports ledger AND 0.7 librarr_import outcome stay intact!
+        # Explicit save and librarr_import outcomes are cleared on restore while librarr_imports ledger stays intact.
         assert (
             row(
                 "SELECT COUNT(*) count FROM recommendation_outcomes o "
                 "JOIN recommendation_events e ON e.id = o.event_id "
-                "WHERE e.candidate_id=1 AND o.label_kind='explicit_feedback'"
+                "WHERE e.candidate_id=1 AND o.label_kind IN ('explicit_feedback', 'librarr_import')"
             )["count"]
             == 0
-        )
-        assert (
-            row(
-                "SELECT label,label_kind,confidence FROM recommendation_outcomes o "
-                "JOIN recommendation_events e ON e.id = o.event_id "
-                "WHERE e.candidate_id=1 AND o.label_kind='librarr_import'"
-            )
-            == {"label": 1.0, "label_kind": "librarr_import", "confidence": 0.7}
         )
         assert row("SELECT COUNT(*) count FROM librarr_imports WHERE candidate_id=1")["count"] == 2
 
         with transaction() as con:
             evidence_after = load_decision_evidence(con, run_id)
             unacted = load_unacted_visible_impression_counts(con)
-        assert any(
-            item["candidate_id"] == 1 and item["label_kind"] == "librarr_import"
-            for item in evidence_after["outcomes"]
-        )
         assert not any(
-            item["candidate_id"] == 1 and item["label_kind"] == "explicit_feedback"
+            item["candidate_id"] == 1
+            and item["label_kind"] in {"explicit_feedback", "librarr_import"}
             for item in evidence_after["outcomes"]
         )
         # Restore remains neutral for impression fatigue.
@@ -613,7 +602,8 @@ def test_wishlist_retry_idempotency_by_book_and_media_format_and_concurrent_rest
         assert len(primary_calls) == 2
 
         # 4. Removing from Shortlist (restore) and re-shortlisting (save) preserves the completed handoff:
-        #    re-importing the same (book, audiobook) returns duplicate=True with zero upstream requests or extra events.
+        #    re-importing the same (book, audiobook) returns duplicate=True with zero upstream requests,
+        #    while re-recording the active librarr_import outcome that restore cleared.
         restored = client.post("/api/recommendations/1/feedback", json={"action": "restore"})
         assert restored.status_code == 200
         assert row("SELECT COUNT(*) count FROM librarr_imports WHERE idempotency_key=?", (first_key,))["count"] == 1
@@ -629,7 +619,7 @@ def test_wishlist_retry_idempotency_by_book_and_media_format_and_concurrent_rest
         }
         assert len(primary_calls) == 2
         assert (
-            row("SELECT COUNT(*) count FROM recommendation_events WHERE candidate_id=1 AND event_type='librarr_import'")[
+            row("SELECT COUNT(*) count FROM recommendation_outcomes o JOIN recommendation_events e ON e.id=o.event_id WHERE e.candidate_id=1 AND o.label_kind='librarr_import'")[
                 "count"
             ]
             == 1
@@ -1133,7 +1123,7 @@ def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(data
             },
         ]
 
-        # Restore retracts explicit_feedback while keeping Run 1's 0.7 librarr_import outcome;
+        # Restore clears explicit_feedback and librarr_import outcomes;
         # Undo restores status='imported' (even from dormant 'new') with Run 1 provenance and no duplicates.
         restore_1 = client.post(
             f"/api/recommendations/{target_id}/feedback",
@@ -1143,20 +1133,16 @@ def test_two_runs_same_book_repeated_librarr_handoff_undo_and_archive_purge(data
         restore_1_decision = restore_1.json()["decision_id"]
         with transaction() as con:
             con.execute("UPDATE candidates SET status='new' WHERE id=?", (target_id,))
-        assert rows(
-            "SELECT i.run_id, o.label_kind, o.label, o.confidence "
-            "FROM recommendation_outcomes o "
-            "JOIN recommendation_impressions i ON i.id=o.impression_id "
-            "WHERE i.candidate_id=?",
-            (target_id,),
-        ) == [
-            {
-                "run_id": run_1,
-                "label_kind": "librarr_import",
-                "label": 1.0,
-                "confidence": 0.7,
-            }
-        ]
+        assert (
+            rows(
+                "SELECT i.run_id, o.label_kind, o.label, o.confidence "
+                "FROM recommendation_outcomes o "
+                "JOIN recommendation_impressions i ON i.id=o.impression_id "
+                "WHERE i.candidate_id=?",
+                (target_id,),
+            )
+            == []
+        )
 
         undo_1 = client.post(
             f"/api/recommendations/{target_id}/undo",

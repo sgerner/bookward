@@ -3,14 +3,17 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
 	buildReadHistoryDateFocusFallbacks,
+	buildReadHistoryExclusionFocusFallbacks,
 	buildReadHistoryReviewFocusFallbacks,
 	captureReadHistoryDateFocus,
+	captureReadHistoryExclusionFocus,
 	captureReadHistoryReviewFocus,
 	captureRetryFocusContext,
 	isDocumentFocusLost,
 	parkRetryFocusTarget,
 	reconcilePendingFocusAfterUpdate,
 	reconcileReadHistoryDateFocus,
+	reconcileReadHistoryExclusionFocus,
 	reconcileReadHistoryReviewFocus,
 	reconcileRetryFocusAfterUpdate,
 	resolvePendingActionFallback,
@@ -449,6 +452,118 @@ describe('pending-focus unit utilities (reusing modal-focus primitives)', () => 
 		});
 		expect(ratingFilterSelect.focus).toHaveBeenCalledWith({ preventScroll: true });
 		expect(doc.activeElement).toBe(ratingFilterSelect);
+	});
+
+	it('reconciles Read History exclusion toggle focus across kept buttons, manual Tab moves, adjacent cards, recommendations filter, and heading fallback', () => {
+		const doc = setupMockDoc();
+		const toggle42 = new MockHTMLElement({ tagName: 'BUTTON' });
+		const toggle77 = new MockHTMLElement({ tagName: 'BUTTON' });
+		const remainingToggle = new MockHTMLElement({ tagName: 'BUTTON' });
+		const recsFilter = new MockHTMLElement({ tagName: 'SELECT' });
+		const heading = new MockHTMLElement({ tagName: 'H1', attrs: { tabindex: '-1' } });
+
+		doc.elements.set('[data-exclude-recs-toggle="42"]', toggle42);
+		doc.elements.set('[data-exclude-recs-toggle="77"]', toggle77);
+		doc.elements.set(
+			'[data-exclude-recs-toggle]:not([data-exclude-recs-toggle="42"])',
+			remainingToggle
+		);
+		doc.elements.set('#reading-history-recommendations-filter', recsFilter);
+		doc.elements.set('[data-view-heading]', heading);
+
+		// 1. Captures focus only when the item's exclusion toggle is active
+		doc.activeElement = toggle77;
+		expect(captureReadHistoryExclusionFocus(doc, 42)).toBe(false);
+		doc.activeElement = toggle42;
+		expect(captureReadHistoryExclusionFocus(doc, 42)).toBe(true);
+
+		// 2. Keeps focus on the same toggle if still mounted and focused
+		reconcileReadHistoryExclusionFocus({
+			doc,
+			itemId: 42,
+			hadFocus: true,
+			fallback: buildReadHistoryExclusionFocusFallbacks({ itemId: 42, nextFocusId: 77 })
+		});
+		expect(toggle42.focus).not.toHaveBeenCalled();
+		expect(doc.activeElement).toBe(toggle42);
+
+		// 3. Preserves manual Tab move to another focusable control before tick() runs
+		const otherControl = new MockHTMLElement({ tagName: 'INPUT' });
+		doc.activeElement = otherControl;
+		reconcileReadHistoryExclusionFocus({
+			doc,
+			itemId: 42,
+			hadFocus: true,
+			fallback: buildReadHistoryExclusionFocusFallbacks({ itemId: 42, nextFocusId: 77 })
+		});
+		expect(toggle42.focus).not.toHaveBeenCalled();
+		expect(toggle77.focus).not.toHaveBeenCalled();
+		expect(doc.activeElement).toBe(otherControl);
+
+		// 4. Restores same toggle if still mounted and focus dropped to document.body
+		doc.activeElement = doc.body;
+		reconcileReadHistoryExclusionFocus({
+			doc,
+			itemId: 42,
+			hadFocus: true,
+			fallback: buildReadHistoryExclusionFocusFallbacks({ itemId: 42, nextFocusId: 77 })
+		});
+		expect(toggle42.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(toggle42);
+
+		// 5. Fallback order when card 42 unmounts: nextFocusId -> remaining toggle -> #reading-history-recommendations-filter -> heading
+		const fallbacks = buildReadHistoryExclusionFocusFallbacks({ itemId: 42, nextFocusId: 77 });
+		expect(fallbacks[0]).toBe('[data-exclude-recs-toggle="77"]');
+		expect(fallbacks[1]).toBe('[data-exclude-recs-toggle]:not([data-exclude-recs-toggle="42"])');
+		expect(fallbacks[2]).toBe('#reading-history-recommendations-filter');
+		expect(fallbacks.at(-1)).toBe('[data-view-heading]');
+
+		doc.elements.delete('[data-exclude-recs-toggle="42"]');
+		doc.activeElement = doc.body;
+		reconcileReadHistoryExclusionFocus({
+			doc,
+			itemId: 42,
+			hadFocus: true,
+			fallback: fallbacks
+		});
+		expect(toggle77.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(toggle77);
+
+		// 6. Falls back to any remaining toggle when nextFocusId is unavailable
+		doc.elements.delete('[data-exclude-recs-toggle="77"]');
+		doc.activeElement = doc.body;
+		reconcileReadHistoryExclusionFocus({
+			doc,
+			itemId: 42,
+			hadFocus: true,
+			fallback: fallbacks
+		});
+		expect(remainingToggle.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(remainingToggle);
+
+		// 7. Falls back to #reading-history-recommendations-filter when last card unmounts
+		doc.elements.delete('[data-exclude-recs-toggle]:not([data-exclude-recs-toggle="42"])');
+		doc.activeElement = doc.body;
+		reconcileReadHistoryExclusionFocus({
+			doc,
+			itemId: 42,
+			hadFocus: true,
+			fallback: buildReadHistoryExclusionFocusFallbacks({ itemId: 42, nextFocusId: null })
+		});
+		expect(recsFilter.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(recsFilter);
+
+		// 8. Falls back to [data-view-heading] when filter selects are absent
+		doc.elements.delete('#reading-history-recommendations-filter');
+		doc.activeElement = doc.body;
+		reconcileReadHistoryExclusionFocus({
+			doc,
+			itemId: 42,
+			hadFocus: true,
+			fallback: buildReadHistoryExclusionFocusFallbacks({ itemId: 42, nextFocusId: null })
+		});
+		expect(heading.focus).toHaveBeenCalledWith({ preventScroll: true });
+		expect(doc.activeElement).toBe(heading);
 	});
 
 	it('restores retry focus to remounted retry button on failure, moves to loaded content on recovery, respects manual Tab, and contains modal scope', () => {

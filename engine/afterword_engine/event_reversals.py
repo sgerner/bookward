@@ -49,6 +49,11 @@ SHORTLIST_OUTCOME_LABEL_KINDS: tuple[str, ...] = (
     "librarr_import",
 )
 
+FEEDBACK_DECISION_OUTCOME_LABEL_KINDS: tuple[str, ...] = (
+    *SHORTLIST_OUTCOME_LABEL_KINDS,
+    "dnf",
+)
+
 
 def _validate_alias(alias: str) -> str:
     if not _SQL_ALIAS_RE.fullmatch(alias):
