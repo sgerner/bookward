@@ -190,6 +190,22 @@ def active_rejected_candidate_sql(
     )
 
 
+def active_dnf_candidate_sql(
+    candidate_alias: str = "c",
+    feedback_alias: str = "f",
+) -> str:
+    """Match `status='dnf'` candidates whose newest active feedback is `dnf`."""
+    cand = _validate_alias(candidate_alias)
+    fb = _validate_alias(feedback_alias)
+    return (
+        f"({cand}.status='dnf' AND COALESCE(("
+        f"SELECT {fb}.action FROM feedback {fb} "
+        f"WHERE {fb}.candidate_id={cand}.id AND {feedback_active_sql(fb)} "
+        f"ORDER BY {fb}.id DESC LIMIT 1"
+        f"),'')='dnf')"
+    )
+
+
 def is_undo_compensation_event(event: EventRowLike) -> bool:
     """Return True when `event` is a synthetic Undo compensation fallback."""
     if str(_row_get(event, "event_key") or "").startswith("undo-feedback:"):

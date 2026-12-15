@@ -585,6 +585,7 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         resolve_eligible_candidate_sources,
     )
     from .event_reversals import (
+        active_dnf_candidate_sql,
         active_rejected_candidate_sql,
         event_active_embedding_signal_sql,
         feedback_active_sql,
@@ -640,14 +641,14 @@ def _load_scoring_inputs_stage(*, expected_fence: EmbeddingTargetFence | None = 
         "OR (c.status IN ('new','recommended','maybe_later') "
         "    AND q.quality_status='accepted' "
         f"    AND (COALESCE(s.enabled, 0)=1 {cs_enabled_clause})) "
-        f"OR ({active_rejected_candidate_sql('c', 'f')} "
+        f"OR (({active_rejected_candidate_sql('c', 'f')} OR {active_dnf_candidate_sql('c', 'f')}) "
         "    AND q.quality_status='accepted' "
         f"    AND (COALESCE(s.enabled, 0)=1 {cs_enabled_clause}))"
     )
     source_gated_candidates = [
         item
         for item in candidates
-        if item["status"] in {"new", "recommended", "maybe_later", "rejected"}
+        if item["status"] in {"new", "recommended", "maybe_later", "rejected", "dnf"}
     ]
     eligible_sources = resolve_eligible_candidate_sources(source_gated_candidates)
     discover_eligible_ids = {
