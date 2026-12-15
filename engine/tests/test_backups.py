@@ -367,7 +367,14 @@ def test_restore_secondary_rollback_failure_chains_error_and_cleans_unswapped_st
             return staged
         raise OSError("rollback stage copy failed")
 
-    def fail_live_swap(staged: Path, key_source: Path | None = None) -> None:
+    def fail_live_swap(
+        staged: Path,
+        key_source: Path | None = None,
+        *,
+        before_swap=None,
+    ) -> None:
+        if before_swap is not None:
+            before_swap()
         Path(f"{staged}-wal").write_bytes(b"unswapped wal")
         raise primary_error
 
@@ -550,7 +557,9 @@ def test_restore_backup_crash_injection_across_each_step(
 
             mp.setattr(backups, "_write_restore_journal", write_then_crash)
         elif crash_step == "mid_swap":
-            def crash_mid_swap(staged, key_source=None, **_kwargs):
+            def crash_mid_swap(staged, key_source=None, *, before_swap=None, **_kwargs):
+                if before_swap is not None:
+                    before_swap()
                 assert key_source is not None
                 (database / "secret.key").write_bytes(key_source.read_bytes())
                 Path(settings.db).write_bytes(b"SQLite format 3\x00torn-mid-swap-pages")
@@ -611,7 +620,11 @@ def test_mid_swap_crash_without_safety_key_sidecar_prevents_key_database_mismatc
         )
     original_key_bytes = (database / "secret.key").read_bytes()
 
-    def crash_after_losing_safety_sidecar(staged, key_source=None, **_kwargs):
+    def crash_after_losing_safety_sidecar(
+        staged, key_source=None, *, before_swap=None, **_kwargs
+    ):
+        if before_swap is not None:
+            before_swap()
         journal = backups._restore_journal_path()
         safety_id, _, _ = backups._read_restore_journal_meta(journal)
         safety_sidecar = database / "backups" / f"{safety_id}.secret.key"
@@ -972,12 +985,19 @@ def test_restore_backup_in_process_rollback_replaces_damaged_live_database(
     calls = 0
 
     def corrupt_on_initial_swap(
-        staged, key_source=None, *, rollback=False, clear_generated_key=False
+        staged,
+        key_source=None,
+        *,
+        rollback=False,
+        clear_generated_key=False,
+        before_swap=None,
     ):
         nonlocal calls
         calls += 1
         if calls == 1:
             assert rollback is False
+            if before_swap is not None:
+                before_swap()
             Path(settings.db).write_bytes(b"corrupt-mid-swap-bytes")
             raise OSError(28, "No space left on device")
         assert rollback is True
@@ -986,6 +1006,7 @@ def test_restore_backup_in_process_rollback_replaces_damaged_live_database(
             key_source,
             rollback=rollback,
             clear_generated_key=clear_generated_key,
+            before_swap=before_swap,
         )
 
     monkeypatch.setattr(backups, "_replace_live_database", corrupt_on_initial_swap)
@@ -2591,12 +2612,16 @@ def test_quiesce_timeout_with_live_jobs_finalizes_status_or_fences_post_swap_wri
     real_replace = backups._replace_live_database
     swap_calls = 0
 
-    def fail_primary_swap(staged: Path, key_source: Path | None = None, **kwargs) -> None:
+    def fail_primary_swap(
+        staged: Path, key_source: Path | None = None, *, before_swap=None, **kwargs
+    ) -> None:
         nonlocal swap_calls
         swap_calls += 1
         if swap_calls == 1:
+            if before_swap is not None:
+                before_swap()
             raise OSError("simulated swap failure after quiesce timeout")
-        real_replace(staged, key_source, **kwargs)
+        real_replace(staged, key_source, before_swap=before_swap, **kwargs)
 
     monkeypatch.setattr(backups, "_replace_live_database", fail_primary_swap)
 
@@ -2702,13 +2727,15 @@ def test_rollback_after_replace_failure_advances_epoch_migrates_schema_and_prese
     calls = 0
 
     def fail_first_swap(
-        staged: Path, key_source: Path | None = None, **kwargs
+        staged: Path, key_source: Path | None = None, *, before_swap=None, **kwargs
     ) -> None:
         nonlocal calls
         calls += 1
         if calls == 1:
+            if before_swap is not None:
+                before_swap()
             raise OSError("simulated pre-rename swap failure")
-        real_replace(staged, key_source, **kwargs)
+        real_replace(staged, key_source, before_swap=before_swap, **kwargs)
 
     monkeypatch.setattr(
         backups, "_create_snapshot_unlocked", create_older_schema_safety_snapshot
@@ -4772,7 +4799,11 @@ def test_interrupted_restore_fresh_registry_and_confirmed_manual_backup_retain_s
     with profile_scope(reader_a["profile_id"]):
         live_a = profile_database_path()
 
-        def crash_unlinking_live(staged, key_source=None, **_kwargs):
+        def crash_unlinking_live(
+            staged, key_source=None, *, before_swap=None, **_kwargs
+        ):
+            if before_swap is not None:
+                before_swap()
             assert key_source is not None
             live_a.unlink(missing_ok=True)
             staged.unlink(missing_ok=True)
@@ -6443,3 +6474,88 @@ def test_stage_restored_database_handles_legacy_notification_deliveries_schema(
             check.close()
     finally:
         staged.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("lock_mode", ["wal_read_transaction", "write_lock"])
+def test_restore_checkpoint_lock_leaves_live_db_unfenced_and_skips_rollback(
+    database, monkeypatch, lock_mode: str
+):
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,source) VALUES(?,?,?)",
+            ("Snapshot only book", "Reader", "test"),
+        )
+    selected = backups.create_backup()
+    with transaction() as con:
+        con.execute("DELETE FROM reads WHERE title='Snapshot only book'")
+        con.execute(
+            "INSERT INTO reads(title,author,source) VALUES(?,?,?)",
+            ("Live before restore", "Reader", "test"),
+        )
+    live_path = Path(settings.db)
+    assert backups.recovery_hold_active() is False
+
+    real_sqlite_connect = sqlite3.connect
+
+    def clamped_sqlite_connect(*args, **kwargs):
+        if "timeout" in kwargs and kwargs["timeout"] > 0.05:
+            kwargs["timeout"] = 0.05
+        return real_sqlite_connect(*args, **kwargs)
+
+    monkeypatch.setattr(backups.sqlite3, "connect", clamped_sqlite_connect)
+
+    replace_calls = 0
+    real_replace = backups._replace_live_database
+
+    def counting_replace(*args, **kwargs):
+        nonlocal replace_calls
+        replace_calls += 1
+        return real_replace(*args, **kwargs)
+
+    monkeypatch.setattr(backups, "_replace_live_database", counting_replace)
+
+    external = real_sqlite_connect(live_path, timeout=5, isolation_level=None)
+    try:
+        if lock_mode == "wal_read_transaction":
+            external.execute("BEGIN")
+            external.execute("SELECT COUNT(*) FROM reads").fetchone()
+            with transaction() as con:
+                con.execute(
+                    "INSERT INTO reads(title,author,source) VALUES(?,?,?)",
+                    ("Uncheckpointed WAL row", "Reader", "test"),
+                )
+        else:
+            external.execute("BEGIN IMMEDIATE")
+
+        with pytest.raises(
+            backups.BackupError,
+            match=r"The active database could not be safely closed for restore\.",
+        ):
+            backups.restore_backup(selected["id"])
+    finally:
+        external.execute("ROLLBACK")
+        external.close()
+
+    assert replace_calls == 1
+    assert backups.has_restore_journal() is False
+    assert not backups._restore_journal_path().exists()
+    assert backups.recovery_hold_active() is False
+    assert row("SELECT value FROM settings WHERE key='backup_recovery_hold'") is None
+    if lock_mode == "wal_read_transaction":
+        assert (
+            backups.backup_status()["last_error"]
+            == "Restore failed; the previous database remains active. "
+            "The active database could not be safely closed for restore."
+        )
+    else:
+        assert backups.backup_status()["last_error"] is None
+    with connect() as con:
+        titles = {
+            item["title"]
+            for item in con.execute("SELECT title FROM reads").fetchall()
+        }
+    assert "Live before restore" in titles
+    if lock_mode == "wal_read_transaction":
+        assert "Uncheckpointed WAL row" in titles
+    assert "Snapshot only book" not in titles
+

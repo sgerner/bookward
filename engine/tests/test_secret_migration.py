@@ -1503,11 +1503,13 @@ def test_inline_rollback_and_clear_journal_recover_generated_key_with_unreadable
         real_replace = backups._replace_live_database
         fail_once = {"armed": True}
 
-        def crash_first_replace(*args, **kwargs):
+        def crash_first_replace(*args, before_swap=None, **kwargs):
             if fail_once["armed"]:
                 fail_once["armed"] = False
+                if before_swap is not None:
+                    before_swap()
                 raise OSError("simulated mid-swap disk error")
-            return real_replace(*args, **kwargs)
+            return real_replace(*args, before_swap=before_swap, **kwargs)
 
         monkeypatch.setattr(backups, "_replace_live_database", crash_first_replace)
         with pytest.raises(backups.BackupError):
