@@ -28,17 +28,21 @@ import httpx
 
 from .config import settings
 from .database import (
+    SAVED_FILTER_PRESETS_SETTING_KEY,
     RestoreEpochError,
+    connect,
     fenced_async,
     is_book_author_muted,
     muted_author_keys,
     row,
     rows,
+    saved_filter_presets_list,
     transaction,
     upsert_setting,
 )
 from .identity import (
     ReadIdentityIndex,
+    StartedSeriesIndex,
     WorkIdentityIndex,
     book_row_exact_and_prefix_match_keys,
 )
@@ -47,7 +51,9 @@ from .ingestion import (
     read_identity_rows_with_current_verified_work_ids,
     resolve_eligible_candidate_sources,
 )
+from .publication_year_metadata import attach_publication_years
 from .quality import _projected_verified_identity_row, active_decision_identity_index
+from .recommendation_filters import _matches_recommendation_filter
 from .security import (
     BLOCKED_HOSTS,
     PINNED_MAX_CONNECT_ATTEMPTS,
@@ -147,6 +153,7 @@ def digest_config(values: dict | None = None) -> dict:
         "minimum_score": _float(values.get("digest_minimum_score"), 80, 0, 100),
         "maximum_books": _int(values.get("digest_maximum_books"), 5, 1, 20),
         "only_new": _bool(values.get("digest_only_new"), True),
+        "filter_preset_id": str(values.get("digest_filter_preset_id") or "").strip(),
         "app_url": str(
             values.get("digest_app_url") or settings.public_url or "http://localhost:5173"
         ).rstrip("/"),
@@ -166,7 +173,44 @@ def digest_config(values: dict | None = None) -> dict:
     }
 
 
-def validate_digest_config(config: dict, *, previous: dict | None = None) -> None:
+def resolve_digest_filter_preset(
+    config: dict,
+    *,
+    values: dict | None = None,
+    connection=None,
+    presets: list[dict[str, object]] | None = None,
+) -> tuple[dict[str, object] | None, bool]:
+    """Resolve the configured Discover saved view for a digest.
+
+    Returns ``(preset, missing)``. When no ``filter_preset_id`` is configured,
+    returns ``(None, False)``. When a configured ID no longer exists (or does
+    not target ``discover``), returns ``(None, True)`` so callers can fall back
+    safely without crashing scheduled runs.
+    """
+
+    preset_id = str(config.get("filter_preset_id") or "").strip()
+    if not preset_id:
+        return None, False
+    if presets is None:
+        if values is not None and SAVED_FILTER_PRESETS_SETTING_KEY in values:
+            presets = saved_filter_presets_list(private=values)
+        else:
+            presets = saved_filter_presets_list(connection=connection)
+    for item in presets:
+        if (
+            str(item.get("id") or "") == preset_id
+            and str(item.get("view") or "") == "discover"
+        ):
+            return dict(item), False
+    return None, True
+
+
+def validate_digest_config(
+    config: dict,
+    *,
+    previous: dict | None = None,
+    presets: list[dict[str, object]] | None = None,
+) -> None:
     """Validate user-provided settings before they are persisted."""
 
     try:
@@ -249,6 +293,31 @@ def validate_digest_config(config: dict, *, previous: dict | None = None) -> Non
     generic_webhook = str(config.get("webhook_url") or "").strip()
     if "webhook" in channels_to_validate or generic_webhook:
         validate_digest_channel_credentials(config, "webhook")
+    filter_preset_id = str(config.get("filter_preset_id") or "").strip()
+    if filter_preset_id:
+        prev_preset_id = (
+            str(previous.get("filter_preset_id") or "").strip()
+            if previous is not None
+            else ""
+        )
+        disabling_schedule = (
+            previous is not None
+            and _bool(previous.get("enabled"), False)
+            and not enabled
+        )
+        if not (disabling_schedule and filter_preset_id == prev_preset_id):
+            available_presets = (
+                presets if presets is not None else saved_filter_presets_list()
+            )
+            matched = any(
+                str(item.get("id") or "") == filter_preset_id
+                and str(item.get("view") or "") == "discover"
+                for item in available_presets
+            )
+            if not matched:
+                raise ValueError(
+                    "Digest saved view must match an existing Discover saved view"
+                )
 
 
 def validate_digest_channel_credentials(config: dict, channel: str) -> None:
@@ -611,7 +680,12 @@ def digest_is_due(values: dict | None = None, at: datetime | None = None) -> boo
     return True
 
 
-def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
+def _candidate_rows(
+    config: dict,
+    include_seen: bool = False,
+    *,
+    preset: dict[str, object] | None = None,
+) -> list[dict]:
     params: list = [config["minimum_score"]]
     try:
         has_candidate_sources = bool(
@@ -670,9 +744,33 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
         if "no such table: read_metadata" not in str(exc).casefold():
             raise
         read_metadata = []
-    read_index = ReadIdentityIndex.from_reads(
-        read_identity_rows_with_current_verified_work_ids(read_rows, read_metadata)
+    projected_reads = read_identity_rows_with_current_verified_work_ids(
+        read_rows, read_metadata
     )
+    read_index = ReadIdentityIndex.from_reads(projected_reads)
+    raw_preset_filters = preset.get("filters") if isinstance(preset, dict) else None
+    preset_filters = raw_preset_filters if isinstance(raw_preset_filters, dict) else None
+    started_series: StartedSeriesIndex | None = None
+    if preset_filters is not None and str(
+        preset_filters.get("series_mode") or "all"
+    ).strip().lower() in {"standalone", "started_series"}:
+        started_series = StartedSeriesIndex.from_reads(projected_reads)
+    read_author_keys = read_index.read_author_keys
+    if (
+        preset_filters is not None
+        and result
+        and (
+            preset_filters.get("published_after") is not None
+            or preset_filters.get("published_before") is not None
+            or str(preset_filters.get("release_status") or "all").strip().lower()
+            in {"published", "upcoming"}
+        )
+    ):
+        try:
+            with connect() as pub_con:
+                attach_publication_years(pub_con, [], result)
+        except sqlite3.OperationalError:
+            pass
     shortlist_index = WorkIdentityIndex()
     for srow in rows(
         "SELECT c.*,q.openlibrary_work_id quality_openlibrary_work_id,"
@@ -705,6 +803,47 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
             or seen_candidates.matches_keys(exact_keys, prefix_keys)
         ):
             continue
+        if preset_filters is not None:
+            raw_source_id = preset_filters.get("source_id")
+            preset_source_id = (
+                int(raw_source_id)
+                if isinstance(raw_source_id, int) and not isinstance(raw_source_id, bool)
+                else None
+            )
+            raw_after = preset_filters.get("published_after")
+            preset_after = (
+                int(raw_after)
+                if isinstance(raw_after, int) and not isinstance(raw_after, bool)
+                else None
+            )
+            raw_before = preset_filters.get("published_before")
+            preset_before = (
+                int(raw_before)
+                if isinstance(raw_before, int) and not isinstance(raw_before, bool)
+                else None
+            )
+            raw_excluded = preset_filters.get("exclude_genres")
+            preset_excluded = (
+                [str(g) for g in raw_excluded if isinstance(g, str)]
+                if isinstance(raw_excluded, list)
+                else None
+            )
+            if not _matches_recommendation_filter(
+                item,
+                search=str(preset_filters.get("q") or "") or None,
+                genre=str(preset_filters.get("genre") or "") or None,
+                exclude_genres=preset_excluded,
+                source_id=preset_source_id,
+                published_after=preset_after,
+                published_before=preset_before,
+                release_status=str(preset_filters.get("release_status") or "") or None,
+                length=str(preset_filters.get("length") or "") or None,
+                series_mode=str(preset_filters.get("series_mode") or "") or None,
+                started_series=started_series,
+                author_familiarity=str(preset_filters.get("author_familiarity") or "") or None,
+                read_author_keys=read_author_keys,
+            ):
+                continue
         selected.append(item)
         seen_candidates.add_keys(exact_keys, prefix_keys)
         if len(selected) >= config["maximum_books"]:
@@ -732,7 +871,8 @@ def _candidate_rows(config: dict, include_seen: bool = False) -> list[dict]:
 
 def digest_preview(values: dict | None = None) -> dict:
     config = digest_config(values)
-    items = _candidate_rows(config)
+    preset, preset_missing = resolve_digest_filter_preset(config, values=values)
+    items = _candidate_rows(config, preset=preset)
     return {
         "period": period_key(timezone_name=config["timezone"]),
         "items": items,
@@ -740,6 +880,9 @@ def digest_preview(values: dict | None = None) -> dict:
         "channels": config["channels"],
         "minimum_score": config["minimum_score"],
         "maximum_books": config["maximum_books"],
+        "filter_preset_id": config["filter_preset_id"],
+        "filter_preset_name": str(preset["name"]) if preset else None,
+        "filter_preset_missing": preset_missing,
     }
 
 
@@ -779,14 +922,26 @@ def _select_digest_reason(item: dict) -> str:
     return ""
 
 
-def _lines(items: list[dict], config: dict, key: str, test: bool = False) -> str:
+def _lines(
+    items: list[dict],
+    config: dict,
+    key: str,
+    test: bool = False,
+    *,
+    preset_name: str | None = None,
+) -> str:
     if test:
         return (
             "Bookward weekly digest test\n\n"
             "This is a test notification. Your digest channel is configured correctly.\n"
             f"Open Bookward: {config['app_url']}"
         )
-    lines = [f"Bookward · new recommendations ({key})", ""]
+    heading = (
+        f"Bookward · {preset_name} ({key})"
+        if preset_name
+        else f"Bookward · new recommendations ({key})"
+    )
+    lines = [heading, ""]
     for item in items:
         selected_reason = _select_digest_reason(item)
         reason = f" — {selected_reason}" if selected_reason else ""
@@ -795,8 +950,15 @@ def _lines(items: list[dict], config: dict, key: str, test: bool = False) -> str
     return "\n".join(lines)
 
 
-def _discord_payload(items: list[dict], config: dict, key: str, test=False) -> dict:
-    content = _lines(items, config, key, test)
+def _discord_payload(
+    items: list[dict],
+    config: dict,
+    key: str,
+    test=False,
+    *,
+    preset_name: str | None = None,
+) -> dict:
+    content = _lines(items, config, key, test, preset_name=preset_name)
     # Discord rejects content over 2,000 characters. The selection limit keeps
     # this uncommon, but truncate as a final guard for long titles/reasons.
     return {"username": "Bookward", "content": content[:1990], "allowed_mentions": {"parse": []}}
@@ -832,23 +994,40 @@ async def _send_discord(config: dict, payload: dict) -> str:
     return "discord webhook"
 
 
-def _webhook_title(items: list[dict], test: bool = False) -> str:
+def _webhook_title(
+    items: list[dict],
+    test: bool = False,
+    *,
+    preset_name: str | None = None,
+) -> str:
     if test:
         return "Bookward weekly digest test"
     count = len(items)
+    if preset_name:
+        return (
+            f"Bookward ({preset_name}): {count} new book "
+            f"recommendation{'s' if count != 1 else ''}"
+        )
     return f"Bookward: {count} new book recommendation{'s' if count != 1 else ''}"
 
 
-def _webhook_payload(items: list[dict], config: dict, key: str, test: bool = False) -> dict:
+def _webhook_payload(
+    items: list[dict],
+    config: dict,
+    key: str,
+    test: bool = False,
+    *,
+    preset_name: str | None = None,
+) -> dict:
     fmt = str(config.get("webhook_format") or "json").strip().lower()
     if fmt not in WEBHOOK_FORMATS:
         fmt = "json"
-    title = _webhook_title(items, test=test)
+    title = _webhook_title(items, test=test, preset_name=preset_name)
     if fmt == "text":
         return {
             "format": "text",
             "title": title,
-            "body": _lines(items, config, key, test),
+            "body": _lines(items, config, key, test, preset_name=preset_name),
         }
     body: dict = {
         "event": "digest.test" if test else "digest.weekly",
@@ -871,6 +1050,9 @@ def _webhook_payload(items: list[dict], config: dict, key: str, test: bool = Fal
             for item in items
         ],
     }
+    if not test and preset_name:
+        body["filter_preset_id"] = config.get("filter_preset_id") or ""
+        body["filter_preset_name"] = preset_name
     if test:
         body["message"] = _lines([], config, key, True)
     return {
@@ -1134,7 +1316,9 @@ async def send_digest(
             "deliveries": test_deliveries,
         }
     configured_channels = list(channels)
-    items = _candidate_rows(config)
+    preset, _ = resolve_digest_filter_preset(config, values=values)
+    preset_name = str(preset["name"]) if preset else None
+    items = _candidate_rows(config, preset=preset)
     existing_deliveries = {
         item["channel"]: item
         for item in rows(
@@ -1202,15 +1386,23 @@ async def send_digest(
             return {"status": "failed", "reason": "retry_limit_reached", "period": key, "items": len(items), "deliveries": []}
         return {"status": "skipped", "reason": "no_channels", "period": key, "items": len(items), "deliveries": []}
     candidate_ids = [int(item["id"]) for item in items]
-    body = _lines(items, config, key, test)
-    subject = "Bookward weekly digest test" if test else f"Bookward · {len(items)} new book recommendations"
+    body = _lines(items, config, key, test, preset_name=preset_name)
+    if test:
+        subject = "Bookward weekly digest test"
+    elif preset_name:
+        subject = (
+            f"Bookward · {preset_name}: {len(items)} new book "
+            f"recommendation{'s' if len(items) != 1 else ''}"
+        )
+    else:
+        subject = f"Bookward · {len(items)} new book recommendations"
     pending = []
     for channel in channels:
         if channel == "discord":
-            payload = _discord_payload(items, config, key, test)
+            payload = _discord_payload(items, config, key, test, preset_name=preset_name)
             recipient = "Discord webhook"
         elif channel == "webhook":
-            payload = _webhook_payload(items, config, key, test)
+            payload = _webhook_payload(items, config, key, test, preset_name=preset_name)
             recipient = "Webhook"
         else:
             payload = {"subject": subject, "body": body}
@@ -1313,6 +1505,9 @@ async def retry_delivery(delivery_id: str, values: dict | None = None) -> dict:
 
 def safe_digest_settings(values: dict | None = None, connection=None) -> dict:
     config = digest_config(values)
+    preset, preset_missing = resolve_digest_filter_preset(
+        config, values=values, connection=connection
+    )
     query = (
         "SELECT id,period_key,channel,status,error,created_at,updated_at,sent_at "
         "FROM notification_deliveries WHERE period_key NOT LIKE 'test-%' "
@@ -1346,6 +1541,9 @@ def safe_digest_settings(values: dict | None = None, connection=None) -> dict:
         "minimum_score": config["minimum_score"],
         "maximum_books": config["maximum_books"],
         "only_new": config["only_new"],
+        "filter_preset_id": config["filter_preset_id"],
+        "filter_preset_name": str(preset["name"]) if preset else None,
+        "filter_preset_missing": preset_missing,
         "app_url": config["app_url"],
         "discord_webhook_set": bool(config["discord_webhook_url"]),
         "email_to": config["email_to"],

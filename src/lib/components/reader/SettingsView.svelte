@@ -70,6 +70,7 @@
   import {
     canRunDigestNow,
     canTestDigestChannel,
+    formatDigestPresetSummary,
     hasSavedDigestChannelCredentials,
     hasUnsavedDigestChanges,
     sentDigestEditions,
@@ -77,6 +78,7 @@
     visibleDigestDeliveries,
     type DigestDeliverySummary,
   } from "#lib/digest-ui.js";
+  import { normalizeSavedFilterPresets } from "#lib/filter-presets.js";
   import {
     applyLlmRerankFormOverrides,
     llmCardStatus,
@@ -1266,6 +1268,7 @@
   let digestTimezoneOverride = $state<string | null>(null);
   let digestMinimumScoreOverride = $state<string | null>(null);
   let digestMaximumBooksOverride = $state<string | null>(null);
+  let digestFilterPresetIdOverride = $state<string | null>(null);
   let digestAppUrlOverride = $state<string | null>(null);
   let digestEmailToOverride = $state<string | null>(null);
   let digestEmailFromOverride = $state<string | null>(null);
@@ -1300,6 +1303,9 @@
     count: number;
     minimum_score: number;
     maximum_books: number;
+    filter_preset_id: string;
+    filter_preset_name: string | null;
+    filter_preset_missing: boolean;
   };
   let digestDiscordExpanded = $state(false);
   let digestEmailExpanded = $state(false);
@@ -1398,6 +1404,35 @@
       hasUnreadableDigestWebhook,
   );
   const digestSettings = $derived(profile.digest);
+  const discoverFilterPresets = $derived(
+    normalizeSavedFilterPresets(profile.saved_filter_presets ?? []).filter(
+      (preset) => preset.view === "discover",
+    ),
+  );
+  const savedDigestFilterPresetId = $derived(
+    String(digestSettings.filter_preset_id ?? "").trim(),
+  );
+  const savedDigestFilterPresetMissing = $derived(
+    Boolean(digestSettings.filter_preset_missing) ||
+      (savedDigestFilterPresetId !== "" &&
+        !discoverFilterPresets.some(
+          (preset) => preset.id === savedDigestFilterPresetId,
+        )),
+  );
+  const effectiveSavedDigestFilterPresetId = $derived(
+    savedDigestFilterPresetMissing ? "" : savedDigestFilterPresetId,
+  );
+  const digestFilterPresetId = $derived(
+    digestFilterPresetIdOverride ?? effectiveSavedDigestFilterPresetId,
+  );
+  const selectedDigestFilterPreset = $derived(
+    discoverFilterPresets.find((preset) => preset.id === digestFilterPresetId) ??
+      null,
+  );
+  const effectiveDigestSettings = $derived({
+    ...digestSettings,
+    filter_preset_missing: savedDigestFilterPresetMissing,
+  });
   const digestEnabled = $derived(
     digestEnabledOverride ?? digestSettings.enabled,
   );
@@ -1454,6 +1489,7 @@
     minimumScore: digestMinimumScore,
     maximumBooks: digestMaximumBooks,
     onlyNew: digestOnlyNew,
+    filterPresetId: digestFilterPresetId,
     appUrl: digestAppUrl,
     discordWebhook: digestDiscordWebhook,
     clearDiscord: digestClearDiscord,
@@ -1474,7 +1510,7 @@
     clearWebhookSecret: digestClearWebhookSecret,
   });
   const digestDirty = $derived(
-    hasUnsavedDigestChanges(digestSettings, digestDraft) ||
+    hasUnsavedDigestChanges(effectiveDigestSettings, digestDraft) ||
       (hasUnreadableDigestDiscord && digestClearDiscord) ||
       (hasUnreadableDigestSmtp && digestClearSmtpCredentials) ||
       (hasUnreadableDigestWebhookUrl && digestClearWebhook) ||
@@ -1510,8 +1546,8 @@
       ? "Loading matching books for weekly digest preview."
       : digestPreview
         ? digestPreview.count === 0
-          ? `Preview matched 0 books at minimum score ${digestPreview.minimum_score}.`
-          : `Preview matched ${digestPreview.count} book${digestPreview.count === 1 ? "" : "s"} at minimum score ${digestPreview.minimum_score}.`
+          ? `Preview matched 0 books${digestPreview.filter_preset_name ? ` in ${digestPreview.filter_preset_name}` : ""} at minimum score ${digestPreview.minimum_score}.`
+          : `Preview matched ${digestPreview.count} book${digestPreview.count === 1 ? "" : "s"}${digestPreview.filter_preset_name ? ` in ${digestPreview.filter_preset_name}` : ""} at minimum score ${digestPreview.minimum_score}.`
         : "",
   );
 
@@ -1548,6 +1584,16 @@
           typeof body?.maximum_books === "number"
             ? body.maximum_books
             : digestSettings.maximum_books,
+        filter_preset_id:
+          typeof body?.filter_preset_id === "string"
+            ? body.filter_preset_id.trim()
+            : "",
+        filter_preset_name:
+          typeof body?.filter_preset_name === "string" &&
+          body.filter_preset_name.trim()
+            ? body.filter_preset_name.trim()
+            : null,
+        filter_preset_missing: Boolean(body?.filter_preset_missing),
       };
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -1644,6 +1690,7 @@
       timezone: digestTimezoneOverride,
       minimumScore: digestMinimumScoreOverride,
       maximumBooks: digestMaximumBooksOverride,
+      filterPresetId: digestFilterPresetIdOverride,
       appUrl: digestAppUrlOverride,
       emailTo: digestEmailToOverride,
       emailFrom: digestEmailFromOverride,
@@ -1654,12 +1701,14 @@
     };
     const nextEnabled = formData.get("enabled") === "on";
     const nextOnlyNew = formData.get("onlyNew") === "on";
+    const nextFilterPresetId = String(formData.get("filterPresetId") ?? "").trim();
     const channels = formData.getAll("channels");
     const nextDiscord = channels.includes("discord");
     const nextEmail = channels.includes("email");
     const nextWebhook = channels.includes("webhook");
     digestEnabledOverride = nextEnabled;
     digestOnlyNewOverride = nextOnlyNew;
+    digestFilterPresetIdOverride = nextFilterPresetId;
     digestDiscordOverride = nextDiscord;
     digestEmailOverride = nextEmail;
     digestWebhookOverride = nextWebhook;
@@ -1675,6 +1724,7 @@
         digestTimezoneOverride = null;
         digestMinimumScoreOverride = null;
         digestMaximumBooksOverride = null;
+        digestFilterPresetIdOverride = null;
         digestAppUrlOverride = null;
         digestEmailToOverride = null;
         digestEmailFromOverride = null;
@@ -1707,6 +1757,7 @@
         digestTimezoneOverride = previousOverrides.timezone;
         digestMinimumScoreOverride = previousOverrides.minimumScore;
         digestMaximumBooksOverride = previousOverrides.maximumBooks;
+        digestFilterPresetIdOverride = previousOverrides.filterPresetId;
         digestAppUrlOverride = previousOverrides.appUrl;
         digestEmailToOverride = previousOverrides.emailTo;
         digestEmailFromOverride = previousOverrides.emailFrom;
@@ -4161,6 +4212,47 @@
               <label class="block min-w-0 text-sm font-medium text-surface-800-200 sm:col-span-2">Timezone<input class="input mt-2" name="timezone" value={digestTimezone} oninput={(event) => (digestTimezoneOverride = (event.currentTarget as HTMLInputElement).value)} placeholder="America/Phoenix" required /></label>
               <label class="block min-w-0 text-sm font-medium text-surface-800-200">Minimum match<input class="input mt-2" name="minimumScore" type="number" min="0" max="100" step="1" value={digestMinimumScore} oninput={(event) => (digestMinimumScoreOverride = (event.currentTarget as HTMLInputElement).value)} required /></label>
               <label class="block min-w-0 text-sm font-medium text-surface-800-200">Books per digest<input class="input mt-2" name="maximumBooks" type="number" min="1" max="20" step="1" value={digestMaximumBooks} oninput={(event) => (digestMaximumBooksOverride = (event.currentTarget as HTMLInputElement).value)} required /></label>
+              <div class="min-w-0 sm:col-span-2">
+                <label class="block min-w-0 text-sm font-medium text-surface-800-200">
+                  Saved view
+                  <select
+                    class="select mt-2"
+                    name="filterPresetId"
+                    value={digestFilterPresetId}
+                    onchange={(event) =>
+                      (digestFilterPresetIdOverride = (
+                        event.currentTarget as HTMLSelectElement
+                      ).value)}
+                  >
+                    <option value="" selected={digestFilterPresetId === ""}>All recommendations</option>
+                    {#each discoverFilterPresets as preset (preset.id)}
+                      <option
+                        value={preset.id}
+                        selected={digestFilterPresetId === preset.id}
+                      >
+                        {preset.name}
+                      </option>
+                    {/each}
+                  </select>
+                </label>
+                {#if selectedDigestFilterPreset}
+                  <p class="mt-1.5 text-xs text-surface-700-300">
+                    {formatDigestPresetSummary(selectedDigestFilterPreset)}
+                  </p>
+                {:else if savedDigestFilterPresetMissing && digestFilterPresetId === ""}
+                  <p class="mt-2 border-l-2 border-warning-500 preset-tonal-warning p-2.5 text-xs leading-5 text-surface-900-100">
+                    Your previously selected Discover saved view was deleted. Weekly digests currently fall back to all recommendations. Save settings to clear this notice or pick another view.
+                  </p>
+                {:else if discoverFilterPresets.length === 0}
+                  <p class="mt-1.5 text-xs text-surface-700-300">
+                    Save a filtered view in Discover to scope your weekly digest.
+                  </p>
+                {:else}
+                  <p class="mt-1.5 text-xs text-surface-700-300">
+                    Choose a saved Discover view to scope weekly picks, or include all recommendations.
+                  </p>
+                {/if}
+              </div>
             </div>
             <div class="relative mt-4 flex min-w-0 items-center justify-between gap-4 border-t border-surface-300-700/40 pt-4 text-sm font-medium text-surface-800-200">
               <div class="min-w-0 flex-1">
@@ -4340,15 +4432,15 @@
         Preview matching books
       </button>
       {#each ["discord", "email", "webhook"] as const as channel}
-        {#if shouldShowDigestTestButton(digestSettings, digestDraft, channel)}<form method="POST" action="?/sendDigestTest" aria-labelledby={`settings-digest-test-${channel}-button`} use:enhance={setPending(`digest-test-${channel}`)}>
+        {#if shouldShowDigestTestButton(effectiveDigestSettings, digestDraft, channel)}<form method="POST" action="?/sendDigestTest" aria-labelledby={`settings-digest-test-${channel}-button`} use:enhance={setPending(`digest-test-${channel}`)}>
           <ProfileField profileId={data.user?.profile_id} view={activeView} />
           <input type="hidden" name="channel" value={channel} />
-          <button id={`settings-digest-test-${channel}-button`} class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(digestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else if channel === "discord"}<MessageCircle size={15} />{:else if channel === "webhook"}<Link2 size={15} />{:else}<Mail size={15} />{/if} Send {channel} test</button>
+          <button id={`settings-digest-test-${channel}-button`} class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" type="submit" disabled={!canTestDigestChannel(effectiveDigestSettings, digestDraft, channel)} aria-disabled={isPending(`digest-test-${channel}`)} aria-busy={isPending(`digest-test-${channel}`)}>{#if isPending(`digest-test-${channel}`)}<RefreshCw size={15} class="animate-spin" />{:else if channel === "discord"}<MessageCircle size={15} />{:else if channel === "webhook"}<Link2 size={15} />{:else}<Mail size={15} />{/if} Send {channel} test</button>
         </form>{/if}
       {/each}
       <form method="POST" action="?/runDigest" aria-labelledby="settings-run-digest-button" use:enhance={setPending("digest-run")} class="sm:ml-auto">
         <ProfileField profileId={data.user?.profile_id} view={activeView} />
-        <button id="settings-run-digest-button" class="btn btn-sm btn-reflow min-h-10 preset-filled-tertiary-500" type="submit" disabled={!canRunDigestNow(digestSettings, digestDraft)} aria-disabled={isPending("digest-run")} aria-busy={isPending("digest-run")}>{#if isPending("digest-run")}<RefreshCw size={15} class="animate-spin" />{:else}<Send size={15} />{/if} Run digest now</button>
+        <button id="settings-run-digest-button" class="btn btn-sm btn-reflow min-h-10 preset-filled-tertiary-500" type="submit" disabled={!canRunDigestNow(effectiveDigestSettings, digestDraft)} aria-disabled={isPending("digest-run")} aria-busy={isPending("digest-run")}>{#if isPending("digest-run")}<RefreshCw size={15} class="animate-spin" />{:else}<Send size={15} />{/if} Run digest now</button>
       </form>
     </div>
     <StatusRegion
@@ -4362,9 +4454,9 @@
         <div class="flex min-w-0 flex-wrap items-center justify-between gap-2">
           <p class="min-w-0 font-medium text-surface-950-50">
             {#if digestPreview.count === 0}
-              0 matching books (score ≥ {digestPreview.minimum_score})
+              0 matching books{#if digestPreview.filter_preset_name}{` in ${digestPreview.filter_preset_name}`}{/if} (score ≥ {digestPreview.minimum_score})
             {:else}
-              {digestPreview.count} matching book{digestPreview.count === 1 ? "" : "s"} (score ≥ {digestPreview.minimum_score}, up to {digestPreview.maximum_books})
+              {digestPreview.count} matching book{digestPreview.count === 1 ? "" : "s"}{#if digestPreview.filter_preset_name}{` in ${digestPreview.filter_preset_name}`}{/if} (score ≥ {digestPreview.minimum_score}, up to {digestPreview.maximum_books})
             {/if}
           </p>
           <a
@@ -4398,7 +4490,13 @@
             {/each}
           </ul>
         {:else}
-          <p class="text-xs text-surface-700-300">No unread recommendations currently clear your saved minimum score.</p>
+          <p class="text-xs text-surface-700-300">
+            {#if digestPreview.filter_preset_name}
+              No unread recommendations currently match {digestPreview.filter_preset_name} at your saved minimum score.
+            {:else}
+              No unread recommendations currently clear your saved minimum score.
+            {/if}
+          </p>
         {/if}
       </div>
     {/if}

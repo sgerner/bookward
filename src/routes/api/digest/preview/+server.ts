@@ -16,6 +16,9 @@ export type DigestPreviewResponse = {
   channels: Array<"discord" | "email">;
   minimum_score: number;
   maximum_books: number;
+  filter_preset_id?: string;
+  filter_preset_name?: string | null;
+  filter_preset_missing?: boolean;
 };
 
 const errorMessage = (error: unknown) =>
@@ -40,6 +43,13 @@ export const GET: RequestHandler = async () => {
       channels: Array.isArray(preview.channels) ? preview.channels : [],
       minimum_score: Number(preview.minimum_score ?? 80),
       maximum_books: Number(preview.maximum_books ?? 5),
+      filter_preset_id: String(preview.filter_preset_id ?? "").trim(),
+      filter_preset_name:
+        typeof preview.filter_preset_name === "string" &&
+        preview.filter_preset_name.trim()
+          ? preview.filter_preset_name.trim()
+          : null,
+      filter_preset_missing: Boolean(preview.filter_preset_missing),
     });
   } catch (error) {
     return Response.json({ message: errorMessage(error) }, { status: engineStatus(error) });

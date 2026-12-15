@@ -65,6 +65,7 @@ from .database import (
     external_link_templates_list,
     mutate_external_link_templates,
     save_external_link_templates,
+    MAX_FILTER_PRESET_ID_LENGTH,
     mutate_saved_filter_presets,
     saved_filter_presets_list,
     unmute_author,
@@ -293,6 +294,17 @@ from .learning import (
 )
 from .read_dates import normalized_date_sql, read_day
 from .publication_year_metadata import attach_publication_years
+from .recommendation_filters import (
+    MAX_PUBLICATION_YEAR,
+    MIN_PUBLICATION_YEAR,
+    _classify_release_status as _classify_release_status,
+    _matches_recommendation_filter,
+    _normalize_author_familiarity,
+    _normalize_first_publication_year,
+    _normalize_series_mode,
+    _parse_json_list,
+    _parse_publication_year as _parse_publication_year,
+)
 from .interaction_personalization import (
     load_interaction_events,
     load_cached_candidate_vectors,
@@ -4047,6 +4059,7 @@ class DigestSettingsIn(BaseModel):
     minimum_score: float = Field(default=80, ge=0, le=100)
     maximum_books: int = Field(default=5, ge=1, le=20)
     only_new: bool = True
+    filter_preset_id: str | None = Field(default=None, max_length=MAX_FILTER_PRESET_ID_LENGTH)
     app_url: str | None = None
     # Optional secrets preserve the existing value when omitted and clear it
     # when explicitly sent as an empty string.
@@ -4817,18 +4830,6 @@ def api_token_list():
     return identity_store.list_profile_api_tokens(current_profile_id() or "legacy")
 
 
-def _parse_json_list(raw: Any) -> list[Any]:
-    if isinstance(raw, list):
-        return raw
-    if not raw:
-        return []
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, list) else []
-    except (TypeError, json.JSONDecodeError):
-        return []
-
-
 def _load_candidate_provenance_series_tags(
     candidate_ids: Sequence[int], connection=None
 ) -> dict[int, list[str]]:
@@ -4882,41 +4883,7 @@ def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
 
 MAX_EXCLUDE_GENRES = 20
 MAX_EXCLUDE_GENRE_LENGTH = 100
-MIN_PUBLICATION_YEAR = 1000
-MAX_PUBLICATION_YEAR = 2100
-_PUBLICATION_YEAR_PREFIX_RE = re.compile(r"^\s*(\d{4})(?:$|[^\d])")
 _PUBLICATION_YEAR_EXACT_RE = re.compile(r"^\d{4}$")
-
-
-def _normalize_first_publication_year(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    if MIN_PUBLICATION_YEAR <= value <= MAX_PUBLICATION_YEAR:
-        return value
-    return None
-
-
-def _parse_publication_year(
-    value: Any,
-    date_kind: Any = None,
-    *,
-    first_publication_year: Any = None,
-) -> int | None:
-    verified_year = _normalize_first_publication_year(first_publication_year)
-    if verified_year is not None:
-        return verified_year
-    kind = str(date_kind or "").strip().lower()
-    if kind == "source":
-        return None
-    if not isinstance(value, str):
-        return None
-    match = _PUBLICATION_YEAR_PREFIX_RE.match(value)
-    if not match:
-        return None
-    year = int(match.group(1))
-    if MIN_PUBLICATION_YEAR <= year <= MAX_PUBLICATION_YEAR:
-        return year
-    return None
 
 
 def _validate_publication_year_param(
@@ -5039,21 +5006,7 @@ def _validate_length_query(length: str | None) -> str | None:
     return normalized
 
 
-def _matches_length_bucket(page_count: object, length: str) -> bool:
-    pages = parse_page_count(page_count)
-    if pages is None:
-        return False
-    if length == "short":
-        return 1 <= pages <= 299
-    if length == "medium":
-        return 300 <= pages <= 499
-    if length == "long":
-        return pages >= 500
-    return False
 _VALID_RELEASE_STATUSES = frozenset({"all", "published", "upcoming"})
-_RELEASE_DATE_DAY_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])")
-_RELEASE_DATE_MONTH_RE = re.compile(r"^(\d{4})-(\d{2})$")
-_RELEASE_DATE_YEAR_RE = re.compile(r"^(\d{4})$")
 
 
 def _validate_release_status_query(release_status: str | None) -> str | None:
@@ -5068,251 +5021,6 @@ def _validate_release_status_query(release_status: str | None) -> str | None:
             detail="Invalid release_status filter. Choose all, published, or upcoming.",
         )
     return normalized
-
-
-def _normalize_release_status(release_status: str | None) -> str | None:
-    cleaned = str(release_status or "").strip().lower()
-    if cleaned in {"published", "upcoming"}:
-        return cleaned
-    return None
-
-
-def _classify_release_date_status(
-    release_date: Any,
-    kind: str,
-    reference_today: date,
-    *,
-    required_year: int | None = None,
-) -> Literal["published", "upcoming"] | None:
-    if kind == "source" or not isinstance(release_date, str):
-        return None
-    raw = release_date.strip()
-    if not raw:
-        return None
-
-    day_match = _RELEASE_DATE_DAY_RE.match(raw)
-    if day_match:
-        year = int(day_match.group(1))
-        month = int(day_match.group(2))
-        day = int(day_match.group(3))
-        if not (MIN_PUBLICATION_YEAR <= year <= MAX_PUBLICATION_YEAR):
-            return None
-        if required_year is not None and year != required_year:
-            return None
-        try:
-            parsed = date(year, month, day)
-        except ValueError:
-            return None
-        if kind == "year":
-            return "upcoming" if year > reference_today.year else "published"
-        if kind == "month":
-            return (
-                "upcoming"
-                if (year, month) > (reference_today.year, reference_today.month)
-                else "published"
-            )
-        return "upcoming" if parsed > reference_today else "published"
-
-    month_match = _RELEASE_DATE_MONTH_RE.match(raw)
-    if month_match:
-        year = int(month_match.group(1))
-        month = int(month_match.group(2))
-        if not (MIN_PUBLICATION_YEAR <= year <= MAX_PUBLICATION_YEAR) or not (1 <= month <= 12):
-            return None
-        if required_year is not None and year != required_year:
-            return None
-        if kind == "year":
-            return "upcoming" if year > reference_today.year else "published"
-        return (
-            "upcoming"
-            if (year, month) > (reference_today.year, reference_today.month)
-            else "published"
-        )
-
-    year_match = _RELEASE_DATE_YEAR_RE.match(raw)
-    if year_match:
-        year = int(year_match.group(1))
-        if not (MIN_PUBLICATION_YEAR <= year <= MAX_PUBLICATION_YEAR):
-            return None
-        if required_year is not None and year != required_year:
-            return None
-        return "upcoming" if year > reference_today.year else "published"
-
-    return None
-
-
-def _classify_release_status(
-    release_date: Any,
-    date_kind: Any = None,
-    *,
-    first_publication_year: Any = None,
-    today: date | None = None,
-) -> Literal["published", "upcoming"] | None:
-    reference_today = today if today is not None else date.today()
-    kind = str(date_kind or "").strip().lower()
-    verified_year = _normalize_first_publication_year(first_publication_year)
-    if verified_year is not None:
-        if verified_year < reference_today.year:
-            return "published"
-        if verified_year > reference_today.year:
-            return "upcoming"
-        if kind != "source":
-            refined = _classify_release_date_status(
-                release_date,
-                kind,
-                reference_today,
-                required_year=verified_year,
-            )
-            if refined is not None:
-                return refined
-        return "published"
-    if kind == "source":
-        return None
-    return _classify_release_date_status(release_date, kind, reference_today)
-
-
-def _normalize_series_mode(series_mode: str | None) -> str | None:
-    cleaned = str(series_mode or "").strip().casefold()
-    if cleaned in {"standalone", "started_series"}:
-        return cleaned
-    return None
-
-
-def _normalize_author_familiarity(author_familiarity: str | None) -> str | None:
-    cleaned = str(author_familiarity or "").strip().casefold()
-    if cleaned in {"read_authors", "new_authors"}:
-        return cleaned
-    return None
-
-
-def _matches_recommendation_filter(
-    item: dict[str, Any],
-    *,
-    search: str | None = None,
-    genre: str | None = None,
-    exclude_genres: Sequence[str] | None = None,
-    source_id: int | None = None,
-    published_after: int | None = None,
-    published_before: int | None = None,
-    release_status: str | None = None,
-    length: str | None = None,
-    series_mode: str | None = None,
-    started_series: StartedSeriesIndex | None = None,
-    author_familiarity: str | None = None,
-    read_author_keys: Collection[str] | None = None,
-    today: date | None = None,
-) -> bool:
-    search_norm = (search or "").strip().casefold()
-    genre_norm = (genre or "").strip().casefold()
-    length_norm = (length or "").strip().lower()
-    clean_release_status = _normalize_release_status(release_status)
-    clean_series_mode = _normalize_series_mode(series_mode)
-    clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
-    excluded_norms = {
-        value.strip().casefold()
-        for value in (exclude_genres or ())
-        if value and value.strip()
-    }
-    if (
-        not search_norm
-        and not genre_norm
-        and not excluded_norms
-        and source_id is None
-        and published_after is None
-        and published_before is None
-        and clean_release_status is None
-        and not length_norm
-        and clean_series_mode is None
-        and clean_author_familiarity is None
-    ):
-        return True
-    if published_after is not None or published_before is not None:
-        release_year = _parse_publication_year(
-            item.get("release_date"),
-            item.get("date_kind"),
-            first_publication_year=item.get("first_publication_year"),
-        )
-        if release_year is None:
-            return False
-        if published_after is not None and release_year < published_after:
-            return False
-        if published_before is not None and release_year > published_before:
-            return False
-    if clean_release_status is not None:
-        item_release_status = _classify_release_status(
-            item.get("release_date"),
-            item.get("date_kind"),
-            first_publication_year=item.get("first_publication_year"),
-            today=today,
-        )
-        if item_release_status != clean_release_status:
-            return False
-    if source_id is not None:
-        item_source_id = item.get("source_id")
-        if item_source_id is None or int(item_source_id) != int(source_id):
-            return False
-    if length_norm and not _matches_length_bucket(item.get("page_count"), length_norm):
-        return False
-    raw_genres = _parse_json_list(item.get("genres"))
-    genres = normalize_subjects(raw_genres, limit=8)
-    if genre_norm and not any(value.casefold() == genre_norm for value in genres):
-        return False
-    if excluded_norms and any(value.casefold() in excluded_norms for value in genres):
-        return False
-    series_sources = (
-        item["_raw_genres"]
-        if isinstance(item.get("_raw_genres"), list)
-        else raw_genres
-    )
-    if clean_series_mode is not None:
-        if "is_standalone" in item and "series_continuation" in item:
-            is_standalone = bool(item["is_standalone"])
-            is_continuation = bool(item["series_continuation"])
-        else:
-            meta = derive_series_metadata_from_label(
-                derive_series_label(item.get("title"), series_sources)
-            )
-            is_standalone = meta.is_standalone
-            if started_series is not None:
-                is_continuation, _ = started_series.match_candidate(
-                    item,
-                    series_name=meta.series_name,
-                    series_label=meta.series_label,
-                )
-            else:
-                is_continuation = False
-        if clean_series_mode == "standalone" and not is_standalone:
-            return False
-        if clean_series_mode == "started_series" and not is_continuation:
-            return False
-    if clean_author_familiarity is not None:
-        if read_author_keys is not None:
-            is_known_author = ReadIdentityIndex.matches_author_keys(
-                item, read_author_keys
-            )
-        else:
-            is_known_author = bool(item.get("known_author", False))
-        if clean_author_familiarity == "read_authors" and not is_known_author:
-            return False
-        if clean_author_familiarity == "new_authors" and is_known_author:
-            return False
-    if search_norm:
-        if "series_label" in item and item["series_label"] != "":
-            series_label = item["series_label"] or ""
-            series_name = item.get("series_name") or ""
-        else:
-            meta = derive_series_metadata_from_label(
-                derive_series_label(item.get("title"), series_sources)
-            )
-            series_label = meta.series_label or ""
-            series_name = meta.series_name or ""
-        haystack = (
-            f"{item.get('title', '')} {item.get('author', '')} {series_label} {series_name} "
-            f"{' '.join(genres)} {item.get('description', '')} {item.get('note', '')}"
-        ).casefold()
-        if search_norm not in haystack:
-            return False
-    return True
 
 
 def _format_recommendation_item(
@@ -16758,7 +16466,11 @@ def _save_digest_settings(updates: dict):
         if not merged["channels"]:
             merged["enabled"] = False
     try:
-        validate_digest_config(merged, previous=existing)
+        validate_digest_config(
+            merged,
+            previous=existing,
+            presets=saved_filter_presets_list(private=current),
+        )
     except ValueError as exc:
         raise HTTPException(400, safe_error_message(exc)) from exc
     next_app_url = str(merged["app_url"] or "").strip().rstrip("/")
@@ -16781,6 +16493,7 @@ def _save_digest_settings(updates: dict):
         "digest_minimum_score": str(merged["minimum_score"]),
         "digest_maximum_books": str(merged["maximum_books"]),
         "digest_only_new": "1" if merged["only_new"] else "0",
+        "digest_filter_preset_id": str(merged.get("filter_preset_id") or "").strip(),
         "digest_app_url": next_app_url,
         "digest_app_url_custom": "1" if app_url_custom else "0",
         "digest_discord_webhook_url": merged["discord_webhook_url"],
