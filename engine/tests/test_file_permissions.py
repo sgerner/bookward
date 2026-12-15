@@ -670,8 +670,8 @@ def test_write_private_key_atomic_o_excl_fallback_cleans_up_fd_and_empty_file_on
     def deny_link(src, dst) -> None:
         raise OSError(errno.EPERM, "hard link not supported")
 
-    def tracking_open(path, flags, mode=0o777, *args, **kwargs):
-        fd = real_open(path, flags, mode, *args, **kwargs)
+    def tracking_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
         if Path(path) == key_path and (flags & os.O_EXCL):
             real_fchmod(fd, file_mode)
             captured_excl_fds.append(fd)
