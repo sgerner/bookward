@@ -7,11 +7,12 @@ export const BOOKWARD_CSV_TEMPLATE_HEADERS = [
   "Status",
   "Date Read",
   "ISBN",
+  "Tags",
 ] as const;
 
 export const BOOKWARD_CSV_TEMPLATE_CONTENT = [
   BOOKWARD_CSV_TEMPLATE_HEADERS.join(","),
-  "The Left Hand of Darkness,Ursula K. Le Guin,5,read,2025-01-15,9780441478125",
+  "The Left Hand of Darkness,Ursula K. Le Guin,5,read,2025-01-15,9780441478125,sci-fi-classics",
   "",
 ].join("\n");
 

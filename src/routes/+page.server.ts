@@ -1290,6 +1290,8 @@ type CsvEngineResponse = {
   duplicates_merged?: number;
   skipped?: number;
   invalid_ratings?: number;
+  unique_tags?: number;
+  tagged_books?: number;
   skip_reasons?: CsvEngineDiagnosticRow[];
   truncated_skips?: boolean;
   invalid_rating_rows?: CsvEngineDiagnosticRow[];
@@ -1308,12 +1310,15 @@ type CsvPreviewEngineResponse = {
   skipped?: number;
   invalid_ratings?: number;
   importable_invalid_ratings?: number;
+  unique_tags?: number;
+  tagged_books?: number;
   items?: Array<{
     title?: unknown;
     author?: unknown;
     rating?: unknown;
     read_at?: unknown;
     isbn?: unknown;
+    tags?: unknown;
   }>;
   truncated_items?: boolean;
   skip_reasons?: CsvEngineDiagnosticRow[];
@@ -1398,6 +1403,14 @@ async function handleCsvPreview(request: Request) {
       0,
       Math.trunc(Number(result.importable_invalid_ratings ?? 0) || 0),
     );
+    const uniqueTags = Math.max(
+      0,
+      Math.trunc(Number(result.unique_tags ?? 0) || 0),
+    );
+    const taggedBooks = Math.max(
+      0,
+      Math.trunc(Number(result.tagged_books ?? 0) || 0),
+    );
     const rawItems = Array.isArray(result.items) ? result.items : [];
     const items = rawItems.slice(0, 25).flatMap((entry) => {
       const title = String(entry?.title ?? "").trim();
@@ -1415,7 +1428,22 @@ async function handleCsvPreview(request: Request) {
         typeof entry?.isbn === "string" && entry.isbn.trim()
           ? entry.isbn.trim()
           : undefined;
-      return [{ title, author, rating, readAt, ...(isbn ? { isbn } : {}) }];
+      const tags = Array.isArray(entry?.tags)
+        ? entry.tags
+            .map((tag) => (typeof tag === "string" ? tag.trim() : ""))
+            .filter(Boolean)
+            .slice(0, 20)
+        : [];
+      return [
+        {
+          title,
+          author,
+          rating,
+          readAt,
+          ...(isbn ? { isbn } : {}),
+          ...(tags.length > 0 ? { tags } : {}),
+        },
+      ];
     });
     const skipReasons = normalizeCsvDiagnosticRows(result.skip_reasons);
     const invalidRatingRows = normalizeCsvDiagnosticRows(result.invalid_rating_rows);
@@ -1426,6 +1454,11 @@ async function handleCsvPreview(request: Request) {
     ];
     if (shelfItems > 0) {
       summaryParts.push(`${shelfItems} shelf item${shelfItems === 1 ? "" : "s"}`);
+    }
+    if (uniqueTags > 0 && taggedBooks > 0) {
+      summaryParts.push(
+        `${uniqueTags} custom tag${uniqueTags === 1 ? "" : "s"} across ${taggedBooks} book${taggedBooks === 1 ? "" : "s"}`,
+      );
     }
     if (invalidRatings > 0) {
       summaryParts.push(
@@ -1445,6 +1478,8 @@ async function handleCsvPreview(request: Request) {
         skipped,
         invalidRatings,
         importableInvalidRatings,
+        uniqueTags,
+        taggedBooks,
         items,
         ...(result.truncated_items || readyToImport > items.length
           ? { truncatedItems: true }
@@ -1521,6 +1556,8 @@ async function handleCsvImport(request: Request) {
       typeof result.duplicates_merged === "number" ||
       typeof result.skipped === "number" ||
       typeof result.invalid_ratings === "number" ||
+      typeof result.unique_tags === "number" ||
+      typeof result.tagged_books === "number" ||
       Array.isArray(result.skip_reasons);
     const csvImport = hasDiagnostics
       ? (() => {
@@ -1543,6 +1580,14 @@ async function handleCsvImport(request: Request) {
             0,
             Math.trunc(Number(result.invalid_ratings ?? 0) || 0),
           );
+          const uniqueTags = Math.max(
+            0,
+            Math.trunc(Number(result.unique_tags ?? 0) || 0),
+          );
+          const taggedBooks = Math.max(
+            0,
+            Math.trunc(Number(result.tagged_books ?? 0) || 0),
+          );
           const skipReasons = normalizeCsvDiagnosticRows(result.skip_reasons);
           const invalidRatingRows = normalizeCsvDiagnosticRows(
             result.invalid_rating_rows,
@@ -1563,6 +1608,8 @@ async function handleCsvImport(request: Request) {
             duplicatesMerged,
             skipped,
             invalidRatings,
+            uniqueTags,
+            taggedBooks,
             skipReasons,
             ...(result.truncated_skips || skipped > skipReasons.length
               ? { truncatedSkips: true }
