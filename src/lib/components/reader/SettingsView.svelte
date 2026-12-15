@@ -463,6 +463,11 @@
         `${preview.shelfItems} shelf item${preview.shelfItems === 1 ? "" : "s"}`,
       );
     }
+    if ((preview.uniqueTags ?? 0) > 0 && (preview.taggedBooks ?? 0) > 0) {
+      parts.push(
+        `${preview.uniqueTags} custom tag${preview.uniqueTags === 1 ? "" : "s"} across ${preview.taggedBooks} book${preview.taggedBooks === 1 ? "" : "s"}`,
+      );
+    }
     if (preview.duplicatesMerged > 0) {
       parts.push(
         `${preview.duplicatesMerged} duplicate${preview.duplicatesMerged === 1 ? "" : "s"} merged`,
@@ -486,6 +491,11 @@
     if (imp.shelfItems > 0) {
       parts.push(
         `${imp.shelfItems} shelf item${imp.shelfItems === 1 ? "" : "s"}`,
+      );
+    }
+    if ((imp.uniqueTags ?? 0) > 0 && (imp.taggedBooks ?? 0) > 0) {
+      parts.push(
+        `${imp.uniqueTags} custom tag${imp.uniqueTags === 1 ? "" : "s"} across ${imp.taggedBooks} book${imp.taggedBooks === 1 ? "" : "s"}`,
       );
     }
     if (imp.duplicatesMerged > 0) {
@@ -2337,7 +2347,7 @@
       <span class="mr-1 text-xs font-medium text-surface-600-400"
         >Recognized columns:</span
       >
-      {#each ["Title", "Author", "Rating", "Status", "Date read", "ISBN"] as col (col)}
+      {#each ["Title", "Author", "Rating", "Status", "Date read", "ISBN", "Tags"] as col (col)}
         <code
           class="rounded bg-primary-500/15 px-1.5 py-0.5 font-mono text-xs text-primary-700-300"
           >{col}</code
@@ -2478,10 +2488,19 @@
             <summary class="min-h-8 cursor-pointer py-1 font-semibold select-none">
               Sample parsed books ({activeCsvPreview.items.length}{#if activeCsvPreview.truncatedItems} of {activeCsvPreview.readyToImport}{/if})
             </summary>
-            <ul class="mt-2 max-h-48 space-y-1 overflow-y-auto border-t border-surface-300-700/50 pt-2">
+            <ul class="mt-2 max-h-48 space-y-1.5 overflow-y-auto border-t border-surface-300-700/50 pt-2">
               {#each activeCsvPreview.items as item, idx (idx)}
-                <li class="text-reflow">
-                  <span class="font-medium">{item.title}</span>{#if item.author}{" — "}{item.author}{/if}{#if item.rating != null}{" · "}{item.rating}★{/if}
+                <li class="text-reflow flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
+                  <span>
+                    <span class="font-medium">{item.title}</span>{#if item.author}{" — "}{item.author}{/if}{#if item.rating != null}{" · "}{item.rating}★{/if}
+                  </span>
+                  {#if item.tags && item.tags.length > 0}
+                    <span class="flex flex-wrap items-center gap-1" data-testid="csv-preview-item-tags">
+                      {#each item.tags as tag (tag)}
+                        <span class="badge preset-tonal-surface font-mono text-[11px]">{tag}</span>
+                      {/each}
+                    </span>
+                  {/if}
                 </li>
               {/each}
             </ul>

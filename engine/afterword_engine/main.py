@@ -34,6 +34,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from .config import settings
+from .personal_tags import (
+    MAX_PERSONAL_TAG_LENGTH,
+    MAX_PERSONAL_TAGS,
+    PERSONAL_TAG_LENGTH_ERROR,
+    PERSONAL_TAGS_COUNT_ERROR,
+    PERSONAL_TAGS_TYPE_ERROR,
+    normalize_personal_tags,
+)
 from .database import (
     DEFAULT_DIGEST_APP_URLS,
     DEFAULT_SOURCE_URLS,
@@ -4167,39 +4175,6 @@ def _validate_candidate_note(value: Any) -> str:
     if len(cleaned) > MAX_CANDIDATE_NOTE_LENGTH:
         raise HTTPException(400, CANDIDATE_NOTE_MAX_LENGTH_ERROR)
     return cleaned
-
-
-MAX_PERSONAL_TAGS = 20
-MAX_PERSONAL_TAG_LENGTH = 40
-PERSONAL_TAGS_TYPE_ERROR = "Personal tags must be a list of strings."
-PERSONAL_TAGS_COUNT_ERROR = f"Use {MAX_PERSONAL_TAGS} personal tags or fewer per book."
-PERSONAL_TAG_LENGTH_ERROR = f"Each personal tag must be {MAX_PERSONAL_TAG_LENGTH} characters or fewer."
-
-
-def normalize_personal_tags(values: Any) -> list[str]:
-    """Trim, collapse spaces, case-insensitively dedupe, and cap stored personal tags."""
-    if not isinstance(values, (list, tuple)):
-        return []
-    normalized: list[str] = []
-    seen: set[str] = set()
-    for item in values:
-        if not isinstance(item, str):
-            continue
-        cleaned = re.sub(r"\s+", " ", item).strip()
-        if not cleaned:
-            continue
-        if len(cleaned) > MAX_PERSONAL_TAG_LENGTH:
-            cleaned = cleaned[:MAX_PERSONAL_TAG_LENGTH].rstrip()
-            if not cleaned:
-                continue
-        key = cleaned.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        normalized.append(cleaned)
-        if len(normalized) >= MAX_PERSONAL_TAGS:
-            break
-    return normalized
 
 
 def _validate_personal_tags(value: Any) -> list[str]:
@@ -14346,6 +14321,8 @@ def _import_csv_and_enqueue_jobs(
         "duplicates_merged",
         "skipped",
         "invalid_ratings",
+        "unique_tags",
+        "tagged_books",
         "skip_reasons",
         "truncated_skips",
         "invalid_rating_rows",
