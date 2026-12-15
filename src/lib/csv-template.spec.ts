@@ -15,11 +15,12 @@ describe("Bookward CSV import template", () => {
       "Status",
       "Date Read",
       "ISBN",
+      "Tags",
     ]);
 
     const lines = BOOKWARD_CSV_TEMPLATE_CONTENT.trimEnd().split("\n");
     expect(lines).toHaveLength(2);
-    expect(lines[0]).toBe("Title,Author,Rating,Status,Date Read,ISBN");
+    expect(lines[0]).toBe("Title,Author,Rating,Status,Date Read,ISBN,Tags");
 
     const exampleCells = lines[1].split(",");
     expect(exampleCells).toHaveLength(BOOKWARD_CSV_TEMPLATE_HEADERS.length);
@@ -30,5 +31,6 @@ describe("Bookward CSV import template", () => {
     expect(exampleCells[3]).toBe("read");
     expect(exampleCells[4]).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     expect(exampleCells[5]).toMatch(/^\d{13}$/);
+    expect(exampleCells[6].length).toBeGreaterThan(0);
   });
 });

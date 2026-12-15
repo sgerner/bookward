@@ -8239,7 +8239,17 @@ describe("page actions", () => {
             skipped: 5,
             invalid_ratings: 2,
             importable_invalid_ratings: 2,
-            items: [{ title: "Dune", author: "Frank Herbert", rating: 5, read_at: "2024-01-10" }],
+            unique_tags: 14,
+            tagged_books: 96,
+            items: [
+              {
+                title: "Dune",
+                author: "Frank Herbert",
+                rating: 5,
+                read_at: "2024-01-10",
+                tags: ["sci-fi-classics", "favorites"],
+              },
+            ],
             truncated_items: true,
             skip_reasons: [
               { row_number: 119, title: "The Left Hand of Darkness", reason: "Missing author", raw_value: "" },
@@ -8269,6 +8279,8 @@ describe("page actions", () => {
             duplicates_merged: 6,
             skipped: 5,
             invalid_ratings: 2,
+            unique_tags: 14,
+            tagged_books: 96,
             skip_reasons: [
               { row_number: 119, title: "The Left Hand of Darkness", reason: "Missing author", raw_value: "" },
             ],
@@ -8304,12 +8316,16 @@ describe("page actions", () => {
         skipped: number;
         invalidRatings: number;
         importableInvalidRatings: number;
+        uniqueTags: number;
+        taggedBooks: number;
+        items: Array<{ title: string; tags?: string[] }>;
         truncatedItems?: boolean;
         invalidRatingRows: Array<{ rowNumber: number; title: string; reason: string }>;
       };
     };
 
     expect(fetchMock.mock.calls[0][0]).toBe("http://127.0.0.1:8000/api/import/csv/preview");
+    expect(previewRes.message).toContain("14 custom tags across 96 books");
     expect(previewRes.csvPreview.provider).toBe("Goodreads");
     expect(previewRes.csvPreview.readyToImport).toBe(412);
     expect(previewRes.csvPreview.shelfItems).toBe(38);
@@ -8317,6 +8333,9 @@ describe("page actions", () => {
     expect(previewRes.csvPreview.skipped).toBe(5);
     expect(previewRes.csvPreview.invalidRatings).toBe(2);
     expect(previewRes.csvPreview.importableInvalidRatings).toBe(2);
+    expect(previewRes.csvPreview.uniqueTags).toBe(14);
+    expect(previewRes.csvPreview.taggedBooks).toBe(96);
+    expect(previewRes.csvPreview.items[0].tags).toEqual(["sci-fi-classics", "favorites"]);
     expect(previewRes.csvPreview.truncatedItems).toBe(true);
     expect(previewRes.csvPreview.invalidRatingRows[0]).toMatchObject({
       rowNumber: 48,
@@ -8342,6 +8361,8 @@ describe("page actions", () => {
         duplicatesMerged: number;
         skipped: number;
         invalidRatings: number;
+        uniqueTags: number;
+        taggedBooks: number;
       };
     };
 
@@ -8353,6 +8374,8 @@ describe("page actions", () => {
       duplicatesMerged: 6,
       skipped: 5,
       invalidRatings: 2,
+      uniqueTags: 14,
+      taggedBooks: 96,
     });
   });
 
