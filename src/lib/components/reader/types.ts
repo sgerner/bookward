@@ -331,10 +331,30 @@ export type ReadingHistoryItem = {
   review?: string;
   exclude_from_recommendations?: boolean;
   tags?: string[];
+  page_count: number | null;
+  genres: string[];
+  series_label?: string | null;
+  series_name?: string | null;
+  series_volume?: string | null;
+  series_key?: string | null;
   rank_score: number | null;
   algorithm_score: number | null;
   algorithm_explanation: string[];
   metadata_confidence: number | null;
+};
+
+export type StartedSeriesSummaryItem = {
+  series_key: string;
+  display_name: string;
+  author: string;
+  read_volumes: string[];
+  latest_volume: string | null;
+  read_count: number;
+  discover_count: number;
+  shortlist_count: number;
+  upcoming_count: number;
+  next_candidate_title: string | null;
+  next_candidate_volume: string | null;
 };
 
 export type RemoveReadBookItem = {

@@ -28,6 +28,8 @@ function makeHistoryItem(
     rating: null,
     read_at: "2026-08-01",
     created_at: "2026-08-01T00:00:00Z",
+    page_count: null,
+    genres: [],
     rank_score: null,
     algorithm_score: null,
     algorithm_explanation: [],

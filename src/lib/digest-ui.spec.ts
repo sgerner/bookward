@@ -3,6 +3,7 @@ import {
   buildDigestPeriodHref,
   canRunDigestNow,
   canTestDigestChannel,
+  formatDigestPresetSummary,
   hasSavedDigestChannelCredentials,
   hasUnsavedDigestChanges,
   sentDigestEditions,
@@ -341,5 +342,77 @@ describe("digest settings dirty guard and action controls", () => {
         sent_at: "2026-12-07 09:00:00",
       },
     ]);
+  });
+
+  it("tracks saved Discover view selection in dirty state and handles deleted presets cleanly", () => {
+    const saved: SavedDigestSettings = {
+      ...baseSaved(),
+      channels: ["email"],
+      email_to: "reader@example.com",
+      email_from: "bookward@example.com",
+      smtp_host: "smtp.example.com",
+      filter_preset_id: "",
+      filter_preset_name: null,
+      filter_preset_missing: false,
+    };
+    const draft: DigestFormDraft = {
+      ...draftFromSaved(saved),
+      filterPresetId: "",
+    };
+    expect(hasUnsavedDigestChanges(saved, draft)).toBe(false);
+
+    // Selecting a saved Discover view marks the form dirty until saved.
+    draft.filterPresetId = "upcoming-by-read-authors";
+    expect(hasUnsavedDigestChanges(saved, draft)).toBe(true);
+    expect(canRunDigestNow(saved, draft)).toBe(false);
+
+    // Once saved with that preset, form is clean again.
+    const savedWithPreset: SavedDigestSettings = {
+      ...saved,
+      filter_preset_id: "upcoming-by-read-authors",
+      filter_preset_name: "Upcoming by read authors",
+      filter_preset_missing: false,
+    };
+    expect(hasUnsavedDigestChanges(savedWithPreset, draft)).toBe(false);
+    expect(canRunDigestNow(savedWithPreset, draft)).toBe(true);
+
+    // Switching back to All recommendations marks dirty.
+    draft.filterPresetId = "";
+    expect(hasUnsavedDigestChanges(savedWithPreset, draft)).toBe(true);
+
+    // When a referenced preset was deleted, falling back to "" does not spuriously mark dirty on load.
+    const savedWithMissingPreset: SavedDigestSettings = {
+      ...saved,
+      filter_preset_id: "deleted-view",
+      filter_preset_name: null,
+      filter_preset_missing: true,
+    };
+    expect(hasUnsavedDigestChanges(savedWithMissingPreset, draft)).toBe(false);
+    draft.filterPresetId = "another-view";
+    expect(hasUnsavedDigestChanges(savedWithMissingPreset, draft)).toBe(true);
+  });
+
+  it("formats concise facet summaries for Discover saved views", () => {
+    expect(
+      formatDigestPresetSummary({
+        id: "upcoming-by-read-authors",
+        name: "Upcoming by read authors",
+        view: "discover",
+        filters: {
+          q: "",
+          genre: "",
+          exclude_genres: [],
+          published_after: null,
+          published_before: null,
+          length: "",
+          series_mode: "all",
+          author_familiarity: "read_authors",
+          release_status: "upcoming",
+          source_id: null,
+          sort: null,
+          tag: "",
+        },
+      }),
+    ).toBe("Upcoming · Read authors · Matches your Discover saved view");
   });
 });

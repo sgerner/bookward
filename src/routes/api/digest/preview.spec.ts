@@ -51,6 +51,9 @@ describe("GET /api/digest/preview", () => {
       channels: ["discord"],
       minimum_score: 75,
       maximum_books: 5,
+      filter_preset_id: "",
+      filter_preset_name: null,
+      filter_preset_missing: false,
       items: [
         {
           id: 42,
@@ -69,6 +72,36 @@ describe("GET /api/digest/preview", () => {
     });
     expect(JSON.stringify(body)).not.toContain("webhooks/secret");
     expect(JSON.stringify(body)).not.toContain("normalized_key");
+  });
+
+  it("forwards saved Discover view metadata and missing-preset fallback flags", async () => {
+    engineMock.mockResolvedValue({
+      period: "2026-W48",
+      count: 1,
+      channels: ["email"],
+      minimum_score: 80,
+      maximum_books: 5,
+      filter_preset_id: "upcoming-by-read-authors",
+      filter_preset_name: "Upcoming by read authors",
+      filter_preset_missing: false,
+      items: [
+        {
+          id: 101,
+          title: "The Mercy of Gods",
+          author: "James S. A. Corey",
+          score: 92,
+        },
+      ],
+    });
+
+    const res = await GET({} as never);
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({
+      filter_preset_id: "upcoming-by-read-authors",
+      filter_preset_name: "Upcoming by read authors",
+      filter_preset_missing: false,
+      count: 1,
+    });
   });
 
   it("maps upstream EngineError status codes cleanly", async () => {

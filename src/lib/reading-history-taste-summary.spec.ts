@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { QUARTER_STAR_RATINGS } from "./reading-history-ratings.js";
 import {
+  classifyBookLength,
   classifyRatingBand,
   computeReadingHistoryTasteSummary,
   extractCompletionYear,
   matchesAuthorFilter,
+  matchesGenreFilter,
+  matchesLengthFilter,
   matchesRatingFilter,
   matchesYearFilter,
   NEGATIVE_RATING_MAX,
+  normalizeGenreKey,
   POSITIVE_RATING_MIN,
   type TasteSummarySourceItem,
 } from "./reading-history-taste-summary.js";
@@ -252,5 +256,129 @@ describe("reading-history-taste-summary", () => {
     expect(matchesYearFilter(item, "2024")).toBe(false);
     expect(matchesYearFilter(item, "undated")).toBe(false);
     expect(matchesYearFilter(undatedUnrated, "undated")).toBe(true);
+  });
+
+  it("computes total pages, average pages, length buckets, and top genres while ignoring zero/missing pages and deduplicating per-book genres", () => {
+    expect(classifyBookLength(299)).toBe("short");
+    expect(classifyBookLength(300)).toBe("medium");
+    expect(classifyBookLength(499)).toBe("medium");
+    expect(classifyBookLength(500)).toBe("long");
+    expect(classifyBookLength(0)).toBe("unknown");
+    expect(classifyBookLength(-42)).toBe("unknown");
+    expect(classifyBookLength(null)).toBe("unknown");
+    expect(classifyBookLength(undefined)).toBe("unknown");
+    expect(normalizeGenreKey("  Science   Fiction ")).toBe("science fiction");
+
+    const items: TasteSummarySourceItem[] = [
+      {
+        author: "Author A",
+        rating: 5,
+        read_at: "2025-01-10",
+        page_count: 240,
+        genres: ["Science Fiction", "science fiction", "Literary Fiction"],
+      },
+      {
+        author: "Author B",
+        rating: 4,
+        read_at: "2025-02-15",
+        page_count: 350,
+        genres: ["Science Fiction", "History"],
+      },
+      {
+        author: "Author C",
+        rating: 4.5,
+        read_at: "2025-03-20",
+        page_count: 499,
+        genres: ["Literary Fiction", "Mystery"],
+      },
+      {
+        author: "Author D",
+        rating: 4,
+        read_at: "2025-04-05",
+        page_count: 620,
+        genres: ["Science Fiction", "Essays"],
+      },
+      {
+        author: "Author E",
+        rating: 3,
+        read_at: "2025-05-01",
+        page_count: 0,
+        genres: ["Biography"],
+      },
+      {
+        author: "Author F",
+        rating: null,
+        read_at: null,
+        page_count: null,
+        genres: [],
+      },
+    ];
+
+    const summary = computeReadingHistoryTasteSummary(items);
+    expect(summary.totalPages).toBe(240 + 350 + 499 + 620);
+    expect(summary.booksWithPageCount).toBe(4);
+    expect(summary.averagePages).toBeCloseTo((240 + 350 + 499 + 620) / 4, 5);
+
+    expect(
+      summary.lengthBuckets.map((bucket) => [bucket.key, bucket.count]),
+    ).toEqual([
+      ["short", 1],
+      ["medium", 2],
+      ["long", 1],
+      ["unknown", 2],
+    ]);
+    expect(summary.lengthBuckets[1].percentage).toBeCloseTo((2 / 6) * 100, 5);
+
+    // Top 5 genres ordered by count descending, then name ascending
+    expect(summary.topGenres.map((genre) => [genre.name, genre.count])).toEqual([
+      ["Science Fiction", 3],
+      ["Literary Fiction", 2],
+      ["Biography", 1],
+      ["Essays", 1],
+      ["History", 1],
+    ]);
+    expect(summary.topGenres[0].percentage).toBeCloseTo((3 / 6) * 100, 5);
+
+    expect(matchesLengthFilter(items[0], "all")).toBe(true);
+    expect(matchesLengthFilter(items[0], "short")).toBe(true);
+    expect(matchesLengthFilter(items[0], "medium")).toBe(false);
+    expect(matchesLengthFilter(items[4], "unknown")).toBe(true);
+    expect(matchesLengthFilter(items[5], "unknown")).toBe(true);
+
+    expect(matchesGenreFilter(items[0], null)).toBe(true);
+    expect(matchesGenreFilter(items[0], "science fiction")).toBe(true);
+    expect(matchesGenreFilter(items[0], "history")).toBe(false);
+    expect(matchesGenreFilter(items[5], "science fiction")).toBe(false);
+  });
+
+  it("handles empty library and missing metadata gracefully", () => {
+    const empty = computeReadingHistoryTasteSummary([]);
+    expect(empty.totalPages).toBe(0);
+    expect(empty.booksWithPageCount).toBe(0);
+    expect(empty.averagePages).toBeNull();
+    expect(empty.topGenres).toEqual([]);
+    expect(
+      empty.lengthBuckets.map((bucket) => [
+        bucket.key,
+        bucket.count,
+        bucket.percentage,
+      ]),
+    ).toEqual([
+      ["short", 0, 0],
+      ["medium", 0, 0],
+      ["long", 0, 0],
+      ["unknown", 0, 0],
+    ]);
+
+    const noMeta = computeReadingHistoryTasteSummary([
+      { author: "Author X", rating: 4, read_at: "2025-01-01" },
+    ]);
+    expect(noMeta.totalPages).toBe(0);
+    expect(noMeta.booksWithPageCount).toBe(0);
+    expect(noMeta.averagePages).toBeNull();
+    expect(noMeta.topGenres).toEqual([]);
+    expect(
+      noMeta.lengthBuckets.find((b) => b.key === "unknown")?.count,
+    ).toBe(1);
   });
 });

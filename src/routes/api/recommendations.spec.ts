@@ -828,6 +828,16 @@ describe("recommendations endpoint", () => {
       "/api/recommendations?status=saved&limit=8&offset=0&series_mode=standalone",
     );
 
+    const starterRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&series_mode=series_starter",
+      ),
+    } as never);
+    expect(starterRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0&series_mode=series_starter",
+    );
+
     const allRes = await GET({
       url: new URL(
         "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&series_mode=all",

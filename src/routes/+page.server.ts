@@ -247,6 +247,9 @@ type DigestSettings = {
   minimum_score: number;
   maximum_books: number;
   only_new: boolean;
+  filter_preset_id?: string;
+  filter_preset_name?: string | null;
+  filter_preset_missing?: boolean;
   app_url: string;
   discord_webhook_set: boolean;
   email_to: string;
@@ -4953,6 +4956,12 @@ export const actions: Actions = {
           ? "json"
           : rawWebhookFormat,
       );
+    const rawFilterPresetId = data.get("filterPresetId");
+    const filterPresetId = z
+      .string()
+      .trim()
+      .max(64)
+      .safeParse(rawFilterPresetId === null ? "" : String(rawFilterPresetId));
     if (
       !day.success ||
       !time.success ||
@@ -4962,7 +4971,8 @@ export const actions: Actions = {
       !appUrl.success ||
       !smtpPort.success ||
       !smtpSecurity.success ||
-      !webhookFormat.success
+      !webhookFormat.success ||
+      !filterPresetId.success
     )
       return fail(400, { message: "Choose valid digest timing and delivery settings." });
 
@@ -4984,6 +4994,7 @@ export const actions: Actions = {
       minimum_score: minimumScore.data,
       maximum_books: maximumBooks.data,
       only_new: data.get("onlyNew") === "on",
+      filter_preset_id: filterPresetId.data,
       app_url: appUrl.data,
       email_to: emailTo,
       email_from: emailFrom,

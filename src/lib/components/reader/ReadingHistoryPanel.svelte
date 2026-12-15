@@ -173,9 +173,13 @@
   import {
     computeReadingHistoryTasteSummary,
     matchesAuthorFilter,
+    matchesGenreFilter,
+    matchesLengthFilter,
     matchesRatingFilter,
     matchesYearFilter,
     STAR_BAND_DEFINITIONS,
+    type ReadingHistoryLengthBucketKey,
+    type ReadingHistoryLengthFilter,
     type ReadingHistoryRatingFilter,
     type ReadingHistoryStarBandKey,
     type ReadingHistoryYearFilter,
@@ -195,7 +199,10 @@
     subscribeCachedReadingHistoryItems,
     type ReviewSessionState,
   } from "./shared-rating-session.js";
-  import type { RemoveReadBookItem } from "./types.js";
+  import type {
+    RemoveReadBookItem,
+    StartedSeriesSummaryItem,
+  } from "./types.js";
 
   let {
     cacheKey,
@@ -216,6 +223,7 @@
     onHistoryItemDateChanged,
     onRequestRemoveRead,
     onFindSimilar,
+    onOpenSeriesInView,
     externalLinkTemplates = [],
     onManageExternalLinks,
     beginScoreMutation,
@@ -245,6 +253,7 @@
       modalComponent: typeof RemoveReadModal;
     }) => void;
     onFindSimilar?: (book: { id: number; title: string; author: string }) => void;
+    onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
     externalLinkTemplates?: readonly ExternalLinkTemplate[];
     onManageExternalLinks?: () => void;
     beginScoreMutation?: (actionKey: string) => {
@@ -283,9 +292,15 @@
     initialScoreSnapshot.attemptedIds,
   );
   let readingHistoryRatingFilter = $state<ReadingHistoryRatingFilter>("all");
+  let readingHistoryLengthFilter = $state<ReadingHistoryLengthFilter>("all");
+  let readingHistoryGenreFilter = $state<string | null>(null);
   let readingHistoryAuthorFilter = $state<string | null>(null);
   let readingHistoryYearFilter = $state<ReadingHistoryYearFilter>("all");
+  let readingHistorySeriesFilter = $state<string | null>(null);
   let tasteSummaryOpen = $state(true);
+  let startedSeriesOpen = $state(true);
+  let startedSeries = $state<StartedSeriesSummaryItem[]>([]);
+  let startedSeriesGeneration = 0;
   let readingHistorySourceFilter = $state("all");
   let readingHistoryExclusionFilter = $state<"all" | "included" | "excluded">(
     "all",
@@ -594,6 +609,13 @@
       immediate = true;
       syncCacheSnapshot();
       invalidateReadingHistoryScores();
+      if (readingHistory.some((entry) => Boolean(entry.series_key))) {
+        void loadStartedSeries();
+      } else {
+        startedSeriesGeneration += 1;
+        startedSeries = [];
+        readingHistorySeriesFilter = null;
+      }
     }
   });
   const unsubscribeScoreRefresh = ratingSession.subscribeScoreRefresh(() => {
@@ -678,12 +700,62 @@
       : "all",
   );
 
-  const tasteSummary = $derived(
+  const allTimeTasteSummary = $derived(
     computeReadingHistoryTasteSummary(synchronizedReadingHistory),
   );
 
+  const yearScopedReadingHistory = $derived(
+    readingHistoryYearFilter === "all"
+      ? synchronizedReadingHistory
+      : synchronizedReadingHistory.filter((item) =>
+          matchesYearFilter(item, readingHistoryYearFilter),
+        ),
+  );
+
+  const tasteSummary = $derived(
+    computeReadingHistoryTasteSummary(yearScopedReadingHistory),
+  );
+
+  const tasteScopeLabel = $derived(
+    readingHistoryYearFilter === "all"
+      ? "All time"
+      : readingHistoryYearFilter === "undated"
+        ? "Undated"
+        : readingHistoryYearFilter,
+  );
+
+  const tasteSummaryStatsText = $derived.by(() => {
+    const parts: string[] = [
+      `${tasteSummary.totalBooks} ${tasteSummary.totalBooks === 1 ? "book" : "books"} read`,
+    ];
+    if (tasteSummary.booksWithPageCount > 0) {
+      const coverage =
+        tasteSummary.booksWithPageCount < tasteSummary.totalBooks
+          ? ` (${tasteSummary.booksWithPageCount} of ${tasteSummary.totalBooks})`
+          : "";
+      parts.push(
+        `${tasteSummary.totalPages.toLocaleString("en-US")} pages${coverage}`,
+      );
+      if (tasteSummary.averagePages !== null) {
+        parts.push(
+          `${Math.round(tasteSummary.averagePages).toLocaleString("en-US")} avg pages`,
+        );
+      }
+    }
+    parts.push(`${tasteSummary.ratedCount} rated`);
+    if (tasteSummary.meanRating !== null) {
+      parts.push(`${tasteSummary.meanRating.toFixed(1)} avg`);
+    }
+    if (tasteSummary.positiveShare !== null) {
+      parts.push(`${Math.round(tasteSummary.positiveShare * 100)}% positive`);
+    }
+    return parts.join(" · ");
+  });
+
   const hasActiveTasteFilters = $derived(
     readingHistoryRatingFilter !== "all" ||
+      readingHistoryLengthFilter !== "all" ||
+      readingHistoryGenreFilter !== null ||
       readingHistoryAuthorFilter !== null ||
       readingHistoryYearFilter !== "all",
   );
@@ -691,6 +763,18 @@
   function toggleStarBandFilter(band: ReadingHistoryStarBandKey) {
     readingHistoryRatingFilter =
       readingHistoryRatingFilter === band ? "all" : band;
+    immediate = false;
+  }
+
+  function toggleLengthFilter(bucket: ReadingHistoryLengthBucketKey) {
+    readingHistoryLengthFilter =
+      readingHistoryLengthFilter === bucket ? "all" : bucket;
+    immediate = false;
+  }
+
+  function toggleGenreFilter(genreKey: string) {
+    readingHistoryGenreFilter =
+      readingHistoryGenreFilter === genreKey ? null : genreKey;
     immediate = false;
   }
 
@@ -708,10 +792,31 @@
 
   function clearTasteFilters() {
     readingHistoryRatingFilter = "all";
+    readingHistoryLengthFilter = "all";
+    readingHistoryGenreFilter = null;
     readingHistoryAuthorFilter = null;
     readingHistoryYearFilter = "all";
     immediate = false;
   }
+
+  function toggleSeriesFilter(seriesKey: string) {
+    readingHistorySeriesFilter =
+      readingHistorySeriesFilter === seriesKey ? null : seriesKey;
+    immediate = false;
+  }
+
+  function clearSeriesFilter() {
+    readingHistorySeriesFilter = null;
+    immediate = false;
+  }
+
+  const activeStartedSeriesEntry = $derived(
+    readingHistorySeriesFilter === null
+      ? null
+      : (startedSeries.find(
+          (entry) => entry.series_key === readingHistorySeriesFilter,
+        ) ?? null),
+  );
 
   const matchingReadingHistory = $derived.by(() => {
     return synchronizedReadingHistory.filter((item) => {
@@ -722,8 +827,12 @@
       return (
         matchesReadingHistorySearch(item, decisionsSearch) &&
         matchesRatingFilter(item, readingHistoryRatingFilter) &&
+        matchesLengthFilter(item, readingHistoryLengthFilter) &&
+        matchesGenreFilter(item, readingHistoryGenreFilter) &&
         matchesAuthorFilter(item, readingHistoryAuthorFilter) &&
         matchesYearFilter(item, readingHistoryYearFilter) &&
+        (readingHistorySeriesFilter === null ||
+          item.series_key === readingHistorySeriesFilter) &&
         matchesExclusion &&
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter) &&
@@ -805,6 +914,7 @@
 
   onDestroy(() => {
     readingHistoryGeneration += 1;
+    startedSeriesGeneration += 1;
     syncCacheSnapshot();
     detachScoreHost();
     unsubscribeCachedItems();
@@ -845,6 +955,52 @@
     "#reading-history-rating-filter",
   ] as const;
 
+  async function loadStartedSeries() {
+    const generation = ++startedSeriesGeneration;
+    const requestCacheKey = activeCacheKey;
+    try {
+      const response = await fetch("/api/reading-history/started-series", {
+        headers: profileHeaders,
+      });
+      if (
+        generation !== startedSeriesGeneration ||
+        requestCacheKey !== activeCacheKey
+      ) {
+        return;
+      }
+      if (!response.ok) {
+        startedSeries = [];
+        return;
+      }
+      const payload = (await response.json().catch(() => ({}))) as {
+        items?: StartedSeriesSummaryItem[];
+      };
+      if (
+        generation !== startedSeriesGeneration ||
+        requestCacheKey !== activeCacheKey
+      ) {
+        return;
+      }
+      startedSeries = Array.isArray(payload.items) ? payload.items : [];
+      if (
+        readingHistorySeriesFilter !== null &&
+        !startedSeries.some(
+          (entry) => entry.series_key === readingHistorySeriesFilter,
+        )
+      ) {
+        readingHistorySeriesFilter = null;
+      }
+    } catch {
+      if (
+        generation !== startedSeriesGeneration ||
+        requestCacheKey !== activeCacheKey
+      ) {
+        return;
+      }
+      startedSeries = [];
+    }
+  }
+
   async function loadReadingHistory(options: { fromRetry?: boolean } = {}) {
     if (readingHistoryState === "loading" || readingHistoryState === "ready")
       return;
@@ -881,6 +1037,13 @@
       immediate = true;
       readingHistoryState = "ready";
       syncCacheSnapshot();
+      if (syncedItems.some((item) => Boolean(item.series_key))) {
+        void loadStartedSeries();
+      } else {
+        startedSeriesGeneration += 1;
+        startedSeries = [];
+        readingHistorySeriesFilter = null;
+      }
       getOrCreateReadingHistoryCacheEntry(
         activeCacheKey,
       ).appliedScoreRefreshVersion = untrack(() => scoreRefreshVersion);
@@ -1279,6 +1442,8 @@
       activeScoreBundle.controller.reset();
       activeCacheKey = nextCacheKey;
       readingHistoryGeneration += 1;
+      startedSeriesGeneration += 1;
+      startedSeries = [];
       const entry = getOrCreateReadingHistoryCacheEntry(nextCacheKey);
       activeScoreBundle = getOrCreateScoreBundle(entry);
       readingHistory = entry.items;
@@ -1293,8 +1458,11 @@
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
       readingHistoryError = entry.error;
       readingHistoryRatingFilter = "all";
+      readingHistoryLengthFilter = "all";
+      readingHistoryGenreFilter = null;
       readingHistoryAuthorFilter = null;
       readingHistoryYearFilter = "all";
+      readingHistorySeriesFilter = null;
       readingHistoryExclusionFilter = "all";
       readingHistoryTagFilter = "all";
       expandedReadingDetails = [];
@@ -1315,6 +1483,12 @@
     }
 
     if (readingHistoryState === "ready") {
+      if (
+        readingHistory.some((item) => Boolean(item.series_key)) &&
+        startedSeriesGeneration === 0
+      ) {
+        void loadStartedSeries();
+      }
       const entry = getOrCreateReadingHistoryCacheEntry(activeCacheKey);
       if (
         entry.needsScoreRefresh ||
@@ -1358,22 +1532,28 @@
         data-taste-summary
       >
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+          <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
             <p
               id="reading-history-taste-heading"
               class="text-base font-semibold text-surface-950-50"
             >
               Your reading taste
             </p>
+            <span
+              data-taste-scope
+              class={`badge rounded-full px-2.5 py-0.5 text-xs font-medium tabular-nums ${readingHistoryYearFilter !== "all" ? "preset-tonal-primary" : "preset-tonal-surface border border-surface-300-700/60"}`}
+            >
+              {tasteScopeLabel}
+            </span>
             <p
               class="text-reflow text-xs text-surface-700-300 tabular-nums"
               data-taste-summary-stats
             >
-              {tasteSummary.totalBooks} {tasteSummary.totalBooks === 1 ? "book" : "books"} read · {tasteSummary.ratedCount} rated{#if tasteSummary.meanRating !== null} · {tasteSummary.meanRating.toFixed(1)} avg{/if}{#if tasteSummary.positiveShare !== null} · {Math.round(tasteSummary.positiveShare * 100)}% positive{/if}
+              {tasteSummaryStatsText}
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            {#if !tasteSummaryOpen && hasActiveTasteFilters}
+            {#if hasActiveTasteFilters}
               <button
                 type="button"
                 data-clear-taste-filters
@@ -1405,24 +1585,12 @@
         {#if tasteSummaryOpen}
           <div
             id="reading-history-taste-summary-body"
-            class="mt-4 grid grid-cols-1 gap-5 border-t border-surface-300-700/40 pt-4 md:grid-cols-3"
+            class="mt-4 grid grid-cols-1 gap-5 border-t border-surface-300-700/40 pt-4 md:grid-cols-2 xl:grid-cols-5"
           >
             <div class="min-w-0" role="group" aria-labelledby="taste-rating-distribution-label">
-              <div class="mb-2 flex min-h-10 flex-wrap items-center justify-between gap-2">
-                <p id="taste-rating-distribution-label" class="text-sm font-semibold text-surface-950-50">
-                  Rating distribution
-                </p>
-                {#if hasActiveTasteFilters}
-                  <button
-                    type="button"
-                    data-clear-taste-filters
-                    class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
-                    onclick={clearTasteFilters}
-                  >
-                    Clear taste filters
-                  </button>
-                {/if}
-              </div>
+              <p id="taste-rating-distribution-label" class="mb-2 flex min-h-10 items-center text-sm font-semibold text-surface-950-50">
+                Rating distribution
+              </p>
               <div class="space-y-1">
                 {#each tasteSummary.ratingBands as band (band.key)}
                   {@const active = readingHistoryRatingFilter === band.key}
@@ -1430,23 +1598,91 @@
                     type="button"
                     aria-pressed={active}
                     data-taste-rating-band={band.key}
-                    class={`flex min-h-10 w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                    class={`flex min-h-10 w-full flex-col justify-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
                     onclick={() => toggleStarBandFilter(band.key)}
                   >
-                    <span class="w-28 shrink-0 tabular-nums">{band.label}</span>
+                    <span class="flex w-full items-center justify-between gap-2 tabular-nums">
+                      <span class="min-w-0 truncate">{band.label}</span>
+                      <span class="shrink-0">{band.count}</span>
+                    </span>
                     <span
-                      class="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-300-700/50"
+                      class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
                       aria-hidden="true"
                     >
                       <span
-                        class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-primary-500/60"}`}
+                        class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : band.key === "unrated" ? "bg-surface-500/70" : "bg-primary-500/75"}`}
                         style={`width: ${band.percentage.toFixed(1)}%`}
                       ></span>
                     </span>
-                    <span class="w-8 shrink-0 text-right tabular-nums">{band.count}</span>
                   </button>
                 {/each}
               </div>
+            </div>
+            <div class="min-w-0" role="group" aria-labelledby="taste-book-length-label">
+              <p id="taste-book-length-label" class="mb-2 flex min-h-10 items-center text-sm font-semibold text-surface-950-50">
+                Book length
+              </p>
+              <div class="space-y-1">
+                {#each tasteSummary.lengthBuckets as bucket (bucket.key)}
+                  {@const active = readingHistoryLengthFilter === bucket.key}
+                  <button
+                    type="button"
+                    aria-pressed={active}
+                    data-taste-length={bucket.key}
+                    class={`flex min-h-10 w-full flex-col justify-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                    onclick={() => toggleLengthFilter(bucket.key)}
+                  >
+                    <span class="flex w-full items-center justify-between gap-2 tabular-nums">
+                      <span class="min-w-0 truncate">{bucket.label}</span>
+                      <span class="shrink-0">{bucket.count}</span>
+                    </span>
+                    <span
+                      class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                      aria-hidden="true"
+                    >
+                      <span
+                        class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : bucket.key === "unknown" ? "bg-surface-500/70" : "bg-primary-500/75"}`}
+                        style={`width: ${bucket.percentage.toFixed(1)}%`}
+                      ></span>
+                    </span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+            <div class="min-w-0" role="group" aria-labelledby="taste-top-genres-label">
+              <p id="taste-top-genres-label" class="mb-2 flex min-h-10 items-center text-sm font-semibold text-surface-950-50">
+                Top genres
+              </p>
+              {#if tasteSummary.topGenres.length > 0}
+                <div class="space-y-1">
+                  {#each tasteSummary.topGenres as genre (genre.key)}
+                    {@const active = readingHistoryGenreFilter === genre.key}
+                    <button
+                      type="button"
+                      aria-pressed={active}
+                      data-taste-genre={genre.key}
+                      class={`flex min-h-10 w-full flex-col justify-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                      onclick={() => toggleGenreFilter(genre.key)}
+                    >
+                      <span class="flex w-full items-center justify-between gap-2 tabular-nums">
+                        <span class="min-w-0 truncate">{genre.name}</span>
+                        <span class="shrink-0">{genre.count}</span>
+                      </span>
+                      <span
+                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                        aria-hidden="true"
+                      >
+                        <span
+                          class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-primary-500/75"}`}
+                          style={`width: ${genre.percentage.toFixed(1)}%`}
+                        ></span>
+                      </span>
+                    </button>
+                  {/each}
+                </div>
+              {:else}
+                <p class="text-xs text-surface-700-300">No verified genre data yet.</p>
+              {/if}
             </div>
             <div class="min-w-0" role="group" aria-labelledby="taste-top-authors-label">
               <p id="taste-top-authors-label" class="mb-2 flex min-h-10 items-center text-sm font-semibold text-surface-950-50">
@@ -1460,11 +1696,23 @@
                       type="button"
                       aria-pressed={active}
                       data-taste-author={author.key}
-                      class={`flex min-h-10 w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                      class={`flex min-h-10 w-full flex-col justify-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
                       onclick={() => toggleAuthorFilter(author.key)}
                     >
-                      <span class="min-w-0 text-reflow tabular-nums">
-                        {author.name} · {author.bookCount} {author.bookCount === 1 ? "book" : "books"}{#if author.meanRating !== null} · {author.meanRating.toFixed(1)}★{:else} · Unrated{/if}
+                      <span class="flex w-full items-center justify-between gap-2 tabular-nums">
+                        <span class="min-w-0 truncate">{author.name}</span>
+                        <span class="shrink-0 text-surface-700-300">
+                          {author.meanRating !== null ? `${author.bookCount} · ${author.meanRating.toFixed(1)}★` : `${author.bookCount} · Unrated`}
+                        </span>
+                      </span>
+                      <span
+                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                        aria-hidden="true"
+                      >
+                        <span
+                          class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-primary-500/75"}`}
+                          style={`width: ${author.percentage.toFixed(1)}%`}
+                        ></span>
                       </span>
                     </button>
                   {/each}
@@ -1478,48 +1726,52 @@
                 Books by year
               </p>
               <div class="space-y-1">
-                {#each tasteSummary.years as entry (entry.year)}
+                {#each allTimeTasteSummary.years as entry (entry.year)}
                   {@const active = readingHistoryYearFilter === entry.year}
                   <button
                     type="button"
                     aria-pressed={active}
                     data-taste-year={entry.year}
-                    class={`flex min-h-10 w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                    class={`flex min-h-10 w-full flex-col justify-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
                     onclick={() => toggleYearFilter(entry.year)}
                   >
-                    <span class="w-16 shrink-0 tabular-nums">{entry.year}</span>
+                    <span class="flex w-full items-center justify-between gap-2 tabular-nums">
+                      <span class="min-w-0 truncate">{entry.year}</span>
+                      <span class="shrink-0">{entry.count}</span>
+                    </span>
                     <span
-                      class="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-300-700/50"
+                      class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
                       aria-hidden="true"
                     >
                       <span
-                        class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-primary-500/75"}`}
+                        class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-surface-500/70"}`}
                         style={`width: ${entry.percentage.toFixed(1)}%`}
                       ></span>
                     </span>
-                    <span class="w-8 shrink-0 text-right tabular-nums">{entry.count}</span>
                   </button>
                 {/each}
-                {#if tasteSummary.undatedCount > 0}
+                {#if allTimeTasteSummary.undatedCount > 0}
                   {@const active = readingHistoryYearFilter === "undated"}
                   <button
                     type="button"
                     aria-pressed={active}
                     data-taste-year="undated"
-                    class={`flex min-h-10 w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                    class={`flex min-h-10 w-full flex-col justify-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
                     onclick={() => toggleYearFilter("undated")}
                   >
-                    <span class="w-16 shrink-0 tabular-nums">Undated</span>
+                    <span class="flex w-full items-center justify-between gap-2 tabular-nums">
+                      <span class="min-w-0 truncate">Undated</span>
+                      <span class="shrink-0">{allTimeTasteSummary.undatedCount}</span>
+                    </span>
                     <span
-                      class="h-2 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-300-700/50"
+                      class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
                       aria-hidden="true"
                     >
                       <span
-                        class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-primary-500/60"}`}
-                        style={`width: ${tasteSummary.undatedPercentage.toFixed(1)}%`}
+                        class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-surface-500/70"}`}
+                        style={`width: ${allTimeTasteSummary.undatedPercentage.toFixed(1)}%`}
                       ></span>
                     </span>
-                    <span class="w-8 shrink-0 text-right tabular-nums">{tasteSummary.undatedCount}</span>
                   </button>
                 {/if}
               </div>
@@ -1527,6 +1779,141 @@
           </div>
         {/if}
       </section>
+      {#if startedSeries.length > 0}
+        <section
+          aria-labelledby="reading-history-started-series-heading"
+          class="card mb-5 min-w-0 preset-tonal-surface p-4 sm:p-5"
+          data-started-series-section
+        >
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+              <p
+                id="reading-history-started-series-heading"
+                class="text-base font-semibold text-surface-950-50"
+              >
+                Started series
+              </p>
+              <p
+                class="text-reflow text-xs text-surface-700-300 tabular-nums"
+                data-started-series-count
+              >
+                {startedSeries.length} series in progress
+              </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              {#if !startedSeriesOpen && readingHistorySeriesFilter !== null}
+                <button
+                  type="button"
+                  data-clear-started-series-filter
+                  class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
+                  onclick={clearSeriesFilter}
+                >
+                  Clear series filter
+                </button>
+              {/if}
+              <button
+                type="button"
+                id="reading-history-started-series-toggle"
+                class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                aria-expanded={startedSeriesOpen}
+                aria-controls="reading-history-started-series-body"
+                onclick={() => (startedSeriesOpen = !startedSeriesOpen)}
+              >
+                <span>{startedSeriesOpen ? "Hide series" : "Show series"}</span>
+                <ChevronDown
+                  size={15}
+                  aria-hidden="true"
+                  class={startedSeriesOpen
+                    ? "rotate-180 transition-transform"
+                    : "transition-transform"}
+                />
+              </button>
+            </div>
+          </div>
+          {#if startedSeriesOpen}
+            <div
+              id="reading-history-started-series-body"
+              class="mt-4 divide-y divide-surface-300-700/40 border-t border-surface-300-700/40"
+            >
+              {#each startedSeries as series (series.series_key)}
+                {@const active = readingHistorySeriesFilter === series.series_key}
+                <div
+                  data-started-series-row={series.series_key}
+                  class={`flex flex-col gap-2.5 py-3 md:flex-row md:items-center md:justify-between ${active ? "-mx-2 rounded-lg bg-primary-500/10 px-2" : ""}`}
+                >
+                  <button
+                    type="button"
+                    data-started-series-select={series.series_key}
+                    aria-pressed={active}
+                    class="focus-ring flex min-h-10 min-w-0 flex-1 flex-col items-start gap-1.5 rounded-lg text-left sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-3 sm:gap-y-1"
+                    onclick={() => toggleSeriesFilter(series.series_key)}
+                  >
+                    <span class="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                      <span class="text-reflow text-sm font-semibold text-surface-950-50">{series.display_name}</span>
+                      {#if series.author}
+                        <span aria-hidden="true" class="text-surface-500">·</span>
+                        <span class="text-reflow text-xs text-surface-700-300">{series.author}</span>
+                      {/if}
+                    </span>
+                    <span class="shrink-0 text-xs text-surface-700-300 tabular-nums">
+                      {series.read_count} read{#if series.latest_volume} · Latest #{series.latest_volume}{/if}
+                    </span>
+                    <span class="flex flex-wrap items-center gap-1.5">
+                      {#if series.shortlist_count > 0}
+                        <span class="badge badge-sm preset-tonal-secondary tabular-nums">{series.shortlist_count} Shortlisted</span>
+                      {/if}
+                      {#if series.discover_count > 0}
+                        <span class="badge badge-sm preset-tonal-primary tabular-nums">{series.discover_count} in Discover</span>
+                      {/if}
+                      {#if series.upcoming_count > 0}
+                        <span class="badge badge-sm preset-tonal-tertiary tabular-nums">{series.upcoming_count} Upcoming</span>
+                      {/if}
+                    </span>
+                    {#if series.next_candidate_title}
+                      <span class="w-full text-xs text-surface-600-400">
+                        Next: {series.next_candidate_title}
+                      </span>
+                    {/if}
+                  </button>
+                  <div class="flex shrink-0 flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-started-series-filter={series.series_key}
+                      aria-pressed={active}
+                      class={`btn btn-xs btn-reflow min-h-10 ${active ? "preset-tonal-primary font-semibold" : "preset-tonal-surface"}`}
+                      onclick={() => toggleSeriesFilter(series.series_key)}
+                    >
+                      {active ? "Filtering reads" : "Filter reads"}
+                    </button>
+                    {#if onOpenSeriesInView}
+                      {#if series.shortlist_count > 0}
+                        <button
+                          type="button"
+                          data-started-series-shortlist={series.series_key}
+                          class="btn btn-xs btn-reflow min-h-10 preset-tonal-surface"
+                          onclick={() => onOpenSeriesInView("saved", series.display_name)}
+                        >
+                          View in Shortlist
+                        </button>
+                      {/if}
+                      {#if series.discover_count > 0 || series.shortlist_count === 0}
+                        <button
+                          type="button"
+                          data-started-series-discover={series.series_key}
+                          class="btn btn-xs btn-reflow min-h-10 preset-tonal-surface"
+                          onclick={() => onOpenSeriesInView("discover", series.display_name)}
+                        >
+                          View in Discover
+                        </button>
+                      {/if}
+                    {/if}
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </section>
+      {/if}
     {/if}
     <div class={`mb-5 grid gap-3 ${readingHistoryTags.length > 0 ? "sm:grid-cols-2 lg:grid-cols-5" : "sm:grid-cols-2 lg:grid-cols-4"}`} role="group" aria-label="Filter and sort read books">
       <LabeledSelect
@@ -1632,6 +2019,22 @@
         <option value={suggestion}></option>
       {/each}
     </datalist>
+    {#if readingHistorySeriesFilter !== null}
+      <div
+        data-reading-history-active-series-bar
+        class="mb-3 flex flex-wrap items-center gap-3 text-xs text-surface-700-300"
+      >
+        <p>
+          Showing {filteredReadingHistory.length} {filteredReadingHistory.length === 1 ? "book" : "books"} in <span class="font-semibold text-surface-950-50">{activeStartedSeriesEntry?.display_name ?? readingHistorySeriesFilter}</span>
+        </p>
+        <button
+          type="button"
+          data-clear-started-series-filter
+          class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
+          onclick={clearSeriesFilter}
+        >Clear series filter</button>
+      </div>
+    {/if}
     {#if activeReadingHistoryTagFilter !== "all"}
       <div
         data-reading-history-active-tag-bar
@@ -1672,6 +2075,11 @@
             <div class="min-w-0 flex-1 basis-[8rem]">
               <h2 class="text-reflow font-semibold leading-5 text-surface-950-50">{item.title}</h2>
               <p class="text-reflow mt-1 text-sm text-surface-700-300">{contributors}</p>
+              {#if item.series_label}
+                <p class="mt-1.5">
+                  <span class="badge badge-sm preset-tonal-surface tabular-nums" data-read-series-badge={item.id}>{item.series_label}</span>
+                </p>
+              {/if}
               <p class="mt-2 text-xs text-surface-700-300">Bookward score <span class="font-semibold text-surface-950-50">{item.algorithm_score === null ? isReadingHistoryItemScorePending(item) ? "Calculating…" : "Unavailable" : `${item.algorithm_score.toFixed(1)} / 100`}</span></p>
             </div>
             <div class="ml-auto flex shrink-0 flex-col items-end gap-2">

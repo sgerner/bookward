@@ -2622,7 +2622,80 @@ describe("page actions", () => {
       day: 2,
       minimum_score: 84,
       maximum_books: 6,
+      filter_preset_id: "",
       smtp_security: "starttls",
+    });
+  });
+
+  it("forwards a selected Discover saved view filterPresetId in configureDigest", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          saved: true,
+          digest: {
+            enabled: true,
+            channels: ["email"],
+            day: 2,
+            time: "09:00",
+            timezone: "America/Phoenix",
+            minimum_score: 80,
+            maximum_books: 5,
+            only_new: true,
+            filter_preset_id: "upcoming-by-read-authors",
+            filter_preset_name: "Upcoming by read authors",
+            filter_preset_missing: false,
+            app_url: "https://books.example.com",
+            discord_webhook_set: false,
+            email_to: "reader@example.com",
+            email_from: "bookward@example.com",
+            smtp_host: "smtp.example.com",
+            smtp_port: 587,
+            smtp_security: "starttls",
+            smtp_username_set: false,
+            smtp_password_set: false,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const body = new FormData();
+    body.set("enabled", "on");
+    body.append("channels", "email");
+    body.set("day", "2");
+    body.set("time", "09:00");
+    body.set("timezone", "America/Phoenix");
+    body.set("minimumScore", "80");
+    body.set("maximumBooks", "5");
+    body.set("onlyNew", "on");
+    body.set("filterPresetId", "upcoming-by-read-authors");
+    body.set("appUrl", "https://books.example.com");
+    body.set("emailTo", "reader@example.com");
+    body.set("emailFrom", "bookward@example.com");
+    body.set("smtpHost", "smtp.example.com");
+    body.set("smtpPort", "587");
+    body.set("smtpSecurity", "starttls");
+
+    const result = await actions.configureDigest!({
+      request: new Request("http://afterword.test", { method: "POST", body }),
+    } as never);
+    expect(result).toMatchObject({
+      message: "Weekly digest settings saved.",
+      delta: {
+        profile: {
+          digest: {
+            filter_preset_id: "upcoming-by-read-authors",
+            filter_preset_name: "Upcoming by read authors",
+            filter_preset_missing: false,
+          },
+        },
+      },
+    });
+    expect(
+      JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body)),
+    ).toMatchObject({
+      filter_preset_id: "upcoming-by-read-authors",
     });
   });
 
