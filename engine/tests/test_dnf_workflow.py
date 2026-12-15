@@ -754,3 +754,343 @@ def test_delete_read_with_shortlist_target_promotes_matching_dnf_candidate() -> 
     assert status == "saved"
 
 
+def _active_archived_outcomes_for_candidate(candidate_id: int) -> list[dict[str, object]]:
+    with connect() as con:
+        rows = con.execute(
+            "SELECT o.event_key, o.label, o.label_kind, o.confidence, o.run_id "
+            "FROM recommendation_evidence_outcomes o "
+            "WHERE o.candidate_id=? AND o.event_revision=MAX("
+            "COALESCE((SELECT MAX(o2.event_revision) FROM recommendation_evidence_outcomes o2 "
+            "WHERE o2.event_key=o.event_key),0),"
+            "COALESCE((SELECT MAX(e.revision) FROM recommendation_evidence_events e "
+            "WHERE e.event_key=o.event_key),0)"
+            ") ORDER BY o.id ASC",
+            (candidate_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _outcome_pairs(items: list[dict[str, object]]) -> list[tuple[str, float]]:
+    return sorted((str(item["label_kind"]), float(item["label"])) for item in items)
+
+
+@pytest.mark.parametrize("use_bulk", [False, True])
+def test_dnf_restore_and_restore_then_save_clear_dnf_across_live_archive_and_replay(
+    use_bulk: bool,
+) -> None:
+    initialize(seed_demo=False)
+    cid_restore = _seed_candidate(
+        title="Restore After DNF",
+        author="Author A",
+        status="recommended",
+    )
+    cid_restore_save = _seed_candidate(
+        title="Restore Then Save After DNF",
+        author="Author B",
+        status="recommended",
+    )
+    run_id = _seed_discover_run([cid_restore, cid_restore_save])
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        for cid in (cid_restore, cid_restore_save):
+            res = client.post(
+                f"/api/recommendations/{cid}/feedback",
+                json={"action": "dnf", "run_id": run_id},
+                headers=headers,
+            )
+            assert res.status_code == 200, res.text
+
+        if use_bulk:
+            res = client.post(
+                "/api/recommendations/bulk-feedback",
+                json={
+                    "action": "restore",
+                    "ids": [cid_restore, cid_restore_save],
+                },
+                headers=headers,
+            )
+            assert res.status_code == 200, res.text
+            save_res = client.post(
+                "/api/recommendations/bulk-feedback",
+                json={
+                    "action": "save",
+                    "ids": [cid_restore_save],
+                    "run_ids": {str(cid_restore_save): run_id},
+                },
+                headers=headers,
+            )
+            assert save_res.status_code == 200, save_res.text
+        else:
+            for cid in (cid_restore, cid_restore_save):
+                res = client.post(
+                    f"/api/recommendations/{cid}/feedback",
+                    json={"action": "restore"},
+                    headers=headers,
+                )
+                assert res.status_code == 200, res.text
+            save_res = client.post(
+                f"/api/recommendations/{cid_restore_save}/feedback",
+                json={"action": "save", "run_id": run_id},
+                headers=headers,
+            )
+            assert save_res.status_code == 200, save_res.text
+
+    loaded = evaluation.load_rows(settings.db)
+    by_cid = {int(row["candidate_id"]): row for row in loaded}
+    completion_cids = {
+        int(row["candidate_id"]) for row in evaluation._facet_rows(loaded, "completion")
+    }
+
+    assert _outcome_pairs(_outcomes_for_candidate(cid_restore)) == []
+    assert _outcome_pairs(_active_archived_outcomes_for_candidate(cid_restore)) == []
+    assert _outcome_pairs(by_cid[cid_restore]["observed_outcomes"]) == []
+    assert cid_restore not in completion_cids
+
+    assert _outcome_pairs(_outcomes_for_candidate(cid_restore_save)) == [
+        ("explicit_feedback", 1.0)
+    ]
+    assert _outcome_pairs(_active_archived_outcomes_for_candidate(cid_restore_save)) == [
+        ("explicit_feedback", 1.0)
+    ]
+    assert _outcome_pairs(by_cid[cid_restore_save]["observed_outcomes"]) == [
+        ("explicit_feedback", 1.0)
+    ]
+    assert cid_restore_save not in completion_cids
+    primary = evaluation._select_primary_outcome(
+        by_cid[cid_restore_save]["observed_outcomes"]
+    )
+    assert primary is not None
+    assert primary["label_kind"] == "explicit_feedback"
+    assert primary["label"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("action", "use_bulk", "expected_pairs"),
+    [
+        ("save", False, [("explicit_feedback", 1.0)]),
+        ("save", True, [("explicit_feedback", 1.0)]),
+        ("reject", False, [("explicit_feedback", 0.0)]),
+        ("reject", True, [("explicit_feedback", 0.0)]),
+        ("maybe_later", False, []),
+    ],
+)
+def test_replacing_dnf_directly_clears_dnf_across_live_archive_and_replay(
+    action: str,
+    use_bulk: bool,
+    expected_pairs: list[tuple[str, float]],
+) -> None:
+    initialize(seed_demo=False)
+    cid = _seed_candidate(
+        title=f"Replace DNF With {action} {use_bulk}",
+        author="Author Direct",
+        status="recommended",
+    )
+    run_id = _seed_discover_run([cid])
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        dnf_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "dnf", "run_id": run_id},
+            headers=headers,
+        )
+        assert dnf_res.status_code == 200, dnf_res.text
+
+        if use_bulk:
+            replace_res = client.post(
+                "/api/recommendations/bulk-feedback",
+                json={
+                    "action": action,
+                    "ids": [cid],
+                    "run_ids": {str(cid): run_id},
+                },
+                headers=headers,
+            )
+        else:
+            replace_res = client.post(
+                f"/api/recommendations/{cid}/feedback",
+                json={"action": action, "run_id": run_id},
+                headers=headers,
+            )
+        assert replace_res.status_code == 200, replace_res.text
+
+    loaded = evaluation.load_rows(settings.db)
+    by_cid = {int(row["candidate_id"]): row for row in loaded}
+    completion_by_cid = {
+        int(row["candidate_id"]): row
+        for row in evaluation._facet_rows(loaded, "completion")
+    }
+
+    assert _outcome_pairs(_outcomes_for_candidate(cid)) == expected_pairs
+    assert _outcome_pairs(_active_archived_outcomes_for_candidate(cid)) == expected_pairs
+    assert _outcome_pairs(by_cid[cid]["observed_outcomes"]) == expected_pairs
+    if action == "reject":
+        assert (
+            cid not in completion_by_cid
+            or completion_by_cid[cid]["label_kind"] != "dnf"
+        )
+    else:
+        assert cid not in completion_by_cid
+
+
+@pytest.mark.parametrize("use_bulk", [False, True])
+def test_librarr_import_then_restore_clears_import_outcome_across_live_archive_and_replay(
+    use_bulk: bool,
+) -> None:
+    initialize(seed_demo=False)
+    cid = _seed_candidate(
+        title=f"Imported Then Restored {use_bulk}",
+        author="Author Import",
+        status="recommended",
+    )
+    run_id = _seed_discover_run([cid])
+    with connect() as con:
+        con.execute("UPDATE candidates SET status='imported' WHERE id=?", (cid,))
+        _record_librarr_import_in_connection(con, cid, run_id=run_id)
+        con.commit()
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        if use_bulk:
+            res = client.post(
+                "/api/recommendations/bulk-feedback",
+                json={"action": "restore", "ids": [cid]},
+                headers=headers,
+            )
+        else:
+            res = client.post(
+                f"/api/recommendations/{cid}/feedback",
+                json={"action": "restore"},
+                headers=headers,
+            )
+        assert res.status_code == 200, res.text
+
+    loaded = evaluation.load_rows(settings.db)
+    by_cid = {int(row["candidate_id"]): row for row in loaded}
+
+    assert _outcome_pairs(_outcomes_for_candidate(cid)) == []
+    assert _outcome_pairs(_active_archived_outcomes_for_candidate(cid)) == []
+    assert _outcome_pairs(by_cid[cid]["observed_outcomes"]) == []
+
+
+@pytest.mark.parametrize("target_status", ["discover", "shortlist"])
+def test_delete_read_clears_prior_dnf_outcome_for_restore_and_shortlist(
+    target_status: str,
+) -> None:
+    initialize(seed_demo=False)
+    title = f"Read Deletion After DNF {target_status}"
+    author = "Author ReadDelete"
+    cid = _seed_candidate(
+        title=title,
+        author=author,
+        status="recommended",
+    )
+    run_id = _seed_discover_run([cid])
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        dnf_res = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "dnf", "run_id": run_id},
+            headers=headers,
+        )
+        assert dnf_res.status_code == 200, dnf_res.text
+
+        read_res = client.post(
+            f"/api/recommendations/{cid}/read",
+            json={"rating": 4.0},
+            headers=headers,
+        )
+        assert read_res.status_code == 200, read_res.text
+        read_id = int(read_res.json()["read_id"])
+
+        url = (
+            f"/api/reading-history/{read_id}?target_status=shortlist"
+            if target_status == "shortlist"
+            else f"/api/reading-history/{read_id}"
+        )
+        del_res = client.delete(url, headers=headers)
+        assert del_res.status_code == 200, del_res.text
+
+    loaded = evaluation.load_rows(settings.db)
+    by_cid = {int(row["candidate_id"]): row for row in loaded}
+    completion_cids = {
+        int(row["candidate_id"]) for row in evaluation._facet_rows(loaded, "completion")
+    }
+
+    assert all(
+        item["label_kind"] != "dnf" for item in _outcomes_for_candidate(cid)
+    )
+    assert all(
+        item["label_kind"] != "dnf"
+        for item in _active_archived_outcomes_for_candidate(cid)
+    )
+    assert all(
+        item["label_kind"] != "dnf" for item in by_cid[cid]["observed_outcomes"]
+    )
+    assert cid not in completion_cids
+
+
+def test_evaluation_replay_cutoff_preserves_dnf_before_later_restore() -> None:
+    initialize(seed_demo=False)
+    cid = _seed_candidate(
+        title="Cutoff Preserves Earlier DNF",
+        author="Author Cutoff",
+        status="recommended",
+    )
+    run_id = _seed_discover_run([cid])
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        assert (
+            client.post(
+                f"/api/recommendations/{cid}/feedback",
+                json={"action": "dnf", "run_id": run_id},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/recommendations/{cid}/feedback",
+                json={"action": "restore"},
+                headers=headers,
+            ).status_code
+            == 200
+        )
+
+    with connect() as con:
+        con.execute(
+            "UPDATE recommendation_runs SET created_at=? WHERE id=?",
+            ("2026-01-01T00:00:00+00:00", run_id),
+        )
+        con.execute(
+            "UPDATE recommendation_impressions SET presented_at=? WHERE candidate_id=?",
+            ("2026-01-01T00:00:00+00:00", cid),
+        )
+        con.execute(
+            "UPDATE recommendation_events SET occurred_at=? "
+            "WHERE candidate_id=? AND event_type='dnf'",
+            ("2026-01-02T00:00:00+00:00", cid),
+        )
+        con.execute(
+            "UPDATE recommendation_events SET occurred_at=? "
+            "WHERE candidate_id=? AND event_type='restore'",
+            ("2026-01-05T00:00:00+00:00", cid),
+        )
+        con.commit()
+
+    before_restore = evaluation.load_rows(
+        settings.db,
+        cutoff="2026-01-05T00:00:00+00:00",
+    )
+    by_cid_before = {int(row["candidate_id"]): row for row in before_restore}
+    assert _outcome_pairs(by_cid_before[cid]["observed_outcomes"]) == [("dnf", 0.0)]
+
+    after_restore = evaluation.load_rows(settings.db)
+    by_cid_after = {int(row["candidate_id"]): row for row in after_restore}
+    assert _outcome_pairs(by_cid_after[cid]["observed_outcomes"]) == []
+
+
+

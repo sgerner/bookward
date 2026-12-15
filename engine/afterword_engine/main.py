@@ -271,6 +271,7 @@ from .decision_evidence import (
     retract_recommendation_outcome_evidence,
 )
 from .event_reversals import (
+    FEEDBACK_DECISION_OUTCOME_LABEL_KINDS,
     SHORTLIST_OUTCOME_LABEL_KINDS,
     active_rejected_candidate_sql,
     event_not_undo_compensation_sql,
@@ -9910,6 +9911,14 @@ def delete_reading_history_entry(
                             event_type="save",
                             source="ui",
                         )
+                    _clear_explicit_feedback_outcomes(
+                        con,
+                        cid,
+                        event_type="save",
+                        source="ui",
+                        label_kinds=("dnf",),
+                        delete_live=True,
+                    )
                     feedback_id = int(
                         con.execute(
                             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
@@ -9954,6 +9963,7 @@ def delete_reading_history_entry(
                     cid,
                     event_type="restore",
                     source="ui",
+                    label_kinds=FEEDBACK_DECISION_OUTCOME_LABEL_KINDS,
                 )
                 feedback_id = int(
                     con.execute(
@@ -12823,20 +12833,14 @@ def _apply_feedback(
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
             (candidate_id, payload.action, previous_status),
         ).lastrowid
-        if payload.action == "maybe_later":
+        if payload.action in {"maybe_later", "restore"}:
             _clear_explicit_feedback_outcomes(
                 con,
                 candidate_id,
                 event_type=payload.action,
                 source=source,
-                label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
-            )
-        elif payload.action == "restore":
-            _clear_explicit_feedback_outcomes(
-                con,
-                candidate_id,
-                event_type=payload.action,
-                source=source,
+                label_kinds=FEEDBACK_DECISION_OUTCOME_LABEL_KINDS,
+                delete_live=True,
             )
         elif payload.action == "reject":
             _clear_explicit_feedback_outcomes(
@@ -12847,6 +12851,14 @@ def _apply_feedback(
                 label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
                 delete_live=False,
             )
+            _clear_explicit_feedback_outcomes(
+                con,
+                candidate_id,
+                event_type=payload.action,
+                source=source,
+                label_kinds=("dnf",),
+                delete_live=True,
+            )
         elif payload.action == "save":
             _clear_explicit_feedback_outcomes(
                 con,
@@ -12854,6 +12866,14 @@ def _apply_feedback(
                 event_type="save",
                 source=source,
                 delete_live=False,
+            )
+            _clear_explicit_feedback_outcomes(
+                con,
+                candidate_id,
+                event_type="save",
+                source=source,
+                label_kinds=("dnf",),
+                delete_live=True,
             )
         if payload.action == "save":
             label: float | None = 1.0
@@ -13478,6 +13498,8 @@ def _apply_bulk_feedback(
                     candidate_id,
                     event_type=payload.action,
                     source=source,
+                    label_kinds=FEEDBACK_DECISION_OUTCOME_LABEL_KINDS,
+                    delete_live=True,
                 )
             elif payload.action == "reject":
                 _clear_explicit_feedback_outcomes(
@@ -13488,6 +13510,14 @@ def _apply_bulk_feedback(
                     label_kinds=SHORTLIST_OUTCOME_LABEL_KINDS,
                     delete_live=False,
                 )
+                _clear_explicit_feedback_outcomes(
+                    con,
+                    candidate_id,
+                    event_type=payload.action,
+                    source=source,
+                    label_kinds=("dnf",),
+                    delete_live=True,
+                )
             elif payload.action == "save":
                 _clear_explicit_feedback_outcomes(
                     con,
@@ -13495,6 +13525,14 @@ def _apply_bulk_feedback(
                     event_type="save",
                     source=source,
                     delete_live=False,
+                )
+                _clear_explicit_feedback_outcomes(
+                    con,
+                    candidate_id,
+                    event_type="save",
+                    source=source,
+                    label_kinds=("dnf",),
+                    delete_live=True,
                 )
             req_run = requested_runs.get(candidate_id)
             candidate_run_id = (
