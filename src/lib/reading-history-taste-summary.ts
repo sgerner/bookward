@@ -1,3 +1,4 @@
+import { matchesBookLength } from "./page-state.js";
 import {
   parseCalendarDateParts,
   parsePartialCalendarDate,
@@ -16,7 +17,13 @@ export type ReadingHistoryRatingFilter =
   | "all"
   | "rated"
   | ReadingHistoryStarBandKey;
+export type ReadingHistoryLengthBucketKey = "short" | "medium" | "long" | "unknown";
+export type ReadingHistoryLengthFilter = "all" | ReadingHistoryLengthBucketKey;
 export type ReadingHistoryYearFilter = "all" | "undated" | string;
+
+export type TasteSummaryCompletionLike = {
+  read_at: string | null;
+};
 
 export type StarBandDefinition = {
   readonly key: ReadingHistoryStarBandKey;
@@ -32,9 +39,17 @@ export const STAR_BAND_DEFINITIONS: readonly StarBandDefinition[] = [
   { key: "unrated", label: "Unrated" },
 ] as const;
 
-export type TasteSummaryCompletionLike = {
-  read_at: string | null;
+export type LengthBucketDefinition = {
+  readonly key: ReadingHistoryLengthBucketKey;
+  readonly label: string;
 };
+
+export const LENGTH_BUCKET_DEFINITIONS: readonly LengthBucketDefinition[] = [
+  { key: "short", label: "Short (<300p)" },
+  { key: "medium", label: "Medium (300–499p)" },
+  { key: "long", label: "Long (500p+)" },
+  { key: "unknown", label: "Unknown" },
+] as const;
 
 export type TasteSummarySourceItem = {
   author: string;
@@ -42,11 +57,27 @@ export type TasteSummarySourceItem = {
   rating: number | null;
   read_at: string | null;
   completions?: readonly TasteSummaryCompletionLike[];
+  page_count?: number | null;
+  genres?: readonly string[] | null;
 };
 
 export type RatingBandSummary = {
   key: ReadingHistoryStarBandKey;
   label: string;
+  count: number;
+  percentage: number;
+};
+
+export type LengthBucketSummary = {
+  key: ReadingHistoryLengthBucketKey;
+  label: string;
+  count: number;
+  percentage: number;
+};
+
+export type TopGenreSummary = {
+  key: string;
+  name: string;
   count: number;
   percentage: number;
 };
@@ -57,6 +88,7 @@ export type TopAuthorSummary = {
   bookCount: number;
   ratedCount: number;
   meanRating: number | null;
+  percentage: number;
 };
 
 export type ReadingYearSummary = {
@@ -67,12 +99,17 @@ export type ReadingYearSummary = {
 
 export type ReadingHistoryTasteSummary = {
   totalBooks: number;
+  totalPages: number;
+  booksWithPageCount: number;
+  averagePages: number | null;
   ratedCount: number;
   unratedCount: number;
   meanRating: number | null;
   positiveCount: number;
   positiveShare: number | null;
   ratingBands: RatingBandSummary[];
+  lengthBuckets: LengthBucketSummary[];
+  topGenres: TopGenreSummary[];
   topAuthors: TopAuthorSummary[];
   years: ReadingYearSummary[];
   undatedCount: number;
@@ -91,6 +128,19 @@ function parseValidRating(rating: number | null | undefined): number | null {
   return rating;
 }
 
+function parseValidPageCount(
+  pageCount: number | null | undefined,
+): number | null {
+  if (
+    typeof pageCount !== "number" ||
+    !Number.isFinite(pageCount) ||
+    pageCount <= 0
+  ) {
+    return null;
+  }
+  return Math.round(pageCount);
+}
+
 export function classifyRatingBand(
   rating: number | null | undefined,
 ): ReadingHistoryStarBandKey {
@@ -101,6 +151,21 @@ export function classifyRatingBand(
   if (valid > NEGATIVE_RATING_MAX) return "3";
   if (valid >= 1.5) return "2";
   return "1";
+}
+
+export function classifyBookLength(
+  pageCount: number | null | undefined,
+): ReadingHistoryLengthBucketKey {
+  const valid = parseValidPageCount(pageCount);
+  if (valid === null) return "unknown";
+  if (matchesBookLength(valid, "short")) return "short";
+  if (matchesBookLength(valid, "medium")) return "medium";
+  if (matchesBookLength(valid, "long")) return "long";
+  return "unknown";
+}
+
+export function normalizeGenreKey(genre: string): string {
+  return genre.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
 /**
@@ -145,17 +210,22 @@ export function matchesRatingFilter(
   return classifyRatingBand(valid) === filter;
 }
 
-export function matchesAuthorFilter(
-  item: Pick<TasteSummarySourceItem, "author" | "additional_authors">,
-  authorKey: string | null,
+export function matchesLengthFilter(
+  item: Pick<TasteSummarySourceItem, "page_count">,
+  filter: ReadingHistoryLengthFilter,
 ): boolean {
-  if (!authorKey) return true;
-  const contributors = extractReadContributors(
-    item.author,
-    item.additional_authors,
-  );
-  return contributors.some(
-    (contributor) => normalizeContributorKey(contributor) === authorKey,
+  if (filter === "all") return true;
+  return classifyBookLength(item.page_count) === filter;
+}
+
+export function matchesGenreFilter(
+  item: Pick<TasteSummarySourceItem, "genres">,
+  genreKey: string | null,
+): boolean {
+  if (!genreKey) return true;
+  if (!Array.isArray(item.genres) || item.genres.length === 0) return false;
+  return item.genres.some(
+    (genre) => typeof genre === "string" && normalizeGenreKey(genre) === genreKey,
   );
 }
 
@@ -170,15 +240,27 @@ function extractItemCompletionYears(
   return [extractCompletionYear(item.read_at)];
 }
 
+export function matchesAuthorFilter(
+  item: Pick<TasteSummarySourceItem, "author" | "additional_authors">,
+  authorKey: string | null,
+): boolean {
+  if (!authorKey) return true;
+  const contributors = extractReadContributors(
+    item.author,
+    item.additional_authors,
+  );
+  return contributors.some(
+    (contributor) => normalizeContributorKey(contributor) === authorKey,
+  );
+}
+
 export function matchesYearFilter(
   item: Pick<TasteSummarySourceItem, "read_at" | "completions">,
   yearFilter: ReadingHistoryYearFilter,
 ): boolean {
   if (yearFilter === "all") return true;
   const years = extractItemCompletionYears(item);
-  if (yearFilter === "undated") {
-    return years.every((year) => year === null);
-  }
+  if (yearFilter === "undated") return years.some((year) => year === null);
   return years.some((year) => year === yearFilter);
 }
 
@@ -186,6 +268,8 @@ export function computeReadingHistoryTasteSummary(
   items: readonly TasteSummarySourceItem[],
 ): ReadingHistoryTasteSummary {
   const totalBooks = items.length;
+  let totalPages = 0;
+  let booksWithPageCount = 0;
   let ratedCount = 0;
   let ratingSum = 0;
   let positiveCount = 0;
@@ -200,6 +284,15 @@ export function computeReadingHistoryTasteSummary(
     unrated: 0,
   };
 
+  const lengthCounts: Record<ReadingHistoryLengthBucketKey, number> = {
+    short: 0,
+    medium: 0,
+    long: 0,
+    unknown: 0,
+  };
+
+  const genreMap = new Map<string, { name: string; count: number }>();
+
   const authorMap = new Map<
     string,
     { name: string; bookCount: number; ratedCount: number; ratingSum: number }
@@ -207,6 +300,31 @@ export function computeReadingHistoryTasteSummary(
   const yearCounts = new Map<string, number>();
 
   for (const item of items) {
+    const validPages = parseValidPageCount(item.page_count);
+    if (validPages !== null) {
+      totalPages += validPages;
+      booksWithPageCount += 1;
+    }
+    lengthCounts[classifyBookLength(validPages)] += 1;
+
+    if (Array.isArray(item.genres) && item.genres.length > 0) {
+      const seenGenres = new Set<string>();
+      for (const rawGenre of item.genres) {
+        if (typeof rawGenre !== "string") continue;
+        const cleaned = rawGenre.trim().replace(/\s+/g, " ");
+        if (!cleaned) continue;
+        const key = cleaned.toLowerCase();
+        if (seenGenres.has(key)) continue;
+        seenGenres.add(key);
+        let bucket = genreMap.get(key);
+        if (!bucket) {
+          bucket = { name: cleaned, count: 0 };
+          genreMap.set(key, bucket);
+        }
+        bucket.count += 1;
+      }
+    }
+
     const validRating = parseValidRating(item.rating);
     const band = classifyRatingBand(validRating);
     bandCounts[band] += 1;
@@ -243,8 +361,7 @@ export function computeReadingHistoryTasteSummary(
       }
     }
 
-    const itemYears = extractItemCompletionYears(item);
-    for (const year of itemYears) {
+    for (const year of extractItemCompletionYears(item)) {
       if (year === null) {
         undatedCount += 1;
       } else {
@@ -256,6 +373,8 @@ export function computeReadingHistoryTasteSummary(
   const unratedCount = totalBooks - ratedCount;
   const meanRating = ratedCount > 0 ? ratingSum / ratedCount : null;
   const positiveShare = ratedCount > 0 ? positiveCount / ratedCount : null;
+  const averagePages =
+    booksWithPageCount > 0 ? totalPages / booksWithPageCount : null;
 
   const ratingBands: RatingBandSummary[] = STAR_BAND_DEFINITIONS.map((def) => {
     const count = bandCounts[def.key];
@@ -267,7 +386,34 @@ export function computeReadingHistoryTasteSummary(
     };
   });
 
-  const topAuthors: TopAuthorSummary[] = Array.from(authorMap.entries())
+  const lengthBuckets: LengthBucketSummary[] = LENGTH_BUCKET_DEFINITIONS.map(
+    (def) => {
+      const count = lengthCounts[def.key];
+      return {
+        key: def.key,
+        label: def.label,
+        count,
+        percentage: totalBooks > 0 ? (count / totalBooks) * 100 : 0,
+      };
+    },
+  );
+
+  const topGenres: TopGenreSummary[] = Array.from(genreMap.entries())
+    .map(([key, bucket]) => ({
+      key,
+      name: bucket.name,
+      count: bucket.count,
+      percentage: totalBooks > 0 ? (bucket.count / totalBooks) * 100 : 0,
+    }))
+    .sort((left, right) => {
+      if (right.count !== left.count) {
+        return right.count - left.count;
+      }
+      return left.name.localeCompare(right.name);
+    })
+    .slice(0, 5);
+
+  const sortedAuthors = Array.from(authorMap.entries())
     .map(([key, bucket]) => ({
       key,
       name: bucket.name,
@@ -289,6 +435,18 @@ export function computeReadingHistoryTasteSummary(
     })
     .slice(0, 5);
 
+  const maxAuthorBookCount = Math.max(
+    ...sortedAuthors.map((author) => author.bookCount),
+    0,
+  );
+  const topAuthors: TopAuthorSummary[] = sortedAuthors.map((author) => ({
+    ...author,
+    percentage:
+      maxAuthorBookCount > 0
+        ? (author.bookCount / maxAuthorBookCount) * 100
+        : 0,
+  }));
+
   const sortedYearEntries = Array.from(yearCounts.entries()).sort(
     ([leftYear], [rightYear]) => Number(rightYear) - Number(leftYear),
   );
@@ -309,12 +467,17 @@ export function computeReadingHistoryTasteSummary(
 
   return {
     totalBooks,
+    totalPages,
+    booksWithPageCount,
+    averagePages,
     ratedCount,
     unratedCount,
     meanRating,
     positiveCount,
     positiveShare,
     ratingBands,
+    lengthBuckets,
+    topGenres,
     topAuthors,
     years,
     undatedCount,

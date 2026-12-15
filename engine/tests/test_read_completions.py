@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 from fastapi.testclient import TestClient
 
@@ -183,20 +185,21 @@ def test_storygraph_bookwyrm_and_hardcover_multidate_and_duplicate_csv_imports(t
 
     # 1. StoryGraph CSV with two completion dates in a single row + idempotent re-import
     storygraph_csv = (
-        "Title,Authors,Contributors,ISBN/UID,Read Status,Dates Read,Last Date Read,Star Rating,Review\n"
-        '"The Left Hand of Darkness","Ursula K. Le Guin","","9780441478125","read","2022/01/19, 2024/06/08","2024/06/08","5","Sublime reread."\n'
+        "Title,Authors,Contributors,ISBN/UID,Read Status,Dates Read,Last Date Read,Star Rating,Review,Tags\n"
+        '"The Left Hand of Darkness","Ursula K. Le Guin","","9780441478125","read","2022/01/19, 2024/06/08","2024/06/08","5","Sublime reread.","winter, classics"\n'
     ).encode("utf-8")
     ingestion.import_csv(storygraph_csv)
     ingestion.import_csv(storygraph_csv)  # Re-import must not duplicate completions
 
     with connect() as con:
         reads = con.execute(
-            "SELECT id, title, read_at, rating, review FROM reads WHERE title=?",
+            "SELECT id, title, read_at, rating, review, tags FROM reads WHERE title=?",
             ("The Left Hand of Darkness",),
         ).fetchall()
         assert len(reads) == 1
         assert reads[0]["read_at"] == "2024/06/08"
         assert reads[0]["rating"] == 5.0
+        assert json.loads(reads[0]["tags"]) == ["winter", "classics"]
         comps = con.execute(
             "SELECT read_at, rating, review, source FROM read_completions WHERE read_id=? ORDER BY read_at DESC",
             (reads[0]["id"],),
