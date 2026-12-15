@@ -17804,8 +17804,8 @@ def api_root():
 
 
 @api_v1.get("/health")
-async def api_health():
-    return await health()
+async def api_health(request: Request):
+    return await health(request)
 
 
 @api_v1.get("/me")
