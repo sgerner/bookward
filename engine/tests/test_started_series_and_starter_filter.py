@@ -290,10 +290,6 @@ def test_excluded_reads_omitted_from_discover_digests_and_started_series_and_imp
 
     initialize(seed_demo=False)
     future_date = (date.today() + timedelta(days=90)).isoformat()
-def test_recommendations_search_hydrates_provenance_only_series_tags(monkeypatch):
-    import afterword_engine.main as main_module
-
-    initialize(seed_demo=False)
 
     with connect() as con:
         con.execute("DELETE FROM reads")
@@ -357,26 +353,6 @@ def test_recommendations_search_hydrates_provenance_only_series_tags(monkeypatch
             author="Martha Wells",
             status="saved",
             release_date="2018-10-02",
-        con.execute("DELETE FROM metadata_field_provenance")
-        source_id = _insert_source(con, "Provenance Feed")
-
-        discover_id = _insert_candidate(
-            con,
-            source_id=source_id,
-            title="The Obelisk Gate",
-            author="N. K. Jemisin",
-            status="recommended",
-            genres=["Fantasy"],
-            release_date="2016-08-16",
-        )
-        shortlist_id = _insert_candidate(
-            con,
-            source_id=source_id,
-            title="The Stone Sky",
-            author="N. K. Jemisin",
-            status="saved",
-            genres=["Fantasy"],
-            release_date="2017-08-15",
         )
         _insert_candidate(
             con,
@@ -484,6 +460,40 @@ def test_recommendations_search_hydrates_provenance_only_series_tags(monkeypatch
             "Harrow the Ninth (The Locked Tomb, #2)",
         }
 
+
+
+def test_recommendations_search_hydrates_provenance_only_series_tags(monkeypatch):
+    import afterword_engine.main as main_module
+
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM metadata_field_provenance")
+        source_id = _insert_source(con, "Provenance Feed")
+
+        discover_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="The Obelisk Gate",
+            author="N. K. Jemisin",
+            status="recommended",
+            genres=["Fantasy"],
+            release_date="2016-08-16",
+        )
+        shortlist_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="The Stone Sky",
+            author="N. K. Jemisin",
+            status="saved",
+            genres=["Fantasy"],
+            release_date="2017-08-15",
+        )
+        _insert_candidate(
+            con,
+            source_id=source_id,
             title="Piranesi",
             author="Susanna Clarke",
             status="recommended",
