@@ -17,6 +17,7 @@ from afterword_engine import (
     backups,
     database as db_module,
     file_permissions,
+    profiles,
     registry_keys,
     secret_migration,
     snapshot_manifests,
@@ -724,3 +725,179 @@ def test_write_private_key_atomic_o_excl_fallback_preserves_existing_file_on_fil
     assert key_path.is_file()
     assert key_path.read_bytes() == existing_key
     assert [p.name for p in tmp_path.iterdir()] == ["secret.key"]
+
+
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_auth_initialize_and_connect_first_boot_tolerates_restricted_mount_chmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog, err_code: int
+):
+    db_path = tmp_path / "first-boot" / "afterword.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    registry = profiles.auth_path()
+    real_chmod = Path.chmod
+
+    def deny_chmod(self: Path, mode: int, *, follow_symlinks: bool = True) -> None:
+        if self == registry:
+            raise OSError(err_code, "chmod blocked on restricted mount")
+        real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "chmod", deny_chmod)
+    caplog.set_level(logging.WARNING, logger="afterword_engine.profiles")
+
+    profiles.initialize_auth()
+    with profiles.auth_connect() as con:
+        assert con.execute("SELECT 1").fetchone()[0] == 1
+
+    assert registry.is_file()
+    assert stat.S_IMODE(registry.stat().st_mode) == 0o600
+    warnings = [
+        record.message
+        for record in caplog.records
+        if "Could not restrict permissions on auth registry" in record.message
+    ]
+    assert len(warnings) == 1
+
+
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_auth_connect_first_boot_rejects_and_unlinks_permissive_new_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog, err_code: int
+):
+    db_path = tmp_path / "permissive-new" / "afterword.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    registry = profiles.auth_path()
+    real_chmod = Path.chmod
+
+    def permissive_and_deny_chmod(
+        self: Path, mode: int, *, follow_symlinks: bool = True
+    ) -> None:
+        if self == registry:
+            real_chmod(self, 0o644, follow_symlinks=follow_symlinks)
+            raise OSError(err_code, "chmod blocked on restricted mount")
+        real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "chmod", permissive_and_deny_chmod)
+    caplog.set_level(logging.WARNING, logger="afterword_engine.profiles")
+
+    with pytest.raises(PermissionError, match="must not grant group or other access"):
+        profiles.auth_connect()
+
+    assert not registry.exists()
+    assert not caplog.records
+
+
+def test_auth_connect_propagates_untolerated_eio_and_unlinks_only_new_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    real_chmod = Path.chmod
+
+    # First boot: untolerated EIO propagates and unlinks the newly created registry file.
+    new_db = tmp_path / "eio-new" / "afterword.db"
+    monkeypatch.setattr(settings, "db", str(new_db))
+    new_registry = profiles.auth_path()
+
+    def raise_eio_new(self: Path, mode: int, *, follow_symlinks: bool = True) -> None:
+        if self == new_registry:
+            raise OSError(errno.EIO, "I/O error")
+        real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(Path, "chmod", raise_eio_new)
+        with pytest.raises(OSError) as exc_info:
+            profiles.auth_connect()
+        assert exc_info.value.errno == errno.EIO
+    assert not new_registry.exists()
+
+    # Existing registry: untolerated EIO propagates without deleting the existing file.
+    existing_db = tmp_path / "eio-existing" / "afterword.db"
+    monkeypatch.setattr(settings, "db", str(existing_db))
+    profiles.initialize_auth()
+    existing_registry = profiles.auth_path()
+
+    def raise_eio_existing(self: Path, mode: int, *, follow_symlinks: bool = True) -> None:
+        if self == existing_registry:
+            raise OSError(errno.EIO, "I/O error")
+        real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(Path, "chmod", raise_eio_existing)
+        with pytest.raises(OSError) as exc_info:
+            profiles.auth_connect()
+        assert exc_info.value.errno == errno.EIO
+    assert existing_registry.is_file()
+
+
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EPERM, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)],
+)
+def test_auth_connect_rejects_existing_permissive_registry_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog, err_code: int
+):
+    db_path = tmp_path / "permissive-existing" / "afterword.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    profiles.initialize_auth()
+    registry = profiles.auth_path()
+    registry.chmod(0o640)
+    real_chmod = Path.chmod
+
+    def deny_chmod(self: Path, mode: int, *, follow_symlinks: bool = True) -> None:
+        if self == registry:
+            raise OSError(err_code, "chmod blocked on restricted mount")
+        real_chmod(self, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "chmod", deny_chmod)
+    caplog.set_level(logging.WARNING, logger="afterword_engine.profiles")
+
+    with pytest.raises(PermissionError, match="must not grant group or other access"):
+        profiles.auth_connect()
+
+    assert registry.is_file()
+    assert not caplog.records
+
+
+def test_auth_connect_rejects_symlink_and_dangling_symlink_without_creating_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Symlink to an existing regular file is rejected.
+    db_existing = tmp_path / "symlink-existing" / "afterword.db"
+    monkeypatch.setattr(settings, "db", str(db_existing))
+    registry = profiles.auth_path()
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    real_target = tmp_path / "real-auth.sqlite3"
+    real_target.write_bytes(b"")
+    real_target.chmod(0o600)
+    registry.symlink_to(real_target)
+
+    with pytest.raises(PermissionError, match="Auth registry file cannot be a symlink"):
+        profiles.auth_connect()
+
+    # Dangling symlink is rejected before sqlite3.connect can create its target file.
+    db_dangling = tmp_path / "symlink-dangling" / "afterword.db"
+    monkeypatch.setattr(settings, "db", str(db_dangling))
+    dangling_registry = profiles.auth_path()
+    dangling_registry.parent.mkdir(parents=True, exist_ok=True)
+    missing_target = tmp_path / "should-not-be-created.sqlite3"
+    dangling_registry.symlink_to(missing_target)
+
+    with pytest.raises(PermissionError, match="Auth registry file cannot be a symlink"):
+        profiles.auth_connect()
+    assert not missing_target.exists()
+
+
+def test_auth_connect_rejects_non_regular_existing_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    db_path = tmp_path / "non-regular" / "afterword.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    registry = profiles.auth_path()
+    registry.mkdir(parents=True, exist_ok=True)
+
+    with pytest.raises(PermissionError, match="Auth registry path must be a regular file"):
+        profiles.auth_connect()
+
