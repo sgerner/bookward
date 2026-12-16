@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -41,7 +41,7 @@ from .identity import (
     normalize_key,
 )
 from .isbn import isbn_parts_from_amazon_url
-from .read_dates import read_day
+from .read_dates import _parse_read_datetime, read_day
 from .secret_diagnostics import decode_setting_value, diagnose_private_settings
 from .overlap_migration import (
     REVERSIBLE_OVERLAP_MIGRATION_MARKER,
@@ -7197,6 +7197,90 @@ def fetch_read_completions_map(
     for completions in grouped.values():
         completions.sort(key=completion_recency_key, reverse=True)
     return grouped
+
+
+def earliest_completion_read_at_map(
+    completion_rows: Iterable[Mapping[str, Any]],
+) -> dict[int, str]:
+    """Return the earliest dated ``read_at`` string per ``read_id``."""
+    best_by_read_id: dict[int, tuple[tuple[datetime, str, str, int], str]] = {}
+    for row in completion_rows:
+        try:
+            read_id = int(row["read_id"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if read_id <= 0:
+            continue
+        raw_read_at = row.get("read_at")
+        read_at_str = str(raw_read_at).strip() if raw_read_at is not None else ""
+        if not read_at_str:
+            continue
+        parsed_dt = _parse_read_datetime(read_at_str)
+        if parsed_dt is None:
+            continue
+        created_at = str(row.get("created_at") or "")
+        try:
+            row_id = int(row.get("id") or 0)
+        except (TypeError, ValueError, OverflowError):
+            row_id = 0
+        key = (parsed_dt, read_at_str, created_at, row_id)
+        existing = best_by_read_id.get(read_id)
+        if existing is None or key < existing[0]:
+            best_by_read_id[read_id] = (key, read_at_str)
+    return {read_id: value for read_id, (_, value) in best_by_read_id.items()}
+
+
+def fetch_earliest_read_at_map(
+    con: sqlite3.Connection,
+    read_ids: Collection[int] | None = None,
+) -> dict[int, str]:
+    """Batch-load the earliest dated ``read_at`` per ``read_id`` from ``read_completions``."""
+    if not _table_exists(con, "read_completions"):
+        return {}
+    fetched: list[dict[str, Any]] = []
+    try:
+        if read_ids is not None:
+            unique_ids = sorted({int(rid) for rid in read_ids if int(rid) > 0})
+            if not unique_ids:
+                return {}
+            chunk_size = 500
+            for start in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                fetched.extend(
+                    dict(row)
+                    for row in con.execute(
+                        f"SELECT * FROM read_completions WHERE read_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                )
+        else:
+            fetched = [
+                dict(row)
+                for row in con.execute("SELECT * FROM read_completions").fetchall()
+            ]
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).casefold():
+            return {}
+        raise
+    return earliest_completion_read_at_map(fetched)
+
+
+def resolve_earliest_read_at(
+    read_row: Mapping[str, Any],
+    earliest_by_read_id: Mapping[int, str] | None = None,
+) -> Any:
+    """Return the earliest dated completion ``read_at``, falling back to ``reads.read_at``."""
+    if earliest_by_read_id:
+        try:
+            read_id = int(read_row["id"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            read_id = 0
+        if read_id > 0:
+            earliest = earliest_by_read_id.get(read_id)
+            if earliest:
+                return earliest
+    return read_row.get("read_at")
 
 
 def sync_read_from_completions(

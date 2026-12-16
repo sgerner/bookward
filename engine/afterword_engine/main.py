@@ -69,8 +69,11 @@ from .database import (
     mute_author,
     muted_author_keys,
     muted_authors_list,
+    earliest_completion_read_at_map,
     external_link_templates_list,
+    fetch_earliest_read_at_map,
     fetch_read_completions_map,
+    resolve_earliest_read_at,
     mutate_external_link_templates,
     save_external_link_templates,
     MAX_FILTER_PRESET_ID_LENGTH,
@@ -8785,6 +8788,9 @@ def create_reading_history_completion(read_id: int, payload: ReadCompletionCreat
             raise HTTPException(404, "Read entry not found")
         old_read_at = existing["read_at"]
         old_rating = existing["rating"]
+        old_earliest_read_at = resolve_earliest_read_at(
+            dict(existing), fetch_earliest_read_at_map(con, [read_id])
+        )
         cursor = con.execute(
             "INSERT INTO read_completions (read_id, read_at, rating, review, source) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -8806,14 +8812,18 @@ def create_reading_history_completion(read_id: int, payload: ReadCompletionCreat
             ).fetchone()
         )
         completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
+        new_earliest_read_at = resolve_earliest_read_at(
+            updated, earliest_completion_read_at_map(completions)
+        )
         read_at_changed = updated.get("read_at") != old_read_at
+        earliest_read_at_changed = new_earliest_read_at != old_earliest_read_at
         rating_changed = updated.get("rating") != old_rating
-        if read_at_changed or rating_changed:
+        if earliest_read_at_changed or rating_changed:
             try:
                 reconcile_read_outcomes_in_connection(
                     con,
                     updated,
-                    read_at_updated=read_at_changed,
+                    read_at_updated=earliest_read_at_changed,
                     rating_updated=rating_changed,
                     read_timezone=validated_iana_timezone(payload.timezone),
                 )
@@ -8864,6 +8874,9 @@ def update_reading_history_completion(
             raise HTTPException(404, "Completion entry not found")
         old_read_at = existing_read["read_at"]
         old_rating = existing_read["rating"]
+        old_earliest_read_at = resolve_earliest_read_at(
+            dict(existing_read), fetch_earliest_read_at_map(con, [read_id])
+        )
         next_read_at = (
             normalized_read_at if read_at_updated else existing_completion["read_at"]
         )
@@ -8894,14 +8907,18 @@ def update_reading_history_completion(
             ).fetchone()
         )
         completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
+        new_earliest_read_at = resolve_earliest_read_at(
+            updated, earliest_completion_read_at_map(completions)
+        )
         read_at_changed = updated.get("read_at") != old_read_at
+        earliest_read_at_changed = new_earliest_read_at != old_earliest_read_at
         rating_changed = updated.get("rating") != old_rating
-        if read_at_changed or rating_changed:
+        if earliest_read_at_changed or rating_changed:
             try:
                 reconcile_read_outcomes_in_connection(
                     con,
                     updated,
-                    read_at_updated=read_at_changed,
+                    read_at_updated=earliest_read_at_changed,
                     rating_updated=rating_changed,
                     read_timezone=validated_iana_timezone(payload.timezone),
                 )
@@ -8948,6 +8965,9 @@ def delete_reading_history_completion(read_id: int, completion_id: int):
             )
         old_read_at = existing_read["read_at"]
         old_rating = existing_read["rating"]
+        old_earliest_read_at = resolve_earliest_read_at(
+            dict(existing_read), fetch_earliest_read_at_map(con, [read_id])
+        )
         con.execute(
             "DELETE FROM read_completions WHERE id=? AND read_id=?",
             (completion_id, read_id),
@@ -8960,13 +8980,17 @@ def delete_reading_history_completion(read_id: int, completion_id: int):
             ).fetchone()
         )
         completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
+        new_earliest_read_at = resolve_earliest_read_at(
+            updated, earliest_completion_read_at_map(completions)
+        )
         read_at_changed = updated.get("read_at") != old_read_at
+        earliest_read_at_changed = new_earliest_read_at != old_earliest_read_at
         rating_changed = updated.get("rating") != old_rating
-        if read_at_changed or rating_changed:
+        if earliest_read_at_changed or rating_changed:
             reconcile_read_outcomes_in_connection(
                 con,
                 updated,
-                read_at_updated=read_at_changed,
+                read_at_updated=earliest_read_at_changed,
                 rating_updated=rating_changed,
             )
     if read_at_changed or rating_changed:
