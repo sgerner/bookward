@@ -2668,6 +2668,21 @@ def _create_snapshot_unlocked(*, trigger: str | None = None) -> Path:
             raise BackupError("SQLite could not verify the completed backup.")
         if target.execute("PRAGMA foreign_key_check").fetchone():
             raise BackupError("The database has unresolved references; backup stopped.")
+        table = target.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+        ).fetchone()
+        if not table:
+            raise BackupError(
+                "The database is missing Bookward schema metadata; backup stopped."
+            )
+        versions = [
+            item[0]
+            for item in target.execute("SELECT version FROM schema_migrations")
+        ]
+        if not versions:
+            raise BackupError(
+                "The database has no Bookward schema version; backup stopped."
+            )
         counts = _collect_snapshot_counts(target)
         if _has_configured_key():
             active_key = installation_key()
@@ -3711,6 +3726,8 @@ _LIVE_SNAPSHOT_INTEGRITY_ERRORS = frozenset(
     {
         "SQLite could not verify the completed backup.",
         "The database has unresolved references; backup stopped.",
+        "The database is missing Bookward schema metadata; backup stopped.",
+        "The database has no Bookward schema version; backup stopped.",
     }
 )
 
@@ -4283,6 +4300,16 @@ def restore_backup(backup_id: str) -> dict:
                         if not live_path.exists() and not live_path.is_symlink():
                             LOGGER.warning(
                                 "Live profile database is missing before restore; "
+                                "skipping safety snapshot and using selected backup as fallback."
+                            )
+                            safety_backup = source
+                        elif (
+                            live_path.is_file()
+                            and not live_path.is_symlink()
+                            and _file_size(live_path) == 0
+                        ):
+                            LOGGER.warning(
+                                "Live profile database is empty before restore; "
                                 "skipping safety snapshot and using selected backup as fallback."
                             )
                             safety_backup = source

@@ -1529,6 +1529,65 @@ describe("action state deltas across initial, paginated, and filtered slices", (
       rating: 4.5,
       read_at: "2026-11-29",
     });
+
+    const addedWithTags = applyReadHistoryDelta({
+      history: [
+        {
+          id: 1,
+          title: "Dune",
+          author: "Frank Herbert",
+          rating: 5 as number | null,
+          read_at: "2026-01-01" as string | null,
+          tags: ["sci-fi"],
+        },
+      ],
+      readCount: 1,
+      delta: {
+        id: 4,
+        candidate_id: 88,
+        title: "Piranesi",
+        author: "Susanna Clarke",
+        rating: 5,
+        read_at: "2026-11-30",
+        tags: ["book-club", "owned"],
+      },
+    });
+    expect(addedWithTags.history[0].tags).toEqual(["book-club", "owned"]);
+
+    const updatedWithoutTags = applyReadHistoryDelta({
+      history: addedWithTags.history,
+      readCount: addedWithTags.readCount,
+      delta: {
+        id: 4,
+        candidate_id: 88,
+        title: "Piranesi",
+        author: "Susanna Clarke",
+        rating: 4.5,
+        read_at: "2026-11-30",
+        already_present: true,
+      },
+    });
+    expect(updatedWithoutTags.history[0].tags).toEqual(["book-club", "owned"]);
+
+    const updatedWithMergedTags = applyReadHistoryDelta({
+      history: updatedWithoutTags.history,
+      readCount: updatedWithoutTags.readCount,
+      delta: {
+        id: 4,
+        candidate_id: 88,
+        title: "Piranesi",
+        author: "Susanna Clarke",
+        rating: 4.5,
+        read_at: "2026-11-30",
+        tags: ["book-club", "owned", "reread"],
+        already_present: true,
+      },
+    });
+    expect(updatedWithMergedTags.history[0].tags).toEqual([
+      "book-club",
+      "owned",
+      "reread",
+    ]);
   });
 
   it("polls catalog quality only on settings while audit is active and reloads once on completion", () => {

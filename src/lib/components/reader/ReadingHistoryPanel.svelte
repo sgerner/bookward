@@ -11,7 +11,10 @@
     type ReadingHistoryScorePatch,
     type ReadingHistorySort,
   } from "#lib/page-state.js";
-  import type { CachedReadingHistoryEntry } from "./shared-rating-session.js";
+  import type {
+    CachedReadingHistoryEntry,
+    CommittedReadingHistoryPatch,
+  } from "./shared-rating-session.js";
   import type { ReadingHistoryItem } from "./types.js";
 
   type MountedScoreHost = {
@@ -315,6 +318,10 @@
   let tasteSummaryOpen = $state(true);
   let startedSeriesOpen = $state(true);
   let startedSeries = $state<StartedSeriesSummaryItem[]>([]);
+  let startedSeriesState = $state<"idle" | "loading" | "ready" | "error">(
+    "idle",
+  );
+  let startedSeriesError = $state("");
   let startedSeriesGeneration = 0;
   let readingHistorySourceFilter = $state("all");
   let readingHistoryExclusionFilter = $state<"all" | "included" | "excluded">(
@@ -1316,6 +1323,87 @@
     pendingExclusionIds = pendingIds;
   }
 
+  function applyCommittedHistoryPatch(
+    id: number,
+    patch: CommittedReadingHistoryPatch,
+    origin: "rating" | "date" | "review",
+  ) {
+    const effectivePatch: CommittedReadingHistoryPatch = { ...patch };
+    if (origin !== "rating" && ratingSession.getPendingIds().has(id)) {
+      delete effectivePatch.rating;
+    }
+    if (
+      origin !== "date" &&
+      (dateSession.getPendingIds().has(id) || pendingCompletionReadIds.has(id))
+    ) {
+      delete effectivePatch.read_at;
+    }
+    if (origin !== "review" && pendingReadReviewIds.has(id)) {
+      delete effectivePatch.review;
+    }
+
+    let previousEntry: ReadingHistoryItem | undefined;
+    let changed = false;
+    const next = readingHistory.map((entry) => {
+      if (entry.id !== id) return entry;
+      previousEntry = entry;
+      const sameRating =
+        !("rating" in effectivePatch) || entry.rating === effectivePatch.rating;
+      const sameReadAt =
+        !("read_at" in effectivePatch) ||
+        entry.read_at === effectivePatch.read_at;
+      const sameReview =
+        !("review" in effectivePatch) ||
+        (entry.review ?? "") === effectivePatch.review;
+      const sameSource =
+        !("source" in effectivePatch) || entry.source === effectivePatch.source;
+      const sameCompletions =
+        !("completions" in effectivePatch) ||
+        entry.completions === effectivePatch.completions;
+      if (
+        sameRating &&
+        sameReadAt &&
+        sameReview &&
+        sameSource &&
+        sameCompletions
+      ) {
+        return entry;
+      }
+      changed = true;
+      return { ...entry, ...effectivePatch };
+    });
+    if (changed) {
+      readingHistory = next;
+    }
+    if (origin !== "rating" && "rating" in effectivePatch) {
+      const nextRating = effectivePatch.rating ?? null;
+      if (
+        Object.prototype.hasOwnProperty.call(historyRatingOverrides, id) &&
+        historyRatingOverrides[id] !== nextRating
+      ) {
+        ratingSession.controller.clearSettledOverride(id);
+      }
+      if (previousEntry && previousEntry.rating !== nextRating) {
+        onHistoryItemRated?.(id, nextRating);
+      }
+    }
+    if (origin !== "date" && "read_at" in effectivePatch) {
+      const nextReadAt = effectivePatch.read_at ?? null;
+      if (
+        Object.prototype.hasOwnProperty.call(historyDateOverrides, id) &&
+        historyDateOverrides[id].read_at !== nextReadAt
+      ) {
+        dateSession.controller.clearSettledOverride(id);
+      }
+      if (previousEntry && previousEntry.read_at !== nextReadAt) {
+        onHistoryItemDateChanged?.(id, {
+          read_at: nextReadAt,
+          ...(effectivePatch.source ? { source: effectivePatch.source } : {}),
+        });
+      }
+    }
+  }
+
   let unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
     activeCacheKey,
     handleCachedItemsUpdate,
@@ -1323,6 +1411,12 @@
   let unsubscribeReviewState = reviewSession.subscribeState(
     activeCacheKey,
     handleReviewStateUpdate,
+  );
+  let unsubscribeReviewCommitted = reviewSession.subscribeItemCommitted(
+    activeCacheKey,
+    (id, patch) => {
+      applyCommittedHistoryPatch(id, patch, "review");
+    },
   );
   let unsubscribeExclusionState = exclusionSession.subscribeState(
     activeCacheKey,
@@ -1408,6 +1502,11 @@
       entry.id === id ? { ...entry, source } : entry,
     );
   });
+  const unsubscribeRatingCommitted = ratingSession.subscribeItemCommitted(
+    (id, patch) => {
+      applyCommittedHistoryPatch(id, patch, "rating");
+    },
+  );
   const unsubscribeRemoved = ratingSession.subscribeItemRemoved((deletedId) => {
     const removedViaCache = pendingRemovedCacheIds.delete(deletedId);
     const beforeLen = readingHistory.length;
@@ -1434,6 +1533,8 @@
       } else {
         startedSeriesGeneration += 1;
         startedSeries = [];
+        startedSeriesState = "idle";
+        startedSeriesError = "";
         readingHistorySeriesFilter = null;
       }
     }
@@ -1452,6 +1553,11 @@
     readingHistory = applyReadingHistoryDatePatch(readingHistory, id, patch);
     clearReadDateError(id);
   });
+  const unsubscribeDateItemCommitted = dateSession.subscribeItemCommitted(
+    (id, patch) => {
+      applyCommittedHistoryPatch(id, patch, "date");
+    },
+  );
   const unsubscribeDateCommitted = dateSession.subscribeCommitted(
     ({ id, read_at: committedReadAt }) => {
       const nextDrafts = { ...readDateDrafts };
@@ -1748,15 +1854,18 @@
     detachScoreHost();
     unsubscribeCachedItems();
     unsubscribeReviewState();
+    unsubscribeReviewCommitted();
     unsubscribeExclusionState();
     unsubscribeExclusionScoreRefresh();
     unsubscribeState();
     unsubscribeItem();
     unsubscribeSource();
+    unsubscribeRatingCommitted();
     unsubscribeRemoved();
     unsubscribeScoreRefresh();
     unsubscribeDateState();
     unsubscribeDateItem();
+    unsubscribeDateItemCommitted();
     unsubscribeDateCommitted();
     unsubscribeDateScoreRefresh();
   });
@@ -1789,22 +1898,16 @@
   async function loadStartedSeries() {
     const generation = ++startedSeriesGeneration;
     const requestCacheKey = activeCacheKey;
+    startedSeriesState = "loading";
+    startedSeriesError = "";
     try {
       const response = await fetch("/api/reading-history/started-series", {
         headers: profileHeaders,
       });
-      if (
-        generation !== startedSeriesGeneration ||
-        requestCacheKey !== activeCacheKey
-      ) {
-        return;
-      }
-      if (!response.ok) {
-        startedSeries = [];
-        return;
-      }
       const payload = (await response.json().catch(() => ({}))) as {
         items?: StartedSeriesSummaryItem[];
+        message?: string;
+        detail?: string;
       };
       if (
         generation !== startedSeriesGeneration ||
@@ -1812,7 +1915,14 @@
       ) {
         return;
       }
-      startedSeries = Array.isArray(payload.items) ? payload.items : [];
+      if (!response.ok || !Array.isArray(payload.items)) {
+        throw new Error(
+          payloadErrorMessage(payload, "Started series could not be loaded."),
+        );
+      }
+      startedSeries = payload.items;
+      startedSeriesState = "ready";
+      startedSeriesError = "";
       if (
         readingHistorySeriesFilter !== null &&
         !startedSeries.some(
@@ -1821,7 +1931,7 @@
       ) {
         readingHistorySeriesFilter = null;
       }
-    } catch {
+    } catch (error) {
       if (
         generation !== startedSeriesGeneration ||
         requestCacheKey !== activeCacheKey
@@ -1829,6 +1939,11 @@
         return;
       }
       startedSeries = [];
+      startedSeriesState = "error";
+      startedSeriesError = clientFetchErrorMessage(
+        error,
+        "Started series could not be loaded.",
+      );
     }
   }
 
@@ -1873,6 +1988,8 @@
       } else {
         startedSeriesGeneration += 1;
         startedSeries = [];
+        startedSeriesState = "idle";
+        startedSeriesError = "";
         readingHistorySeriesFilter = null;
       }
       getOrCreateReadingHistoryCacheEntry(
@@ -2211,6 +2328,7 @@
       detachScoreHost();
       unsubscribeCachedItems();
       unsubscribeReviewState();
+      unsubscribeReviewCommitted();
       unsubscribeExclusionState();
       pendingRemovedCacheIds.clear();
       activeScoreBundle.controller.reset();
@@ -2218,6 +2336,8 @@
       readingHistoryGeneration += 1;
       startedSeriesGeneration += 1;
       startedSeries = [];
+      startedSeriesState = "idle";
+      startedSeriesError = "";
       const entry = getOrCreateReadingHistoryCacheEntry(nextCacheKey);
       activeScoreBundle = getOrCreateScoreBundle(entry);
       readingHistory = entry.items;
@@ -2246,6 +2366,12 @@
         nextCacheKey,
         handleReviewStateUpdate,
       );
+      unsubscribeReviewCommitted = reviewSession.subscribeItemCommitted(
+        nextCacheKey,
+        (id, patch) => {
+          applyCommittedHistoryPatch(id, patch, "review");
+        },
+      );
       unsubscribeExclusionState = exclusionSession.subscribeState(
         nextCacheKey,
         handleExclusionStateUpdate,
@@ -2261,7 +2387,7 @@
     if (readingHistoryState === "ready") {
       if (
         readingHistory.some((item) => Boolean(item.series_key)) &&
-        startedSeriesGeneration === 0
+        untrack(() => startedSeriesState) === "idle"
       ) {
         void loadStartedSeries();
       }
@@ -2555,7 +2681,7 @@
           </div>
         {/if}
       </section>
-      {#if startedSeries.length > 0}
+      {#if startedSeries.length > 0 || startedSeriesState === "error"}
         <section
           aria-labelledby="reading-history-started-series-heading"
           class="card mb-5 min-w-0 preset-tonal-surface p-4 sm:p-5"
@@ -2569,44 +2695,65 @@
               >
                 Started series
               </p>
-              <p
-                class="text-reflow text-xs text-surface-700-300 tabular-nums"
-                data-started-series-count
-              >
-                {startedSeries.length} series in progress
-              </p>
+              {#if startedSeries.length > 0}
+                <p
+                  class="text-reflow text-xs text-surface-700-300 tabular-nums"
+                  data-started-series-count
+                >
+                  {startedSeries.length} series in progress
+                </p>
+              {/if}
             </div>
-            <div class="flex flex-wrap items-center gap-2">
-              {#if !startedSeriesOpen && readingHistorySeriesFilter !== null}
+            {#if startedSeries.length > 0}
+              <div class="flex flex-wrap items-center gap-2">
+                {#if !startedSeriesOpen && readingHistorySeriesFilter !== null}
+                  <button
+                    type="button"
+                    data-clear-started-series-filter
+                    class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
+                    onclick={clearSeriesFilter}
+                  >
+                    Clear series filter
+                  </button>
+                {/if}
                 <button
                   type="button"
-                  data-clear-started-series-filter
-                  class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
-                  onclick={clearSeriesFilter}
+                  id="reading-history-started-series-toggle"
+                  class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                  aria-expanded={startedSeriesOpen}
+                  aria-controls="reading-history-started-series-body"
+                  onclick={() => (startedSeriesOpen = !startedSeriesOpen)}
                 >
-                  Clear series filter
+                  <span>{startedSeriesOpen ? "Hide series" : "Show series"}</span>
+                  <ChevronDown
+                    size={15}
+                    aria-hidden="true"
+                    class={startedSeriesOpen
+                      ? "rotate-180 transition-transform"
+                      : "transition-transform"}
+                  />
                 </button>
-              {/if}
-              <button
-                type="button"
-                id="reading-history-started-series-toggle"
-                class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
-                aria-expanded={startedSeriesOpen}
-                aria-controls="reading-history-started-series-body"
-                onclick={() => (startedSeriesOpen = !startedSeriesOpen)}
-              >
-                <span>{startedSeriesOpen ? "Hide series" : "Show series"}</span>
-                <ChevronDown
-                  size={15}
-                  aria-hidden="true"
-                  class={startedSeriesOpen
-                    ? "rotate-180 transition-transform"
-                    : "transition-transform"}
-                />
-              </button>
-            </div>
+              </div>
+            {/if}
           </div>
-          {#if startedSeriesOpen}
+          {#if startedSeriesState === "error"}
+            <InlineAlert tone="error" size="sm" class="mt-4">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <p class="text-reflow">
+                  {startedSeriesError || "Started series could not be loaded."}
+                </p>
+                <button
+                  type="button"
+                  data-started-series-retry
+                  class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                  onclick={() => void loadStartedSeries()}
+                >
+                  <RefreshCw size={14} aria-hidden="true" />
+                  <span>Try again</span>
+                </button>
+              </div>
+            </InlineAlert>
+          {:else if startedSeriesOpen}
             <div
               id="reading-history-started-series-body"
               class="mt-4 divide-y divide-surface-300-700/40 border-t border-surface-300-700/40"

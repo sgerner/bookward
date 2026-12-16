@@ -323,3 +323,68 @@ def test_backup_and_restore_preserves_read_completions(tmp_path, monkeypatch):
             {"read_at": "2025-01-01", "rating": 5.0, "review": "Second read"},
             {"read_at": "2020-06-15", "rating": 4.0, "review": "First read"},
         ]
+
+
+def test_put_reading_history_reconciles_reads_when_newest_completion_moves_earlier(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "reconcile_put.db"))
+    with TestClient(app) as client:
+        client.headers.update(authenticated_headers())
+        with connect() as con:
+            cur = con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, source, review) "
+                "VALUES(?, ?, ?, ?, ?, ?)",
+                (
+                    "The Dispossessed",
+                    "Ursula K. Le Guin",
+                    5.0,
+                    "2026-02-14",
+                    "manual",
+                    "Second read review",
+                ),
+            )
+            read_id = int(cur.lastrowid or 0)
+            con.execute(
+                "INSERT INTO read_completions(read_id, read_at, rating, review, source) "
+                "VALUES(?, ?, ?, ?, ?)",
+                (read_id, "2026-02-14", 5.0, "Second read review", "manual"),
+            )
+            con.execute(
+                "INSERT INTO read_completions(read_id, read_at, rating, review, source) "
+                "VALUES(?, ?, ?, ?, ?)",
+                (read_id, "2024-06-08", 4.0, "First read review", "manual"),
+            )
+            con.commit()
+
+        # Move the newest completion (2026-02-14) to an older date (2022-01-19) via PUT /api/reading-history/{read_id}
+        resp = client.put(
+            f"/api/reading-history/{read_id}",
+            json={"read_at": "2022-01-19", "timezone": "UTC"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+
+        # 2024-06-08 is now the newest completion and must be promoted to reads
+        assert body["read_at"] == "2024-06-08"
+        assert body["rating"] == 4
+        assert body["review"] == "First read review"
+        assert [c["read_at"] for c in body["completions"]] == [
+            "2024-06-08",
+            "2022-01-19",
+        ]
+        assert body["completions"][0]["rating"] == 4
+        assert body["completions"][0]["review"] == "First read review"
+        assert body["completions"][1]["rating"] == 5
+        assert body["completions"][1]["review"] == "Second read review"
+
+        # Confirm SQLite reads row stays aligned with read_completions
+        with connect() as con:
+            row = con.execute(
+                "SELECT read_at, rating, review FROM reads WHERE id=?",
+                (read_id,),
+            ).fetchone()
+            assert row is not None
+            assert row["read_at"] == "2024-06-08"
+            assert row["rating"] == 4.0
+            assert row["review"] == "First read review"

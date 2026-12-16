@@ -22,6 +22,9 @@ from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
+from .database import (
+    earliest_completion_read_at_map,
+)
 from .identity import (
     _isbn_match_keys,
     book_identity,
@@ -1039,6 +1042,7 @@ def _effective_read_timing(
     *,
     read_row: Mapping[str, Any] | None,
     event: Mapping[str, Any] | None,
+    earliest_read_at: Any = None,
 ) -> tuple[datetime | None, bool, Any, str]:
     meta = _parse_event_metadata(event.get("metadata")) if event is not None else {}
     source_name = (
@@ -1056,9 +1060,14 @@ def _effective_read_timing(
     meta_precision = str(meta.get("time_precision") or "").strip().casefold()
 
     if read_row is not None:
-        read_time, day_precision = _parse_read_time(read_row.get("read_at"))
+        effective_raw_read_at = (
+            earliest_read_at
+            if str(earliest_read_at or "").strip()
+            else read_row.get("read_at")
+        )
+        read_time, day_precision = _parse_read_time(effective_raw_read_at)
         if read_time is not None:
-            completion_raw = read_row.get("read_at")
+            completion_raw = effective_raw_read_at
             if meta_precision == "day" or (
                 source_name in {"goodreads_csv", "storygraph_csv"}
                 and meta_precision != "timestamp"
@@ -1820,6 +1829,7 @@ def _read_json_or_sqlite(path: Path) -> dict[str, Any]:
             "recommendation_events": "SELECT * FROM recommendation_events",
             "feedback": "SELECT * FROM feedback",
             "reads": "SELECT * FROM reads",
+            "read_completions": "SELECT * FROM read_completions",
             "read_metadata": (
                 "SELECT read_id,verified_work_id,identity_provider,identity_provider_id,identity_hash "
                 "FROM read_metadata WHERE verified_work_id!=''"
@@ -1969,6 +1979,9 @@ def load_rows(
             reads_by_id[int(r["id"])] = r
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
+    earliest_read_at_by_id = earliest_completion_read_at_map(
+        data.get("read_completions", ())
+    )
     matches_by_read_id = match_candidates_by_read_id(
         projected_reads,
         enriched_candidates,
@@ -2144,6 +2157,11 @@ def load_rows(
             read_time, day_precision, completion_raw, source_name = _effective_read_timing(
                 read_row=read_row,
                 event=ev,
+                earliest_read_at=(
+                    earliest_read_at_by_id.get(parsed_read_id)
+                    if parsed_read_id is not None
+                    else None
+                ),
             )
 
             target_imp_id = None
@@ -2273,6 +2291,7 @@ def load_rows(
         read_time, day_precision, completion_raw, _source_name = _effective_read_timing(
             read_row=read_row,
             event=None,
+            earliest_read_at=earliest_read_at_by_id.get(read_id),
         )
         if read_time is None:
             continue

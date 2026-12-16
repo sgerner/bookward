@@ -497,3 +497,194 @@ def test_delete_reading_history_restores_tags_to_shortlist_and_discover(
             "saved",
             '["owned", "Shortlist-Keep", "favorites", "reread"]',
         )
+
+
+def test_existing_read_reconciler_reconcile_shortlist_merges_exact_and_alias_tags(
+    tmp_path: Path, monkeypatch
+):
+    import json
+
+    from afterword_engine.database import transaction
+    from afterword_engine.ingestion import ExistingReadReconciler
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "reconciler_shortlist_tags.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        existing_read_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, read_at, isbn, source, tags) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "The Left Hand of Darkness",
+                    "Ursula K. Le Guin",
+                    5.0,
+                    "2024-01-10",
+                    "9780441478125",
+                    "manual",
+                    json.dumps(["favorites", "Book Club"]),
+                ),
+            ).lastrowid
+        )
+        # Exact match shortlist candidate for a newly inserted read
+        c_exact = int(
+            con.execute(
+                "INSERT INTO candidates(title, author, description, source_url, status, normalized_key, tags) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "Piranesi",
+                    "Susanna Clarke",
+                    "House of halls",
+                    "https://example.test/piranesi",
+                    "saved",
+                    "piranesi::susanna clarke",
+                    json.dumps(["shortlist-gem", "OWNED"]),
+                ),
+            ).lastrowid
+        )
+        # Alias-matched shortlist candidate matching via the incoming alias title/ISBN
+        c_alias = int(
+            con.execute(
+                "INSERT INTO candidates(title, author, description, source_url, isbn13, status, normalized_key, tags) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "The Left Hand of Darkness: 50th Anniversary Edition",
+                    "Ursula K. Le Guin",
+                    "Anniversary edition",
+                    "https://example.test/lhod-50",
+                    "9780441478125",
+                    "imported",
+                    "the left hand of darkness 50th anniversary edition::ursula k. le guin",
+                    json.dumps(["book club", "winter-read", "signed"]),
+                ),
+            ).lastrowid
+        )
+
+        reconciler = ExistingReadReconciler(con)
+        reconciler.upsert_import_batch(
+            [
+                (
+                    "Piranesi",
+                    "Susanna Clarke",
+                    "",
+                    5.0,
+                    "2025-02-01",
+                    "9781635575637",
+                    "goodreads_rss",
+                    False,
+                    "",
+                    "",
+                    None,
+                    ["owned", "rss-tag"],
+                ),
+                (
+                    "The Left Hand of Darkness: 50th Anniversary Edition",
+                    "Ursula K. Le Guin",
+                    "",
+                    5.0,
+                    "2025-02-02",
+                    "9780441478125",
+                    "goodreads_rss",
+                    False,
+                    "",
+                    "",
+                    None,
+                    [],
+                ),
+            ]
+        )
+        transitioned = reconciler.reconcile_shortlist()
+        assert set(transitioned) == {c_exact, c_alias}
+
+        piranesi_read = con.execute(
+            "SELECT tags FROM reads WHERE title='Piranesi'"
+        ).fetchone()
+        lhod_read = con.execute(
+            "SELECT tags FROM reads WHERE id=?", (existing_read_id,)
+        ).fetchone()
+        assert piranesi_read is not None
+        assert lhod_read is not None
+        assert json.loads(piranesi_read["tags"]) == [
+            "owned",
+            "rss-tag",
+            "shortlist-gem",
+        ]
+        assert json.loads(lhod_read["tags"]) == [
+            "favorites",
+            "Book Club",
+            "winter-read",
+            "signed",
+        ]
+
+
+def test_mark_recommendation_read_merges_sibling_shortlist_tags_without_touching_unrelated_read(
+    tmp_path: Path, monkeypatch
+):
+    import json
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "mark_read_sibling_tags.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            con.execute("DELETE FROM reads")
+            con.execute("DELETE FROM candidates")
+            source_id = int(
+                con.execute("SELECT id FROM sources LIMIT 1").fetchone()["id"]
+            )
+            # Insert an unrelated read with explicit id=500 so it collides with primary candidate id=500.
+            con.execute(
+                "INSERT INTO reads(id, title, author, source, tags) "
+                "VALUES(500, 'Unrelated Book', 'Other Author', 'manual', ?)",
+                (json.dumps(["untouched"]),),
+            )
+            # Primary candidate (id=500, matching unrelated reads.id=500!)
+            con.execute(
+                "INSERT INTO candidates(id, title, author, description, source_url, isbn13, source_id, status, normalized_key, tags) "
+                "VALUES(500, 'Piranesi', 'Susanna Clarke', 'Primary edition', 'https://example.test/piranesi-1', '9781635575637', ?, 'recommended', 'piranesi::susanna clarke', ?)",
+                (source_id, json.dumps(["primary-tag", "Book Club"])),
+            )
+            # Sibling Shortlist edition of the same work with its own tags
+            sibling_id = int(
+                con.execute(
+                    "INSERT INTO candidates(title, author, description, source_url, isbn13, source_id, status, normalized_key, tags) "
+                    "VALUES('Piranesi', 'Susanna Clarke', 'Paperback edition', 'https://example.test/piranesi-2', '9781635575637', ?, 'saved', 'piranesi::susanna clarke::pb', ?)",
+                    (source_id, json.dumps(["book club", "sibling-tag", "owned"])),
+                ).lastrowid
+            )
+            con.commit()
+
+        resp = client.post(
+            "/api/recommendations/500/read",
+            json={"rating": 5},
+            headers=headers,
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["transitioned_shortlist_ids"] == [sibling_id]
+        assert body["tags"] == ["primary-tag", "Book Club", "sibling-tag", "owned"]
+        new_read_id = body["read_id"]
+        assert new_read_id != 500
+
+        with connect() as con:
+            new_read = con.execute(
+                "SELECT tags FROM reads WHERE id=?", (new_read_id,)
+            ).fetchone()
+            unrelated_read = con.execute(
+                "SELECT tags FROM reads WHERE id=500"
+            ).fetchone()
+            sibling_status = con.execute(
+                "SELECT status FROM candidates WHERE id=?", (sibling_id,)
+            ).fetchone()
+        assert new_read is not None
+        assert json.loads(new_read["tags"]) == [
+            "primary-tag",
+            "Book Club",
+            "sibling-tag",
+            "owned",
+        ]
+        assert unrelated_read is not None
+        assert json.loads(unrelated_read["tags"]) == ["untouched"]
+        assert sibling_status is not None and sibling_status["status"] == "read"

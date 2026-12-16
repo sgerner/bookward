@@ -52,7 +52,11 @@ from .ingestion import (
     resolve_eligible_candidate_sources,
 )
 from .publication_year_metadata import attach_publication_years
-from .quality import _projected_verified_identity_row, active_decision_identity_index
+from .quality import (
+    _projected_verified_identity_row,
+    active_decision_identity_index,
+    suppressed_shelf_identity_index,
+)
 from .recommendation_filters import _matches_recommendation_filter
 from .security import (
     BLOCKED_HOSTS,
@@ -788,6 +792,7 @@ def _candidate_rows(
         if not read_index.matches(projected_srow, candidate_keys=s_keys):
             shortlist_index.add_keys(*s_keys)
     decision_index = active_decision_identity_index()
+    suppressed_shelf_index = suppressed_shelf_identity_index()
     muted_keys = muted_author_keys()
     selected = []
     seen_candidates = WorkIdentityIndex()
@@ -800,6 +805,7 @@ def _candidate_rows(
             read_index.matches(projected_item, candidate_keys=(exact_keys, prefix_keys))
             or shortlist_index.matches_keys(exact_keys, prefix_keys)
             or decision_index.matches_keys(exact_keys, prefix_keys)
+            or suppressed_shelf_index.matches_keys(exact_keys, prefix_keys)
             or seen_candidates.matches_keys(exact_keys, prefix_keys)
         ):
             continue

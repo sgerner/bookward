@@ -1037,4 +1037,507 @@ describe("shared reading-history sessions", () => {
 
     unsubRefresh();
   });
+
+  it("writes server-returned completions and reconciled fields into cache across rating, date, and review sessions", async () => {
+    const sessionKey = {};
+    const cacheKey = {};
+    const entry = getOrCreateReadingHistoryCacheEntry(cacheKey);
+    entry.items = [
+      makeHistoryItem({
+        id: 21,
+        title: "Piranesi",
+        rating: 5,
+        read_at: "2026-02-14",
+        review: "Newest review",
+        source: "goodreads",
+        completions: [
+          {
+            id: 202,
+            read_id: 21,
+            read_at: "2026-02-14",
+            rating: 5,
+            review: "Newest review",
+            source: "goodreads",
+            created_at: "2026-02-14T12:00:00Z",
+          },
+          {
+            id: 201,
+            read_id: 21,
+            read_at: "2024-06-08",
+            rating: 4,
+            review: "Earlier review",
+            source: "goodreads",
+            created_at: "2024-06-08T12:00:00Z",
+          },
+        ],
+      }),
+    ];
+    entry.state = "ready";
+
+    const ratingSession = getSharedRatingSession(sessionKey);
+    const dateSession = getSharedDateSession(sessionKey);
+    const reviewSession = getSharedReviewSession(sessionKey);
+
+    ratingSession.setHandlers({
+      getProfileHeaders: () => ({}),
+      getCacheKey: () => cacheKey,
+      announceSuccess: vi.fn(),
+      announceError: vi.fn(),
+    });
+    dateSession.setHandlers({
+      getProfileHeaders: () => ({}),
+      getCacheKey: () => cacheKey,
+      getBrowserTimeZone: () => "UTC",
+      refreshLocalToday: () => "2026-08-15",
+      announceSuccess: vi.fn(),
+      announceError: vi.fn(),
+    });
+    reviewSession.setHandlers({
+      getProfileHeaders: () => ({}),
+      getCacheKey: () => cacheKey,
+      announceSuccess: vi.fn(),
+      announceError: vi.fn(),
+    });
+
+    const committedPatches: Array<{ session: string; id: number; patch: unknown }> = [];
+    const unsubRating = ratingSession.subscribeItemCommitted((id, patch) => {
+      committedPatches.push({ session: "rating", id, patch });
+    });
+    const unsubDate = dateSession.subscribeItemCommitted((id, patch) => {
+      committedPatches.push({ session: "date", id, patch });
+    });
+    const unsubReview = reviewSession.subscribeItemCommitted(cacheKey, (id, patch) => {
+      committedPatches.push({ session: "review", id, patch });
+    });
+
+    // 1. Rating session commits updated completions
+    const ratingCompletions = [
+      {
+        id: 202,
+        read_id: 21,
+        read_at: "2026-02-14",
+        rating: 4.5,
+        review: "Newest review",
+        source: "manual",
+        created_at: "2026-02-14T12:00:00Z",
+      },
+      {
+        id: 201,
+        read_id: 21,
+        read_at: "2024-06-08",
+        rating: 4,
+        review: "Earlier review",
+        source: "goodreads",
+        created_at: "2024-06-08T12:00:00Z",
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(200, {
+          item: {
+            id: 21,
+            rating: 4.5,
+            read_at: "2026-02-14",
+            review: "Newest review",
+            source: "manual",
+            completions: ratingCompletions,
+          },
+          job_id: "job-r-sync",
+        }),
+      ),
+    );
+    await ratingSession.controller.update(
+      { id: 21, title: "Piranesi", rating: 5 },
+      4.5,
+    );
+    expect(entry.items[0]?.rating).toBe(4.5);
+    expect(entry.items[0]?.source).toBe("manual");
+    expect(entry.items[0]?.completions).toEqual(ratingCompletions);
+
+    // 2. Date session commits reordered completions and server-reconciled rating/review/read_at
+    const reorderedCompletions = [
+      {
+        id: 201,
+        read_id: 21,
+        read_at: "2024-06-08",
+        rating: 4,
+        review: "Earlier review",
+        source: "goodreads",
+        created_at: "2024-06-08T12:00:00Z",
+      },
+      {
+        id: 202,
+        read_id: 21,
+        read_at: "2022-01-19",
+        rating: 4.5,
+        review: "Newest review",
+        source: "manual_history",
+        created_at: "2026-02-14T12:00:00Z",
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(200, {
+          item: {
+            id: 21,
+            rating: 4,
+            read_at: "2024-06-08",
+            review: "Earlier review",
+            source: "manual_history",
+            completions: reorderedCompletions,
+          },
+          job_id: "job-d-sync",
+        }),
+      ),
+    );
+    await dateSession.controller.update(
+      { id: 21, title: "Piranesi", read_at: "2026-02-14", source: "manual" },
+      "2022-01-19",
+    );
+    expect(entry.items[0]?.read_at).toBe("2024-06-08");
+    expect(entry.items[0]?.rating).toBe(4);
+    expect(entry.items[0]?.review).toBe("Earlier review");
+    expect(entry.items[0]?.source).toBe("manual_history");
+    expect(entry.items[0]?.completions).toEqual(reorderedCompletions);
+
+    // 3. Review session commits updated completions and reconciled fields
+    const reviewCompletions = [
+      {
+        id: 201,
+        read_id: 21,
+        read_at: "2024-06-08",
+        rating: 4,
+        review: "Updated personal review",
+        source: "manual_history",
+        created_at: "2024-06-08T12:00:00Z",
+      },
+      {
+        id: 202,
+        read_id: 21,
+        read_at: "2022-01-19",
+        rating: 4.5,
+        review: "Newest review",
+        source: "manual_history",
+        created_at: "2026-02-14T12:00:00Z",
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(200, {
+          item: {
+            id: 21,
+            rating: 4,
+            read_at: "2024-06-08",
+            review: "Updated personal review",
+            source: "manual_history",
+            completions: reviewCompletions,
+          },
+        }),
+      ),
+    );
+    const savedReview = await reviewSession.saveReview({
+      cacheKey,
+      id: 21,
+      title: "Piranesi",
+      review: "Updated personal review",
+    });
+    expect(savedReview).toBe(true);
+    expect(entry.items[0]?.review).toBe("Updated personal review");
+    expect(entry.items[0]?.completions).toEqual(reviewCompletions);
+    expect(committedPatches.map((c) => c.session)).toEqual([
+      "rating",
+      "date",
+      "review",
+    ]);
+
+    unsubRating();
+    unsubDate();
+    unsubReview();
+  });
+
+  it("restores last committed completions and reconciled fields on partial-mutation rollback", async () => {
+    const sessionKey = {};
+    const cacheKey = {};
+    const entry = getOrCreateReadingHistoryCacheEntry(cacheKey);
+    entry.items = [
+      makeHistoryItem({
+        id: 22,
+        title: "The Left Hand of Darkness",
+        rating: 3,
+        read_at: "2025-05-01",
+        review: "Initial",
+        source: "goodreads",
+        completions: [
+          {
+            id: 301,
+            read_id: 22,
+            read_at: "2025-05-01",
+            rating: 3,
+            review: "Initial",
+            source: "goodreads",
+            created_at: "2025-05-01T12:00:00Z",
+          },
+        ],
+      }),
+    ];
+    entry.state = "ready";
+
+    const ratingSession = getSharedRatingSession(sessionKey);
+    const dateSession = getSharedDateSession(sessionKey);
+    ratingSession.setHandlers({
+      getProfileHeaders: () => ({}),
+      getCacheKey: () => cacheKey,
+      announceSuccess: vi.fn(),
+      announceError: vi.fn(),
+    });
+    dateSession.setHandlers({
+      getProfileHeaders: () => ({}),
+      getCacheKey: () => cacheKey,
+      getBrowserTimeZone: () => "UTC",
+      refreshLocalToday: () => "2026-08-15",
+      announceSuccess: vi.fn(),
+      announceError: vi.fn(),
+    });
+
+    // Rating partial-mutation rollback: first PUT succeeds, queued second PUT fails
+    const r1Fetch = deferred<Response>();
+    const r2Fetch = deferred<Response>();
+    let rCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        rCalls += 1;
+        return rCalls === 1 ? r1Fetch.promise : r2Fetch.promise;
+      }),
+    );
+
+    const r1 = ratingSession.controller.update(
+      { id: 22, title: "The Left Hand of Darkness", rating: 3 },
+      4,
+    );
+    const r2 = ratingSession.controller.update(
+      { id: 22, title: "The Left Hand of Darkness", rating: 4 },
+      5,
+    );
+
+    const r1Completions = [
+      {
+        id: 301,
+        read_id: 22,
+        read_at: "2025-05-01",
+        rating: 4,
+        review: "Initial",
+        source: "manual",
+        created_at: "2025-05-01T12:00:00Z",
+      },
+    ];
+    r1Fetch.resolve(
+      jsonResponse(200, {
+        item: {
+          id: 22,
+          rating: 4,
+          source: "manual",
+          completions: r1Completions,
+        },
+        job_id: "job-r1",
+      }),
+    );
+    r2Fetch.resolve(jsonResponse(500, { message: "Second rating failed." }));
+    await Promise.all([r1, r2]);
+
+    expect(entry.items[0]?.rating).toBe(4);
+    expect(entry.items[0]?.source).toBe("manual");
+    expect(entry.items[0]?.completions).toEqual(r1Completions);
+
+    // Date partial-mutation rollback: first PUT succeeds, queued second PUT fails
+    const d1Fetch = deferred<Response>();
+    const d2Fetch = deferred<Response>();
+    let dCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        dCalls += 1;
+        return dCalls === 1 ? d1Fetch.promise : d2Fetch.promise;
+      }),
+    );
+
+    const d1 = dateSession.controller.update(
+      { id: 22, title: "The Left Hand of Darkness", read_at: "2025-05-01", source: "manual" },
+      "2026-01-10",
+    );
+    const d2 = dateSession.controller.update(
+      { id: 22, title: "The Left Hand of Darkness", read_at: "2026-01-10", source: "manual" },
+      "2026-02-10",
+    );
+
+    const d1Completions = [
+      {
+        id: 301,
+        read_id: 22,
+        read_at: "2026-01-10",
+        rating: 4,
+        review: "Initial",
+        source: "manual_history",
+        created_at: "2025-05-01T12:00:00Z",
+      },
+    ];
+    d1Fetch.resolve(
+      jsonResponse(200, {
+        item: {
+          id: 22,
+          read_at: "2026-01-10",
+          rating: 4,
+          source: "manual_history",
+          completions: d1Completions,
+        },
+        job_id: "job-d1",
+      }),
+    );
+    d2Fetch.resolve(jsonResponse(500, { message: "Second date failed." }));
+    await Promise.all([d1, d2]);
+
+    expect(entry.items[0]?.read_at).toBe("2026-01-10");
+    expect(entry.items[0]?.source).toBe("manual_history");
+    expect(entry.items[0]?.completions).toEqual(d1Completions);
+  });
+
+  it("does not clobber unrelated cached fields when rating, review, or single-completion date wire payloads are stale", async () => {
+    const sessionKey = {};
+    const cacheKey = {};
+    const entry = getOrCreateReadingHistoryCacheEntry(cacheKey);
+    entry.items = [
+      makeHistoryItem({
+        id: 23,
+        title: "The Dispossessed",
+        rating: 3,
+        read_at: "2026-11-26",
+        review: "Current review",
+        source: "goodreads",
+        completions: [
+          {
+            id: 401,
+            read_id: 23,
+            read_at: "2026-11-26",
+            rating: 3,
+            review: "Current review",
+            source: "goodreads",
+            created_at: "2024-03-01T12:00:00Z",
+          },
+        ],
+      }),
+    ];
+    entry.state = "ready";
+
+    const ratingSession = getSharedRatingSession(sessionKey);
+    const dateSession = getSharedDateSession(sessionKey);
+    const reviewSession = getSharedReviewSession(sessionKey);
+    ratingSession.setHandlers({
+      getProfileHeaders: () => ({}),
+      getCacheKey: () => cacheKey,
+      announceSuccess: vi.fn(),
+      announceError: vi.fn(),
+    });
+    dateSession.setHandlers({
+      getProfileHeaders: () => ({}),
+      getCacheKey: () => cacheKey,
+      getBrowserTimeZone: () => "UTC",
+      refreshLocalToday: () => "2026-12-01",
+      announceSuccess: vi.fn(),
+      announceError: vi.fn(),
+    });
+    reviewSession.setHandlers({
+      getProfileHeaders: () => ({}),
+      getCacheKey: () => cacheKey,
+      announceSuccess: vi.fn(),
+      announceError: vi.fn(),
+    });
+
+    // Rating commit with stale read_at/review must preserve optimistic read_at & review
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(200, {
+          item: {
+            id: 23,
+            rating: 5,
+            read_at: "2024-03-01",
+            review: "Stale review",
+            source: "manual",
+          },
+          job_id: null,
+        }),
+      ),
+    );
+    await ratingSession.controller.update(
+      { id: 23, title: "The Dispossessed", rating: 3 },
+      5,
+    );
+    expect(entry.items[0]?.rating).toBe(5);
+    expect(entry.items[0]?.read_at).toBe("2026-11-26");
+    expect(entry.items[0]?.review).toBe("Current review");
+
+    // Review commit with stale rating/read_at must preserve rating & read_at
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(200, {
+          item: {
+            id: 23,
+            rating: 3,
+            read_at: "2024-03-01",
+            review: "Fresh review",
+            source: "manual",
+          },
+        }),
+      ),
+    );
+    const saved = await reviewSession.saveReview({
+      cacheKey,
+      id: 23,
+      title: "The Dispossessed",
+      review: "Fresh review",
+    });
+    expect(saved).toBe(true);
+    expect(entry.items[0]?.rating).toBe(5);
+    expect(entry.items[0]?.read_at).toBe("2026-11-26");
+    expect(entry.items[0]?.review).toBe("Fresh review");
+
+    // Single-completion date commit with stale rating/review must preserve rating & review
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(200, {
+          item: {
+            id: 23,
+            rating: 3,
+            read_at: "2026-11-27",
+            review: "Stale review",
+            source: "manual",
+            completions: [
+              {
+                id: 401,
+                read_id: 23,
+                read_at: "2026-11-27",
+                rating: 3,
+                review: "Stale review",
+                source: "manual",
+                created_at: "2024-03-01T12:00:00Z",
+              },
+            ],
+          },
+          job_id: null,
+        }),
+      ),
+    );
+    await dateSession.controller.update(
+      { id: 23, title: "The Dispossessed", read_at: "2026-11-26", source: "manual" },
+      "2026-11-27",
+    );
+    expect(entry.items[0]?.read_at).toBe("2026-11-27");
+    expect(entry.items[0]?.rating).toBe(5);
+    expect(entry.items[0]?.review).toBe("Fresh review");
+  });
 });

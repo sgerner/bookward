@@ -20,6 +20,7 @@ import sys
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from afterword_engine.database import fetch_earliest_read_at_map
 from afterword_engine.identity import (
     AsymmetricIdentityLookup,
     book_openlibrary_work_id,
@@ -93,16 +94,30 @@ def _parse_utc_timestamp(value: Any) -> tuple[datetime | None, bool]:
     return parsed, False
 
 
-def _read_completion_day(read: dict[str, Any] | sqlite3.Row) -> date | None:
-    raw_read_at = str(read["read_at"] or "").strip()
+def _read_completion_day(
+    read: dict[str, Any] | sqlite3.Row,
+    *,
+    earliest_read_at: str | None = None,
+) -> date | None:
+    raw_read_at = str(
+        (earliest_read_at if str(earliest_read_at or "").strip() else read["read_at"])
+        or ""
+    ).strip()
     if raw_read_at:
         return read_day(raw_read_at)
     return read_day(read["created_at"])
 
 
-def _read_cutoff(read: dict[str, Any] | sqlite3.Row) -> datetime | None:
+def _read_cutoff(
+    read: dict[str, Any] | sqlite3.Row,
+    *,
+    earliest_read_at: str | None = None,
+) -> datetime | None:
     """Return the UTC pre-read cutoff timestamp for an organic read row."""
-    raw_read_at = str(read["read_at"] or "").strip()
+    raw_read_at = str(
+        (earliest_read_at if str(earliest_read_at or "").strip() else read["read_at"])
+        or ""
+    ).strip()
     created_ts, _ = _parse_utc_timestamp(read["created_at"])
     if not raw_read_at:
         return created_ts
@@ -222,16 +237,20 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
             "FROM reads "
             "ORDER BY created_at, id"
         ).fetchall()
+        earliest_read_at_by_id = fetch_earliest_read_at_map(con)
 
         filtered_reads: list[sqlite3.Row] = []
         for read in raw_reads:
             source = str(read["source"] or "").strip().casefold()
             if source in EXCLUDED_READ_SOURCES:
                 continue
-            completion_day = _read_completion_day(read)
+            earliest_read_at = earliest_read_at_by_id.get(int(read["id"]))
+            completion_day = _read_completion_day(
+                read, earliest_read_at=earliest_read_at
+            )
             if completion_day is None or completion_day < since_day:
                 continue
-            if _read_cutoff(read) is None:
+            if _read_cutoff(read, earliest_read_at=earliest_read_at) is None:
                 continue
             filtered_reads.append(read)
 
@@ -307,7 +326,8 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
         disliked_ranks: list[int] = []
 
         for read in reads:
-            read_cutoff = _read_cutoff(read)
+            earliest_read_at = earliest_read_at_by_id.get(int(read["id"]))
+            read_cutoff = _read_cutoff(read, earliest_read_at=earliest_read_at)
             assert read_cutoff is not None
 
             matched_by_id: dict[int, sqlite3.Row] = {}
@@ -365,7 +385,7 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
                     "title": read["title"],
                     "author": read["author"],
                     "rating": rating,
-                    "read_at": read["read_at"],
+                    "read_at": earliest_read_at or read["read_at"],
                     "created_at": read["created_at"],
                     "in_pool": pool_hit,
                     "pre_read_rank": best_rank,

@@ -4852,6 +4852,45 @@ describe("page actions", () => {
         },
       },
     });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          status: "read",
+          read_id: 21,
+          title: "Piranesi",
+          author: "Susanna Clarke",
+          rating: 5,
+          read_at: "2026-05-03",
+          tags: ["  book-club  ", "OWNED", "BOOK-CLUB", "library   hold"],
+          already_present: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const taggedBody = new FormData();
+    taggedBody.set("id", "43");
+    taggedBody.set("rating", "5");
+    taggedBody.set("read_at", "2026-05-03");
+    const taggedResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: taggedBody }),
+    } as never);
+    expect(taggedResult).toEqual({
+      message: "Marked Read and added to your history with a 5-star rating.",
+      delta: {
+        books: [{ id: 43, status: "read" }],
+        read: {
+          id: 21,
+          candidate_id: 43,
+          title: "Piranesi",
+          author: "Susanna Clarke",
+          rating: 5,
+          read_at: "2026-05-03",
+          tags: ["book-club", "OWNED", "library hold"],
+          already_present: false,
+        },
+      },
+    });
   });
   it("loads active catalog sweep progress, remaining rows, and retry status in Settings", async () => {
     const overview = {
