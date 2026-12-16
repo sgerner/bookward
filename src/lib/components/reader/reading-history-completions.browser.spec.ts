@@ -14,6 +14,7 @@ describe("ReadingHistoryPanel reread completions timeline in Chromium", () => {
         "src/lib/components/reader/__virtual_CompletionsHost.svelte": `
           <script lang="ts">
             import ReadingHistoryPanel from './ReadingHistoryPanel.svelte';
+            import { getSharedDateSession } from './shared-rating-session.js';
 
             const cacheKey = {};
             const sessionKey = {};
@@ -21,6 +22,10 @@ describe("ReadingHistoryPanel reread completions timeline in Chromium", () => {
 
             (window as unknown as Record<string, unknown>).__completionsCallbacks = {
               getAnnouncements: () => announcements.map((entry) => ({ ...entry })),
+              updateInlineDate: (
+                item: { id: number; title: string; read_at: string | null; source?: string },
+                nextReadAt: string | null,
+              ) => getSharedDateSession(sessionKey).controller.update(item, nextReadAt),
             };
           </script>
 
@@ -140,6 +145,43 @@ describe("ReadingHistoryPanel reread completions timeline in Chromium", () => {
                 status: 200,
                 headers: { 'content-type': 'application/json' },
               });
+            }
+            const readPutMatch = url.match(/\\/api\\/reading-history\\/(\\d+)$/);
+            if (readPutMatch && method === 'PUT') {
+              const readId = Number(readPutMatch[1]);
+              const item = items.find((entry) => entry.id === readId);
+              const body = JSON.parse(String(init?.body ?? '{}')) as {
+                read_at?: string | null;
+                rating?: number | null;
+                review?: string;
+              };
+              if (!item) {
+                return new Response(JSON.stringify({ message: 'Not found' }), { status: 404 });
+              }
+              const newest = item.completions[0];
+              if (newest) {
+                if ('read_at' in body) newest.read_at = body.read_at ?? null;
+                if ('rating' in body) newest.rating = body.rating ?? null;
+                if ('review' in body) newest.review = body.review ?? '';
+                syncItem(item);
+              } else {
+                if ('read_at' in body) item.read_at = body.read_at ?? null;
+                if ('rating' in body) item.rating = body.rating ?? null;
+                if ('review' in body) item.review = body.review ?? '';
+              }
+              return new Response(
+                JSON.stringify({
+                  item: {
+                    ...item,
+                    completions: item.completions.map((entry) => ({ ...entry })),
+                  },
+                  job_id: null,
+                }),
+                {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                },
+              );
             }
             const postMatch = url.match(/\\/api\\/reading-history\\/(\\d+)\\/completions$/);
             if (postMatch && method === 'POST') {
@@ -309,5 +351,105 @@ describe("ReadingHistoryPanel reread completions timeline in Chromium", () => {
     await waitForExpr(
       `document.querySelector('[data-read-count-badge="1"]')?.textContent?.trim() === 'Read 2×'`,
     );
+  });
+
+  it("keeps inline rating and review edits when opening and saving the edit-completion date form", async () => {
+    await waitForExpr(`Boolean(document.querySelector('[data-rating-star="history-2-3"]'))`);
+
+    // 1. Edit rating inline on book 2 (from 4.5 -> 3)
+    await session.evaluate(`document.querySelector('[data-rating-star="history-2-3"]').click()`);
+    await waitForExpr(
+      `document.querySelector('[data-rating-star="history-2-3"]')?.getAttribute('aria-checked') === 'true'`,
+    );
+
+    // 2. Edit personal review inline on book 2
+    await session.evaluate(`(() => {
+      const textarea = document.querySelector('#read-review-2');
+      const details = textarea?.closest('details');
+      if (details) details.open = true;
+      textarea.value = 'Thoughtful winter reread.';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await waitForExpr(`!document.querySelector('[data-save-read-review="2"]')?.disabled`);
+    await session.evaluate(`document.querySelector('[data-save-read-review="2"]').click()`);
+    await waitForExpr(
+      `(document.querySelector('#read-history-panel-2')?.textContent ?? '').includes('Thoughtful winter reread.')`,
+    );
+
+    // 3. Open the edit-completion form for completion 103 and verify it pre-fills the newly saved review
+    await session.evaluate(`document.querySelector('[data-edit-completion="103"]').click()`);
+    await waitForExpr(`Boolean(document.querySelector('#edit-completion-date-2-103'))`);
+
+    const prefilled = await session.evaluate<{
+      note: string;
+      date: string;
+      checkedThreeStar: boolean;
+    }>(`(() => ({
+      note: document.querySelector('#edit-completion-note-2-103')?.value ?? '',
+      date: document.querySelector('#edit-completion-date-2-103')?.value ?? '',
+      checkedThreeStar: document.querySelector('[data-edit-completion-form="2:103"] button[aria-label="Set readthrough rating to 3 stars"]')?.getAttribute('aria-pressed') === 'true',
+    }))()`);
+    expect(prefilled.note).toBe("Thoughtful winter reread.");
+    expect(prefilled.date).toBe("2025-11-12");
+    expect(prefilled.checkedThreeStar).toBe(true);
+
+    // 4. Change only the completion date and save; confirm the new rating and review are preserved
+    await session.evaluate(`(() => {
+      const dateInput = document.querySelector('#edit-completion-date-2-103');
+      dateInput.value = '2025-12-01';
+      dateInput.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-save-edit-completion="103"]').click();
+    })()`);
+    await waitForExpr(`!document.querySelector('#edit-completion-date-2-103')`);
+
+    const afterSave = await session.evaluate<{
+      panelText: string;
+      inlineReview: string;
+      checkedThreeStar: boolean;
+    }>(`(() => ({
+      panelText: document.getElementById('read-history-panel-2')?.textContent ?? '',
+      inlineReview: document.querySelector('#read-review-2')?.value ?? '',
+      checkedThreeStar: document.querySelector('[data-rating-star="history-2-3"]')?.getAttribute('aria-checked') === 'true',
+    }))()`);
+    expect(afterSave.panelText).toContain("Thoughtful winter reread.");
+    expect(afterSave.inlineReview).toBe("Thoughtful winter reread.");
+    expect(afterSave.checkedThreeStar).toBe(true);
+  });
+
+  it("immediately updates year filter matching and year-scoped taste summary counts after an inline date edit", async () => {
+    await waitForExpr(`Boolean(document.querySelector('[data-taste-year="2025"]'))`);
+
+    // Filter by 2025: book 2 (2025-12-01) matches, taste summary shows 1 book read
+    await session.evaluate(`document.querySelector('[data-taste-year="2025"]').click()`);
+    await waitForExpr(
+      `(document.querySelector('[data-taste-summary-stats]')?.textContent ?? '').includes('1 book read')`,
+    );
+    const hasBook2In2025 = await session.evaluate<boolean>(
+      `Boolean(document.querySelector('[data-read-history-toggle="2"]'))`,
+    );
+    expect(hasBook2In2025).toBe(true);
+
+    // Edit book 2's date inline from 2025-12-01 to 2026-01-15 via dateSession without reloading
+    await session.evaluate(`window.__completionsCallbacks.updateInlineDate(
+      { id: 2, title: 'The Left Hand of Darkness', read_at: '2025-12-01', source: 'manual' },
+      '2026-01-15'
+    )`);
+
+    // While still on 2025 filter, book 2 disappears and 2025 count drops to 0 immediately
+    await waitForExpr(`!document.querySelector('[data-read-history-toggle="2"]')`);
+    const statsIn2025 = await session.evaluate<string>(
+      `document.querySelector('[data-taste-summary-stats]')?.textContent?.trim() ?? ''`,
+    );
+    expect(statsIn2025).toContain("0 books read");
+
+    // Switching to 2026 immediately shows both books in the year-scoped taste summary
+    await session.evaluate(`document.querySelector('[data-taste-year="2026"]').click()`);
+    await waitForExpr(
+      `(document.querySelector('[data-taste-summary-stats]')?.textContent ?? '').includes('2 books read')`,
+    );
+    const hasBook2In2026 = await session.evaluate<boolean>(
+      `Boolean(document.querySelector('[data-read-history-toggle="2"]'))`,
+    );
+    expect(hasBook2In2026).toBe(true);
   });
 });

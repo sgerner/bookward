@@ -8707,6 +8707,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 rating_updated=rating_updated,
                 review_updated=review_updated,
             )
+            sync_read_from_completions(con, read_id)
         updated = dict(
             con.execute(
                 "SELECT * FROM reads WHERE id=?",

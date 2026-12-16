@@ -11,7 +11,10 @@
     type ReadingHistoryScorePatch,
     type ReadingHistorySort,
   } from "#lib/page-state.js";
-  import type { CachedReadingHistoryEntry } from "./shared-rating-session.js";
+  import type {
+    CachedReadingHistoryEntry,
+    CommittedReadingHistoryPatch,
+  } from "./shared-rating-session.js";
   import type { ReadingHistoryItem } from "./types.js";
 
   type MountedScoreHost = {
@@ -1316,6 +1319,78 @@
     pendingExclusionIds = pendingIds;
   }
 
+  function applyCommittedHistoryPatch(
+    id: number,
+    patch: CommittedReadingHistoryPatch,
+    origin: "rating" | "date" | "review",
+  ) {
+    let previousEntry: ReadingHistoryItem | undefined;
+    let changed = false;
+    const next = readingHistory.map((entry) => {
+      if (entry.id !== id) return entry;
+      previousEntry = entry;
+      const sameRating =
+        !("rating" in patch) || entry.rating === patch.rating;
+      const sameReadAt =
+        !("read_at" in patch) || entry.read_at === patch.read_at;
+      const sameReview =
+        !("review" in patch) || (entry.review ?? "") === patch.review;
+      const sameSource =
+        !("source" in patch) || entry.source === patch.source;
+      const sameCompletions =
+        !("completions" in patch) || entry.completions === patch.completions;
+      if (
+        sameRating &&
+        sameReadAt &&
+        sameReview &&
+        sameSource &&
+        sameCompletions
+      ) {
+        return entry;
+      }
+      changed = true;
+      return { ...entry, ...patch };
+    });
+    if (changed) {
+      readingHistory = next;
+    }
+    if (
+      origin !== "rating" &&
+      "rating" in patch &&
+      !ratingSession.getPendingIds().has(id)
+    ) {
+      const nextRating = patch.rating ?? null;
+      if (
+        Object.prototype.hasOwnProperty.call(historyRatingOverrides, id) &&
+        historyRatingOverrides[id] !== nextRating
+      ) {
+        ratingSession.controller.clearSettledOverride(id);
+      }
+      if (previousEntry && previousEntry.rating !== nextRating) {
+        onHistoryItemRated?.(id, nextRating);
+      }
+    }
+    if (
+      origin !== "date" &&
+      "read_at" in patch &&
+      !dateSession.getPendingIds().has(id)
+    ) {
+      const nextReadAt = patch.read_at ?? null;
+      if (
+        Object.prototype.hasOwnProperty.call(historyDateOverrides, id) &&
+        historyDateOverrides[id].read_at !== nextReadAt
+      ) {
+        dateSession.controller.clearSettledOverride(id);
+      }
+      if (previousEntry && previousEntry.read_at !== nextReadAt) {
+        onHistoryItemDateChanged?.(id, {
+          read_at: nextReadAt,
+          ...(patch.source ? { source: patch.source } : {}),
+        });
+      }
+    }
+  }
+
   let unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
     activeCacheKey,
     handleCachedItemsUpdate,
@@ -1323,6 +1398,12 @@
   let unsubscribeReviewState = reviewSession.subscribeState(
     activeCacheKey,
     handleReviewStateUpdate,
+  );
+  let unsubscribeReviewCommitted = reviewSession.subscribeItemCommitted(
+    activeCacheKey,
+    (id, patch) => {
+      applyCommittedHistoryPatch(id, patch, "review");
+    },
   );
   let unsubscribeExclusionState = exclusionSession.subscribeState(
     activeCacheKey,
@@ -1408,6 +1489,11 @@
       entry.id === id ? { ...entry, source } : entry,
     );
   });
+  const unsubscribeRatingCommitted = ratingSession.subscribeItemCommitted(
+    (id, patch) => {
+      applyCommittedHistoryPatch(id, patch, "rating");
+    },
+  );
   const unsubscribeRemoved = ratingSession.subscribeItemRemoved((deletedId) => {
     const removedViaCache = pendingRemovedCacheIds.delete(deletedId);
     const beforeLen = readingHistory.length;
@@ -1452,6 +1538,11 @@
     readingHistory = applyReadingHistoryDatePatch(readingHistory, id, patch);
     clearReadDateError(id);
   });
+  const unsubscribeDateItemCommitted = dateSession.subscribeItemCommitted(
+    (id, patch) => {
+      applyCommittedHistoryPatch(id, patch, "date");
+    },
+  );
   const unsubscribeDateCommitted = dateSession.subscribeCommitted(
     ({ id, read_at: committedReadAt }) => {
       const nextDrafts = { ...readDateDrafts };
@@ -1748,15 +1839,18 @@
     detachScoreHost();
     unsubscribeCachedItems();
     unsubscribeReviewState();
+    unsubscribeReviewCommitted();
     unsubscribeExclusionState();
     unsubscribeExclusionScoreRefresh();
     unsubscribeState();
     unsubscribeItem();
     unsubscribeSource();
+    unsubscribeRatingCommitted();
     unsubscribeRemoved();
     unsubscribeScoreRefresh();
     unsubscribeDateState();
     unsubscribeDateItem();
+    unsubscribeDateItemCommitted();
     unsubscribeDateCommitted();
     unsubscribeDateScoreRefresh();
   });
@@ -2211,6 +2305,7 @@
       detachScoreHost();
       unsubscribeCachedItems();
       unsubscribeReviewState();
+      unsubscribeReviewCommitted();
       unsubscribeExclusionState();
       pendingRemovedCacheIds.clear();
       activeScoreBundle.controller.reset();
@@ -2245,6 +2340,12 @@
       unsubscribeReviewState = reviewSession.subscribeState(
         nextCacheKey,
         handleReviewStateUpdate,
+      );
+      unsubscribeReviewCommitted = reviewSession.subscribeItemCommitted(
+        nextCacheKey,
+        (id, patch) => {
+          applyCommittedHistoryPatch(id, patch, "review");
+        },
       );
       unsubscribeExclusionState = exclusionSession.subscribeState(
         nextCacheKey,
