@@ -383,3 +383,65 @@ def test_muted_series_api_endpoints_and_started_series_route(isolated_db):
         assert restored.status_code == 200
         restored_keys = {item["series_key"] for item in restored.json()}
         assert "red rising" in restored_keys
+
+
+def test_started_series_index_combines_include_excluded_and_muted_series():
+    reads = [
+        {
+            "title": "All Systems Red (The Murderbot Diaries, #1)",
+            "author": "Martha Wells",
+            "exclude_from_recommendations": 0,
+        },
+        {
+            "title": "Gideon the Ninth (The Locked Tomb, #1)",
+            "author": "Tamsyn Muir",
+            "exclude_from_recommendations": 1,
+        },
+        {
+            "title": "Dune",
+            "author": "Frank Herbert",
+            "exclude_from_recommendations": 0,
+        },
+    ]
+    muted = [
+        {"key": "the murderbot diaries", "name": "The Murderbot Diaries"},
+        {"key": "dune", "name": "Dune", "author_keys": ["frank herbert"]},
+    ]
+
+    default_index = StartedSeriesIndex.from_reads(reads, muted_series=muted)
+    assert default_index.entries == {}
+    assert default_index.eponymous_titles == {}
+
+    included_index = StartedSeriesIndex.from_reads(
+        reads, include_excluded=True, muted_series=muted
+    )
+    assert set(included_index.entries.keys()) == {"the locked tomb"}
+    assert included_index.eponymous_titles == {}
+
+
+def test_resolve_started_series_respects_exclude_muted_and_eponymous_titles(
+    isolated_db,
+):
+    from afterword_engine.main import _resolve_started_series
+
+    with database.transaction() as con:
+        _insert_read(con, title="Dune", author="Frank Herbert")
+    mute_series("Dune", author="Frank Herbert")
+
+    statements: list[str] = []
+    with connect() as con:
+        con.set_trace_callback(statements.append)
+        unfiltered = _resolve_started_series(connection=con)
+        assert "dune" in unfiltered.eponymous_titles
+        assert not any("FROM settings" in stmt for stmt in statements)
+
+        statements.clear()
+        filtered = _resolve_started_series(connection=con, exclude_muted=True)
+        assert "dune" not in filtered.eponymous_titles
+        assert filtered.match_candidate(
+            {"title": "Dune Messiah (Dune, #2)", "author": "Frank Herbert"},
+            series_name="Dune",
+            series_label="Dune #2",
+        ) == (False, None)
+        assert any("FROM settings" in stmt for stmt in statements)
+

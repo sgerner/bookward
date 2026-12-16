@@ -6383,8 +6383,7 @@ def _prepare_tracked_recommendations(
         batch_started_series = _resolve_started_series(
             identity_context=identity_context,
             connection=connection,
-            exclude_muted=status
-            not in {"saved", "imported", "decisions", "rejected", "maybe_later", "dnf"},
+            exclude_muted=_status_applies_muted_series(status),
         )
         if limit is None:
             _hydrate_recommendation_series_labels(
@@ -6505,16 +6504,6 @@ def _complete_tracked_recommendations(
     author_familiarity = prepared.get("author_familiarity")
     is_filtered = prepared["is_filtered"]
     identity_context = prepared.get("identity_context")
-    started_series = _resolve_started_series(
-        identity_context=identity_context,
-        connection=connection,
-        exclude_muted=status
-        not in {"saved", "imported", "decisions", "rejected", "maybe_later", "dnf"},
-    )
-    read_author_keys = _resolve_read_author_keys(
-        identity_context=identity_context,
-        connection=connection,
-    )
     pool_summary = prepared["pool_summary"]
     recommended_limit = prepared["recommended_limit"]
     effective_track = bool(
@@ -6547,6 +6536,16 @@ def _complete_tracked_recommendations(
         # Non-ranking requests (shortlist, history, decisions) never create a
         # recommendation run or explore the tail.
         return _result(recommendations, "", prepared["has_more"])
+
+    started_series = _resolve_started_series(
+        identity_context=identity_context,
+        connection=connection,
+        exclude_muted=_status_applies_muted_series(status),
+    )
+    read_author_keys = _resolve_read_author_keys(
+        identity_context=identity_context,
+        connection=connection,
+    )
 
     delivery_order = (
         {int(cid): idx for idx, cid in enumerate(candidate_ids)}
@@ -10948,11 +10947,20 @@ class _ShortlistIdentityIndex(WorkIdentityIndex):
         )
 
 
+_NON_MUTED_RECOMMENDATION_STATUSES = frozenset(
+    {"saved", "imported", "decisions", "rejected", "maybe_later", "dnf"}
+)
+
+
+def _status_applies_muted_series(status: str | None) -> bool:
+    return status not in _NON_MUTED_RECOMMENDATION_STATUSES
+
+
 def _resolve_started_series(
     *,
     identity_context=None,
     connection=None,
-    exclude_muted: bool = True,
+    exclude_muted: bool = False,
 ) -> StartedSeriesIndex:
     resolved: StartedSeriesIndex | None = None
     if identity_context is not None:
@@ -10969,7 +10977,7 @@ def _resolve_started_series(
             pass
     if resolved is None:
         return StartedSeriesIndex.empty()
-    if exclude_muted and resolved.entries:
+    if exclude_muted and (resolved.entries or resolved.eponymous_titles):
         muted_series = muted_series_list(connection=connection)
         if muted_series:
             return resolved.without_muted(muted_series)
@@ -12237,8 +12245,7 @@ def recommendation_list(
         started_series = _resolve_started_series(
             identity_context=identity_context,
             connection=connection,
-            exclude_muted=status
-            not in {"saved", "imported", "decisions", "rejected", "maybe_later", "dnf"},
+            exclude_muted=_status_applies_muted_series(status),
         )
         _hydrate_recommendation_series_labels(
             result,
