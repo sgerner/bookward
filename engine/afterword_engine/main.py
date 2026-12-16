@@ -70,11 +70,14 @@ from .database import (
     follow_author,
     followed_author_keys,
     followed_authors_list,
+    is_book_series_muted,
     mute_author,
+    mute_series,
     muted_author_keys,
     muted_authors_list,
     earliest_completion_read_at_map,
     unfollow_author,
+    muted_series_list,
     external_link_templates_list,
     fetch_earliest_read_at_map,
     fetch_read_completions_map,
@@ -91,6 +94,7 @@ from .database import (
     sync_latest_completion_from_read,
     sync_read_from_completions,
     unmute_author,
+    unmute_series,
     upsert_read_completion,
     upsert_setting,
     upsert_settings,
@@ -6473,6 +6477,7 @@ def _prepare_tracked_recommendations(
         batch_started_series = _resolve_started_series(
             identity_context=identity_context,
             connection=connection,
+            exclude_muted=_status_applies_muted_series(status),
         )
         if limit is None:
             _hydrate_recommendation_series_labels(
@@ -6593,19 +6598,6 @@ def _complete_tracked_recommendations(
     author_familiarity = prepared.get("author_familiarity")
     is_filtered = prepared["is_filtered"]
     identity_context = prepared.get("identity_context")
-    started_series = _resolve_started_series(
-        identity_context=identity_context,
-        connection=connection,
-    )
-    read_author_keys = _resolve_read_author_keys(
-        identity_context=identity_context,
-        connection=connection,
-    )
-    followed_keys = (
-        followed_author_keys(connection=connection)
-        if author_familiarity == "followed_authors"
-        else None
-    )
     pool_summary = prepared["pool_summary"]
     recommended_limit = prepared["recommended_limit"]
     effective_track = bool(
@@ -6638,6 +6630,21 @@ def _complete_tracked_recommendations(
         # Non-ranking requests (shortlist, history, decisions) never create a
         # recommendation run or explore the tail.
         return _result(recommendations, "", prepared["has_more"])
+
+    started_series = _resolve_started_series(
+        identity_context=identity_context,
+        connection=connection,
+        exclude_muted=_status_applies_muted_series(status),
+    )
+    read_author_keys = _resolve_read_author_keys(
+        identity_context=identity_context,
+        connection=connection,
+    )
+    followed_keys = (
+        followed_author_keys(connection=connection)
+        if author_familiarity == "followed_authors"
+        else None
+    )
 
     delivery_order = (
         {int(cid): idx for idx, cid in enumerate(candidate_ids)}
@@ -8604,7 +8611,10 @@ def reading_history_started_series():
         if not raw_reads:
             return []
 
-        started_series = StartedSeriesIndex.from_reads(raw_reads)
+        muted_series = muted_series_list(connection=connection)
+        started_series = StartedSeriesIndex.from_reads(
+            raw_reads, muted_series=muted_series
+        )
         if not started_series.entries:
             return []
 
@@ -11062,23 +11072,41 @@ class _ShortlistIdentityIndex(WorkIdentityIndex):
         )
 
 
+_NON_MUTED_RECOMMENDATION_STATUSES = frozenset(
+    {"saved", "imported", "decisions", "rejected", "maybe_later", "dnf"}
+)
+
+
+def _status_applies_muted_series(status: str | None) -> bool:
+    return status not in _NON_MUTED_RECOMMENDATION_STATUSES
+
+
 def _resolve_started_series(
     *,
     identity_context=None,
     connection=None,
+    exclude_muted: bool = False,
 ) -> StartedSeriesIndex:
+    resolved: StartedSeriesIndex | None = None
     if identity_context is not None:
         read_index = identity_context[0]
         cached = getattr(read_index, "started_series", None)
         if cached is not None:
-            return cached
-    try:
-        read_index, _ = _load_recommendation_read_context(connection)
-        if read_index.started_series is not None:
-            return read_index.started_series
-    except sqlite3.OperationalError:
-        pass
-    return StartedSeriesIndex.empty()
+            resolved = cached
+    if resolved is None:
+        try:
+            read_index, _ = _load_recommendation_read_context(connection)
+            if read_index.started_series is not None:
+                resolved = read_index.started_series
+        except sqlite3.OperationalError:
+            pass
+    if resolved is None:
+        return StartedSeriesIndex.empty()
+    if exclude_muted and (resolved.entries or resolved.eponymous_titles):
+        muted_series = muted_series_list(connection=connection)
+        if muted_series:
+            return resolved.without_muted(muted_series)
+    return resolved
 
 
 def _resolve_read_author_keys(
@@ -11846,6 +11874,11 @@ def _recommendation_rows(
         if is_decision_archive or is_shortlist_only
         else muted_author_keys(connection=connection)
     )
+    muted_series = (
+        ()
+        if is_decision_archive or is_shortlist_only
+        else muted_series_list(connection=connection)
+    )
     clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
@@ -11854,9 +11887,14 @@ def _recommendation_rows(
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
-    started_series = (
+    raw_started_series = (
         getattr(read_identity_index, "started_series", None)
         or StartedSeriesIndex.empty()
+    )
+    started_series = (
+        raw_started_series.without_muted(muted_series)
+        if muted_series
+        else raw_started_series
     )
     read_author_keys = (
         getattr(read_identity_index, "read_author_keys", None) or frozenset()
@@ -11907,10 +11945,9 @@ def _recommendation_rows(
                     visible.append(item)
             continue
         if not is_decision_archive:
-            if (
-                muted_keys
-                and item.get("status") in {"recommended", "new"}
-                and is_book_author_muted(item, muted_keys)
+            if item.get("status") in {"recommended", "new"} and (
+                (muted_keys and is_book_author_muted(item, muted_keys))
+                or (muted_series and is_book_series_muted(item, muted_series))
             ):
                 continue
             eligible_source = eligible_sources.get(int(item["id"]))
@@ -12339,6 +12376,7 @@ def recommendation_list(
         started_series = _resolve_started_series(
             identity_context=identity_context,
             connection=connection,
+            exclude_muted=_status_applies_muted_series(status),
         )
         _hydrate_recommendation_series_labels(
             result,
@@ -17980,6 +18018,7 @@ def safe_settings(
         "llm_rerank": safe_llm_rerank_settings(connection, private),
         "muted_authors": muted_authors_list(connection=connection, private=private),
         "followed_authors": followed_authors_list(connection=connection, private=private),
+        "muted_series": muted_series_list(connection=connection, private=private),
         "external_link_templates": external_link_templates_list(
             connection=connection, private=private
         ),
@@ -18106,6 +18145,38 @@ def remove_followed_author(payload: FollowedAuthorUnfollowIn):
         "unfollowed": removed_entry,
         "followed_authors": updated,
     }
+
+
+class MutedSeriesIn(BaseModel):
+    series: str = Field(min_length=1, max_length=256)
+    author: str | None = Field(default=None, max_length=256)
+    author_keys: list[str] | None = None
+
+
+class MutedSeriesUnmuteIn(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+
+
+@app.post("/api/settings/muted-series")
+def add_muted_series(payload: MutedSeriesIn):
+    try:
+        entry, updated, added = mute_series(
+            payload.series,
+            author=payload.author,
+            author_keys=payload.author_keys,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"muted": entry, "added": added, "muted_series": updated}
+
+
+@app.post("/api/settings/muted-series/unmute")
+def remove_muted_series(payload: MutedSeriesUnmuteIn):
+    try:
+        removed_entry, updated, removed = unmute_series(payload.key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"removed": removed, "unmuted": removed_entry, "muted_series": updated}
 
 
 class ExternalLinkTemplateIn(BaseModel):

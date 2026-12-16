@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -38,6 +38,9 @@ from .identity import (
     book_identity,
     book_identity_matches,
     book_row_author_identity_keys_readonly,
+    canonical_series_key,
+    derive_series_metadata,
+    is_series_key_muted,
     normalize_key,
 )
 from .isbn import isbn_parts_from_amazon_url
@@ -6175,6 +6178,275 @@ def unfollow_author(
             return None, current, False
         upsert_setting(
             FOLLOWED_AUTHORS_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return removed_entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+MUTED_SERIES_SETTING_KEY = "muted_series"
+
+
+def _normalize_muted_series_author_keys(
+    author: object = None,
+    author_keys: object = None,
+) -> list[str]:
+    normalized: set[str] = set()
+    raw_author = str(author or "").strip()
+    if raw_author:
+        for candidate_key in book_author_identity_keys(raw_author):
+            folded = _folded_author_match_key(candidate_key) or candidate_key
+            if folded:
+                normalized.add(folded)
+        if not normalized:
+            folded = _folded_author_match_key(raw_author)
+            if folded:
+                normalized.add(folded)
+    if isinstance(author_keys, Iterable) and not isinstance(author_keys, (str, bytes)):
+        for raw_item in author_keys:
+            text = str(raw_item or "").strip()
+            if not text:
+                continue
+            item_keys = book_author_identity_keys(text)
+            if item_keys:
+                for candidate_key in item_keys:
+                    folded = _folded_author_match_key(candidate_key) or candidate_key
+                    if folded:
+                        normalized.add(folded)
+            else:
+                folded = _folded_author_match_key(text)
+                if folded:
+                    normalized.add(folded)
+    return sorted(normalized)
+
+
+def normalize_muted_series_entry(
+    name: object,
+    key: object = None,
+    *,
+    author: object = None,
+    author_keys: object = None,
+) -> dict[str, Any] | None:
+    """Normalize a series name/key (and optional author keys) into a canonical entry."""
+
+    raw_name = str(name or "").strip()
+    raw_key = str(key or "").strip()
+    series_key = canonical_series_key(raw_key or raw_name, series_label=raw_name)
+    if not series_key:
+        series_key = canonical_series_key(raw_name, series_label=raw_key)
+    if not series_key:
+        return None
+    display_name = raw_name or raw_key or series_key
+    normalized_authors = _normalize_muted_series_author_keys(
+        author=author,
+        author_keys=author_keys,
+    )
+    entry: dict[str, Any] = {"key": series_key, "name": display_name}
+    if normalized_authors:
+        entry["author_keys"] = normalized_authors
+    return entry
+
+
+def parse_muted_series(raw: object) -> list[dict[str, Any]]:
+    """Parse stored muted_series JSON into a deduplicated list of series entries."""
+
+    if raw is None or raw == "":
+        return []
+    parsed: object = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return []
+    if not isinstance(parsed, list):
+        return []
+    result: list[dict[str, Any]] = []
+    by_key: dict[str, dict[str, Any]] = {}
+    for item in parsed:
+        if isinstance(item, Mapping):
+            entry = normalize_muted_series_entry(
+                item.get("name"),
+                item.get("key"),
+                author=item.get("author"),
+                author_keys=item.get("author_keys"),
+            )
+        elif isinstance(item, str):
+            entry = normalize_muted_series_entry(item)
+        else:
+            entry = None
+        if not entry:
+            continue
+        existing = by_key.get(entry["key"])
+        if existing is not None:
+            merged_authors = sorted(
+                set(existing.get("author_keys") or ())
+                | set(entry.get("author_keys") or ())
+            )
+            if merged_authors:
+                existing["author_keys"] = merged_authors
+            continue
+        by_key[entry["key"]] = entry
+        result.append(entry)
+    return result
+
+
+def muted_series_list(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return the profile's muted series list from the settings table."""
+
+    if private is not None:
+        raw = private.get(MUTED_SERIES_SETTING_KEY, "")
+    else:
+        try:
+            if connection is not None:
+                found = connection.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (MUTED_SERIES_SETTING_KEY,),
+                ).fetchone()
+                raw = (
+                    found["value"]
+                    if isinstance(found, Mapping)
+                    else (found[0] if found else "")
+                )
+            else:
+                found = row(
+                    "SELECT value FROM settings WHERE key=?",
+                    (MUTED_SERIES_SETTING_KEY,),
+                )
+                raw = found["value"] if found else ""
+        except sqlite3.OperationalError:
+            return []
+    return parse_muted_series(raw)
+
+
+def _book_row_series_key(item: Mapping[str, object]) -> str:
+    series_name = item.get("series_name")
+    series_label = item.get("series_label")
+    explicit_key = canonical_series_key(series_name, series_label=series_label)
+    if explicit_key:
+        return explicit_key
+    raw_subjects: object = item.get("_raw_genres")
+    if raw_subjects is None:
+        raw_genres = item.get("genres")
+        if raw_genres is None:
+            raw_genres = item.get("subjects")
+        if isinstance(raw_genres, str):
+            try:
+                parsed = json.loads(raw_genres)
+                raw_subjects = parsed if isinstance(parsed, list) else raw_genres
+            except (TypeError, json.JSONDecodeError):
+                raw_subjects = raw_genres
+        else:
+            raw_subjects = raw_genres
+    meta = derive_series_metadata(item.get("title"), raw_subjects)
+    return canonical_series_key(meta.series_name, series_label=meta.series_label)
+
+
+def is_book_series_muted(
+    item: Mapping[str, object],
+    muted_series: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Return True if the book row belongs to a muted series (with single-word author guard)."""
+
+    if not muted_series:
+        return False
+    series_key = _book_row_series_key(item)
+    if not series_key:
+        return False
+    return is_series_key_muted(
+        series_key,
+        book_row_author_identity_keys_readonly(item),
+        muted_series,
+    )
+
+
+def mute_series(
+    name: str,
+    *,
+    key: str | None = None,
+    author: str | None = None,
+    author_keys: Sequence[str] | None = None,
+    connection=None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+    """Append a normalized series entry to settings.muted_series atomically."""
+
+    entry = normalize_muted_series_entry(
+        name,
+        key=key,
+        author=author,
+        author_keys=author_keys,
+    )
+    if entry is None:
+        raise ValueError("Series name is required.")
+
+    def _apply(con) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
+        current = muted_series_list(connection=con)
+        for idx, existing in enumerate(current):
+            if existing["key"] == entry["key"]:
+                existing_authors = set(existing.get("author_keys") or ())
+                new_authors = set(entry.get("author_keys") or ())
+                merged = sorted(existing_authors | new_authors)
+                if merged == sorted(existing_authors):
+                    return existing, current, False
+                updated_entry = dict(existing)
+                if merged:
+                    updated_entry["author_keys"] = merged
+                updated = [*current[:idx], updated_entry, *current[idx + 1 :]]
+                upsert_setting(
+                    MUTED_SERIES_SETTING_KEY,
+                    json.dumps(updated, separators=(",", ":")),
+                    connection=con,
+                )
+                return updated_entry, updated, True
+        updated = [*current, entry]
+        upsert_setting(
+            MUTED_SERIES_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def unmute_series(
+    key: str,
+    *,
+    connection=None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool]:
+    """Remove a muted series entry by key (or series name) from settings.muted_series."""
+
+    raw_key = str(key or "").strip()
+    if not raw_key:
+        raise ValueError("Muted series key is required.")
+    target_keys = {raw_key.casefold()}
+    canonical = canonical_series_key(raw_key)
+    if canonical:
+        target_keys.add(canonical)
+
+    def _apply(con) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool]:
+        current = muted_series_list(connection=con)
+        removed_entry: dict[str, Any] | None = None
+        updated: list[dict[str, Any]] = []
+        for item in current:
+            if removed_entry is None and item["key"] in target_keys:
+                removed_entry = item
+                continue
+            updated.append(item)
+        if removed_entry is None:
+            return None, current, False
+        upsert_setting(
+            MUTED_SERIES_SETTING_KEY,
             json.dumps(updated, separators=(",", ":")),
             connection=con,
         )

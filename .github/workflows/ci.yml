@@ -102,7 +102,11 @@ jobs:
         run: uv run --project engine ruff check --config engine/pyproject.toml engine/afterword_engine engine/scripts engine/tests scripts
 
       - name: Engine tests
-        run: uv run --project engine pytest -q -n auto --dist worksteal engine/tests
+        run: |
+          # Keep the event-loop latency probes isolated from competing pytest workers.
+          timing_tests=engine/tests/test_source_parse_worker_offload.py
+          uv run --project engine pytest -q "$timing_tests"
+          uv run --project engine pytest -q -n auto --dist worksteal engine/tests --ignore="$timing_tests"
 
       - name: Python compilation
         run: uv run --project engine python -m compileall -q engine/afterword_engine engine/scripts engine/tests scripts
