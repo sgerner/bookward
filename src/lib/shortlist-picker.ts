@@ -1,5 +1,6 @@
 export type ShortlistSort =
   | "score"
+  | "custom"
   | "oldest_saved"
   | "newest_saved"
   | "published_newest"
@@ -11,6 +12,7 @@ export type ShortlistSort =
 
 export const VALID_SHORTLIST_SORTS: readonly ShortlistSort[] = [
   "score",
+  "custom",
   "oldest_saved",
   "newest_saved",
   "published_newest",
@@ -38,7 +40,14 @@ export type ShortlistSortableBook = {
   saved_at?: string | null;
   published_on?: string | null;
   page_count?: number | null;
+  shortlist_position?: number | null;
 };
+
+export function normalizeShortlistPosition(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1
+    ? value
+    : null;
+}
 
 function normalizePageCount(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isInteger(value) && value > 0
@@ -107,6 +116,16 @@ export function sortShortlistBooks<T extends ShortlistSortableBook>(
   sort: ShortlistSort,
 ): T[] {
   return [...books].sort((left, right) => {
+    if (sort === "custom") {
+      const leftPos = normalizeShortlistPosition(left.shortlist_position);
+      const rightPos = normalizeShortlistPosition(right.shortlist_position);
+      if (leftPos !== null && rightPos !== null && leftPos !== rightPos) {
+        return leftPos - rightPos;
+      }
+      if (leftPos !== null && rightPos === null) return -1;
+      if (leftPos === null && rightPos !== null) return 1;
+      return right.score - left.score || left.title.localeCompare(right.title);
+    }
     if (sort === "title") {
       return left.title.localeCompare(right.title);
     }

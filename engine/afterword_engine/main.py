@@ -4247,6 +4247,47 @@ class CandidateTagsIn(BaseModel):
         return self
 
 
+def _normalize_shortlist_position(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float):
+        return int(value) if value.is_integer() and value > 0 else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isdigit():
+            parsed = int(stripped)
+            return parsed if parsed > 0 else None
+    return None
+
+
+def _validate_shortlist_position(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise HTTPException(
+            400,
+            "Shortlist position must be a positive integer or null.",
+        )
+    return value
+
+
+class CandidateShortlistPositionIn(BaseModel):
+    shortlist_position: int | None = None
+
+    @field_validator("shortlist_position", mode="before")
+    @classmethod
+    def validate_shortlist_position(cls, value: Any) -> int | None:
+        return _validate_shortlist_position(value)
+
+    @model_validator(mode="after")
+    def require_shortlist_position_field(self) -> "CandidateShortlistPositionIn":
+        if "shortlist_position" not in self.model_fields_set:
+            raise HTTPException(400, "Provide shortlist_position to update")
+        return self
+
+
 class MarkReadIn(BaseModel):
     rating: int | float | None = None
     historical: bool = False
@@ -5145,6 +5186,9 @@ def _format_recommendation_item(
         formatted.get("first_publication_year")
     )
     formatted["page_count"] = parse_page_count(formatted.get("page_count"))
+    formatted["shortlist_position"] = _normalize_shortlist_position(
+        formatted.get("shortlist_position")
+    )
     formatted["explanation"] = normalize_explanation_items(
         _parse_json_list(formatted.get("explanation")),
         genres=formatted["genres"],
@@ -12891,7 +12935,21 @@ def _apply_feedback(
                 "id": candidate_id,
                 "status": status,
             }
-        con.execute("UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (status,candidate_id))
+        leaving_shortlist = previous_status in {"saved", "imported"} and status not in {
+            "saved",
+            "imported",
+        }
+        if leaving_shortlist:
+            con.execute(
+                "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (status, candidate_id),
+            )
+            _compact_shortlist_positions_in_connection(con)
+        else:
+            con.execute(
+                "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (status, candidate_id),
+            )
         feedback_id = con.execute(
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
             (candidate_id, payload.action, previous_status),
@@ -13048,6 +13106,101 @@ def update_candidate_tags(candidate_id: int, payload: CandidateTagsIn):
         "id": candidate_id,
         "tags": normalized_tags,
         "status": status,
+        "job_id": None,
+    }
+
+
+def _compact_shortlist_positions_in_connection(con) -> list[dict[str, int]]:
+    ranked_rows = con.execute(
+        "SELECT id, shortlist_position FROM candidates "
+        "WHERE status IN ('saved','imported') AND shortlist_position IS NOT NULL "
+        "ORDER BY shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
+    ).fetchall()
+    positions: list[dict[str, int]] = []
+    for expected_pos, item in enumerate(ranked_rows, start=1):
+        row_id = int(item["id"])
+        if item["shortlist_position"] != expected_pos:
+            con.execute(
+                "UPDATE candidates SET shortlist_position=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (expected_pos, row_id),
+            )
+        positions.append({"id": row_id, "shortlist_position": expected_pos})
+    return positions
+
+
+@app.put("/api/recommendations/{candidate_id}/shortlist-position")
+def update_candidate_shortlist_position(
+    candidate_id: int, payload: CandidateShortlistPositionIn
+):
+    """Set or clear a shortlisted candidate's custom position atomically without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    target_position = payload.shortlist_position
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status, shortlist_position FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        status = str(existing["status"] or "")
+        if status not in {"saved", "imported"}:
+            raise HTTPException(
+                400,
+                "Only shortlisted books can be reordered.",
+            )
+        shortlisted_rows = con.execute(
+            "SELECT id, shortlist_position FROM candidates "
+            "WHERE status IN ('saved','imported') "
+            "ORDER BY CASE WHEN shortlist_position IS NULL THEN 1 ELSE 0 END, "
+            "shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
+        ).fetchall()
+        current_positions: dict[int, int | None] = {
+            int(item["id"]): _normalize_shortlist_position(item["shortlist_position"])
+            for item in shortlisted_rows
+        }
+        if target_position is None:
+            if current_positions.get(candidate_id) is not None:
+                con.execute(
+                    "UPDATE candidates SET shortlist_position=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (candidate_id,),
+                )
+            positions = _compact_shortlist_positions_in_connection(con)
+            final_position: int | None = None
+        else:
+            total_count = len(shortlisted_rows)
+            clamped_target = max(1, min(target_position, total_count))
+            ranked_ids = [
+                int(item["id"])
+                for item in shortlisted_rows
+                if current_positions[int(item["id"])] is not None
+                and int(item["id"]) != candidate_id
+            ]
+            unranked_ids = [
+                int(item["id"])
+                for item in shortlisted_rows
+                if current_positions[int(item["id"])] is None
+                and int(item["id"]) != candidate_id
+            ]
+            needed_before = clamped_target - 1
+            if len(ranked_ids) < needed_before:
+                promote_count = needed_before - len(ranked_ids)
+                ranked_ids.extend(unranked_ids[:promote_count])
+            ranked_ids.insert(needed_before, candidate_id)
+            positions = []
+            for pos, row_id in enumerate(ranked_ids, start=1):
+                if current_positions.get(row_id) != pos:
+                    con.execute(
+                        "UPDATE candidates SET shortlist_position=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (pos, row_id),
+                    )
+                positions.append({"id": row_id, "shortlist_position": pos})
+            final_position = clamped_target
+    return {
+        "id": candidate_id,
+        "shortlist_position": final_position,
+        "status": status,
+        "positions": positions,
         "job_id": None,
     }
 
@@ -13406,7 +13559,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             ),
         )
         con.execute(
-            "UPDATE candidates SET status='read',updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE candidates SET status='read',shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (candidate_id,),
         )
         projected_read = read_identity_rows_with_current_verified_work_ids(
@@ -13426,6 +13579,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             )
             if cid != candidate_id
         ]
+        _compact_shortlist_positions_in_connection(con)
         reconcile_hidden_candidates(
             con,
             candidate_ids=[candidate_id, *transitioned_shortlist_ids],

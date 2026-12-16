@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   formatSavedWaitTime,
+  normalizeShortlistPosition,
+  normalizeShortlistSort,
   parsePublishedDateSortKey,
   parseSavedAtMs,
   pickRandomShortlistBook,
@@ -149,6 +151,36 @@ describe("sortShortlistBooks", () => {
       "Piranesi", // 245 pages
       "Unknown High", // null, score 99
       "Unknown Low", // undefined, score 70
+    ]);
+  });
+
+  it("sorts custom order with ranked books ascending first, then unranked by score desc and title asc", () => {
+    expect(normalizeShortlistSort("custom")).toBe("custom");
+    expect(normalizeShortlistSort(" CUSTOM ")).toBe("custom");
+    expect(normalizeShortlistPosition(1)).toBe(1);
+    expect(normalizeShortlistPosition(0)).toBeNull();
+    expect(normalizeShortlistPosition(-2)).toBeNull();
+    expect(normalizeShortlistPosition(1.5)).toBeNull();
+    expect(normalizeShortlistPosition(null)).toBeNull();
+
+    const rankedSample = [
+      { id: 1, title: "Unranked Alpha", author: "A", score: 92, shortlist_position: null },
+      { id: 2, title: "Unranked Beta", author: "B", score: 92, shortlist_position: undefined },
+      { id: 3, title: "Ranked Third", author: "C", score: 70, shortlist_position: 3 },
+      { id: 4, title: "Ranked First", author: "D", score: 75, shortlist_position: 1 },
+      { id: 5, title: "Unranked Top Score", author: "E", score: 99, shortlist_position: 0 },
+      { id: 6, title: "Ranked Second", author: "F", score: 80, shortlist_position: 2 },
+    ];
+
+    expect(
+      sortShortlistBooks(rankedSample, "custom").map((b) => b.title),
+    ).toEqual([
+      "Ranked First",
+      "Ranked Second",
+      "Ranked Third",
+      "Unranked Top Score",
+      "Unranked Alpha",
+      "Unranked Beta",
     ]);
   });
 });

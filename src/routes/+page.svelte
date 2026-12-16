@@ -9,12 +9,14 @@
   import { fade, fly, scale } from "svelte/transition";
   import {
     ArrowRight,
+    ArrowUpToLine,
     Bell,
     BookOpen,
     BookX,
     Bookmark,
     Check,
     ChevronDown,
+    ChevronUp,
     CircleQuestionMark,
     CircleUserRound,
     Clock,
@@ -63,6 +65,7 @@
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
     formatSavedWaitTime,
+    normalizeShortlistPosition,
     normalizeShortlistSort,
     pickRandomShortlistBook,
     sortShortlistBooks,
@@ -1268,6 +1271,13 @@
   let pendingBookTagsIds = $state<Set<number>>(new Set());
   let bookTagsEpoch = 0;
   let bookSavedAtOverrides = $state<Record<number, string | null>>({});
+  let bookShortlistPositionOverrides = $state<Record<number, number | null>>({});
+  let shortlistPositionDrafts = $state<Record<number, string>>({});
+  let shortlistPositionErrors = $state<Record<number, string>>({});
+  let pendingShortlistPosition = $state(false);
+  let shortlistPositionEpoch = 0;
+  let shortlistPositionAnnouncement = $state("");
+  let shortlistPositionAnnouncementSeq = $state(0);
   const hasUncommittedBookStatusOverrides = $derived(
     Object.keys(bookStatusOverrides).length > 0,
   );
@@ -1852,11 +1862,13 @@
     const note = bookNoteOverrides[book.id];
     const tags = bookTagsOverrides[book.id];
     const savedAtOverride = bookSavedAtOverrides[book.id];
+    const shortlistPosOverride = bookShortlistPositionOverrides[book.id];
     const patched =
       status === undefined &&
       note === undefined &&
       tags === undefined &&
-      savedAtOverride === undefined
+      savedAtOverride === undefined &&
+      shortlistPosOverride === undefined
         ? book
         : {
             ...book,
@@ -1864,6 +1876,9 @@
             ...(note !== undefined ? { note } : {}),
             ...(tags !== undefined ? { tags } : {}),
             ...(savedAtOverride !== undefined ? { saved_at: savedAtOverride } : {}),
+            ...(shortlistPosOverride !== undefined
+              ? { shortlist_position: shortlistPosOverride }
+              : {}),
           };
     return normalizeBookProvenance(patched);
   }
@@ -1877,11 +1892,13 @@
     const note = bookNoteOverrides[book.id];
     const tags = bookTagsOverrides[book.id];
     const savedAtOverride = bookSavedAtOverrides[book.id];
+    const shortlistPosOverride = bookShortlistPositionOverrides[book.id];
     const nextBook =
       status === undefined &&
       note === undefined &&
       tags === undefined &&
-      savedAtOverride === undefined
+      savedAtOverride === undefined &&
+      shortlistPosOverride === undefined
         ? book
         : {
             ...book,
@@ -1889,6 +1906,9 @@
             ...(note !== undefined ? { note } : {}),
             ...(tags !== undefined ? { tags } : {}),
             ...(savedAtOverride !== undefined ? { saved_at: savedAtOverride } : {}),
+            ...(shortlistPosOverride !== undefined
+              ? { shortlist_position: shortlistPosOverride }
+              : {}),
           };
     if (nextBook.status !== "recommended") {
       return nextBook.recommendation_run_id
@@ -1935,6 +1955,11 @@
     bookTagInputs = {};
     bookTagErrors = {};
     pendingBookTagsIds = new Set();
+    shortlistPositionEpoch += 1;
+    bookShortlistPositionOverrides = {};
+    shortlistPositionDrafts = {};
+    shortlistPositionErrors = {};
+    pendingShortlistPosition = false;
   }
   function clearBookTagError(bookId: number) {
     if (!(bookId in bookTagErrors)) return;
@@ -2956,6 +2981,14 @@
       effectiveBooks: allBooks,
     }),
   );
+  const allShortlistCustomOrder = $derived(
+    sortShortlistBooks(savedBooks, "custom"),
+  );
+  const globalShortlistPositionById = $derived(
+    new Map(
+      allShortlistCustomOrder.map((book, idx) => [book.id, idx + 1] as const),
+    ),
+  );
   const shortlistBooks = $derived.by(() =>
     sortShortlistBooks(
       savedBooks.filter((book) =>
@@ -2977,6 +3010,148 @@
       shortlistSort,
     ),
   );
+  const shortlistFiltersHideItems = $derived(
+    shortlistBooks.length < savedBooks.length,
+  );
+
+  function clearShortlistPositionDraft(bookId: number) {
+    if (!(bookId in shortlistPositionDrafts)) return;
+    const next = { ...shortlistPositionDrafts };
+    delete next[bookId];
+    shortlistPositionDrafts = next;
+  }
+
+  function clearShortlistPositionError(bookId: number) {
+    if (!(bookId in shortlistPositionErrors)) return;
+    const next = { ...shortlistPositionErrors };
+    delete next[bookId];
+    shortlistPositionErrors = next;
+  }
+
+  function focusShortlistReorderControl(
+    bookId: number,
+    controlKind: "input" | "top" | "up" | "down",
+  ) {
+    if (typeof document === "undefined") return;
+    const selector =
+      controlKind === "up"
+        ? `[data-shortlist-move-up="${bookId}"]`
+        : controlKind === "down"
+          ? `[data-shortlist-move-down="${bookId}"]`
+          : `[data-shortlist-position-input="${bookId}"]`;
+    const preferred = document.querySelector<HTMLElement>(selector);
+    if (
+      preferred &&
+      !(preferred instanceof HTMLButtonElement && preferred.disabled)
+    ) {
+      preferred.focus();
+      return;
+    }
+    const fallback = document.querySelector<HTMLInputElement>(
+      `[data-shortlist-position-input="${bookId}"]`,
+    );
+    fallback?.focus();
+  }
+
+  async function updateShortlistPosition(
+    book: PageBook,
+    targetPosition: number,
+    controlKind: "input" | "top" | "up" | "down",
+  ) {
+    if (pendingShortlistPosition) return;
+    const totalCount = allShortlistCustomOrder.length;
+    if (totalCount === 0) return;
+    const clampedTarget = Math.max(1, Math.min(Math.trunc(targetPosition), totalCount));
+    const currentGlobalPos = globalShortlistPositionById.get(book.id) ?? 1;
+    const hasExplicitRank = normalizeShortlistPosition(book.shortlist_position) !== null;
+    clearShortlistPositionDraft(book.id);
+    clearShortlistPositionError(book.id);
+    if (clampedTarget === currentGlobalPos && hasExplicitRank) {
+      return;
+    }
+    const capturedEpoch = shortlistPositionEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== shortlistPositionEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    pendingShortlistPosition = true;
+    try {
+      const response = await fetch(
+        `/api/recommendations/${book.id}/shortlist-position`,
+        {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify({ shortlist_position: clampedTarget }),
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        shortlist_position?: number | null;
+        positions?: Array<{ id: number; shortlist_position: number | null }>;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Shortlist position could not be saved."),
+        );
+      }
+      const nextOverrides: Record<number, number | null> = {
+        ...bookShortlistPositionOverrides,
+      };
+      if (Array.isArray(payload.positions) && payload.positions.length > 0) {
+        for (const entry of payload.positions) {
+          if (typeof entry.id === "number" && Number.isInteger(entry.id)) {
+            nextOverrides[entry.id] = normalizeShortlistPosition(
+              entry.shortlist_position,
+            );
+          }
+        }
+      } else {
+        nextOverrides[book.id] =
+          normalizeShortlistPosition(payload.shortlist_position) ?? clampedTarget;
+      }
+      bookShortlistPositionOverrides = nextOverrides;
+      const persistedPos =
+        normalizeShortlistPosition(payload.shortlist_position) ?? clampedTarget;
+      shortlistPositionAnnouncement = `Moved ${book.title} to position #${persistedPos} of ${totalCount}.`;
+      shortlistPositionAnnouncementSeq += 1;
+      pendingShortlistPosition = false;
+      await tick();
+      if (!isStale()) {
+        focusShortlistReorderControl(book.id, controlKind);
+      }
+    } catch (error) {
+      if (isStale()) return;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Shortlist position could not be saved.",
+      );
+      shortlistPositionErrors = {
+        ...shortlistPositionErrors,
+        [book.id]: errorMessage,
+      };
+      announceActionError(errorMessage);
+    } finally {
+      if (!isStale()) {
+        pendingShortlistPosition = false;
+      }
+    }
+  }
+
+  function commitShortlistPositionDraft(book: PageBook) {
+    if (!(book.id in shortlistPositionDrafts)) return;
+    const raw = shortlistPositionDrafts[book.id] ?? "";
+    const cleaned = raw.trim().replace(/^#/, "").trim();
+    clearShortlistPositionDraft(book.id);
+    if (!/^\d+$/.test(cleaned)) return;
+    const parsed = Number.parseInt(cleaned, 10);
+    if (!Number.isInteger(parsed) || parsed < 1) return;
+    void updateShortlistPosition(book, parsed, "input");
+  }
   const spotlightBook = $derived(
     spotlightBookId === null
       ? null
@@ -10368,6 +10543,7 @@
                   bind:value={() => shortlistSort, (next) => setShortlistSort(next)}
                 >
                   <option value="score">Best match</option>
+                  <option value="custom">Custom order</option>
                   <option value="oldest_saved">Longest waiting</option>
                   <option value="newest_saved">Recently saved</option>
                   <option value="published_newest">Newest published</option>
@@ -10820,6 +10996,91 @@
                   />{/if}
               </BookCoverTrigger>
               <div class="z-10 flex min-w-0 flex-col gap-2 p-3 sm:z-auto sm:gap-2.5 sm:p-4">
+              {#if view === "saved" && shortlistSort === "custom"}
+                {@const globalShortlistPos = globalShortlistPositionById.get(book.id) ?? index + 1}
+                {@const totalShortlistPositions = allShortlistCustomOrder.length}
+                {@const positionInputValue = book.id in shortlistPositionDrafts ? shortlistPositionDrafts[book.id] : `#${globalShortlistPos}`}
+                <div
+                  data-shortlist-reorder-bar={book.id}
+                  class="flex flex-wrap items-center justify-between gap-2 border-b border-surface-300-700/60 pb-2.5"
+                >
+                  <div class="flex items-center gap-1.5">
+                    <input
+                      data-shortlist-position-input={book.id}
+                      type="text"
+                      inputmode="numeric"
+                      aria-label={`Priority position for ${book.title}`}
+                      class="input min-h-9 w-14 rounded-lg px-1.5 py-1 text-center text-sm font-semibold tabular-nums preset-tonal-surface focus-ring"
+                      value={positionInputValue}
+                      disabled={pendingShortlistPosition}
+                      onfocus={(event) => {
+                        shortlistPositionDrafts = {
+                          ...shortlistPositionDrafts,
+                          [book.id]: `#${globalShortlistPos}`,
+                        };
+                        const inputEl = event.currentTarget;
+                        requestAnimationFrame(() => inputEl.select());
+                      }}
+                      oninput={(event) => {
+                        shortlistPositionDrafts = {
+                          ...shortlistPositionDrafts,
+                          [book.id]: event.currentTarget.value,
+                        };
+                      }}
+                      onkeydown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          commitShortlistPositionDraft(book);
+                        } else if (event.key === "Escape") {
+                          event.preventDefault();
+                          clearShortlistPositionDraft(book.id);
+                          event.currentTarget.blur();
+                        }
+                      }}
+                      onblur={() => commitShortlistPositionDraft(book)}
+                    />
+                    <button
+                      type="button"
+                      data-shortlist-move-top={book.id}
+                      class="btn btn-icon min-h-9 min-w-9 rounded-lg preset-tonal-surface focus-ring"
+                      aria-label={`Move ${book.title} to top`}
+                      title="Move to top"
+                      disabled={pendingShortlistPosition || globalShortlistPos <= 1}
+                      onclick={() => updateShortlistPosition(book, 1, "top")}
+                    >
+                      <ArrowUpToLine size={16} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      data-shortlist-move-up={book.id}
+                      class="btn btn-icon min-h-9 min-w-9 rounded-lg preset-tonal-surface focus-ring"
+                      aria-label={`Move ${book.title} up`}
+                      title={shortlistFiltersHideItems ? "Clear filters to move up or down" : "Move up"}
+                      disabled={pendingShortlistPosition || shortlistFiltersHideItems || globalShortlistPos <= 1}
+                      onclick={() => updateShortlistPosition(book, globalShortlistPos - 1, "up")}
+                    >
+                      <ChevronUp size={16} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      data-shortlist-move-down={book.id}
+                      class="btn btn-icon min-h-9 min-w-9 rounded-lg preset-tonal-surface focus-ring"
+                      aria-label={`Move ${book.title} down`}
+                      title={shortlistFiltersHideItems ? "Clear filters to move up or down" : "Move down"}
+                      disabled={pendingShortlistPosition || shortlistFiltersHideItems || globalShortlistPos >= totalShortlistPositions}
+                      onclick={() => updateShortlistPosition(book, globalShortlistPos + 1, "down")}
+                    >
+                      <ChevronDown size={16} aria-hidden="true" />
+                    </button>
+                  </div>
+                  {#if savedWaitLabel}
+                    <span data-saved-age class="shrink-0 text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>
+                  {/if}
+                </div>
+                {#if shortlistPositionErrors[book.id]}
+                  <p class="text-xs text-error-700-300" role="alert">{shortlistPositionErrors[book.id]}</p>
+                {/if}
+              {/if}
               <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-surface-600-400 sm:text-sm">
                   {#if view === "discover" && digestVisible && book.status === "recommended"}
                     <label class="grid size-8 shrink-0 cursor-pointer place-items-center preset-filled-surface-50-950 opacity-90 shadow-lg sm:absolute sm:left-3 sm:top-3 sm:z-30" title={`Select ${book.title}`}>
@@ -10854,7 +11115,7 @@
                       data-known-author-badge
                     ><UserCheck size={13} aria-hidden="true" class="shrink-0" /><span>Read author</span></span>{/if}
                   {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => setGenreForView(view, next ? canonicalGenreForView(view, genre) : "")} />{/each}
-                  {#if savedWaitLabel}<span data-saved-age class="text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
+                  {#if savedWaitLabel && !(view === "saved" && shortlistSort === "custom")}<span data-saved-age class="text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
                   {#if view === "discover" && !digestVisible && book.source_id != null && book.source_name && discoverSources.some((source) => source.id === book.source_id)}
                     {@const sourcePressed = effectiveDiscoverSourceId === book.source_id}
@@ -11750,6 +12011,13 @@
         message={spotlightPickAnnouncement}
         immediate={true}
         contextKey={`shortlist-pick-${spotlightPickAnnouncementSeq}`}
+        announceOnMount={true}
+        paused={activeView !== "saved"}
+      />
+      <StatusRegion
+        message={shortlistPositionAnnouncement}
+        immediate={true}
+        contextKey={`shortlist-position-${shortlistPositionAnnouncementSeq}`}
         announceOnMount={true}
         paused={activeView !== "saved"}
       />

@@ -150,6 +150,7 @@ PAGE_COUNT_MIGRATION_VERSION = 51
 READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION = 52
 PERSONAL_TAGS_MIGRATION_VERSION = 53
 READ_COMPLETIONS_MIGRATION_VERSION = 54
+SHORTLIST_POSITION_MIGRATION_VERSION = 55
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2468,6 +2469,15 @@ MIGRATIONS = [
         WHERE NOT EXISTS (
             SELECT 1 FROM read_completions rc WHERE rc.read_id = r.id
         );
+        """,
+    ),
+    (
+        SHORTLIST_POSITION_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidates ADD COLUMN shortlist_position INTEGER;
+        CREATE INDEX IF NOT EXISTS idx_candidates_shortlist_position
+            ON candidates(shortlist_position)
+            WHERE status IN ('saved', 'imported');
         """,
     ),
 ]

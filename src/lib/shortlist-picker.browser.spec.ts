@@ -378,4 +378,194 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
     expect(result.pickDisabledWhenEmpty).toBe(true);
     expect(result.statusAnnouncements.some((msg) => msg.startsWith("Picked "))).toBe(true);
   });
+
+  it("reorders shortlisted books in Custom order via Move down, Move to top, and direct position input with focus and announcements", async () => {
+    const result = await session.evaluate<{
+      initialTitles: string[];
+      initialInputValues: string[];
+      topDisabledOnFirst: boolean;
+      upDisabledOnFirst: boolean;
+      downDisabledOnLast: boolean;
+      afterMoveDownTitles: string[];
+      afterMoveTopTitles: string[];
+      afterDirectInputTitles: string[];
+      filteredGlobalValues: string[];
+      filteredUpDisabled: boolean;
+      filteredDownDisabled: boolean;
+      filteredTopEnabled: boolean;
+      announcementAfterInput: string;
+      focusedAttrAfterTop: string | null;
+    }>(`
+      (async () => {
+        const selects = Array.from(document.querySelectorAll('main select'));
+        const labelTextFor = (select) =>
+          document.querySelector('label[for="' + select.id + '"]')?.textContent?.trim() ?? '';
+        const genreSelect = selects.find((select) => labelTextFor(select).startsWith('Genre'));
+        const sortSelect = selects.find((select) => labelTextFor(select).startsWith('Sort by'));
+        const searchInput = document.querySelector('input[aria-label="Search shortlist"]');
+
+        // Clear filters from previous test
+        if (searchInput) {
+          searchInput.value = '';
+          searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        genreSelect.value = '';
+        genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        sortSelect.value = 'custom';
+        sortSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        window.__flush();
+
+        // In-memory stub for PUT /api/recommendations/:id/shortlist-position
+        let order = Array.from(document.querySelectorAll('article[data-book-card]')).map((el) =>
+          Number(el.getAttribute('data-book-card')),
+        );
+        const origFetch = window.fetch;
+        window.fetch = async (input, init) => {
+          const url = typeof input === 'string' ? input : input.url;
+          const match = /\\/api\\/recommendations\\/(\\d+)\\/shortlist-position/.exec(url);
+          if (match && init?.method === 'PUT') {
+            const id = Number(match[1]);
+            const body = JSON.parse(String(init.body || '{}'));
+            const target = Math.max(1, Math.min(Number(body.shortlist_position), order.length));
+            order = order.filter((item) => item !== id);
+            order.splice(target - 1, 0, id);
+            return new Response(
+              JSON.stringify({
+                id,
+                shortlist_position: target,
+                status: 'saved',
+                positions: order.map((itemId, idx) => ({ id: itemId, shortlist_position: idx + 1 })),
+                job_id: null,
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return origFetch(input, init);
+        };
+
+        try {
+          const readTitles = () =>
+            Array.from(document.querySelectorAll('article[data-book-card] h2')).map((el) =>
+              el.textContent?.trim() ?? '',
+            );
+          const readInputs = () =>
+            Array.from(document.querySelectorAll('[data-shortlist-position-input]')).map((el) =>
+              el.value,
+            );
+
+          const initialTitles = readTitles();
+          const initialInputValues = readInputs();
+          const firstId = order[0];
+          const lastId = order[order.length - 1];
+          const topDisabledOnFirst = Boolean(document.querySelector('[data-shortlist-move-top="' + firstId + '"]')?.disabled);
+          const upDisabledOnFirst = Boolean(document.querySelector('[data-shortlist-move-up="' + firstId + '"]')?.disabled);
+          const downDisabledOnLast = Boolean(document.querySelector('[data-shortlist-move-down="' + lastId + '"]')?.disabled);
+
+          // 1. Move first card down to #2
+          document.querySelector('[data-shortlist-move-down="' + firstId + '"]').click();
+          await new Promise((r) => setTimeout(r, 40));
+          window.__flush();
+          const afterMoveDownTitles = readTitles();
+
+          // 2. Move last card to top (#1) and verify focus moves to its position input
+          document.querySelector('[data-shortlist-move-top="' + lastId + '"]').click();
+          await new Promise((r) => setTimeout(r, 40));
+          window.__flush();
+          const afterMoveTopTitles = readTitles();
+          const focusedAttrAfterTop = document.activeElement?.getAttribute('data-shortlist-position-input') ?? null;
+
+          // 3. Type position 2 in the 4th card's input and press Enter
+          const fourthId = order[3];
+          const fourthInput = document.querySelector('[data-shortlist-position-input="' + fourthId + '"]');
+          fourthInput.focus();
+          fourthInput.value = '2';
+          fourthInput.dispatchEvent(new Event('input', { bubbles: true }));
+          fourthInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          await new Promise((r) => setTimeout(r, 40));
+          window.__flush();
+          const afterDirectInputTitles = readTitles();
+
+          const statusTexts = Array.from(document.querySelectorAll('[role="status"]'))
+            .map((n) => n.textContent?.trim() ?? '')
+            .filter(Boolean);
+          const announcementAfterInput = statusTexts.find((msg) => msg.includes('position #2 of 4')) ?? '';
+
+          // 4. Apply genre filter hiding part of the shortlist:
+          // global #N stays visible, Move up/down disabled, Move to top still enabled on non-#1
+          genreSelect.value = 'Sci-Fi';
+          genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
+          window.__flush();
+          const filteredGlobalValues = readInputs();
+          const nonFirstVisibleCard = Array.from(document.querySelectorAll('article[data-book-card]'))
+            .map((el) => Number(el.getAttribute('data-book-card')))
+            .find((id) => order.indexOf(id) > 0);
+          const filteredUpDisabled = Boolean(document.querySelector('[data-shortlist-move-up="' + nonFirstVisibleCard + '"]')?.disabled);
+          const filteredDownDisabled = Boolean(document.querySelector('[data-shortlist-move-down="' + nonFirstVisibleCard + '"]')?.disabled);
+          const filteredTopEnabled = !Boolean(document.querySelector('[data-shortlist-move-top="' + nonFirstVisibleCard + '"]')?.disabled);
+
+          return {
+            initialTitles,
+            initialInputValues,
+            topDisabledOnFirst,
+            upDisabledOnFirst,
+            downDisabledOnLast,
+            afterMoveDownTitles,
+            afterMoveTopTitles,
+            afterDirectInputTitles,
+            filteredGlobalValues,
+            filteredUpDisabled,
+            filteredDownDisabled,
+            filteredTopEnabled,
+            announcementAfterInput,
+            focusedAttrAfterTop,
+          };
+        } finally {
+          window.fetch = origFetch;
+        }
+      })()
+    `);
+
+    // Initial custom order falls back to score desc from the test fixture
+    expect(result.initialTitles).toEqual([
+      "Station Eleven",
+      "The Left Hand of Darkness",
+      "A Memory Called Empire",
+      "Piranesi",
+    ]);
+    expect(result.initialInputValues).toEqual(["#1", "#2", "#3", "#4"]);
+    expect(result.topDisabledOnFirst).toBe(true);
+    expect(result.upDisabledOnFirst).toBe(true);
+    expect(result.downDisabledOnLast).toBe(true);
+
+    // After Move down on Station Eleven (#1 -> #2)
+    expect(result.afterMoveDownTitles).toEqual([
+      "The Left Hand of Darkness",
+      "Station Eleven",
+      "A Memory Called Empire",
+      "Piranesi",
+    ]);
+    // After Move to top on Piranesi (#4 -> #1)
+    expect(result.afterMoveTopTitles).toEqual([
+      "Piranesi",
+      "The Left Hand of Darkness",
+      "Station Eleven",
+      "A Memory Called Empire",
+    ]);
+    expect(result.focusedAttrAfterTop).not.toBeNull();
+    // After typing 2 + Enter on A Memory Called Empire (#4 -> #2)
+    expect(result.afterDirectInputTitles).toEqual([
+      "Piranesi",
+      "A Memory Called Empire",
+      "The Left Hand of Darkness",
+      "Station Eleven",
+    ]);
+    expect(result.announcementAfterInput).toContain(
+      "Moved A Memory Called Empire to position #2 of 4.",
+    );
+    // Sci-Fi books are A Memory Called Empire (#2), The Left Hand of Darkness (#3), Station Eleven (#4)
+    expect(result.filteredGlobalValues).toEqual(["#2", "#3", "#4"]);
+    expect(result.filteredUpDisabled).toBe(true);
+    expect(result.filteredDownDisabled).toBe(true);
+    expect(result.filteredTopEnabled).toBe(true);
+  });
 });
