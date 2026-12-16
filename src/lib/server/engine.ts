@@ -223,6 +223,55 @@ const SAFE_EXACT_5XX_MESSAGES = new Set([
 const SAFE_INTEGRATION_502_PREFIX =
   /^(?:Librarr (?:request|search|download|connection test) failed:|Unable to fetch models\.dev catalog:|Unable to fetch models from (?:ollama|openai-compatible) endpoint:|The SSO provider\b|Google Books preview failed:|LLM connection (?:check|test|verification) failed:|Embedding (?:provider check|connection (?:check|test|verification)) failed:)/;
 
+const SAFE_NETWORK_ERRNO_GROUPS: ReadonlyArray<readonly [readonly number[], RegExp]> = [
+  // DNS lookup failures (Linux EAI_NONAME=-2, macOS EAI_NONAME=8)
+  [
+    [-2, 8],
+    /^(?:Name or service not known|Name does not resolve|nodename nor servname provided, or not known)\b/i
+  ],
+  // Temporary DNS failures (Linux EAI_AGAIN=-3, macOS EAI_AGAIN=2)
+  [[-3, 2], /^Temporary failure in name resolution\b/i],
+  // Non-recoverable DNS failures (Linux EAI_FAIL=-4, macOS EAI_FAIL=4)
+  [[-4, 4], /^Non-recoverable failure in name resolution\b/i],
+  // No DNS address record (Linux EAI_NODATA=-5, macOS EAI_NODATA=7)
+  [[-5, 7], /^No address associated with (?:hostname|nodename)\b/i],
+  // Connection refused (Linux ECONNREFUSED=111, macOS=61)
+  [[111, 61], /^Connection refused\b/i],
+  // Connection timed out (Linux ETIMEDOUT=110, macOS=60)
+  [[110, 60], /^(?:Connection|Operation) timed out\b/i],
+  // Connection reset by peer (Linux ECONNRESET=104, macOS=54)
+  [[104, 54], /^Connection reset by peer\b/i],
+  // Software caused connection abort (Linux ECONNABORTED=103, macOS=53)
+  [[103, 53], /^Software caused connection abort\b/i],
+  // Network is unreachable (Linux ENETUNREACH=101, macOS=51)
+  [[101, 51], /^Network is unreachable\b/i],
+  // Network is down (Linux ENETDOWN=100, macOS=50)
+  [[100, 50], /^Network is down\b/i],
+  // Network dropped connection on reset (Linux ENETRESET=102, macOS=52)
+  [[102, 52], /^Network dropped connection on reset\b/i],
+  // No route to host (Linux EHOSTUNREACH=113, macOS=65)
+  [[113, 65], /^No route to host\b/i],
+  // Host is down (Linux EHOSTDOWN=112, macOS=64)
+  [[112, 64], /^Host is down\b/i]
+];
+
+const SAFE_NETWORK_ERRNO_REASONS: ReadonlyMap<number, RegExp> = new Map(
+  SAFE_NETWORK_ERRNO_GROUPS.flatMap(([codes, reason]) => codes.map((code) => [code, reason] as const))
+);
+
+function stripSafeNetworkErrnoPrefixes(message: string): string {
+  return message.replace(
+    /\[Errno\s+(-?\d+)\]\s+/gi,
+    (match, rawCode: string, offset: number, full: string) => {
+      const code = Number.parseInt(rawCode, 10);
+      const reasonPattern = SAFE_NETWORK_ERRNO_REASONS.get(code);
+      if (!reasonPattern) return match;
+      const trailing = full.slice(offset + match.length);
+      return reasonPattern.test(trailing) ? '' : match;
+    }
+  );
+}
+
 /**
  * Scrubs upstream error payloads before returning them to browsers or `/api/v1`
  * callers.
@@ -261,6 +310,8 @@ export function sanitizeEngineMessage(detail: unknown, status: number): string {
     .replace(/\bbkw_[A-Za-z0-9_-]+/g, '[redacted]')
     .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
     .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1[redacted]@');
+
+  cleaned = stripSafeNetworkErrnoPrefixes(cleaned);
 
   const hasStackTrace =
     cleaned.includes('Traceback (most recent call last)') ||
