@@ -4247,3 +4247,76 @@ def test_derive_series_metadata_from_label_roundtrips_all_formats():
     assert standalone.is_standalone is True
 
 
+def test_started_series_index_filters_excluded_reads_by_default():
+    from afterword_engine.identity import StartedSeriesIndex
+
+    reads = [
+        {
+            "title": "All Systems Red (The Murderbot Diaries, #1)",
+            "author": "Martha Wells",
+            "exclude_from_recommendations": 0,
+        },
+        {
+            "title": "Artificial Condition (The Murderbot Diaries, #2)",
+            "author": "Martha Wells",
+            "exclude_from_recommendations": 1,
+        },
+        {
+            "title": "Gideon the Ninth (The Locked Tomb, #1)",
+            "author": "Tamsyn Muir",
+            "exclude_from_recommendations": True,
+        },
+        {
+            "title": "Dune",
+            "author": "Frank Herbert",
+            "exclude_from_recommendations": 1,
+        },
+    ]
+
+    default_index = StartedSeriesIndex.from_reads(reads)
+    assert set(default_index.entries.keys()) == {"the murderbot diaries"}
+    murderbot = default_index.entries["the murderbot diaries"]
+    assert murderbot.volumes == ("1",)
+    assert murderbot.latest_volume == "1"
+    assert "dune" not in default_index.eponymous_titles
+
+    # Excluded-only explicit series does not match sequels by default.
+    assert default_index.match_candidate(
+        {"title": "Harrow the Ninth (The Locked Tomb, #2)", "author": "Tamsyn Muir"},
+        series_name="The Locked Tomb",
+        series_label="The Locked Tomb #2",
+    ) == (False, None)
+
+    # Excluded eponymous Book 1 read does not match sequels by default.
+    assert default_index.match_candidate(
+        {"title": "Dune Messiah (Dune, #2)", "author": "Frank Herbert"},
+        series_name="Dune",
+        series_label="Dune #2",
+    ) == (False, None)
+
+    # Mixed series uses only the included volume (#1), not the excluded volume (#2).
+    assert default_index.match_candidate(
+        {"title": "Rogue Protocol (The Murderbot Diaries, #3)", "author": "Martha Wells"},
+        series_name="The Murderbot Diaries",
+        series_label="The Murderbot Diaries #3",
+    ) == (True, "Continues The Murderbot Diaries (read #1)")
+
+    # Explicit opt-in indexes all excluded reads as well.
+    included_index = StartedSeriesIndex.from_reads(reads, include_excluded=True)
+    assert set(included_index.entries.keys()) == {"the murderbot diaries", "the locked tomb"}
+    assert included_index.entries["the murderbot diaries"].volumes == ("1", "2")
+    assert included_index.entries["the murderbot diaries"].latest_volume == "2"
+    assert "dune" in included_index.eponymous_titles
+    assert included_index.match_candidate(
+        {"title": "Harrow the Ninth (The Locked Tomb, #2)", "author": "Tamsyn Muir"},
+        series_name="The Locked Tomb",
+        series_label="The Locked Tomb #2",
+    ) == (True, "Continues The Locked Tomb (read #1)")
+    assert included_index.match_candidate(
+        {"title": "Dune Messiah (Dune, #2)", "author": "Frank Herbert"},
+        series_name="Dune",
+        series_label="Dune #2",
+    ) == (True, "Continues Dune")
+
+
+
