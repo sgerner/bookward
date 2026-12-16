@@ -283,3 +283,180 @@ def test_saved_filter_preset_accepts_series_starter():
     assert affected is not None
     assert affected["filters"]["series_mode"] == "series_starter"
     assert any(p["filters"]["series_mode"] == "series_starter" for p in updated)
+
+
+def test_excluded_reads_omitted_from_discover_digests_and_started_series_and_imported_sequels_included():
+    from afterword_engine.digest import _candidate_rows as digest_candidate_rows
+
+    initialize(seed_demo=False)
+    future_date = (date.today() + timedelta(days=90)).isoformat()
+
+    with connect() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        source_id = _insert_source(con, "Exclusion Series Feed")
+
+        # Excluded-only series: The Locked Tomb #1 (marked exclude_from_recommendations=1)
+        cur_excluded = con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source, exclude_from_recommendations) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("Gideon the Ninth (The Locked Tomb, #1)", "Tamsyn Muir", 2.0, "2025-01-10", "manual", 1),
+        )
+        excluded_read_id = int(cur_excluded.lastrowid)
+
+        # Mixed-exclusion series: Murderbot #1 included, #2 excluded (with a different author spelling)
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source, exclude_from_recommendations) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("All Systems Red (The Murderbot Diaries, #1)", "Martha Wells", 5.0, "2025-02-01", "manual", 0),
+        )
+        con.execute(
+            "INSERT INTO reads(title, author, rating, read_at, source, exclude_from_recommendations) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("Artificial Condition (The Murderbot Diaries, #2)", "Martha Wells (Excluded)", 2.0, "2025-03-01", "manual", 1),
+        )
+
+        # Candidate matching the excluded read itself: must still be suppressed as already read
+        _insert_candidate(
+            con,
+            source_id=source_id,
+            title="Gideon the Ninth (The Locked Tomb, #1)",
+            author="Tamsyn Muir",
+            status="recommended",
+            release_date="2019-09-10",
+        )
+        # Sequel to the excluded-only series: should NOT be surfaced under started_series or labeled Continues
+        _insert_candidate(
+            con,
+            source_id=source_id,
+            title="Harrow the Ninth (The Locked Tomb, #2)",
+            author="Tamsyn Muir",
+            status="recommended",
+            release_date="2020-08-04",
+        )
+        # Sequels to the mixed series:
+        # - #3 imported shortlist (upcoming)
+        # - #4 saved shortlist
+        # - #5 recommended in Discover
+        _insert_candidate(
+            con,
+            source_id=source_id,
+            title="Rogue Protocol (The Murderbot Diaries, #3)",
+            author="Martha Wells",
+            status="imported",
+            release_date=future_date,
+        )
+        _insert_candidate(
+            con,
+            source_id=source_id,
+            title="Exit Strategy (The Murderbot Diaries, #4)",
+            author="Martha Wells",
+            status="saved",
+            release_date="2018-10-02",
+        )
+        _insert_candidate(
+            con,
+            source_id=source_id,
+            title="Network Effect (The Murderbot Diaries, #5)",
+            author="Martha Wells",
+            status="recommended",
+            release_date="2020-05-05",
+        )
+        # Standalone candidate for digest standalone preset check
+        _insert_candidate(
+            con,
+            source_id=source_id,
+            title="Piranesi",
+            author="Susanna Clarke",
+            status="recommended",
+            release_date="2020-09-15",
+        )
+        con.commit()
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        # 1. Discover with series_mode=started_series omits sequels of excluded-only reads
+        started_rec_res = client.get(
+            "/api/recommendations?status=recommended&series_mode=started_series",
+            headers=headers,
+        )
+        assert started_rec_res.status_code == 200
+        started_recs = started_rec_res.json()
+        assert [item["title"] for item in started_recs] == [
+            "Network Effect (The Murderbot Diaries, #5)"
+        ]
+        assert started_recs[0]["series_continuation"] is True
+        assert started_recs[0]["series_context"] == (
+            "Continues The Murderbot Diaries (read #1)"
+        )
+
+        # 2. Discover (all recommended):
+        #    - suppresses the excluded read itself (Gideon the Ninth) as already read
+        #    - does not attach "Continues The Locked Tomb" to Harrow the Ninth
+        all_rec_res = client.get("/api/recommendations?status=recommended", headers=headers)
+        assert all_rec_res.status_code == 200
+        by_title = {item["title"]: item for item in all_rec_res.json()}
+        assert "Gideon the Ninth (The Locked Tomb, #1)" not in by_title
+        harrow = by_title["Harrow the Ninth (The Locked Tomb, #2)"]
+        assert harrow["series_continuation"] is False
+        assert harrow["series_context"] is None
+
+        # 3. Digest _candidate_rows with started_series preset omits excluded-only sequels
+        digest_cfg = {"minimum_score": 0, "maximum_books": 20, "only_new": False}
+        digest_started = digest_candidate_rows(
+            digest_cfg,
+            preset={"name": "Started", "filters": {"series_mode": "started_series"}},
+        )
+        assert [item["title"] for item in digest_started] == [
+            "Network Effect (The Murderbot Diaries, #5)"
+        ]
+
+        # Digest _candidate_rows with standalone preset keeps only standalone candidates
+        # (and never treats excluded-only reads as continuations or surfaces the excluded read)
+        digest_standalone = digest_candidate_rows(
+            digest_cfg,
+            preset={"name": "Standalone", "filters": {"series_mode": "standalone"}},
+        )
+        assert [item["title"] for item in digest_standalone] == ["Piranesi"]
+
+        # 4. GET /api/reading-history/started-series:
+        #    - omits excluded-only series (The Locked Tomb)
+        #    - counts only included reads (read_count=1, read_volumes=["1"], latest_volume="1")
+        #    - includes both imported (#3, upcoming) and saved (#4) shortlist sequels
+        overview_res = client.get("/api/reading-history/started-series", headers=headers)
+        assert overview_res.status_code == 200
+        overview = overview_res.json()
+        assert [item["series_key"] for item in overview] == ["the murderbot diaries"]
+
+        murderbot = overview[0]
+        assert murderbot["display_name"] == "The Murderbot Diaries"
+        assert murderbot["author"] == "Martha Wells"
+        assert murderbot["read_volumes"] == ["1"]
+        assert murderbot["latest_volume"] == "1"
+        assert murderbot["read_count"] == 1
+        assert murderbot["discover_count"] == 1
+        assert murderbot["shortlist_count"] == 2
+        assert murderbot["upcoming_count"] == 1
+        assert murderbot["next_candidate_title"] == "Rogue Protocol (The Murderbot Diaries, #3)"
+        assert murderbot["next_candidate_volume"] == "3"
+
+        # 5. Cache invalidation: clearing exclude_from_recommendations makes The Locked Tomb appear
+        with connect() as con:
+            con.execute(
+                "UPDATE reads SET exclude_from_recommendations = 0 WHERE id = ?",
+                (excluded_read_id,),
+            )
+            con.commit()
+
+        refreshed_res = client.get(
+            "/api/recommendations?status=recommended&series_mode=started_series",
+            headers=headers,
+        )
+        assert refreshed_res.status_code == 200
+        refreshed_titles = {item["title"] for item in refreshed_res.json()}
+        assert refreshed_titles == {
+            "Network Effect (The Murderbot Diaries, #5)",
+            "Harrow the Ninth (The Locked Tomb, #2)",
+        }
+
