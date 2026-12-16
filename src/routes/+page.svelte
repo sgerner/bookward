@@ -3143,6 +3143,7 @@
   }
 
   function commitShortlistPositionDraft(book: PageBook) {
+    if (pendingShortlistPosition) return;
     if (!(book.id in shortlistPositionDrafts)) return;
     const raw = shortlistPositionDrafts[book.id] ?? "";
     const cleaned = raw.trim().replace(/^#/, "").trim();
@@ -11012,8 +11013,11 @@
                       aria-label={`Priority position for ${book.title}`}
                       class="input min-h-9 w-14 rounded-lg px-1.5 py-1 text-center text-sm font-semibold tabular-nums preset-tonal-surface focus-ring"
                       value={positionInputValue}
-                      disabled={pendingShortlistPosition}
+                      readonly={pendingShortlistPosition}
+                      aria-disabled={pendingShortlistPosition}
+                      aria-busy={pendingShortlistPosition}
                       onfocus={(event) => {
+                        if (pendingShortlistPosition) return;
                         shortlistPositionDrafts = {
                           ...shortlistPositionDrafts,
                           [book.id]: `#${globalShortlistPos}`,
@@ -11022,12 +11026,14 @@
                         requestAnimationFrame(() => inputEl.select());
                       }}
                       oninput={(event) => {
+                        if (pendingShortlistPosition) return;
                         shortlistPositionDrafts = {
                           ...shortlistPositionDrafts,
                           [book.id]: event.currentTarget.value,
                         };
                       }}
                       onkeydown={(event) => {
+                        if (pendingShortlistPosition) return;
                         if (event.key === "Enter") {
                           event.preventDefault();
                           commitShortlistPositionDraft(book);
@@ -11045,7 +11051,9 @@
                       class="btn btn-icon min-h-9 min-w-9 rounded-lg preset-tonal-surface focus-ring"
                       aria-label={`Move ${book.title} to top`}
                       title="Move to top"
-                      disabled={pendingShortlistPosition || globalShortlistPos <= 1}
+                      disabled={globalShortlistPos <= 1}
+                      aria-disabled={pendingShortlistPosition}
+                      aria-busy={pendingShortlistPosition}
                       onclick={() => updateShortlistPosition(book, 1, "top")}
                     >
                       <ArrowUpToLine size={16} aria-hidden="true" />
@@ -11056,7 +11064,9 @@
                       class="btn btn-icon min-h-9 min-w-9 rounded-lg preset-tonal-surface focus-ring"
                       aria-label={`Move ${book.title} up`}
                       title={shortlistFiltersHideItems ? "Clear filters to move up or down" : "Move up"}
-                      disabled={pendingShortlistPosition || shortlistFiltersHideItems || globalShortlistPos <= 1}
+                      disabled={shortlistFiltersHideItems || globalShortlistPos <= 1}
+                      aria-disabled={pendingShortlistPosition}
+                      aria-busy={pendingShortlistPosition}
                       onclick={() => updateShortlistPosition(book, globalShortlistPos - 1, "up")}
                     >
                       <ChevronUp size={16} aria-hidden="true" />
@@ -11067,7 +11077,9 @@
                       class="btn btn-icon min-h-9 min-w-9 rounded-lg preset-tonal-surface focus-ring"
                       aria-label={`Move ${book.title} down`}
                       title={shortlistFiltersHideItems ? "Clear filters to move up or down" : "Move down"}
-                      disabled={pendingShortlistPosition || shortlistFiltersHideItems || globalShortlistPos >= totalShortlistPositions}
+                      disabled={shortlistFiltersHideItems || globalShortlistPos >= totalShortlistPositions}
+                      aria-disabled={pendingShortlistPosition}
+                      aria-busy={pendingShortlistPosition}
                       onclick={() => updateShortlistPosition(book, globalShortlistPos + 1, "down")}
                     >
                       <ChevronDown size={16} aria-hidden="true" />

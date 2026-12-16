@@ -505,7 +505,9 @@ export function toPageBook(book: Recommendation): PageBook {
         : {}),
     note: typeof book.note === "string" ? book.note : "",
     tags: normalizePersonalTags(book.tags),
-    shortlist_position: normalizeShortlistPosition(book.shortlist_position),
+    ...(book.shortlist_position !== undefined
+      ? { shortlist_position: normalizeShortlistPosition(book.shortlist_position) }
+      : {}),
     ...(typeof book.saved_at === "string"
       ? { saved_at: book.saved_at.trim() || null }
       : book.saved_at === null
