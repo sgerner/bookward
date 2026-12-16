@@ -8502,6 +8502,7 @@ def reading_history_started_series():
                 "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
                 "openlibrary_work_id,additional_authors,review,"
                 "exclude_from_recommendations,tags FROM reads "
+                "WHERE COALESCE(exclude_from_recommendations, 0) = 0 "
                 f"ORDER BY {READS_RECENT_ORDER_SQL}"
             ).fetchall()
         ]
@@ -8543,6 +8544,7 @@ def reading_history_started_series():
             connection,
             statuses=("saved", "imported"),
             limit=None,
+            include_imported=True,
         )
         all_candidates = [*discover_rows, *shortlist_rows]
         if all_candidates:

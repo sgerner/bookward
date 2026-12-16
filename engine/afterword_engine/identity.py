@@ -889,6 +889,7 @@ class StartedSeriesIndex:
     def from_reads(
         cls,
         reads,
+        include_excluded: bool = False,
         *,
         muted_series: Sequence[Mapping[str, Any]] | None = None,
     ) -> "StartedSeriesIndex":
@@ -901,6 +902,8 @@ class StartedSeriesIndex:
 
         for read in reads:
             if not isinstance(read, Mapping):
+                continue
+            if not include_excluded and bool(read.get("exclude_from_recommendations")):
                 continue
             title = read.get("title")
             raw_subjects = read.get("genres") or read.get("subjects")
