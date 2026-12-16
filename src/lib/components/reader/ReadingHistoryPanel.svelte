@@ -315,6 +315,10 @@
   let tasteSummaryOpen = $state(true);
   let startedSeriesOpen = $state(true);
   let startedSeries = $state<StartedSeriesSummaryItem[]>([]);
+  let startedSeriesState = $state<"idle" | "loading" | "ready" | "error">(
+    "idle",
+  );
+  let startedSeriesError = $state("");
   let startedSeriesGeneration = 0;
   let readingHistorySourceFilter = $state("all");
   let readingHistoryExclusionFilter = $state<"all" | "included" | "excluded">(
@@ -1434,6 +1438,8 @@
       } else {
         startedSeriesGeneration += 1;
         startedSeries = [];
+        startedSeriesState = "idle";
+        startedSeriesError = "";
         readingHistorySeriesFilter = null;
       }
     }
@@ -1789,22 +1795,16 @@
   async function loadStartedSeries() {
     const generation = ++startedSeriesGeneration;
     const requestCacheKey = activeCacheKey;
+    startedSeriesState = "loading";
+    startedSeriesError = "";
     try {
       const response = await fetch("/api/reading-history/started-series", {
         headers: profileHeaders,
       });
-      if (
-        generation !== startedSeriesGeneration ||
-        requestCacheKey !== activeCacheKey
-      ) {
-        return;
-      }
-      if (!response.ok) {
-        startedSeries = [];
-        return;
-      }
       const payload = (await response.json().catch(() => ({}))) as {
         items?: StartedSeriesSummaryItem[];
+        message?: string;
+        detail?: string;
       };
       if (
         generation !== startedSeriesGeneration ||
@@ -1812,7 +1812,14 @@
       ) {
         return;
       }
-      startedSeries = Array.isArray(payload.items) ? payload.items : [];
+      if (!response.ok || !Array.isArray(payload.items)) {
+        throw new Error(
+          payloadErrorMessage(payload, "Started series could not be loaded."),
+        );
+      }
+      startedSeries = payload.items;
+      startedSeriesState = "ready";
+      startedSeriesError = "";
       if (
         readingHistorySeriesFilter !== null &&
         !startedSeries.some(
@@ -1821,7 +1828,7 @@
       ) {
         readingHistorySeriesFilter = null;
       }
-    } catch {
+    } catch (error) {
       if (
         generation !== startedSeriesGeneration ||
         requestCacheKey !== activeCacheKey
@@ -1829,6 +1836,11 @@
         return;
       }
       startedSeries = [];
+      startedSeriesState = "error";
+      startedSeriesError = clientFetchErrorMessage(
+        error,
+        "Started series could not be loaded.",
+      );
     }
   }
 
@@ -1873,6 +1885,8 @@
       } else {
         startedSeriesGeneration += 1;
         startedSeries = [];
+        startedSeriesState = "idle";
+        startedSeriesError = "";
         readingHistorySeriesFilter = null;
       }
       getOrCreateReadingHistoryCacheEntry(
@@ -2218,6 +2232,8 @@
       readingHistoryGeneration += 1;
       startedSeriesGeneration += 1;
       startedSeries = [];
+      startedSeriesState = "idle";
+      startedSeriesError = "";
       const entry = getOrCreateReadingHistoryCacheEntry(nextCacheKey);
       activeScoreBundle = getOrCreateScoreBundle(entry);
       readingHistory = entry.items;
@@ -2261,7 +2277,7 @@
     if (readingHistoryState === "ready") {
       if (
         readingHistory.some((item) => Boolean(item.series_key)) &&
-        startedSeriesGeneration === 0
+        untrack(() => startedSeriesState) === "idle"
       ) {
         void loadStartedSeries();
       }
@@ -2555,7 +2571,7 @@
           </div>
         {/if}
       </section>
-      {#if startedSeries.length > 0}
+      {#if startedSeries.length > 0 || startedSeriesState === "error"}
         <section
           aria-labelledby="reading-history-started-series-heading"
           class="card mb-5 min-w-0 preset-tonal-surface p-4 sm:p-5"
@@ -2569,44 +2585,65 @@
               >
                 Started series
               </p>
-              <p
-                class="text-reflow text-xs text-surface-700-300 tabular-nums"
-                data-started-series-count
-              >
-                {startedSeries.length} series in progress
-              </p>
+              {#if startedSeries.length > 0}
+                <p
+                  class="text-reflow text-xs text-surface-700-300 tabular-nums"
+                  data-started-series-count
+                >
+                  {startedSeries.length} series in progress
+                </p>
+              {/if}
             </div>
-            <div class="flex flex-wrap items-center gap-2">
-              {#if !startedSeriesOpen && readingHistorySeriesFilter !== null}
+            {#if startedSeries.length > 0}
+              <div class="flex flex-wrap items-center gap-2">
+                {#if !startedSeriesOpen && readingHistorySeriesFilter !== null}
+                  <button
+                    type="button"
+                    data-clear-started-series-filter
+                    class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
+                    onclick={clearSeriesFilter}
+                  >
+                    Clear series filter
+                  </button>
+                {/if}
                 <button
                   type="button"
-                  data-clear-started-series-filter
-                  class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
-                  onclick={clearSeriesFilter}
+                  id="reading-history-started-series-toggle"
+                  class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                  aria-expanded={startedSeriesOpen}
+                  aria-controls="reading-history-started-series-body"
+                  onclick={() => (startedSeriesOpen = !startedSeriesOpen)}
                 >
-                  Clear series filter
+                  <span>{startedSeriesOpen ? "Hide series" : "Show series"}</span>
+                  <ChevronDown
+                    size={15}
+                    aria-hidden="true"
+                    class={startedSeriesOpen
+                      ? "rotate-180 transition-transform"
+                      : "transition-transform"}
+                  />
                 </button>
-              {/if}
-              <button
-                type="button"
-                id="reading-history-started-series-toggle"
-                class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
-                aria-expanded={startedSeriesOpen}
-                aria-controls="reading-history-started-series-body"
-                onclick={() => (startedSeriesOpen = !startedSeriesOpen)}
-              >
-                <span>{startedSeriesOpen ? "Hide series" : "Show series"}</span>
-                <ChevronDown
-                  size={15}
-                  aria-hidden="true"
-                  class={startedSeriesOpen
-                    ? "rotate-180 transition-transform"
-                    : "transition-transform"}
-                />
-              </button>
-            </div>
+              </div>
+            {/if}
           </div>
-          {#if startedSeriesOpen}
+          {#if startedSeriesState === "error"}
+            <InlineAlert tone="error" size="sm" class="mt-4">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <p class="text-reflow">
+                  {startedSeriesError || "Started series could not be loaded."}
+                </p>
+                <button
+                  type="button"
+                  data-started-series-retry
+                  class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                  onclick={() => void loadStartedSeries()}
+                >
+                  <RefreshCw size={14} aria-hidden="true" />
+                  <span>Try again</span>
+                </button>
+              </div>
+            </InlineAlert>
+          {:else if startedSeriesOpen}
             <div
               id="reading-history-started-series-body"
               class="mt-4 divide-y divide-surface-300-700/40 border-t border-surface-300-700/40"

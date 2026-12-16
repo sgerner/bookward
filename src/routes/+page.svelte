@@ -4657,6 +4657,7 @@
   ) {
     const cleaned = seriesName.trim();
     if (!cleaned) return;
+    clearFiltersForView(targetView);
     go(targetView);
     setSearchForView(targetView, cleaned);
   }

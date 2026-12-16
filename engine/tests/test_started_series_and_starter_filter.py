@@ -283,3 +283,90 @@ def test_saved_filter_preset_accepts_series_starter():
     assert affected is not None
     assert affected["filters"]["series_mode"] == "series_starter"
     assert any(p["filters"]["series_mode"] == "series_starter" for p in updated)
+
+
+def test_recommendations_search_hydrates_provenance_only_series_tags(monkeypatch):
+    import afterword_engine.main as main_module
+
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        con.execute("DELETE FROM reads")
+        con.execute("DELETE FROM candidates")
+        con.execute("DELETE FROM metadata_field_provenance")
+        source_id = _insert_source(con, "Provenance Feed")
+
+        discover_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="The Obelisk Gate",
+            author="N. K. Jemisin",
+            status="recommended",
+            genres=["Fantasy"],
+            release_date="2016-08-16",
+        )
+        shortlist_id = _insert_candidate(
+            con,
+            source_id=source_id,
+            title="The Stone Sky",
+            author="N. K. Jemisin",
+            status="saved",
+            genres=["Fantasy"],
+            release_date="2017-08-15",
+        )
+        _insert_candidate(
+            con,
+            source_id=source_id,
+            title="Piranesi",
+            author="Susanna Clarke",
+            status="recommended",
+            genres=["Fantasy"],
+            release_date="2020-09-15",
+        )
+        for cid in (discover_id, shortlist_id):
+            con.execute(
+                """INSERT INTO metadata_field_provenance(
+                    entity_type, entity_id, field, provider, source_payload
+                ) VALUES ('candidate', ?, 'genres', 'openlibrary', ?)""",
+                (
+                    cid,
+                    json.dumps({"payload": {"series_tags": ["series:The Broken Earth"]}}),
+                ),
+            )
+        con.commit()
+
+    real_load_prov = main_module._load_candidate_provenance_series_tags
+    prov_calls: list[list[int]] = []
+
+    def tracking_load_prov(candidate_ids, connection=None):
+        prov_calls.append(list(candidate_ids))
+        return real_load_prov(candidate_ids, connection=connection)
+
+    monkeypatch.setattr(
+        main_module, "_load_candidate_provenance_series_tags", tracking_load_prov
+    )
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        discover_res = client.get(
+            "/api/recommendations?status=recommended&search=The%20Broken%20Earth",
+            headers=headers,
+        )
+        assert discover_res.status_code == 200
+        discover_items = discover_res.json()
+        assert [item["title"] for item in discover_items] == ["The Obelisk Gate"]
+        assert discover_items[0]["series_name"] == "The Broken Earth"
+        # Hydrated once during filtering and not re-queried post-slice
+        assert len(prov_calls) == 1
+
+        prov_calls.clear()
+        shortlist_res = client.get(
+            "/api/recommendations?status=saved&search=The%20Broken%20Earth",
+            headers=headers,
+        )
+        assert shortlist_res.status_code == 200
+        shortlist_items = shortlist_res.json()
+        assert [item["title"] for item in shortlist_items] == ["The Stone Sky"]
+        assert shortlist_items[0]["series_name"] == "The Broken Earth"
+        assert len(prov_calls) == 1

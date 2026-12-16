@@ -15,19 +15,29 @@ describe("ReadingHistoryPanel started series section in Chromium", () => {
           <script lang="ts">
             import ReadingHistoryPanel from "./ReadingHistoryPanel.svelte";
 
-            const cacheKey = {};
-            const sessionKey = {};
+            const profiles = {
+              alpha: { cacheKey: {}, sessionKey: {}, headers: { "x-test-profile": "alpha" } },
+              beta: { cacheKey: {}, sessionKey: {}, headers: { "x-test-profile": "beta" } },
+            };
+            let activeProfile = $state<"alpha" | "beta">("alpha");
+            const current = $derived(profiles[activeProfile]);
+
+            (window as unknown as Record<string, unknown>).__switchProfile = (
+              next: "alpha" | "beta",
+            ) => {
+              activeProfile = next;
+            };
           </script>
 
           <main>
             <ReadingHistoryPanel
-              {cacheKey}
-              {sessionKey}
+              cacheKey={current.cacheKey}
+              sessionKey={current.sessionKey}
               isOpen={true}
               serverHistory={[]}
               decisionsSearch=""
               browserTimeZone="UTC"
-              profileHeaders={{}}
+              profileHeaders={current.headers}
               announceActionSuccess={() => {}}
               announceActionError={() => {}}
               onOpenSeriesInView={(view, seriesName) => {
@@ -99,6 +109,27 @@ describe("ReadingHistoryPanel started series section in Chromium", () => {
             },
           ];
 
+          const betaHistoryItems = [
+            {
+              id: 10,
+              title: "The Fifth Season (The Broken Earth, #1)",
+              author: "N. K. Jemisin",
+              additional_authors: "",
+              rating: 5,
+              read_at: "2026-01-10",
+              source: "manual",
+              created_at: "2026-01-10T12:00:00Z",
+              series_label: "The Broken Earth #1",
+              series_name: "The Broken Earth",
+              series_volume: "1",
+              series_key: "the broken earth",
+              rank_score: null,
+              algorithm_score: 96,
+              algorithm_explanation: [],
+              metadata_confidence: 1,
+            },
+          ];
+
           const startedSeriesItems = [
             {
               series_key: "the locked tomb",
@@ -128,10 +159,47 @@ describe("ReadingHistoryPanel started series section in Chromium", () => {
             },
           ];
 
-          window.fetch = async (input) => {
+          const betaStartedSeriesItems = [
+            {
+              series_key: "the broken earth",
+              display_name: "The Broken Earth",
+              author: "N. K. Jemisin",
+              read_volumes: ["1"],
+              latest_volume: "1",
+              read_count: 1,
+              discover_count: 1,
+              shortlist_count: 0,
+              upcoming_count: 0,
+              next_candidate_title: "The Obelisk Gate",
+              next_candidate_volume: "2",
+            },
+          ];
+
+          const win = window as unknown as Record<string, unknown>;
+          win.__startedSeriesMode = "ok";
+          win.__startedSeriesRequests = [] as Array<string>;
+
+          window.fetch = async (input, init) => {
             const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            const headers = new Headers(init?.headers);
+            const profile = headers.get("x-test-profile") ?? "alpha";
             if (url.includes("/api/reading-history/started-series")) {
-              return new Response(JSON.stringify({ items: startedSeriesItems }), {
+              (win.__startedSeriesRequests as Array<string>).push(profile);
+              const mode = win.__startedSeriesMode as string;
+              if (mode === "http-error") {
+                return new Response(
+                  JSON.stringify({ message: "Started series service unavailable." }),
+                  {
+                    status: 503,
+                    headers: { "content-type": "application/json" },
+                  },
+                );
+              }
+              if (mode === "network-error") {
+                throw new TypeError("Failed to fetch");
+              }
+              const items = profile === "beta" ? betaStartedSeriesItems : startedSeriesItems;
+              return new Response(JSON.stringify({ items }), {
                 status: 200,
                 headers: { "content-type": "application/json" },
               });
@@ -143,7 +211,8 @@ describe("ReadingHistoryPanel started series section in Chromium", () => {
               });
             }
             if (url.includes("/api/reading-history")) {
-              return new Response(JSON.stringify({ items: historyItems }), {
+              const items = profile === "beta" ? betaHistoryItems : historyItems;
+              return new Response(JSON.stringify({ items }), {
                 status: 200,
                 headers: { "content-type": "application/json" },
               });
@@ -232,5 +301,121 @@ describe("ReadingHistoryPanel started series section in Chromium", () => {
     ]);
     expect(afterClear.expanded).toBe("false");
     expect(afterClear.hasBody).toBe(false);
+  });
+
+  it("re-fetches and displays Started series when switching away from and back to a cached profile", async () => {
+    const result = await session.evaluate<{
+      betaRows: Array<string | null>;
+      restoredAlphaRows: Array<string | null>;
+      requestSequence: Array<string>;
+    }>(`(async () => {
+      // Re-expand started series if collapsed from previous test
+      const toggle = document.getElementById('reading-history-started-series-toggle');
+      if (toggle && toggle.getAttribute('aria-expanded') === 'false') {
+        toggle.click();
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      window.__startedSeriesMode = 'ok';
+      window.__startedSeriesRequests = [];
+      window.__switchProfile('beta');
+      for (let i = 0; i < 40 && !document.querySelector('[data-started-series-row="the broken earth"]'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const betaRows = Array.from(document.querySelectorAll('[data-started-series-row]')).map((el) =>
+        el.getAttribute('data-started-series-row'),
+      );
+
+      // Switch back to cached alpha profile (readingHistoryState is already "ready")
+      window.__switchProfile('alpha');
+      for (let i = 0; i < 40 && !document.querySelector('[data-started-series-row="the locked tomb"]'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const restoredAlphaRows = Array.from(document.querySelectorAll('[data-started-series-row]')).map((el) =>
+        el.getAttribute('data-started-series-row'),
+      );
+      return {
+        betaRows,
+        restoredAlphaRows,
+        requestSequence: [...window.__startedSeriesRequests],
+      };
+    })()`);
+
+    expect(result.betaRows).toEqual(["the broken earth"]);
+    expect(result.restoredAlphaRows).toEqual(["the locked tomb", "wayfarers"]);
+    expect(result.requestSequence).toEqual(["beta", "alpha"]);
+  });
+
+  it("shows an accessible InlineAlert with Retry on HTTP error and network failure and recovers on click", async () => {
+    const httpErrorResult = await session.evaluate<{
+      hasSection: boolean;
+      alertText: string;
+      hasRetryButton: boolean;
+      recoveredRows: Array<string | null>;
+    }>(`(async () => {
+      window.__startedSeriesMode = 'http-error';
+      window.__switchProfile('beta');
+      for (let i = 0; i < 40 && !document.querySelector('[data-started-series-section] [role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const section = document.querySelector('[data-started-series-section]');
+      const alert = section?.querySelector('[role="alert"]');
+      const retry = section?.querySelector('[data-started-series-retry]');
+      const snapshot = {
+        hasSection: Boolean(section),
+        alertText: alert?.textContent?.trim() ?? '',
+        hasRetryButton: Boolean(retry),
+      };
+
+      window.__startedSeriesMode = 'ok';
+      retry?.click();
+      for (let i = 0; i < 40 && !document.querySelector('[data-started-series-row="the broken earth"]'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const recoveredRows = Array.from(document.querySelectorAll('[data-started-series-row]')).map((el) =>
+        el.getAttribute('data-started-series-row'),
+      );
+      return { ...snapshot, recoveredRows };
+    })()`);
+
+    expect(httpErrorResult.hasSection).toBe(true);
+    expect(httpErrorResult.alertText).toContain("Started series service unavailable.");
+    expect(httpErrorResult.hasRetryButton).toBe(true);
+    expect(httpErrorResult.recoveredRows).toEqual(["the broken earth"]);
+
+    const networkErrorResult = await session.evaluate<{
+      hasSection: boolean;
+      alertText: string;
+      hasRetryButton: boolean;
+      recoveredRows: Array<string | null>;
+    }>(`(async () => {
+      window.__startedSeriesMode = 'network-error';
+      window.__switchProfile('alpha');
+      for (let i = 0; i < 40 && !document.querySelector('[data-started-series-section] [role="alert"]'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const section = document.querySelector('[data-started-series-section]');
+      const alert = section?.querySelector('[role="alert"]');
+      const retry = section?.querySelector('[data-started-series-retry]');
+      const snapshot = {
+        hasSection: Boolean(section),
+        alertText: alert?.textContent?.trim() ?? '',
+        hasRetryButton: Boolean(retry),
+      };
+
+      window.__startedSeriesMode = 'ok';
+      retry?.click();
+      for (let i = 0; i < 40 && !document.querySelector('[data-started-series-row="the locked tomb"]'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const recoveredRows = Array.from(document.querySelectorAll('[data-started-series-row]')).map((el) =>
+        el.getAttribute('data-started-series-row'),
+      );
+      return { ...snapshot, recoveredRows };
+    })()`);
+
+    expect(networkErrorResult.hasSection).toBe(true);
+    expect(networkErrorResult.alertText).toContain("Started series could not be loaded.");
+    expect(networkErrorResult.hasRetryButton).toBe(true);
+    expect(networkErrorResult.recoveredRows).toEqual(["the locked tomb", "wayfarers"]);
   });
 });

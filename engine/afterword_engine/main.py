@@ -11832,7 +11832,7 @@ def _recommendation_rows(
             with connect() as pub_con:
                 attach_publication_years(pub_con, [], visible)
     if has_filters:
-        if clean_series_mode is not None:
+        if clean_series_mode is not None or (search and search.strip()):
             _hydrate_recommendation_series_labels(
                 visible,
                 connection=connection,
