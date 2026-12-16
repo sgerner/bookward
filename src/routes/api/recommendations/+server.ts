@@ -84,7 +84,9 @@ const querySchema = z
       z.enum(["short", "medium", "long"]).optional(),
     ),
     series_mode: z.enum(["all", "standalone", "started_series", "series_starter"]).optional(),
-    author_familiarity: z.enum(["all", "read_authors", "new_authors"]).optional(),
+    author_familiarity: z
+      .enum(["all", "read_authors", "new_authors", "followed_authors"])
+      .optional(),
     similar_to_read: positiveIdSchema.optional(),
     similar_to_candidate: positiveIdSchema.optional(),
     published_after: publicationYearSchema.optional(),

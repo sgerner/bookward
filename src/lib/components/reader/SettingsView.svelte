@@ -28,6 +28,7 @@
     Trash,
     TriangleAlert,
     Upload,
+    UserCheck,
     VolumeX,
     X,
   } from "@lucide/svelte";
@@ -1896,6 +1897,7 @@
         });
   }
   const mutedAuthors = $derived(profile.muted_authors ?? []);
+  const followedAuthors = $derived(profile.followed_authors ?? []);
 </script>
 
 <section class="mb-6 min-w-0 max-w-2xl">
@@ -4692,6 +4694,68 @@
         Import a Goodreads history to start tuning your
         recommendations.
       </p>{/if}
+  </section>
+  <section
+    id="followed-authors-settings"
+    aria-labelledby="settings-followed-authors-heading"
+    tabindex="-1"
+    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+  >
+    <div class="mb-4 flex items-start gap-3">
+      <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary" aria-hidden="true">
+        <UserCheck size={19} />
+      </span>
+      <div class="min-w-0 flex-1">
+        <div class="flex flex-wrap items-center gap-3">
+          <h2 id="settings-followed-authors-heading" class="text-lg font-semibold text-surface-950-50">
+            Followed authors
+          </h2>
+          <span class={`badge ${followedAuthors.length > 0 ? "preset-tonal-primary" : "preset-tonal-surface"}`}>
+            {followedAuthors.length > 0 ? `${followedAuthors.length} followed` : "None followed"}
+          </span>
+        </div>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">
+          Filter Discover, Shortlist, saved views, and weekly digests to books by authors you follow. Following a muted author unmutes them automatically.
+        </p>
+      </div>
+    </div>
+    {#if followedAuthors.length > 0}
+      <ul class="flex flex-wrap gap-2" aria-label="Followed authors" data-followed-authors-list>
+        {#each followedAuthors as author (author.key)}
+          <li class="inline-flex max-w-full items-center gap-1 rounded-full border border-surface-300-700 preset-tonal-surface pl-3 pr-1 py-1 text-sm text-surface-950-50">
+            <span class="text-reflow">{author.name}</span>
+            <form
+              method="POST"
+              action="?/unfollowAuthor"
+              class="inline-flex"
+              use:enhance={setPending(`unfollow-author-${author.key}`)}
+            >
+              <ProfileField profileId={data.user?.profile_id} view={activeView} />
+              <input type="hidden" name="key" value={author.key} />
+              <input type="hidden" name="name" value={author.name} />
+              <button
+                type="submit"
+                data-unfollow-author={author.key}
+                class="btn-icon btn-icon-sm focus-ring min-h-8 min-w-8 rounded-full preset-tonal-surface hover:preset-tonal-error"
+                aria-label={`Unfollow ${author.name}`}
+                aria-disabled={restoreFenced || isPending(`unfollow-author-${author.key}`) || undefined}
+                aria-busy={isPending(`unfollow-author-${author.key}`)}
+              >
+                {#if isPending(`unfollow-author-${author.key}`)}
+                  <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                {:else}
+                  <X size={14} aria-hidden="true" />
+                {/if}
+              </button>
+            </form>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="text-sm text-surface-700-300" data-followed-authors-empty>
+        No authors followed yet. Open <strong>More options</strong> on any Discover book card or click <strong>Follow</strong> next to a Top author in Reading History.
+      </p>
+    {/if}
   </section>
   <section
     id="muted-authors-settings"

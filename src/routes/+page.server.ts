@@ -90,7 +90,7 @@ import {
   type ApiTokenScope,
 } from "#lib/api-tokens.js";
 import { fallbackBackupStatus, type BackupStatus } from "#lib/backup-status.js";
-import type { MutedAuthor } from "#lib/muted-authors.js";
+import type { FollowedAuthor, MutedAuthor } from "#lib/muted-authors.js";
 import {
   INVALID_LLM_RERANK_MODE_MESSAGE,
   parseLlmRerankMode,
@@ -223,6 +223,7 @@ type Overview = {
       revoked_at: string | null;
     }>;
     muted_authors?: MutedAuthor[];
+    followed_authors?: FollowedAuthor[];
     external_link_templates?: ExternalLinkTemplate[];
     saved_filter_presets?: SavedFilterPreset[];
     unreadable_secrets?: string[];
@@ -713,6 +714,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           llm_rerank: toProfileLlmRerank(undefined),
           api_tokens: [],
           muted_authors: [] as MutedAuthor[],
+          followed_authors: [] as FollowedAuthor[],
           external_link_templates: [] as ExternalLinkTemplate[],
           saved_filter_presets: [] as SavedFilterPreset[],
           unreadable_secrets: [] as string[],
@@ -1089,6 +1091,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       muted_authors: Array.isArray(overview.settings.muted_authors)
         ? overview.settings.muted_authors.filter(
             (entry): entry is MutedAuthor =>
+              Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
+          )
+        : [],
+      followed_authors: Array.isArray(overview.settings.followed_authors)
+        ? overview.settings.followed_authors.filter(
+            (entry): entry is FollowedAuthor =>
               Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
           )
         : [],
@@ -2284,6 +2292,7 @@ export const actions: Actions = {
         muted?: MutedAuthor;
         added?: boolean;
         muted_authors?: MutedAuthor[];
+        followed_authors?: FollowedAuthor[];
       }>("/api/settings/muted-authors", {
         method: "POST",
         body: JSON.stringify({ author: author.data }),
@@ -2291,6 +2300,9 @@ export const actions: Actions = {
       const mutedAuthors = Array.isArray(result?.muted_authors)
         ? result.muted_authors
         : [];
+      const followedAuthors = Array.isArray(result?.followed_authors)
+        ? result.followed_authors
+        : undefined;
       const muted = result?.muted ?? {
         key: author.data.toLowerCase(),
         name: author.data,
@@ -2302,6 +2314,9 @@ export const actions: Actions = {
         delta: {
           profile: {
             muted_authors: mutedAuthors,
+            ...(followedAuthors !== undefined
+              ? { followed_authors: followedAuthors }
+              : {}),
           },
         },
       };
@@ -2347,6 +2362,114 @@ export const actions: Actions = {
         delta: {
           profile: {
             muted_authors: mutedAuthors,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  followAuthor: async ({ request }) => {
+    const data = await request.formData();
+    const author = z
+      .string()
+      .trim()
+      .min(1, "Author name is required.")
+      .max(256, "Author name is too long.")
+      .safeParse(data.get("author"));
+    if (!author.success) {
+      return fail(400, { message: "Author name is required." });
+    }
+    try {
+      const result = await engine<{
+        followed?: FollowedAuthor;
+        added?: boolean;
+        followed_authors?: FollowedAuthor[];
+        muted_authors?: MutedAuthor[];
+      }>("/api/settings/followed-authors", {
+        method: "POST",
+        body: JSON.stringify({ author: author.data }),
+      });
+      const followedAuthors = Array.isArray(result?.followed_authors)
+        ? result.followed_authors
+        : [];
+      const mutedAuthors = Array.isArray(result?.muted_authors)
+        ? result.muted_authors
+        : undefined;
+      const followed = result?.followed ?? {
+        key: author.data.toLowerCase(),
+        name: author.data,
+      };
+      return {
+        message: `Following ${followed.name}.`,
+        undo_followed_author: {
+          ...followed,
+          action: "follow" as const,
+        },
+        undo_label: `following ${followed.name}`,
+        delta: {
+          profile: {
+            followed_authors: followedAuthors,
+            ...(mutedAuthors !== undefined
+              ? { muted_authors: mutedAuthors }
+              : {}),
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  unfollowAuthor: async ({ request }) => {
+    const data = await request.formData();
+    const key = z
+      .string()
+      .trim()
+      .min(1, "Followed author key is required.")
+      .max(256, "Followed author key is too long.")
+      .safeParse(data.get("key"));
+    const fallbackName = z
+      .string()
+      .trim()
+      .max(256)
+      .catch("")
+      .parse(data.get("name"));
+    if (!key.success) {
+      return fail(400, { message: "Followed author key is required." });
+    }
+    try {
+      const result = await engine<{
+        removed?: boolean;
+        unfollowed?: FollowedAuthor | null;
+        followed_authors?: FollowedAuthor[];
+      }>("/api/settings/followed-authors/unfollow", {
+        method: "POST",
+        body: JSON.stringify({ key: key.data }),
+      });
+      const followedAuthors = Array.isArray(result?.followed_authors)
+        ? result.followed_authors
+        : [];
+      const unfollowed = result?.unfollowed ?? (fallbackName
+        ? { key: key.data, name: fallbackName }
+        : null);
+      const unfollowedName = unfollowed?.name?.trim() || fallbackName;
+      return {
+        message: unfollowedName
+          ? `Unfollowed ${unfollowedName}.`
+          : "Author unfollowed.",
+        ...(unfollowed
+          ? {
+              undo_followed_author: {
+                key: unfollowed.key,
+                name: unfollowed.name,
+                action: "unfollow" as const,
+              },
+              undo_label: `unfollowing ${unfollowed.name}`,
+            }
+          : {}),
+        delta: {
+          profile: {
+            followed_authors: followedAuthors,
           },
         },
       };

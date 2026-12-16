@@ -158,6 +158,20 @@ describe("filter-presets helpers", () => {
     if (starterResult.ok) {
       expect(starterResult.filters.series_mode).toBe("series_starter");
     }
+
+    const followedResult = validateNewFilterPreset({
+      name: "Followed upcoming",
+      view: "discover",
+      filters: {
+        author_familiarity: "followed_authors",
+        release_status: "upcoming",
+      },
+    });
+    expect(followedResult.ok).toBe(true);
+    if (followedResult.ok) {
+      expect(followedResult.filters.author_familiarity).toBe("followed_authors");
+      expect(followedResult.filters.release_status).toBe("upcoming");
+    }
   });
 
   it("deduplicates and bounds normalized presets from untrusted payloads", () => {

@@ -36,6 +36,8 @@
     ThumbsDown,
     Upload,
     UserCheck,
+    UserMinus,
+    UserPlus,
     VolumeX,
     X,
   } from "@lucide/svelte";
@@ -55,8 +57,11 @@
   import ToggleButtonGroup from "#lib/components/ToggleButtonGroup.svelte";
   import type { ApiTokenCopyStatus } from "#lib/api-token-clipboard.js";
   import {
+    buildFollowedAuthorKeySet,
     buildMutedAuthorKeySet,
+    extractPrimaryFollowedAuthor,
     extractPrimaryMutedAuthor,
+    isAuthorFollowed,
     isAuthorMuted,
   } from "#lib/muted-authors.js";
   import { formatReadingSourceProvider } from "#lib/reading-sources.js";
@@ -501,7 +506,11 @@
   let settingsChunkLoading = $state(false);
   let settingsChunkError = $state("");
   let pendingSettingsSectionId = $state<
-    "librarr-settings" | "external-links-settings" | "csv-import-settings" | null
+    | "librarr-settings"
+    | "external-links-settings"
+    | "csv-import-settings"
+    | "followed-authors-settings"
+    | null
   >(null);
   let readingHistoryChunkLoading = $state(false);
   let readingHistoryChunkError = $state("");
@@ -705,7 +714,13 @@
   let measuredSynopses = $state(new Set<number>());
   let overflowingSynopses = $state(new Set<number>());
   let openReadMenuId = $state<number | null>(null);
-  let pendingSettingsAnchorId = $state<"librarr-settings" | "external-links-settings" | "csv-import-settings" | null>(null);
+  let pendingSettingsAnchorId = $state<
+    | "librarr-settings"
+    | "external-links-settings"
+    | "csv-import-settings"
+    | "followed-authors-settings"
+    | null
+  >(null);
   const DISCOVER_PAGE_SIZE = 8;
   const DECISION_PAGE_SIZE = 24;
   const FILTER_DEBOUNCE_MS = 180;
@@ -1823,7 +1838,9 @@
         ? book.known_author === true
         : selectedAuthorFamiliarity === "new_authors"
           ? book.known_author !== true
-          : true;
+          : selectedAuthorFamiliarity === "followed_authors"
+            ? isAuthorFollowed(book.author, followedAuthorKeys)
+            : true;
     const tags = book.tags ?? [];
     return (
       matchesSeriesMode &&
@@ -2616,6 +2633,10 @@
   }
   const mutedAuthorKeys = $derived(
     buildMutedAuthorKeySet(workspaceProfile.muted_authors),
+  );
+  const followedAuthors = $derived(workspaceProfile.followed_authors ?? []);
+  const followedAuthorKeys = $derived(
+    buildFollowedAuthorKeySet(followedAuthors),
   );
   const activeDigestReviewBooks = $derived.by(() => {
     if (Array.isArray(workspaceDigestBooks)) {
@@ -4120,7 +4141,11 @@
   function requestSettingsView(
     options: {
       clearError?: boolean;
-      focusSectionId?: "librarr-settings" | "external-links-settings" | "csv-import-settings";
+      focusSectionId?:
+        | "librarr-settings"
+        | "external-links-settings"
+        | "csv-import-settings"
+        | "followed-authors-settings";
       retryFocusContext?: RetryFocusContext | null;
     } = {},
   ) {
@@ -4729,7 +4754,11 @@
     await goto(refreshUrl, { replace: true, reset: false, refreshAll: true });
   }
   async function jumpToSettingsSection(
-    sectionId: "librarr-settings" | "external-links-settings" | "csv-import-settings",
+    sectionId:
+      | "librarr-settings"
+      | "external-links-settings"
+      | "csv-import-settings"
+      | "followed-authors-settings",
   ) {
     go("settings");
     await requestSettingsView({
@@ -4745,6 +4774,9 @@
   }
   async function goToCsvImportSettings() {
     await jumpToSettingsSection("csv-import-settings");
+  }
+  async function goToFollowedAuthorsSettings() {
+    await jumpToSettingsSection("followed-authors-settings");
   }
   function announceActionError(message: string) {
     notifications.announceError(message);
@@ -5644,6 +5676,13 @@
             reconciledMutedDiscover.filteredDiscoverOffset;
           prunedMutedDiscover = true;
         }
+      }
+      if (
+        Array.isArray(delta.profile.followed_authors) &&
+        discoverAuthorFamiliarity === "followed_authors" &&
+        filteredDiscoverLoadedKey === activeDiscoverFilterKey
+      ) {
+        filteredDiscoverLoadedKey = "";
       }
     }
     if (delta.apiTokenAdded) {
@@ -6894,21 +6933,34 @@
       const primary = extractPrimaryMutedAuthor(book.author);
       if (!primary) return undefined;
       const previous = [...(workspaceProfile.muted_authors ?? [])];
+      const previousFollowed = [...(workspaceProfile.followed_authors ?? [])];
       const wasAlreadyMuted = previous.some((entry) => entry.key === primary.key);
-      if (!wasAlreadyMuted) {
+      const nextFollowed = previousFollowed.filter(
+        (entry) => entry.key !== primary.key,
+      );
+      if (!wasAlreadyMuted || nextFollowed.length !== previousFollowed.length) {
         workspaceProfile = {
           ...workspaceProfile,
-          muted_authors: [...previous, primary],
+          ...(!wasAlreadyMuted ? { muted_authors: [...previous, primary] } : {}),
+          ...(nextFollowed.length !== previousFollowed.length
+            ? { followed_authors: nextFollowed }
+            : {}),
         };
       }
       return {
         rollback() {
-          if (wasAlreadyMuted) return;
           workspaceProfile = {
             ...workspaceProfile,
-            muted_authors: (workspaceProfile.muted_authors ?? []).filter(
-              (entry) => entry.key !== primary.key,
-            ),
+            ...(!wasAlreadyMuted
+              ? {
+                  muted_authors: (workspaceProfile.muted_authors ?? []).filter(
+                    (entry) => entry.key !== primary.key,
+                  ),
+                }
+              : {}),
+            ...(nextFollowed.length !== previousFollowed.length
+              ? { followed_authors: previousFollowed }
+              : {}),
           };
         },
       };
@@ -6933,6 +6985,86 @@
           workspaceProfile = {
             ...workspaceProfile,
             muted_authors: previous,
+          };
+        },
+      };
+    };
+  }
+
+  function optimisticFollowAuthor(
+    authorName: string,
+    closeMenu?: () => void,
+    bannerKey?: string,
+  ) {
+    return () => {
+      closeMenu?.();
+      const primary = extractPrimaryFollowedAuthor(authorName);
+      if (!primary) return undefined;
+      const previousFollowed = [...(workspaceProfile.followed_authors ?? [])];
+      const previousMuted = [...(workspaceProfile.muted_authors ?? [])];
+      const wasAlreadyFollowed = previousFollowed.some(
+        (entry) => entry.key === primary.key,
+      );
+      const nextMuted = previousMuted.filter(
+        (entry) => entry.key !== primary.key,
+      );
+      if (!wasAlreadyFollowed || nextMuted.length !== previousMuted.length) {
+        workspaceProfile = {
+          ...workspaceProfile,
+          ...(!wasAlreadyFollowed
+            ? { followed_authors: [...previousFollowed, primary] }
+            : {}),
+          ...(nextMuted.length !== previousMuted.length
+            ? { muted_authors: nextMuted }
+            : {}),
+        };
+      }
+      if (bannerKey) {
+        notifications.clearUndoKey(bannerKey);
+      }
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            ...(!wasAlreadyFollowed
+              ? {
+                  followed_authors: (
+                    workspaceProfile.followed_authors ?? []
+                  ).filter((entry) => entry.key !== primary.key),
+                }
+              : {}),
+            ...(nextMuted.length !== previousMuted.length
+              ? { muted_authors: previousMuted }
+              : {}),
+          };
+        },
+      };
+    };
+  }
+
+  function optimisticUnfollowAuthor(
+    key: string,
+    closeMenu?: () => void,
+    bannerKey?: string,
+  ) {
+    return () => {
+      closeMenu?.();
+      const previous = [...(workspaceProfile.followed_authors ?? [])];
+      const next = previous.filter((entry) => entry.key !== key);
+      if (next.length !== previous.length) {
+        workspaceProfile = {
+          ...workspaceProfile,
+          followed_authors: next,
+        };
+      }
+      if (bannerKey) {
+        notifications.clearUndoKey(bannerKey);
+      }
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            followed_authors: previous,
           };
         },
       };
@@ -9915,6 +10047,58 @@
                           Undo
                         </button>
                       </form>
+                    {:else if banner.followedAuthor}
+                      {@const followedAuthor = banner.followedAuthor}
+                      {#if followedAuthor.action === "follow"}
+                        <form
+                          method="POST"
+                          action="?/unfollowAuthor"
+                          class="mt-3"
+                          use:enhance={setPending(
+                            banner.key,
+                            optimisticUnfollowAuthor(followedAuthor.key, undefined, banner.key),
+                          )}
+                        >
+                          <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
+                          <input type="hidden" name="key" value={followedAuthor.key} />
+                          <input type="hidden" name="name" value={followedAuthor.name} />
+                          <button
+                            type="submit"
+                            class="btn btn-sm min-h-9 preset-tonal-primary"
+                            data-undo-button={banner.key}
+                            aria-disabled={isPending(banner.key) || undefined}
+                            aria-busy={isPending(banner.key)}
+                            aria-label={`Undo following ${followedAuthor.name}`}
+                          >
+                            {#if isPending(banner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
+                            Undo
+                          </button>
+                        </form>
+                      {:else}
+                        <form
+                          method="POST"
+                          action="?/followAuthor"
+                          class="mt-3"
+                          use:enhance={setPending(
+                            banner.key,
+                            optimisticFollowAuthor(followedAuthor.name, undefined, banner.key),
+                          )}
+                        >
+                          <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
+                          <input type="hidden" name="author" value={followedAuthor.name} />
+                          <button
+                            type="submit"
+                            class="btn btn-sm min-h-9 preset-tonal-primary"
+                            data-undo-button={banner.key}
+                            aria-disabled={isPending(banner.key) || undefined}
+                            aria-busy={isPending(banner.key)}
+                            aria-label={`Undo unfollowing ${followedAuthor.name}`}
+                          >
+                            {#if isPending(banner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
+                            Undo
+                          </button>
+                        </form>
+                      {/if}
                     {:else}
                       <form
                         method="POST"
@@ -10342,6 +10526,7 @@
                   bind:value={() => viewAuthorFamiliarity, (next) => setAuthorFamiliarityForView(view, next)}
                 >
                   <option value="all">All authors</option>
+                  <option value="followed_authors">Followed authors</option>
                   <option value="read_authors">Read authors</option>
                   <option value="new_authors">New authors</option>
                 </LabeledSelect>
@@ -10558,6 +10743,28 @@
               onclick={() => selectDiscoverSimilar(null)}
             >
               Clear similar filter
+            </button>
+          </div>
+        {/if}
+        {#if (view === "discover" || view === "saved") && !digestVisible && viewAuthorFamiliarity === "followed_authors"}
+          <div
+            data-followed-authors-strip
+            class="mb-6 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1 text-sm text-surface-700-300 sm:px-0"
+          >
+            <span>
+              {#if followedAuthors.length > 0}
+                Showing <strong class="font-medium text-surface-950-50">{viewVisibleBooks.length} {viewReleaseStatus === "upcoming" ? (viewVisibleBooks.length === 1 ? "upcoming release" : "upcoming releases") : (viewVisibleBooks.length === 1 ? "book" : "books")}</strong> from <strong class="font-medium text-surface-950-50">{followedAuthors.length} {followedAuthors.length === 1 ? "followed author" : "followed authors"}</strong>
+              {:else}
+                You have not followed any authors yet.
+              {/if}
+            </span>
+            <button
+              type="button"
+              data-manage-followed-authors
+              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+              onclick={goToFollowedAuthorsSettings}
+            >
+              Manage followed authors in Settings
             </button>
           </div>
         {/if}
@@ -10880,7 +11087,8 @@
                 <div class="min-w-0">
                   <h2 class="text-reflow text-2xl font-semibold tracking-tight text-surface-950-50 sm:text-3xl">{book.title}</h2>
                   {#if book.author}
-                    <p class="text-reflow mt-1 text-base text-surface-700-300">
+                    {@const bookAuthorFollowed = isAuthorFollowed(book.author, followedAuthorKeys)}
+                    <div class="mt-1 flex flex-wrap items-center gap-2 text-base text-surface-700-300">
                       <button
                         type="button"
                         data-author-search
@@ -10889,7 +11097,13 @@
                         title={`Search for ${book.author}`}
                         onclick={() => setSearchForView(view, book.author)}
                       ><span class="text-reflow">{book.author}</span><Search size={14} class="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" /></button>
-                    </p>
+                      {#if bookAuthorFollowed}
+                        <span
+                          class="badge badge-sm preset-tonal-primary inline-flex items-center gap-1"
+                          data-following-author-badge
+                        ><Check size={12} aria-hidden="true" /><span>Following</span></span>
+                      {/if}
+                    </div>
                   {/if}
                 </div>
                 {#if synopsisText}
@@ -11261,25 +11475,72 @@
                             >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<BookX size={14} aria-hidden="true" />{/if} Did not finish</button>
                           </form>
                           {#if book.author.trim()}
-                            <form
-                              method="POST"
-                              action="?/muteAuthor"
-                              class="mt-3 border-t border-surface-200-800 pt-3"
-                              use:enhance={setPending(
-                                `mute-author-${book.id}`,
-                                optimisticMuteAuthor(book, () => close(true)),
-                              )}
-                            >
-                              <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                              <input type="hidden" name="author" value={book.author} />
-                              <button
-                                type="submit"
-                                data-card-action="mute-author"
-                                class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
-                                aria-label={`Mute author ${book.author}`}
-                                aria-busy={isPending(`mute-author-${book.id}`)}
-                              >{#if isPending(`mute-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute author</button>
-                            </form>
+                            {@const primaryBookAuthor = extractPrimaryFollowedAuthor(book.author)}
+                            {@const cardAuthorFollowed = isAuthorFollowed(book.author, followedAuthorKeys)}
+                            {@const matchedCardFollowed = primaryBookAuthor ? followedAuthors.find((entry) => entry.key === primaryBookAuthor.key) : undefined}
+                            <div class="mt-3 space-y-2 border-t border-surface-200-800 pt-3">
+                              {#if cardAuthorFollowed}
+                                <form
+                                  method="POST"
+                                  action="?/unfollowAuthor"
+                                  use:enhance={setPending(
+                                    `unfollow-author-${book.id}`,
+                                    optimisticUnfollowAuthor(
+                                      matchedCardFollowed?.key ?? primaryBookAuthor?.key ?? book.author,
+                                      () => close(true),
+                                    ),
+                                  )}
+                                >
+                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                  <input type="hidden" name="key" value={matchedCardFollowed?.key ?? primaryBookAuthor?.key ?? book.author} />
+                                  <input type="hidden" name="name" value={matchedCardFollowed?.name ?? primaryBookAuthor?.name ?? book.author} />
+                                  <button
+                                    type="submit"
+                                    data-card-action="unfollow-author"
+                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-primary"
+                                    aria-label={`Unfollow author ${book.author}`}
+                                    aria-busy={isPending(`unfollow-author-${book.id}`)}
+                                  >{#if isPending(`unfollow-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<UserMinus size={14} aria-hidden="true" />{/if} Unfollow author</button>
+                                </form>
+                              {:else}
+                                <form
+                                  method="POST"
+                                  action="?/followAuthor"
+                                  use:enhance={setPending(
+                                    `follow-author-${book.id}`,
+                                    optimisticFollowAuthor(book.author, () => close(true)),
+                                  )}
+                                >
+                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                  <input type="hidden" name="author" value={book.author} />
+                                  <button
+                                    type="submit"
+                                    data-card-action="follow-author"
+                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-primary"
+                                    aria-label={`Follow author ${book.author}`}
+                                    aria-busy={isPending(`follow-author-${book.id}`)}
+                                  >{#if isPending(`follow-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<UserPlus size={14} aria-hidden="true" />{/if} Follow author</button>
+                                </form>
+                              {/if}
+                              <form
+                                method="POST"
+                                action="?/muteAuthor"
+                                use:enhance={setPending(
+                                  `mute-author-${book.id}`,
+                                  optimisticMuteAuthor(book, () => close(true)),
+                                )}
+                              >
+                                <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                <input type="hidden" name="author" value={book.author} />
+                                <button
+                                  type="submit"
+                                  data-card-action="mute-author"
+                                  class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
+                                  aria-label={`Mute author ${book.author}`}
+                                  aria-busy={isPending(`mute-author-${book.id}`)}
+                                >{#if isPending(`mute-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute author</button>
+                              </form>
+                            </div>
                           {/if}
                         </div>
                       {/snippet}
@@ -11507,8 +11768,8 @@
                   {/if}
                 </span>
                 <div>
-                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? "Similarity data is not cached yet" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? "Anchor book not found" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" && decisionFilter === "dnf" ? "No did not finish books" : view === "decisions" ? "No past decisions" : digestPeriodRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
-                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? `Bookward has not cached an embedding for ${discoverSimilarAnchor.title || "this book"} under the active embedding model yet. Run scoring or check back once scoring finishes.` : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? "That book is no longer available in your library or catalog. Clear the similar filter to return to Discover." : viewHasFilter ? (view === "discover" && hasActiveDiscoverSimilar ? "Try clearing the search, genre, source, or similar filter to see more books." : view === "discover" && activeDiscoverSource ? "Change the search, genre, or source filter to see more books." : "Change the search or genre filter to see more books.") : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" && decisionFilter === "dnf" ? "Books you mark as Did not finish—or import from a tracker's did-not-finish shelf—will appear here." : view === "decisions" ? "Books you pass on, set aside for later, or mark as Did not finish will appear here." : digestPeriodRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
+                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0 ? "No followed authors yet" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? "Similarity data is not cached yet" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? "Anchor book not found" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" && decisionFilter === "dnf" ? "No did not finish books" : view === "decisions" ? "No past decisions" : digestPeriodRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
+                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0 ? "Follow favorite authors from More options on any Discover book card, or from Top authors in Reading History, to track their releases here." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? `Bookward has not cached an embedding for ${discoverSimilarAnchor.title || "this book"} under the active embedding model yet. Run scoring or check back once scoring finishes.` : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? "That book is no longer available in your library or catalog. Clear the similar filter to return to Discover." : viewHasFilter ? (view === "discover" && hasActiveDiscoverSimilar ? "Try clearing the search, genre, source, or similar filter to see more books." : view === "discover" && activeDiscoverSource ? "Change the search, genre, or source filter to see more books." : "Change the search or genre filter to see more books.") : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" && decisionFilter === "dnf" ? "Books you mark as Did not finish—or import from a tracker's did-not-finish shelf—will appear here." : view === "decisions" ? "Books you pass on, set aside for later, or mark as Did not finish will appear here." : digestPeriodRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
                 </div>
                 {#if view === "saved" && shortlistTotalCount === 0}<button in:fly={{ y: 8, duration: motionDuration(220) }} type="button" class="btn btn-reflow preset-filled-primary-500" onclick={() => go("discover")}>Browse recommendations <ArrowRight size={16} /></button>{/if}
                 {#if viewHasFilter && !(view === "saved" && shortlistTotalCount === 0)}
@@ -11521,6 +11782,27 @@
                     >
                       Clear filters
                     </button>
+                    {#if (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0}
+                      <button
+                        type="button"
+                        data-empty-followed-history
+                        class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface"
+                        onclick={() => {
+                          decisionFilter = "read";
+                          go("decisions");
+                        }}
+                      >
+                        Browse Top authors in History
+                      </button>
+                      <button
+                        type="button"
+                        data-empty-followed-settings
+                        class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface"
+                        onclick={goToFollowedAuthorsSettings}
+                      >
+                        Manage in Settings
+                      </button>
+                    {/if}
                     {#if view === "discover" && !digestVisible && activeDiscoverSource && (Boolean(viewSearch.trim()) || Boolean(viewGenre.trim()))}
                       <button
                         type="button"
@@ -11699,6 +11981,13 @@
             onOpenSeriesInView={openStartedSeriesInView}
             {externalLinkTemplates}
             onManageExternalLinks={goToExternalLinksSettings}
+            {followedAuthors}
+            profileId={data.user?.profile_id}
+            {activeView}
+            {setPending}
+            {isPending}
+            optimisticFollowAuthor={(authorName) => optimisticFollowAuthor(authorName)}
+            optimisticUnfollowAuthor={(key) => optimisticUnfollowAuthor(key)}
             beginScoreMutation={beginReaderScoreMutation}
             onScoreJobQueued={handleReaderScoreJobQueued}
           />

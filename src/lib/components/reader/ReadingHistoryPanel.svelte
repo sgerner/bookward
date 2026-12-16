@@ -117,9 +117,11 @@
 </script>
 
 <script lang="ts">
+  import { enhance, type SubmitFunction } from "$app/forms";
   import { onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, BookOpen, ChevronDown, ChevronUp, Pencil, Plus, RefreshCw, Sparkles, Star, Tag, Trash, X } from "@lucide/svelte";
+  import { ArrowRight, BookOpen, ChevronDown, ChevronUp, Pencil, Plus, RefreshCw, Sparkles, Star, Tag, Trash, UserCheck, UserPlus, X } from "@lucide/svelte";
   import FormField from "#lib/components/FormField.svelte";
+  import ProfileField from "#lib/components/ProfileField.svelte";
   import { focusFirstInvalidControl } from "#lib/form-errors.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
@@ -196,6 +198,11 @@
   } from "#lib/reading-history-taste-summary.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
   import type { ExternalLinkTemplate } from "#lib/external-links.js";
+  import {
+    buildFollowedAuthorKeySet,
+    isAuthorFollowed,
+    type FollowedAuthor,
+  } from "#lib/muted-authors.js";
   import ExternalLookupControl from "./ExternalLookupControl.svelte";
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
@@ -241,6 +248,13 @@
     onOpenSeriesInView,
     externalLinkTemplates = [],
     onManageExternalLinks,
+    followedAuthors = [],
+    profileId = undefined,
+    activeView = "decisions",
+    setPending = undefined,
+    isPending = undefined,
+    optimisticFollowAuthor = undefined,
+    optimisticUnfollowAuthor = undefined,
     beginScoreMutation,
     onScoreJobQueued,
   }: {
@@ -271,6 +285,22 @@
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
     externalLinkTemplates?: readonly ExternalLinkTemplate[];
     onManageExternalLinks?: () => void;
+    followedAuthors?: readonly FollowedAuthor[];
+    profileId?: string | null;
+    activeView?: string;
+    setPending?: (
+      key: string,
+      optimistic?: (
+        formData: FormData,
+      ) => { rollback: () => void } | undefined | void,
+    ) => SubmitFunction;
+    isPending?: (key: string) => boolean;
+    optimisticFollowAuthor?: (
+      authorName: string,
+    ) => () => { rollback: () => void } | undefined;
+    optimisticUnfollowAuthor?: (
+      key: string,
+    ) => () => { rollback: () => void } | undefined;
     beginScoreMutation?: (actionKey: string) => {
       seq: number;
       finish: () => void;
@@ -313,6 +343,10 @@
   let readingHistoryYearFilter = $state<ReadingHistoryYearFilter>("all");
   let readingHistorySeriesFilter = $state<string | null>(null);
   let tasteSummaryOpen = $state(true);
+  const followedAuthorKeySet = $derived(
+    buildFollowedAuthorKeySet(followedAuthors),
+  );
+  const noopSubmit: SubmitFunction = () => {};
   let startedSeriesOpen = $state(true);
   let startedSeries = $state<StartedSeriesSummaryItem[]>([]);
   let startedSeriesGeneration = 0;
@@ -2468,29 +2502,74 @@
                 <div class="space-y-1">
                   {#each tasteSummary.topAuthors as author (author.key)}
                     {@const active = readingHistoryAuthorFilter === author.key}
-                    <button
-                      type="button"
-                      aria-pressed={active}
-                      data-taste-author={author.key}
-                      class={`flex min-h-10 w-full flex-col justify-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
-                      onclick={() => toggleAuthorFilter(author.key)}
-                    >
-                      <span class="flex w-full items-center justify-between gap-2 tabular-nums">
-                        <span class="min-w-0 truncate">{author.name}</span>
-                        <span class="shrink-0 text-surface-700-300">
-                          {author.meanRating !== null ? `${author.bookCount} · ${author.meanRating.toFixed(1)}★` : `${author.bookCount} · Unrated`}
-                        </span>
-                      </span>
-                      <span
-                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
-                        aria-hidden="true"
+                    {@const followed = isAuthorFollowed(author.name, followedAuthorKeySet)}
+                    {@const matchedFollowed = followedAuthors.find((entry) => entry.key === author.key) ?? followedAuthors.find((entry) => isAuthorFollowed(author.name, new Set([entry.key])))}
+                    {@const followPendingKey = `${followed ? "unfollow" : "follow"}-history-author-${author.key}`}
+                    {@const followPending = isPending?.(followPendingKey) ?? false}
+                    <div class="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        aria-pressed={active}
+                        data-taste-author={author.key}
+                        class={`flex min-h-10 min-w-0 flex-1 flex-col justify-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                        onclick={() => toggleAuthorFilter(author.key)}
                       >
+                        <span class="flex w-full items-center justify-between gap-2 tabular-nums">
+                          <span class="min-w-0 truncate">{author.name}</span>
+                          <span class="shrink-0 text-surface-700-300">
+                            {author.meanRating !== null ? `${author.bookCount} · ${author.meanRating.toFixed(1)}★` : `${author.bookCount} · Unrated`}
+                          </span>
+                        </span>
                         <span
-                          class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-primary-500/75"}`}
-                          style={`width: ${author.percentage.toFixed(1)}%`}
-                        ></span>
-                      </span>
-                    </button>
+                          class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                          aria-hidden="true"
+                        >
+                          <span
+                            class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-primary-500/75"}`}
+                            style={`width: ${author.percentage.toFixed(1)}%`}
+                          ></span>
+                        </span>
+                      </button>
+                      <form
+                        method="POST"
+                        action={followed ? "?/unfollowAuthor" : "?/followAuthor"}
+                        class="shrink-0"
+                        use:enhance={setPending
+                          ? setPending(
+                              followPendingKey,
+                              followed
+                                ? optimisticUnfollowAuthor?.(matchedFollowed?.key ?? author.key)
+                                : optimisticFollowAuthor?.(author.name),
+                            )
+                          : noopSubmit}
+                      >
+                        <ProfileField {profileId} view={activeView} />
+                        {#if followed}
+                          <input type="hidden" name="key" value={matchedFollowed?.key ?? author.key} />
+                          <input type="hidden" name="name" value={matchedFollowed?.name ?? author.name} />
+                        {:else}
+                          <input type="hidden" name="author" value={author.name} />
+                        {/if}
+                        <button
+                          type="submit"
+                          data-taste-follow-author={author.key}
+                          aria-pressed={followed}
+                          aria-label={followed ? `Unfollow ${author.name}` : `Follow ${author.name}`}
+                          aria-disabled={followPending || undefined}
+                          aria-busy={followPending}
+                          class={`btn btn-sm focus-ring min-h-10 px-2.5 text-xs ${followed ? "preset-tonal-primary" : "preset-tonal-surface"}`}
+                        >
+                          {#if followPending}
+                            <RefreshCw size={13} class="animate-spin" aria-hidden="true" />
+                          {:else if followed}
+                            <UserCheck size={13} aria-hidden="true" />
+                          {:else}
+                            <UserPlus size={13} aria-hidden="true" />
+                          {/if}
+                          <span>{followed ? "Following" : "Follow"}</span>
+                        </button>
+                      </form>
+                    </div>
                   {/each}
                 </div>
               {:else}

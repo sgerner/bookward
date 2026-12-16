@@ -15,7 +15,11 @@ import { MAX_PERSONAL_TAG_LENGTH } from "./personal-tags.js";
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "dnf" | "read";
 export type SeriesMode = "all" | "standalone" | "started_series" | "series_starter";
-export type AuthorFamiliarity = "all" | "read_authors" | "new_authors";
+export type AuthorFamiliarity =
+  | "all"
+  | "read_authors"
+  | "new_authors"
+  | "followed_authors";
 export type ReleaseStatus = "all" | "published" | "upcoming";
 export type HydratedOverviewSlices = {
   discover: boolean;
@@ -338,6 +342,7 @@ const VALID_AUTHOR_FAMILIARITIES = new Set<AuthorFamiliarity>([
   "all",
   "read_authors",
   "new_authors",
+  "followed_authors",
 ]);
 const VALID_RELEASE_STATUSES = new Set<ReleaseStatus>([
   "all",

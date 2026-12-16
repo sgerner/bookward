@@ -5800,6 +5800,7 @@ def upsert_settings(
         )
 
 MUTED_AUTHORS_SETTING_KEY = "muted_authors"
+FOLLOWED_AUTHORS_SETTING_KEY = "followed_authors"
 
 
 def normalize_muted_author_entry(
@@ -5939,6 +5940,16 @@ def mute_author(
         raise ValueError("Author name is required.")
 
     def _apply(con) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+        current_followed = followed_authors_list(connection=con)
+        remaining_followed = [
+            item for item in current_followed if item["key"] != entry["key"]
+        ]
+        if len(remaining_followed) != len(current_followed):
+            upsert_setting(
+                FOLLOWED_AUTHORS_SETTING_KEY,
+                json.dumps(remaining_followed, separators=(",", ":")),
+                connection=con,
+            )
         current = muted_authors_list(connection=con)
         for existing in current:
             if existing["key"] == entry["key"]:
@@ -5988,6 +5999,164 @@ def unmute_author(
             return None, current, False
         upsert_setting(
             MUTED_AUTHORS_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return removed_entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def normalize_followed_author_entry(
+    name: object,
+    key: object = None,
+) -> dict[str, str] | None:
+    """Normalize an author name/key into a canonical Latin-folded {key, name} entry."""
+
+    return normalize_muted_author_entry(name, key=key)
+
+
+def parse_followed_authors(raw: object) -> list[dict[str, str]]:
+    """Parse stored followed_authors JSON into a deduplicated list of {key, name} dicts."""
+
+    return parse_muted_authors(raw)
+
+
+def followed_authors_list(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> list[dict[str, str]]:
+    """Return the profile's followed authors list from the settings table."""
+
+    if private is not None:
+        raw = private.get(FOLLOWED_AUTHORS_SETTING_KEY, "")
+    else:
+        try:
+            if connection is not None:
+                found = connection.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (FOLLOWED_AUTHORS_SETTING_KEY,),
+                ).fetchone()
+                raw = (
+                    found["value"]
+                    if isinstance(found, Mapping)
+                    else (found[0] if found else "")
+                )
+            else:
+                found = row(
+                    "SELECT value FROM settings WHERE key=?",
+                    (FOLLOWED_AUTHORS_SETTING_KEY,),
+                )
+                raw = found["value"] if found else ""
+        except sqlite3.OperationalError:
+            return []
+    return parse_followed_authors(raw)
+
+
+def followed_author_keys(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> frozenset[str]:
+    """Return the set of Latin-folded followed author keys for fast read-time checks."""
+
+    return frozenset(
+        item["key"]
+        for item in followed_authors_list(connection=connection, private=private)
+    )
+
+
+def is_book_author_followed(
+    item: Mapping[str, object], followed_keys: Collection[str]
+) -> bool:
+    """Return True if any contributor on the book row matches a followed author key."""
+
+    if not followed_keys:
+        return False
+    return any(
+        (_folded_author_match_key(key) or key) in followed_keys
+        for key in book_row_author_identity_keys_readonly(item)
+    )
+
+
+def follow_author(
+    name: str,
+    *,
+    key: str | None = None,
+    connection=None,
+) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+    """Append a normalized {key, name} entry to settings.followed_authors atomically.
+
+    Also removes any matching author from settings.muted_authors to keep both lists
+    mutually exclusive.
+    """
+
+    entry = normalize_followed_author_entry(name, key=key)
+    if entry is None:
+        raise ValueError("Author name is required.")
+
+    def _apply(con) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+        current_muted = muted_authors_list(connection=con)
+        remaining_muted = [
+            item for item in current_muted if item["key"] != entry["key"]
+        ]
+        if len(remaining_muted) != len(current_muted):
+            upsert_setting(
+                MUTED_AUTHORS_SETTING_KEY,
+                json.dumps(remaining_muted, separators=(",", ":")),
+                connection=con,
+            )
+        current = followed_authors_list(connection=con)
+        for existing in current:
+            if existing["key"] == entry["key"]:
+                return existing, current, False
+        updated = [*current, entry]
+        upsert_setting(
+            FOLLOWED_AUTHORS_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def unfollow_author(
+    key: str,
+    *,
+    connection=None,
+) -> tuple[dict[str, str] | None, list[dict[str, str]], bool]:
+    """Remove a followed author entry by key (or author name) from settings.followed_authors."""
+
+    raw_key = str(key or "").strip()
+    if not raw_key:
+        raise ValueError("Followed author key is required.")
+    target_keys = {raw_key.casefold()}
+    normalized = normalize_followed_author_entry(raw_key, key=raw_key)
+    if normalized:
+        target_keys.add(normalized["key"])
+    folded = _folded_author_match_key(raw_key)
+    if folded:
+        target_keys.add(folded)
+
+    def _apply(con) -> tuple[dict[str, str] | None, list[dict[str, str]], bool]:
+        current = followed_authors_list(connection=con)
+        removed_entry: dict[str, str] | None = None
+        updated: list[dict[str, str]] = []
+        for item in current:
+            if removed_entry is None and item["key"] in target_keys:
+                removed_entry = item
+                continue
+            updated.append(item)
+        if removed_entry is None:
+            return None, current, False
+        upsert_setting(
+            FOLLOWED_AUTHORS_SETTING_KEY,
             json.dumps(updated, separators=(",", ":")),
             connection=con,
         )
@@ -6345,7 +6514,12 @@ MAX_FILTER_PRESET_PUBLICATION_YEAR = 2100
 VALID_FILTER_PRESET_VIEWS = ("discover", "saved")
 VALID_FILTER_PRESET_LENGTHS = ("", "short", "medium", "long")
 VALID_FILTER_PRESET_SERIES_MODES = ("all", "standalone", "started_series", "series_starter")
-VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = ("all", "read_authors", "new_authors")
+VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = (
+    "all",
+    "read_authors",
+    "new_authors",
+    "followed_authors",
+)
 VALID_FILTER_PRESET_RELEASE_STATUSES = ("all", "published", "upcoming")
 VALID_FILTER_PRESET_SHORTLIST_SORTS = (
     "score",
@@ -6516,7 +6690,7 @@ def validate_saved_filter_preset(
     )
     if author_familiarity not in VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES:
         raise ValueError(
-            "Author filter must be all, read_authors, or new_authors."
+            "Author filter must be all, read_authors, new_authors, or followed_authors."
         )
 
     release_status_raw = filters_map.get("release_status")

@@ -197,7 +197,7 @@ def _normalize_series_mode(series_mode: str | None) -> str | None:
 
 def _normalize_author_familiarity(author_familiarity: str | None) -> str | None:
     cleaned = str(author_familiarity or "").strip().casefold()
-    if cleaned in {"read_authors", "new_authors"}:
+    if cleaned in {"read_authors", "new_authors", "followed_authors"}:
         return cleaned
     return None
 
@@ -217,6 +217,7 @@ def _matches_recommendation_filter(
     started_series: StartedSeriesIndex | None = None,
     author_familiarity: str | None = None,
     read_author_keys: Collection[str] | None = None,
+    followed_author_keys: Collection[str] | None = None,
     today: date | None = None,
 ) -> bool:
     search_norm = (search or "").strip().casefold()
@@ -315,16 +316,26 @@ def _matches_recommendation_filter(
         ):
             return False
     if clean_author_familiarity is not None:
-        if read_author_keys is not None:
-            is_known_author = ReadIdentityIndex.matches_author_keys(
-                item, read_author_keys
-            )
+        if clean_author_familiarity == "followed_authors":
+            if followed_author_keys is not None:
+                is_followed_author = ReadIdentityIndex.matches_author_keys(
+                    item, followed_author_keys
+                )
+            else:
+                is_followed_author = bool(item.get("followed_author", False))
+            if not is_followed_author:
+                return False
         else:
-            is_known_author = bool(item.get("known_author", False))
-        if clean_author_familiarity == "read_authors" and not is_known_author:
-            return False
-        if clean_author_familiarity == "new_authors" and is_known_author:
-            return False
+            if read_author_keys is not None:
+                is_known_author = ReadIdentityIndex.matches_author_keys(
+                    item, read_author_keys
+                )
+            else:
+                is_known_author = bool(item.get("known_author", False))
+            if clean_author_familiarity == "read_authors" and not is_known_author:
+                return False
+            if clean_author_familiarity == "new_authors" and is_known_author:
+                return False
     if search_norm:
         if "series_label" in item and item["series_label"] != "":
             series_label = item["series_label"] or ""

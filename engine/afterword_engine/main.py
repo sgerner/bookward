@@ -66,9 +66,13 @@ from .database import (
     scheduler_fenced,
     transaction,
     is_book_author_muted,
+    follow_author,
+    followed_author_keys,
+    followed_authors_list,
     mute_author,
     muted_author_keys,
     muted_authors_list,
+    unfollow_author,
     external_link_templates_list,
     fetch_read_completions_map,
     mutate_external_link_templates,
@@ -6507,6 +6511,11 @@ def _complete_tracked_recommendations(
         identity_context=identity_context,
         connection=connection,
     )
+    followed_keys = (
+        followed_author_keys(connection=connection)
+        if author_familiarity == "followed_authors"
+        else None
+    )
     pool_summary = prepared["pool_summary"]
     recommended_limit = prepared["recommended_limit"]
     effective_track = bool(
@@ -6644,6 +6653,7 @@ def _complete_tracked_recommendations(
                         item,
                         author_familiarity=author_familiarity,
                         read_author_keys=read_author_keys,
+                        followed_author_keys=followed_keys,
                     )
                 ]
                 fallback_other = [
@@ -6653,6 +6663,7 @@ def _complete_tracked_recommendations(
                         item,
                         author_familiarity=author_familiarity,
                         read_author_keys=read_author_keys,
+                        followed_author_keys=followed_keys,
                     )
                 ]
             if search and search.strip():
@@ -6929,6 +6940,7 @@ def _complete_tracked_recommendations(
                             item,
                             author_familiarity=author_familiarity,
                             read_author_keys=read_author_keys,
+                            followed_author_keys=followed_keys,
                         )
                     ]
                     non_recommended = [
@@ -6938,6 +6950,7 @@ def _complete_tracked_recommendations(
                             item,
                             author_familiarity=author_familiarity,
                             read_author_keys=read_author_keys,
+                            followed_author_keys=followed_keys,
                         )
                     ]
                 if search and search.strip():
@@ -11734,6 +11747,11 @@ def _recommendation_rows(
     read_author_keys = (
         getattr(read_identity_index, "read_author_keys", None) or frozenset()
     )
+    followed_keys = (
+        followed_author_keys(connection=connection)
+        if clean_author_familiarity == "followed_authors"
+        else None
+    )
     has_filters = bool(
         (search and search.strip())
         or (genre and genre.strip())
@@ -11861,6 +11879,7 @@ def _recommendation_rows(
                 started_series=started_series,
                 author_familiarity=clean_author_familiarity,
                 read_author_keys=read_author_keys,
+                followed_author_keys=followed_keys,
             )
         ]
     if similar_to_read is not None or similar_to_candidate is not None:
@@ -12228,7 +12247,7 @@ def recommendations(
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,
     series_mode: Annotated[Literal["all", "standalone", "started_series", "series_starter"] | None, Query()] = None,
-    author_familiarity: Annotated[Literal["all", "read_authors", "new_authors"] | None, Query()] = None,
+    author_familiarity: Annotated[Literal["all", "read_authors", "new_authors", "followed_authors"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
     published_after: Annotated[str | None, Query()] = None,
@@ -17697,6 +17716,7 @@ def safe_settings(
         "associations": safe_association_settings(connection, private),
         "llm_rerank": safe_llm_rerank_settings(connection, private),
         "muted_authors": muted_authors_list(connection=connection, private=private),
+        "followed_authors": followed_authors_list(connection=connection, private=private),
         "external_link_templates": external_link_templates_list(
             connection=connection, private=private
         ),
@@ -17773,7 +17793,12 @@ def add_muted_author(payload: MutedAuthorIn):
         entry, updated, added = mute_author(payload.author)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return {"muted": entry, "added": added, "muted_authors": updated}
+    return {
+        "muted": entry,
+        "added": added,
+        "muted_authors": updated,
+        "followed_authors": followed_authors_list(),
+    }
 
 
 @app.post("/api/settings/muted-authors/unmute")
@@ -17783,6 +17808,41 @@ def remove_muted_author(payload: MutedAuthorUnmuteIn):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"removed": removed, "unmuted": removed_entry, "muted_authors": updated}
+
+
+class FollowedAuthorIn(BaseModel):
+    author: str = Field(min_length=1, max_length=256)
+
+
+class FollowedAuthorUnfollowIn(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+
+
+@app.post("/api/settings/followed-authors")
+def add_followed_author(payload: FollowedAuthorIn):
+    try:
+        entry, updated, added = follow_author(payload.author)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "followed": entry,
+        "added": added,
+        "followed_authors": updated,
+        "muted_authors": muted_authors_list(),
+    }
+
+
+@app.post("/api/settings/followed-authors/unfollow")
+def remove_followed_author(payload: FollowedAuthorUnfollowIn):
+    try:
+        removed_entry, updated, removed = unfollow_author(payload.key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "removed": removed,
+        "unfollowed": removed_entry,
+        "followed_authors": updated,
+    }
 
 
 class ExternalLinkTemplateIn(BaseModel):
@@ -18299,7 +18359,7 @@ def api_recommendations(
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,
     series_mode: Annotated[Literal["all", "standalone", "started_series", "series_starter"] | None, Query()] = None,
-    author_familiarity: Annotated[Literal["all", "read_authors", "new_authors"] | None, Query()] = None,
+    author_familiarity: Annotated[Literal["all", "read_authors", "new_authors", "followed_authors"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
     published_after: Annotated[str | None, Query()] = None,

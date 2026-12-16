@@ -3,6 +3,8 @@ export type MutedAuthor = {
 	name: string;
 };
 
+export type FollowedAuthor = MutedAuthor;
+
 const AUTHOR_SUFFIXES = new Set([
 	'jr',
 	'sr',
@@ -334,3 +336,7 @@ export function isAuthorMuted(
 	if (!mutedKeys.size) return false;
 	return extractAuthorMatchKeys(author).some((key) => mutedKeys.has(key));
 }
+
+export const extractPrimaryFollowedAuthor = extractPrimaryMutedAuthor;
+export const buildFollowedAuthorKeySet = buildMutedAuthorKeySet;
+export const isAuthorFollowed = isAuthorMuted;
