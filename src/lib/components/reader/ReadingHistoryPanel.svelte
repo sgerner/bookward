@@ -1324,21 +1324,38 @@
     patch: CommittedReadingHistoryPatch,
     origin: "rating" | "date" | "review",
   ) {
+    const effectivePatch: CommittedReadingHistoryPatch = { ...patch };
+    if (origin !== "rating" && ratingSession.getPendingIds().has(id)) {
+      delete effectivePatch.rating;
+    }
+    if (
+      origin !== "date" &&
+      (dateSession.getPendingIds().has(id) || pendingCompletionReadIds.has(id))
+    ) {
+      delete effectivePatch.read_at;
+    }
+    if (origin !== "review" && pendingReadReviewIds.has(id)) {
+      delete effectivePatch.review;
+    }
+
     let previousEntry: ReadingHistoryItem | undefined;
     let changed = false;
     const next = readingHistory.map((entry) => {
       if (entry.id !== id) return entry;
       previousEntry = entry;
       const sameRating =
-        !("rating" in patch) || entry.rating === patch.rating;
+        !("rating" in effectivePatch) || entry.rating === effectivePatch.rating;
       const sameReadAt =
-        !("read_at" in patch) || entry.read_at === patch.read_at;
+        !("read_at" in effectivePatch) ||
+        entry.read_at === effectivePatch.read_at;
       const sameReview =
-        !("review" in patch) || (entry.review ?? "") === patch.review;
+        !("review" in effectivePatch) ||
+        (entry.review ?? "") === effectivePatch.review;
       const sameSource =
-        !("source" in patch) || entry.source === patch.source;
+        !("source" in effectivePatch) || entry.source === effectivePatch.source;
       const sameCompletions =
-        !("completions" in patch) || entry.completions === patch.completions;
+        !("completions" in effectivePatch) ||
+        entry.completions === effectivePatch.completions;
       if (
         sameRating &&
         sameReadAt &&
@@ -1349,17 +1366,13 @@
         return entry;
       }
       changed = true;
-      return { ...entry, ...patch };
+      return { ...entry, ...effectivePatch };
     });
     if (changed) {
       readingHistory = next;
     }
-    if (
-      origin !== "rating" &&
-      "rating" in patch &&
-      !ratingSession.getPendingIds().has(id)
-    ) {
-      const nextRating = patch.rating ?? null;
+    if (origin !== "rating" && "rating" in effectivePatch) {
+      const nextRating = effectivePatch.rating ?? null;
       if (
         Object.prototype.hasOwnProperty.call(historyRatingOverrides, id) &&
         historyRatingOverrides[id] !== nextRating
@@ -1370,12 +1383,8 @@
         onHistoryItemRated?.(id, nextRating);
       }
     }
-    if (
-      origin !== "date" &&
-      "read_at" in patch &&
-      !dateSession.getPendingIds().has(id)
-    ) {
-      const nextReadAt = patch.read_at ?? null;
+    if (origin !== "date" && "read_at" in effectivePatch) {
+      const nextReadAt = effectivePatch.read_at ?? null;
       if (
         Object.prototype.hasOwnProperty.call(historyDateOverrides, id) &&
         historyDateOverrides[id].read_at !== nextReadAt
@@ -1385,7 +1394,7 @@
       if (previousEntry && previousEntry.read_at !== nextReadAt) {
         onHistoryItemDateChanged?.(id, {
           read_at: nextReadAt,
-          ...(patch.source ? { source: patch.source } : {}),
+          ...(effectivePatch.source ? { source: effectivePatch.source } : {}),
         });
       }
     }

@@ -1403,4 +1403,141 @@ describe("shared reading-history sessions", () => {
     expect(entry.items[0]?.source).toBe("manual_history");
     expect(entry.items[0]?.completions).toEqual(d1Completions);
   });
+
+  it("does not clobber unrelated cached fields when rating, review, or single-completion date wire payloads are stale", async () => {
+    const sessionKey = {};
+    const cacheKey = {};
+    const entry = getOrCreateReadingHistoryCacheEntry(cacheKey);
+    entry.items = [
+      makeHistoryItem({
+        id: 23,
+        title: "The Dispossessed",
+        rating: 3,
+        read_at: "2026-11-26",
+        review: "Current review",
+        source: "goodreads",
+        completions: [
+          {
+            id: 401,
+            read_id: 23,
+            read_at: "2026-11-26",
+            rating: 3,
+            review: "Current review",
+            source: "goodreads",
+            created_at: "2024-03-01T12:00:00Z",
+          },
+        ],
+      }),
+    ];
+    entry.state = "ready";
+
+    const ratingSession = getSharedRatingSession(sessionKey);
+    const dateSession = getSharedDateSession(sessionKey);
+    const reviewSession = getSharedReviewSession(sessionKey);
+    ratingSession.setHandlers({
+      getProfileHeaders: () => ({}),
+      getCacheKey: () => cacheKey,
+      announceSuccess: vi.fn(),
+      announceError: vi.fn(),
+    });
+    dateSession.setHandlers({
+      getProfileHeaders: () => ({}),
+      getCacheKey: () => cacheKey,
+      getBrowserTimeZone: () => "UTC",
+      refreshLocalToday: () => "2026-12-01",
+      announceSuccess: vi.fn(),
+      announceError: vi.fn(),
+    });
+    reviewSession.setHandlers({
+      getProfileHeaders: () => ({}),
+      getCacheKey: () => cacheKey,
+      announceSuccess: vi.fn(),
+      announceError: vi.fn(),
+    });
+
+    // Rating commit with stale read_at/review must preserve optimistic read_at & review
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(200, {
+          item: {
+            id: 23,
+            rating: 5,
+            read_at: "2024-03-01",
+            review: "Stale review",
+            source: "manual",
+          },
+          job_id: null,
+        }),
+      ),
+    );
+    await ratingSession.controller.update(
+      { id: 23, title: "The Dispossessed", rating: 3 },
+      5,
+    );
+    expect(entry.items[0]?.rating).toBe(5);
+    expect(entry.items[0]?.read_at).toBe("2026-11-26");
+    expect(entry.items[0]?.review).toBe("Current review");
+
+    // Review commit with stale rating/read_at must preserve rating & read_at
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(200, {
+          item: {
+            id: 23,
+            rating: 3,
+            read_at: "2024-03-01",
+            review: "Fresh review",
+            source: "manual",
+          },
+        }),
+      ),
+    );
+    const saved = await reviewSession.saveReview({
+      cacheKey,
+      id: 23,
+      title: "The Dispossessed",
+      review: "Fresh review",
+    });
+    expect(saved).toBe(true);
+    expect(entry.items[0]?.rating).toBe(5);
+    expect(entry.items[0]?.read_at).toBe("2026-11-26");
+    expect(entry.items[0]?.review).toBe("Fresh review");
+
+    // Single-completion date commit with stale rating/review must preserve rating & review
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse(200, {
+          item: {
+            id: 23,
+            rating: 3,
+            read_at: "2026-11-27",
+            review: "Stale review",
+            source: "manual",
+            completions: [
+              {
+                id: 401,
+                read_id: 23,
+                read_at: "2026-11-27",
+                rating: 3,
+                review: "Stale review",
+                source: "manual",
+                created_at: "2024-03-01T12:00:00Z",
+              },
+            ],
+          },
+          job_id: null,
+        }),
+      ),
+    );
+    await dateSession.controller.update(
+      { id: 23, title: "The Dispossessed", read_at: "2026-11-26", source: "manual" },
+      "2026-11-27",
+    );
+    expect(entry.items[0]?.read_at).toBe("2026-11-27");
+    expect(entry.items[0]?.rating).toBe(5);
+    expect(entry.items[0]?.review).toBe("Fresh review");
+  });
 });

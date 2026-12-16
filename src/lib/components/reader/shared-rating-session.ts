@@ -27,16 +27,24 @@ export type CommittedReadingHistoryPatch = Partial<
 
 function extractCommittedReadingHistoryPatch(
   item: Partial<ReadingHistoryItem> | undefined,
+  origin: "rating" | "date" | "review",
 ): CommittedReadingHistoryPatch {
   if (!item) return {};
   const patch: CommittedReadingHistoryPatch = {};
-  if ("rating" in item) {
+  const canReconcileMultiCompletion =
+    origin === "date" &&
+    Array.isArray(item.completions) &&
+    item.completions.length > 1;
+  if ((origin === "rating" || canReconcileMultiCompletion) && "rating" in item) {
     patch.rating = item.rating ?? null;
   }
-  if ("read_at" in item) {
+  if (origin === "date" && "read_at" in item) {
     patch.read_at = item.read_at ?? null;
   }
-  if (typeof item.review === "string") {
+  if (
+    (origin === "review" || canReconcileMultiCompletion) &&
+    typeof item.review === "string"
+  ) {
     patch.review = item.review;
   }
   if (typeof item.source === "string" && item.source) {
@@ -639,7 +647,10 @@ const resolveSharedRatingSession = createSharedHistorySession<number | null>()(
           () => ({ rating: nextRating }),
           ratingSessionErrorFallback,
         );
-        const committedPatch = extractCommittedReadingHistoryPatch(payload.item);
+        const committedPatch = extractCommittedReadingHistoryPatch(
+          payload.item,
+          "rating",
+        );
         const savedRating =
           "rating" in committedPatch
             ? (committedPatch.rating ?? null)
@@ -758,7 +769,10 @@ const resolveSharedDateSession = createSharedHistorySession<DateOverridePatch>()
           "Completion date could not be saved.",
         );
         const committed = payload.item;
-        const committedPatch = extractCommittedReadingHistoryPatch(committed);
+        const committedPatch = extractCommittedReadingHistoryPatch(
+          committed,
+          "date",
+        );
         const savedReadAt =
           "read_at" in committedPatch
             ? (committedPatch.read_at ?? null)
@@ -1065,7 +1079,10 @@ export function getSharedReviewSession(
             payloadErrorMessage(payload, "Personal review could not be saved."),
           );
         }
-        const committedPatch = extractCommittedReadingHistoryPatch(payload.item);
+        const committedPatch = extractCommittedReadingHistoryPatch(
+          payload.item,
+          "review",
+        );
         const committedReview =
           typeof committedPatch.review === "string"
             ? committedPatch.review
