@@ -1,4 +1,5 @@
 import { normalizePersonalTags } from "#lib/personal-tags.js";
+import { normalizeShortlistPosition } from "#lib/shortlist-picker.js";
 
 export type Recommendation = {
   id: number;
@@ -34,6 +35,7 @@ export type Recommendation = {
   isbn10?: string | null;
   note?: string;
   tags?: string[];
+  shortlist_position?: number | null;
 };
 
 export type PageBook = {
@@ -71,6 +73,7 @@ export type PageBook = {
   note: string;
   tags: string[];
   saved_at?: string | null;
+  shortlist_position?: number | null;
 };
 
 const SERIES_TAG_PREFIX = /^series\s*:\s*/i;
@@ -502,6 +505,9 @@ export function toPageBook(book: Recommendation): PageBook {
         : {}),
     note: typeof book.note === "string" ? book.note : "",
     tags: normalizePersonalTags(book.tags),
+    ...(book.shortlist_position !== undefined
+      ? { shortlist_position: normalizeShortlistPosition(book.shortlist_position) }
+      : {}),
     ...(typeof book.saved_at === "string"
       ? { saved_at: book.saved_at.trim() || null }
       : book.saved_at === null

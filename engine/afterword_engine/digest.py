@@ -32,6 +32,7 @@ from .database import (
     RestoreEpochError,
     connect,
     fenced_async,
+    followed_author_keys,
     is_book_author_muted,
     muted_author_keys,
     row,
@@ -794,6 +795,7 @@ def _candidate_rows(
     decision_index = active_decision_identity_index()
     suppressed_shelf_index = suppressed_shelf_identity_index()
     muted_keys = muted_author_keys()
+    followed_keys = followed_author_keys()
     selected = []
     seen_candidates = WorkIdentityIndex()
     for item in result:
@@ -848,6 +850,7 @@ def _candidate_rows(
                 started_series=started_series,
                 author_familiarity=str(preset_filters.get("author_familiarity") or "") or None,
                 read_author_keys=read_author_keys,
+                followed_author_keys=followed_keys,
             ):
                 continue
         selected.append(item)

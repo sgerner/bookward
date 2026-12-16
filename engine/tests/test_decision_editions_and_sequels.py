@@ -1213,6 +1213,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         READ_COMPLETIONS_MIGRATION_VERSION,
         READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION,
         READS_REVIEW_MIGRATION_VERSION,
+        SHORTLIST_POSITION_MIGRATION_VERSION,
         rows,
     )
     from afterword_engine.overlap_migration import REVERSIBLE_OVERLAP_MIGRATION_VERSION
@@ -1230,6 +1231,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         < READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION
         < PERSONAL_TAGS_MIGRATION_VERSION
         < READ_COMPLETIONS_MIGRATION_VERSION
+        < SHORTLIST_POSITION_MIGRATION_VERSION
         == MIGRATIONS[-1][0]
         == len(MIGRATIONS)
     )

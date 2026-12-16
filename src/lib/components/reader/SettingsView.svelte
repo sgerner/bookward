@@ -25,9 +25,11 @@
     Send,
     Settings2,
     Sparkles,
+    Tag,
     Trash,
     TriangleAlert,
     Upload,
+    UserCheck,
     VolumeX,
     X,
   } from "@lucide/svelte";
@@ -111,6 +113,14 @@
     type ExternalLinkTemplate,
   } from "#lib/external-links.js";
   import { formatLlmCatalogStatus } from "#lib/live-status.js";
+  import {
+    MAX_PERSONAL_TAG_LENGTH,
+    normalizePersonalTag,
+    normalizePersonalTagSummaries,
+    type PersonalTagSummary,
+    type TagDeleteResult,
+    type TagRenameResult,
+  } from "#lib/personal-tags.js";
   import type { DecisionFilter, View } from "#lib/page-state.js";
   import type RemoveReadModalType from "./RemoveReadModal.svelte";
   import {
@@ -178,6 +188,7 @@
     announceActionError,
     onHistoryItemRated,
     onRequestRemoveRead,
+    onPersonalTagsMutated,
     beginScoreMutation,
     onScoreJobQueued,
     catalogAuditJobRunning = false,
@@ -223,6 +234,11 @@
       opener: HTMLElement;
       modalComponent: typeof RemoveReadModalType;
     }) => void;
+    onPersonalTagsMutated?: (
+      mutation:
+        | { kind: "rename"; result: TagRenameResult }
+        | { kind: "delete"; result: TagDeleteResult },
+    ) => void;
     beginScoreMutation?: (actionKey: string) => {
       seq: number;
       finish: () => void;
@@ -245,6 +261,425 @@
   } = $props();
 
   const ratingSession = untrack(() => getSharedRatingSession(sessionKey));
+
+  type PersonalTagSort = "most-books" | "alphabetical" | "least-books";
+  let personalTags = $state<PersonalTagSummary[]>([]);
+  let personalTagsState = $state<"idle" | "loading" | "ready" | "error">("idle");
+  let personalTagsError = $state("");
+  let personalTagsStatus = $state("");
+  let personalTagFilterQuery = $state("");
+  let personalTagSort = $state<PersonalTagSort>("most-books");
+  let editingTagKey = $state<string | null>(null);
+  let renameTagDraft = $state("");
+  let renameTagError = $state("");
+  let deletingTagKey = $state<string | null>(null);
+  let deleteTagError = $state("");
+  let personalTagMutating = $state(false);
+  let personalTagsLoadGeneration = 0;
+  let personalTagsLoadedSession: object | null = null;
+  let lastCsvImportForTags: unknown = null;
+
+  const filteredPersonalTags = $derived.by(() => {
+    const query = personalTagFilterQuery.trim().toLowerCase();
+    const matching = query
+      ? personalTags.filter((entry) => entry.tag.toLowerCase().includes(query))
+      : personalTags.slice();
+    matching.sort((left, right) => {
+      if (personalTagSort === "alphabetical") {
+        return left.tag.localeCompare(right.tag, undefined, {
+          sensitivity: "base",
+        });
+      }
+      if (personalTagSort === "least-books") {
+        if (left.total_count !== right.total_count) {
+          return left.total_count - right.total_count;
+        }
+        return left.tag.localeCompare(right.tag, undefined, {
+          sensitivity: "base",
+        });
+      }
+      if (left.total_count !== right.total_count) {
+        return right.total_count - left.total_count;
+      }
+      if (left.preset_count !== right.preset_count) {
+        return right.preset_count - left.preset_count;
+      }
+      return left.tag.localeCompare(right.tag, undefined, {
+        sensitivity: "base",
+      });
+    });
+    return matching;
+  });
+
+  function findMergeTarget(
+    sourceTag: string,
+    draftValue: string,
+  ): PersonalTagSummary | null {
+    const cleaned = normalizePersonalTag(draftValue);
+    if (!cleaned) return null;
+    const targetKey = cleaned.toLowerCase();
+    const sourceKey = sourceTag.toLowerCase();
+    if (targetKey === sourceKey) return null;
+    return (
+      personalTags.find((entry) => entry.tag.toLowerCase() === targetKey) ??
+      null
+    );
+  }
+
+  function formatTagUsageCounts(entry: PersonalTagSummary): string {
+    const parts = [
+      `${entry.read_count} ${entry.read_count === 1 ? "read" : "reads"}`,
+      `${entry.shortlist_count} shortlist`,
+    ];
+    if (entry.preset_count > 0) {
+      parts.push(
+        `${entry.preset_count} ${entry.preset_count === 1 ? "saved view" : "saved views"}`,
+      );
+    }
+    return parts.join(" · ");
+  }
+
+  function formatTagImpactList(entry: PersonalTagSummary): string {
+    const parts: string[] = [];
+    if (entry.read_count > 0) {
+      parts.push(
+        `${entry.read_count} ${entry.read_count === 1 ? "read" : "reads"}`,
+      );
+    }
+    if (entry.shortlist_count > 0) {
+      parts.push(
+        `${entry.shortlist_count} ${entry.shortlist_count === 1 ? "shortlist book" : "shortlist books"}`,
+      );
+    }
+    if (entry.preset_count > 0) {
+      parts.push(
+        `${entry.preset_count} ${entry.preset_count === 1 ? "saved view" : "saved views"}`,
+      );
+    }
+    if (parts.length === 0) return "0 books";
+    if (parts.length === 1) return parts[0];
+    if (parts.length === 2) return `${parts[0]} and ${parts[1]}`;
+    return `${parts[0]}, ${parts[1]}, and ${parts[2]}`;
+  }
+
+  async function loadPersonalTags(options: { force?: boolean } = {}) {
+    if (typeof window === "undefined") return;
+    if (
+      !options.force &&
+      personalTagsLoadedSession === sessionKey &&
+      (personalTagsState === "ready" || personalTagsState === "loading")
+    ) {
+      return;
+    }
+    const generation = ++personalTagsLoadGeneration;
+    const capturedSession = sessionKey;
+    personalTagsLoadedSession = capturedSession;
+    personalTagsState = "loading";
+    personalTagsError = "";
+    try {
+      const response = await fetch("/api/tags", {
+        headers: { ...profileHeaders },
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        tags?: PersonalTagSummary[];
+        message?: string;
+        detail?: string;
+      };
+      if (
+        generation !== personalTagsLoadGeneration ||
+        capturedSession !== sessionKey
+      ) {
+        return;
+      }
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Personal tags could not be loaded."),
+        );
+      }
+      personalTags = normalizePersonalTagSummaries(payload.tags);
+      personalTagsState = "ready";
+    } catch (error) {
+      if (
+        generation !== personalTagsLoadGeneration ||
+        capturedSession !== sessionKey
+      ) {
+        return;
+      }
+      personalTagsError = clientFetchErrorMessage(
+        error,
+        "Personal tags could not be loaded.",
+      );
+      personalTagsState = "error";
+    }
+  }
+
+  $effect(() => {
+    const currentSession = sessionKey;
+    if (activeView === "settings") {
+      if (personalTagsLoadedSession !== currentSession) {
+        editingTagKey = null;
+        deletingTagKey = null;
+        renameTagDraft = "";
+        renameTagError = "";
+        deleteTagError = "";
+        personalTagFilterQuery = "";
+        void loadPersonalTags({ force: true });
+      }
+    }
+  });
+
+  $effect(() => {
+    if (activeCsvImport && activeCsvImport !== lastCsvImportForTags) {
+      lastCsvImportForTags = activeCsvImport;
+      if (activeView === "settings") {
+        void loadPersonalTags({ force: true });
+      }
+    }
+  });
+
+  async function focusPersonalTagsSection() {
+    if (typeof document === "undefined") return;
+    void loadPersonalTags({ force: true });
+    await tick();
+    const section = document.getElementById("personal-tags-settings");
+    if (section) {
+      section.scrollIntoView({ behavior: "smooth", block: "start" });
+      const filterEl = document.getElementById("settings-personal-tags-filter");
+      if (filterEl instanceof HTMLElement) {
+        filterEl.focus({ preventScroll: true });
+      } else {
+        section.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  async function startTagRename(entry: PersonalTagSummary) {
+    if (restoreFenced || personalTagMutating) return;
+    deletingTagKey = null;
+    deleteTagError = "";
+    editingTagKey = entry.tag.toLowerCase();
+    renameTagDraft = entry.tag;
+    renameTagError = "";
+    await tick();
+    const input = document.getElementById("personal-tag-rename-input");
+    if (input instanceof HTMLInputElement) {
+      input.focus();
+      input.select();
+    }
+  }
+
+  async function startTagDelete(entry: PersonalTagSummary) {
+    if (restoreFenced || personalTagMutating) return;
+    editingTagKey = null;
+    renameTagDraft = "";
+    renameTagError = "";
+    deletingTagKey = entry.tag.toLowerCase();
+    deleteTagError = "";
+    await tick();
+    const cancelBtn = document.querySelector<HTMLElement>(
+      `[data-cancel-delete-tag="${CSS.escape(entry.tag)}"]`,
+    );
+    cancelBtn?.focus();
+  }
+
+  async function restoreTagManagerFocus(
+    preferredTag?: string | null,
+    preferredAction: "rename" | "delete" = "rename",
+  ) {
+    await tick();
+    if (typeof document === "undefined") return;
+    if (preferredTag) {
+      const selector =
+        preferredAction === "delete"
+          ? `[data-delete-tag="${CSS.escape(preferredTag)}"]`
+          : `[data-rename-tag="${CSS.escape(preferredTag)}"]`;
+      const btn = document.querySelector<HTMLElement>(selector);
+      if (btn) {
+        btn.focus();
+        return;
+      }
+    }
+    const firstRowBtn = document.querySelector<HTMLElement>(
+      "#personal-tags-settings [data-rename-tag]",
+    );
+    if (firstRowBtn) {
+      firstRowBtn.focus();
+      return;
+    }
+    const filterEl = document.getElementById("settings-personal-tags-filter");
+    if (filterEl instanceof HTMLElement) {
+      filterEl.focus();
+      return;
+    }
+    document.getElementById("personal-tags-settings")?.focus();
+  }
+
+  function cancelTagEditor(
+    tagName: string,
+    mode: "rename" | "delete",
+  ) {
+    if (mode === "rename") {
+      editingTagKey = null;
+      renameTagDraft = "";
+      renameTagError = "";
+    } else {
+      deletingTagKey = null;
+      deleteTagError = "";
+    }
+    void restoreTagManagerFocus(tagName, mode);
+  }
+
+  async function submitTagRename(entry: PersonalTagSummary) {
+    if (restoreFenced || personalTagMutating) return;
+    const cleanedTo = normalizePersonalTag(renameTagDraft);
+    if (!cleanedTo) {
+      renameTagError = "Enter a new tag name.";
+      return;
+    }
+    if (cleanedTo.length > MAX_PERSONAL_TAG_LENGTH) {
+      renameTagError = `Each personal tag must be ${MAX_PERSONAL_TAG_LENGTH} characters or fewer.`;
+      return;
+    }
+    if (cleanedTo === entry.tag) {
+      renameTagError = "Enter a different tag name.";
+      return;
+    }
+
+    personalTagMutating = true;
+    renameTagError = "";
+    const capturedSession = sessionKey;
+    try {
+      const response = await fetch("/api/tags/rename", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          from_tag: entry.tag,
+          to_tag: cleanedTo,
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as Partial<TagRenameResult> & {
+        message?: string;
+        detail?: string;
+      };
+      if (capturedSession !== sessionKey) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Personal tag could not be renamed."),
+        );
+      }
+      const normalizedResult: TagRenameResult = {
+        from_tag: payload.from_tag ?? entry.tag,
+        to_tag: payload.to_tag ?? cleanedTo,
+        merged: Boolean(payload.merged),
+        updated_reads: Number(payload.updated_reads ?? 0),
+        updated_candidates: Number(payload.updated_candidates ?? 0),
+        updated_shortlist: Number(payload.updated_shortlist ?? 0),
+        updated_presets: Number(payload.updated_presets ?? 0),
+        saved_filter_presets: Array.isArray(payload.saved_filter_presets)
+          ? payload.saved_filter_presets
+          : [],
+        tags: normalizePersonalTagSummaries(payload.tags),
+      };
+      personalTags = normalizedResult.tags;
+      personalTagsState = "ready";
+      editingTagKey = null;
+      renameTagDraft = "";
+      renameTagError = "";
+      const message = normalizedResult.merged
+        ? `Merged "${normalizedResult.from_tag}" into "${normalizedResult.to_tag}".`
+        : `Renamed "${normalizedResult.from_tag}" to "${normalizedResult.to_tag}".`;
+      personalTagsStatus = message;
+      announceActionSuccess(message);
+      onPersonalTagsMutated?.({ kind: "rename", result: normalizedResult });
+      const targetEntry = normalizedResult.tags.find(
+        (item) =>
+          item.tag.toLowerCase() === normalizedResult.to_tag.toLowerCase(),
+      );
+      void restoreTagManagerFocus(targetEntry?.tag ?? null, "rename");
+    } catch (error) {
+      if (capturedSession !== sessionKey) return;
+      const message = clientFetchErrorMessage(
+        error,
+        "Personal tag could not be renamed.",
+      );
+      renameTagError = message;
+      announceActionError(message);
+    } finally {
+      if (capturedSession === sessionKey) {
+        personalTagMutating = false;
+      }
+    }
+  }
+
+  async function submitTagDelete(entry: PersonalTagSummary) {
+    if (restoreFenced || personalTagMutating) return;
+    personalTagMutating = true;
+    deleteTagError = "";
+    const capturedSession = sessionKey;
+    const currentVisible = filteredPersonalTags;
+    const currentIndex = currentVisible.findIndex(
+      (item) => item.tag.toLowerCase() === entry.tag.toLowerCase(),
+    );
+    const nextFocusTag =
+      currentVisible[currentIndex + 1]?.tag ??
+      currentVisible[currentIndex - 1]?.tag ??
+      null;
+    try {
+      const response = await fetch("/api/tags/delete", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({ tag: entry.tag }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as Partial<TagDeleteResult> & {
+        message?: string;
+        detail?: string;
+      };
+      if (capturedSession !== sessionKey) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Personal tag could not be deleted."),
+        );
+      }
+      const normalizedResult: TagDeleteResult = {
+        tag: payload.tag ?? entry.tag,
+        updated_reads: Number(payload.updated_reads ?? 0),
+        updated_candidates: Number(payload.updated_candidates ?? 0),
+        updated_shortlist: Number(payload.updated_shortlist ?? 0),
+        updated_presets: Number(payload.updated_presets ?? 0),
+        saved_filter_presets: Array.isArray(payload.saved_filter_presets)
+          ? payload.saved_filter_presets
+          : [],
+        tags: normalizePersonalTagSummaries(payload.tags),
+      };
+      personalTags = normalizedResult.tags;
+      personalTagsState = "ready";
+      deletingTagKey = null;
+      deleteTagError = "";
+      const message = `Deleted "${normalizedResult.tag}" from your library.`;
+      personalTagsStatus = message;
+      announceActionSuccess(message);
+      onPersonalTagsMutated?.({ kind: "delete", result: normalizedResult });
+      void restoreTagManagerFocus(nextFocusTag, "rename");
+    } catch (error) {
+      if (capturedSession !== sessionKey) return;
+      const message = clientFetchErrorMessage(
+        error,
+        "Personal tag could not be deleted.",
+      );
+      deleteTagError = message;
+      announceActionError(message);
+    } finally {
+      if (capturedSession === sessionKey) {
+        personalTagMutating = false;
+      }
+    }
+  }
   const savedExternalLinks = $derived<ExternalLinkTemplate[]>(
     Array.isArray(profile.external_link_templates)
       ? profile.external_link_templates
@@ -1896,6 +2331,7 @@
         });
   }
   const mutedAuthors = $derived(profile.muted_authors ?? []);
+  const followedAuthors = $derived(profile.followed_authors ?? []);
 </script>
 
 <section class="mb-6 min-w-0 max-w-2xl">
@@ -2577,6 +3013,19 @@
           <p class="text-reflow font-medium">
             {formatCsvImportSummary(activeCsvImport)}
           </p>
+          {#if (activeCsvImport.uniqueTags ?? 0) > 0 && (activeCsvImport.taggedBooks ?? 0) > 0}
+            <p class="mt-1.5">
+              <button
+                type="button"
+                data-csv-manage-personal-tags
+                class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-md font-semibold underline underline-offset-2"
+                onclick={focusPersonalTagsSection}
+              >
+                Manage personal tags
+                <ArrowRight size={13} aria-hidden="true" />
+              </button>
+            </p>
+          {/if}
         </div>
 
         {#if importIssueCount > 0}
@@ -4692,6 +5141,378 @@
         Import a Goodreads history to start tuning your
         recommendations.
       </p>{/if}
+  </section>
+  <section
+    id="personal-tags-settings"
+    tabindex="-1"
+    aria-labelledby="settings-personal-tags-heading"
+    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+  >
+    <div class="mb-4 flex items-start gap-3">
+      <span
+        class="grid size-10 shrink-0 place-items-center rounded-xl border border-surface-300-700/60 preset-tonal-surface text-surface-700-300"
+        aria-hidden="true"
+      >
+        <Tag size={19} />
+      </span>
+      <div class="min-w-0 flex-1">
+        <div class="flex flex-wrap items-center gap-3">
+          <h2
+            id="settings-personal-tags-heading"
+            class="text-lg font-semibold text-surface-950-50"
+          >
+            Personal tags
+          </h2>
+          {#if personalTagsState === "ready"}
+            <span
+              class="badge preset-tonal-surface font-mono tabular-nums"
+              data-personal-tags-count
+            >
+              {personalTags.length === 1
+                ? "1 tag"
+                : `${personalTags.length} tags`}
+            </span>
+          {/if}
+        </div>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">
+          Rename, merge, or delete personal tags across your reading history,
+          shortlist, and saved views.
+        </p>
+      </div>
+    </div>
+
+    <StatusRegion
+      message={personalTagsStatus}
+      class="sr-only"
+    />
+
+    {#if personalTagsState === "loading" && personalTags.length === 0}
+      <p class="text-sm text-surface-700-300" data-personal-tags-loading>
+        Loading personal tags…
+      </p>
+    {:else if personalTagsState === "error"}
+      <div class="space-y-3" data-personal-tags-error>
+        <InlineAlert message={personalTagsError} />
+        <button
+          type="button"
+          class="btn btn-sm min-h-9 preset-tonal-surface"
+          onclick={() => void loadPersonalTags({ force: true })}
+        >
+          <RefreshCw size={14} aria-hidden="true" /> Try again
+        </button>
+      </div>
+    {:else if personalTags.length === 0}
+      <p class="text-sm text-surface-700-300" data-personal-tags-empty>
+        No personal tags yet. Import a CSV shelf or add tags to any book in your
+        reading history or shortlist.
+      </p>
+    {:else}
+      <div class="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center">
+        <div class="relative min-w-0 flex-1">
+          <label for="settings-personal-tags-filter" class="sr-only">
+            Filter personal tags
+          </label>
+          <Search
+            size={16}
+            class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-surface-600-400"
+            aria-hidden="true"
+          />
+          <input
+            id="settings-personal-tags-filter"
+            type="search"
+            bind:value={personalTagFilterQuery}
+            placeholder="Filter tags..."
+            class="input min-h-10 w-full pl-9 pr-3 text-sm preset-tonal-surface"
+          />
+        </div>
+        <div class="sm:w-48">
+          <label for="settings-personal-tags-sort" class="sr-only">
+            Sort personal tags
+          </label>
+          <select
+            id="settings-personal-tags-sort"
+            bind:value={personalTagSort}
+            class="select min-h-10 w-full text-sm preset-tonal-surface"
+          >
+            <option value="most-books">Most books</option>
+            <option value="alphabetical">Alphabetical (A–Z)</option>
+            <option value="least-books">Least books</option>
+          </select>
+        </div>
+      </div>
+
+      {#if filteredPersonalTags.length === 0}
+        <p class="text-sm text-surface-700-300" data-personal-tags-no-matches>
+          No tags match "{personalTagFilterQuery.trim()}".
+        </p>
+      {:else}
+        <ul
+          class="divide-y divide-surface-300-700/50 overflow-hidden rounded-xl border border-surface-300-700/60 bg-surface-50-950/60"
+          aria-label="Personal tags"
+          data-personal-tags-list
+        >
+          {#each filteredPersonalTags as entry (entry.tag.toLowerCase())}
+            {@const entryKey = entry.tag.toLowerCase()}
+            {@const isEditing = editingTagKey === entryKey}
+            {@const isDeleting = deletingTagKey === entryKey}
+            {#if isEditing}
+              {@const mergeTarget = findMergeTarget(entry.tag, renameTagDraft)}
+              <li
+                class="border-l-2 border-primary-500 bg-surface-100-900/70 px-4 py-3.5"
+                data-personal-tag-row={entry.tag}
+                data-editing="true"
+              >
+                <form
+                  onsubmit={(event) => {
+                    event.preventDefault();
+                    void submitTagRename(entry);
+                  }}
+                >
+                  <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
+                      <span
+                        class="inline-flex max-w-full items-center rounded-full border border-surface-300-700/70 bg-surface-50-950 px-2.5 py-1 font-mono text-xs text-surface-600-400 line-through"
+                      >
+                        {entry.tag}
+                      </span>
+                      <ArrowRight
+                        size={15}
+                        class="shrink-0 text-surface-600-400"
+                        aria-hidden="true"
+                      />
+                      <div class="min-w-0 flex-1 sm:max-w-xs">
+                        <label
+                          for="personal-tag-rename-input"
+                          class="sr-only"
+                        >
+                          New tag name
+                        </label>
+                        <input
+                          id="personal-tag-rename-input"
+                          type="text"
+                          maxlength={MAX_PERSONAL_TAG_LENGTH}
+                          bind:value={renameTagDraft}
+                          oninput={() => {
+                            if (renameTagError) renameTagError = "";
+                          }}
+                          onkeydown={(event) => {
+                            if (event.key === "Escape") {
+                              event.preventDefault();
+                              cancelTagEditor(entry.tag, "rename");
+                            }
+                          }}
+                          class="input min-h-9 w-full border-primary-500 bg-surface-50-950 px-3 py-1.5 font-mono text-xs text-surface-950-50"
+                        />
+                      </div>
+                    </div>
+                    <div class="flex shrink-0 items-center gap-2">
+                      <button
+                        type="submit"
+                        data-pending-trigger
+                        data-submit-rename-tag={entry.tag}
+                        class="btn btn-sm focus-ring min-h-9 preset-filled-primary-500"
+                        disabled={restoreFenced}
+                        aria-disabled={personalTagMutating}
+                        aria-busy={personalTagMutating}
+                      >
+                        {#if personalTagMutating}
+                          <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                        {/if}
+                        {mergeTarget ? "Merge tags" : "Save"}
+                      </button>
+                      <button
+                        type="button"
+                        data-cancel-rename-tag={entry.tag}
+                        class="btn btn-sm focus-ring min-h-9 preset-tonal-surface"
+                        onclick={() => cancelTagEditor(entry.tag, "rename")}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                  {#if mergeTarget}
+                    <div
+                      class="mt-3 flex items-start gap-2 rounded-xl border border-warning-500/50 preset-tonal-warning px-3.5 py-2.5 text-xs leading-5"
+                      data-tag-merge-notice
+                    >
+                      <TriangleAlert
+                        size={16}
+                        class="mt-0.5 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <p class="text-reflow">
+                        Matches existing tag
+                        <span class="font-mono font-semibold">{mergeTarget.tag}</span>.
+                        Saving will merge {formatTagImpactList(entry)} into
+                        <span class="font-mono font-semibold">{mergeTarget.tag}</span>.
+                      </p>
+                    </div>
+                  {/if}
+                  {#if renameTagError}
+                    <div class="mt-2.5">
+                      <InlineAlert message={renameTagError} />
+                    </div>
+                  {/if}
+                </form>
+              </li>
+            {:else if isDeleting}
+              <li
+                class="border-l-2 border-error-500 bg-error-500/5 px-4 py-3.5"
+                data-personal-tag-row={entry.tag}
+                data-deleting="true"
+              >
+                <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div class="min-w-0 flex-1 space-y-1">
+                    <p class="text-reflow text-sm font-medium text-surface-950-50">
+                      Delete <span class="font-mono">{entry.tag}</span>?
+                    </p>
+                    <p class="text-reflow text-xs leading-5 text-surface-700-300" data-tag-delete-impact>
+                      This will remove <span class="font-mono font-medium">{entry.tag}</span> from
+                      {formatTagImpactList(entry)}{#if entry.preset_count > 0}
+                        {" "}(affected saved views will stay saved with their tag filter cleared){/if}.
+                    </p>
+                  </div>
+                  <div class="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      data-pending-trigger
+                      data-confirm-delete-tag={entry.tag}
+                      class="btn btn-sm focus-ring min-h-9 preset-filled-error-500"
+                      disabled={restoreFenced}
+                      aria-disabled={personalTagMutating}
+                      aria-busy={personalTagMutating}
+                      onclick={() => void submitTagDelete(entry)}
+                    >
+                      {#if personalTagMutating}
+                        <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                      {/if}
+                      Delete tag
+                    </button>
+                    <button
+                      type="button"
+                      data-cancel-delete-tag={entry.tag}
+                      class="btn btn-sm focus-ring min-h-9 preset-tonal-surface"
+                      onclick={() => cancelTagEditor(entry.tag, "delete")}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+                {#if deleteTagError}
+                  <div class="mt-2.5">
+                    <InlineAlert message={deleteTagError} />
+                  </div>
+                {/if}
+              </li>
+            {:else}
+              <li
+                class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-surface-100-900/50"
+                data-personal-tag-row={entry.tag}
+              >
+                <div class="flex min-w-0 flex-wrap items-center gap-3">
+                  <span
+                    class="inline-flex max-w-full items-center rounded-full border border-surface-300-700/70 preset-tonal-surface px-2.5 py-1 font-mono text-xs font-medium text-surface-950-50 text-reflow"
+                  >
+                    {entry.tag}
+                  </span>
+                  <span class="text-xs text-surface-700-300 tabular-nums">
+                    {formatTagUsageCounts(entry)}
+                  </span>
+                </div>
+                <div class="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    data-pending-trigger
+                    data-rename-tag={entry.tag}
+                    class="btn btn-sm focus-ring min-h-9 preset-tonal-surface"
+                    aria-label={`Rename ${entry.tag}`}
+                    disabled={restoreFenced}
+                    aria-disabled={personalTagMutating}
+                    onclick={() => void startTagRename(entry)}
+                  >
+                    Rename
+                  </button>
+                  <button
+                    type="button"
+                    data-pending-trigger
+                    data-delete-tag={entry.tag}
+                    class="btn btn-sm focus-ring min-h-9 text-error-700-300 hover:preset-tonal-error"
+                    aria-label={`Delete ${entry.tag}`}
+                    disabled={restoreFenced}
+                    aria-disabled={personalTagMutating}
+                    onclick={() => void startTagDelete(entry)}
+                  >
+                    Delete
+                  </button>
+                </div>
+              </li>
+            {/if}
+          {/each}
+        </ul>
+      {/if}
+    {/if}
+  </section>
+  <section
+    id="followed-authors-settings"
+    aria-labelledby="settings-followed-authors-heading"
+    tabindex="-1"
+    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+  >
+    <div class="mb-4 flex items-start gap-3">
+      <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary" aria-hidden="true">
+        <UserCheck size={19} />
+      </span>
+      <div class="min-w-0 flex-1">
+        <div class="flex flex-wrap items-center gap-3">
+          <h2 id="settings-followed-authors-heading" class="text-lg font-semibold text-surface-950-50">
+            Followed authors
+          </h2>
+          <span class={`badge ${followedAuthors.length > 0 ? "preset-tonal-primary" : "preset-tonal-surface"}`}>
+            {followedAuthors.length > 0 ? `${followedAuthors.length} followed` : "None followed"}
+          </span>
+        </div>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">
+          Filter Discover, Shortlist, saved views, and weekly digests to books by authors you follow. Following a muted author unmutes them automatically.
+        </p>
+      </div>
+    </div>
+    {#if followedAuthors.length > 0}
+      <ul class="flex flex-wrap gap-2" aria-label="Followed authors" data-followed-authors-list>
+        {#each followedAuthors as author (author.key)}
+          <li class="inline-flex max-w-full items-center gap-1 rounded-full border border-surface-300-700 preset-tonal-surface pl-3 pr-1 py-1 text-sm text-surface-950-50">
+            <span class="text-reflow">{author.name}</span>
+            <form
+              method="POST"
+              action="?/unfollowAuthor"
+              class="inline-flex"
+              use:enhance={setPending(`unfollow-author-${author.key}`)}
+            >
+              <ProfileField profileId={data.user?.profile_id} view={activeView} />
+              <input type="hidden" name="key" value={author.key} />
+              <input type="hidden" name="name" value={author.name} />
+              <button
+                type="submit"
+                data-unfollow-author={author.key}
+                class="btn-icon btn-icon-sm focus-ring min-h-8 min-w-8 rounded-full preset-tonal-surface hover:preset-tonal-error"
+                aria-label={`Unfollow ${author.name}`}
+                aria-disabled={restoreFenced || isPending(`unfollow-author-${author.key}`) || undefined}
+                aria-busy={isPending(`unfollow-author-${author.key}`)}
+              >
+                {#if isPending(`unfollow-author-${author.key}`)}
+                  <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                {:else}
+                  <X size={14} aria-hidden="true" />
+                {/if}
+              </button>
+            </form>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="text-sm text-surface-700-300" data-followed-authors-empty>
+        No authors followed yet. Open <strong>More options</strong> on any Discover book card or click <strong>Follow</strong> next to a Top author in Reading History.
+      </p>
+    {/if}
   </section>
   <section
     id="muted-authors-settings"

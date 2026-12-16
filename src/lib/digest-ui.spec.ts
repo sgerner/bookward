@@ -414,5 +414,27 @@ describe("digest settings dirty guard and action controls", () => {
         },
       }),
     ).toBe("Upcoming · Read authors · Matches your Discover saved view");
+
+    expect(
+      formatDigestPresetSummary({
+        id: "upcoming-by-followed-authors",
+        name: "Upcoming by followed authors",
+        view: "discover",
+        filters: {
+          q: "",
+          genre: "",
+          exclude_genres: [],
+          published_after: null,
+          published_before: null,
+          length: "",
+          series_mode: "all",
+          author_familiarity: "followed_authors",
+          release_status: "upcoming",
+          source_id: null,
+          sort: null,
+          tag: "",
+        },
+      }),
+    ).toBe("Upcoming · Followed authors · Matches your Discover saved view");
   });
 });

@@ -24,10 +24,17 @@ export type UndoMutedAuthor = {
 	name: string;
 };
 
+export type UndoFollowedAuthor = {
+	key: string;
+	name: string;
+	action: 'follow' | 'unfollow';
+};
+
 export type UndoBanner = {
 	key: string;
 	decisions: UndoDecisionItem[];
 	mutedAuthor?: UndoMutedAuthor;
+	followedAuthor?: UndoFollowedAuthor;
 	id?: number;
 	undo_id?: number;
 	message: string;
@@ -50,6 +57,7 @@ export type NotificationFormPayload = {
 	undo_id?: number;
 	undo_decisions?: UndoDecisionItem[];
 	undo_muted_author?: UndoMutedAuthor;
+	undo_followed_author?: UndoFollowedAuthor;
 	undo_label?: string;
 	profileId?: string;
 } | null | undefined;
@@ -286,6 +294,34 @@ export function createNotificationChannels(
 						key: bannerKey,
 						decisions: [],
 						mutedAuthor: { key: mutedAuthorKey, name: mutedAuthorName },
+						message: form.message.trim(),
+						undo_label: form.undo_label,
+						...(resolvedProfileId ? { profileId: resolvedProfileId } : {})
+					};
+					const pruned = undoBanners.filter((banner) => banner.key !== bannerKey);
+					undoBanners = [nextBanner, ...pruned].slice(0, maxUndoBanners);
+					announcedUndo = nextBanner;
+					emit();
+					return;
+				}
+				const followedAuthorKey = form.undo_followed_author?.key?.trim();
+				const followedAuthorName = form.undo_followed_author?.name?.trim();
+				const followedAuthorAction = form.undo_followed_author?.action;
+				if (
+					followedAuthorKey &&
+					followedAuthorName &&
+					(followedAuthorAction === 'follow' || followedAuthorAction === 'unfollow')
+				) {
+					const resolvedProfileId = formProfileId ?? activeProfileId;
+					const bannerKey = `undo-follow-${followedAuthorKey}`;
+					const nextBanner: UndoBanner = {
+						key: bannerKey,
+						decisions: [],
+						followedAuthor: {
+							key: followedAuthorKey,
+							name: followedAuthorName,
+							action: followedAuthorAction
+						},
 						message: form.message.trim(),
 						undo_label: form.undo_label,
 						...(resolvedProfileId ? { profileId: resolvedProfileId } : {})

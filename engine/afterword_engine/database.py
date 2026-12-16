@@ -41,6 +41,14 @@ from .identity import (
     normalize_key,
 )
 from .isbn import isbn_parts_from_amazon_url
+from .personal_tags import (
+    MAX_PERSONAL_TAG_LENGTH,
+    PERSONAL_TAG_LENGTH_ERROR,
+    normalize_single_personal_tag,
+    parse_stored_personal_tags,
+    remove_personal_tag,
+    replace_personal_tag,
+)
 from .read_dates import _parse_read_datetime, read_day
 from .secret_diagnostics import decode_setting_value, diagnose_private_settings
 from .overlap_migration import (
@@ -150,6 +158,7 @@ PAGE_COUNT_MIGRATION_VERSION = 51
 READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION = 52
 PERSONAL_TAGS_MIGRATION_VERSION = 53
 READ_COMPLETIONS_MIGRATION_VERSION = 54
+SHORTLIST_POSITION_MIGRATION_VERSION = 55
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2468,6 +2477,15 @@ MIGRATIONS = [
         WHERE NOT EXISTS (
             SELECT 1 FROM read_completions rc WHERE rc.read_id = r.id
         );
+        """,
+    ),
+    (
+        SHORTLIST_POSITION_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidates ADD COLUMN shortlist_position INTEGER;
+        CREATE INDEX IF NOT EXISTS idx_candidates_shortlist_position
+            ON candidates(shortlist_position)
+            WHERE status IN ('saved', 'imported');
         """,
     ),
 ]
@@ -5800,6 +5818,7 @@ def upsert_settings(
         )
 
 MUTED_AUTHORS_SETTING_KEY = "muted_authors"
+FOLLOWED_AUTHORS_SETTING_KEY = "followed_authors"
 
 
 def normalize_muted_author_entry(
@@ -5939,6 +5958,16 @@ def mute_author(
         raise ValueError("Author name is required.")
 
     def _apply(con) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+        current_followed = followed_authors_list(connection=con)
+        remaining_followed = [
+            item for item in current_followed if item["key"] != entry["key"]
+        ]
+        if len(remaining_followed) != len(current_followed):
+            upsert_setting(
+                FOLLOWED_AUTHORS_SETTING_KEY,
+                json.dumps(remaining_followed, separators=(",", ":")),
+                connection=con,
+            )
         current = muted_authors_list(connection=con)
         for existing in current:
             if existing["key"] == entry["key"]:
@@ -5988,6 +6017,164 @@ def unmute_author(
             return None, current, False
         upsert_setting(
             MUTED_AUTHORS_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return removed_entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def normalize_followed_author_entry(
+    name: object,
+    key: object = None,
+) -> dict[str, str] | None:
+    """Normalize an author name/key into a canonical Latin-folded {key, name} entry."""
+
+    return normalize_muted_author_entry(name, key=key)
+
+
+def parse_followed_authors(raw: object) -> list[dict[str, str]]:
+    """Parse stored followed_authors JSON into a deduplicated list of {key, name} dicts."""
+
+    return parse_muted_authors(raw)
+
+
+def followed_authors_list(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> list[dict[str, str]]:
+    """Return the profile's followed authors list from the settings table."""
+
+    if private is not None:
+        raw = private.get(FOLLOWED_AUTHORS_SETTING_KEY, "")
+    else:
+        try:
+            if connection is not None:
+                found = connection.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (FOLLOWED_AUTHORS_SETTING_KEY,),
+                ).fetchone()
+                raw = (
+                    found["value"]
+                    if isinstance(found, Mapping)
+                    else (found[0] if found else "")
+                )
+            else:
+                found = row(
+                    "SELECT value FROM settings WHERE key=?",
+                    (FOLLOWED_AUTHORS_SETTING_KEY,),
+                )
+                raw = found["value"] if found else ""
+        except sqlite3.OperationalError:
+            return []
+    return parse_followed_authors(raw)
+
+
+def followed_author_keys(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> frozenset[str]:
+    """Return the set of Latin-folded followed author keys for fast read-time checks."""
+
+    return frozenset(
+        item["key"]
+        for item in followed_authors_list(connection=connection, private=private)
+    )
+
+
+def is_book_author_followed(
+    item: Mapping[str, object], followed_keys: Collection[str]
+) -> bool:
+    """Return True if any contributor on the book row matches a followed author key."""
+
+    if not followed_keys:
+        return False
+    return any(
+        (_folded_author_match_key(key) or key) in followed_keys
+        for key in book_row_author_identity_keys_readonly(item)
+    )
+
+
+def follow_author(
+    name: str,
+    *,
+    key: str | None = None,
+    connection=None,
+) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+    """Append a normalized {key, name} entry to settings.followed_authors atomically.
+
+    Also removes any matching author from settings.muted_authors to keep both lists
+    mutually exclusive.
+    """
+
+    entry = normalize_followed_author_entry(name, key=key)
+    if entry is None:
+        raise ValueError("Author name is required.")
+
+    def _apply(con) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+        current_muted = muted_authors_list(connection=con)
+        remaining_muted = [
+            item for item in current_muted if item["key"] != entry["key"]
+        ]
+        if len(remaining_muted) != len(current_muted):
+            upsert_setting(
+                MUTED_AUTHORS_SETTING_KEY,
+                json.dumps(remaining_muted, separators=(",", ":")),
+                connection=con,
+            )
+        current = followed_authors_list(connection=con)
+        for existing in current:
+            if existing["key"] == entry["key"]:
+                return existing, current, False
+        updated = [*current, entry]
+        upsert_setting(
+            FOLLOWED_AUTHORS_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def unfollow_author(
+    key: str,
+    *,
+    connection=None,
+) -> tuple[dict[str, str] | None, list[dict[str, str]], bool]:
+    """Remove a followed author entry by key (or author name) from settings.followed_authors."""
+
+    raw_key = str(key or "").strip()
+    if not raw_key:
+        raise ValueError("Followed author key is required.")
+    target_keys = {raw_key.casefold()}
+    normalized = normalize_followed_author_entry(raw_key, key=raw_key)
+    if normalized:
+        target_keys.add(normalized["key"])
+    folded = _folded_author_match_key(raw_key)
+    if folded:
+        target_keys.add(folded)
+
+    def _apply(con) -> tuple[dict[str, str] | None, list[dict[str, str]], bool]:
+        current = followed_authors_list(connection=con)
+        removed_entry: dict[str, str] | None = None
+        updated: list[dict[str, str]] = []
+        for item in current:
+            if removed_entry is None and item["key"] in target_keys:
+                removed_entry = item
+                continue
+            updated.append(item)
+        if removed_entry is None:
+            return None, current, False
+        upsert_setting(
+            FOLLOWED_AUTHORS_SETTING_KEY,
             json.dumps(updated, separators=(",", ":")),
             connection=con,
         )
@@ -6345,7 +6532,12 @@ MAX_FILTER_PRESET_PUBLICATION_YEAR = 2100
 VALID_FILTER_PRESET_VIEWS = ("discover", "saved")
 VALID_FILTER_PRESET_LENGTHS = ("", "short", "medium", "long")
 VALID_FILTER_PRESET_SERIES_MODES = ("all", "standalone", "started_series", "series_starter")
-VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = ("all", "read_authors", "new_authors")
+VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = (
+    "all",
+    "read_authors",
+    "new_authors",
+    "followed_authors",
+)
 VALID_FILTER_PRESET_RELEASE_STATUSES = ("all", "published", "upcoming")
 VALID_FILTER_PRESET_SHORTLIST_SORTS = (
     "score",
@@ -6516,7 +6708,7 @@ def validate_saved_filter_preset(
     )
     if author_familiarity not in VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES:
         raise ValueError(
-            "Author filter must be all, read_authors, or new_authors."
+            "Author filter must be all, read_authors, new_authors, or followed_authors."
         )
 
     release_status_raw = filters_map.get("release_status")
@@ -6777,6 +6969,287 @@ def mutate_saved_filter_presets(
             connection=con,
         )
         return removed, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def summarize_personal_tags(connection=None) -> list[dict[str, object]]:
+    """Aggregate all personal tags across reads, candidates, and saved filter presets."""
+
+    def _collect(con) -> list[dict[str, object]]:
+        stats: dict[str, dict[str, Any]] = {}
+
+        def _ensure_entry(tag_value: str) -> dict[str, Any]:
+            key = tag_value.casefold()
+            entry = stats.get(key)
+            if entry is None:
+                entry = {
+                    "read_count": 0,
+                    "shortlist_count": 0,
+                    "preset_count": 0,
+                    "variants": {},
+                }
+                stats[key] = entry
+            variants: dict[str, int] = entry["variants"]
+            variants[tag_value] = variants.get(tag_value, 0) + 1
+            return entry
+
+        read_rows = con.execute(
+            "SELECT tags FROM reads WHERE tags IS NOT NULL AND tags != '' AND tags != '[]'"
+        ).fetchall()
+        for item in read_rows:
+            raw_tags = item["tags"] if isinstance(item, Mapping) else item[0]
+            for tag_value in parse_stored_personal_tags(raw_tags):
+                entry = _ensure_entry(tag_value)
+                entry["read_count"] += 1
+
+        candidate_rows = con.execute(
+            "SELECT status, tags FROM candidates WHERE tags IS NOT NULL AND tags != '' AND tags != '[]'"
+        ).fetchall()
+        for item in candidate_rows:
+            status = str(
+                (item["status"] if isinstance(item, Mapping) else item[0]) or ""
+            )
+            raw_tags = item["tags"] if isinstance(item, Mapping) else item[1]
+            is_shortlist = status in ("saved", "imported")
+            for tag_value in parse_stored_personal_tags(raw_tags):
+                entry = _ensure_entry(tag_value)
+                if is_shortlist:
+                    entry["shortlist_count"] += 1
+
+        for preset in saved_filter_presets_list(connection=con):
+            filters = preset.get("filters")
+            if not isinstance(filters, Mapping):
+                continue
+            raw_tag = filters.get("tag")
+            if not isinstance(raw_tag, str):
+                continue
+            cleaned_tag = normalize_single_personal_tag(raw_tag)
+            if not cleaned_tag:
+                continue
+            entry = _ensure_entry(cleaned_tag)
+            entry["preset_count"] += 1
+
+        results: list[dict[str, object]] = []
+        for entry in stats.values():
+            variants = entry["variants"]
+            canonical = min(
+                variants.items(),
+                key=lambda pair: (-pair[1], pair[0]),
+            )[0]
+            read_count = int(entry["read_count"])
+            shortlist_count = int(entry["shortlist_count"])
+            preset_count = int(entry["preset_count"])
+            results.append(
+                {
+                    "tag": canonical,
+                    "read_count": read_count,
+                    "shortlist_count": shortlist_count,
+                    "total_count": read_count + shortlist_count,
+                    "preset_count": preset_count,
+                }
+            )
+
+        results.sort(
+            key=lambda item: (
+                -int(str(item["total_count"])),
+                -int(str(item["preset_count"])),
+                str(item["tag"]).casefold(),
+            )
+        )
+        return results
+
+    if connection is not None:
+        return _collect(connection)
+    with connect() as con:
+        return _collect(con)
+
+
+def rename_personal_tag(
+    from_tag: str,
+    to_tag: str,
+    *,
+    connection=None,
+) -> dict[str, object]:
+    """Atomically rename or merge a personal tag across reads, candidates, and presets."""
+
+    cleaned_from = normalize_single_personal_tag(from_tag)
+    cleaned_to = normalize_single_personal_tag(to_tag)
+    if not cleaned_from:
+        raise ValueError("Source tag is required.")
+    if not cleaned_to:
+        raise ValueError("New tag name is required.")
+    if len(cleaned_from) > MAX_PERSONAL_TAG_LENGTH or len(cleaned_to) > MAX_PERSONAL_TAG_LENGTH:
+        raise ValueError(PERSONAL_TAG_LENGTH_ERROR)
+    if cleaned_from == cleaned_to:
+        raise ValueError("New tag name must be different from the current tag.")
+
+    from_key = cleaned_from.casefold()
+    to_key = cleaned_to.casefold()
+
+    def _apply(con) -> dict[str, object]:
+        existing_keys = {
+            str(entry["tag"]).casefold()
+            for entry in summarize_personal_tags(connection=con)
+        }
+        merged = from_key != to_key and to_key in existing_keys
+
+        updated_reads = 0
+        read_rows = con.execute(
+            "SELECT id, tags FROM reads WHERE tags IS NOT NULL AND tags != '' AND tags != '[]'"
+        ).fetchall()
+        for item in read_rows:
+            read_id = int(item["id"] if isinstance(item, Mapping) else item[0])
+            raw_tags = item["tags"] if isinstance(item, Mapping) else item[1]
+            next_tags, changed = replace_personal_tag(raw_tags, cleaned_from, cleaned_to)
+            if changed:
+                con.execute(
+                    "UPDATE reads SET tags=? WHERE id=?",
+                    (json.dumps(next_tags, ensure_ascii=False), read_id),
+                )
+                updated_reads += 1
+
+        updated_candidates = 0
+        updated_shortlist = 0
+        candidate_rows = con.execute(
+            "SELECT id, status, tags FROM candidates WHERE tags IS NOT NULL AND tags != '' AND tags != '[]'"
+        ).fetchall()
+        for item in candidate_rows:
+            candidate_id = int(item["id"] if isinstance(item, Mapping) else item[0])
+            status = str(
+                (item["status"] if isinstance(item, Mapping) else item[1]) or ""
+            )
+            raw_tags = item["tags"] if isinstance(item, Mapping) else item[2]
+            next_tags, changed = replace_personal_tag(raw_tags, cleaned_from, cleaned_to)
+            if changed:
+                con.execute(
+                    "UPDATE candidates SET tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (json.dumps(next_tags, ensure_ascii=False), candidate_id),
+                )
+                updated_candidates += 1
+                if status in ("saved", "imported"):
+                    updated_shortlist += 1
+
+        presets = saved_filter_presets_list(connection=con)
+        updated_presets = 0
+        for preset in presets:
+            filters = preset.get("filters")
+            if not isinstance(filters, dict):
+                continue
+            raw_tag = filters.get("tag")
+            if not isinstance(raw_tag, str):
+                continue
+            cleaned_existing = normalize_single_personal_tag(raw_tag)
+            if not cleaned_existing:
+                continue
+            existing_key = cleaned_existing.casefold()
+            if existing_key == from_key or (existing_key == to_key and cleaned_existing != cleaned_to):
+                if cleaned_existing != cleaned_to or raw_tag != cleaned_to:
+                    filters["tag"] = cleaned_to
+                    updated_presets += 1
+        if updated_presets > 0:
+            presets = save_saved_filter_presets(presets, connection=con)
+
+        tags_summary = summarize_personal_tags(connection=con)
+        return {
+            "from_tag": cleaned_from,
+            "to_tag": cleaned_to,
+            "merged": merged,
+            "updated_reads": updated_reads,
+            "updated_candidates": updated_candidates,
+            "updated_shortlist": updated_shortlist,
+            "updated_presets": updated_presets,
+            "saved_filter_presets": presets,
+            "tags": tags_summary,
+        }
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def delete_personal_tag(
+    tag: str,
+    *,
+    connection=None,
+) -> dict[str, object]:
+    """Atomically delete a personal tag from reads, candidates, and preset tag filters."""
+
+    cleaned_tag = normalize_single_personal_tag(tag)
+    if not cleaned_tag:
+        raise ValueError("Tag is required.")
+    if len(cleaned_tag) > MAX_PERSONAL_TAG_LENGTH:
+        raise ValueError(PERSONAL_TAG_LENGTH_ERROR)
+
+    target_key = cleaned_tag.casefold()
+
+    def _apply(con) -> dict[str, object]:
+        updated_reads = 0
+        read_rows = con.execute(
+            "SELECT id, tags FROM reads WHERE tags IS NOT NULL AND tags != '' AND tags != '[]'"
+        ).fetchall()
+        for item in read_rows:
+            read_id = int(item["id"] if isinstance(item, Mapping) else item[0])
+            raw_tags = item["tags"] if isinstance(item, Mapping) else item[1]
+            next_tags, changed = remove_personal_tag(raw_tags, cleaned_tag)
+            if changed:
+                con.execute(
+                    "UPDATE reads SET tags=? WHERE id=?",
+                    (json.dumps(next_tags, ensure_ascii=False), read_id),
+                )
+                updated_reads += 1
+
+        updated_candidates = 0
+        updated_shortlist = 0
+        candidate_rows = con.execute(
+            "SELECT id, status, tags FROM candidates WHERE tags IS NOT NULL AND tags != '' AND tags != '[]'"
+        ).fetchall()
+        for item in candidate_rows:
+            candidate_id = int(item["id"] if isinstance(item, Mapping) else item[0])
+            status = str(
+                (item["status"] if isinstance(item, Mapping) else item[1]) or ""
+            )
+            raw_tags = item["tags"] if isinstance(item, Mapping) else item[2]
+            next_tags, changed = remove_personal_tag(raw_tags, cleaned_tag)
+            if changed:
+                con.execute(
+                    "UPDATE candidates SET tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (json.dumps(next_tags, ensure_ascii=False), candidate_id),
+                )
+                updated_candidates += 1
+                if status in ("saved", "imported"):
+                    updated_shortlist += 1
+
+        presets = saved_filter_presets_list(connection=con)
+        updated_presets = 0
+        for preset in presets:
+            filters = preset.get("filters")
+            if not isinstance(filters, dict):
+                continue
+            raw_tag = filters.get("tag")
+            if not isinstance(raw_tag, str):
+                continue
+            cleaned_existing = normalize_single_personal_tag(raw_tag)
+            if cleaned_existing and cleaned_existing.casefold() == target_key:
+                filters["tag"] = ""
+                updated_presets += 1
+        if updated_presets > 0:
+            presets = save_saved_filter_presets(presets, connection=con)
+
+        tags_summary = summarize_personal_tags(connection=con)
+        return {
+            "tag": cleaned_tag,
+            "updated_reads": updated_reads,
+            "updated_candidates": updated_candidates,
+            "updated_shortlist": updated_shortlist,
+            "updated_presets": updated_presets,
+            "saved_filter_presets": presets,
+            "tags": tags_summary,
+        }
 
     if connection is not None:
         return _apply(connection)

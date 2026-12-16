@@ -40,6 +40,7 @@ from .personal_tags import (
     PERSONAL_TAGS_COUNT_ERROR,
     PERSONAL_TAGS_TYPE_ERROR,
     normalize_personal_tags,
+    normalize_single_personal_tag,
 )
 from .database import (
     DEFAULT_DIGEST_APP_URLS,
@@ -66,10 +67,14 @@ from .database import (
     scheduler_fenced,
     transaction,
     is_book_author_muted,
+    follow_author,
+    followed_author_keys,
+    followed_authors_list,
     mute_author,
     muted_author_keys,
     muted_authors_list,
     earliest_completion_read_at_map,
+    unfollow_author,
     external_link_templates_list,
     fetch_earliest_read_at_map,
     fetch_read_completions_map,
@@ -77,8 +82,11 @@ from .database import (
     mutate_external_link_templates,
     save_external_link_templates,
     MAX_FILTER_PRESET_ID_LENGTH,
+    delete_personal_tag,
     mutate_saved_filter_presets,
+    rename_personal_tag,
     saved_filter_presets_list,
+    summarize_personal_tags,
     serialize_read_completion,
     sync_latest_completion_from_read,
     sync_read_from_completions,
@@ -4250,6 +4258,86 @@ class CandidateTagsIn(BaseModel):
         return self
 
 
+def _normalize_shortlist_position(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float):
+        return int(value) if value.is_integer() and value > 0 else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isdigit():
+            parsed = int(stripped)
+            return parsed if parsed > 0 else None
+    return None
+
+
+def _validate_shortlist_position(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise HTTPException(
+            400,
+            "Shortlist position must be a positive integer or null.",
+        )
+    return value
+
+
+class CandidateShortlistPositionIn(BaseModel):
+    shortlist_position: int | None = None
+
+    @field_validator("shortlist_position", mode="before")
+    @classmethod
+    def validate_shortlist_position(cls, value: Any) -> int | None:
+        return _validate_shortlist_position(value)
+
+    @model_validator(mode="after")
+    def require_shortlist_position_field(self) -> "CandidateShortlistPositionIn":
+        if "shortlist_position" not in self.model_fields_set:
+            raise HTTPException(400, "Provide shortlist_position to update")
+        return self
+
+
+def _validate_single_personal_tag(value: Any, *, empty_message: str) -> str:
+    if not isinstance(value, str):
+        raise HTTPException(400, empty_message)
+    cleaned = normalize_single_personal_tag(value)
+    if not cleaned:
+        raise HTTPException(400, empty_message)
+    if len(cleaned) > MAX_PERSONAL_TAG_LENGTH:
+        raise HTTPException(400, PERSONAL_TAG_LENGTH_ERROR)
+    return cleaned
+
+
+class TagRenameIn(BaseModel):
+    from_tag: str
+    to_tag: str
+
+    @field_validator("from_tag", mode="before")
+    @classmethod
+    def validate_from_tag(cls, value: Any) -> str:
+        return _validate_single_personal_tag(
+            value, empty_message="Source tag is required."
+        )
+
+    @field_validator("to_tag", mode="before")
+    @classmethod
+    def validate_to_tag(cls, value: Any) -> str:
+        return _validate_single_personal_tag(
+            value, empty_message="New tag name is required."
+        )
+
+
+class TagDeleteIn(BaseModel):
+    tag: str
+
+    @field_validator("tag", mode="before")
+    @classmethod
+    def validate_tag(cls, value: Any) -> str:
+        return _validate_single_personal_tag(value, empty_message="Tag is required.")
+
+
 class MarkReadIn(BaseModel):
     rating: int | float | None = None
     historical: bool = False
@@ -5148,6 +5236,9 @@ def _format_recommendation_item(
         formatted.get("first_publication_year")
     )
     formatted["page_count"] = parse_page_count(formatted.get("page_count"))
+    formatted["shortlist_position"] = _normalize_shortlist_position(
+        formatted.get("shortlist_position")
+    )
     formatted["explanation"] = normalize_explanation_items(
         _parse_json_list(formatted.get("explanation")),
         genres=formatted["genres"],
@@ -6510,6 +6601,11 @@ def _complete_tracked_recommendations(
         identity_context=identity_context,
         connection=connection,
     )
+    followed_keys = (
+        followed_author_keys(connection=connection)
+        if author_familiarity == "followed_authors"
+        else None
+    )
     pool_summary = prepared["pool_summary"]
     recommended_limit = prepared["recommended_limit"]
     effective_track = bool(
@@ -6647,6 +6743,7 @@ def _complete_tracked_recommendations(
                         item,
                         author_familiarity=author_familiarity,
                         read_author_keys=read_author_keys,
+                        followed_author_keys=followed_keys,
                     )
                 ]
                 fallback_other = [
@@ -6656,6 +6753,7 @@ def _complete_tracked_recommendations(
                         item,
                         author_familiarity=author_familiarity,
                         read_author_keys=read_author_keys,
+                        followed_author_keys=followed_keys,
                     )
                 ]
             if search and search.strip():
@@ -6932,6 +7030,7 @@ def _complete_tracked_recommendations(
                             item,
                             author_familiarity=author_familiarity,
                             read_author_keys=read_author_keys,
+                            followed_author_keys=followed_keys,
                         )
                     ]
                     non_recommended = [
@@ -6941,6 +7040,7 @@ def _complete_tracked_recommendations(
                             item,
                             author_familiarity=author_familiarity,
                             read_author_keys=read_author_keys,
+                            followed_author_keys=followed_keys,
                         )
                     ]
                 if search and search.strip():
@@ -11761,6 +11861,11 @@ def _recommendation_rows(
     read_author_keys = (
         getattr(read_identity_index, "read_author_keys", None) or frozenset()
     )
+    followed_keys = (
+        followed_author_keys(connection=connection)
+        if clean_author_familiarity == "followed_authors"
+        else None
+    )
     has_filters = bool(
         (search and search.strip())
         or (genre and genre.strip())
@@ -11888,6 +11993,7 @@ def _recommendation_rows(
                 started_series=started_series,
                 author_familiarity=clean_author_familiarity,
                 read_author_keys=read_author_keys,
+                followed_author_keys=followed_keys,
             )
         ]
     if similar_to_read is not None or similar_to_candidate is not None:
@@ -12255,7 +12361,7 @@ def recommendations(
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,
     series_mode: Annotated[Literal["all", "standalone", "started_series", "series_starter"] | None, Query()] = None,
-    author_familiarity: Annotated[Literal["all", "read_authors", "new_authors"] | None, Query()] = None,
+    author_familiarity: Annotated[Literal["all", "read_authors", "new_authors", "followed_authors"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
     published_after: Annotated[str | None, Query()] = None,
@@ -12918,7 +13024,21 @@ def _apply_feedback(
                 "id": candidate_id,
                 "status": status,
             }
-        con.execute("UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (status,candidate_id))
+        leaving_shortlist = previous_status in {"saved", "imported"} and status not in {
+            "saved",
+            "imported",
+        }
+        if leaving_shortlist:
+            con.execute(
+                "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (status, candidate_id),
+            )
+            _compact_shortlist_positions_in_connection(con)
+        else:
+            con.execute(
+                "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (status, candidate_id),
+            )
         feedback_id = con.execute(
             "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
             (candidate_id, payload.action, previous_status),
@@ -13077,6 +13197,125 @@ def update_candidate_tags(candidate_id: int, payload: CandidateTagsIn):
         "status": status,
         "job_id": None,
     }
+
+
+def _compact_shortlist_positions_in_connection(con) -> list[dict[str, int]]:
+    ranked_rows = con.execute(
+        "SELECT id, shortlist_position FROM candidates "
+        "WHERE status IN ('saved','imported') AND shortlist_position IS NOT NULL "
+        "ORDER BY shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
+    ).fetchall()
+    positions: list[dict[str, int]] = []
+    for expected_pos, item in enumerate(ranked_rows, start=1):
+        row_id = int(item["id"])
+        if item["shortlist_position"] != expected_pos:
+            con.execute(
+                "UPDATE candidates SET shortlist_position=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (expected_pos, row_id),
+            )
+        positions.append({"id": row_id, "shortlist_position": expected_pos})
+    return positions
+
+
+@app.put("/api/recommendations/{candidate_id}/shortlist-position")
+def update_candidate_shortlist_position(
+    candidate_id: int, payload: CandidateShortlistPositionIn
+):
+    """Set or clear a shortlisted candidate's custom position atomically without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    target_position = payload.shortlist_position
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status, shortlist_position FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        status = str(existing["status"] or "")
+        if status not in {"saved", "imported"}:
+            raise HTTPException(
+                400,
+                "Only shortlisted books can be reordered.",
+            )
+        shortlisted_rows = con.execute(
+            "SELECT id, shortlist_position FROM candidates "
+            "WHERE status IN ('saved','imported') "
+            "ORDER BY CASE WHEN shortlist_position IS NULL THEN 1 ELSE 0 END, "
+            "shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
+        ).fetchall()
+        current_positions: dict[int, int | None] = {
+            int(item["id"]): _normalize_shortlist_position(item["shortlist_position"])
+            for item in shortlisted_rows
+        }
+        if target_position is None:
+            if current_positions.get(candidate_id) is not None:
+                con.execute(
+                    "UPDATE candidates SET shortlist_position=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (candidate_id,),
+                )
+            positions = _compact_shortlist_positions_in_connection(con)
+            final_position: int | None = None
+        else:
+            total_count = len(shortlisted_rows)
+            clamped_target = max(1, min(target_position, total_count))
+            ranked_ids = [
+                int(item["id"])
+                for item in shortlisted_rows
+                if current_positions[int(item["id"])] is not None
+                and int(item["id"]) != candidate_id
+            ]
+            unranked_ids = [
+                int(item["id"])
+                for item in shortlisted_rows
+                if current_positions[int(item["id"])] is None
+                and int(item["id"]) != candidate_id
+            ]
+            needed_before = clamped_target - 1
+            if len(ranked_ids) < needed_before:
+                promote_count = needed_before - len(ranked_ids)
+                ranked_ids.extend(unranked_ids[:promote_count])
+            ranked_ids.insert(needed_before, candidate_id)
+            positions = []
+            for pos, row_id in enumerate(ranked_ids, start=1):
+                if current_positions.get(row_id) != pos:
+                    con.execute(
+                        "UPDATE candidates SET shortlist_position=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (pos, row_id),
+                    )
+                positions.append({"id": row_id, "shortlist_position": pos})
+            final_position = clamped_target
+    return {
+        "id": candidate_id,
+        "shortlist_position": final_position,
+        "status": status,
+        "positions": positions,
+        "job_id": None,
+    }
+
+
+@app.get("/api/tags")
+def list_personal_tags():
+    """Return every unique personal tag in the active profile with read, shortlist, total, and preset counts."""
+    return {"tags": summarize_personal_tags()}
+
+
+@app.post("/api/tags/rename")
+def rename_personal_tag_endpoint(payload: TagRenameIn):
+    """Atomically rename or merge a personal tag across reads, candidates, and saved filter presets."""
+    try:
+        return rename_personal_tag(payload.from_tag, payload.to_tag)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/tags/delete")
+def delete_personal_tag_endpoint(payload: TagDeleteIn):
+    """Atomically remove a personal tag from reads, candidates, and saved filter presets."""
+    try:
+        return delete_personal_tag(payload.tag)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 def _undo_feedback_in_connection(
@@ -13433,7 +13672,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             ),
         )
         con.execute(
-            "UPDATE candidates SET status='read',updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE candidates SET status='read',shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (candidate_id,),
         )
         projected_read = read_identity_rows_with_current_verified_work_ids(
@@ -13468,6 +13707,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             ).fetchone()
             if refreshed_tags_row is not None:
                 read = {**dict(read), "tags": refreshed_tags_row["tags"]}
+        _compact_shortlist_positions_in_connection(con)
         reconcile_hidden_candidates(
             con,
             candidate_ids=[candidate_id, *transitioned_shortlist_ids],
@@ -17739,6 +17979,7 @@ def safe_settings(
         "associations": safe_association_settings(connection, private),
         "llm_rerank": safe_llm_rerank_settings(connection, private),
         "muted_authors": muted_authors_list(connection=connection, private=private),
+        "followed_authors": followed_authors_list(connection=connection, private=private),
         "external_link_templates": external_link_templates_list(
             connection=connection, private=private
         ),
@@ -17815,7 +18056,12 @@ def add_muted_author(payload: MutedAuthorIn):
         entry, updated, added = mute_author(payload.author)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return {"muted": entry, "added": added, "muted_authors": updated}
+    return {
+        "muted": entry,
+        "added": added,
+        "muted_authors": updated,
+        "followed_authors": followed_authors_list(),
+    }
 
 
 @app.post("/api/settings/muted-authors/unmute")
@@ -17825,6 +18071,41 @@ def remove_muted_author(payload: MutedAuthorUnmuteIn):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"removed": removed, "unmuted": removed_entry, "muted_authors": updated}
+
+
+class FollowedAuthorIn(BaseModel):
+    author: str = Field(min_length=1, max_length=256)
+
+
+class FollowedAuthorUnfollowIn(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+
+
+@app.post("/api/settings/followed-authors")
+def add_followed_author(payload: FollowedAuthorIn):
+    try:
+        entry, updated, added = follow_author(payload.author)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "followed": entry,
+        "added": added,
+        "followed_authors": updated,
+        "muted_authors": muted_authors_list(),
+    }
+
+
+@app.post("/api/settings/followed-authors/unfollow")
+def remove_followed_author(payload: FollowedAuthorUnfollowIn):
+    try:
+        removed_entry, updated, removed = unfollow_author(payload.key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "removed": removed,
+        "unfollowed": removed_entry,
+        "followed_authors": updated,
+    }
 
 
 class ExternalLinkTemplateIn(BaseModel):
@@ -18341,7 +18622,7 @@ def api_recommendations(
     source_id: Annotated[int | None, Query(ge=1)] = None,
     length: Annotated[str | None, Query(max_length=20)] = None,
     series_mode: Annotated[Literal["all", "standalone", "started_series", "series_starter"] | None, Query()] = None,
-    author_familiarity: Annotated[Literal["all", "read_authors", "new_authors"] | None, Query()] = None,
+    author_familiarity: Annotated[Literal["all", "read_authors", "new_authors", "followed_authors"] | None, Query()] = None,
     similar_to_read: Annotated[int | None, Query(ge=1)] = None,
     similar_to_candidate: Annotated[int | None, Query(ge=1)] = None,
     published_after: Annotated[str | None, Query()] = None,

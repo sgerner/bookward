@@ -4821,6 +4821,23 @@ describe("genre exclusion URL state and query serialization", () => {
       authorFamiliarity: "new_authors",
     });
 
+    const followedAuthorsDiscover = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      authorFamiliarity: "followed_authors",
+    });
+    expect(followedAuthorsDiscover.pathname + followedAuthorsDiscover.search).toBe(
+      "/?author_familiarity=followed_authors",
+    );
+    expect(readUrlViewState(followedAuthorsDiscover)).toEqual({
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      discoverSourceId: null,
+      similarToRead: null,
+      similarToCandidate: null,
+      authorFamiliarity: "followed_authors",
+    });
+
     const resetAll = buildViewUrl(readAuthorsDiscover, {
       view: "discover",
       authorFamiliarity: "all",

@@ -4918,7 +4918,7 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
         chunk = matched_ids[start : start + 400]
         placeholders = ",".join("?" for _ in chunk)
         con.execute(
-            f"UPDATE candidates SET status='read',updated_at=CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
+            f"UPDATE candidates SET status='read',shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
             chunk,
         )
     if tags_by_read_id:
@@ -4943,6 +4943,18 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                 con.execute(
                     "UPDATE reads SET tags=? WHERE id=?",
                     (json.dumps(merged_tags, ensure_ascii=False), read_id),
+                )
+    if matched_ids:
+        ranked_rows = con.execute(
+            "SELECT id, shortlist_position FROM candidates "
+            "WHERE status IN ('saved','imported') AND shortlist_position IS NOT NULL "
+            "ORDER BY shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
+        ).fetchall()
+        for expected_pos, row in enumerate(ranked_rows, start=1):
+            if row["shortlist_position"] != expected_pos:
+                con.execute(
+                    "UPDATE candidates SET shortlist_position=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (expected_pos, int(row["id"])),
                 )
     return matched_ids
 

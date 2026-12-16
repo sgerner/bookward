@@ -13,7 +13,9 @@ import {
   normalizePersonalTag,
   normalizePersonalTags,
   parsePersonalTagsPayload,
+  parseSinglePersonalTagPayload,
   removePersonalTag,
+  replacePersonalTagInList,
 } from "./personal-tags";
 import { matchesReadingHistorySearch } from "./reading-history-metadata";
 
@@ -113,5 +115,33 @@ describe("personal-tags helpers", () => {
     expect(matchesReadingHistorySearch(readItem, "book-club")).toBe(true);
     expect(matchesReadingHistorySearch(readItem, "BARCELONA")).toBe(true);
     expect(matchesReadingHistorySearch(readItem, "library-hold")).toBe(false);
+  });
+
+  it("validates single tag payloads and replaces/merges tags in lists", () => {
+    expect(parseSinglePersonalTagPayload("  sci-fi  ", "Tag required.")).toEqual({
+      ok: true,
+      value: "sci-fi",
+    });
+    expect(parseSinglePersonalTagPayload("   ", "Tag required.")).toEqual({
+      ok: false,
+      message: "Tag required.",
+    });
+    expect(
+      parseSinglePersonalTagPayload(
+        "x".repeat(MAX_PERSONAL_TAG_LENGTH + 1),
+        "Tag required.",
+      ),
+    ).toEqual({
+      ok: false,
+      message: PERSONAL_TAG_LENGTH_VALIDATION_MESSAGE,
+    });
+
+    expect(
+      replacePersonalTagInList(
+        ["sci-fi-favorites", "sci-fi", "book-club"],
+        "SCI-FI-FAVORITES",
+        "sci-fi",
+      ),
+    ).toEqual(["sci-fi", "book-club"]);
   });
 });

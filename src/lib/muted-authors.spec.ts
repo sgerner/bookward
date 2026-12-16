@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+	buildFollowedAuthorKeySet,
 	buildMutedAuthorKeySet,
 	extractAuthorMatchKeys,
+	extractPrimaryFollowedAuthor,
 	extractPrimaryMutedAuthor,
+	isAuthorFollowed,
 	isAuthorMuted,
 	normalizeMutedAuthorKey
 } from './muted-authors.js';
@@ -228,5 +231,47 @@ describe('notification channels muted author undo banners', () => {
 
 		channels.clearUndoKey('undo-mute-tamsyn muir');
 		expect(channels.getState().undoBanners).toHaveLength(0);
+	});
+
+	it('matches followed authors with Latin folding and creates follow/unfollow undo banners', () => {
+		expect(extractPrimaryFollowedAuthor('José Saramago')).toEqual({
+			key: 'jose saramago',
+			name: 'José Saramago'
+		});
+		const followedKeys = buildFollowedAuthorKeySet([
+			{ key: 'jose saramago', name: 'José Saramago' },
+			{ key: 'nk jemisin', name: 'N. K. Jemisin' }
+		]);
+		expect(isAuthorFollowed('Jose Saramago', followedKeys)).toBe(true);
+		expect(isAuthorFollowed('N. K. Jemisin & Guest', followedKeys)).toBe(true);
+		expect(isAuthorFollowed('Tamsyn Muir', followedKeys)).toBe(false);
+
+		const channels = createNotificationChannels(undefined, { autoDismiss: false });
+		channels.applyForm({
+			message: 'Following N. K. Jemisin.',
+			undo_followed_author: { key: 'nk jemisin', name: 'N. K. Jemisin', action: 'follow' },
+			undo_label: 'following N. K. Jemisin'
+		});
+
+		let state = channels.getState();
+		expect(state.undoBanners).toHaveLength(1);
+		expect(state.undoBanners[0]).toMatchObject({
+			key: 'undo-follow-nk jemisin',
+			followedAuthor: { key: 'nk jemisin', name: 'N. K. Jemisin', action: 'follow' },
+			message: 'Following N. K. Jemisin.'
+		});
+
+		channels.applyForm({
+			message: 'Unfollowed N. K. Jemisin.',
+			undo_followed_author: { key: 'nk jemisin', name: 'N. K. Jemisin', action: 'unfollow' },
+			undo_label: 'unfollowing N. K. Jemisin'
+		});
+		state = channels.getState();
+		expect(state.undoBanners).toHaveLength(1);
+		expect(state.undoBanners[0]).toMatchObject({
+			key: 'undo-follow-nk jemisin',
+			followedAuthor: { key: 'nk jemisin', name: 'N. K. Jemisin', action: 'unfollow' },
+			message: 'Unfollowed N. K. Jemisin.'
+		});
 	});
 });

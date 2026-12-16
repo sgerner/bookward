@@ -133,3 +133,114 @@ export function removePersonalTag(
     (tag) => tag.toLowerCase() !== key,
   );
 }
+
+export type PersonalTagSummary = {
+  tag: string;
+  read_count: number;
+  shortlist_count: number;
+  total_count: number;
+  preset_count: number;
+};
+
+export type TagRenameResult = {
+  from_tag: string;
+  to_tag: string;
+  merged: boolean;
+  updated_reads: number;
+  updated_candidates: number;
+  updated_shortlist: number;
+  updated_presets: number;
+  saved_filter_presets: unknown[];
+  tags: PersonalTagSummary[];
+};
+
+export type TagDeleteResult = {
+  tag: string;
+  updated_reads: number;
+  updated_candidates: number;
+  updated_shortlist: number;
+  updated_presets: number;
+  saved_filter_presets: unknown[];
+  tags: PersonalTagSummary[];
+};
+
+export function parseSinglePersonalTagPayload(
+  value: unknown,
+  emptyMessage: string,
+): { ok: true; value: string } | { ok: false; message: string } {
+  if (typeof value !== "string") {
+    return { ok: false, message: emptyMessage };
+  }
+  const parsed = parsePersonalTagsPayload([value]);
+  if (!parsed.ok) {
+    return parsed;
+  }
+  const cleaned = parsed.value[0] ?? "";
+  if (!cleaned) {
+    return { ok: false, message: emptyMessage };
+  }
+  return { ok: true, value: cleaned };
+}
+
+export function normalizePersonalTagSummaries(
+  raw: unknown,
+): PersonalTagSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const results: PersonalTagSummary[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    const tag =
+      typeof record.tag === "string" ? normalizePersonalTag(record.tag) : "";
+    if (!tag) continue;
+    const readCount =
+      typeof record.read_count === "number" && Number.isFinite(record.read_count)
+        ? Math.max(0, Math.trunc(record.read_count))
+        : 0;
+    const shortlistCount =
+      typeof record.shortlist_count === "number" &&
+      Number.isFinite(record.shortlist_count)
+        ? Math.max(0, Math.trunc(record.shortlist_count))
+        : 0;
+    const totalCount =
+      typeof record.total_count === "number" &&
+      Number.isFinite(record.total_count)
+        ? Math.max(0, Math.trunc(record.total_count))
+        : readCount + shortlistCount;
+    const presetCount =
+      typeof record.preset_count === "number" &&
+      Number.isFinite(record.preset_count)
+        ? Math.max(0, Math.trunc(record.preset_count))
+        : 0;
+    results.push({
+      tag,
+      read_count: readCount,
+      shortlist_count: shortlistCount,
+      total_count: totalCount,
+      preset_count: presetCount,
+    });
+  }
+  return results;
+}
+
+export function replacePersonalTagInList(
+  currentTags: readonly string[] | undefined | null,
+  fromTag: string,
+  toTag: string,
+): string[] {
+  const fromKey = normalizePersonalTag(fromTag).toLowerCase();
+  const cleanedTo = normalizePersonalTag(toTag);
+  if (!fromKey || !cleanedTo) {
+    return normalizePersonalTags(currentTags ?? []);
+  }
+  const toKey = cleanedTo.toLowerCase();
+  const replaced = (currentTags ?? []).map((raw) => {
+    const cleaned = normalizePersonalTag(raw);
+    const key = cleaned.toLowerCase();
+    if (key === fromKey || key === toKey) {
+      return cleanedTo;
+    }
+    return cleaned;
+  });
+  return normalizePersonalTags(replaced);
+}

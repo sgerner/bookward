@@ -9,12 +9,14 @@
   import { fade, fly, scale } from "svelte/transition";
   import {
     ArrowRight,
+    ArrowUpToLine,
     Bell,
     BookOpen,
     BookX,
     Bookmark,
     Check,
     ChevronDown,
+    ChevronUp,
     CircleQuestionMark,
     CircleUserRound,
     Clock,
@@ -36,6 +38,8 @@
     ThumbsDown,
     Upload,
     UserCheck,
+    UserMinus,
+    UserPlus,
     VolumeX,
     X,
   } from "@lucide/svelte";
@@ -55,14 +59,18 @@
   import ToggleButtonGroup from "#lib/components/ToggleButtonGroup.svelte";
   import type { ApiTokenCopyStatus } from "#lib/api-token-clipboard.js";
   import {
+    buildFollowedAuthorKeySet,
     buildMutedAuthorKeySet,
+    extractPrimaryFollowedAuthor,
     extractPrimaryMutedAuthor,
+    isAuthorFollowed,
     isAuthorMuted,
   } from "#lib/muted-authors.js";
   import { formatReadingSourceProvider } from "#lib/reading-sources.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
   import {
     formatSavedWaitTime,
+    normalizeShortlistPosition,
     normalizeShortlistSort,
     pickRandomShortlistBook,
     sortShortlistBooks,
@@ -110,6 +118,9 @@
     hasPersonalTag,
     normalizePersonalTags,
     removePersonalTag,
+    replacePersonalTagInList,
+    type TagDeleteResult,
+    type TagRenameResult,
   } from "#lib/personal-tags.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import {
@@ -232,6 +243,7 @@
   import {
     getSharedRatingSession,
     removeCachedReadingHistoryItem,
+    transformCachedReadingHistoryTags,
   } from "#lib/components/reader/shared-rating-session.js";
   import type {
     ActionDeltaPayload,
@@ -501,7 +513,12 @@
   let settingsChunkLoading = $state(false);
   let settingsChunkError = $state("");
   let pendingSettingsSectionId = $state<
-    "librarr-settings" | "external-links-settings" | "csv-import-settings" | null
+    | "librarr-settings"
+    | "external-links-settings"
+    | "csv-import-settings"
+    | "personal-tags-settings"
+    | "followed-authors-settings"
+    | null
   >(null);
   let readingHistoryChunkLoading = $state(false);
   let readingHistoryChunkError = $state("");
@@ -705,7 +722,14 @@
   let measuredSynopses = $state(new Set<number>());
   let overflowingSynopses = $state(new Set<number>());
   let openReadMenuId = $state<number | null>(null);
-  let pendingSettingsAnchorId = $state<"librarr-settings" | "external-links-settings" | "csv-import-settings" | null>(null);
+  let pendingSettingsAnchorId = $state<
+    | "librarr-settings"
+    | "external-links-settings"
+    | "csv-import-settings"
+    | "personal-tags-settings"
+    | "followed-authors-settings"
+    | null
+  >(null);
   const DISCOVER_PAGE_SIZE = 8;
   const DECISION_PAGE_SIZE = 24;
   const FILTER_DEBOUNCE_MS = 180;
@@ -1268,6 +1292,13 @@
   let pendingBookTagsIds = $state<Set<number>>(new Set());
   let bookTagsEpoch = 0;
   let bookSavedAtOverrides = $state<Record<number, string | null>>({});
+  let bookShortlistPositionOverrides = $state<Record<number, number | null>>({});
+  let shortlistPositionDrafts = $state<Record<number, string>>({});
+  let shortlistPositionErrors = $state<Record<number, string>>({});
+  let pendingShortlistPosition = $state(false);
+  let shortlistPositionEpoch = 0;
+  let shortlistPositionAnnouncement = $state("");
+  let shortlistPositionAnnouncementSeq = $state(0);
   const hasUncommittedBookStatusOverrides = $derived(
     Object.keys(bookStatusOverrides).length > 0,
   );
@@ -1823,7 +1854,9 @@
         ? book.known_author === true
         : selectedAuthorFamiliarity === "new_authors"
           ? book.known_author !== true
-          : true;
+          : selectedAuthorFamiliarity === "followed_authors"
+            ? isAuthorFollowed(book.author, followedAuthorKeys)
+            : true;
     const tags = book.tags ?? [];
     return (
       matchesSeriesMode &&
@@ -1852,11 +1885,13 @@
     const note = bookNoteOverrides[book.id];
     const tags = bookTagsOverrides[book.id];
     const savedAtOverride = bookSavedAtOverrides[book.id];
+    const shortlistPosOverride = bookShortlistPositionOverrides[book.id];
     const patched =
       status === undefined &&
       note === undefined &&
       tags === undefined &&
-      savedAtOverride === undefined
+      savedAtOverride === undefined &&
+      shortlistPosOverride === undefined
         ? book
         : {
             ...book,
@@ -1864,6 +1899,9 @@
             ...(note !== undefined ? { note } : {}),
             ...(tags !== undefined ? { tags } : {}),
             ...(savedAtOverride !== undefined ? { saved_at: savedAtOverride } : {}),
+            ...(shortlistPosOverride !== undefined
+              ? { shortlist_position: shortlistPosOverride }
+              : {}),
           };
     return normalizeBookProvenance(patched);
   }
@@ -1877,11 +1915,13 @@
     const note = bookNoteOverrides[book.id];
     const tags = bookTagsOverrides[book.id];
     const savedAtOverride = bookSavedAtOverrides[book.id];
+    const shortlistPosOverride = bookShortlistPositionOverrides[book.id];
     const nextBook =
       status === undefined &&
       note === undefined &&
       tags === undefined &&
-      savedAtOverride === undefined
+      savedAtOverride === undefined &&
+      shortlistPosOverride === undefined
         ? book
         : {
             ...book,
@@ -1889,6 +1929,9 @@
             ...(note !== undefined ? { note } : {}),
             ...(tags !== undefined ? { tags } : {}),
             ...(savedAtOverride !== undefined ? { saved_at: savedAtOverride } : {}),
+            ...(shortlistPosOverride !== undefined
+              ? { shortlist_position: shortlistPosOverride }
+              : {}),
           };
     if (nextBook.status !== "recommended") {
       return nextBook.recommendation_run_id
@@ -1935,6 +1978,11 @@
     bookTagInputs = {};
     bookTagErrors = {};
     pendingBookTagsIds = new Set();
+    shortlistPositionEpoch += 1;
+    bookShortlistPositionOverrides = {};
+    shortlistPositionDrafts = {};
+    shortlistPositionErrors = {};
+    pendingShortlistPosition = false;
   }
   function clearBookTagError(bookId: number) {
     if (!(bookId in bookTagErrors)) return;
@@ -2617,6 +2665,10 @@
   const mutedAuthorKeys = $derived(
     buildMutedAuthorKeySet(workspaceProfile.muted_authors),
   );
+  const followedAuthors = $derived(workspaceProfile.followed_authors ?? []);
+  const followedAuthorKeys = $derived(
+    buildFollowedAuthorKeySet(followedAuthors),
+  );
   const activeDigestReviewBooks = $derived.by(() => {
     if (Array.isArray(workspaceDigestBooks)) {
       return overlayDigestRunIds(workspaceDigestBooks, [
@@ -2956,6 +3008,14 @@
       effectiveBooks: allBooks,
     }),
   );
+  const allShortlistCustomOrder = $derived(
+    sortShortlistBooks(savedBooks, "custom"),
+  );
+  const globalShortlistPositionById = $derived(
+    new Map(
+      allShortlistCustomOrder.map((book, idx) => [book.id, idx + 1] as const),
+    ),
+  );
   const shortlistBooks = $derived.by(() =>
     sortShortlistBooks(
       savedBooks.filter((book) =>
@@ -2977,6 +3037,149 @@
       shortlistSort,
     ),
   );
+  const shortlistFiltersHideItems = $derived(
+    shortlistBooks.length < savedBooks.length,
+  );
+
+  function clearShortlistPositionDraft(bookId: number) {
+    if (!(bookId in shortlistPositionDrafts)) return;
+    const next = { ...shortlistPositionDrafts };
+    delete next[bookId];
+    shortlistPositionDrafts = next;
+  }
+
+  function clearShortlistPositionError(bookId: number) {
+    if (!(bookId in shortlistPositionErrors)) return;
+    const next = { ...shortlistPositionErrors };
+    delete next[bookId];
+    shortlistPositionErrors = next;
+  }
+
+  function focusShortlistReorderControl(
+    bookId: number,
+    controlKind: "input" | "top" | "up" | "down",
+  ) {
+    if (typeof document === "undefined") return;
+    const selector =
+      controlKind === "up"
+        ? `[data-shortlist-move-up="${bookId}"]`
+        : controlKind === "down"
+          ? `[data-shortlist-move-down="${bookId}"]`
+          : `[data-shortlist-position-input="${bookId}"]`;
+    const preferred = document.querySelector<HTMLElement>(selector);
+    if (
+      preferred &&
+      !(preferred instanceof HTMLButtonElement && preferred.disabled)
+    ) {
+      preferred.focus();
+      return;
+    }
+    const fallback = document.querySelector<HTMLInputElement>(
+      `[data-shortlist-position-input="${bookId}"]`,
+    );
+    fallback?.focus();
+  }
+
+  async function updateShortlistPosition(
+    book: PageBook,
+    targetPosition: number,
+    controlKind: "input" | "top" | "up" | "down",
+  ) {
+    if (pendingShortlistPosition) return;
+    const totalCount = allShortlistCustomOrder.length;
+    if (totalCount === 0) return;
+    const clampedTarget = Math.max(1, Math.min(Math.trunc(targetPosition), totalCount));
+    const currentGlobalPos = globalShortlistPositionById.get(book.id) ?? 1;
+    const hasExplicitRank = normalizeShortlistPosition(book.shortlist_position) !== null;
+    clearShortlistPositionDraft(book.id);
+    clearShortlistPositionError(book.id);
+    if (clampedTarget === currentGlobalPos && hasExplicitRank) {
+      return;
+    }
+    const capturedEpoch = shortlistPositionEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== shortlistPositionEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    pendingShortlistPosition = true;
+    try {
+      const response = await fetch(
+        `/api/recommendations/${book.id}/shortlist-position`,
+        {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify({ shortlist_position: clampedTarget }),
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        shortlist_position?: number | null;
+        positions?: Array<{ id: number; shortlist_position: number | null }>;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Shortlist position could not be saved."),
+        );
+      }
+      const nextOverrides: Record<number, number | null> = {
+        ...bookShortlistPositionOverrides,
+      };
+      if (Array.isArray(payload.positions) && payload.positions.length > 0) {
+        for (const entry of payload.positions) {
+          if (typeof entry.id === "number" && Number.isInteger(entry.id)) {
+            nextOverrides[entry.id] = normalizeShortlistPosition(
+              entry.shortlist_position,
+            );
+          }
+        }
+      } else {
+        nextOverrides[book.id] =
+          normalizeShortlistPosition(payload.shortlist_position) ?? clampedTarget;
+      }
+      bookShortlistPositionOverrides = nextOverrides;
+      const persistedPos =
+        normalizeShortlistPosition(payload.shortlist_position) ?? clampedTarget;
+      shortlistPositionAnnouncement = `Moved ${book.title} to position #${persistedPos} of ${totalCount}.`;
+      shortlistPositionAnnouncementSeq += 1;
+      pendingShortlistPosition = false;
+      await tick();
+      if (!isStale()) {
+        focusShortlistReorderControl(book.id, controlKind);
+      }
+    } catch (error) {
+      if (isStale()) return;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Shortlist position could not be saved.",
+      );
+      shortlistPositionErrors = {
+        ...shortlistPositionErrors,
+        [book.id]: errorMessage,
+      };
+      announceActionError(errorMessage);
+    } finally {
+      if (!isStale()) {
+        pendingShortlistPosition = false;
+      }
+    }
+  }
+
+  function commitShortlistPositionDraft(book: PageBook) {
+    if (pendingShortlistPosition) return;
+    if (!(book.id in shortlistPositionDrafts)) return;
+    const raw = shortlistPositionDrafts[book.id] ?? "";
+    const cleaned = raw.trim().replace(/^#/, "").trim();
+    clearShortlistPositionDraft(book.id);
+    if (!/^\d+$/.test(cleaned)) return;
+    const parsed = Number.parseInt(cleaned, 10);
+    if (!Number.isInteger(parsed) || parsed < 1) return;
+    void updateShortlistPosition(book, parsed, "input");
+  }
   const spotlightBook = $derived(
     spotlightBookId === null
       ? null
@@ -4120,7 +4323,12 @@
   function requestSettingsView(
     options: {
       clearError?: boolean;
-      focusSectionId?: "librarr-settings" | "external-links-settings" | "csv-import-settings";
+      focusSectionId?:
+        | "librarr-settings"
+        | "external-links-settings"
+        | "csv-import-settings"
+        | "personal-tags-settings"
+        | "followed-authors-settings";
       retryFocusContext?: RetryFocusContext | null;
     } = {},
   ) {
@@ -4730,7 +4938,12 @@
     await goto(refreshUrl, { replace: true, reset: false, refreshAll: true });
   }
   async function jumpToSettingsSection(
-    sectionId: "librarr-settings" | "external-links-settings" | "csv-import-settings",
+    sectionId:
+      | "librarr-settings"
+      | "external-links-settings"
+      | "csv-import-settings"
+      | "personal-tags-settings"
+      | "followed-authors-settings",
   ) {
     go("settings");
     await requestSettingsView({
@@ -4746,6 +4959,84 @@
   }
   async function goToCsvImportSettings() {
     await jumpToSettingsSection("csv-import-settings");
+  }
+  async function goToPersonalTagsSettings() {
+    await jumpToSettingsSection("personal-tags-settings");
+  }
+
+  function handlePersonalTagsMutated(
+    mutation:
+      | { kind: "rename"; result: TagRenameResult }
+      | { kind: "delete"; result: TagDeleteResult },
+  ) {
+    const transformTags = (tags: readonly string[] | undefined | null) =>
+      mutation.kind === "rename"
+        ? replacePersonalTagInList(
+            tags,
+            mutation.result.from_tag,
+            mutation.result.to_tag,
+          )
+        : removePersonalTag(tags, mutation.result.tag);
+
+    const mapBookTags = (book: PageBook): PageBook => {
+      const current = Array.isArray(book.tags) ? book.tags : [];
+      if (current.length === 0) return book;
+      const updated = transformTags(current);
+      const changed =
+        updated.length !== current.length ||
+        updated.some((tag, index) => tag !== current[index]);
+      return changed ? { ...book, tags: updated } : book;
+    };
+
+    workspaceShortlistBooks = workspaceShortlistBooks.map(mapBookTags);
+    workspaceDiscoverBooks = workspaceDiscoverBooks.map(mapBookTags);
+    workspaceDecisions = workspaceDecisions.map(mapBookTags);
+    additionalDiscoverBooks = additionalDiscoverBooks.map(mapBookTags);
+    additionalDecisionBooks = additionalDecisionBooks.map(mapBookTags);
+    queriedDecisionBooks = queriedDecisionBooks.map(mapBookTags);
+    if (detachedBooks.size > 0) {
+      const nextDetached = new Map<number, PageBook>();
+      for (const [id, book] of detachedBooks.entries()) {
+        nextDetached.set(id, mapBookTags(book));
+      }
+      detachedBooks = nextDetached;
+    }
+    if (Object.keys(bookTagsOverrides).length > 0) {
+      const nextOverrides: Record<number, string[]> = {};
+      for (const [key, value] of Object.entries(bookTagsOverrides)) {
+        nextOverrides[Number(key)] = transformTags(value);
+      }
+      bookTagsOverrides = nextOverrides;
+    }
+
+    transformCachedReadingHistoryTags(readingHistoryCacheKey, transformTags);
+
+    const nextPresets = normalizeSavedFilterPresets(
+      mutation.result.saved_filter_presets,
+    );
+    workspaceProfile = {
+      ...workspaceProfile,
+      saved_filter_presets: nextPresets,
+    };
+
+    const currentSavedTag = savedTag.trim();
+    if (currentSavedTag) {
+      if (
+        mutation.kind === "rename" &&
+        currentSavedTag.toLowerCase() ===
+          mutation.result.from_tag.toLowerCase()
+      ) {
+        savedTag = mutation.result.to_tag;
+      } else if (
+        mutation.kind === "delete" &&
+        currentSavedTag.toLowerCase() === mutation.result.tag.toLowerCase()
+      ) {
+        savedTag = "";
+      }
+    }
+  }
+  async function goToFollowedAuthorsSettings() {
+    await jumpToSettingsSection("followed-authors-settings");
   }
   function announceActionError(message: string) {
     notifications.announceError(message);
@@ -5645,6 +5936,13 @@
             reconciledMutedDiscover.filteredDiscoverOffset;
           prunedMutedDiscover = true;
         }
+      }
+      if (
+        Array.isArray(delta.profile.followed_authors) &&
+        discoverAuthorFamiliarity === "followed_authors" &&
+        filteredDiscoverLoadedKey === activeDiscoverFilterKey
+      ) {
+        filteredDiscoverLoadedKey = "";
       }
     }
     if (delta.apiTokenAdded) {
@@ -6895,21 +7193,34 @@
       const primary = extractPrimaryMutedAuthor(book.author);
       if (!primary) return undefined;
       const previous = [...(workspaceProfile.muted_authors ?? [])];
+      const previousFollowed = [...(workspaceProfile.followed_authors ?? [])];
       const wasAlreadyMuted = previous.some((entry) => entry.key === primary.key);
-      if (!wasAlreadyMuted) {
+      const nextFollowed = previousFollowed.filter(
+        (entry) => entry.key !== primary.key,
+      );
+      if (!wasAlreadyMuted || nextFollowed.length !== previousFollowed.length) {
         workspaceProfile = {
           ...workspaceProfile,
-          muted_authors: [...previous, primary],
+          ...(!wasAlreadyMuted ? { muted_authors: [...previous, primary] } : {}),
+          ...(nextFollowed.length !== previousFollowed.length
+            ? { followed_authors: nextFollowed }
+            : {}),
         };
       }
       return {
         rollback() {
-          if (wasAlreadyMuted) return;
           workspaceProfile = {
             ...workspaceProfile,
-            muted_authors: (workspaceProfile.muted_authors ?? []).filter(
-              (entry) => entry.key !== primary.key,
-            ),
+            ...(!wasAlreadyMuted
+              ? {
+                  muted_authors: (workspaceProfile.muted_authors ?? []).filter(
+                    (entry) => entry.key !== primary.key,
+                  ),
+                }
+              : {}),
+            ...(nextFollowed.length !== previousFollowed.length
+              ? { followed_authors: previousFollowed }
+              : {}),
           };
         },
       };
@@ -6934,6 +7245,86 @@
           workspaceProfile = {
             ...workspaceProfile,
             muted_authors: previous,
+          };
+        },
+      };
+    };
+  }
+
+  function optimisticFollowAuthor(
+    authorName: string,
+    closeMenu?: () => void,
+    bannerKey?: string,
+  ) {
+    return () => {
+      closeMenu?.();
+      const primary = extractPrimaryFollowedAuthor(authorName);
+      if (!primary) return undefined;
+      const previousFollowed = [...(workspaceProfile.followed_authors ?? [])];
+      const previousMuted = [...(workspaceProfile.muted_authors ?? [])];
+      const wasAlreadyFollowed = previousFollowed.some(
+        (entry) => entry.key === primary.key,
+      );
+      const nextMuted = previousMuted.filter(
+        (entry) => entry.key !== primary.key,
+      );
+      if (!wasAlreadyFollowed || nextMuted.length !== previousMuted.length) {
+        workspaceProfile = {
+          ...workspaceProfile,
+          ...(!wasAlreadyFollowed
+            ? { followed_authors: [...previousFollowed, primary] }
+            : {}),
+          ...(nextMuted.length !== previousMuted.length
+            ? { muted_authors: nextMuted }
+            : {}),
+        };
+      }
+      if (bannerKey) {
+        notifications.clearUndoKey(bannerKey);
+      }
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            ...(!wasAlreadyFollowed
+              ? {
+                  followed_authors: (
+                    workspaceProfile.followed_authors ?? []
+                  ).filter((entry) => entry.key !== primary.key),
+                }
+              : {}),
+            ...(nextMuted.length !== previousMuted.length
+              ? { muted_authors: previousMuted }
+              : {}),
+          };
+        },
+      };
+    };
+  }
+
+  function optimisticUnfollowAuthor(
+    key: string,
+    closeMenu?: () => void,
+    bannerKey?: string,
+  ) {
+    return () => {
+      closeMenu?.();
+      const previous = [...(workspaceProfile.followed_authors ?? [])];
+      const next = previous.filter((entry) => entry.key !== key);
+      if (next.length !== previous.length) {
+        workspaceProfile = {
+          ...workspaceProfile,
+          followed_authors: next,
+        };
+      }
+      if (bannerKey) {
+        notifications.clearUndoKey(bannerKey);
+      }
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            followed_authors: previous,
           };
         },
       };
@@ -9916,6 +10307,58 @@
                           Undo
                         </button>
                       </form>
+                    {:else if banner.followedAuthor}
+                      {@const followedAuthor = banner.followedAuthor}
+                      {#if followedAuthor.action === "follow"}
+                        <form
+                          method="POST"
+                          action="?/unfollowAuthor"
+                          class="mt-3"
+                          use:enhance={setPending(
+                            banner.key,
+                            optimisticUnfollowAuthor(followedAuthor.key, undefined, banner.key),
+                          )}
+                        >
+                          <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
+                          <input type="hidden" name="key" value={followedAuthor.key} />
+                          <input type="hidden" name="name" value={followedAuthor.name} />
+                          <button
+                            type="submit"
+                            class="btn btn-sm min-h-9 preset-tonal-primary"
+                            data-undo-button={banner.key}
+                            aria-disabled={isPending(banner.key) || undefined}
+                            aria-busy={isPending(banner.key)}
+                            aria-label={`Undo following ${followedAuthor.name}`}
+                          >
+                            {#if isPending(banner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
+                            Undo
+                          </button>
+                        </form>
+                      {:else}
+                        <form
+                          method="POST"
+                          action="?/followAuthor"
+                          class="mt-3"
+                          use:enhance={setPending(
+                            banner.key,
+                            optimisticFollowAuthor(followedAuthor.name, undefined, banner.key),
+                          )}
+                        >
+                          <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
+                          <input type="hidden" name="author" value={followedAuthor.name} />
+                          <button
+                            type="submit"
+                            class="btn btn-sm min-h-9 preset-tonal-primary"
+                            data-undo-button={banner.key}
+                            aria-disabled={isPending(banner.key) || undefined}
+                            aria-busy={isPending(banner.key)}
+                            aria-label={`Undo unfollowing ${followedAuthor.name}`}
+                          >
+                            {#if isPending(banner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
+                            Undo
+                          </button>
+                        </form>
+                      {/if}
                     {:else}
                       <form
                         method="POST"
@@ -10343,6 +10786,7 @@
                   bind:value={() => viewAuthorFamiliarity, (next) => setAuthorFamiliarityForView(view, next)}
                 >
                   <option value="all">All authors</option>
+                  <option value="followed_authors">Followed authors</option>
                   <option value="read_authors">Read authors</option>
                   <option value="new_authors">New authors</option>
                 </LabeledSelect>
@@ -10369,6 +10813,7 @@
                   bind:value={() => shortlistSort, (next) => setShortlistSort(next)}
                 >
                   <option value="score">Best match</option>
+                  <option value="custom">Custom order</option>
                   <option value="oldest_saved">Longest waiting</option>
                   <option value="newest_saved">Recently saved</option>
                   <option value="published_newest">Newest published</option>
@@ -10559,6 +11004,28 @@
               onclick={() => selectDiscoverSimilar(null)}
             >
               Clear similar filter
+            </button>
+          </div>
+        {/if}
+        {#if (view === "discover" || view === "saved") && !digestVisible && viewAuthorFamiliarity === "followed_authors"}
+          <div
+            data-followed-authors-strip
+            class="mb-6 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1 text-sm text-surface-700-300 sm:px-0"
+          >
+            <span>
+              {#if followedAuthors.length > 0}
+                Showing <strong class="font-medium text-surface-950-50">{viewVisibleBooks.length} {viewReleaseStatus === "upcoming" ? (viewVisibleBooks.length === 1 ? "upcoming release" : "upcoming releases") : (viewVisibleBooks.length === 1 ? "book" : "books")}</strong> from <strong class="font-medium text-surface-950-50">{followedAuthors.length} {followedAuthors.length === 1 ? "followed author" : "followed authors"}</strong>
+              {:else}
+                You have not followed any authors yet.
+              {/if}
+            </span>
+            <button
+              type="button"
+              data-manage-followed-authors
+              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+              onclick={goToFollowedAuthorsSettings}
+            >
+              Manage followed authors in Settings
             </button>
           </div>
         {/if}
@@ -10821,6 +11288,102 @@
                   />{/if}
               </BookCoverTrigger>
               <div class="z-10 flex min-w-0 flex-col gap-2 p-3 sm:z-auto sm:gap-2.5 sm:p-4">
+              {#if view === "saved" && shortlistSort === "custom"}
+                {@const globalShortlistPos = globalShortlistPositionById.get(book.id) ?? index + 1}
+                {@const totalShortlistPositions = allShortlistCustomOrder.length}
+                {@const positionInputValue = book.id in shortlistPositionDrafts ? shortlistPositionDrafts[book.id] : `#${globalShortlistPos}`}
+                <div
+                  data-shortlist-reorder-bar={book.id}
+                  class="flex flex-wrap items-center justify-between gap-2 border-b border-surface-300-700/60 pb-2.5"
+                >
+                  <div class="flex items-center gap-1.5">
+                    <input
+                      data-shortlist-position-input={book.id}
+                      type="text"
+                      inputmode="numeric"
+                      aria-label={`Priority position for ${book.title}`}
+                      class="input min-h-9 w-14 rounded-lg px-1.5 py-1 text-center text-sm font-semibold tabular-nums preset-tonal-surface focus-ring"
+                      value={positionInputValue}
+                      readonly={pendingShortlistPosition}
+                      aria-disabled={pendingShortlistPosition}
+                      aria-busy={pendingShortlistPosition}
+                      onfocus={(event) => {
+                        if (pendingShortlistPosition) return;
+                        shortlistPositionDrafts = {
+                          ...shortlistPositionDrafts,
+                          [book.id]: `#${globalShortlistPos}`,
+                        };
+                        const inputEl = event.currentTarget;
+                        requestAnimationFrame(() => inputEl.select());
+                      }}
+                      oninput={(event) => {
+                        if (pendingShortlistPosition) return;
+                        shortlistPositionDrafts = {
+                          ...shortlistPositionDrafts,
+                          [book.id]: event.currentTarget.value,
+                        };
+                      }}
+                      onkeydown={(event) => {
+                        if (pendingShortlistPosition) return;
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          commitShortlistPositionDraft(book);
+                        } else if (event.key === "Escape") {
+                          event.preventDefault();
+                          clearShortlistPositionDraft(book.id);
+                          event.currentTarget.blur();
+                        }
+                      }}
+                      onblur={() => commitShortlistPositionDraft(book)}
+                    />
+                    <button
+                      type="button"
+                      data-shortlist-move-top={book.id}
+                      class="btn btn-icon min-h-9 min-w-9 rounded-lg preset-tonal-surface focus-ring"
+                      aria-label={`Move ${book.title} to top`}
+                      title="Move to top"
+                      disabled={globalShortlistPos <= 1}
+                      aria-disabled={pendingShortlistPosition}
+                      aria-busy={pendingShortlistPosition}
+                      onclick={() => updateShortlistPosition(book, 1, "top")}
+                    >
+                      <ArrowUpToLine size={16} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      data-shortlist-move-up={book.id}
+                      class="btn btn-icon min-h-9 min-w-9 rounded-lg preset-tonal-surface focus-ring"
+                      aria-label={`Move ${book.title} up`}
+                      title={shortlistFiltersHideItems ? "Clear filters to move up or down" : "Move up"}
+                      disabled={shortlistFiltersHideItems || globalShortlistPos <= 1}
+                      aria-disabled={pendingShortlistPosition}
+                      aria-busy={pendingShortlistPosition}
+                      onclick={() => updateShortlistPosition(book, globalShortlistPos - 1, "up")}
+                    >
+                      <ChevronUp size={16} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      data-shortlist-move-down={book.id}
+                      class="btn btn-icon min-h-9 min-w-9 rounded-lg preset-tonal-surface focus-ring"
+                      aria-label={`Move ${book.title} down`}
+                      title={shortlistFiltersHideItems ? "Clear filters to move up or down" : "Move down"}
+                      disabled={shortlistFiltersHideItems || globalShortlistPos >= totalShortlistPositions}
+                      aria-disabled={pendingShortlistPosition}
+                      aria-busy={pendingShortlistPosition}
+                      onclick={() => updateShortlistPosition(book, globalShortlistPos + 1, "down")}
+                    >
+                      <ChevronDown size={16} aria-hidden="true" />
+                    </button>
+                  </div>
+                  {#if savedWaitLabel}
+                    <span data-saved-age class="shrink-0 text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>
+                  {/if}
+                </div>
+                {#if shortlistPositionErrors[book.id]}
+                  <p class="text-xs text-error-700-300" role="alert">{shortlistPositionErrors[book.id]}</p>
+                {/if}
+              {/if}
               <div class="flex flex-wrap items-center gap-2 text-xs font-medium text-surface-600-400 sm:text-sm">
                   {#if view === "discover" && digestVisible && book.status === "recommended"}
                     <label class="grid size-8 shrink-0 cursor-pointer place-items-center preset-filled-surface-50-950 opacity-90 shadow-lg sm:absolute sm:left-3 sm:top-3 sm:z-30" title={`Select ${book.title}`}>
@@ -10855,7 +11418,7 @@
                       data-known-author-badge
                     ><UserCheck size={13} aria-hidden="true" class="shrink-0" /><span>Read author</span></span>{/if}
                   {#each book.genres.slice(0, 2) as genre (genre)}{@const genrePressed = viewGenre.trim().toLowerCase() === genre.trim().toLowerCase()}<ChipToggle pressed={genrePressed} label={genre} ariaLabel={`${genre} filter`} onToggle={(next) => setGenreForView(view, next ? canonicalGenreForView(view, genre) : "")} />{/each}
-                  {#if savedWaitLabel}<span data-saved-age class="text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
+                  {#if savedWaitLabel && !(view === "saved" && shortlistSort === "custom")}<span data-saved-age class="text-xs text-surface-600-400" title={book.saved_at ?? undefined}>{savedWaitLabel}</span>{/if}
                   {#if typeof book.metadata_confidence === "number" && book.metadata_confidence < 0.65}<span class="badge badge-sm preset-tonal-warning" title="Sparse catalog details reduced this recommendation's score">Limited metadata</span>{/if}
                   {#if view === "discover" && !digestVisible && book.source_id != null && book.source_name && discoverSources.some((source) => source.id === book.source_id)}
                     {@const sourcePressed = effectiveDiscoverSourceId === book.source_id}
@@ -10881,7 +11444,8 @@
                 <div class="min-w-0">
                   <h2 class="text-reflow text-2xl font-semibold tracking-tight text-surface-950-50 sm:text-3xl">{book.title}</h2>
                   {#if book.author}
-                    <p class="text-reflow mt-1 text-base text-surface-700-300">
+                    {@const bookAuthorFollowed = isAuthorFollowed(book.author, followedAuthorKeys)}
+                    <div class="mt-1 flex flex-wrap items-center gap-2 text-base text-surface-700-300">
                       <button
                         type="button"
                         data-author-search
@@ -10890,7 +11454,13 @@
                         title={`Search for ${book.author}`}
                         onclick={() => setSearchForView(view, book.author)}
                       ><span class="text-reflow">{book.author}</span><Search size={14} class="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" /></button>
-                    </p>
+                      {#if bookAuthorFollowed}
+                        <span
+                          class="badge badge-sm preset-tonal-primary inline-flex items-center gap-1"
+                          data-following-author-badge
+                        ><Check size={12} aria-hidden="true" /><span>Following</span></span>
+                      {/if}
+                    </div>
                   {/if}
                 </div>
                 {#if synopsisText}
@@ -11262,25 +11832,72 @@
                             >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<BookX size={14} aria-hidden="true" />{/if} Did not finish</button>
                           </form>
                           {#if book.author.trim()}
-                            <form
-                              method="POST"
-                              action="?/muteAuthor"
-                              class="mt-3 border-t border-surface-200-800 pt-3"
-                              use:enhance={setPending(
-                                `mute-author-${book.id}`,
-                                optimisticMuteAuthor(book, () => close(true)),
-                              )}
-                            >
-                              <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                              <input type="hidden" name="author" value={book.author} />
-                              <button
-                                type="submit"
-                                data-card-action="mute-author"
-                                class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
-                                aria-label={`Mute author ${book.author}`}
-                                aria-busy={isPending(`mute-author-${book.id}`)}
-                              >{#if isPending(`mute-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute author</button>
-                            </form>
+                            {@const primaryBookAuthor = extractPrimaryFollowedAuthor(book.author)}
+                            {@const cardAuthorFollowed = isAuthorFollowed(book.author, followedAuthorKeys)}
+                            {@const matchedCardFollowed = primaryBookAuthor ? followedAuthors.find((entry) => entry.key === primaryBookAuthor.key) : undefined}
+                            <div class="mt-3 space-y-2 border-t border-surface-200-800 pt-3">
+                              {#if cardAuthorFollowed}
+                                <form
+                                  method="POST"
+                                  action="?/unfollowAuthor"
+                                  use:enhance={setPending(
+                                    `unfollow-author-${book.id}`,
+                                    optimisticUnfollowAuthor(
+                                      matchedCardFollowed?.key ?? primaryBookAuthor?.key ?? book.author,
+                                      () => close(true),
+                                    ),
+                                  )}
+                                >
+                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                  <input type="hidden" name="key" value={matchedCardFollowed?.key ?? primaryBookAuthor?.key ?? book.author} />
+                                  <input type="hidden" name="name" value={matchedCardFollowed?.name ?? primaryBookAuthor?.name ?? book.author} />
+                                  <button
+                                    type="submit"
+                                    data-card-action="unfollow-author"
+                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-primary"
+                                    aria-label={`Unfollow author ${book.author}`}
+                                    aria-busy={isPending(`unfollow-author-${book.id}`)}
+                                  >{#if isPending(`unfollow-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<UserMinus size={14} aria-hidden="true" />{/if} Unfollow author</button>
+                                </form>
+                              {:else}
+                                <form
+                                  method="POST"
+                                  action="?/followAuthor"
+                                  use:enhance={setPending(
+                                    `follow-author-${book.id}`,
+                                    optimisticFollowAuthor(book.author, () => close(true)),
+                                  )}
+                                >
+                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                  <input type="hidden" name="author" value={book.author} />
+                                  <button
+                                    type="submit"
+                                    data-card-action="follow-author"
+                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-primary"
+                                    aria-label={`Follow author ${book.author}`}
+                                    aria-busy={isPending(`follow-author-${book.id}`)}
+                                  >{#if isPending(`follow-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<UserPlus size={14} aria-hidden="true" />{/if} Follow author</button>
+                                </form>
+                              {/if}
+                              <form
+                                method="POST"
+                                action="?/muteAuthor"
+                                use:enhance={setPending(
+                                  `mute-author-${book.id}`,
+                                  optimisticMuteAuthor(book, () => close(true)),
+                                )}
+                              >
+                                <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                <input type="hidden" name="author" value={book.author} />
+                                <button
+                                  type="submit"
+                                  data-card-action="mute-author"
+                                  class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
+                                  aria-label={`Mute author ${book.author}`}
+                                  aria-busy={isPending(`mute-author-${book.id}`)}
+                                >{#if isPending(`mute-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute author</button>
+                              </form>
+                            </div>
                           {/if}
                         </div>
                       {/snippet}
@@ -11508,8 +12125,8 @@
                   {/if}
                 </span>
                 <div>
-                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? "Similarity data is not cached yet" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? "Anchor book not found" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" && decisionFilter === "dnf" ? "No did not finish books" : view === "decisions" ? "No past decisions" : digestPeriodRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
-                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? `Bookward has not cached an embedding for ${discoverSimilarAnchor.title || "this book"} under the active embedding model yet. Run scoring or check back once scoring finishes.` : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? "That book is no longer available in your library or catalog. Clear the similar filter to return to Discover." : viewHasFilter ? (view === "discover" && hasActiveDiscoverSimilar ? "Try clearing the search, genre, source, or similar filter to see more books." : view === "discover" && activeDiscoverSource ? "Change the search, genre, or source filter to see more books." : "Change the search or genre filter to see more books.") : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" && decisionFilter === "dnf" ? "Books you mark as Did not finish—or import from a tracker's did-not-finish shelf—will appear here." : view === "decisions" ? "Books you pass on, set aside for later, or mark as Did not finish will appear here." : digestPeriodRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
+                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "saved" && shortlistTotalCount === 0 ? "Your shortlist is empty" : (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0 ? "No followed authors yet" : view === "saved" && viewHasFilter ? "No shortlist books match these filters" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? "Similarity data is not cached yet" : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? "Anchor book not found" : viewHasFilter ? "No books match these filters" : view === "decisions" && decisionFilter === "maybe_later" ? "No deferred books" : view === "decisions" && decisionFilter === "rejected" ? "No passed books" : view === "decisions" && decisionFilter === "dnf" ? "No did not finish books" : view === "decisions" ? "No past decisions" : digestPeriodRequested ? "No unread digest picks left" : digestVisible ? "No digest picks yet" : emptyDiscoverState === "preparing_score" ? "Preparing recommendations" : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Scanning your feeds" : "Scanning starter feeds") : emptyDiscoverState === "cold_start" ? "Set up your recommendations" : "You are all caught up"}</h2>
+                  <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{view === "saved" && shortlistTotalCount === 0 ? "Shortlist a recommendation when one catches your eye." : (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0 ? "Follow favorite authors from More options on any Discover book card, or from Top authors in Reading History, to track their releases here." : view === "saved" && viewHasFilter ? "Change the shortlist search or genre filter to see your saved books." : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "uncached" ? `Bookward has not cached an embedding for ${discoverSimilarAnchor.title || "this book"} under the active embedding model yet. Run scoring or check back once scoring finishes.` : view === "discover" && hasActiveDiscoverSimilar && discoverSimilarAnchor?.cache_status === "not_found" ? "That book is no longer available in your library or catalog. Clear the similar filter to return to Discover." : viewHasFilter ? (view === "discover" && hasActiveDiscoverSimilar ? "Try clearing the search, genre, source, or similar filter to see more books." : view === "discover" && activeDiscoverSource ? "Change the search, genre, or source filter to see more books." : "Change the search or genre filter to see more books.") : view === "decisions" && decisionFilter === "maybe_later" ? "Books you set aside with Maybe later never expire and stay hidden from Discover and weekly digests until you return or act on them." : view === "decisions" && decisionFilter === "rejected" ? "Books you pass on will appear here." : view === "decisions" && decisionFilter === "dnf" ? "Books you mark as Did not finish—or import from a tracker's did-not-finish shelf—will appear here." : view === "decisions" ? "Books you pass on, set aside for later, or mark as Did not finish will appear here." : digestPeriodRequested ? "You have already acted on the books from this digest, or open View all to browse Discover." : digestVisible ? "The next digest will appear here when a new book clears your match threshold." : emptyDiscoverState === "preparing_score" ? (hasPriorDiscoverActivity ? "Bookward is scoring your catalog books in the background. Recommendations will appear here automatically." : "Bookward is scoring your catalog books to starter rankings in the background. Import reading history in Settings anytime for personalized matches.") : emptyDiscoverState === "preparing_scan" ? (hasPriorDiscoverActivity ? "Bookward is scanning your enabled book feeds and auditing new candidates in the background. Picks will appear here automatically." : "Bookward is scanning starter book feeds in the background. Import a CSV or TSV library export or add a Goodreads shelf feed in Settings to personalize rankings.") : emptyDiscoverState === "cold_start" ? "Import a CSV or TSV library export or connect a Goodreads shelf feed in Settings to personalize rankings, or manage your book feeds in Sources." : "Refresh your sources or check back when your next set of books is ready."}</p>
                 </div>
                 {#if view === "saved" && shortlistTotalCount === 0}<button in:fly={{ y: 8, duration: motionDuration(220) }} type="button" class="btn btn-reflow preset-filled-primary-500" onclick={() => go("discover")}>Browse recommendations <ArrowRight size={16} /></button>{/if}
                 {#if viewHasFilter && !(view === "saved" && shortlistTotalCount === 0)}
@@ -11522,6 +12139,27 @@
                     >
                       Clear filters
                     </button>
+                    {#if (view === "discover" || view === "saved") && viewAuthorFamiliarity === "followed_authors" && followedAuthors.length === 0}
+                      <button
+                        type="button"
+                        data-empty-followed-history
+                        class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface"
+                        onclick={() => {
+                          decisionFilter = "read";
+                          go("decisions");
+                        }}
+                      >
+                        Browse Top authors in History
+                      </button>
+                      <button
+                        type="button"
+                        data-empty-followed-settings
+                        class="btn btn-sm btn-reflow min-h-10 border border-surface-300-700 preset-tonal-surface"
+                        onclick={goToFollowedAuthorsSettings}
+                      >
+                        Manage in Settings
+                      </button>
+                    {/if}
                     {#if view === "discover" && !digestVisible && activeDiscoverSource && (Boolean(viewSearch.trim()) || Boolean(viewGenre.trim()))}
                       <button
                         type="button"
@@ -11700,6 +12338,14 @@
             onOpenSeriesInView={openStartedSeriesInView}
             {externalLinkTemplates}
             onManageExternalLinks={goToExternalLinksSettings}
+            onManageTags={goToPersonalTagsSettings}
+            {followedAuthors}
+            profileId={data.user?.profile_id}
+            {activeView}
+            {setPending}
+            {isPending}
+            optimisticFollowAuthor={(authorName) => optimisticFollowAuthor(authorName)}
+            optimisticUnfollowAuthor={(key) => optimisticUnfollowAuthor(key)}
             beginScoreMutation={beginReaderScoreMutation}
             onScoreJobQueued={handleReaderScoreJobQueued}
           />
@@ -11751,6 +12397,13 @@
         message={spotlightPickAnnouncement}
         immediate={true}
         contextKey={`shortlist-pick-${spotlightPickAnnouncementSeq}`}
+        announceOnMount={true}
+        paused={activeView !== "saved"}
+      />
+      <StatusRegion
+        message={shortlistPositionAnnouncement}
+        immediate={true}
+        contextKey={`shortlist-position-${shortlistPositionAnnouncementSeq}`}
         announceOnMount={true}
         paused={activeView !== "saved"}
       />
@@ -11893,6 +12546,7 @@
                 {announceActionError}
                 onHistoryItemRated={handleHistoryItemRated}
                 onRequestRemoveRead={openRemoveRead}
+                onPersonalTagsMutated={handlePersonalTagsMutated}
                 beginScoreMutation={beginReaderScoreMutation}
                 onScoreJobQueued={handleReaderScoreJobQueued}
                 catalogAuditJobRunning={jobTrackerState.catalogAuditRunning}
