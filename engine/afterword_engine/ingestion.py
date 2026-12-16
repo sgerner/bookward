@@ -4879,20 +4879,41 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     shortlisted = [
         dict(row)
         for row in con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,{quality_projection} "
+            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,{quality_projection} "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
-            "WHERE c.status IN ('saved','imported')"
+            "WHERE c.status IN ('saved','imported') "
+            "ORDER BY c.id"
         ).fetchall()
     ]
     if not shortlisted:
         return []
-    read_index = ReadIdentityIndex.from_reads(rows_list)
-    matched_ids = [
-        int(candidate["id"])
-        for candidate in shortlisted
-        if read_index.matches(candidate)
-    ]
+    read_index = ReadIdentityIndex.from_reads(rows_list, retain_rows=True)
+    matched_ids: list[int] = []
+    tags_by_read_id: dict[int, list[str]] = {}
+    for candidate in shortlisted:
+        matched_rows = read_index.matching_rows(candidate)
+        if not matched_rows:
+            continue
+        matched_ids.append(int(candidate["id"]))
+        candidate_tags = parse_stored_personal_tags(candidate.get("tags"))
+        if not candidate_tags:
+            continue
+        target_read_ids: list[int] = []
+        for matched_row in matched_rows:
+            if not isinstance(matched_row, Mapping):
+                continue
+            raw_read_id = matched_row.get("read_id")
+            if isinstance(raw_read_id, bool) or raw_read_id is None:
+                continue
+            try:
+                read_id = int(raw_read_id)
+            except (TypeError, ValueError):
+                continue
+            if read_id > 0 and read_id not in target_read_ids:
+                target_read_ids.append(read_id)
+        for read_id in target_read_ids:
+            tags_by_read_id.setdefault(read_id, []).extend(candidate_tags)
     for start in range(0, len(matched_ids), 400):
         chunk = matched_ids[start : start + 400]
         placeholders = ",".join("?" for _ in chunk)
@@ -4900,6 +4921,29 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
             f"UPDATE candidates SET status='read',updated_at=CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
             chunk,
         )
+    if tags_by_read_id:
+        read_ids = list(tags_by_read_id)
+        existing_tags_by_read_id: dict[int, list[str]] = {}
+        for start in range(0, len(read_ids), 400):
+            chunk = read_ids[start : start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for read_row in con.execute(
+                f"SELECT id,tags FROM reads WHERE id IN ({placeholders})",
+                chunk,
+            ).fetchall():
+                existing_tags_by_read_id[int(read_row["id"])] = (
+                    parse_stored_personal_tags(read_row["tags"])
+                )
+        for read_id, incoming_tags in tags_by_read_id.items():
+            if read_id not in existing_tags_by_read_id:
+                continue
+            existing_tags = existing_tags_by_read_id[read_id]
+            merged_tags = normalize_personal_tags([*existing_tags, *incoming_tags])
+            if merged_tags != existing_tags:
+                con.execute(
+                    "UPDATE reads SET tags=? WHERE id=?",
+                    (json.dumps(merged_tags, ensure_ascii=False), read_id),
+                )
     return matched_ids
 
 
@@ -5178,6 +5222,7 @@ class ExistingReadReconciler:
                     ),
                 )
                 inserted_read_id = int(cursor.lastrowid)
+                incoming["read_id"] = inserted_read_id
                 row_completions = (
                     list(raw_completions)
                     if raw_completions
@@ -5235,6 +5280,7 @@ class ExistingReadReconciler:
             assert match_idx is not None
             shelf_delete_keys.append((str(matched["title"]), str(matched["author"])))
             read_id = int(matched["id"])
+            incoming["read_id"] = read_id
             prior_batch_recency = self._batch_recency_by_read_id.get(read_id)
             inc_add = str(additional_authors or "").strip()
             target_additional = (
@@ -5434,7 +5480,7 @@ class ExistingReadReconciler:
 
     def touched_rows(self) -> list[dict]:
         touched_reads = [
-            item
+            {**item, "read_id": int(item["id"])}
             for item in self.items
             if int(item["id"]) in self._batch_recency_by_read_id
         ]

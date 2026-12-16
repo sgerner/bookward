@@ -13419,13 +13419,28 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             and isbn_parts(projected_read.get("isbn"))[0] == unverified_quality_isbn13
             else projected_read
         )
+        read_id = int(read["id"])
         transitioned_shortlist_ids = [
             cid
             for cid in transition_matching_shortlist_candidates_to_read(
-                con, [_projected_verified_identity_row(candidate_dict), shortlist_read]
+                con,
+                [
+                    {
+                        **_projected_verified_identity_row(candidate_dict),
+                        "read_id": read_id,
+                    },
+                    {**shortlist_read, "read_id": read_id},
+                ],
             )
             if cid != candidate_id
         ]
+        if transitioned_shortlist_ids:
+            refreshed_tags_row = con.execute(
+                "SELECT tags FROM reads WHERE id=?",
+                (read_id,),
+            ).fetchone()
+            if refreshed_tags_row is not None:
+                read = {**dict(read), "tags": refreshed_tags_row["tags"]}
         reconcile_hidden_candidates(
             con,
             candidate_ids=[candidate_id, *transitioned_shortlist_ids],

@@ -273,3 +273,110 @@ def test_api_preview_and_import_return_tag_counts_and_expose_tags_in_reading_his
 
     all_reads = rows("SELECT title, tags FROM reads WHERE source != 'demo'")
     assert len(all_reads) == 3
+
+
+def test_csv_import_preserves_shortlist_tags_with_and_without_shelves_and_enforces_cap(
+    database: Path,
+):
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO candidates(title, author, description, source_url, status, normalized_key, tags) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (
+                "The Left Hand of Darkness",
+                "Ursula K. Le Guin",
+                "Winter planet",
+                "https://example.test/lhod",
+                "saved",
+                "the left hand of darkness::ursula k. le guin",
+                json.dumps(["shortlist-pick", "Book Club", "owned"]),
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates(title, author, description, source_url, status, normalized_key, tags) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Piranesi",
+                "Susanna Clarke",
+                "House of statues",
+                "https://example.test/piranesi",
+                "imported",
+                "piranesi::susanna clarke",
+                json.dumps(["library-hold", "autumn-read"]),
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates(title, author, description, source_url, status, normalized_key, tags) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Dune",
+                "Frank Herbert",
+                "Desert planet",
+                "https://example.test/dune",
+                "saved",
+                "dune::frank herbert",
+                json.dumps([f"shortlist-{i}" for i in range(1, 10)]),
+            ),
+        )
+
+    csv_with_shelves = (
+        "Book Id,Title,Author,My Rating,Date Read,Exclusive Shelf,Bookshelves\n"
+        '1,The Left Hand of Darkness,Ursula K. Le Guin,5,2024/01/10,read,"sci-fi-classics, book club, read"\n'
+        f'2,Dune,Frank Herbert,5,2024/04/01,read,"{", ".join(f"shelf-{i}" for i in range(1, 18))}"\n'
+    ).encode("utf-8")
+    import_csv(csv_with_shelves)
+
+    csv_without_shelves = (
+        "Title,Author,Rating,Status,Date Read\n"
+        "Piranesi,Susanna Clarke,5,read,2024-02-15\n"
+    ).encode("utf-8")
+    import_csv(csv_without_shelves)
+
+    lhod = row("SELECT tags FROM reads WHERE title = 'The Left Hand of Darkness'")
+    piranesi = row("SELECT tags FROM reads WHERE title = 'Piranesi'")
+    dune = row("SELECT tags FROM reads WHERE title = 'Dune'")
+    assert lhod is not None
+    assert piranesi is not None
+    assert dune is not None
+    assert json.loads(lhod["tags"]) == [
+        "sci-fi-classics",
+        "book club",
+        "shortlist-pick",
+        "owned",
+    ]
+    assert json.loads(piranesi["tags"]) == ["library-hold", "autumn-read"]
+    dune_tags = json.loads(dune["tags"])
+    assert len(dune_tags) == 20
+    assert dune_tags == [
+        *[f"shelf-{i}" for i in range(1, 18)],
+        "shortlist-1",
+        "shortlist-2",
+        "shortlist-3",
+    ]
+
+    candidate_statuses = {
+        str(item["title"]): str(item["status"])
+        for item in rows("SELECT title, status FROM candidates")
+    }
+    assert candidate_statuses == {
+        "The Left Hand of Darkness": "read",
+        "Piranesi": "read",
+        "Dune": "read",
+    }
+
+    # Re-importing the same CSVs is idempotent and preserves tags and cap.
+    import_csv(csv_with_shelves)
+    import_csv(csv_without_shelves)
+    assert json.loads(
+        row("SELECT tags FROM reads WHERE title = 'The Left Hand of Darkness'")["tags"]
+    ) == [
+        "sci-fi-classics",
+        "book club",
+        "shortlist-pick",
+        "owned",
+    ]
+    assert json.loads(row("SELECT tags FROM reads WHERE title = 'Piranesi'")["tags"]) == [
+        "library-hold",
+        "autumn-read",
+    ]
+    assert json.loads(row("SELECT tags FROM reads WHERE title = 'Dune'")["tags"]) == dune_tags

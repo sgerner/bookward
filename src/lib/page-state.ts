@@ -2784,6 +2784,7 @@ export type ReadHistoryDelta = {
   source?: string;
   created_at?: string;
   review?: string;
+  tags?: string[];
   already_present?: boolean;
 };
 
@@ -3533,6 +3534,7 @@ export function applyReadHistoryDelta<
           source?: string;
           created_at?: string;
           review?: string;
+          tags?: string[];
         })
       : undefined;
   const entry = {
@@ -3561,6 +3563,9 @@ export function applyReadHistoryDelta<
       : {}),
     ...(params.delta.review !== undefined
       ? { review: params.delta.review }
+      : {}),
+    ...(params.delta.tags !== undefined
+      ? { tags: [...params.delta.tags] }
       : {}),
   } as THistory;
 

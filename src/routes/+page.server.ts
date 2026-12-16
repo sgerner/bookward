@@ -15,6 +15,7 @@ import {
   validateNewFilterPreset,
   type SavedFilterPreset,
 } from "#lib/filter-presets.js";
+import { normalizePersonalTags } from "#lib/personal-tags.js";
 import {
   SESSION_COOKIE,
   sessionCookieDeleteOptions,
@@ -2421,6 +2422,7 @@ export const actions: Actions = {
         source?: string;
         created_at?: string;
         review?: string;
+        tags?: string[];
         already_present?: boolean;
         transitioned_shortlist_ids?: number[];
         job_id?: string | number | null;
@@ -2488,6 +2490,9 @@ export const actions: Actions = {
                   : parsedReview.value !== undefined
                     ? { review: parsedReview.value }
                     : {}),
+                ...(Array.isArray(result.tags)
+                  ? { tags: normalizePersonalTags(result.tags) }
+                  : {}),
                 already_present: Boolean(result.already_present),
               },
             }
