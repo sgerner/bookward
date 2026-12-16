@@ -18,6 +18,8 @@
     profileId,
     allPresets,
     currentFilters,
+    fallbackSourceId = null,
+    saveBlockedReason = "",
     isPending,
     setPending,
     onApply,
@@ -26,6 +28,8 @@
     profileId: string | undefined;
     allPresets: readonly SavedFilterPreset[];
     currentFilters: SavedFilterPresetFilters;
+    fallbackSourceId?: number | null;
+    saveBlockedReason?: string;
     isPending: (key: string) => boolean;
     setPending: (key: string) => SubmitFunction;
     onApply: (preset: SavedFilterPreset) => void;
@@ -36,6 +40,7 @@
   let formError = $state("");
   let nameInputEl = $state<HTMLInputElement | null>(null);
   let lastView = $state<FilterPresetView | null>(null);
+  let lastBlockedReason = $state("");
 
   const viewPresets = $derived(
     allPresets.filter((preset) => preset.view === view),
@@ -51,7 +56,19 @@
     }
   });
 
+  $effect(() => {
+    if (lastBlockedReason && !saveBlockedReason && formError === lastBlockedReason) {
+      formError = "";
+    }
+    lastBlockedReason = saveBlockedReason;
+  });
+
   async function openSaveForm() {
+    if (saveBlockedReason) {
+      formOpen = false;
+      formError = saveBlockedReason;
+      return;
+    }
     formOpen = true;
     formError = "";
     await tick();
@@ -66,6 +83,11 @@
 
   const handleSaveEnhance: SubmitFunction = (input) => {
     formError = "";
+    if (saveBlockedReason) {
+      input.cancel();
+      formError = saveBlockedReason;
+      return;
+    }
     const check = validateNewFilterPreset({
       name: nameDraft,
       view,
@@ -124,7 +146,9 @@
       </span>
       {#if viewPresets.length > 0}
         {#each viewPresets as preset (preset.id)}
-          {@const active = doesPresetMatchCurrentFilters(preset, currentFilters)}
+          {@const active = doesPresetMatchCurrentFilters(preset, currentFilters, {
+            fallbackSourceId,
+          })}
           <div
             data-saved-view-item={preset.id}
             class={`inline-flex max-w-full items-center rounded-full transition-colors ${

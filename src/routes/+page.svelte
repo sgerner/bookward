@@ -3375,13 +3375,10 @@
       notifications.announceSuccess(`Applied "${preset.name}" view.`);
       return;
     }
-    // Discover preset: cleanly ignore a saved source_id if it no longer exists among active sources
-    const validSourceId =
-      f.source_id !== null &&
-      discoverSources.some((source) => source.id === f.source_id)
-        ? f.source_id
-        : null;
-    discoverSourceNotice = null;
+    // Discover preset: assign saved source_id directly so the source notice effect classifies paused/missing feeds
+    if (f.source_id === null) {
+      discoverSourceNotice = null;
+    }
     similarToRead = null;
     similarToCandidate = null;
     discoverSimilarAnchor = null;
@@ -3396,8 +3393,20 @@
     discoverSeriesMode = readSeriesMode(f.series_mode);
     discoverAuthorFamiliarity = readAuthorFamiliarity(f.author_familiarity);
     discoverReleaseStatus = readReleaseStatus(f.release_status);
-    discoverSourceId = validSourceId;
-    discoverLoadError = "";
+    discoverSourceId = f.source_id;
+    if (
+      discoverRunRetryMode === "filtered" ||
+      discoverRunRetryMode === "filtered-pagination"
+    ) {
+      filteredDiscoverLoadedKey = "";
+      discoverRunRetryMode = "none";
+      discoverLoadError = "";
+    } else if (
+      discoverRunRetryMode !== "initial" &&
+      discoverRunRetryMode !== "refresh"
+    ) {
+      discoverLoadError = "";
+    }
     syncViewFilterUrl("discover", {
       searchQuery: f.q,
       genre: f.genre,
@@ -3408,7 +3417,7 @@
       seriesMode: f.series_mode,
       authorFamiliarity: discoverAuthorFamiliarity,
       releaseStatus: discoverReleaseStatus,
-      discoverSourceId: validSourceId,
+      discoverSourceId: f.source_id,
     });
     notifications.announceSuccess(`Applied "${preset.name}" view.`);
   }
@@ -10387,6 +10396,10 @@
             profileId={data.user?.profile_id}
             allPresets={savedFilterPresets}
             currentFilters={currentPresetFiltersForView(view === "saved" ? "saved" : "discover")}
+            fallbackSourceId={view === "discover" ? (discoverSourceNotice?.source_id ?? null) : null}
+            saveBlockedReason={view === "discover" && hasActiveDiscoverSimilar
+              ? "Clear the similarity filter before saving this view — saved views do not store similar-book filters yet."
+              : ""}
             {isPending}
             {setPending}
             onApply={applySavedFilterPreset}

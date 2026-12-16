@@ -256,6 +256,7 @@ export function normalizeSavedFilterPresets(raw: unknown): SavedFilterPreset[] {
 export function doesPresetMatchCurrentFilters(
   preset: SavedFilterPreset,
   current: SavedFilterPresetFilters,
+  options?: { fallbackSourceId?: number | null },
 ): boolean {
   const a = preset.filters;
   const b = normalizeFilterPresetFilters(preset.view, current);
@@ -269,7 +270,11 @@ export function doesPresetMatchCurrentFilters(
   if (a.release_status !== b.release_status) return false;
   if (a.tag.toLowerCase() !== b.tag.toLowerCase()) return false;
   if (preset.view === "discover") {
-    if ((a.source_id ?? null) !== (b.source_id ?? null)) return false;
+    const fallbackSourceId = normalizeSourceId(
+      options?.fallbackSourceId ?? null,
+    );
+    const effectiveCurrentSourceId = b.source_id ?? fallbackSourceId;
+    if ((a.source_id ?? null) !== effectiveCurrentSourceId) return false;
   } else {
     if (normalizeShortlistSort(a.sort) !== normalizeShortlistSort(b.sort)) {
       return false;

@@ -176,4 +176,92 @@ describe("filter-presets helpers", () => {
     expect(normalized[1]?.view).toBe("discover");
     expect(normalized[1]?.filters.source_id).toBe(4);
   });
+
+  it("matches Discover presets against fallbackSourceId without matching all-sources presets", () => {
+    const pausedSourcePreset: SavedFilterPreset = {
+      id: "paused-source-scifi",
+      name: "Paused feed sci-fi",
+      view: "discover",
+      filters: normalizeFilterPresetFilters("discover", {
+        genre: "Science Fiction",
+        source_id: 99,
+      }),
+    };
+    const allSourcesPreset: SavedFilterPreset = {
+      id: "all-sources-scifi",
+      name: "All sources sci-fi",
+      view: "discover",
+      filters: normalizeFilterPresetFilters("discover", {
+        genre: "Science Fiction",
+        source_id: null,
+      }),
+    };
+    const otherSourcePreset: SavedFilterPreset = {
+      id: "other-source-scifi",
+      name: "Other feed sci-fi",
+      view: "discover",
+      filters: normalizeFilterPresetFilters("discover", {
+        genre: "Science Fiction",
+        source_id: 7,
+      }),
+    };
+    const currentFallbackFilters = normalizeFilterPresetFilters("discover", {
+      genre: "Science Fiction",
+      source_id: null,
+    });
+
+    // When fallback notice for source 99 is active, only the source 99 preset matches.
+    expect(
+      doesPresetMatchCurrentFilters(pausedSourcePreset, currentFallbackFilters, {
+        fallbackSourceId: 99,
+      }),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(allSourcesPreset, currentFallbackFilters, {
+        fallbackSourceId: 99,
+      }),
+    ).toBe(false);
+    expect(
+      doesPresetMatchCurrentFilters(otherSourcePreset, currentFallbackFilters, {
+        fallbackSourceId: 99,
+      }),
+    ).toBe(false);
+
+    // Non-matching other filters must still fail even when fallbackSourceId matches.
+    expect(
+      doesPresetMatchCurrentFilters(
+        pausedSourcePreset,
+        { ...currentFallbackFilters, genre: "Mystery" },
+        { fallbackSourceId: 99 },
+      ),
+    ).toBe(false);
+
+    // An explicit active source_id takes precedence over fallbackSourceId.
+    expect(
+      doesPresetMatchCurrentFilters(
+        otherSourcePreset,
+        { ...currentFallbackFilters, source_id: 7 },
+        { fallbackSourceId: 99 },
+      ),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(
+        pausedSourcePreset,
+        { ...currentFallbackFilters, source_id: 7 },
+        { fallbackSourceId: 99 },
+      ),
+    ).toBe(false);
+
+    // Once fallbackSourceId is cleared, the all-sources preset matches again.
+    expect(
+      doesPresetMatchCurrentFilters(pausedSourcePreset, currentFallbackFilters, {
+        fallbackSourceId: null,
+      }),
+    ).toBe(false);
+    expect(
+      doesPresetMatchCurrentFilters(allSourcesPreset, currentFallbackFilters, {
+        fallbackSourceId: null,
+      }),
+    ).toBe(true);
+  });
 });
