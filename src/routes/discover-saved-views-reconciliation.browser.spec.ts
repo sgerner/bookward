@@ -1,0 +1,830 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  CdpBrowserSession,
+  compileSvelteClientBundle,
+} from "../lib/components/svelte-dom-test-harness";
+
+describe("Saved Discover views reconcile load errors, source fallbacks, and similarity guards", () => {
+  let session: CdpBrowserSession;
+  const recommendationsRequests: string[] = [];
+  const savePresetRequests: string[] = [];
+  let scenario:
+    | "filtered-retry"
+    | "initial-error"
+    | "refresh-error"
+    | "source-fallback"
+    | "similarity-guard" = "filtered-retry";
+  let filteredAttempt = 0;
+
+  async function waitForCondition(expression: string, label: string) {
+    const ok = await session.evaluate<boolean>(`(async () => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        if (${expression}) return true;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return Boolean(${expression});
+    })()`);
+    expect(ok, `Timed out waiting for: ${label}`).toBe(true);
+  }
+
+  const makeBook = (
+    id: number,
+    title: string,
+    opts: {
+      genres?: string[];
+      sourceId?: number;
+      sourceName?: string;
+      runId?: string;
+    } = {},
+  ) => ({
+    id,
+    title,
+    author: `Author ${id}`,
+    synopsis: `Synopsis for ${title}`,
+    cover_url: "",
+    source_url: `https://books.example/${id}`,
+    source_id: opts.sourceId ?? 7,
+    source_name: opts.sourceName ?? "Speculative Review",
+    source_enabled: true,
+    quality_status: "accepted",
+    published_on: "2026-04-01",
+    published_kind: "published",
+    genres: opts.genres ?? ["Science Fiction"],
+    series_label: null,
+    score: 94,
+    metadata_confidence: 0.95,
+    explanation: ["High reader affinity"],
+    reason: "High reader affinity",
+    status: "recommended",
+    recommendation_run_id: opts.runId ?? "run-ssr-1",
+  });
+
+  beforeAll(async () => {
+    const bundle = await compileSvelteClientBundle({
+      entryFile: "src/routes/__virtual_discover_saved_views_entry.svelte.ts",
+      files: {
+        "src/routes/__virtual_discover_saved_views_entry.svelte.ts": `
+          import { flushSync, mount, unmount } from "svelte";
+          import { page, setHarnessPage } from "$app/state";
+          import ReaderPage from "./+page.svelte";
+
+          (window as unknown as Record<string, unknown>).__enableNetworkFormActions = true;
+
+          const makeBook = (
+            id: number,
+            title: string,
+            genres: string[] = ["Science Fiction"],
+            runId = "run-ssr-1",
+          ) => ({
+            id,
+            title,
+            author: "Author " + id,
+            synopsis: "Synopsis for " + title,
+            cover_url: "",
+            source_url: "https://books.example/" + id,
+            source_id: 7,
+            source_name: "Speculative Review",
+            source_enabled: true,
+            quality_status: "accepted",
+            published_on: "2026-04-01",
+            published_kind: "published",
+            genres,
+            series_label: null,
+            score: 94,
+            metadata_confidence: 0.95,
+            explanation: ["High reader affinity"],
+            reason: "High reader affinity",
+            status: "recommended",
+            recommendation_run_id: runId,
+          });
+
+          const buildReaderData = (overrides: Record<string, unknown> = {}) => {
+            const profileOverrides =
+              (overrides.profile as Record<string, unknown> | undefined) ?? {};
+            const restOverrides = { ...overrides };
+            delete restOverrides.profile;
+            return {
+              user: {
+                id: 1,
+                username: "reader",
+                display_name: "Reader",
+                role: "admin",
+                profile_id: "profile-saved-views-1",
+                must_change_password: false,
+                auth_methods: ["password"],
+              },
+              restoreFenced: false,
+              restoreFenceDetail: "",
+              recommendation_run_id: "run-ssr-1",
+              books: [
+                makeBook(101, "Starter Romance", ["Romance"], "run-ssr-1"),
+                makeBook(102, "Starter SciFi", ["Science Fiction"], "run-ssr-1"),
+              ],
+              recommendations_has_more: false,
+              recommendation_genres: ["Mystery", "Romance", "Science Fiction"],
+              decisions: [],
+              decisions_has_more: false,
+              decision_genres: [],
+              history: [
+                {
+                  id: 11,
+                  title: "Dune",
+                  author: "Frank Herbert",
+                  rating: 5,
+                  read_at: "2026-01-15",
+                },
+              ],
+              readCount: 1,
+              shortlistCount: 0,
+              candidateCount: 25,
+              acceptedCandidateCount: 25,
+              priorDecisionCount: 0,
+              preparation: { active: false, scanning: false, scoring: false },
+              hydrated: {
+                discover: true,
+                saved: true,
+                decisions: true,
+                history: true,
+              },
+              backupStatus: {
+                enabled: false,
+                interval_hours: 24,
+                retention_count: 7,
+                last_success_at: null,
+                last_error: null,
+                next_backup_at: null,
+                backups: [],
+              },
+              digestReview: { requested: false, ids: [], books: [] },
+              sources: [
+                {
+                  id: 7,
+                  name: "Speculative Review",
+                  label: "Speculative Review",
+                  url: "https://example.org/speculative.xml",
+                  kind: "web",
+                  lifecycle: "permanent",
+                  enabled: 1,
+                  is_default: 0,
+                  is_custom: 1,
+                  last_scanned_at: "2026-06-01T10:00:00Z",
+                  last_status: "ok",
+                  filters: { include_genres: [], exclude_genres: [] },
+                },
+                {
+                  id: 8,
+                  name: "Paused Gazette",
+                  label: "Paused Gazette",
+                  url: "https://example.org/paused.xml",
+                  kind: "web",
+                  lifecycle: "permanent",
+                  enabled: 0,
+                  is_default: 0,
+                  is_custom: 1,
+                  last_scanned_at: "2026-06-01T10:00:00Z",
+                  last_status: "ok",
+                  filters: { include_genres: [], exclude_genres: [] },
+                },
+              ],
+              profile: {
+                goodreads_url: "",
+                goodreads_rss_last_sync_at: "",
+                goodreads_rss_last_status: "",
+                goodreads_rss_last_attempt_at: "",
+                goodreads_rss_last_error: "",
+                default_source_enabled: 1,
+                librar_url: "",
+                librar_connected: 0,
+                embedding_backend: "local",
+                embedding_model: "local-hash-v1",
+                embedding_url: "",
+                embedding_api_key_set: false,
+                librarr_url: "",
+                librarr_api_key_set: false,
+                librarr_media_type: "ebook",
+                source_sync_interval_hours: 24,
+                digest: {
+                  enabled: false,
+                  channels: [],
+                  day: 1,
+                  time: "08:00",
+                  timezone: "UTC",
+                  minimum_score: 90,
+                  maximum_books: 5,
+                  only_new: true,
+                  app_url: "http://bookward.test",
+                  discord_webhook_set: false,
+                  email_to: "",
+                  email_from: "",
+                  smtp_host: "",
+                  smtp_port: 587,
+                  smtp_security: "starttls",
+                  smtp_username_set: false,
+                  smtp_password_set: false,
+                  last_period: "",
+                  last_delivery: null,
+                },
+                api_tokens: [],
+                saved_filter_presets: [],
+                ...profileOverrides,
+              },
+              initialSourcesView: null,
+              initialSettingsView: null,
+              ...restOverrides,
+            };
+          };
+
+          const liveData = $state({ value: buildReaderData() });
+          let activeMount: Record<string, unknown> | null = null;
+
+          function mountReader(
+            overrides: Record<string, unknown> = {},
+            mountUrl = "http://bookward.test/?view=discover",
+          ) {
+            const target = document.getElementById("app")!;
+            if (activeMount) {
+              unmount(activeMount);
+              activeMount = null;
+            }
+            target.innerHTML = "";
+            liveData.value = buildReaderData(overrides);
+            window.history.replaceState({}, "", mountUrl);
+            setHarnessPage({
+              url: new URL(mountUrl),
+              status: 200,
+              error: null,
+              form: null,
+            });
+            activeMount = mount(ReaderPage, {
+              target,
+              props: {
+                get data() {
+                  return liveData.value;
+                },
+                get form() {
+                  return page.form;
+                },
+              },
+            });
+            flushSync();
+          }
+
+          Object.assign(window, {
+            __flush: flushSync,
+            __mountReader: mountReader,
+          });
+        `,
+      },
+    });
+
+    session = await CdpBrowserSession.launch(
+      { width: 1280, height: 900 },
+      {
+        onRequest: async (req) => {
+          if (req.method === "POST" && req.url.search.includes("/saveFilterPreset")) {
+            savePresetRequests.push(req.url.pathname + req.url.search);
+            return {
+              status: 200,
+              body: JSON.stringify({
+                type: "success",
+                status: 200,
+                data: { message: "Saved view." },
+              }),
+            };
+          }
+
+          if (req.method === "POST" && req.url.search.includes("/decide")) {
+            return {
+              status: 200,
+              body: JSON.stringify({
+                type: "success",
+                status: 200,
+                data: {
+                  message: "Saved.",
+                  job_id: "11111111-1111-4111-8111-111111111111",
+                  delta: { books: [{ id: 101, status: "saved" }] },
+                },
+              }),
+            };
+          }
+
+          if (req.url.pathname.startsWith("/api/jobs/")) {
+            return {
+              status: 200,
+              body: JSON.stringify({
+                id: "11111111-1111-4111-8111-111111111111",
+                kind: "score",
+                status: "complete",
+                result: { scored: 4 },
+              }),
+            };
+          }
+
+          if (req.url.pathname === "/api/recommendations") {
+            const fullPath = req.url.pathname + req.url.search;
+            recommendationsRequests.push(fullPath);
+            const genre = req.url.searchParams.get("genre") ?? "";
+            const similarToRead = req.url.searchParams.get("similar_to_read");
+            const similarToCandidate = req.url.searchParams.get(
+              "similar_to_candidate",
+            );
+
+            if (scenario === "filtered-retry") {
+              if (genre.toLowerCase() === "science fiction") {
+                filteredAttempt += 1;
+                if (filteredAttempt === 1) {
+                  return {
+                    status: 503,
+                    body: JSON.stringify({
+                      detail: "Filtered Discover temporarily unavailable",
+                    }),
+                  };
+                }
+                return {
+                  status: 200,
+                  headers: {
+                    "x-bookward-has-more": "false",
+                    "x-bookward-recommendation-run": "run-filtered-recovered",
+                  },
+                  body: JSON.stringify({
+                    items: [
+                      makeBook(301, "Recovered Sci-Fi Pick", {
+                        genres: ["Science Fiction"],
+                        runId: "run-filtered-recovered",
+                      }),
+                    ],
+                    has_more: false,
+                    recommendation_run_id: "run-filtered-recovered",
+                  }),
+                };
+              }
+            }
+
+            if (scenario === "initial-error") {
+              return {
+                status: 503,
+                body: JSON.stringify({
+                  detail: "Initial Discover session unavailable",
+                }),
+              };
+            }
+
+            if (scenario === "refresh-error") {
+              return {
+                status: 503,
+                body: JSON.stringify({
+                  detail: "Refresh Discover session unavailable",
+                }),
+              };
+            }
+
+            if (scenario === "similarity-guard") {
+              return {
+                status: 200,
+                headers: {
+                  "x-bookward-has-more": "false",
+                  "x-bookward-recommendation-run": "run-similar-1",
+                },
+                body: JSON.stringify({
+                  items: [
+                    makeBook(401, "Similar Nebula", {
+                      genres: ["Science Fiction"],
+                      runId: "run-similar-1",
+                    }),
+                  ],
+                  has_more: false,
+                  recommendation_run_id: "run-similar-1",
+                  similar_anchor: similarToRead
+                    ? {
+                        entity_type: "read",
+                        entity_id: Number(similarToRead),
+                        title: "Dune",
+                        author: "Frank Herbert",
+                        cache_status: "cached",
+                      }
+                    : similarToCandidate
+                      ? {
+                          entity_type: "candidate",
+                          entity_id: Number(similarToCandidate),
+                          title: "Starter SciFi",
+                          author: "Author 102",
+                          cache_status: "cached",
+                        }
+                      : null,
+                }),
+              };
+            }
+
+            return {
+              status: 200,
+              headers: {
+                "x-bookward-has-more": "false",
+                "x-bookward-recommendation-run": "run-fallback-1",
+              },
+              body: JSON.stringify({
+                items: [
+                  makeBook(501, "Broadened Sci-Fi Book", {
+                    genres: ["Science Fiction"],
+                    runId: "run-fallback-1",
+                  }),
+                ],
+                has_more: false,
+                recommendation_run_id: "run-fallback-1",
+              }),
+            };
+          }
+
+          return { status: 404, body: JSON.stringify({ detail: "Not found" }) };
+        },
+      },
+    );
+
+    await session.loadBundle(bundle);
+  });
+
+  afterAll(async () => {
+    await session?.close();
+  });
+
+  it("re-applying a Discover preset after a failed filtered fetch triggers a fresh fetch instead of showing a false empty state", async () => {
+    scenario = "filtered-retry";
+    filteredAttempt = 0;
+    recommendationsRequests.length = 0;
+
+    await session.evaluate(`(() => {
+      window.__mountReader({
+        profile: {
+          saved_filter_presets: [
+            {
+              id: "scifi-view",
+              name: "Sci-Fi picks",
+              view: "discover",
+              filters: { genre: "Science Fiction" },
+            },
+          ],
+        },
+      });
+    })()`);
+
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="scifi-view"]')?.click();
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-empty-view-retry="discover"]') !== null && document.body.textContent.includes("Filtered Discover temporarily unavailable")`,
+      "filtered preset fetch error alert and retry button",
+    );
+    expect(filteredAttempt).toBe(1);
+
+    // Re-apply the exact same preset chip: should reset failed filter key and refetch.
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="scifi-view"]')?.click();
+    })()`);
+
+    await waitForCondition(
+      `document.body.textContent.includes("Recovered Sci-Fi Pick")`,
+      "recovered book rendered after re-applying preset",
+    );
+    expect(filteredAttempt).toBe(2);
+    const bodyText = await session.evaluate<string>(`document.body.textContent ?? ""`);
+    expect(bodyText).not.toContain("No books match these filters");
+  });
+
+  it("preserves discoverLoadError and Try again when applying a preset during initial or refresh retry mode", async () => {
+    // 1. Initial load failure mode (recommendation_run_id: "", books: [])
+    scenario = "initial-error";
+    recommendationsRequests.length = 0;
+
+    await session.evaluate(`(() => {
+      window.__mountReader({
+        recommendation_run_id: "",
+        books: [],
+        recommendations_has_more: true,
+        profile: {
+          saved_filter_presets: [
+            {
+              id: "scifi-view",
+              name: "Sci-Fi picks",
+              view: "discover",
+              filters: { genre: "Science Fiction" },
+            },
+          ],
+        },
+      });
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-empty-view-retry="discover"], [data-discover-footer-retry], [data-pagination-footer] button') !== null && document.body.textContent.includes("Initial Discover session unavailable")`,
+      "initial Discover load error alert and Try again button",
+    );
+
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="scifi-view"]')?.click();
+      window.__flush();
+    })()`);
+
+    const initialState = await session.evaluate<{
+      hasRetry: boolean;
+      hasError: boolean;
+      hasFalseEmpty: boolean;
+    }>(`(() => ({
+      hasRetry: document.querySelector('[data-empty-view-retry="discover"], [data-discover-footer-retry], [data-pagination-footer] button') !== null,
+      hasError: (document.body.textContent ?? "").includes("Initial Discover session unavailable"),
+      hasFalseEmpty: (document.body.textContent ?? "").includes("No books match these filters"),
+    }))()`);
+    expect(initialState).toEqual({
+      hasRetry: true,
+      hasError: true,
+      hasFalseEmpty: false,
+    });
+
+    // 2. Refresh failure mode: trigger a decision + job completion that fails refresh.
+    scenario = "refresh-error";
+    recommendationsRequests.length = 0;
+
+    await session.evaluate(`(() => {
+      window.__mountReader({
+        books: [
+          {
+            id: 101,
+            title: "Only Starter Book",
+            author: "Author 101",
+            synopsis: "Synopsis",
+            cover_url: "",
+            source_url: "https://books.example/101",
+            source_id: 7,
+            source_name: "Speculative Review",
+            source_enabled: true,
+            quality_status: "accepted",
+            published_on: "2026-04-01",
+            published_kind: "published",
+            genres: ["Romance"],
+            series_label: null,
+            score: 94,
+            metadata_confidence: 0.95,
+            explanation: ["High reader affinity"],
+            reason: "High reader affinity",
+            status: "recommended",
+            recommendation_run_id: "run-ssr-1",
+          },
+        ],
+        profile: {
+          saved_filter_presets: [
+            {
+              id: "scifi-view",
+              name: "Sci-Fi picks",
+              view: "discover",
+              filters: { genre: "Science Fiction" },
+            },
+          ],
+        },
+      });
+    })()`);
+
+    // Click Shortlist on the only book so the background score job triggers a refresh that fails.
+    await session.evaluate(`(() => {
+      const form = document.querySelector('form[action="?/decide"]');
+      const btn = form?.querySelector('button[type="submit"]');
+      btn?.click();
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-empty-view-retry="discover"], [data-discover-footer-retry], [data-pagination-footer] button') !== null && document.body.textContent.includes("Refresh Discover session unavailable")`,
+      "refresh Discover load error alert and Try again button",
+    );
+
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="scifi-view"]')?.click();
+      window.__flush();
+    })()`);
+
+    const refreshState = await session.evaluate<{
+      hasRetry: boolean;
+      hasError: boolean;
+      hasFalseEmpty: boolean;
+    }>(`(() => ({
+      hasRetry: document.querySelector('[data-empty-view-retry="discover"], [data-discover-footer-retry], [data-pagination-footer] button') !== null,
+      hasError: (document.body.textContent ?? "").includes("Refresh Discover session unavailable"),
+      hasFalseEmpty: (document.body.textContent ?? "").includes("No books match these filters"),
+    }))()`);
+    expect(refreshState).toEqual({
+      hasRetry: true,
+      hasError: true,
+      hasFalseEmpty: false,
+    });
+  });
+
+  it("shows paused and deleted source warning banners and highlights the applied fallback preset chip without matching all-sources presets", async () => {
+    scenario = "source-fallback";
+    recommendationsRequests.length = 0;
+
+    await session.evaluate(`(() => {
+      window.__mountReader({
+        profile: {
+          saved_filter_presets: [
+            {
+              id: "paused-preset",
+              name: "Paused Gazette Sci-Fi",
+              view: "discover",
+              filters: { genre: "Science Fiction", source_id: 8 },
+            },
+            {
+              id: "deleted-preset",
+              name: "Deleted Feed Sci-Fi",
+              view: "discover",
+              filters: { genre: "Science Fiction", source_id: 999 },
+            },
+            {
+              id: "all-sources-preset",
+              name: "All Sources Sci-Fi",
+              view: "discover",
+              filters: { genre: "Science Fiction", source_id: null },
+            },
+          ],
+        },
+      });
+    })()`);
+
+    // Apply paused-source preset (source_id: 8).
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="paused-preset"]')?.click();
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-source-notice-manage]') !== null && document.body.textContent.includes("Paused Gazette")`,
+      "paused source warning banner with Manage sources button",
+    );
+
+    const pausedCheck = await session.evaluate<{
+      pausedPressed: string | null;
+      deletedPressed: string | null;
+      allSourcesPressed: string | null;
+      hasManageBtn: boolean;
+      urlHasSource: boolean;
+      noticeText: string;
+    }>(`(() => ({
+      pausedPressed: document.querySelector('[data-saved-view-chip="paused-preset"]')?.getAttribute('aria-pressed') ?? null,
+      deletedPressed: document.querySelector('[data-saved-view-chip="deleted-preset"]')?.getAttribute('aria-pressed') ?? null,
+      allSourcesPressed: document.querySelector('[data-saved-view-chip="all-sources-preset"]')?.getAttribute('aria-pressed') ?? null,
+      hasManageBtn: document.querySelector('[data-source-notice-manage]') !== null,
+      urlHasSource: new URL(window.location.href).searchParams.has('source'),
+      noticeText: document.querySelector('[data-source-notice-dismiss]')?.closest('[role="alert"], .alert, div')?.parentElement?.textContent ?? document.body.textContent ?? "",
+    }))()`);
+
+    expect(pausedCheck.pausedPressed).toBe("true");
+    expect(pausedCheck.deletedPressed).toBe("false");
+    expect(pausedCheck.allSourcesPressed).toBe("false");
+    expect(pausedCheck.hasManageBtn).toBe(true);
+    expect(pausedCheck.urlHasSource).toBe(false);
+    expect(pausedCheck.noticeText).toContain("Paused Gazette");
+
+    // Apply deleted-source preset (source_id: 999).
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="deleted-preset"]')?.click();
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-source-notice-manage]') === null && document.body.textContent.includes("That source is no longer available")`,
+      "deleted source warning banner without Manage sources button",
+    );
+
+    const deletedCheck = await session.evaluate<{
+      pausedPressed: string | null;
+      deletedPressed: string | null;
+      allSourcesPressed: string | null;
+      hasManageBtn: boolean;
+      urlHasSource: boolean;
+    }>(`(() => ({
+      pausedPressed: document.querySelector('[data-saved-view-chip="paused-preset"]')?.getAttribute('aria-pressed') ?? null,
+      deletedPressed: document.querySelector('[data-saved-view-chip="deleted-preset"]')?.getAttribute('aria-pressed') ?? null,
+      allSourcesPressed: document.querySelector('[data-saved-view-chip="all-sources-preset"]')?.getAttribute('aria-pressed') ?? null,
+      hasManageBtn: document.querySelector('[data-source-notice-manage]') !== null,
+      urlHasSource: new URL(window.location.href).searchParams.has('source'),
+    }))()`);
+
+    expect(deletedCheck.pausedPressed).toBe("false");
+    expect(deletedCheck.deletedPressed).toBe("true");
+    expect(deletedCheck.allSourcesPressed).toBe("false");
+    expect(deletedCheck.hasManageBtn).toBe(false);
+    expect(deletedCheck.urlHasSource).toBe(false);
+
+    // Applying the all-sources preset clears the source notice and highlights only itself.
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="all-sources-preset"]')?.click();
+      window.__flush();
+    })()`);
+
+    const allSourcesCheck = await session.evaluate<{
+      hasDismissBtn: boolean;
+      allSourcesPressed: string | null;
+      deletedPressed: string | null;
+    }>(`(() => ({
+      hasDismissBtn: document.querySelector('[data-source-notice-dismiss]') !== null,
+      allSourcesPressed: document.querySelector('[data-saved-view-chip="all-sources-preset"]')?.getAttribute('aria-pressed') ?? null,
+      deletedPressed: document.querySelector('[data-saved-view-chip="deleted-preset"]')?.getAttribute('aria-pressed') ?? null,
+    }))()`);
+
+    expect(allSourcesCheck.hasDismissBtn).toBe(false);
+    expect(allSourcesCheck.allSourcesPressed).toBe("true");
+    expect(allSourcesCheck.deletedPressed).toBe("false");
+  });
+
+  it("blocks saving a Discover view while similar_to_read or similar_to_candidate is active while keeping preset chips clickable", async () => {
+    scenario = "similarity-guard";
+    savePresetRequests.length = 0;
+
+    // 1. Mount with similar_to_read=11 active
+    await session.evaluate(`(() => {
+      window.__mountReader(
+        {
+          profile: {
+            saved_filter_presets: [
+              {
+                id: "scifi-view",
+                name: "Sci-Fi picks",
+                view: "discover",
+                filters: { genre: "Science Fiction" },
+              },
+            ],
+          },
+        },
+        "http://bookward.test/?view=discover&similar_to_read=11",
+      );
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-open-save-view-btn]') !== null`,
+      "Save view button rendered with similar_to_read active",
+    );
+
+    await session.evaluate(`(() => {
+      document.querySelector('[data-open-save-view-btn]')?.click();
+      window.__flush();
+    })()`);
+
+    const readSimCheck = await session.evaluate<{
+      errorText: string;
+      hasNameInput: boolean;
+    }>(`(() => ({
+      errorText: document.querySelector('[data-saved-view-error]')?.textContent?.trim() ?? "",
+      hasNameInput: document.querySelector('[data-save-view-name-input]') !== null,
+    }))()`);
+
+    expect(readSimCheck.errorText.toLowerCase()).toContain("similarity");
+    expect(readSimCheck.hasNameInput).toBe(false);
+    expect(savePresetRequests).toHaveLength(0);
+
+    // Existing preset chip remains clickable and clears the similarity filter + error.
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="scifi-view"]')?.click();
+      window.__flush();
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-saved-view-error]') === null && document.querySelector('[data-saved-view-chip="scifi-view"]')?.getAttribute('aria-pressed') === 'true'`,
+      "preset chip applies and clears similarity save error",
+    );
+
+    // 2. Mount with similar_to_candidate=102 active
+    await session.evaluate(`(() => {
+      window.__mountReader(
+        {
+          profile: {
+            saved_filter_presets: [
+              {
+                id: "scifi-view",
+                name: "Sci-Fi picks",
+                view: "discover",
+                filters: { genre: "Science Fiction" },
+              },
+            ],
+          },
+        },
+        "http://bookward.test/?view=discover&similar_to_candidate=102",
+      );
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-open-save-view-btn]') !== null`,
+      "Save view button rendered with similar_to_candidate active",
+    );
+
+    await session.evaluate(`(() => {
+      document.querySelector('[data-open-save-view-btn]')?.click();
+      window.__flush();
+    })()`);
+
+    const candSimCheck = await session.evaluate<{
+      errorText: string;
+      hasNameInput: boolean;
+    }>(`(() => ({
+      errorText: document.querySelector('[data-saved-view-error]')?.textContent?.trim() ?? "",
+      hasNameInput: document.querySelector('[data-save-view-name-input]') !== null,
+    }))()`);
+
+    expect(candSimCheck.errorText.toLowerCase()).toContain("similarity");
+    expect(candSimCheck.hasNameInput).toBe(false);
+    expect(savePresetRequests).toHaveLength(0);
+  });
+});
