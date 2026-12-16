@@ -15,7 +15,11 @@ import { MAX_PERSONAL_TAG_LENGTH } from "./personal-tags.js";
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "dnf" | "read";
 export type SeriesMode = "all" | "standalone" | "started_series" | "series_starter";
-export type AuthorFamiliarity = "all" | "read_authors" | "new_authors";
+export type AuthorFamiliarity =
+  | "all"
+  | "read_authors"
+  | "new_authors"
+  | "followed_authors";
 export type ReleaseStatus = "all" | "published" | "upcoming";
 export type HydratedOverviewSlices = {
   discover: boolean;
@@ -338,6 +342,7 @@ const VALID_AUTHOR_FAMILIARITIES = new Set<AuthorFamiliarity>([
   "all",
   "read_authors",
   "new_authors",
+  "followed_authors",
 ]);
 const VALID_RELEASE_STATUSES = new Set<ReleaseStatus>([
   "all",
@@ -2784,6 +2789,7 @@ export type ReadHistoryDelta = {
   source?: string;
   created_at?: string;
   review?: string;
+  tags?: string[];
   already_present?: boolean;
 };
 
@@ -3533,6 +3539,7 @@ export function applyReadHistoryDelta<
           source?: string;
           created_at?: string;
           review?: string;
+          tags?: string[];
         })
       : undefined;
   const entry = {
@@ -3561,6 +3568,9 @@ export function applyReadHistoryDelta<
       : {}),
     ...(params.delta.review !== undefined
       ? { review: params.delta.review }
+      : {}),
+    ...(params.delta.tags !== undefined
+      ? { tags: [...params.delta.tags] }
       : {}),
   } as THistory;
 

@@ -3746,7 +3746,7 @@ def test_auth_registry_key_caches_disk_secret_and_auth_connect_creates_0600_file
     monkeypatch.delenv("AFTERWORD_SECRET_KEY", raising=False)
     engine_secrets.clear_auth_registry_key_cache()
 
-    # Creating a brand-new registry file enforces 0600 and propagates chmod failures.
+    # Creating a brand-new registry file enforces 0600 and unlinks permissive files if chmod fails.
     unwritable_chmod_db = tmp_path / "chmod-new-fail" / "afterword.db"
     with monkeypatch.context() as m:
         m.setattr(settings, "db", str(unwritable_chmod_db))
@@ -3754,11 +3754,12 @@ def test_auth_registry_key_caches_disk_secret_and_auth_connect_creates_0600_file
 
         def failing_new_chmod(self: Path, mode: int, *, follow_symlinks: bool = True):
             if self == profiles.auth_path():
+                original_chmod(self, 0o644, follow_symlinks=follow_symlinks)
                 raise PermissionError("chmod blocked on new file")
             return original_chmod(self, mode, follow_symlinks=follow_symlinks)
 
         m.setattr(Path, "chmod", failing_new_chmod)
-        with pytest.raises(PermissionError, match="chmod blocked on new file"):
+        with pytest.raises(PermissionError, match="must not grant group or other access"):
             profiles.auth_connect()
         assert not profiles.auth_path().exists()
 

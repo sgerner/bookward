@@ -2,7 +2,9 @@ import type { SubmitFunction } from "$app/forms";
 import type { BackupStatus } from "#lib/backup-status.js";
 import type { ExternalLinkTemplate } from "#lib/external-links.js";
 import type { SavedFilterPreset } from "#lib/filter-presets.js";
-import type { MutedAuthor } from "#lib/muted-authors.js";
+import type { FollowedAuthor, MutedAuthor } from "#lib/muted-authors.js";
+import type { UndoFollowedAuthor } from "#lib/notification-channels.js";
+import type { MutedSeries } from "#lib/muted-series.js";
 import type {
   CatalogAuditStatus,
   CatalogQuality,
@@ -29,11 +31,15 @@ export type PageProfile = Omit<
   ReaderPageData["profile"],
   | "default_source_id"
   | "muted_authors"
+  | "followed_authors"
+  | "muted_series"
   | "external_link_templates"
   | "saved_filter_presets"
 > & {
   default_source_id?: number | null;
   muted_authors?: MutedAuthor[];
+  followed_authors?: FollowedAuthor[];
+  muted_series?: MutedSeries[];
   external_link_templates?: ExternalLinkTemplate[];
   saved_filter_presets?: SavedFilterPreset[];
 };
@@ -83,6 +89,8 @@ export type FormState =
       undo_id?: number;
       undo_decisions?: Array<{ id: number; decision_id: number }>;
       undo_muted_author?: MutedAuthor;
+      undo_followed_author?: UndoFollowedAuthor;
+      undo_muted_series?: MutedSeries;
       undo_label?: string;
       editSource?: {
         id: number;

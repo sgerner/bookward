@@ -20,6 +20,10 @@ import warnings
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from afterword_engine.database import (
+    earliest_completion_read_at_map,
+    resolve_earliest_read_at,
+)
 from afterword_engine.embeddings import content_hash
 from afterword_engine.event_reversals import (
     is_feedback_undone,
@@ -96,6 +100,7 @@ def _catalog_confidence_from_quality(quality_score, quality_status):
 def _normalize_loaded_corpus(data, *, has_sources_table=False, has_quality_table=False):
     normalized = dict(data)
     reads = [dict(r) for r in normalized.get("reads", [])]
+    read_completions = [dict(r) for r in normalized.get("read_completions", [])]
     read_metadata = [dict(r) for r in normalized.get("read_metadata", [])]
     field_provenance = [dict(r) for r in normalized.get("metadata_field_provenance", [])]
     sources_by_id = {
@@ -194,6 +199,7 @@ def _normalize_loaded_corpus(data, *, has_sources_table=False, has_quality_table
         embeddings.append(entry)
 
     normalized["reads"] = reads
+    normalized["read_completions"] = read_completions
     normalized["candidates"] = candidates
     normalized["feedback"] = feedback
     normalized["embeddings"] = embeddings
@@ -347,6 +353,11 @@ def load_corpus(path):
             # snapshots and exports. Imported read_at dates do not imply when a row
             # entered the database.
             "reads": [dict(r) for r in con.execute("SELECT * FROM reads")] if "reads" in tables else [],
+            "read_completions": (
+                [dict(r) for r in con.execute("SELECT * FROM read_completions")]
+                if "read_completions" in tables
+                else []
+            ),
             "candidates": candidates,
             "feedback": feedback,
             "embeddings": embeddings,
@@ -393,6 +404,9 @@ def prepare(data, backend, model, min_history=100):
         data.get("reads", []),
         data.get("read_metadata", []),
     )
+    earliest_read_at_by_id = earliest_completion_read_at_map(
+        data.get("read_completions", [])
+    )
     valid = []
     excluded = {
         "excluded_from_recommendations": 0,
@@ -408,7 +422,8 @@ def prepare(data, backend, model, min_history=100):
         if item.get("rating") is None or not 0 < float(item["rating"]) <= 5:
             excluded["unrated"] += 1
             continue
-        date = read_time(item.get("read_at"))
+        effective_read_at = resolve_earliest_read_at(item, earliest_read_at_by_id)
+        date = read_time(effective_read_at)
         if date is None:
             excluded["undated"] += 1
             continue
@@ -419,6 +434,8 @@ def prepare(data, backend, model, min_history=100):
         vector = np.frombuffer(entry["vector"], dtype=np.float32)
         if len(vector) != entry["dimensions"] or not len(vector) or not np.isfinite(vector).all():
             raise ValueError("Invalid cached vector; rebuild the cache before evaluation")
+        if effective_read_at != item.get("read_at"):
+            item = {**item, "read_at": effective_read_at}
         valid.append((date, item, vector))
     valid.sort(key=lambda record: (record[0], record[1]["id"]))
     seen_match_keys = set()

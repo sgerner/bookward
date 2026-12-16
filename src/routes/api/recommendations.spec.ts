@@ -899,6 +899,16 @@ describe("recommendations endpoint", () => {
       "/api/recommendations?status=saved&limit=8&offset=0&author_familiarity=new_authors",
     );
 
+    const followedRes = await GET({
+      url: new URL(
+        "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&author_familiarity=followed_authors",
+      ),
+    } as never);
+    expect(followedRes.status).toBe(200);
+    expect(engineWithHeadersMock).toHaveBeenLastCalledWith(
+      "/api/recommendations?status=recommended&limit=8&offset=0&author_familiarity=followed_authors",
+    );
+
     const allRes = await GET({
       url: new URL(
         "http://bookward.test/api/recommendations?status=recommended&limit=8&offset=0&author_familiarity=all",

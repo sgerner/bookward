@@ -32,8 +32,11 @@ from .database import (
     RestoreEpochError,
     connect,
     fenced_async,
+    followed_author_keys,
     is_book_author_muted,
+    is_book_series_muted,
     muted_author_keys,
+    muted_series_list,
     row,
     rows,
     saved_filter_presets_list,
@@ -52,7 +55,11 @@ from .ingestion import (
     resolve_eligible_candidate_sources,
 )
 from .publication_year_metadata import attach_publication_years
-from .quality import _projected_verified_identity_row, active_decision_identity_index
+from .quality import (
+    _projected_verified_identity_row,
+    active_decision_identity_index,
+    suppressed_shelf_identity_index,
+)
 from .recommendation_filters import _matches_recommendation_filter
 from .security import (
     BLOCKED_HOSTS,
@@ -750,11 +757,14 @@ def _candidate_rows(
     read_index = ReadIdentityIndex.from_reads(projected_reads)
     raw_preset_filters = preset.get("filters") if isinstance(preset, dict) else None
     preset_filters = raw_preset_filters if isinstance(raw_preset_filters, dict) else None
+    muted_series = muted_series_list()
     started_series: StartedSeriesIndex | None = None
     if preset_filters is not None and str(
         preset_filters.get("series_mode") or "all"
     ).strip().lower() in {"standalone", "started_series"}:
-        started_series = StartedSeriesIndex.from_reads(projected_reads)
+        started_series = StartedSeriesIndex.from_reads(
+            projected_reads, muted_series=muted_series
+        )
     read_author_keys = read_index.read_author_keys
     if (
         preset_filters is not None
@@ -788,11 +798,15 @@ def _candidate_rows(
         if not read_index.matches(projected_srow, candidate_keys=s_keys):
             shortlist_index.add_keys(*s_keys)
     decision_index = active_decision_identity_index()
+    suppressed_shelf_index = suppressed_shelf_identity_index()
     muted_keys = muted_author_keys()
+    followed_keys = followed_author_keys()
     selected = []
     seen_candidates = WorkIdentityIndex()
     for item in result:
-        if muted_keys and is_book_author_muted(item, muted_keys):
+        if (muted_keys and is_book_author_muted(item, muted_keys)) or (
+            muted_series and is_book_series_muted(item, muted_series)
+        ):
             continue
         projected_item = _projected_verified_identity_row(item)
         exact_keys, prefix_keys = book_row_exact_and_prefix_match_keys(projected_item)
@@ -800,6 +814,7 @@ def _candidate_rows(
             read_index.matches(projected_item, candidate_keys=(exact_keys, prefix_keys))
             or shortlist_index.matches_keys(exact_keys, prefix_keys)
             or decision_index.matches_keys(exact_keys, prefix_keys)
+            or suppressed_shelf_index.matches_keys(exact_keys, prefix_keys)
             or seen_candidates.matches_keys(exact_keys, prefix_keys)
         ):
             continue
@@ -842,6 +857,7 @@ def _candidate_rows(
                 started_series=started_series,
                 author_familiarity=str(preset_filters.get("author_familiarity") or "") or None,
                 read_author_keys=read_author_keys,
+                followed_author_keys=followed_keys,
             ):
                 continue
         selected.append(item)

@@ -480,3 +480,62 @@ def test_deleted_preset_falls_back_safely_in_settings_preview_and_scheduler(
     assert result["items"] == 2
     assert "Bookward · new recommendations" in sent_discord[0]["content"]
     assert row("SELECT value FROM settings WHERE key='digest_last_period'") is not None
+
+
+def test_preset_scoped_digest_excludes_suppressed_shelf_items(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "digest-preset-suppressed.db"))
+    _seed_test_catalog()
+
+    scifi_preset, _, _ = mutate_saved_filter_presets(
+        "add",
+        name="Science Fiction picks",
+        view="discover",
+        filters={"genre": "Science Fiction"},
+    )
+    assert scifi_preset is not None
+
+    with transaction() as con:
+        # Caliban's War (95) -> currently-reading (suppressed)
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('currently-reading', 'goodreads_csv', ?, ?)",
+            ("Caliban's War (The Expanse, #2)", "James S. A. Corey"),
+        )
+        # Translation State (94) -> did-not-finish (suppressed)
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('did-not-finish', 'storygraph_csv', ?, ?)",
+            ("Translation State", "Ann Leckie"),
+        )
+        # The Mercy of Gods (92) -> to-read (eligible)
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('to-read', 'goodreads_csv', ?, ?)",
+            ("The Mercy of Gods", "James S. A. Corey"),
+        )
+
+    values = {
+        **private_settings(),
+        "digest_minimum_score": "80",
+        "digest_maximum_books": "1",
+        "digest_only_new": "1",
+        "digest_filter_preset_id": str(scifi_preset["id"]),
+        "digest_channels": "discord",
+        "digest_app_url": "https://books.example.com",
+    }
+
+    preview = digest.digest_preview(values)
+    assert [item["title"] for item in preview["items"]] == ["The Mercy of Gods"]
+
+    sent_discord: list[dict] = []
+
+    async def fake_discord(_config, payload):
+        sent_discord.append(payload)
+
+    monkeypatch.setattr(digest, "_send_discord", fake_discord)
+    result = asyncio.run(digest.send_digest(values))
+    assert result["status"] == "sent"
+    assert result["items"] == 1
+    assert "The Mercy of Gods" in sent_discord[0]["content"]
+    assert "Caliban's War" not in sent_discord[0]["content"]
+    assert "Translation State" not in sent_discord[0]["content"]

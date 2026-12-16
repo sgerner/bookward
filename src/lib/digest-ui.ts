@@ -332,6 +332,8 @@ export function formatDigestPresetSummary(preset: SavedFilterPreset): string {
   else if (f.release_status === "published") parts.push("Published");
   if (f.author_familiarity === "read_authors") parts.push("Read authors");
   else if (f.author_familiarity === "new_authors") parts.push("New authors");
+  else if (f.author_familiarity === "followed_authors")
+    parts.push("Followed authors");
   if (f.series_mode === "standalone") parts.push("Standalone");
   else if (f.series_mode === "started_series") parts.push("Started series");
   if (f.genre) parts.push(f.genre);

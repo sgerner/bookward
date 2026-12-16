@@ -11,7 +11,10 @@
     type ReadingHistoryScorePatch,
     type ReadingHistorySort,
   } from "#lib/page-state.js";
-  import type { CachedReadingHistoryEntry } from "./shared-rating-session.js";
+  import type {
+    CachedReadingHistoryEntry,
+    CommittedReadingHistoryPatch,
+  } from "./shared-rating-session.js";
   import type { ReadingHistoryItem } from "./types.js";
 
   type MountedScoreHost = {
@@ -117,9 +120,11 @@
 </script>
 
 <script lang="ts">
+  import { enhance, type SubmitFunction } from "$app/forms";
   import { onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, BookOpen, ChevronDown, ChevronUp, Pencil, Plus, RefreshCw, Sparkles, Star, Tag, Trash, X } from "@lucide/svelte";
+  import { ArrowRight, BookOpen, ChevronDown, ChevronUp, Pencil, Plus, RefreshCw, Sparkles, Star, Tag, Trash, UserCheck, UserPlus, VolumeX, X } from "@lucide/svelte";
   import FormField from "#lib/components/FormField.svelte";
+  import ProfileField from "#lib/components/ProfileField.svelte";
   import { focusFirstInvalidControl } from "#lib/form-errors.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
@@ -196,6 +201,11 @@
   } from "#lib/reading-history-taste-summary.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
   import type { ExternalLinkTemplate } from "#lib/external-links.js";
+  import {
+    buildFollowedAuthorKeySet,
+    isAuthorFollowed,
+    type FollowedAuthor,
+  } from "#lib/muted-authors.js";
   import ExternalLookupControl from "./ExternalLookupControl.svelte";
   import RemoveReadModal from "./RemoveReadModal.svelte";
   import {
@@ -213,9 +223,16 @@
     type ExclusionSessionState,
     type ReviewSessionState,
   } from "./shared-rating-session.js";
+  import {
+    buildMutedSeriesMap,
+    isStartedSeriesItemMuted,
+    type MutedSeries,
+  } from "#lib/muted-series.js";
   import type {
+    OptimisticFactory,
     ReadCompletion,
     RemoveReadBookItem,
+    SetPendingFn,
     StartedSeriesSummaryItem,
   } from "./types.js";
 
@@ -239,8 +256,18 @@
     onRequestRemoveRead,
     onFindSimilar,
     onOpenSeriesInView,
+    mutedSeries = [],
+    onOptimisticMuteSeries,
     externalLinkTemplates = [],
     onManageExternalLinks,
+    onManageTags,
+    followedAuthors = [],
+    profileId = undefined,
+    activeView = "decisions",
+    setPending = undefined,
+    isPending = undefined,
+    optimisticFollowAuthor = undefined,
+    optimisticUnfollowAuthor = undefined,
     beginScoreMutation,
     onScoreJobQueued,
   }: {
@@ -269,8 +296,22 @@
     }) => void;
     onFindSimilar?: (book: { id: number; title: string; author: string }) => void;
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
+    mutedSeries?: readonly MutedSeries[];
+    profileId?: string | null;
+    activeView?: string;
+    setPending?: SetPendingFn;
+    isPending?: (key: string) => boolean;
+    onOptimisticMuteSeries?: (seriesName: string, author?: string | null) => OptimisticFactory;
     externalLinkTemplates?: readonly ExternalLinkTemplate[];
     onManageExternalLinks?: () => void;
+    onManageTags?: () => void;
+    followedAuthors?: readonly FollowedAuthor[];
+    optimisticFollowAuthor?: (
+      authorName: string,
+    ) => () => { rollback: () => void } | undefined;
+    optimisticUnfollowAuthor?: (
+      key: string,
+    ) => () => { rollback: () => void } | undefined;
     beginScoreMutation?: (actionKey: string) => {
       seq: number;
       finish: () => void;
@@ -313,9 +354,38 @@
   let readingHistoryYearFilter = $state<ReadingHistoryYearFilter>("all");
   let readingHistorySeriesFilter = $state<string | null>(null);
   let tasteSummaryOpen = $state(true);
+  const followedAuthorKeySet = $derived(
+    buildFollowedAuthorKeySet(followedAuthors),
+  );
+  const noopSubmit: SubmitFunction = () => {};
   let startedSeriesOpen = $state(true);
   let startedSeries = $state<StartedSeriesSummaryItem[]>([]);
+  let startedSeriesState = $state<"idle" | "loading" | "ready" | "error">(
+    "idle",
+  );
+  let startedSeriesError = $state("");
   let startedSeriesGeneration = 0;
+  const mutedSeriesMap = $derived(buildMutedSeriesMap(mutedSeries));
+  const visibleStartedSeries = $derived(
+    startedSeries.filter((entry) => !isStartedSeriesItemMuted(entry, mutedSeriesMap)),
+  );
+  let previousMutedSeriesCount = untrack(() => mutedSeries.length);
+  $effect(() => {
+    const nextCount = mutedSeries.length;
+    const shrank = nextCount < previousMutedSeriesCount;
+    previousMutedSeriesCount = nextCount;
+    if (
+      readingHistorySeriesFilter !== null &&
+      !visibleStartedSeries.some(
+        (entry) => entry.series_key === readingHistorySeriesFilter,
+      )
+    ) {
+      readingHistorySeriesFilter = null;
+    }
+    if (shrank && isOpen && readingHistoryState === "ready") {
+      void loadStartedSeries();
+    }
+  });
   let readingHistorySourceFilter = $state("all");
   let readingHistoryExclusionFilter = $state<"all" | "included" | "excluded">(
     "all",
@@ -1316,6 +1386,87 @@
     pendingExclusionIds = pendingIds;
   }
 
+  function applyCommittedHistoryPatch(
+    id: number,
+    patch: CommittedReadingHistoryPatch,
+    origin: "rating" | "date" | "review",
+  ) {
+    const effectivePatch: CommittedReadingHistoryPatch = { ...patch };
+    if (origin !== "rating" && ratingSession.getPendingIds().has(id)) {
+      delete effectivePatch.rating;
+    }
+    if (
+      origin !== "date" &&
+      (dateSession.getPendingIds().has(id) || pendingCompletionReadIds.has(id))
+    ) {
+      delete effectivePatch.read_at;
+    }
+    if (origin !== "review" && pendingReadReviewIds.has(id)) {
+      delete effectivePatch.review;
+    }
+
+    let previousEntry: ReadingHistoryItem | undefined;
+    let changed = false;
+    const next = readingHistory.map((entry) => {
+      if (entry.id !== id) return entry;
+      previousEntry = entry;
+      const sameRating =
+        !("rating" in effectivePatch) || entry.rating === effectivePatch.rating;
+      const sameReadAt =
+        !("read_at" in effectivePatch) ||
+        entry.read_at === effectivePatch.read_at;
+      const sameReview =
+        !("review" in effectivePatch) ||
+        (entry.review ?? "") === effectivePatch.review;
+      const sameSource =
+        !("source" in effectivePatch) || entry.source === effectivePatch.source;
+      const sameCompletions =
+        !("completions" in effectivePatch) ||
+        entry.completions === effectivePatch.completions;
+      if (
+        sameRating &&
+        sameReadAt &&
+        sameReview &&
+        sameSource &&
+        sameCompletions
+      ) {
+        return entry;
+      }
+      changed = true;
+      return { ...entry, ...effectivePatch };
+    });
+    if (changed) {
+      readingHistory = next;
+    }
+    if (origin !== "rating" && "rating" in effectivePatch) {
+      const nextRating = effectivePatch.rating ?? null;
+      if (
+        Object.prototype.hasOwnProperty.call(historyRatingOverrides, id) &&
+        historyRatingOverrides[id] !== nextRating
+      ) {
+        ratingSession.controller.clearSettledOverride(id);
+      }
+      if (previousEntry && previousEntry.rating !== nextRating) {
+        onHistoryItemRated?.(id, nextRating);
+      }
+    }
+    if (origin !== "date" && "read_at" in effectivePatch) {
+      const nextReadAt = effectivePatch.read_at ?? null;
+      if (
+        Object.prototype.hasOwnProperty.call(historyDateOverrides, id) &&
+        historyDateOverrides[id].read_at !== nextReadAt
+      ) {
+        dateSession.controller.clearSettledOverride(id);
+      }
+      if (previousEntry && previousEntry.read_at !== nextReadAt) {
+        onHistoryItemDateChanged?.(id, {
+          read_at: nextReadAt,
+          ...(effectivePatch.source ? { source: effectivePatch.source } : {}),
+        });
+      }
+    }
+  }
+
   let unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
     activeCacheKey,
     handleCachedItemsUpdate,
@@ -1323,6 +1474,12 @@
   let unsubscribeReviewState = reviewSession.subscribeState(
     activeCacheKey,
     handleReviewStateUpdate,
+  );
+  let unsubscribeReviewCommitted = reviewSession.subscribeItemCommitted(
+    activeCacheKey,
+    (id, patch) => {
+      applyCommittedHistoryPatch(id, patch, "review");
+    },
   );
   let unsubscribeExclusionState = exclusionSession.subscribeState(
     activeCacheKey,
@@ -1408,6 +1565,11 @@
       entry.id === id ? { ...entry, source } : entry,
     );
   });
+  const unsubscribeRatingCommitted = ratingSession.subscribeItemCommitted(
+    (id, patch) => {
+      applyCommittedHistoryPatch(id, patch, "rating");
+    },
+  );
   const unsubscribeRemoved = ratingSession.subscribeItemRemoved((deletedId) => {
     const removedViaCache = pendingRemovedCacheIds.delete(deletedId);
     const beforeLen = readingHistory.length;
@@ -1434,6 +1596,8 @@
       } else {
         startedSeriesGeneration += 1;
         startedSeries = [];
+        startedSeriesState = "idle";
+        startedSeriesError = "";
         readingHistorySeriesFilter = null;
       }
     }
@@ -1452,6 +1616,11 @@
     readingHistory = applyReadingHistoryDatePatch(readingHistory, id, patch);
     clearReadDateError(id);
   });
+  const unsubscribeDateItemCommitted = dateSession.subscribeItemCommitted(
+    (id, patch) => {
+      applyCommittedHistoryPatch(id, patch, "date");
+    },
+  );
   const unsubscribeDateCommitted = dateSession.subscribeCommitted(
     ({ id, read_at: committedReadAt }) => {
       const nextDrafts = { ...readDateDrafts };
@@ -1748,15 +1917,18 @@
     detachScoreHost();
     unsubscribeCachedItems();
     unsubscribeReviewState();
+    unsubscribeReviewCommitted();
     unsubscribeExclusionState();
     unsubscribeExclusionScoreRefresh();
     unsubscribeState();
     unsubscribeItem();
     unsubscribeSource();
+    unsubscribeRatingCommitted();
     unsubscribeRemoved();
     unsubscribeScoreRefresh();
     unsubscribeDateState();
     unsubscribeDateItem();
+    unsubscribeDateItemCommitted();
     unsubscribeDateCommitted();
     unsubscribeDateScoreRefresh();
   });
@@ -1789,22 +1961,16 @@
   async function loadStartedSeries() {
     const generation = ++startedSeriesGeneration;
     const requestCacheKey = activeCacheKey;
+    startedSeriesState = "loading";
+    startedSeriesError = "";
     try {
       const response = await fetch("/api/reading-history/started-series", {
         headers: profileHeaders,
       });
-      if (
-        generation !== startedSeriesGeneration ||
-        requestCacheKey !== activeCacheKey
-      ) {
-        return;
-      }
-      if (!response.ok) {
-        startedSeries = [];
-        return;
-      }
       const payload = (await response.json().catch(() => ({}))) as {
         items?: StartedSeriesSummaryItem[];
+        message?: string;
+        detail?: string;
       };
       if (
         generation !== startedSeriesGeneration ||
@@ -1812,7 +1978,14 @@
       ) {
         return;
       }
-      startedSeries = Array.isArray(payload.items) ? payload.items : [];
+      if (!response.ok || !Array.isArray(payload.items)) {
+        throw new Error(
+          payloadErrorMessage(payload, "Started series could not be loaded."),
+        );
+      }
+      startedSeries = payload.items;
+      startedSeriesState = "ready";
+      startedSeriesError = "";
       if (
         readingHistorySeriesFilter !== null &&
         !startedSeries.some(
@@ -1821,7 +1994,7 @@
       ) {
         readingHistorySeriesFilter = null;
       }
-    } catch {
+    } catch (error) {
       if (
         generation !== startedSeriesGeneration ||
         requestCacheKey !== activeCacheKey
@@ -1829,6 +2002,11 @@
         return;
       }
       startedSeries = [];
+      startedSeriesState = "error";
+      startedSeriesError = clientFetchErrorMessage(
+        error,
+        "Started series could not be loaded.",
+      );
     }
   }
 
@@ -1873,6 +2051,8 @@
       } else {
         startedSeriesGeneration += 1;
         startedSeries = [];
+        startedSeriesState = "idle";
+        startedSeriesError = "";
         readingHistorySeriesFilter = null;
       }
       getOrCreateReadingHistoryCacheEntry(
@@ -2211,6 +2391,7 @@
       detachScoreHost();
       unsubscribeCachedItems();
       unsubscribeReviewState();
+      unsubscribeReviewCommitted();
       unsubscribeExclusionState();
       pendingRemovedCacheIds.clear();
       activeScoreBundle.controller.reset();
@@ -2218,6 +2399,8 @@
       readingHistoryGeneration += 1;
       startedSeriesGeneration += 1;
       startedSeries = [];
+      startedSeriesState = "idle";
+      startedSeriesError = "";
       const entry = getOrCreateReadingHistoryCacheEntry(nextCacheKey);
       activeScoreBundle = getOrCreateScoreBundle(entry);
       readingHistory = entry.items;
@@ -2246,6 +2429,12 @@
         nextCacheKey,
         handleReviewStateUpdate,
       );
+      unsubscribeReviewCommitted = reviewSession.subscribeItemCommitted(
+        nextCacheKey,
+        (id, patch) => {
+          applyCommittedHistoryPatch(id, patch, "review");
+        },
+      );
       unsubscribeExclusionState = exclusionSession.subscribeState(
         nextCacheKey,
         handleExclusionStateUpdate,
@@ -2261,7 +2450,7 @@
     if (readingHistoryState === "ready") {
       if (
         readingHistory.some((item) => Boolean(item.series_key)) &&
-        startedSeriesGeneration === 0
+        untrack(() => startedSeriesState) === "idle"
       ) {
         void loadStartedSeries();
       }
@@ -2468,29 +2657,74 @@
                 <div class="space-y-1">
                   {#each tasteSummary.topAuthors as author (author.key)}
                     {@const active = readingHistoryAuthorFilter === author.key}
-                    <button
-                      type="button"
-                      aria-pressed={active}
-                      data-taste-author={author.key}
-                      class={`flex min-h-10 w-full flex-col justify-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
-                      onclick={() => toggleAuthorFilter(author.key)}
-                    >
-                      <span class="flex w-full items-center justify-between gap-2 tabular-nums">
-                        <span class="min-w-0 truncate">{author.name}</span>
-                        <span class="shrink-0 text-surface-700-300">
-                          {author.meanRating !== null ? `${author.bookCount} · ${author.meanRating.toFixed(1)}★` : `${author.bookCount} · Unrated`}
-                        </span>
-                      </span>
-                      <span
-                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
-                        aria-hidden="true"
+                    {@const followed = isAuthorFollowed(author.name, followedAuthorKeySet)}
+                    {@const matchedFollowed = followedAuthors.find((entry) => entry.key === author.key) ?? followedAuthors.find((entry) => isAuthorFollowed(author.name, new Set([entry.key])))}
+                    {@const followPendingKey = `${followed ? "unfollow" : "follow"}-history-author-${author.key}`}
+                    {@const followPending = isPending?.(followPendingKey) ?? false}
+                    <div class="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        aria-pressed={active}
+                        data-taste-author={author.key}
+                        class={`flex min-h-10 min-w-0 flex-1 flex-col justify-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${active ? "preset-tonal-primary font-semibold" : "text-surface-800-200 hover:bg-surface-200-800/60"}`}
+                        onclick={() => toggleAuthorFilter(author.key)}
                       >
+                        <span class="flex w-full items-center justify-between gap-2 tabular-nums">
+                          <span class="min-w-0 truncate">{author.name}</span>
+                          <span class="shrink-0 text-surface-700-300">
+                            {author.meanRating !== null ? `${author.bookCount} · ${author.meanRating.toFixed(1)}★` : `${author.bookCount} · Unrated`}
+                          </span>
+                        </span>
                         <span
-                          class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-primary-500/75"}`}
-                          style={`width: ${author.percentage.toFixed(1)}%`}
-                        ></span>
-                      </span>
-                    </button>
+                          class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                          aria-hidden="true"
+                        >
+                          <span
+                            class={`block h-full rounded-full transition-[width] ${active ? "bg-primary-500" : "bg-primary-500/75"}`}
+                            style={`width: ${author.percentage.toFixed(1)}%`}
+                          ></span>
+                        </span>
+                      </button>
+                      <form
+                        method="POST"
+                        action={followed ? "?/unfollowAuthor" : "?/followAuthor"}
+                        class="shrink-0"
+                        use:enhance={setPending
+                          ? setPending(
+                              followPendingKey,
+                              followed
+                                ? optimisticUnfollowAuthor?.(matchedFollowed?.key ?? author.key)
+                                : optimisticFollowAuthor?.(author.name),
+                            )
+                          : noopSubmit}
+                      >
+                        <ProfileField {profileId} view={activeView} />
+                        {#if followed}
+                          <input type="hidden" name="key" value={matchedFollowed?.key ?? author.key} />
+                          <input type="hidden" name="name" value={matchedFollowed?.name ?? author.name} />
+                        {:else}
+                          <input type="hidden" name="author" value={author.name} />
+                        {/if}
+                        <button
+                          type="submit"
+                          data-taste-follow-author={author.key}
+                          aria-pressed={followed}
+                          aria-label={followed ? `Unfollow ${author.name}` : `Follow ${author.name}`}
+                          aria-disabled={followPending || undefined}
+                          aria-busy={followPending}
+                          class={`btn btn-sm focus-ring min-h-10 px-2.5 text-xs ${followed ? "preset-tonal-primary" : "preset-tonal-surface"}`}
+                        >
+                          {#if followPending}
+                            <RefreshCw size={13} class="animate-spin" aria-hidden="true" />
+                          {:else if followed}
+                            <UserCheck size={13} aria-hidden="true" />
+                          {:else}
+                            <UserPlus size={13} aria-hidden="true" />
+                          {/if}
+                          <span>{followed ? "Following" : "Follow"}</span>
+                        </button>
+                      </form>
+                    </div>
                   {/each}
                 </div>
               {:else}
@@ -2555,7 +2789,7 @@
           </div>
         {/if}
       </section>
-      {#if startedSeries.length > 0}
+      {#if visibleStartedSeries.length > 0 || startedSeriesState === "error"}
         <section
           aria-labelledby="reading-history-started-series-heading"
           class="card mb-5 min-w-0 preset-tonal-surface p-4 sm:p-5"
@@ -2569,50 +2803,73 @@
               >
                 Started series
               </p>
-              <p
-                class="text-reflow text-xs text-surface-700-300 tabular-nums"
-                data-started-series-count
-              >
-                {startedSeries.length} series in progress
-              </p>
+              {#if visibleStartedSeries.length > 0}
+                <p
+                  class="text-reflow text-xs text-surface-700-300 tabular-nums"
+                  data-started-series-count
+                >
+                  {visibleStartedSeries.length} series in progress
+                </p>
+              {/if}
             </div>
-            <div class="flex flex-wrap items-center gap-2">
-              {#if !startedSeriesOpen && readingHistorySeriesFilter !== null}
+            {#if visibleStartedSeries.length > 0}
+              <div class="flex flex-wrap items-center gap-2">
+                {#if !startedSeriesOpen && readingHistorySeriesFilter !== null}
+                  <button
+                    type="button"
+                    data-clear-started-series-filter
+                    class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
+                    onclick={clearSeriesFilter}
+                  >
+                    Clear series filter
+                  </button>
+                {/if}
                 <button
                   type="button"
-                  data-clear-started-series-filter
-                  class="btn btn-xs btn-reflow min-h-10 text-primary-600-400 underline-offset-2 hover:underline"
-                  onclick={clearSeriesFilter}
+                  id="reading-history-started-series-toggle"
+                  class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                  aria-expanded={startedSeriesOpen}
+                  aria-controls="reading-history-started-series-body"
+                  onclick={() => (startedSeriesOpen = !startedSeriesOpen)}
                 >
-                  Clear series filter
+                  <span>{startedSeriesOpen ? "Hide series" : "Show series"}</span>
+                  <ChevronDown
+                    size={15}
+                    aria-hidden="true"
+                    class={startedSeriesOpen
+                      ? "rotate-180 transition-transform"
+                      : "transition-transform"}
+                  />
                 </button>
-              {/if}
-              <button
-                type="button"
-                id="reading-history-started-series-toggle"
-                class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
-                aria-expanded={startedSeriesOpen}
-                aria-controls="reading-history-started-series-body"
-                onclick={() => (startedSeriesOpen = !startedSeriesOpen)}
-              >
-                <span>{startedSeriesOpen ? "Hide series" : "Show series"}</span>
-                <ChevronDown
-                  size={15}
-                  aria-hidden="true"
-                  class={startedSeriesOpen
-                    ? "rotate-180 transition-transform"
-                    : "transition-transform"}
-                />
-              </button>
-            </div>
+              </div>
+            {/if}
           </div>
-          {#if startedSeriesOpen}
+          {#if startedSeriesState === "error"}
+            <InlineAlert tone="error" size="sm" class="mt-4">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <p class="text-reflow">
+                  {startedSeriesError || "Started series could not be loaded."}
+                </p>
+                <button
+                  type="button"
+                  data-started-series-retry
+                  class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                  onclick={() => void loadStartedSeries()}
+                >
+                  <RefreshCw size={14} aria-hidden="true" />
+                  <span>Try again</span>
+                </button>
+              </div>
+            </InlineAlert>
+          {:else if startedSeriesOpen}
             <div
               id="reading-history-started-series-body"
               class="mt-4 divide-y divide-surface-300-700/40 border-t border-surface-300-700/40"
             >
-              {#each startedSeries as series (series.series_key)}
+              {#each visibleStartedSeries as series (series.series_key)}
                 {@const active = readingHistorySeriesFilter === series.series_key}
+                {@const mutePendingKey = `mute-series-${series.series_key}`}
+                {@const mutePending = isPending ? isPending(mutePendingKey) : false}
                 <div
                   data-started-series-row={series.series_key}
                   class={`flex flex-col gap-2.5 py-3 md:flex-row md:items-center md:justify-between ${active ? "-mx-2 rounded-lg bg-primary-500/10 px-2" : ""}`}
@@ -2683,6 +2940,38 @@
                         </button>
                       {/if}
                     {/if}
+                    {#if setPending}
+                      <form
+                        method="POST"
+                        action="?/muteSeries"
+                        class="inline-flex"
+                        use:enhance={setPending(
+                          mutePendingKey,
+                          onOptimisticMuteSeries?.(series.display_name, series.author),
+                        )}
+                      >
+                        <ProfileField profileId={profileId ?? undefined} view={activeView} />
+                        <input type="hidden" name="series" value={series.display_name} />
+                        {#if series.author}
+                          <input type="hidden" name="author" value={series.author} />
+                        {/if}
+                        <button
+                          type="submit"
+                          data-started-series-mute={series.series_key}
+                          class="btn btn-xs btn-reflow min-h-10 preset-tonal-error"
+                          aria-label={`Mute series ${series.display_name}`}
+                          aria-busy={mutePending}
+                          disabled={mutePending}
+                        >
+                          {#if mutePending}
+                            <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                          {:else}
+                            <VolumeX size={14} aria-hidden="true" />
+                          {/if}
+                          <span>Mute series</span>
+                        </button>
+                      </form>
+                    {/if}
                   </div>
                 </div>
               {/each}
@@ -2722,20 +3011,32 @@
         {/each}
       </LabeledSelect>
       {#if readingHistoryTags.length > 0}
-        <LabeledSelect
-          id="reading-history-tag-filter"
-          class="block text-sm font-medium text-surface-800-200"
-          selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryTagFilter !== "all" ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
-          label="Tag"
-          srLabel="for read books"
-          bind:value={readingHistoryTagFilter}
-          onchange={() => (immediate = false)}
-        >
-          <option value="all">All tags</option>
-          {#each readingHistoryTags as tag (tag)}
-            <option value={tag}>{tag}</option>
-          {/each}
-        </LabeledSelect>
+        <div class="min-w-0">
+          <LabeledSelect
+            id="reading-history-tag-filter"
+            class="block text-sm font-medium text-surface-800-200"
+            selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryTagFilter !== "all" ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+            label="Tag"
+            srLabel="for read books"
+            bind:value={readingHistoryTagFilter}
+            onchange={() => (immediate = false)}
+          >
+            <option value="all">All tags</option>
+            {#each readingHistoryTags as tag (tag)}
+              <option value={tag}>{tag}</option>
+            {/each}
+          </LabeledSelect>
+          {#if onManageTags}
+            <button
+              type="button"
+              data-manage-personal-tags
+              class="focus-ring mt-1.5 inline-flex min-h-8 items-center gap-1 rounded-md px-1 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
+              onclick={onManageTags}
+            >
+              Manage tags
+            </button>
+          {/if}
+        </div>
       {/if}
       <LabeledSelect
         id="reading-history-recommendations-filter"

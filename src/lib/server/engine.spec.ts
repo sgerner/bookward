@@ -18,6 +18,7 @@ import {
 	resolveDeferredSessionUser,
 	sanitizeEngineCode,
 	sanitizeEngineMessage,
+	sanitizeJobError,
 	validateClientIpConfig
 } from './engine';
 import {
@@ -235,6 +236,146 @@ describe('private engine client', () => {
 				502
 			)
 		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
+	});
+
+	it('strips allowlisted network and DNS errno prefixes while preserving leak checks', () => {
+		const allowedCases: ReadonlyArray<readonly [string, string]> = [
+			['[Errno -2] Name or service not known', 'Name or service not known'],
+			['[Errno -2] Name does not resolve', 'Name does not resolve'],
+			[
+				'[Errno 8] nodename nor servname provided, or not known',
+				'nodename nor servname provided, or not known'
+			],
+			['[Errno -3] Temporary failure in name resolution', 'Temporary failure in name resolution'],
+			['[Errno 2] Temporary failure in name resolution', 'Temporary failure in name resolution'],
+			[
+				'[Errno -4] Non-recoverable failure in name resolution',
+				'Non-recoverable failure in name resolution'
+			],
+			[
+				'[Errno 4] Non-recoverable failure in name resolution',
+				'Non-recoverable failure in name resolution'
+			],
+			[
+				'[Errno -5] No address associated with hostname',
+				'No address associated with hostname'
+			],
+			[
+				'[Errno 7] No address associated with nodename',
+				'No address associated with nodename'
+			],
+			['[Errno 111] Connection refused', 'Connection refused'],
+			['[Errno 61] Connection refused', 'Connection refused'],
+			['[Errno 110] Connection timed out', 'Connection timed out'],
+			['[Errno 60] Operation timed out', 'Operation timed out'],
+			['[Errno 104] Connection reset by peer', 'Connection reset by peer'],
+			['[Errno 54] Connection reset by peer', 'Connection reset by peer'],
+			['[Errno 103] Software caused connection abort', 'Software caused connection abort'],
+			['[Errno 53] Software caused connection abort', 'Software caused connection abort'],
+			['[Errno 101] Network is unreachable', 'Network is unreachable'],
+			['[Errno 51] Network is unreachable', 'Network is unreachable'],
+			['[Errno 100] Network is down', 'Network is down'],
+			['[Errno 50] Network is down', 'Network is down'],
+			[
+				'[Errno 102] Network dropped connection on reset',
+				'Network dropped connection on reset'
+			],
+			[
+				'[Errno 52] Network dropped connection on reset',
+				'Network dropped connection on reset'
+			],
+			['[Errno 113] No route to host', 'No route to host'],
+			['[Errno 65] No route to host', 'No route to host'],
+			['[Errno 112] Host is down', 'Host is down'],
+			['[Errno 64] Host is down', 'Host is down']
+		];
+
+		for (const [rawTag, expectedReason] of allowedCases) {
+			expect(sanitizeEngineMessage(`Librarr connection test failed: ${rawTag}`, 502)).toBe(
+				`Librarr connection test failed: ${expectedReason}`
+			);
+			expect(sanitizeEngineMessage(`Embedding provider check failed: ${rawTag}`, 400)).toBe(
+				`Embedding provider check failed: ${expectedReason}`
+			);
+		}
+
+		expect(
+			sanitizeEngineMessage('LLM connection test failed: [Errno 111] Connection refused', 502)
+		).toBe('LLM connection test failed: Connection refused');
+		expect(
+			sanitizeEngineMessage('LLM connection test failed: [Errno 61] Connection refused', 502)
+		).toBe('LLM connection test failed: Connection refused');
+		expect(
+			sanitizeEngineMessage(
+				'Librarr connection test failed: [Errno -2] Name or service not known at https://user:pw@librarr.local',
+				502
+			)
+		).toBe(
+			'Librarr connection test failed: Name or service not known at https://[redacted]@librarr.local'
+		);
+		expect(
+			sanitizeEngineMessage('Unexpected worker failure: [Errno 111] Connection refused', 502)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
+		expect(
+			sanitizeEngineMessage('Librarr connection test failed: [Errno 111] Connection refused', 500)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
+
+		const blockedErrnoPayloads = [
+			'[Errno 13] Permission denied',
+			'[Errno 2] No such file or directory',
+			'[Errno 21] Is a directory',
+			'[Errno 28] No space left on device',
+			'[Errno 30] Read-only file system',
+			'[Errno 8] Exec format error',
+			'[Errno 111] Arbitrary internal message',
+			'[Errno -2] Permission denied'
+		];
+
+		for (const payload of blockedErrnoPayloads) {
+			expect(sanitizeEngineMessage(`Librarr connection test failed: ${payload}`, 502)).toBe(
+				ENGINE_UNAVAILABLE_MESSAGE
+			);
+			expect(sanitizeEngineMessage(`Embedding provider check failed: ${payload}`, 400)).toBe(
+				'The request could not be completed.'
+			);
+		}
+
+		const combinedLeakPayloads = [
+			'[Errno 111] Connection refused while reading /etc/bookward/config.toml',
+			'[Errno -2] Name or service not known\nTraceback (most recent call last):\n  File "/app/main.py", line 12',
+			'PermissionError: [Errno 111] Connection refused',
+			'[Errno 111] Connection refused; [Errno 13] Permission denied',
+			'[Errno -2] Name or service not known; [Errno 2] No such file or directory'
+		];
+
+		for (const payload of combinedLeakPayloads) {
+			expect(sanitizeEngineMessage(`Librarr connection test failed: ${payload}`, 502)).toBe(
+				ENGINE_UNAVAILABLE_MESSAGE
+			);
+			expect(sanitizeEngineMessage(`Embedding provider check failed: ${payload}`, 400)).toBe(
+				'The request could not be completed.'
+			);
+		}
+	});
+
+	it('sanitizes stored job errors while surfacing safe network errno diagnostics', () => {
+		expect(sanitizeJobError(null)).toBeNull();
+		expect(sanitizeJobError(undefined)).toBeNull();
+		expect(sanitizeJobError('   ')).toBeNull();
+		expect(sanitizeJobError('[Errno 111] Connection refused')).toBe('Connection refused');
+		expect(sanitizeJobError('[Errno 61] Connection refused')).toBe('Connection refused');
+		expect(sanitizeJobError('[Errno -2] Name or service not known')).toBe(
+			'Name or service not known'
+		);
+		expect(sanitizeJobError('[Errno 13] Permission denied')).toBe(
+			'The request could not be completed.'
+		);
+		expect(sanitizeJobError('[Errno 2] No such file or directory')).toBe(
+			'The request could not be completed.'
+		);
+		expect(
+			sanitizeJobError('[Errno 111] Connection refused for /var/run/smtp.sock')
+		).toBe('The request could not be completed.');
 	});
 
 	it('forwards verified client IPs from request context and strips spoofed headers', async () => {

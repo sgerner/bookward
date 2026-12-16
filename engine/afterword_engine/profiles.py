@@ -306,37 +306,29 @@ def auth_connect(*, timeout: float = 10):
             pass
     busy_ms = max(1, int(AUTH_BUSY_TIMEOUT_MS))
     connect_timeout = timeout if AUTH_BUSY_TIMEOUT_MS == 5000 else max(0.001, busy_ms / 1000)
-    con = sqlite3.connect(path, timeout=connect_timeout, factory=_AuthConnection)
+    con: _AuthConnection | None = None
     try:
-        try:
-            path.chmod(0o600)
-            if _CHMOD_WARNED_IDENTITIES:
-                identity = _registry_file_identity(path)
-                if identity is not None:
-                    with _AUTH_CACHE_LOCK:
-                        _CHMOD_WARNED_IDENTITIES.discard(identity)
-        except OSError as exc:
-            if created:
-                raise
-            identity = _registry_file_identity(path)
-            should_warn = identity is None
-            if identity is not None:
-                with _AUTH_CACHE_LOCK:
-                    if identity not in _CHMOD_WARNED_IDENTITIES:
-                        _CHMOD_WARNED_IDENTITIES.add(identity)
-                        should_warn = True
-            if should_warn:
-                LOGGER.warning(
-                    "Could not restrict permissions on existing auth registry %s: %s",
-                    path,
-                    exc,
-                )
+        chmod_private_file(
+            path,
+            label=f"auth registry {path}" if created else f"existing auth registry {path}",
+            logger=LOGGER,
+            error_cls=PermissionError,
+            symlink_error_message="Auth registry file cannot be a symlink",
+            non_regular_error_message="Auth registry path must be a regular file",
+            access_error_message="Auth registry file is not readable",
+            require_private_mode=True,
+            unsafe_mode_error_message=(
+                "Auth registry file permissions must not grant group or other access"
+            ),
+        )
+        con = sqlite3.connect(path, timeout=connect_timeout, factory=_AuthConnection)
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA foreign_keys=ON")
         con.execute(f"PRAGMA busy_timeout={busy_ms}")
         return con
     except Exception:
-        con.close()
+        if con is not None:
+            con.close()
         if created:
             try:
                 path.unlink()
@@ -357,7 +349,6 @@ class _CachedTokenDigest:
 
 _AUTH_CACHE_LOCK = threading.Lock()
 _CACHE_REGISTRY_IDENTITY: tuple[str, int, int] | None = None
-_CHMOD_WARNED_IDENTITIES: set[tuple[str, int, int]] = set()
 _VERIFIED_TOKEN_DIGESTS: OrderedDict[str, _CachedTokenDigest] = OrderedDict()
 
 
@@ -439,7 +430,6 @@ def invalidate_auth_caches(
     with _AUTH_CACHE_LOCK:
         if clear_all:
             _VERIFIED_TOKEN_DIGESTS.clear()
-            _CHMOD_WARNED_IDENTITIES.clear()
             _CACHE_REGISTRY_IDENTITY = _registry_file_identity()
             return
         if cache_key is not None:

@@ -14,8 +14,57 @@ import {
 import {
   createReadingHistoryRatingController,
   formatRatingConfirmation,
+  type ReadingHistoryCommittedPatch,
 } from "#lib/reading-history-ratings.js";
 import type { ReadingHistoryItem } from "./types.js";
+
+export type CommittedReadingHistoryPatch = Partial<
+  Pick<
+    ReadingHistoryItem,
+    "rating" | "read_at" | "review" | "source" | "completions"
+  >
+>;
+
+function extractCommittedReadingHistoryPatch(
+  item: Partial<ReadingHistoryItem> | undefined,
+  origin: "rating" | "date" | "review",
+): CommittedReadingHistoryPatch {
+  if (!item) return {};
+  const patch: CommittedReadingHistoryPatch = {};
+  const canReconcileMultiCompletion =
+    origin === "date" &&
+    Array.isArray(item.completions) &&
+    item.completions.length > 1;
+  if ((origin === "rating" || canReconcileMultiCompletion) && "rating" in item) {
+    patch.rating = item.rating ?? null;
+  }
+  if (origin === "date" && "read_at" in item) {
+    patch.read_at = item.read_at ?? null;
+  }
+  if (
+    (origin === "review" || canReconcileMultiCompletion) &&
+    typeof item.review === "string"
+  ) {
+    patch.review = item.review;
+  }
+  if (typeof item.source === "string" && item.source) {
+    patch.source = item.source;
+  }
+  if (Array.isArray(item.completions)) {
+    patch.completions = item.completions;
+  }
+  return patch;
+}
+
+function hasCommittedPatchFields(patch: CommittedReadingHistoryPatch): boolean {
+  return (
+    "rating" in patch ||
+    "read_at" in patch ||
+    "review" in patch ||
+    "source" in patch ||
+    "completions" in patch
+  );
+}
 
 export type CachedReadingHistoryEntry = {
   items: ReadingHistoryItem[];
@@ -112,6 +161,32 @@ export function markCachedReadingHistoryItem(
         nextItems = entry.items.slice();
       }
       nextItems[i] = { ...item, ...patch };
+    }
+  }
+  if (!nextItems) return;
+  entry.items = nextItems;
+  notifyCachedReadingHistoryItems(cacheKey);
+}
+
+export function transformCachedReadingHistoryTags(
+  cacheKey: object,
+  transform: (tags: string[]) => string[],
+) {
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry || entry.items.length === 0) return;
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    const current = Array.isArray(item.tags) ? item.tags : [];
+    const updated = transform(current);
+    const changed =
+      updated.length !== current.length ||
+      updated.some((tag, index) => tag !== current[index]);
+    if (changed) {
+      if (!nextItems) {
+        nextItems = entry.items.slice();
+      }
+      nextItems[i] = { ...item, tags: updated };
     }
   }
   if (!nextItems) return;
@@ -296,6 +371,10 @@ type RatingListener = (state: {
 
 type ItemRatingListener = (id: number, rating: number | null) => void;
 type ItemSourceListener = (id: number, source: string) => void;
+type ItemCommittedListener = (
+  id: number,
+  patch: CommittedReadingHistoryPatch,
+) => void;
 type ItemRemovedListener = (id: number) => void;
 type ScoreRefreshListener = () => void;
 
@@ -324,6 +403,7 @@ type SharedRatingSession = {
   subscribeState: (listener: RatingListener) => () => void;
   subscribeItemRating: (listener: ItemRatingListener) => () => void;
   subscribeItemSource: (listener: ItemSourceListener) => () => void;
+  subscribeItemCommitted: (listener: ItemCommittedListener) => () => void;
   subscribeItemRemoved: (listener: ItemRemovedListener) => () => void;
   subscribeScoreRefresh: (listener: ScoreRefreshListener) => () => void;
 };
@@ -563,31 +643,49 @@ const resolveSharedRatingSession = createSharedHistorySession<number | null>()(
     const itemListeners =
       createListenerSet<[id: number, rating: number | null]>();
     const sourceListeners = createListenerSet<[id: number, source: string]>();
+    const itemCommittedListeners =
+      createListenerSet<[id: number, patch: CommittedReadingHistoryPatch]>();
     const itemRemovedListeners = createListenerSet<[id: number]>();
 
-    const syncCommittedSource = (
+    const syncCommittedItem = (
       cacheKey: object | undefined,
       id: number,
       source: string | undefined,
+      committedPatch: ReadingHistoryCommittedPatch | undefined,
     ) => {
-      if (!source) return;
-      if (cacheKey) markCachedReadingHistorySource(cacheKey, id, source);
-      sourceListeners.emit(id, source);
+      const patch: CommittedReadingHistoryPatch = {
+        ...((committedPatch as CommittedReadingHistoryPatch | undefined) ?? {}),
+        ...(source ? { source } : {}),
+      };
+      if (hasCommittedPatchFields(patch)) {
+        if (cacheKey) markCachedReadingHistoryItem(cacheKey, id, patch);
+        itemCommittedListeners.emit(id, patch);
+      }
+      if (source) {
+        sourceListeners.emit(id, source);
+      }
     };
 
     const controller = createReadingHistoryRatingController({
       saveRating: async (id, nextRating) => {
-        const payload = await core.putHistoryItem<{
-          rating?: number | null;
-          source?: string;
-        }>(id, () => ({ rating: nextRating }), ratingSessionErrorFallback);
+        const payload = await core.putHistoryItem<Partial<ReadingHistoryItem>>(
+          id,
+          () => ({ rating: nextRating }),
+          ratingSessionErrorFallback,
+        );
+        const committedPatch = extractCommittedReadingHistoryPatch(
+          payload.item,
+          "rating",
+        );
         const savedRating =
-          payload.item && "rating" in payload.item
-            ? (payload.item.rating ?? null)
+          "rating" in committedPatch
+            ? (committedPatch.rating ?? null)
             : nextRating;
+        committedPatch.rating = savedRating;
         return {
           rating: savedRating,
-          ...(payload.item?.source ? { source: payload.item.source } : {}),
+          ...(committedPatch.source ? { source: committedPatch.source } : {}),
+          committedPatch,
           job_id: payload.job_id ?? null,
         };
       },
@@ -598,16 +696,17 @@ const resolveSharedRatingSession = createSharedHistorySession<number | null>()(
         core.getHandlers().onItemRated?.(id, rating);
         itemListeners.emit(id, rating);
       },
-      onCommittedSuccess: ({ id, title, rating, source }) => {
+      onCommittedSuccess: ({ id, title, rating, source, committedPatch }) => {
         core.completeMutation(id, formatRatingConfirmation(title, rating), {
           beforeScoreRefreshMark: (cacheKey) =>
-            syncCommittedSource(cacheKey, id, source),
+            syncCommittedItem(cacheKey, id, source, committedPatch),
         });
       },
       onRollbackError: ({
         id,
         serverMutatedBeforeFailure,
         committedSource,
+        committedPatch,
         error,
       }) => {
         core.handleRollbackError(
@@ -615,7 +714,8 @@ const resolveSharedRatingSession = createSharedHistorySession<number | null>()(
           serverMutatedBeforeFailure,
           error,
           ratingSessionErrorFallback,
-          (cacheKey) => syncCommittedSource(cacheKey, id, committedSource),
+          (cacheKey) =>
+            syncCommittedItem(cacheKey, id, committedSource, committedPatch),
         );
       },
       afterDomUpdate: () => tick(),
@@ -628,6 +728,7 @@ const resolveSharedRatingSession = createSharedHistorySession<number | null>()(
       },
       subscribeItemRating: itemListeners.subscribe,
       subscribeItemSource: sourceListeners.subscribe,
+      subscribeItemCommitted: itemCommittedListeners.subscribe,
       subscribeItemRemoved: itemRemovedListeners.subscribe,
     });
   },
@@ -642,6 +743,7 @@ type DateCommittedResult = {
   title: string;
   read_at: string | null;
   source?: string;
+  committedPatch?: ReadingHistoryCommittedPatch;
 };
 
 const resolveSharedDateSession = createSharedHistorySession<DateOverridePatch>()(
@@ -656,8 +758,26 @@ const resolveSharedDateSession = createSharedHistorySession<DateOverridePatch>()
   (core) => {
     const itemListeners =
       createListenerSet<[id: number, patch: DateOverridePatch]>();
+    const itemCommittedListeners =
+      createListenerSet<[id: number, patch: CommittedReadingHistoryPatch]>();
     const committedListeners =
       createListenerSet<[result: DateCommittedResult]>();
+
+    const syncCommittedItem = (
+      cacheKey: object | undefined,
+      id: number,
+      source: string | undefined,
+      committedPatch: ReadingHistoryCommittedPatch | undefined,
+    ) => {
+      const patch: CommittedReadingHistoryPatch = {
+        ...((committedPatch as CommittedReadingHistoryPatch | undefined) ?? {}),
+        ...(source ? { source } : {}),
+      };
+      if (hasCommittedPatchFields(patch)) {
+        if (cacheKey) markCachedReadingHistoryItem(cacheKey, id, patch);
+        itemCommittedListeners.emit(id, patch);
+      }
+    };
 
     const controller = createReadingHistoryDateController({
       saveDate: async (id, nextReadAt) => {
@@ -675,12 +795,19 @@ const resolveSharedDateSession = createSharedHistorySession<DateOverridePatch>()
           "Completion date could not be saved.",
         );
         const committed = payload.item;
+        const committedPatch = extractCommittedReadingHistoryPatch(
+          committed,
+          "date",
+        );
+        const savedReadAt =
+          "read_at" in committedPatch
+            ? (committedPatch.read_at ?? null)
+            : nextReadAt;
+        committedPatch.read_at = savedReadAt;
         return {
-          read_at:
-            committed && "read_at" in committed
-              ? (committed.read_at ?? null)
-              : nextReadAt,
-          ...(committed?.source ? { source: committed.source } : {}),
+          read_at: savedReadAt,
+          ...(committedPatch.source ? { source: committedPatch.source } : {}),
+          committedPatch,
         };
       },
       onStateChange: core.onStateChange,
@@ -694,16 +821,37 @@ const resolveSharedDateSession = createSharedHistorySession<DateOverridePatch>()
         core.completeMutation(
           result.id,
           formatDateConfirmation(result.title, result.read_at),
-          { beforeAnnounce: () => committedListeners.emit(result) },
+          {
+            beforeScoreRefreshMark: (cacheKey) =>
+              syncCommittedItem(
+                cacheKey,
+                result.id,
+                result.source,
+                result.committedPatch,
+              ),
+            beforeAnnounce: () => committedListeners.emit(result),
+          },
         );
       },
-      onRollbackError: ({ id, title, serverMutatedBeforeFailure, error }) => {
+      onRollbackError: ({
+        id,
+        title,
+        serverMutatedBeforeFailure,
+        committedPatch,
+        error,
+      }) => {
         core.handleRollbackError(
           id,
           serverMutatedBeforeFailure,
           error,
           "Completion date could not be saved. Your change was reverted.",
-          undefined,
+          (cacheKey) =>
+            syncCommittedItem(
+              cacheKey,
+              id,
+              committedPatch?.source,
+              committedPatch,
+            ),
           (rollbackError) => formatDateRollbackError(title, rollbackError),
         );
       },
@@ -712,6 +860,7 @@ const resolveSharedDateSession = createSharedHistorySession<DateOverridePatch>()
 
     return core.buildSession(controller, {
       subscribeItemDate: itemListeners.subscribe,
+      subscribeItemCommitted: itemCommittedListeners.subscribe,
       subscribeCommitted: committedListeners.subscribe,
     });
   },
@@ -735,6 +884,7 @@ type ReviewCacheBucket = {
   errors: Record<number, string>;
   pendingIds: Set<number>;
   listeners: Set<ReviewSessionListener>;
+  itemCommittedListeners: Set<ItemCommittedListener>;
 };
 
 type ReviewSessionHandlers = {
@@ -750,6 +900,10 @@ export type SharedReviewSession = {
   subscribeState: (
     cacheKey: object,
     listener: ReviewSessionListener,
+  ) => () => void;
+  subscribeItemCommitted: (
+    cacheKey: object,
+    listener: ItemCommittedListener,
   ) => () => void;
   setDraft: (cacheKey: object, id: number, draft: string) => void;
   clearDraft: (cacheKey: object, id: number) => void;
@@ -777,6 +931,7 @@ function getOrCreateReviewBucket(cacheKey: object): ReviewCacheBucket {
       errors: {},
       pendingIds: new Set<number>(),
       listeners: new Set<ReviewSessionListener>(),
+      itemCommittedListeners: new Set<ItemCommittedListener>(),
     };
     reviewCacheBuckets.set(cacheKey, bucket);
   }
@@ -828,6 +983,13 @@ export function getSharedReviewSession(
       });
       return () => {
         bucket.listeners.delete(listener);
+      };
+    },
+    subscribeItemCommitted: (cacheKey, listener) => {
+      const bucket = getOrCreateReviewBucket(cacheKey);
+      bucket.itemCommittedListeners.add(listener);
+      return () => {
+        bucket.itemCommittedListeners.delete(listener);
       };
     },
     setDraft: (cacheKey, id, draft) => {
@@ -934,7 +1096,7 @@ export function getSharedReviewSession(
           body: JSON.stringify({ review }),
         });
         const payload = (await response.json().catch(() => ({}))) as {
-          item?: { review?: string; source?: string };
+          item?: Partial<ReadingHistoryItem>;
           message?: string;
           detail?: string;
         };
@@ -943,18 +1105,19 @@ export function getSharedReviewSession(
             payloadErrorMessage(payload, "Personal review could not be saved."),
           );
         }
+        const committedPatch = extractCommittedReadingHistoryPatch(
+          payload.item,
+          "review",
+        );
         const committedReview =
-          typeof payload.item?.review === "string"
-            ? payload.item.review
+          typeof committedPatch.review === "string"
+            ? committedPatch.review
             : review;
-        const committedSource =
-          typeof payload.item?.source === "string" && payload.item.source
-            ? payload.item.source
-            : undefined;
-        markCachedReadingHistoryReview(requestCacheKey, id, {
-          review: committedReview,
-          ...(committedSource ? { source: committedSource } : {}),
-        });
+        committedPatch.review = committedReview;
+        markCachedReadingHistoryItem(requestCacheKey, id, committedPatch);
+        for (const listener of bucket.itemCommittedListeners) {
+          listener(id, committedPatch);
+        }
         if (id in bucket.drafts) {
           const nextDrafts = { ...bucket.drafts };
           delete nextDrafts[id];

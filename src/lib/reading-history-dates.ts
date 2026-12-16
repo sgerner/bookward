@@ -3,6 +3,7 @@ import {
   type FocusDocumentLike,
   type FocusableElementLike,
   type ParsedValue,
+  type ReadingHistoryCommittedPatch,
 } from "#lib/reading-history-ratings.js";
 
 export const READ_DATE_INPUT_VALIDATION_MESSAGE =
@@ -751,6 +752,7 @@ export function deriveRecentReads<
 export type DateSaveResult = {
   read_at: string | null;
   source?: string;
+  committedPatch?: ReadingHistoryCommittedPatch;
 };
 
 export type DateSaveFn = (
@@ -773,12 +775,14 @@ export type ReadingHistoryDateControllerOptions = {
     title: string;
     read_at: string | null;
     source?: string;
+    committedPatch?: ReadingHistoryCommittedPatch;
   }) => void;
   onRollbackError?: (result: {
     id: number;
     title: string;
     revertedPatch: DateOverridePatch;
     serverMutatedBeforeFailure: boolean;
+    committedPatch?: ReadingHistoryCommittedPatch;
     error: unknown;
   }) => void;
   afterDomUpdate?: () => Promise<void>;
@@ -954,11 +958,15 @@ export function createReadingHistoryDateController(
       let targetTitle = item.title;
       let targetReadAt: string | null = nextReadAt;
       let mutatedOnServerInRun = false;
+      let lastCommittedPatch: ReadingHistoryCommittedPatch | undefined = undefined;
 
       try {
         while (true) {
           try {
             const saved = await options.saveDate(item.id, targetReadAt);
+            if (saved.committedPatch !== undefined) {
+              lastCommittedPatch = saved.committedPatch;
+            }
             const committedPatch: DateOverridePatch = {
               read_at: saved.read_at,
               ...(saved.source !== undefined
@@ -982,6 +990,9 @@ export function createReadingHistoryDateController(
                   title: queued.title,
                   read_at: committedPatch.read_at,
                   source: committedPatch.source,
+                  ...(lastCommittedPatch !== undefined
+                    ? { committedPatch: lastCommittedPatch }
+                    : {}),
                 });
                 break;
               }
@@ -998,6 +1009,9 @@ export function createReadingHistoryDateController(
               title: targetTitle,
               read_at: committedPatch.read_at,
               source: committedPatch.source,
+              ...(lastCommittedPatch !== undefined
+                ? { committedPatch: lastCommittedPatch }
+                : {}),
             });
             break;
           } catch (error) {
@@ -1023,6 +1037,9 @@ export function createReadingHistoryDateController(
               title: targetTitle,
               revertedPatch,
               serverMutatedBeforeFailure: mutatedOnServerInRun,
+              ...(lastCommittedPatch !== undefined
+                ? { committedPatch: lastCommittedPatch }
+                : {}),
               error,
             });
             break;
@@ -1044,9 +1061,30 @@ export function createReadingHistoryDateController(
     return runPromise;
   }
 
+  function clearSettledOverride(id: number): void {
+    if (pendingIds.has(id)) return;
+    let changed = false;
+    if (hasOwn(overrides, id)) {
+      const nextOverrides = { ...overrides };
+      delete nextOverrides[id];
+      overrides = nextOverrides;
+      changed = true;
+    }
+    if (hasOwn(committed, id)) {
+      const nextCommitted = { ...committed };
+      delete nextCommitted[id];
+      committed = nextCommitted;
+      changed = true;
+    }
+    if (changed) {
+      emitState();
+    }
+  }
+
   return {
     getState,
     reconcileServerHistory,
+    clearSettledOverride,
     update,
   };
 }

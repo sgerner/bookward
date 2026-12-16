@@ -1171,6 +1171,53 @@ def test_resolve_oidc_config_rejects_local_http_callback_when_issuer_uses_https(
     monkeypatch.setattr(settings, "oidc_issuer", "http://127.0.0.1:9000")
     local_config = resolve_oidc_config()
     assert local_config.redirect_uri == "http://127.0.0.1:3000/auth/oidc/callback"
+    assert local_config.allow_local_http is True
+
+
+def test_resolve_oidc_config_allows_http_callbacks_for_allowlisted_http_issuer(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "oidc_issuer", "http://keycloak:8080/realms/main")
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "keycloak")
+    monkeypatch.setattr(settings, "oidc_redirect_uri", "")
+    monkeypatch.setattr(settings, "public_url", "http://127.0.0.1:3000")
+
+    # Allowlisted HTTP issuer accepts loopback HTTP callbacks without enabling allow_local_http.
+    loopback_config = resolve_oidc_config()
+    assert loopback_config.redirect_uri == "http://127.0.0.1:3000/auth/oidc/callback"
+    assert loopback_config.allow_local_http is False
+
+    # Allowlisted HTTP issuer rejects un-allowlisted non-loopback HTTP callbacks.
+    monkeypatch.setattr(settings, "public_url", "http://bookward.internal:3000")
+    with pytest.raises(CodedHTTPException) as exc_info:
+        resolve_oidc_config()
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.code == "oidc_misconfigured"
+    assert exc_info.value.detail == "The SSO callback URL must use HTTPS"
+
+    # Allowlisted HTTP issuer accepts allowlisted non-loopback HTTP callbacks without enabling allow_local_http.
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "keycloak,bookward.internal")
+    allowlisted_config = resolve_oidc_config()
+    assert allowlisted_config.redirect_uri == "http://bookward.internal:3000/auth/oidc/callback"
+    assert allowlisted_config.allow_local_http is False
+
+
+def test_resolve_oidc_config_rejects_http_callbacks_for_https_issuer_with_allowed_hosts(
+    oidc_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "oidc_issuer", "https://idp.example.com")
+    monkeypatch.setattr(settings, "oidc_allowed_hosts", "keycloak,bookward.internal")
+    monkeypatch.setattr(settings, "oidc_redirect_uri", "")
+
+    for public_url in ("http://127.0.0.1:3000", "http://bookward.internal:3000"):
+        monkeypatch.setattr(settings, "public_url", public_url)
+        with pytest.raises(CodedHTTPException) as exc_info:
+            resolve_oidc_config()
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.code == "oidc_misconfigured"
+        assert exc_info.value.detail == "The SSO callback URL must use HTTPS"
 
 
 def test_auth_config_treats_whitespace_only_oidc_fields_as_disabled(

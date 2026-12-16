@@ -4852,6 +4852,45 @@ describe("page actions", () => {
         },
       },
     });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          status: "read",
+          read_id: 21,
+          title: "Piranesi",
+          author: "Susanna Clarke",
+          rating: 5,
+          read_at: "2026-05-03",
+          tags: ["  book-club  ", "OWNED", "BOOK-CLUB", "library   hold"],
+          already_present: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    const taggedBody = new FormData();
+    taggedBody.set("id", "43");
+    taggedBody.set("rating", "5");
+    taggedBody.set("read_at", "2026-05-03");
+    const taggedResult = await actions.markRead!({
+      request: new Request("http://afterword.test", { method: "POST", body: taggedBody }),
+    } as never);
+    expect(taggedResult).toEqual({
+      message: "Marked Read and added to your history with a 5-star rating.",
+      delta: {
+        books: [{ id: 43, status: "read" }],
+        read: {
+          id: 21,
+          candidate_id: 43,
+          title: "Piranesi",
+          author: "Susanna Clarke",
+          rating: 5,
+          read_at: "2026-05-03",
+          tags: ["book-club", "OWNED", "library hold"],
+          already_present: false,
+        },
+      },
+    });
   });
   it("loads active catalog sweep progress, remaining rows, and retry status in Settings", async () => {
     const overview = {
@@ -12842,6 +12881,117 @@ describe("page actions", () => {
     };
     expect(deleteRes.message).toBe('Removed saved view "Quick sci-fi".');
     expect(deleteRes.delta?.profile?.saved_filter_presets).toEqual([]);
+    expect(engineCalls).toHaveLength(2);
+  });
+
+  it("handles followAuthor and unfollowAuthor form actions with undo payload and mutual exclusivity", async () => {
+    const engineCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/api/settings/followed-authors") && init?.method === "POST") {
+          const body = JSON.parse(String(init.body ?? "{}")) as { author?: string };
+          engineCalls.push({ url, body });
+          return new Response(
+            JSON.stringify({
+              changed: true,
+              author: { key: "tamsyn muir", name: "Tamsyn Muir" },
+              followed_authors: [{ key: "tamsyn muir", name: "Tamsyn Muir" }],
+              muted_authors: [],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (
+          url.endsWith("/api/settings/followed-authors/unfollow") &&
+          init?.method === "POST"
+        ) {
+          const body = JSON.parse(String(init.body ?? "{}")) as {
+            author?: string;
+            key?: string;
+          };
+          engineCalls.push({ url, body });
+          return new Response(
+            JSON.stringify({
+              removed: true,
+              unfollowed: { key: "tamsyn muir", name: "Tamsyn Muir" },
+              followed_authors: [],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const emptyForm = new FormData();
+    emptyForm.set("author", "   ");
+    const emptyRes = (await actions.followAuthor!({
+      request: new Request("http://localhost/?/followAuthor", {
+        method: "POST",
+        body: emptyForm,
+      }),
+    } as never)) as { status: number; data: { message: string } };
+    expect(emptyRes.status).toBe(400);
+
+    const followForm = new FormData();
+    followForm.set("author", "Tamsyn Muir");
+    const followRes = (await actions.followAuthor!({
+      request: new Request("http://localhost/?/followAuthor", {
+        method: "POST",
+        body: followForm,
+      }),
+    } as never)) as {
+      message: string;
+      undo_followed_author?: { key: string; name: string; action: string };
+      delta?: {
+        profile?: {
+          followed_authors?: Array<{ key: string; name: string }>;
+          muted_authors?: Array<{ key: string; name: string }>;
+        };
+      };
+    };
+    expect(followRes.message).toContain("Tamsyn Muir");
+    expect(followRes.undo_followed_author).toEqual({
+      key: "tamsyn muir",
+      name: "Tamsyn Muir",
+      action: "follow",
+    });
+    expect(followRes.delta?.profile?.followed_authors).toEqual([
+      { key: "tamsyn muir", name: "Tamsyn Muir" },
+    ]);
+    expect(followRes.delta?.profile?.muted_authors).toEqual([]);
+
+    const unfollowForm = new FormData();
+    unfollowForm.set("key", "tamsyn muir");
+    unfollowForm.set("author", "Tamsyn Muir");
+    const unfollowRes = (await actions.unfollowAuthor!({
+      request: new Request("http://localhost/?/unfollowAuthor", {
+        method: "POST",
+        body: unfollowForm,
+      }),
+    } as never)) as {
+      message: string;
+      undo_followed_author?: { key: string; name: string; action: string };
+      delta?: {
+        profile?: {
+          followed_authors?: Array<{ key: string; name: string }>;
+        };
+      };
+    };
+    expect(unfollowRes.message).toContain("Unfollowed Tamsyn Muir");
+    expect(unfollowRes.undo_followed_author).toEqual({
+      key: "tamsyn muir",
+      name: "Tamsyn Muir",
+      action: "unfollow",
+    });
+    expect(unfollowRes.delta?.profile?.followed_authors).toEqual([]);
     expect(engineCalls).toHaveLength(2);
   });
 });

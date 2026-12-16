@@ -227,6 +227,22 @@ export function preserveRatingFocusAfterUpdate(params: {
   fallback?.focus();
 }
 
+export type ReadingHistoryCommittedPatch = {
+  rating?: number | null;
+  read_at?: string | null;
+  review?: string;
+  source?: string;
+  completions?: Array<{
+    id: number;
+    read_id?: number;
+    read_at: string | null;
+    rating: number | null;
+    review?: string;
+    source?: string;
+    created_at?: string;
+  }>;
+};
+
 export type RatingSaveOutput =
   | number
   | null
@@ -234,6 +250,7 @@ export type RatingSaveOutput =
       rating: number | null;
       source?: string;
       job_id?: string | null;
+      committedPatch?: ReadingHistoryCommittedPatch;
     };
 
 export type RatingSaveFn = (id: number, rating: number | null) => Promise<RatingSaveOutput>;
@@ -242,6 +259,7 @@ function normalizeSaveOutput(output: RatingSaveOutput): {
   rating: number | null;
   source?: string;
   jobId: string | null;
+  committedPatch?: ReadingHistoryCommittedPatch;
 } {
   if (output === null || typeof output === "number") {
     return { rating: output, jobId: null };
@@ -250,6 +268,7 @@ function normalizeSaveOutput(output: RatingSaveOutput): {
     rating: output.rating ?? null,
     ...(output.source ? { source: output.source } : {}),
     jobId: output.job_id ?? null,
+    ...(output.committedPatch !== undefined ? { committedPatch: output.committedPatch } : {}),
   };
 }
 
@@ -269,6 +288,7 @@ export type ReadingHistoryRatingControllerOptions = {
     rating: number | null;
     source?: string;
     jobId?: string | null;
+    committedPatch?: ReadingHistoryCommittedPatch;
   }) => void;
   onRollbackError?: (result: {
     id: number;
@@ -276,6 +296,7 @@ export type ReadingHistoryRatingControllerOptions = {
     revertedRating: number | null;
     serverMutatedBeforeFailure: boolean;
     committedSource?: string;
+    committedPatch?: ReadingHistoryCommittedPatch;
     jobId?: string | null;
     error: unknown;
   }) => void;
@@ -495,6 +516,7 @@ export function createReadingHistoryRatingController(
       let targetTriggerElement: unknown = triggerElement;
       let mutatedOnServerInRun = false;
       let lastCommittedSource: string | undefined = undefined;
+      let lastCommittedPatch: ReadingHistoryCommittedPatch | undefined = undefined;
       let lastCommittedJobId: string | null = null;
       let postSettleFocus: {
         hadFocus: boolean;
@@ -510,6 +532,9 @@ export function createReadingHistoryRatingController(
             const savedRating = saved.rating;
             if (saved.source !== undefined) {
               lastCommittedSource = saved.source;
+            }
+            if (saved.committedPatch !== undefined) {
+              lastCommittedPatch = saved.committedPatch;
             }
             if (saved.jobId !== null) {
               lastCommittedJobId = saved.jobId;
@@ -539,6 +564,7 @@ export function createReadingHistoryRatingController(
                   title: queued.title,
                   rating: savedRating,
                   ...(lastCommittedSource !== undefined ? { source: lastCommittedSource } : {}),
+                  ...(lastCommittedPatch !== undefined ? { committedPatch: lastCommittedPatch } : {}),
                   ...(lastCommittedJobId !== null ? { jobId: lastCommittedJobId } : {}),
                 });
                 break;
@@ -568,6 +594,7 @@ export function createReadingHistoryRatingController(
               title: targetTitle,
               rating: savedRating,
               ...(lastCommittedSource !== undefined ? { source: lastCommittedSource } : {}),
+              ...(lastCommittedPatch !== undefined ? { committedPatch: lastCommittedPatch } : {}),
               ...(lastCommittedJobId !== null ? { jobId: lastCommittedJobId } : {}),
             });
             break;
@@ -602,6 +629,7 @@ export function createReadingHistoryRatingController(
               revertedRating,
               serverMutatedBeforeFailure: mutatedOnServerInRun,
               ...(lastCommittedSource !== undefined ? { committedSource: lastCommittedSource } : {}),
+              ...(lastCommittedPatch !== undefined ? { committedPatch: lastCommittedPatch } : {}),
               ...(lastCommittedJobId !== null ? { jobId: lastCommittedJobId } : {}),
               error,
             });
@@ -637,9 +665,30 @@ export function createReadingHistoryRatingController(
     return runPromise;
   }
 
+  function clearSettledOverride(id: number): void {
+    if (pendingIds.has(id)) return;
+    let changed = false;
+    if (hasOwn(overrides, id)) {
+      const nextOverrides = { ...overrides };
+      delete nextOverrides[id];
+      overrides = nextOverrides;
+      changed = true;
+    }
+    if (hasOwn(committed, id)) {
+      const nextCommitted = { ...committed };
+      delete nextCommitted[id];
+      committed = nextCommitted;
+      changed = true;
+    }
+    if (changed) {
+      emitState();
+    }
+  }
+
   return {
     getState,
     reconcileServerHistory,
+    clearSettledOverride,
     update,
   };
 }

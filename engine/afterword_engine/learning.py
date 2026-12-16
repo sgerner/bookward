@@ -27,6 +27,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .database import (
     IMPRESSION_EFFECTIVE_US_SQL,
     IMPRESSION_PRESENTED_US_SQL,
+    fetch_earliest_read_at_map,
+    resolve_earliest_read_at,
     transaction,
 )
 from .event_reversals import (
@@ -1222,6 +1224,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
         con, (int(item["id"]) for item in candidates)
     )
     read_cursor = con.execute("SELECT * FROM reads ORDER BY id")
+    earliest_read_at_by_id = fetch_earliest_read_at_map(con)
     metadata_by_read_id: dict[int, dict[str, Any]] = {}
     try:
         for meta_row in con.execute(
@@ -1258,7 +1261,8 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
             int(item["id"]): item for item in candidate_lookup.matching_rows(read)
         }
 
-        read_time, day_precision = _read_time(read.get("read_at"))
+        effective_read_at = resolve_earliest_read_at(read, earliest_read_at_by_id)
+        read_time, day_precision = _read_time(effective_read_at)
         source = str(read.get("source") or "").strip().casefold()
         if read_time is None and source not in HISTORICAL_READ_SOURCES:
             read_time, day_precision = _read_time(read.get("created_at"))
@@ -1277,7 +1281,7 @@ def _attribute_read_outcomes_in_connection(con) -> dict[str, int]:
         read_value = _normalized_read_rating(read.get("rating"))
         if existing_rated_at and read_value is not None:
             metadata["rated_at"] = existing_rated_at
-        occurred_at = read.get("read_at") or read.get("created_at") or utc_now()
+        occurred_at = effective_read_at or read.get("created_at") or utc_now()
 
         # Candidate foreign keys cascade on delete, so any surviving read event
         # points to a live catalog candidate that this read no longer matches.
@@ -2179,7 +2183,9 @@ def reconcile_read_outcomes_in_connection(
         read_id,
         manual_read_glob=f"manual-read:[0-9]*:{read_id:08d}",
     )
-    read_time, day_precision = _read_time(read_row.get("read_at"))
+    earliest_read_at_by_id = fetch_earliest_read_at_map(con, [read_id])
+    effective_read_at = resolve_earliest_read_at(read_row, earliest_read_at_by_id)
+    read_time, day_precision = _read_time(effective_read_at)
     source_name = str(read_row.get("source") or "").strip().casefold()
     if read_time is None and source_name not in HISTORICAL_READ_SOURCES:
         read_time, day_precision = _read_time(read_row.get("created_at"))
@@ -2321,8 +2327,8 @@ def reconcile_read_outcomes_in_connection(
 
     target_run_id: str | None = str(impression["run_id"]) if impression is not None else None
     occurred_at = (
-        str(read_row["read_at"])
-        if read_row.get("read_at")
+        str(effective_read_at)
+        if effective_read_at
         else (
             str(chosen["occurred_at"])
             if chosen and chosen.get("occurred_at")
