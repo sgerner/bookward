@@ -6383,6 +6383,8 @@ def _prepare_tracked_recommendations(
         batch_started_series = _resolve_started_series(
             identity_context=identity_context,
             connection=connection,
+            exclude_muted=status
+            not in {"saved", "imported", "decisions", "rejected", "maybe_later", "dnf"},
         )
         if limit is None:
             _hydrate_recommendation_series_labels(
@@ -6506,6 +6508,8 @@ def _complete_tracked_recommendations(
     started_series = _resolve_started_series(
         identity_context=identity_context,
         connection=connection,
+        exclude_muted=status
+        not in {"saved", "imported", "decisions", "rejected", "maybe_later", "dnf"},
     )
     read_author_keys = _resolve_read_author_keys(
         identity_context=identity_context,
@@ -10946,20 +10950,28 @@ def _resolve_started_series(
     *,
     identity_context=None,
     connection=None,
+    exclude_muted: bool = True,
 ) -> StartedSeriesIndex:
-    muted_series = muted_series_list(connection=connection)
+    resolved: StartedSeriesIndex | None = None
     if identity_context is not None:
         read_index = identity_context[0]
         cached = getattr(read_index, "started_series", None)
         if cached is not None:
-            return cached.without_muted(muted_series)
-    try:
-        read_index, _ = _load_recommendation_read_context(connection)
-        if read_index.started_series is not None:
-            return read_index.started_series.without_muted(muted_series)
-    except sqlite3.OperationalError:
-        pass
-    return StartedSeriesIndex.empty()
+            resolved = cached
+    if resolved is None:
+        try:
+            read_index, _ = _load_recommendation_read_context(connection)
+            if read_index.started_series is not None:
+                resolved = read_index.started_series
+        except sqlite3.OperationalError:
+            pass
+    if resolved is None:
+        return StartedSeriesIndex.empty()
+    if exclude_muted and resolved.entries:
+        muted_series = muted_series_list(connection=connection)
+        if muted_series:
+            return resolved.without_muted(muted_series)
+    return resolved
 
 
 def _resolve_read_author_keys(
@@ -12223,6 +12235,8 @@ def recommendation_list(
         started_series = _resolve_started_series(
             identity_context=identity_context,
             connection=connection,
+            exclude_muted=status
+            not in {"saved", "imported", "decisions", "rejected", "maybe_later", "dnf"},
         )
         _hydrate_recommendation_series_labels(
             result,
