@@ -1848,3 +1848,129 @@ def test_generic_webhook_pre_delivery_validation_rejects_private_http_and_unauth
         )
         assert res.status_code == 400, res.text
         assert "https" in res.text.lower()
+
+
+def test_digest_preview_and_send_exclude_suppressed_shelf_items(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "digest-suppressed-shelves.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        cur = con.execute(
+            "INSERT INTO sources(name, url, enabled) VALUES(?, ?, 1)",
+            ("Speculative Feed", "https://example.com/spec.xml"),
+        )
+        source_id = int(cur.lastrowid)
+        candidates = [
+            (
+                "Piranesi",
+                "Susanna Clarke",
+                "piranesi::susanna-clarke",
+                98.0,
+            ),
+            (
+                "The Spear Cuts Through Water",
+                "Simon Jimenez",
+                "the-spear-cuts-through-water::simon-jimenez",
+                96.0,
+            ),
+            (
+                "A Memory Called Empire",
+                "Arkady Martine",
+                "a-memory-called-empire::arkady-martine",
+                94.0,
+            ),
+            (
+                "The Goblin Emperor",
+                "Katherine Addison",
+                "the-goblin-emperor::katherine-addison",
+                92.0,
+            ),
+        ]
+        for title, author, norm_key, score in candidates:
+            cur = con.execute(
+                "INSERT INTO candidates("
+                "source_id, title, author, normalized_key, score, status, genres, explanation"
+                ") VALUES(?, ?, ?, ?, ?, 'recommended', '[\"Fantasy\"]', '[]')",
+                (source_id, title, author, norm_key, score),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status) VALUES(?, 'accepted')",
+                (int(cur.lastrowid),),
+            )
+
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('currently-reading', 'goodreads_csv', 'Piranesi', 'Susanna Clarke')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('did-not-finish', 'storygraph_csv', 'The Spear Cuts Through Water', 'Simon Jimenez')"
+        )
+        con.execute(
+            "INSERT INTO goodreads_shelf_items(shelf, source, title, author) "
+            "VALUES('to-read', 'goodreads_csv', 'A Memory Called Empire', 'Arkady Martine')"
+        )
+
+    values = {
+        "digest_enabled": "1",
+        "digest_channels": "discord",
+        "digest_minimum_score": "80",
+        "digest_maximum_books": "2",
+        "digest_only_new": "1",
+        "digest_app_url": "https://books.example.com",
+    }
+
+    preview = digest.digest_preview(values)
+    assert [item["title"] for item in preview["items"]] == [
+        "A Memory Called Empire",
+        "The Goblin Emperor",
+    ]
+
+    sent_discord: list[dict] = []
+
+    async def fake_discord(_config, payload):
+        sent_discord.append(payload)
+
+    monkeypatch.setattr(digest, "_send_discord", fake_discord)
+    result = asyncio.run(digest.send_digest(values))
+    assert result["status"] == "sent"
+    assert result["items"] == 2
+    assert "A Memory Called Empire" in sent_discord[0]["content"]
+    assert "The Goblin Emperor" in sent_discord[0]["content"]
+    assert "Piranesi" not in sent_discord[0]["content"]
+    assert "The Spear Cuts Through Water" not in sent_discord[0]["content"]
+
+
+def test_digest_preview_falls_back_when_goodreads_shelf_items_table_is_absent(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "digest-no-shelf-table.db"))
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        cur = con.execute(
+            "INSERT INTO sources(name, url, enabled) VALUES(?, ?, 1)",
+            ("Minimal Feed", "https://example.com/minimal.xml"),
+        )
+        source_id = int(cur.lastrowid)
+        cur = con.execute(
+            "INSERT INTO candidates("
+            "source_id, title, author, normalized_key, score, status, genres, explanation"
+            ") VALUES(?, 'Piranesi', 'Susanna Clarke', 'piranesi::susanna-clarke', 95.0, "
+            "'recommended', '[\"Fantasy\"]', '[]')",
+            (source_id,),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status) VALUES(?, 'accepted')",
+            (int(cur.lastrowid),),
+        )
+        con.execute("DROP TABLE goodreads_shelf_items")
+
+    preview = digest.digest_preview(
+        {
+            "digest_minimum_score": "80",
+            "digest_maximum_books": "5",
+            "digest_only_new": "1",
+        }
+    )
+    assert [item["title"] for item in preview["items"]] == ["Piranesi"]
