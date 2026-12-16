@@ -40,6 +40,7 @@ from .personal_tags import (
     PERSONAL_TAGS_COUNT_ERROR,
     PERSONAL_TAGS_TYPE_ERROR,
     normalize_personal_tags,
+    normalize_single_personal_tag,
 )
 from .database import (
     DEFAULT_DIGEST_APP_URLS,
@@ -74,8 +75,11 @@ from .database import (
     mutate_external_link_templates,
     save_external_link_templates,
     MAX_FILTER_PRESET_ID_LENGTH,
+    delete_personal_tag,
     mutate_saved_filter_presets,
+    rename_personal_tag,
     saved_filter_presets_list,
+    summarize_personal_tags,
     serialize_read_completion,
     sync_latest_completion_from_read,
     sync_read_from_completions,
@@ -4245,6 +4249,45 @@ class CandidateTagsIn(BaseModel):
         if "tags" not in self.model_fields_set:
             raise HTTPException(400, "Provide tags to update")
         return self
+
+
+def _validate_single_personal_tag(value: Any, *, empty_message: str) -> str:
+    if not isinstance(value, str):
+        raise HTTPException(400, empty_message)
+    cleaned = normalize_single_personal_tag(value)
+    if not cleaned:
+        raise HTTPException(400, empty_message)
+    if len(cleaned) > MAX_PERSONAL_TAG_LENGTH:
+        raise HTTPException(400, PERSONAL_TAG_LENGTH_ERROR)
+    return cleaned
+
+
+class TagRenameIn(BaseModel):
+    from_tag: str
+    to_tag: str
+
+    @field_validator("from_tag", mode="before")
+    @classmethod
+    def validate_from_tag(cls, value: Any) -> str:
+        return _validate_single_personal_tag(
+            value, empty_message="Source tag is required."
+        )
+
+    @field_validator("to_tag", mode="before")
+    @classmethod
+    def validate_to_tag(cls, value: Any) -> str:
+        return _validate_single_personal_tag(
+            value, empty_message="New tag name is required."
+        )
+
+
+class TagDeleteIn(BaseModel):
+    tag: str
+
+    @field_validator("tag", mode="before")
+    @classmethod
+    def validate_tag(cls, value: Any) -> str:
+        return _validate_single_personal_tag(value, empty_message="Tag is required.")
 
 
 class MarkReadIn(BaseModel):
@@ -13050,6 +13093,30 @@ def update_candidate_tags(candidate_id: int, payload: CandidateTagsIn):
         "status": status,
         "job_id": None,
     }
+
+
+@app.get("/api/tags")
+def list_personal_tags():
+    """Return every unique personal tag in the active profile with read, shortlist, total, and preset counts."""
+    return {"tags": summarize_personal_tags()}
+
+
+@app.post("/api/tags/rename")
+def rename_personal_tag_endpoint(payload: TagRenameIn):
+    """Atomically rename or merge a personal tag across reads, candidates, and saved filter presets."""
+    try:
+        return rename_personal_tag(payload.from_tag, payload.to_tag)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/tags/delete")
+def delete_personal_tag_endpoint(payload: TagDeleteIn):
+    """Atomically remove a personal tag from reads, candidates, and saved filter presets."""
+    try:
+        return delete_personal_tag(payload.tag)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 def _undo_feedback_in_connection(

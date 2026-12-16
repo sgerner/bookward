@@ -241,6 +241,7 @@
     onOpenSeriesInView,
     externalLinkTemplates = [],
     onManageExternalLinks,
+    onManageTags,
     beginScoreMutation,
     onScoreJobQueued,
   }: {
@@ -271,6 +272,7 @@
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
     externalLinkTemplates?: readonly ExternalLinkTemplate[];
     onManageExternalLinks?: () => void;
+    onManageTags?: () => void;
     beginScoreMutation?: (actionKey: string) => {
       seq: number;
       finish: () => void;
@@ -2722,20 +2724,32 @@
         {/each}
       </LabeledSelect>
       {#if readingHistoryTags.length > 0}
-        <LabeledSelect
-          id="reading-history-tag-filter"
-          class="block text-sm font-medium text-surface-800-200"
-          selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryTagFilter !== "all" ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
-          label="Tag"
-          srLabel="for read books"
-          bind:value={readingHistoryTagFilter}
-          onchange={() => (immediate = false)}
-        >
-          <option value="all">All tags</option>
-          {#each readingHistoryTags as tag (tag)}
-            <option value={tag}>{tag}</option>
-          {/each}
-        </LabeledSelect>
+        <div class="min-w-0">
+          <LabeledSelect
+            id="reading-history-tag-filter"
+            class="block text-sm font-medium text-surface-800-200"
+            selectClass={`select mt-2 min-h-10 w-full ${activeReadingHistoryTagFilter !== "all" ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+            label="Tag"
+            srLabel="for read books"
+            bind:value={readingHistoryTagFilter}
+            onchange={() => (immediate = false)}
+          >
+            <option value="all">All tags</option>
+            {#each readingHistoryTags as tag (tag)}
+              <option value={tag}>{tag}</option>
+            {/each}
+          </LabeledSelect>
+          {#if onManageTags}
+            <button
+              type="button"
+              data-manage-personal-tags
+              class="focus-ring mt-1.5 inline-flex min-h-8 items-center gap-1 rounded-md px-1 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
+              onclick={onManageTags}
+            >
+              Manage tags
+            </button>
+          {/if}
+        </div>
       {/if}
       <LabeledSelect
         id="reading-history-recommendations-filter"

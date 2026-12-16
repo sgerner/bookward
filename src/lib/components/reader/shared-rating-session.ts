@@ -119,6 +119,32 @@ export function markCachedReadingHistoryItem(
   notifyCachedReadingHistoryItems(cacheKey);
 }
 
+export function transformCachedReadingHistoryTags(
+  cacheKey: object,
+  transform: (tags: string[]) => string[],
+) {
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry || entry.items.length === 0) return;
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    const current = Array.isArray(item.tags) ? item.tags : [];
+    const updated = transform(current);
+    const changed =
+      updated.length !== current.length ||
+      updated.some((tag, index) => tag !== current[index]);
+    if (changed) {
+      if (!nextItems) {
+        nextItems = entry.items.slice();
+      }
+      nextItems[i] = { ...item, tags: updated };
+    }
+  }
+  if (!nextItems) return;
+  entry.items = nextItems;
+  notifyCachedReadingHistoryItems(cacheKey);
+}
+
 export function markCachedReadingHistorySource(
   cacheKey: object,
   id: number,

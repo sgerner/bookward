@@ -110,6 +110,9 @@
     hasPersonalTag,
     normalizePersonalTags,
     removePersonalTag,
+    replacePersonalTagInList,
+    type TagDeleteResult,
+    type TagRenameResult,
   } from "#lib/personal-tags.js";
   import { tokenForView } from "#lib/api-token-ui.js";
   import {
@@ -232,6 +235,7 @@
   import {
     getSharedRatingSession,
     removeCachedReadingHistoryItem,
+    transformCachedReadingHistoryTags,
   } from "#lib/components/reader/shared-rating-session.js";
   import type {
     ActionDeltaPayload,
@@ -501,7 +505,11 @@
   let settingsChunkLoading = $state(false);
   let settingsChunkError = $state("");
   let pendingSettingsSectionId = $state<
-    "librarr-settings" | "external-links-settings" | "csv-import-settings" | null
+    | "librarr-settings"
+    | "external-links-settings"
+    | "csv-import-settings"
+    | "personal-tags-settings"
+    | null
   >(null);
   let readingHistoryChunkLoading = $state(false);
   let readingHistoryChunkError = $state("");
@@ -705,7 +713,13 @@
   let measuredSynopses = $state(new Set<number>());
   let overflowingSynopses = $state(new Set<number>());
   let openReadMenuId = $state<number | null>(null);
-  let pendingSettingsAnchorId = $state<"librarr-settings" | "external-links-settings" | "csv-import-settings" | null>(null);
+  let pendingSettingsAnchorId = $state<
+    | "librarr-settings"
+    | "external-links-settings"
+    | "csv-import-settings"
+    | "personal-tags-settings"
+    | null
+  >(null);
   const DISCOVER_PAGE_SIZE = 8;
   const DECISION_PAGE_SIZE = 24;
   const FILTER_DEBOUNCE_MS = 180;
@@ -4120,7 +4134,11 @@
   function requestSettingsView(
     options: {
       clearError?: boolean;
-      focusSectionId?: "librarr-settings" | "external-links-settings" | "csv-import-settings";
+      focusSectionId?:
+        | "librarr-settings"
+        | "external-links-settings"
+        | "csv-import-settings"
+        | "personal-tags-settings";
       retryFocusContext?: RetryFocusContext | null;
     } = {},
   ) {
@@ -4729,7 +4747,11 @@
     await goto(refreshUrl, { replace: true, reset: false, refreshAll: true });
   }
   async function jumpToSettingsSection(
-    sectionId: "librarr-settings" | "external-links-settings" | "csv-import-settings",
+    sectionId:
+      | "librarr-settings"
+      | "external-links-settings"
+      | "csv-import-settings"
+      | "personal-tags-settings",
   ) {
     go("settings");
     await requestSettingsView({
@@ -4745,6 +4767,81 @@
   }
   async function goToCsvImportSettings() {
     await jumpToSettingsSection("csv-import-settings");
+  }
+  async function goToPersonalTagsSettings() {
+    await jumpToSettingsSection("personal-tags-settings");
+  }
+
+  function handlePersonalTagsMutated(
+    mutation:
+      | { kind: "rename"; result: TagRenameResult }
+      | { kind: "delete"; result: TagDeleteResult },
+  ) {
+    const transformTags = (tags: readonly string[] | undefined | null) =>
+      mutation.kind === "rename"
+        ? replacePersonalTagInList(
+            tags,
+            mutation.result.from_tag,
+            mutation.result.to_tag,
+          )
+        : removePersonalTag(tags, mutation.result.tag);
+
+    const mapBookTags = (book: PageBook): PageBook => {
+      const current = Array.isArray(book.tags) ? book.tags : [];
+      if (current.length === 0) return book;
+      const updated = transformTags(current);
+      const changed =
+        updated.length !== current.length ||
+        updated.some((tag, index) => tag !== current[index]);
+      return changed ? { ...book, tags: updated } : book;
+    };
+
+    workspaceShortlistBooks = workspaceShortlistBooks.map(mapBookTags);
+    workspaceDiscoverBooks = workspaceDiscoverBooks.map(mapBookTags);
+    workspaceDecisions = workspaceDecisions.map(mapBookTags);
+    additionalDiscoverBooks = additionalDiscoverBooks.map(mapBookTags);
+    additionalDecisionBooks = additionalDecisionBooks.map(mapBookTags);
+    queriedDecisionBooks = queriedDecisionBooks.map(mapBookTags);
+    if (detachedBooks.size > 0) {
+      const nextDetached = new Map<number, PageBook>();
+      for (const [id, book] of detachedBooks.entries()) {
+        nextDetached.set(id, mapBookTags(book));
+      }
+      detachedBooks = nextDetached;
+    }
+    if (Object.keys(bookTagsOverrides).length > 0) {
+      const nextOverrides: Record<number, string[]> = {};
+      for (const [key, value] of Object.entries(bookTagsOverrides)) {
+        nextOverrides[Number(key)] = transformTags(value);
+      }
+      bookTagsOverrides = nextOverrides;
+    }
+
+    transformCachedReadingHistoryTags(readingHistoryCacheKey, transformTags);
+
+    const nextPresets = normalizeSavedFilterPresets(
+      mutation.result.saved_filter_presets,
+    );
+    workspaceProfile = {
+      ...workspaceProfile,
+      saved_filter_presets: nextPresets,
+    };
+
+    const currentSavedTag = savedTag.trim();
+    if (currentSavedTag) {
+      if (
+        mutation.kind === "rename" &&
+        currentSavedTag.toLowerCase() ===
+          mutation.result.from_tag.toLowerCase()
+      ) {
+        savedTag = mutation.result.to_tag;
+      } else if (
+        mutation.kind === "delete" &&
+        currentSavedTag.toLowerCase() === mutation.result.tag.toLowerCase()
+      ) {
+        savedTag = "";
+      }
+    }
   }
   function announceActionError(message: string) {
     notifications.announceError(message);
@@ -11699,6 +11796,7 @@
             onOpenSeriesInView={openStartedSeriesInView}
             {externalLinkTemplates}
             onManageExternalLinks={goToExternalLinksSettings}
+            onManageTags={goToPersonalTagsSettings}
             beginScoreMutation={beginReaderScoreMutation}
             onScoreJobQueued={handleReaderScoreJobQueued}
           />
@@ -11892,6 +11990,7 @@
                 {announceActionError}
                 onHistoryItemRated={handleHistoryItemRated}
                 onRequestRemoveRead={openRemoveRead}
+                onPersonalTagsMutated={handlePersonalTagsMutated}
                 beginScoreMutation={beginReaderScoreMutation}
                 onScoreJobQueued={handleReaderScoreJobQueued}
                 catalogAuditJobRunning={jobTrackerState.catalogAuditRunning}

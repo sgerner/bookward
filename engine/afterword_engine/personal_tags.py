@@ -41,6 +41,53 @@ def normalize_personal_tags(values: Any) -> list[str]:
     return normalized
 
 
+def normalize_single_personal_tag(value: Any) -> str:
+    """Trim and collapse whitespace on a single personal tag string."""
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def replace_personal_tag(
+    values: Any,
+    from_tag: str,
+    to_tag: str,
+) -> tuple[list[str], bool]:
+    """Replace from_tag (and any case-variant of to_tag) with to_tag, deduped and capped."""
+    current = parse_stored_personal_tags(values)
+    from_key = normalize_single_personal_tag(from_tag).casefold()
+    cleaned_to = normalize_single_personal_tag(to_tag)
+    if not from_key or not cleaned_to:
+        return current, False
+    to_key = cleaned_to.casefold()
+    replaced_raw: list[str] = []
+    matched = False
+    for existing in current:
+        existing_key = existing.casefold()
+        if existing_key == from_key:
+            replaced_raw.append(cleaned_to)
+            matched = True
+        elif existing_key == to_key and existing != cleaned_to:
+            replaced_raw.append(cleaned_to)
+            matched = True
+        else:
+            replaced_raw.append(existing)
+    if not matched:
+        return current, False
+    normalized = normalize_personal_tags(replaced_raw)
+    return normalized, normalized != current
+
+
+def remove_personal_tag(values: Any, target_tag: str) -> tuple[list[str], bool]:
+    """Remove target_tag case-insensitively from a stored personal tag list."""
+    current = parse_stored_personal_tags(values)
+    target_key = normalize_single_personal_tag(target_tag).casefold()
+    if not target_key:
+        return current, False
+    filtered = [tag for tag in current if tag.casefold() != target_key]
+    return filtered, len(filtered) != len(current)
+
+
 def parse_stored_personal_tags(raw: Any) -> list[str]:
     """Parse JSON-encoded or list-like stored personal tags and normalize them."""
     if raw is None:
