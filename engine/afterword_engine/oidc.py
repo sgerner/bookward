@@ -164,13 +164,18 @@ def resolve_oidc_config() -> OidcConfig:
         parsed_issuer.scheme == "http"
         and normalized_issuer_host in _LOOPBACK_OIDC_HOSTS
     )
+    allow_http_callback = parsed_issuer.scheme == "http"
     discovery_url = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
     configured_redirect_uri = (settings.oidc_redirect_uri or "").strip()
     public_url = (settings.public_url or "").strip()
     redirect_uri = (
         configured_redirect_uri or f"{public_url.rstrip('/')}/auth/oidc/callback"
     )
-    if not valid_oidc_url(redirect_uri, allow_local_http=allow_local_http):
+    if not valid_oidc_url(
+        redirect_uri,
+        allow_local_http=allow_http_callback,
+        allowed_hosts=allowed if allow_http_callback else None,
+    ):
         raise CodedHTTPException(
             500,
             "The SSO callback URL must use HTTPS",
