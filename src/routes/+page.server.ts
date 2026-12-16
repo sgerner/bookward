@@ -16,6 +16,10 @@ import {
   type SavedFilterPreset,
 } from "#lib/filter-presets.js";
 import {
+  canonicalSeriesKey,
+  type MutedSeries,
+} from "#lib/muted-series.js";
+import {
   SESSION_COOKIE,
   sessionCookieDeleteOptions,
 } from "#lib/server/cookies.js";
@@ -223,6 +227,7 @@ type Overview = {
       revoked_at: string | null;
     }>;
     muted_authors?: MutedAuthor[];
+    muted_series?: MutedSeries[];
     external_link_templates?: ExternalLinkTemplate[];
     saved_filter_presets?: SavedFilterPreset[];
     unreadable_secrets?: string[];
@@ -713,6 +718,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           llm_rerank: toProfileLlmRerank(undefined),
           api_tokens: [],
           muted_authors: [] as MutedAuthor[],
+          muted_series: [] as MutedSeries[],
           external_link_templates: [] as ExternalLinkTemplate[],
           saved_filter_presets: [] as SavedFilterPreset[],
           unreadable_secrets: [] as string[],
@@ -1089,6 +1095,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       muted_authors: Array.isArray(overview.settings.muted_authors)
         ? overview.settings.muted_authors.filter(
             (entry): entry is MutedAuthor =>
+              Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
+          )
+        : [],
+      muted_series: Array.isArray(overview.settings.muted_series)
+        ? overview.settings.muted_series.filter(
+            (entry): entry is MutedSeries =>
               Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
           )
         : [],
@@ -2347,6 +2359,101 @@ export const actions: Actions = {
         delta: {
           profile: {
             muted_authors: mutedAuthors,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  muteSeries: async ({ request }) => {
+    const data = await request.formData();
+    const series = z
+      .string()
+      .trim()
+      .min(1, "Series name is required.")
+      .max(256, "Series name is too long.")
+      .safeParse(data.get("series"));
+    const author = z
+      .string()
+      .trim()
+      .max(256)
+      .catch("")
+      .parse(data.get("author"));
+    if (!series.success) {
+      return fail(400, { message: "Series name is required." });
+    }
+    try {
+      const result = await engine<{
+        muted?: MutedSeries;
+        added?: boolean;
+        muted_series?: MutedSeries[];
+      }>("/api/settings/muted-series", {
+        method: "POST",
+        body: JSON.stringify({
+          series: series.data,
+          ...(author ? { author } : {}),
+        }),
+      });
+      const mutedSeries = Array.isArray(result?.muted_series)
+        ? result.muted_series
+        : [];
+      const muted = result?.muted ?? {
+        key: canonicalSeriesKey(series.data) || series.data.toLowerCase(),
+        name: series.data,
+      };
+      return {
+        message: `Muted ${muted.name}. Hidden from Started series, Discover, and digests.`,
+        undo_muted_series: muted,
+        undo_label: `muting ${muted.name}`,
+        delta: {
+          profile: {
+            muted_series: mutedSeries,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  unmuteSeries: async ({ request }) => {
+    const data = await request.formData();
+    const key = z
+      .string()
+      .trim()
+      .min(1, "Muted series key is required.")
+      .max(256, "Muted series key is too long.")
+      .safeParse(data.get("key"));
+    const fallbackName = z
+      .string()
+      .trim()
+      .max(256)
+      .catch("")
+      .parse(data.get("name"));
+    if (!key.success) {
+      return fail(400, { message: "Muted series key is required." });
+    }
+    try {
+      const result = await engine<{
+        removed?: boolean;
+        unmuted?: MutedSeries | null;
+        muted_series?: MutedSeries[];
+      }>("/api/settings/muted-series/unmute", {
+        method: "POST",
+        body: JSON.stringify({ key: key.data }),
+      });
+      const mutedSeries = Array.isArray(result?.muted_series)
+        ? result.muted_series
+        : [];
+      const unmutedName = result?.unmuted?.name?.trim() || fallbackName;
+      return {
+        message: unmutedName
+          ? `Unmuted ${unmutedName}.`
+          : "Series unmuted.",
+        reloadWorkspace: true,
+        delta: {
+          profile: {
+            muted_series: mutedSeries,
           },
         },
       };

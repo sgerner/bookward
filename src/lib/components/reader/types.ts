@@ -3,6 +3,7 @@ import type { BackupStatus } from "#lib/backup-status.js";
 import type { ExternalLinkTemplate } from "#lib/external-links.js";
 import type { SavedFilterPreset } from "#lib/filter-presets.js";
 import type { MutedAuthor } from "#lib/muted-authors.js";
+import type { MutedSeries } from "#lib/muted-series.js";
 import type {
   CatalogAuditStatus,
   CatalogQuality,
@@ -29,11 +30,13 @@ export type PageProfile = Omit<
   ReaderPageData["profile"],
   | "default_source_id"
   | "muted_authors"
+  | "muted_series"
   | "external_link_templates"
   | "saved_filter_presets"
 > & {
   default_source_id?: number | null;
   muted_authors?: MutedAuthor[];
+  muted_series?: MutedSeries[];
   external_link_templates?: ExternalLinkTemplate[];
   saved_filter_presets?: SavedFilterPreset[];
 };
@@ -83,6 +86,7 @@ export type FormState =
       undo_id?: number;
       undo_decisions?: Array<{ id: number; decision_id: number }>;
       undo_muted_author?: MutedAuthor;
+      undo_muted_series?: MutedSeries;
       undo_label?: string;
       editSource?: {
         id: number;

@@ -117,9 +117,11 @@
 </script>
 
 <script lang="ts">
+  import { enhance } from "$app/forms";
   import { onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, BookOpen, ChevronDown, ChevronUp, Pencil, Plus, RefreshCw, Sparkles, Star, Tag, Trash, X } from "@lucide/svelte";
+  import { ArrowRight, BookOpen, ChevronDown, ChevronUp, Pencil, Plus, RefreshCw, Sparkles, Star, Tag, Trash, VolumeX, X } from "@lucide/svelte";
   import FormField from "#lib/components/FormField.svelte";
+  import ProfileField from "#lib/components/ProfileField.svelte";
   import { focusFirstInvalidControl } from "#lib/form-errors.js";
   import InlineAlert from "#lib/components/InlineAlert.svelte";
   import LabeledSelect from "#lib/components/LabeledSelect.svelte";
@@ -213,9 +215,16 @@
     type ExclusionSessionState,
     type ReviewSessionState,
   } from "./shared-rating-session.js";
+  import {
+    buildMutedSeriesMap,
+    isStartedSeriesItemMuted,
+    type MutedSeries,
+  } from "#lib/muted-series.js";
   import type {
+    OptimisticFactory,
     ReadCompletion,
     RemoveReadBookItem,
+    SetPendingFn,
     StartedSeriesSummaryItem,
   } from "./types.js";
 
@@ -239,6 +248,12 @@
     onRequestRemoveRead,
     onFindSimilar,
     onOpenSeriesInView,
+    mutedSeries = [],
+    profileId = null,
+    activeView = "decisions",
+    setPending,
+    isPending,
+    onOptimisticMuteSeries,
     externalLinkTemplates = [],
     onManageExternalLinks,
     beginScoreMutation,
@@ -269,6 +284,12 @@
     }) => void;
     onFindSimilar?: (book: { id: number; title: string; author: string }) => void;
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
+    mutedSeries?: readonly MutedSeries[];
+    profileId?: string | null;
+    activeView?: string;
+    setPending?: SetPendingFn;
+    isPending?: (key: string) => boolean;
+    onOptimisticMuteSeries?: (seriesName: string, author?: string | null) => OptimisticFactory;
     externalLinkTemplates?: readonly ExternalLinkTemplate[];
     onManageExternalLinks?: () => void;
     beginScoreMutation?: (actionKey: string) => {
@@ -316,6 +337,27 @@
   let startedSeriesOpen = $state(true);
   let startedSeries = $state<StartedSeriesSummaryItem[]>([]);
   let startedSeriesGeneration = 0;
+  const mutedSeriesMap = $derived(buildMutedSeriesMap(mutedSeries));
+  const visibleStartedSeries = $derived(
+    startedSeries.filter((entry) => !isStartedSeriesItemMuted(entry, mutedSeriesMap)),
+  );
+  let previousMutedSeriesCount = untrack(() => mutedSeries.length);
+  $effect(() => {
+    const nextCount = mutedSeries.length;
+    const shrank = nextCount < previousMutedSeriesCount;
+    previousMutedSeriesCount = nextCount;
+    if (
+      readingHistorySeriesFilter !== null &&
+      !visibleStartedSeries.some(
+        (entry) => entry.series_key === readingHistorySeriesFilter,
+      )
+    ) {
+      readingHistorySeriesFilter = null;
+    }
+    if (shrank && isOpen && readingHistoryState === "ready") {
+      void loadStartedSeries();
+    }
+  });
   let readingHistorySourceFilter = $state("all");
   let readingHistoryExclusionFilter = $state<"all" | "included" | "excluded">(
     "all",
@@ -2555,7 +2597,7 @@
           </div>
         {/if}
       </section>
-      {#if startedSeries.length > 0}
+      {#if visibleStartedSeries.length > 0}
         <section
           aria-labelledby="reading-history-started-series-heading"
           class="card mb-5 min-w-0 preset-tonal-surface p-4 sm:p-5"
@@ -2573,7 +2615,7 @@
                 class="text-reflow text-xs text-surface-700-300 tabular-nums"
                 data-started-series-count
               >
-                {startedSeries.length} series in progress
+                {visibleStartedSeries.length} series in progress
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
@@ -2611,8 +2653,10 @@
               id="reading-history-started-series-body"
               class="mt-4 divide-y divide-surface-300-700/40 border-t border-surface-300-700/40"
             >
-              {#each startedSeries as series (series.series_key)}
+              {#each visibleStartedSeries as series (series.series_key)}
                 {@const active = readingHistorySeriesFilter === series.series_key}
+                {@const mutePendingKey = `mute-series-${series.series_key}`}
+                {@const mutePending = isPending ? isPending(mutePendingKey) : false}
                 <div
                   data-started-series-row={series.series_key}
                   class={`flex flex-col gap-2.5 py-3 md:flex-row md:items-center md:justify-between ${active ? "-mx-2 rounded-lg bg-primary-500/10 px-2" : ""}`}
@@ -2682,6 +2726,38 @@
                           View in Discover
                         </button>
                       {/if}
+                    {/if}
+                    {#if setPending}
+                      <form
+                        method="POST"
+                        action="?/muteSeries"
+                        class="inline-flex"
+                        use:enhance={setPending(
+                          mutePendingKey,
+                          onOptimisticMuteSeries?.(series.display_name, series.author),
+                        )}
+                      >
+                        <ProfileField profileId={profileId ?? undefined} view={activeView} />
+                        <input type="hidden" name="series" value={series.display_name} />
+                        {#if series.author}
+                          <input type="hidden" name="author" value={series.author} />
+                        {/if}
+                        <button
+                          type="submit"
+                          data-started-series-mute={series.series_key}
+                          class="btn btn-xs btn-reflow min-h-10 preset-tonal-error"
+                          aria-label={`Mute series ${series.display_name}`}
+                          aria-busy={mutePending}
+                          disabled={mutePending}
+                        >
+                          {#if mutePending}
+                            <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                          {:else}
+                            <VolumeX size={14} aria-hidden="true" />
+                          {/if}
+                          <span>Mute series</span>
+                        </button>
+                      </form>
                     {/if}
                   </div>
                 </div>

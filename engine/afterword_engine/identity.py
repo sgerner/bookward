@@ -813,6 +813,49 @@ class StartedSeriesEntry:
         return max(self.volumes, key=_series_volume_sort_key)
 
 
+def is_series_key_muted(
+    series_key: str,
+    candidate_author_keys: Collection[str],
+    muted_series: Sequence[Mapping[str, Any]] | None,
+) -> bool:
+    """Return True if `series_key` matches a muted series entry (with single-word author guard)."""
+
+    clean_key = canonical_series_key(series_key)
+    if not clean_key or not muted_series:
+        return False
+    is_single_word = len(clean_key.split()) == 1
+    folded_candidate_authors: set[str] | None = None
+    for entry in muted_series:
+        if not isinstance(entry, Mapping):
+            continue
+        entry_key = canonical_series_key(entry.get("key") or entry.get("name"))
+        if entry_key != clean_key:
+            continue
+        if not is_single_word:
+            return True
+        raw_entry_authors = entry.get("author_keys")
+        if not isinstance(raw_entry_authors, Iterable) or isinstance(
+            raw_entry_authors, (str, bytes)
+        ):
+            continue
+        entry_authors = {
+            _folded_author_match_key(author_key) or str(author_key).strip().casefold()
+            for author_key in raw_entry_authors
+            if str(author_key or "").strip()
+        }
+        if not entry_authors:
+            continue
+        if folded_candidate_authors is None:
+            folded_candidate_authors = {
+                _folded_author_match_key(author_key) or str(author_key).strip().casefold()
+                for author_key in candidate_author_keys
+                if str(author_key or "").strip()
+            }
+        if folded_candidate_authors & entry_authors:
+            return True
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class StartedSeriesIndex:
     """Stateless lookup of series already started in the reader's local `reads` table."""
@@ -824,8 +867,31 @@ class StartedSeriesIndex:
     def empty(cls) -> "StartedSeriesIndex":
         return cls(entries={}, eponymous_titles={})
 
+    def without_muted(
+        self,
+        muted_series: Sequence[Mapping[str, Any]] | None,
+    ) -> "StartedSeriesIndex":
+        if not muted_series or (not self.entries and not self.eponymous_titles):
+            return self
+        entries = {
+            key: entry
+            for key, entry in self.entries.items()
+            if not is_series_key_muted(key, entry.author_keys, muted_series)
+        }
+        eponymous_titles = {
+            key: entry
+            for key, entry in self.eponymous_titles.items()
+            if not is_series_key_muted(key, entry.author_keys, muted_series)
+        }
+        return StartedSeriesIndex(entries=entries, eponymous_titles=eponymous_titles)
+
     @classmethod
-    def from_reads(cls, reads) -> "StartedSeriesIndex":
+    def from_reads(
+        cls,
+        reads,
+        *,
+        muted_series: Sequence[Mapping[str, Any]] | None = None,
+    ) -> "StartedSeriesIndex":
         explicit_display: dict[str, str] = {}
         explicit_volumes: dict[str, list[str]] = {}
         explicit_authors: dict[str, set[str]] = {}
@@ -872,7 +938,10 @@ class StartedSeriesIndex:
             for key in title_display
             if key not in entries
         }
-        return cls(entries=entries, eponymous_titles=eponymous_titles)
+        index = cls(entries=entries, eponymous_titles=eponymous_titles)
+        if muted_series:
+            return index.without_muted(muted_series)
+        return index
 
     def match_candidate(
         self,

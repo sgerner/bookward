@@ -87,10 +87,16 @@
     createDiscoverSessionController,
     overlayDigestRunIds,
     reconcileDiscoverMutedAuthors,
+    reconcileDiscoverMutedSeries,
     reconcileDiscoverWorkspaceReload,
     resolveLibrarrDownloadReconciliation,
     type DiscoverRunRetryMode,
   } from "#lib/discover-reconciliation.js";
+  import {
+    buildMutedSeriesMap,
+    extractMutedSeriesEntry,
+    isBookSeriesMuted,
+  } from "#lib/muted-series.js";
   import {
     formatLocalIsoDate,
     compareRecentReadsOrder,
@@ -339,6 +345,9 @@
   let workspaceProfile = $state<PageProfile>(untrack(() => data.profile));
   let committedMutedAuthorKeys = new Set<string>(
     (untrack(() => data.profile.muted_authors) ?? []).map((entry) => entry.key),
+  );
+  let committedMutedSeriesKeys = new Set<string>(
+    (untrack(() => data.profile.muted_series) ?? []).map((entry) => entry.key),
   );
   let workspaceBackupStatus = $state<PageBackupStatus | null>(
     untrack(() => data.backupStatus),
@@ -2586,6 +2595,7 @@
   }
   function undoBannerBookTitle(banner: UndoBanner): string {
     if (banner.mutedAuthor) return banner.mutedAuthor.name;
+    if (banner.mutedSeries) return banner.mutedSeries.name;
     if (!banner.decisions.length) return "";
     const first = resolveUndoBook(banner.decisions[0].id);
     if (banner.decisions.length === 1) return first?.title?.trim() ?? "";
@@ -2617,6 +2627,9 @@
   const mutedAuthorKeys = $derived(
     buildMutedAuthorKeySet(workspaceProfile.muted_authors),
   );
+  const mutedSeriesMap = $derived(
+    buildMutedSeriesMap(workspaceProfile.muted_series),
+  );
   const activeDigestReviewBooks = $derived.by(() => {
     if (Array.isArray(workspaceDigestBooks)) {
       return overlayDigestRunIds(workspaceDigestBooks, [
@@ -2627,7 +2640,8 @@
         .filter(
           (book) =>
             book.status === "recommended" &&
-            !isAuthorMuted(book.author, mutedAuthorKeys),
+            !isAuthorMuted(book.author, mutedAuthorKeys) &&
+            !isBookSeriesMuted(book, mutedSeriesMap),
         );
     }
     const fallbackIds = data.digestReview.requested
@@ -2637,7 +2651,8 @@
       (book) =>
         book.status === "recommended" &&
         fallbackIds.includes(book.id) &&
-        !isAuthorMuted(book.author, mutedAuthorKeys),
+        !isAuthorMuted(book.author, mutedAuthorKeys) &&
+        !isBookSeriesMuted(book, mutedSeriesMap),
     );
   });
   const unfilteredDiscoverBooks = $derived.by(() => {
@@ -2647,7 +2662,11 @@
       if (seen.has(raw.id)) continue;
       seen.add(raw.id);
       const book = withSliceStatusOverride(raw, "unfiltered");
-      if (book.status === "recommended" && !isAuthorMuted(book.author, mutedAuthorKeys)) {
+      if (
+        book.status === "recommended" &&
+        !isAuthorMuted(book.author, mutedAuthorKeys) &&
+        !isBookSeriesMuted(book, mutedSeriesMap)
+      ) {
         items.push(book);
       }
     }
@@ -2657,7 +2676,8 @@
           !seen.has(book.id) &&
           bookStatusOverrides[book.id] === "recommended" &&
           book.status === "recommended" &&
-          !isAuthorMuted(book.author, mutedAuthorKeys),
+          !isAuthorMuted(book.author, mutedAuthorKeys) &&
+          !isBookSeriesMuted(book, mutedSeriesMap),
       )
       .sort(
         (left, right) =>
@@ -2793,7 +2813,11 @@
           "filtered",
           activeDiscoverFilterKey,
         );
-        if (book.status === "recommended" && !isAuthorMuted(book.author, mutedAuthorKeys)) {
+        if (
+          book.status === "recommended" &&
+          !isAuthorMuted(book.author, mutedAuthorKeys) &&
+          !isBookSeriesMuted(book, mutedSeriesMap)
+        ) {
           items.push(book);
         }
       }
@@ -2804,6 +2828,7 @@
             bookStatusOverrides[book.id] === "recommended" &&
             book.status === "recommended" &&
             !isAuthorMuted(book.author, mutedAuthorKeys) &&
+            !isBookSeriesMuted(book, mutedSeriesMap) &&
             matchesBookFilter(
               book,
               discoverSearch,
@@ -2874,6 +2899,7 @@
           (book) =>
             book.status === "recommended" &&
             !isAuthorMuted(book.author, mutedAuthorKeys) &&
+            !isBookSeriesMuted(book, mutedSeriesMap) &&
             ((discoverExcludedGenres.length === 0 &&
               discoverPublishedAfter === null &&
               discoverPublishedBefore === null &&
@@ -5125,6 +5151,7 @@
         (book) =>
           book.status === "recommended" &&
           !isAuthorMuted(book.author, mutedAuthorKeys) &&
+          !isBookSeriesMuted(book, mutedSeriesMap) &&
           matchesBookFilter(
             book,
             discoverSearch,
@@ -5147,7 +5174,8 @@
         seen.add(book.id);
         if (
           book.status === "recommended" &&
-          !isAuthorMuted(book.author, mutedAuthorKeys)
+          !isAuthorMuted(book.author, mutedAuthorKeys) &&
+          !isBookSeriesMuted(book, mutedSeriesMap)
         ) {
           items.push(book);
         }
@@ -5576,12 +5604,18 @@
     }
     let prunedMutedDiscover = false;
     let addedMutedAuthor = false;
+    let addedMutedSeries = false;
     if (delta.profile) {
       const previousMutedKeys = new Set<string>([
         ...committedMutedAuthorKeys,
         ...(workspaceProfile.muted_authors ?? []).map((entry) => entry.key),
       ]);
       const previousCommittedMutedKeys = new Set(committedMutedAuthorKeys);
+      const previousMutedSeriesKeys = new Set<string>([
+        ...committedMutedSeriesKeys,
+        ...(workspaceProfile.muted_series ?? []).map((entry) => entry.key),
+      ]);
+      const previousCommittedMutedSeriesKeys = new Set(committedMutedSeriesKeys);
       workspaceProfile = {
         ...workspaceProfile,
         ...delta.profile,
@@ -5645,6 +5679,55 @@
           prunedMutedDiscover = true;
         }
       }
+      if (Array.isArray(delta.profile.muted_series)) {
+        const nextMutedSeriesKeys = new Set(
+          delta.profile.muted_series.map((entry) => entry.key),
+        );
+        for (const removedKey of previousMutedSeriesKeys) {
+          if (!nextMutedSeriesKeys.has(removedKey)) {
+            notifications.clearUndoKey(`undo-mute-series-${removedKey}`);
+          }
+        }
+        committedMutedSeriesKeys = nextMutedSeriesKeys;
+        for (const nextKey of nextMutedSeriesKeys) {
+          if (!previousCommittedMutedSeriesKeys.has(nextKey)) {
+            addedMutedSeries = true;
+            break;
+          }
+        }
+        const reconciledMutedSeriesDiscover = reconcileDiscoverMutedSeries({
+          workspaceDiscoverBooks,
+          additionalDiscoverBooks,
+          filteredDiscoverBooks,
+          ...(Array.isArray(workspaceDigestBooks)
+            ? { workspaceDigestBooks }
+            : {}),
+          unfilteredDiscoverOffset,
+          filteredDiscoverOffset,
+          filteredDiscoverLoadedKey,
+          mutedSeriesMap: buildMutedSeriesMap(delta.profile.muted_series),
+        });
+        if (reconciledMutedSeriesDiscover.didPrune) {
+          workspaceDiscoverBooks =
+            reconciledMutedSeriesDiscover.workspaceDiscoverBooks;
+          additionalDiscoverBooks =
+            reconciledMutedSeriesDiscover.additionalDiscoverBooks;
+          filteredDiscoverBooks =
+            reconciledMutedSeriesDiscover.filteredDiscoverBooks;
+          if (
+            Array.isArray(workspaceDigestBooks) &&
+            reconciledMutedSeriesDiscover.workspaceDigestBooks
+          ) {
+            workspaceDigestBooks =
+              reconciledMutedSeriesDiscover.workspaceDigestBooks;
+          }
+          unfilteredDiscoverOffset =
+            reconciledMutedSeriesDiscover.unfilteredDiscoverOffset;
+          filteredDiscoverOffset =
+            reconciledMutedSeriesDiscover.filteredDiscoverOffset;
+          prunedMutedDiscover = true;
+        }
+      }
     }
     if (delta.apiTokenAdded) {
       const added = delta.apiTokenAdded;
@@ -5692,7 +5775,8 @@
         delta.sourceToggle ||
         delta.sourceToggles?.length ||
         prunedMutedDiscover ||
-        addedMutedAuthor)
+        addedMutedAuthor ||
+        addedMutedSeries)
     ) {
       refillDrainedActiveSlice(
         commitOptions?.focusSnapshot ?? lastCardActionFocusSnapshot,
@@ -6933,6 +7017,75 @@
           workspaceProfile = {
             ...workspaceProfile,
             muted_authors: previous,
+          };
+        },
+      };
+    };
+  }
+
+  function optimisticMuteSeries(
+    seriesName: string,
+    author?: string | null,
+    closeMenu?: () => void,
+  ) {
+    return () => {
+      closeMenu?.();
+      const entry = extractMutedSeriesEntry(seriesName, author);
+      if (!entry) return undefined;
+      const previous = [...(workspaceProfile.muted_series ?? [])];
+      const existingIndex = previous.findIndex((item) => item.key === entry.key);
+      if (existingIndex === -1) {
+        workspaceProfile = {
+          ...workspaceProfile,
+          muted_series: [...previous, entry],
+        };
+      } else {
+        const existing = previous[existingIndex];
+        const mergedAuthors = [
+          ...new Set([...(existing.author_keys ?? []), ...(entry.author_keys ?? [])]),
+        ].sort();
+        const updatedEntry =
+          mergedAuthors.length > 0
+            ? { ...existing, author_keys: mergedAuthors }
+            : existing;
+        workspaceProfile = {
+          ...workspaceProfile,
+          muted_series: [
+            ...previous.slice(0, existingIndex),
+            updatedEntry,
+            ...previous.slice(existingIndex + 1),
+          ],
+        };
+      }
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            muted_series: previous,
+          };
+        },
+      };
+    };
+  }
+
+  function optimisticUnmuteSeries(key: string, bannerKey?: string) {
+    return () => {
+      const previous = [...(workspaceProfile.muted_series ?? [])];
+      const next = previous.filter((entry) => entry.key !== key);
+      if (next.length !== previous.length) {
+        workspaceProfile = {
+          ...workspaceProfile,
+          muted_series: next,
+        };
+      }
+      if (bannerKey) {
+        notifications.clearUndoKey(bannerKey);
+      }
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            muted_series: previous,
           };
         },
       };
@@ -8935,6 +9088,9 @@
     committedMutedAuthorKeys = new Set(
       (nextProfile.muted_authors ?? []).map((entry) => entry.key),
     );
+    committedMutedSeriesKeys = new Set(
+      (nextProfile.muted_series ?? []).map((entry) => entry.key),
+    );
   });
 
   $effect(() => {
@@ -9910,6 +10066,32 @@
                           disabled={isPending(banner.key)}
                           aria-busy={isPending(banner.key)}
                           aria-label={`Undo muting ${mutedAuthor.name}`}
+                        >
+                          {#if isPending(banner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
+                          Undo
+                        </button>
+                      </form>
+                    {:else if banner.mutedSeries}
+                      {@const mutedSeries = banner.mutedSeries}
+                      <form
+                        method="POST"
+                        action="?/unmuteSeries"
+                        class="mt-3"
+                        use:enhance={setPending(
+                          banner.key,
+                          optimisticUnmuteSeries(mutedSeries.key, banner.key),
+                        )}
+                      >
+                        <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
+                        <input type="hidden" name="key" value={mutedSeries.key} />
+                        <input type="hidden" name="name" value={mutedSeries.name} />
+                        <button
+                          type="submit"
+                          class="btn btn-sm min-h-9 preset-tonal-primary"
+                          data-undo-button={banner.key}
+                          disabled={isPending(banner.key)}
+                          aria-busy={isPending(banner.key)}
+                          aria-label={`Undo muting ${mutedSeries.name}`}
                         >
                           {#if isPending(banner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
                           Undo
@@ -11260,26 +11442,50 @@
                               aria-busy={isPending(`dnf-${book.id}`)}
                             >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<BookX size={14} aria-hidden="true" />{/if} Did not finish</button>
                           </form>
-                          {#if book.author.trim()}
-                            <form
-                              method="POST"
-                              action="?/muteAuthor"
-                              class="mt-3 border-t border-surface-200-800 pt-3"
-                              use:enhance={setPending(
-                                `mute-author-${book.id}`,
-                                optimisticMuteAuthor(book, () => close(true)),
-                              )}
-                            >
-                              <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                              <input type="hidden" name="author" value={book.author} />
-                              <button
-                                type="submit"
-                                data-card-action="mute-author"
-                                class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
-                                aria-label={`Mute author ${book.author}`}
-                                aria-busy={isPending(`mute-author-${book.id}`)}
-                              >{#if isPending(`mute-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute author</button>
-                            </form>
+                          {#if book.series_name?.trim() || book.author.trim()}
+                            <div class="mt-3 space-y-2 border-t border-surface-200-800 pt-3">
+                              {#if book.series_name?.trim()}
+                                <form
+                                  method="POST"
+                                  action="?/muteSeries"
+                                  use:enhance={setPending(
+                                    `mute-series-${book.id}`,
+                                    optimisticMuteSeries(book.series_name, book.author, () => close(true)),
+                                  )}
+                                >
+                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                  <input type="hidden" name="series" value={book.series_name} />
+                                  {#if book.author.trim()}<input type="hidden" name="author" value={book.author} />{/if}
+                                  <button
+                                    type="submit"
+                                    data-card-action="mute-series"
+                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
+                                    aria-label={`Mute series ${book.series_name}`}
+                                    aria-busy={isPending(`mute-series-${book.id}`)}
+                                  >{#if isPending(`mute-series-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute series</button>
+                                </form>
+                              {/if}
+                              {#if book.author.trim()}
+                                <form
+                                  method="POST"
+                                  action="?/muteAuthor"
+                                  use:enhance={setPending(
+                                    `mute-author-${book.id}`,
+                                    optimisticMuteAuthor(book, () => close(true)),
+                                  )}
+                                >
+                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                  <input type="hidden" name="author" value={book.author} />
+                                  <button
+                                    type="submit"
+                                    data-card-action="mute-author"
+                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
+                                    aria-label={`Mute author ${book.author}`}
+                                    aria-busy={isPending(`mute-author-${book.id}`)}
+                                  >{#if isPending(`mute-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute author</button>
+                                </form>
+                              {/if}
+                            </div>
                           {/if}
                         </div>
                       {/snippet}
@@ -11697,6 +11903,12 @@
                 author: book.author,
               })}
             onOpenSeriesInView={openStartedSeriesInView}
+            mutedSeries={workspaceProfile.muted_series ?? []}
+            profileId={data.user?.profile_id}
+            {activeView}
+            {setPending}
+            {isPending}
+            onOptimisticMuteSeries={optimisticMuteSeries}
             {externalLinkTemplates}
             onManageExternalLinks={goToExternalLinksSettings}
             beginScoreMutation={beginReaderScoreMutation}
@@ -11887,6 +12099,7 @@
                 bind:apiTokenCopyStatus
                 {setPending}
                 {isPending}
+                onOptimisticUnmuteSeries={optimisticUnmuteSeries}
                 {go}
                 {announceActionSuccess}
                 {announceActionError}

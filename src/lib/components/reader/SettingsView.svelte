@@ -173,6 +173,7 @@
     apiTokenCopyStatus = $bindable<ApiTokenCopyStatus | null>(null),
     setPending,
     isPending,
+    onOptimisticUnmuteSeries,
     go,
     announceActionSuccess,
     announceActionError,
@@ -212,6 +213,7 @@
     apiTokenCopyStatus?: ApiTokenCopyStatus | null;
     setPending: SetPendingFn;
     isPending: (key: string) => boolean;
+    onOptimisticUnmuteSeries?: (key: string, bannerKey?: string) => OptimisticFactory;
     go: (view: View, nextDecisionFilter?: DecisionFilter) => void;
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
@@ -1896,6 +1898,7 @@
         });
   }
   const mutedAuthors = $derived(profile.muted_authors ?? []);
+  const mutedSeries = $derived(profile.muted_series ?? []);
 </script>
 
 <section class="mb-6 min-w-0 max-w-2xl">
@@ -4751,6 +4754,70 @@
     {:else}
       <p class="text-sm text-surface-700-300" data-muted-authors-empty>
         No authors muted yet. Open <strong>More options</strong> on any Discover book card to mute an author.
+      </p>
+    {/if}
+  </section>
+  <section
+    id="muted-series-settings"
+    aria-labelledby="settings-muted-series-heading"
+    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+  >
+    <div class="mb-4 flex items-start gap-3">
+      <span class="grid size-10 shrink-0 place-items-center preset-tonal-error" aria-hidden="true">
+        <VolumeX size={19} />
+      </span>
+      <div class="min-w-0 flex-1">
+        <div class="flex flex-wrap items-center gap-3">
+          <h2 id="settings-muted-series-heading" class="text-lg font-semibold text-surface-950-50">
+            Muted series
+          </h2>
+          <span class={`badge ${mutedSeries.length > 0 ? "preset-tonal-warning" : "preset-tonal-surface"}`}>
+            {mutedSeries.length > 0 ? `${mutedSeries.length} muted` : "None muted"}
+          </span>
+        </div>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">
+          Books in muted series are hidden from Started series, Discover, and weekly digests. Your shortlist, history, and unrelated books by the same author are unaffected.
+        </p>
+      </div>
+    </div>
+    {#if mutedSeries.length > 0}
+      <ul class="flex flex-wrap gap-2" aria-label="Muted series" data-muted-series-list>
+        {#each mutedSeries as series (series.key)}
+          <li class="inline-flex max-w-full items-center gap-1 rounded-full border border-surface-300-700 preset-tonal-surface pl-3 pr-1 py-1 text-sm text-surface-950-50">
+            <span class="text-reflow">{series.name}</span>
+            <form
+              method="POST"
+              action="?/unmuteSeries"
+              class="inline-flex"
+              use:enhance={setPending(
+                `unmute-series-${series.key}`,
+                onOptimisticUnmuteSeries?.(series.key),
+              )}
+            >
+              <ProfileField profileId={data.user?.profile_id} view={activeView} />
+              <input type="hidden" name="key" value={series.key} />
+              <input type="hidden" name="name" value={series.name} />
+              <button
+                type="submit"
+                data-unmute-series={series.key}
+                class="btn-icon btn-icon-sm focus-ring min-h-8 min-w-8 rounded-full preset-tonal-surface hover:preset-tonal-error"
+                aria-label={`Unmute ${series.name}`}
+                aria-busy={isPending(`unmute-series-${series.key}`)}
+                disabled={restoreFenced || isPending(`unmute-series-${series.key}`)}
+              >
+                {#if isPending(`unmute-series-${series.key}`)}
+                  <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                {:else}
+                  <X size={14} aria-hidden="true" />
+                {/if}
+              </button>
+            </form>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="text-sm text-surface-700-300" data-muted-series-empty>
+        No series muted yet. Mute an abandoned series from <strong>Started series</strong> in Reading History or <strong>More options</strong> on a Discover book card.
       </p>
     {/if}
   </section>
