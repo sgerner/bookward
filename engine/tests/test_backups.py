@@ -6884,3 +6884,157 @@ def test_replace_live_database_and_auth_registry_corruption_and_lock_handling(
     finally:
         staged_auth_io.unlink(missing_ok=True)
 
+
+def test_restore_backup_skips_zero_byte_safety_snapshot_and_recovers_interrupted_swap(
+    database, monkeypatch, caplog
+):
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,?,?)",
+            ("Zero-Byte Anchor Book", "Anchor Author", 5, "test"),
+        )
+    selected = backups.create_backup()
+
+    live_path = profile_database_path()
+    live_path.write_bytes(b"")
+    backups._remove_sidecars(live_path)
+    assert live_path.stat().st_size == 0
+
+    caplog.set_level(logging.WARNING, logger="afterword_engine.backups")
+    result = backups.restore_backup(selected["id"])
+
+    assert result["restored_backup"] == selected["id"]
+    assert result["safety_backup"]["id"] == selected["id"]
+    assert [item["id"] for item in backups.list_backups()] == [selected["id"]]
+    assert backups.has_restore_journal() is False
+    assert row("SELECT 1 FROM reads WHERE title='Zero-Byte Anchor Book'") is not None
+    assert any(
+        "empty before restore" in rec.message.lower()
+        and "skipping safety snapshot" in rec.message.lower()
+        for rec in caplog.records
+    )
+
+    # Simulate an interrupted swap on a 0-byte live DB so the restore journal remains active.
+    live_path.write_bytes(b"")
+    backups._remove_sidecars(live_path)
+
+    def crash_during_swap(
+        staged: Path,
+        key_source: Path | None = None,
+        *,
+        rollback: bool = False,
+        clear_generated_key: bool = False,
+        before_swap=None,
+    ) -> None:
+        if before_swap is not None:
+            before_swap()
+        raise SystemExit(1)
+
+    real_replace = backups._replace_live_database
+    monkeypatch.setattr(backups, "_replace_live_database", crash_during_swap)
+    with pytest.raises(SystemExit):
+        backups.restore_backup(selected["id"])
+
+    monkeypatch.setattr(backups, "_replace_live_database", real_replace)
+    assert backups.has_restore_journal() is True
+    assert backups.recover_interrupted_restore() is True
+    assert backups.has_restore_journal() is False
+    assert row("SELECT 1 FROM reads WHERE title='Zero-Byte Anchor Book'") is not None
+
+
+@pytest.mark.parametrize("mode", ["zero_byte", "tableless_sqlite", "empty_schema_migrations"])
+def test_create_backup_rejects_empty_and_tableless_databases(database, mode: str):
+    baseline = backups.create_backup()
+    live_path = profile_database_path()
+    backups._remove_sidecars(live_path)
+    live_path.unlink(missing_ok=True)
+
+    if mode == "zero_byte":
+        live_path.write_bytes(b"")
+    elif mode == "tableless_sqlite":
+        con = sqlite3.connect(live_path)
+        try:
+            con.execute("CREATE TABLE scratch (id INTEGER PRIMARY KEY)")
+            con.execute("DROP TABLE scratch")
+            con.commit()
+        finally:
+            con.close()
+        assert live_path.stat().st_size > 0
+    elif mode == "empty_schema_migrations":
+        con = sqlite3.connect(live_path)
+        try:
+            con.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+            con.commit()
+        finally:
+            con.close()
+    else:
+        raise ValueError(f"Unknown mode: {mode}")
+    backups._remove_sidecars(live_path)
+
+    expected_match = (
+        r"no Bookward schema version"
+        if mode == "empty_schema_migrations"
+        else r"missing Bookward schema metadata"
+    )
+    with pytest.raises(backups.BackupError, match=expected_match):
+        backups.create_backup(confirm_recovery_hold=True)
+
+    assert [item["id"] for item in backups.list_backups()] == [baseline["id"]]
+
+
+@pytest.mark.parametrize("mode", ["tableless_sqlite", "empty_schema_migrations"])
+def test_restore_backup_falls_back_to_source_for_tableless_live_db(
+    database, caplog, mode: str
+):
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads(title,author,rating,source) VALUES(?,?,?,?)",
+            ("Tableless Fallback Anchor", "Anchor Author", 5, "test"),
+        )
+    selected = backups.create_backup()
+
+    live_path = profile_database_path()
+    backups._remove_sidecars(live_path)
+    live_path.unlink(missing_ok=True)
+    con = sqlite3.connect(live_path)
+    try:
+        if mode == "tableless_sqlite":
+            con.execute("CREATE TABLE scratch (id INTEGER PRIMARY KEY)")
+            con.execute("DROP TABLE scratch")
+        else:
+            con.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+        con.commit()
+    finally:
+        con.close()
+    backups._remove_sidecars(live_path)
+    assert live_path.stat().st_size > 0
+
+    caplog.set_level(logging.WARNING, logger="afterword_engine.backups")
+    result = backups.restore_backup(selected["id"])
+
+    assert result["restored_backup"] == selected["id"]
+    assert result["safety_backup"]["id"] == selected["id"]
+    assert [item["id"] for item in backups.list_backups()] == [selected["id"]]
+    assert row("SELECT 1 FROM reads WHERE title='Tableless Fallback Anchor'") is not None
+    assert any(
+        "skipping pre-restore safety snapshot" in rec.message.lower()
+        for rec in caplog.records
+    )
+
+
+def test_restore_backup_preserves_symlink_protection_for_zero_byte_target(
+    database, tmp_path: Path
+):
+    selected = backups.create_backup()
+    zero_target = tmp_path / "zero-target.db"
+    zero_target.write_bytes(b"")
+
+    live_path = profile_database_path()
+    backups._remove_sidecars(live_path)
+    live_path.unlink(missing_ok=True)
+    live_path.symlink_to(zero_target)
+
+    with pytest.raises(backups.BackupError):
+        backups.restore_backup(selected["id"])
+
+
