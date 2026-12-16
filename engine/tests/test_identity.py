@@ -1863,14 +1863,14 @@ def test_single_pass_per_row_parsing_across_serving_digest_scoring_and_quality(
     assert len(review["items"]) == 1
     assert row_parse_calls == 4
 
-    # digest._candidate_rows: 2 reads + 2 shortlist + 2 recommended = 6 row parses (1x per row)
+    # digest._candidate_rows: 2 reads + 1 suppressed shelf + 2 shortlist + 2 recommended = 7 row parses (1x per row)
     row_parse_calls = 0
     digest_selected = _candidate_rows(
         {"minimum_score": 80.0, "only_new": False, "maximum_books": 5},
         include_seen=True,
     )
     assert len(digest_selected) == 2
-    assert row_parse_calls == 6
+    assert row_parse_calls == 7
 
     # quality._dedupe_and_hide: 2 active + 2 reads + 2 shortlist + 1 suppressed shelf = 7 row parses (active reused across passes)
     row_parse_calls = 0
