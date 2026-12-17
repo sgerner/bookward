@@ -12522,6 +12522,7 @@
             bind:visibleCount={readingHistoryVisibleCount}
             bind:statusMessage={readingHistoryStatusMessage}
             bind:immediate={readingHistoryImmediate}
+            {todayIsoDate}
             {browserTimeZone}
             onRefreshToday={refreshLocalToday}
             {profileHeaders}
@@ -12540,6 +12541,7 @@
               })}
             onOpenSeriesInView={openStartedSeriesInView}
             mutedSeries={workspaceProfile.muted_series ?? []}
+            readingGoals={workspaceProfile.reading_goals ?? {}}
             onOptimisticMuteSeries={optimisticMuteSeries}
             {externalLinkTemplates}
             onManageExternalLinks={goToExternalLinksSettings}
