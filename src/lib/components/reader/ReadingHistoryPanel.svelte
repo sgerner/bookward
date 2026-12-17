@@ -3698,7 +3698,7 @@
             {#if historySelectMode}
               <label class="grid size-9 shrink-0 cursor-pointer place-items-center rounded-lg preset-filled-surface-50-950 shadow-sm" title={`Select ${item.title}`}>
                 <input
-                  class="checkbox size-5 accent-secondary-500"
+                  class="checkbox size-6 accent-secondary-500"
                   type="checkbox"
                   data-history-select-checkbox={item.id}
                   checked={selectedHistoryIds.has(item.id)}
