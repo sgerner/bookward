@@ -3,6 +3,7 @@ import type { BackupStatus } from "#lib/backup-status.js";
 import type { BookFormat } from "#lib/book-format.js";
 import type { ExternalLinkTemplate } from "#lib/external-links.js";
 import type { SavedFilterPreset } from "#lib/filter-presets.js";
+import type { ReadingGoalsMap } from "#lib/reading-goals.js";
 import type { FollowedAuthor, MutedAuthor } from "#lib/muted-authors.js";
 import type { UndoFollowedAuthor } from "#lib/notification-channels.js";
 import type { MutedSeries } from "#lib/muted-series.js";
@@ -36,6 +37,7 @@ export type PageProfile = Omit<
   | "muted_series"
   | "external_link_templates"
   | "saved_filter_presets"
+  | "reading_goals"
 > & {
   default_source_id?: number | null;
   muted_authors?: MutedAuthor[];
@@ -43,6 +45,7 @@ export type PageProfile = Omit<
   muted_series?: MutedSeries[];
   external_link_templates?: ExternalLinkTemplate[];
   saved_filter_presets?: SavedFilterPreset[];
+  reading_goals?: ReadingGoalsMap;
 };
 export type PageBackupStatus = BackupStatus;
 export type ApiTokenEntry = PageProfile["api_tokens"][number];

@@ -7258,6 +7258,224 @@ def mutate_saved_filter_presets(
         return _apply(con)
 
 
+READING_GOALS_SETTING_KEY = "reading_goals"
+READING_GOAL_MIN_YEAR = 1000
+READING_GOAL_MAX_YEAR = 9999
+READING_GOAL_MIN_BOOKS = 1
+READING_GOAL_MAX_BOOKS = 5000
+READING_GOAL_MIN_PAGES = 1
+READING_GOAL_MAX_PAGES = 1_000_000
+MAX_READING_GOAL_YEARS = 100
+
+_READING_GOAL_YEAR_RE = re.compile(r"^[1-9][0-9]{3}$")
+_READING_GOAL_ASCII_INT_RE = re.compile(r"^[0-9]+$")
+
+
+def validate_reading_goal_year(raw: object) -> str:
+    """Validate and normalize a 4-digit ASCII calendar year string."""
+
+    if isinstance(raw, bool):
+        raise ValueError("Reading goal year must be a four-digit year (e.g. 2026).")
+    if isinstance(raw, int):
+        year_text = str(raw)
+    elif isinstance(raw, str):
+        year_text = raw.strip()
+    else:
+        raise ValueError("Reading goal year must be a four-digit year (e.g. 2026).")
+    if not _READING_GOAL_YEAR_RE.fullmatch(year_text):
+        raise ValueError("Reading goal year must be a four-digit year (e.g. 2026).")
+    year_int = int(year_text)
+    if year_int < READING_GOAL_MIN_YEAR or year_int > READING_GOAL_MAX_YEAR:
+        raise ValueError("Reading goal year must be a four-digit year (e.g. 2026).")
+    return year_text
+
+
+def validate_reading_goal_target(
+    raw: object,
+    *,
+    label: str,
+    min_value: int,
+    max_value: int,
+) -> int | None:
+    """Validate an optional positive integer reading goal target."""
+
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"{label} must be a whole number between {min_value:,} and {max_value:,}."
+        )
+    if isinstance(raw, int):
+        parsed = raw
+    elif isinstance(raw, str):
+        trimmed = raw.strip()
+        if not trimmed:
+            return None
+        if not _READING_GOAL_ASCII_INT_RE.fullmatch(trimmed):
+            raise ValueError(
+                f"{label} must be a whole number between {min_value:,} and {max_value:,}."
+            )
+        parsed = int(trimmed)
+    else:
+        raise ValueError(
+            f"{label} must be a whole number between {min_value:,} and {max_value:,}."
+        )
+    if parsed < min_value or parsed > max_value:
+        raise ValueError(
+            f"{label} must be a whole number between {min_value:,} and {max_value:,}."
+        )
+    return parsed
+
+
+def parse_reading_goals(raw: object) -> dict[str, dict[str, int | None]]:
+    """Parse stored reading_goals JSON into a validated year -> goal mapping."""
+
+    if raw is None or raw == "":
+        return {}
+    parsed: object = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return {}
+    if not isinstance(parsed, Mapping):
+        return {}
+    result: dict[str, dict[str, int | None]] = {}
+    for raw_year, raw_entry in parsed.items():
+        if len(result) >= MAX_READING_GOAL_YEARS:
+            break
+        if not isinstance(raw_entry, Mapping):
+            continue
+        try:
+            year_key = validate_reading_goal_year(raw_year)
+            books_target = validate_reading_goal_target(
+                raw_entry.get("books_target"),
+                label="Books target",
+                min_value=READING_GOAL_MIN_BOOKS,
+                max_value=READING_GOAL_MAX_BOOKS,
+            )
+            pages_target = validate_reading_goal_target(
+                raw_entry.get("pages_target"),
+                label="Pages target",
+                min_value=READING_GOAL_MIN_PAGES,
+                max_value=READING_GOAL_MAX_PAGES,
+            )
+        except ValueError:
+            continue
+        if books_target is None and pages_target is None:
+            continue
+        result[year_key] = {
+            "books_target": books_target,
+            "pages_target": pages_target,
+        }
+    return dict(sorted(result.items(), key=lambda item: item[0], reverse=True))
+
+
+def reading_goals_map(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> dict[str, dict[str, int | None]]:
+    """Return the profile's per-year reading goals from the settings table."""
+
+    if private is not None:
+        raw = private.get(READING_GOALS_SETTING_KEY, "")
+    else:
+        try:
+            if connection is not None:
+                found = connection.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (READING_GOALS_SETTING_KEY,),
+                ).fetchone()
+                raw = (
+                    found["value"]
+                    if isinstance(found, Mapping)
+                    else (found[0] if found else "")
+                )
+            else:
+                found = row(
+                    "SELECT value FROM settings WHERE key=?",
+                    (READING_GOALS_SETTING_KEY,),
+                )
+                raw = found["value"] if found else ""
+        except sqlite3.OperationalError:
+            return {}
+    return parse_reading_goals(raw)
+
+
+def mutate_reading_goal(
+    year: object,
+    *,
+    books_target: object = None,
+    pages_target: object = None,
+    clear: bool = False,
+    connection=None,
+) -> tuple[dict[str, int | None] | None, dict[str, dict[str, int | None]], bool]:
+    """Atomically set, update, or clear a single year's reading goal."""
+
+    year_key = validate_reading_goal_year(year)
+    if clear:
+        next_goal: dict[str, int | None] | None = None
+    else:
+        parsed_books = validate_reading_goal_target(
+            books_target,
+            label="Books target",
+            min_value=READING_GOAL_MIN_BOOKS,
+            max_value=READING_GOAL_MAX_BOOKS,
+        )
+        parsed_pages = validate_reading_goal_target(
+            pages_target,
+            label="Pages target",
+            min_value=READING_GOAL_MIN_PAGES,
+            max_value=READING_GOAL_MAX_PAGES,
+        )
+        if parsed_books is None and parsed_pages is None:
+            raise ValueError("Enter a books target, a pages target, or both.")
+        next_goal = {
+            "books_target": parsed_books,
+            "pages_target": parsed_pages,
+        }
+
+    def _apply(
+        con,
+    ) -> tuple[dict[str, int | None] | None, dict[str, dict[str, int | None]], bool]:
+        current = reading_goals_map(connection=con)
+        if next_goal is None:
+            if year_key not in current:
+                return None, current, False
+            updated = {k: v for k, v in current.items() if k != year_key}
+            upsert_setting(
+                READING_GOALS_SETTING_KEY,
+                json.dumps(updated, separators=(",", ":")),
+                connection=con,
+            )
+            return None, updated, True
+
+        if year_key not in current and len(current) >= MAX_READING_GOAL_YEARS:
+            raise ValueError(
+                f"You can save reading goals for at most {MAX_READING_GOAL_YEARS} years."
+            )
+        if current.get(year_key) == next_goal:
+            return next_goal, current, False
+        updated = dict(
+            sorted(
+                {**current, year_key: next_goal}.items(),
+                key=lambda item: item[0],
+                reverse=True,
+            )
+        )
+        upsert_setting(
+            READING_GOALS_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return next_goal, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
 def summarize_personal_tags(connection=None) -> list[dict[str, object]]:
     """Aggregate all personal tags across reads, candidates, and saved filter presets."""
 
