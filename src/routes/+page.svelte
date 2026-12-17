@@ -5926,9 +5926,11 @@
         const nextMutedKeys = new Set(
           delta.profile.muted_authors.map((entry) => entry.key),
         );
+        let removedMutedAuthor = false;
         for (const removedKey of previousMutedKeys) {
           if (!nextMutedKeys.has(removedKey)) {
             notifications.clearUndoKey(`undo-mute-${removedKey}`);
+            removedMutedAuthor = true;
           }
         }
         committedMutedAuthorKeys = nextMutedKeys;
@@ -5969,6 +5971,18 @@
           filteredDiscoverOffset =
             reconciledMutedDiscover.filteredDiscoverOffset;
           prunedMutedDiscover = true;
+        }
+        if (removedMutedAuthor) {
+          filteredDiscoverLoadedKey = "";
+          if (sliceHydrationErrors.discover) {
+            sliceHydrationErrors = {
+              ...sliceHydrationErrors,
+              discover: "",
+            };
+          }
+          if (hydratedSlices.discover) {
+            hydratedSlices = { ...hydratedSlices, discover: false };
+          }
         }
       }
       if (
