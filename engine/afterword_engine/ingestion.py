@@ -2335,6 +2335,13 @@ def _detect_csv_source(fieldnames) -> str:
     headers.discard("")
     if "title" in headers:
         has_author_col = bool(headers & {"author", "authors"})
+        if (
+            has_author_col
+            and "status" in headers
+            and "shortlist position" in headers
+            and "exclude from recommendations" in headers
+        ):
+            return "custom_csv"
         if "author_text" in headers or "author text" in headers or (
             has_author_col and (headers & BOOKWYRM_IDENTIFYING_HEADERS)
         ):
