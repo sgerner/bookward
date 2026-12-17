@@ -33,6 +33,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from .config import settings
+from .library_export import (
+    export_library_csv,
+    export_library_json,
+    library_export_filename,
+)
 from .personal_tags import (
     MAX_PERSONAL_TAG_LENGTH,
     MAX_PERSONAL_TAGS,
@@ -14814,6 +14819,31 @@ def _import_csv_and_enqueue_jobs(
         if diag_key in result:
             response[diag_key] = result[diag_key]
     return response
+
+
+@app.get("/api/export/library")
+def export_library(format: Annotated[str, Query()] = "csv") -> Response:
+    normalized = (format or "").strip().lower()
+    if normalized == "csv":
+        payload = export_library_csv()
+        media_type = "text/csv; charset=utf-8"
+        filename = library_export_filename("csv")
+    elif normalized == "json":
+        payload = export_library_json()
+        media_type = "application/json; charset=utf-8"
+        filename = library_export_filename("json")
+    else:
+        raise HTTPException(
+            400, "Unsupported export format. Use 'csv' or 'json'."
+        )
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @app.post("/api/import/csv/preview")
