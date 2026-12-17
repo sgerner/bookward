@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Collection, Sequence
+import sqlite3
+from collections.abc import Callable, Collection, Sequence
 from datetime import date
 from typing import Any, Literal
 
+from .database import rows
 from .identity import (
     ReadIdentityIndex,
     StartedSeriesIndex,
@@ -353,3 +355,136 @@ def _matches_recommendation_filter(
         if search_norm not in haystack:
             return False
     return True
+
+
+def load_candidate_provenance_series_tags(
+    candidate_ids: Sequence[int], connection: sqlite3.Connection | None = None
+) -> dict[int, list[str]]:
+    ids = sorted({int(cid) for cid in candidate_ids if cid is not None})
+    if not ids:
+        return {}
+    out: dict[int, list[str]] = {}
+    for start in range(0, len(ids), 500):
+        batch = ids[start : start + 500]
+        placeholders = ",".join("?" for _ in batch)
+        sql = (
+            "SELECT entity_id,source_payload FROM metadata_field_provenance "
+            f"WHERE entity_type='candidate' AND field='genres' AND entity_id IN ({placeholders}) "
+            "AND instr(source_payload, '\"series_tags\"') > 0 "
+            "ORDER BY id"
+        )
+        try:
+            prov_rows = (
+                [dict(item) for item in connection.execute(sql, batch).fetchall()]
+                if connection is not None
+                else rows(sql, batch)
+            )
+        except sqlite3.OperationalError:
+            return out
+        for prov in prov_rows:
+            try:
+                decoded = json.loads(prov.get("source_payload") or "{}")
+            except (TypeError, ValueError):
+                continue
+            payload = decoded.get("payload") if isinstance(decoded, dict) else None
+            tags = payload.get("series_tags") if isinstance(payload, dict) else None
+            if isinstance(tags, list) and tags:
+                bucket = out.setdefault(int(prov["entity_id"]), [])
+                for tag in tags:
+                    tag_str = str(tag).strip()
+                    if tag_str and tag_str not in bucket:
+                        bucket.append(tag_str)
+    return out
+
+
+def hydrate_recommendation_series_labels(
+    items: list[dict[str, Any]],
+    connection: sqlite3.Connection | None = None,
+    *,
+    started_series: StartedSeriesIndex | None = None,
+    provenance_loader: Callable[
+        [Sequence[int], sqlite3.Connection | None], dict[int, list[str]]
+    ]
+    | None = None,
+    parse_json_list: Callable[[Any], list[Any]] | None = None,
+    derive_label: Callable[[Any, Any], str | None] | None = None,
+) -> list[dict[str, Any]]:
+    load_provenance = provenance_loader or load_candidate_provenance_series_tags
+    parse_list = parse_json_list or _parse_json_list
+    derive_label_fn = derive_label or derive_series_label
+    pending: list[tuple[dict[str, Any], list[Any]]] = []
+    missing_ids: list[int] = []
+    for item in items:
+        popped_raw = item.pop("_raw_genres", None)
+        if "series_label" in item and item["series_label"] != "":
+            existing_label = item["series_label"]
+            if (
+                "series_name" not in item
+                or "series_volume" not in item
+                or "is_standalone" not in item
+            ):
+                meta = derive_series_metadata_from_label(existing_label)
+                item.setdefault("series_name", meta.series_name)
+                item.setdefault("series_volume", meta.series_volume)
+                item.setdefault("is_standalone", meta.is_standalone)
+            if started_series is not None:
+                is_cont, context = started_series.match_candidate(
+                    item,
+                    series_name=item.get("series_name"),
+                    series_label=existing_label,
+                )
+                item["series_continuation"] = is_cont
+                item["series_context"] = context
+            else:
+                item.setdefault("series_continuation", False)
+                item.setdefault("series_context", None)
+            continue
+        raw_genres = (
+            popped_raw
+            if isinstance(popped_raw, list)
+            else parse_list(item.get("genres"))
+        )
+        pending.append((item, raw_genres))
+        if item.get("id") is not None:
+            missing_ids.append(int(item["id"]))
+    if not pending:
+        return items
+    provenance_series_map = (
+        load_provenance(missing_ids, connection) if missing_ids else {}
+    )
+    for item, raw_genres in pending:
+        prov_tags = (
+            provenance_series_map.get(int(item["id"]), [])
+            if item.get("id") is not None
+            else []
+        )
+        if prov_tags or any(
+            isinstance(entry, dict)
+            or (isinstance(entry, str) and "series" in entry.lower())
+            for entry in raw_genres
+        ):
+            raw_subjects: list[Any] | None = [*raw_genres, *prov_tags]
+        else:
+            raw_subjects = None
+        series_label = derive_label_fn(item.get("title"), raw_subjects)
+        meta = derive_series_metadata_from_label(series_label)
+        item["series_label"] = series_label
+        item["series_name"] = meta.series_name
+        item["series_volume"] = meta.series_volume
+        item["is_standalone"] = meta.is_standalone
+        if started_series is not None:
+            is_cont, context = started_series.match_candidate(
+                item,
+                series_name=meta.series_name,
+                series_label=series_label,
+            )
+            item["series_continuation"] = is_cont
+            item["series_context"] = context
+        else:
+            item["series_continuation"] = False
+            item["series_context"] = None
+    return items
+
+
+_load_candidate_provenance_series_tags = load_candidate_provenance_series_tags
+_hydrate_recommendation_series_labels = hydrate_recommendation_series_labels

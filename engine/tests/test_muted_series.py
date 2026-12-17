@@ -444,3 +444,270 @@ def test_resolve_started_series_respects_exclude_muted_and_eponymous_titles(
             series_label="Dune #2",
         ) == (False, None)
         assert any("FROM settings" in stmt for stmt in statements)
+
+
+def _insert_provenance_series_tags(con, candidate_id: int, series_tags: list[str]) -> None:
+    con.execute(
+        """
+        INSERT INTO metadata_field_provenance (
+            entity_type, entity_id, field, provider, source_payload
+        ) VALUES ('candidate', ?, 'genres', 'openlibrary', ?)
+        """,
+        (candidate_id, json.dumps({"payload": {"series_tags": series_tags}})),
+    )
+
+
+def test_provenance_only_series_tags_muted_in_discover_and_digest(isolated_db, monkeypatch):
+    from afterword_engine import main as main_module
+
+    with database.transaction() as con:
+        rec_muted = _insert_candidate(
+            con,
+            title="The Shadow of What Was Lost",
+            author="James Islington",
+            status="recommended",
+            genres='["Fantasy"]',
+            score=95.0,
+        )
+        new_muted = _insert_candidate(
+            con,
+            title="An Echo of Things to Come",
+            author="James Islington",
+            status="new",
+            genres='["Fantasy"]',
+            score=92.0,
+        )
+        standalone_id = _insert_candidate(
+            con,
+            title="A Standalone Fantasy",
+            author="James Islington",
+            status="recommended",
+            genres='["Fantasy"]',
+            score=88.0,
+        )
+        saved_muted = _insert_candidate(
+            con,
+            title="The Light of All That Falls",
+            author="James Islington",
+            status="saved",
+            genres='["Fantasy"]',
+            score=91.0,
+        )
+        imported_muted = _insert_candidate(
+            con,
+            title="Licanius Companion",
+            author="James Islington",
+            status="imported",
+            genres='["Fantasy"]',
+            score=90.0,
+        )
+        rejected_muted = _insert_candidate(
+            con,
+            title="Licanius Deleted Scene",
+            author="James Islington",
+            status="rejected",
+            genres='["Fantasy"]',
+            score=89.0,
+        )
+        con.execute(
+            "INSERT INTO feedback (candidate_id, action) VALUES (?, 'reject')",
+            (rejected_muted,),
+        )
+        _insert_provenance_series_tags(con, rec_muted, ["series:The Licanius Trilogy #1"])
+        _insert_provenance_series_tags(con, new_muted, ["series:The Licanius Trilogy #2"])
+        _insert_provenance_series_tags(con, saved_muted, ["series:The Licanius Trilogy #3"])
+        _insert_provenance_series_tags(con, imported_muted, ["series:The Licanius Trilogy #4"])
+        _insert_provenance_series_tags(con, rejected_muted, ["series:The Licanius Trilogy #5"])
+
+    mute_series("The Licanius Trilogy", author="James Islington")
+
+    prov_calls: list[list[int]] = []
+    real_load_prov = main_module._load_candidate_provenance_series_tags
+
+    def tracking_load_prov(candidate_ids, connection=None):
+        prov_calls.append(sorted(int(cid) for cid in candidate_ids if cid is not None))
+        return real_load_prov(candidate_ids, connection=connection)
+
+    monkeypatch.setattr(
+        main_module, "_load_candidate_provenance_series_tags", tracking_load_prov
+    )
+
+    with connect() as con:
+        rec_ids = {
+            row["id"]
+            for row in _recommendation_rows(con, statuses=("recommended", "new"), limit=None)
+        }
+        assert rec_muted not in rec_ids
+        assert new_muted not in rec_ids
+        assert standalone_id in rec_ids
+
+        # When both muted_series and series_mode/search are active, provenance is queried once
+        prov_calls.clear()
+        filtered_ids = {
+            row["id"]
+            for row in _recommendation_rows(
+                con,
+                statuses=("recommended",),
+                series_mode="series_starter",
+                search="Licanius",
+                limit=None,
+            )
+        }
+        assert filtered_ids == set()
+        assert len(prov_calls) == 1
+
+        # Shortlist and decision archive visibility rules remain preserved
+        shortlist_ids = {
+            row["id"]
+            for row in _recommendation_rows(
+                con, statuses=("saved", "imported"), include_imported=True, limit=None
+            )
+        }
+        assert saved_muted in shortlist_ids
+        assert imported_muted in shortlist_ids
+
+        archive_ids = {
+            row["id"]
+            for row in _recommendation_rows(con, statuses=("rejected",), limit=None)
+        }
+        assert rejected_muted in archive_ids
+
+    digest_cfg = {"minimum_score": 50, "maximum_books": 10, "only_new": False}
+    digest_ids = {row["id"] for row in digest._candidate_rows(digest_cfg)}
+    assert rec_muted not in digest_ids
+    assert standalone_id in digest_ids
+
+    unmute_series("the licanius trilogy")
+    with connect() as con:
+        unmuted_discover_ids = {
+            row["id"]
+            for row in _recommendation_rows(con, statuses=("recommended",), limit=None)
+        }
+        assert rec_muted in unmuted_discover_ids
+    unmuted_digest_ids = {row["id"] for row in digest._candidate_rows(digest_cfg)}
+    assert rec_muted in unmuted_digest_ids
+
+
+def test_provenance_only_series_tags_discover_and_digest_filter_parity(isolated_db):
+    with database.transaction() as con:
+        _insert_read(
+            con,
+            title="The Fifth Season (The Broken Earth, #1)",
+            author="N. K. Jemisin",
+        )
+        starter_id = _insert_candidate(
+            con,
+            title="The Shadow of What Was Lost",
+            author="James Islington",
+            status="recommended",
+            genres='["Fantasy"]',
+            score=95.0,
+        )
+        continuation_id = _insert_candidate(
+            con,
+            title="The Obelisk Gate",
+            author="N. K. Jemisin",
+            status="recommended",
+            genres='["Fantasy"]',
+            score=92.0,
+        )
+        standalone_id = _insert_candidate(
+            con,
+            title="Piranesi",
+            author="Susanna Clarke",
+            status="recommended",
+            genres='["Fantasy"]',
+            score=90.0,
+        )
+        _insert_provenance_series_tags(con, starter_id, ["series:The Licanius Trilogy #1"])
+        _insert_provenance_series_tags(con, continuation_id, ["series:The Broken Earth #2"])
+
+    digest_cfg = {"minimum_score": 50, "maximum_books": 10, "only_new": False}
+    cases = [
+        ({"series_mode": "standalone"}, {standalone_id}),
+        ({"series_mode": "series_starter"}, {starter_id}),
+        ({"series_mode": "started_series"}, {continuation_id}),
+        ({"q": "Licanius"}, {starter_id}),
+    ]
+
+    with connect() as con:
+        for filters, expected_ids in cases:
+            discover_ids = {
+                row["id"]
+                for row in _recommendation_rows(
+                    con,
+                    statuses=("recommended",),
+                    series_mode=filters.get("series_mode"),
+                    search=filters.get("q"),
+                    limit=None,
+                )
+            }
+            digest_ids = {
+                row["id"]
+                for row in digest._candidate_rows(
+                    digest_cfg,
+                    preset={"filters": filters},
+                )
+            }
+            assert discover_ids == expected_ids
+            assert digest_ids == expected_ids
+
+
+def test_provenance_hydration_skips_unfiltered_queries_and_tolerates_missing_table(
+    isolated_db, monkeypatch
+):
+    from afterword_engine import main as main_module
+    from afterword_engine import recommendation_filters
+
+    with database.transaction() as con:
+        standalone_id = _insert_candidate(
+            con,
+            title="Piranesi",
+            author="Susanna Clarke",
+            status="recommended",
+            genres='["Fantasy"]',
+            score=90.0,
+        )
+
+    prov_calls: list[list[int]] = []
+    real_load_prov = recommendation_filters.load_candidate_provenance_series_tags
+
+    def tracking_load_prov(candidate_ids, connection=None):
+        prov_calls.append(sorted(int(cid) for cid in candidate_ids if cid is not None))
+        return real_load_prov(candidate_ids, connection=connection)
+
+    monkeypatch.setattr(
+        recommendation_filters, "load_candidate_provenance_series_tags", tracking_load_prov
+    )
+    monkeypatch.setattr(
+        main_module, "_load_candidate_provenance_series_tags", tracking_load_prov
+    )
+
+    digest_cfg = {"minimum_score": 50, "maximum_books": 10, "only_new": False}
+    with connect() as con:
+        discover_rows = _recommendation_rows(con, statuses=("recommended",), limit=None)
+    digest_rows = digest._candidate_rows(digest_cfg)
+    assert [row["id"] for row in discover_rows] == [standalone_id]
+    assert [row["id"] for row in digest_rows] == [standalone_id]
+    assert prov_calls == []
+
+    # Databases without metadata_field_provenance continue to work without errors
+    with database.transaction() as con:
+        con.execute("DROP TABLE metadata_field_provenance")
+    mute_series("The Licanius Trilogy", author="James Islington")
+
+    with connect() as con:
+        discover_after_drop = _recommendation_rows(
+            con,
+            statuses=("recommended",),
+            series_mode="standalone",
+            search="Piranesi",
+            limit=None,
+        )
+    digest_after_drop = digest._candidate_rows(
+        digest_cfg,
+        preset={"filters": {"series_mode": "standalone", "q": "Piranesi"}},
+    )
+    assert [row["id"] for row in discover_after_drop] == [standalone_id]
+    assert [row["id"] for row in digest_after_drop] == [standalone_id]
+

@@ -331,6 +331,8 @@ from .recommendation_filters import (
     _normalize_series_mode,
     _parse_json_list,
     _parse_publication_year as _parse_publication_year,
+    hydrate_recommendation_series_labels as _shared_hydrate_recommendation_series_labels,
+    load_candidate_provenance_series_tags as _load_candidate_provenance_series_tags,
 )
 from .interaction_personalization import (
     load_interaction_events,
@@ -4974,47 +4976,6 @@ def _record_llm_rerank_outcome(
 def api_token_list():
     """Return token metadata without ever returning a token value."""
     return identity_store.list_profile_api_tokens(current_profile_id() or "legacy")
-
-
-def _load_candidate_provenance_series_tags(
-    candidate_ids: Sequence[int], connection=None
-) -> dict[int, list[str]]:
-    ids = sorted({int(cid) for cid in candidate_ids if cid is not None})
-    if not ids:
-        return {}
-    fetch = (
-        (lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()])
-        if connection is not None
-        else rows
-    )
-    out: dict[int, list[str]] = {}
-    for start in range(0, len(ids), 500):
-        batch = ids[start : start + 500]
-        placeholders = ",".join("?" for _ in batch)
-        try:
-            prov_rows = fetch(
-                "SELECT entity_id,source_payload FROM metadata_field_provenance "
-                f"WHERE entity_type='candidate' AND field='genres' AND entity_id IN ({placeholders}) "
-                "AND instr(source_payload, '\"series_tags\"') > 0 "
-                "ORDER BY id",
-                batch,
-            )
-        except sqlite3.OperationalError:
-            return out
-        for prov in prov_rows:
-            try:
-                decoded = json.loads(prov.get("source_payload") or "{}")
-            except (TypeError, ValueError):
-                continue
-            payload = decoded.get("payload") if isinstance(decoded, dict) else None
-            tags = payload.get("series_tags") if isinstance(payload, dict) else None
-            if isinstance(tags, list) and tags:
-                bucket = out.setdefault(int(prov["entity_id"]), [])
-                for tag in tags:
-                    tag_str = str(tag).strip()
-                    if tag_str and tag_str not in bucket:
-                        bucket.append(tag_str)
-    return out
 
 
 def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
@@ -11916,6 +11877,20 @@ def _recommendation_rows(
         or clean_series_mode is not None
         or clean_author_familiarity is not None
     )
+    if muted_series and not is_decision_archive and not is_shortlist_only:
+        mute_candidates = [
+            item
+            for item in result
+            if item.get("status") in {"recommended", "new"}
+            and item.get("id") is not None
+            and int(item["id"]) in eligible_sources
+        ]
+        if mute_candidates:
+            _hydrate_recommendation_series_labels(
+                mute_candidates,
+                connection=connection,
+                started_series=started_series,
+            )
     visible = []
     seen_recommendations = WorkIdentityIndex()
     for item in result:
@@ -12002,11 +11977,17 @@ def _recommendation_rows(
                 attach_publication_years(pub_con, [], visible)
     if has_filters:
         if clean_series_mode is not None or (search and search.strip()):
-            _hydrate_recommendation_series_labels(
-                visible,
-                connection=connection,
-                started_series=started_series,
-            )
+            unhydrated_visible = [
+                item
+                for item in visible
+                if "series_label" not in item or item["series_label"] == ""
+            ]
+            if unhydrated_visible:
+                _hydrate_recommendation_series_labels(
+                    unhydrated_visible,
+                    connection=connection,
+                    started_series=started_series,
+                )
         visible = [
             item
             for item in visible
@@ -12161,80 +12142,14 @@ def _hydrate_recommendation_series_labels(
     *,
     started_series: StartedSeriesIndex | None = None,
 ):
-    pending: list[tuple[dict[str, Any], list[Any]]] = []
-    missing_ids: list[int] = []
-    for item in items:
-        popped_raw = item.pop("_raw_genres", None)
-        if "series_label" in item and item["series_label"] != "":
-            existing_label = item["series_label"]
-            if (
-                "series_name" not in item
-                or "series_volume" not in item
-                or "is_standalone" not in item
-            ):
-                meta = derive_series_metadata_from_label(existing_label)
-                item.setdefault("series_name", meta.series_name)
-                item.setdefault("series_volume", meta.series_volume)
-                item.setdefault("is_standalone", meta.is_standalone)
-            if started_series is not None:
-                is_cont, context = started_series.match_candidate(
-                    item,
-                    series_name=item.get("series_name"),
-                    series_label=existing_label,
-                )
-                item["series_continuation"] = is_cont
-                item["series_context"] = context
-            else:
-                item.setdefault("series_continuation", False)
-                item.setdefault("series_context", None)
-            continue
-        raw_genres = (
-            popped_raw
-            if isinstance(popped_raw, list)
-            else _parse_json_list(item.get("genres"))
-        )
-        pending.append((item, raw_genres))
-        if item.get("id") is not None:
-            missing_ids.append(int(item["id"]))
-    if not pending:
-        return items
-    provenance_series_map = (
-        _load_candidate_provenance_series_tags(missing_ids, connection)
-        if missing_ids
-        else {}
+    return _shared_hydrate_recommendation_series_labels(
+        items,
+        connection=connection,
+        started_series=started_series,
+        provenance_loader=_load_candidate_provenance_series_tags,
+        parse_json_list=_parse_json_list,
+        derive_label=derive_series_label,
     )
-    for item, raw_genres in pending:
-        prov_tags = (
-            provenance_series_map.get(int(item["id"]), [])
-            if item.get("id") is not None
-            else []
-        )
-        if prov_tags or any(
-            isinstance(entry, dict)
-            or (isinstance(entry, str) and "series" in entry.lower())
-            for entry in raw_genres
-        ):
-            raw_subjects: list[Any] | None = [*raw_genres, *prov_tags]
-        else:
-            raw_subjects = None
-        series_label = derive_series_label(item.get("title"), raw_subjects)
-        meta = derive_series_metadata_from_label(series_label)
-        item["series_label"] = series_label
-        item["series_name"] = meta.series_name
-        item["series_volume"] = meta.series_volume
-        item["is_standalone"] = meta.is_standalone
-        if started_series is not None:
-            is_cont, context = started_series.match_candidate(
-                item,
-                series_name=meta.series_name,
-                series_label=series_label,
-            )
-            item["series_continuation"] = is_cont
-            item["series_context"] = context
-        else:
-            item["series_continuation"] = False
-            item["series_context"] = None
-    return items
 
 
 def recommendation_list(
