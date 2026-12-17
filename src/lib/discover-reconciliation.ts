@@ -11,6 +11,7 @@ import {
   type BookStatusDelta,
   type PagedRecommendationsOutcome,
   type AuthorFamiliarity,
+  type DiscoverSort,
   type ReleaseStatus,
   type SeriesMode,
   type SimilarAnchor,
@@ -699,6 +700,7 @@ export type DiscoverSessionContext = {
   publishedAfter?: number | null;
   publishedBefore?: number | null;
   releaseStatus?: ReleaseStatus;
+  sort?: DiscoverSort;
   digestRequested: boolean;
   digestVisible?: boolean;
   ssrRunId: string;
@@ -806,6 +808,7 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedSeriesMode?: SeriesMode,
     selectedAuthorFamiliarity?: AuthorFamiliarity,
     selectedReleaseStatus?: ReleaseStatus,
+    selectedSort?: DiscoverSort,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1414,6 +1417,7 @@ export function createDiscoverSessionController<
     selectedSeriesMode: SeriesMode = "all",
     selectedAuthorFamiliarity: AuthorFamiliarity = "all",
     selectedReleaseStatus: ReleaseStatus = "all",
+    selectedSort: DiscoverSort = "score",
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1487,6 +1491,9 @@ export function createDiscoverSessionController<
             : {}),
           ...(selectedReleaseStatus && selectedReleaseStatus !== "all"
             ? { releaseStatus: selectedReleaseStatus }
+            : {}),
+          ...(selectedSort && selectedSort !== "score"
+            ? { sort: selectedSort }
             : {}),
         },
         headers: ctx.headers,
@@ -1647,6 +1654,7 @@ export function createDiscoverSessionController<
       ctx.seriesMode ?? "all",
       ctx.authorFamiliarity ?? "all",
       ctx.releaseStatus ?? "all",
+      ctx.sort ?? "score",
     );
   }
 
@@ -1765,6 +1773,9 @@ export function createDiscoverSessionController<
                 : {}),
               ...(ctx.releaseStatus && ctx.releaseStatus !== "all"
                 ? { releaseStatus: ctx.releaseStatus }
+                : {}),
+              ...(ctx.sort && ctx.sort !== "score"
+                ? { sort: ctx.sort }
                 : {}),
             }
           : {}),

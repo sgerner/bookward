@@ -331,6 +331,7 @@ from .recommendation_filters import (
     _normalize_series_mode,
     _parse_json_list,
     _parse_publication_year as _parse_publication_year,
+    release_date_sort_key,
 )
 from .interaction_personalization import (
     load_interaction_events,
@@ -5184,6 +5185,23 @@ def _validate_release_status_query(release_status: str | None) -> str | None:
     return normalized
 
 
+_VALID_RECOMMENDATION_SORTS = frozenset({"score", "release_asc"})
+
+
+def _validate_sort_query(sort: str | None) -> str:
+    if sort is None:
+        return "score"
+    normalized = sort.strip().lower()
+    if not normalized:
+        return "score"
+    if normalized not in _VALID_RECOMMENDATION_SORTS:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid sort order. Choose score or release_asc.",
+        )
+    return normalized
+
+
 def _format_recommendation_item(
     item: dict[str, Any],
     *,
@@ -5263,8 +5281,11 @@ def _slice_discovery_pool(
     limit: int | None,
     offset: int,
     recommended_limit: int | None,
+    sort: str = "score",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, int, int | None]:
     ranked = recommended if status == "recommended" else recommended + non_recommended
+    if sort == "release_asc" and status != "recommended":
+        ranked = sorted(ranked, key=release_date_sort_key)
     if recommended_limit is not None and status is None and offset == 0:
         cap = max(0, int(recommended_limit))
         discovery_slice = recommended[:cap]
@@ -5994,6 +6015,7 @@ def _prepare_tracked_recommendations(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -6051,6 +6073,7 @@ def _prepare_tracked_recommendations(
         published_after, published_before
     )
     clean_release_status = _validate_release_status_query(release_status)
+    clean_sort = _validate_sort_query(sort)
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
@@ -6066,6 +6089,7 @@ def _prepare_tracked_recommendations(
         or clean_published_after is not None
         or clean_published_before is not None
         or clean_release_status is not None
+        or clean_sort != "score"
     )
     base_pool = personalized_pool = None
     ranked = None
@@ -6464,6 +6488,7 @@ def _prepare_tracked_recommendations(
             published_after=clean_published_after,
             published_before=clean_published_before,
             release_status=clean_release_status,
+            sort=clean_sort,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -6511,6 +6536,7 @@ def _prepare_tracked_recommendations(
         "published_after": clean_published_after,
         "published_before": clean_published_before,
         "release_status": clean_release_status,
+        "sort": clean_sort,
         "length": clean_length,
         "series_mode": clean_series_mode,
         "author_familiarity": clean_author_familiarity,
@@ -6593,6 +6619,7 @@ def _complete_tracked_recommendations(
     published_after = prepared.get("published_after")
     published_before = prepared.get("published_before")
     release_status = prepared.get("release_status")
+    sort = str(prepared.get("sort") or "score")
     length = prepared.get("length")
     series_mode = prepared.get("series_mode")
     author_familiarity = prepared.get("author_familiarity")
@@ -6774,7 +6801,10 @@ def _complete_tracked_recommendations(
                     for item in fallback_other
                     if _matches_recommendation_filter(item, search=search)
                 ]
-        if (
+        if sort == "release_asc":
+            fallback_recommended.sort(key=release_date_sort_key)
+            fallback_other.sort(key=release_date_sort_key)
+        elif (
             settings.exploration_enabled
             and fallback_recommended
             and surface != "digest_review"
@@ -6798,6 +6828,7 @@ def _complete_tracked_recommendations(
             limit=limit,
             offset=offset,
             recommended_limit=recommended_limit,
+            sort=sort,
         )
         _hydrate_recommendation_series_labels(
             fb_recommendations,
@@ -7065,6 +7096,12 @@ def _complete_tracked_recommendations(
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "digest_review" if recommended else "no_recommended_candidates"
                 )
+            elif sort == "release_asc":
+                recommended.sort(key=release_date_sort_key)
+                non_recommended.sort(key=release_date_sort_key)
+                discovery_metadata = empty_discovery_slate_diagnostics(
+                    "explicit_sort" if recommended else "no_recommended_candidates"
+                )
             elif recommended:
                 if recommended_limit is not None and status is None and offset == 0:
                     active_slate_size: int | None = min(
@@ -7157,6 +7194,7 @@ def _complete_tracked_recommendations(
                 limit=limit,
                 offset=offset,
                 recommended_limit=recommended_limit,
+                sort=sort,
             )
             _hydrate_recommendation_series_labels(
                 recommendations,
@@ -7488,6 +7526,7 @@ def tracked_recommendations_page(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -7519,6 +7558,7 @@ def tracked_recommendations_page(
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,
+        sort=sort,
         connection=connection,
         recommended_limit=recommended_limit,
         identity_context=identity_context,
@@ -7555,6 +7595,7 @@ def tracked_recommendations(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -7589,6 +7630,7 @@ def tracked_recommendations(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            sort=sort,
             connection=connection,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -7629,6 +7671,7 @@ def tracked_recommendations(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            sort=sort,
             connection=read_con,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -11715,6 +11758,7 @@ def _recommendation_rows(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
     suppressed_shelf_index: WorkIdentityIndex | None = None,
@@ -11884,6 +11928,7 @@ def _recommendation_rows(
         published_after, published_before
     )
     clean_release_status = _validate_release_status_query(release_status)
+    clean_sort = _validate_sort_query(sort)
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
@@ -12043,6 +12088,8 @@ def _recommendation_rows(
         )
         if page_summary is not None:
             page_summary["similar_anchor"] = anchor_meta
+    if clean_sort == "release_asc":
+        visible.sort(key=release_date_sort_key)
     end = None if limit is None else offset + limit
     if page_summary is not None:
         page_summary["has_more"] = bool(end is not None and len(visible) > end)
@@ -12255,6 +12302,7 @@ def recommendation_list(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
@@ -12294,6 +12342,7 @@ def recommendation_list(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
             suppressed_shelf_index=suppressed_shelf_index,
@@ -12313,6 +12362,7 @@ def recommendation_list(
                 published_after=published_after,
                 published_before=published_before,
                 release_status=release_status,
+                sort=sort,
                 length=length,
                 series_mode=series_mode,
                 author_familiarity=author_familiarity,
@@ -12349,6 +12399,7 @@ def recommendation_list(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
             suppressed_shelf_index=suppressed_shelf_index,
@@ -12405,6 +12456,7 @@ def recommendations(
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
+    sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
         Query(
@@ -12424,6 +12476,7 @@ def recommendations(
         published_after, published_before
     )
     clean_release_status = _validate_release_status_query(release_status)
+    clean_sort = _validate_sort_query(sort)
     clean_length = _validate_length_query(length)
     page_summary: dict[str, Any] = {}
     values, run_id, has_more = tracked_recommendations_page(
@@ -12442,6 +12495,7 @@ def recommendations(
         published_after=clean_published_after,
         published_before=clean_published_before,
         release_status=clean_release_status,
+        sort=clean_sort,
         include_imported=status in {"saved", "imported", "all"},
         page_summary=page_summary,
         seed_run_id=seed_run_id,
@@ -18699,6 +18753,7 @@ def api_recommendations(
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
+    sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
         Query(
@@ -18725,6 +18780,7 @@ def api_recommendations(
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,
+        sort=sort,
         seed_run_id=seed_run_id,
     )
 

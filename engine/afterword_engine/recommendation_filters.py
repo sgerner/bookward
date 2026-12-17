@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import date
 from typing import Any, Literal
 
@@ -186,6 +186,98 @@ def _classify_release_status(
     if kind == "source":
         return None
     return _classify_release_date_status(release_date, kind, reference_today)
+
+
+def _parse_release_date_sort_parts(
+    release_date: Any,
+    date_kind: Any = None,
+) -> tuple[int, int | None, int | None] | None:
+    """Parse ``release_date`` and ``date_kind`` into ``(year, month, day)`` precision.
+
+    Returns ``None`` for ``source``-dated, missing, or invalid dates so callers can
+    place undated items after all dated items without fabricating day or month values.
+    """
+    kind = str(date_kind or "").strip().lower()
+    if kind == "source" or not isinstance(release_date, str):
+        return None
+    raw = release_date.strip()
+    if not raw:
+        return None
+
+    day_match = _RELEASE_DATE_DAY_RE.match(raw)
+    if day_match:
+        year = int(day_match.group(1))
+        month = int(day_match.group(2))
+        day = int(day_match.group(3))
+        if not (MIN_PUBLICATION_YEAR <= year <= MAX_PUBLICATION_YEAR):
+            return None
+        try:
+            date(year, month, day)
+        except ValueError:
+            return None
+        if kind == "year":
+            return (year, None, None)
+        if kind == "month":
+            return (year, month, None)
+        return (year, month, day)
+
+    month_match = _RELEASE_DATE_MONTH_RE.match(raw)
+    if month_match:
+        year = int(month_match.group(1))
+        month = int(month_match.group(2))
+        if not (MIN_PUBLICATION_YEAR <= year <= MAX_PUBLICATION_YEAR) or not (1 <= month <= 12):
+            return None
+        if kind == "year":
+            return (year, None, None)
+        return (year, month, None)
+
+    year_match = _RELEASE_DATE_YEAR_RE.match(raw)
+    if year_match:
+        year = int(year_match.group(1))
+        if not (MIN_PUBLICATION_YEAR <= year <= MAX_PUBLICATION_YEAR):
+            return None
+        return (year, None, None)
+
+    return None
+
+
+def release_date_sort_key(
+    item: Mapping[str, Any],
+) -> tuple[int, int, int, int, int, float, str, str, int]:
+    """Return a deterministic ascending release-date sort key for a recommendation row.
+
+    Ordering:
+    1. Exact-day releases first within each month.
+    2. Month-only releases after exact-day releases for that month.
+    3. Year-only releases at the end of that year.
+    4. ``source``-dated or undated items after all dated items.
+    Tie-breakers: match score descending, title ascending, then candidate id ascending.
+    """
+    parts = _parse_release_date_sort_parts(
+        item.get("release_date"),
+        item.get("date_kind"),
+    )
+    raw_score = item.get("score")
+    try:
+        score = float(raw_score) if raw_score is not None else 0.0
+    except (TypeError, ValueError):
+        score = 0.0
+    title = str(item.get("title") or "")
+    title_norm = title.casefold()
+    raw_id = item.get("id")
+    try:
+        candidate_id = int(raw_id) if raw_id is not None else 0
+    except (TypeError, ValueError):
+        candidate_id = 0
+
+    if parts is None:
+        return (1, 9999, 99, 3, 99, -score, title_norm, title, candidate_id)
+    year, month, day = parts
+    if month is not None and day is not None:
+        return (0, year, month, 0, day, -score, title_norm, title, candidate_id)
+    if month is not None:
+        return (0, year, month, 1, 0, -score, title_norm, title, candidate_id)
+    return (0, year, 13, 2, 0, -score, title_norm, title, candidate_id)
 
 
 def _normalize_series_mode(series_mode: str | None) -> str | None:

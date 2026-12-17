@@ -54,6 +54,7 @@ import {
   normalizePublicationYearBounds,
   readAuthorFamiliarity,
   readDecisionFilter,
+  readDiscoverSort,
   readDiscoverSourceId,
   readExcludeGenres,
   readReleaseStatus,
@@ -62,6 +63,7 @@ import {
   type AuthorFamiliarity,
   type BookLengthBucket,
   type CandidateEligibilityPatch,
+  type DiscoverSort,
   type HydratedOverviewSlices,
   type ReleaseStatus,
   type SeriesMode,
@@ -494,6 +496,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedDiscoverReleaseStatus: ReleaseStatus = isDiscoverFilterEligible
     ? readReleaseStatus(url.searchParams.get("release_status"))
     : "all";
+  const requestedDiscoverSort: DiscoverSort = isDiscoverFilterEligible
+    ? readDiscoverSort(url.searchParams.get("sort"))
+    : "score";
   const hasRequestedDiscoverUrlFilter =
     requestedDiscoverSearch !== "" ||
     requestedDiscoverGenre !== "" ||
@@ -505,7 +510,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     requestedDiscoverPublishedBefore !== null ||
     requestedDiscoverSeriesMode !== "all" ||
     requestedDiscoverAuthorFamiliarity !== "all" ||
-    requestedDiscoverReleaseStatus !== "all";
+    requestedDiscoverReleaseStatus !== "all" ||
+    requestedDiscoverSort !== "score";
   const discoverFilteredSliceRequest = hasRequestedDiscoverUrlFilter
     ? (() => {
         const params =
@@ -558,6 +564,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         }
         if (requestedDiscoverReleaseStatus !== "all") {
           params.set("release_status", requestedDiscoverReleaseStatus);
+        }
+        if (requestedDiscoverSort !== "score") {
+          params.set("sort", requestedDiscoverSort);
         }
         return engineWithHeaders<UpstreamRecommendationsPage>(
           `/api/recommendations?${params.toString()}`,
@@ -794,6 +803,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     series_mode: SeriesMode;
     author_familiarity: AuthorFamiliarity;
     release_status: ReleaseStatus;
+    sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
     recommendation_run_id: string;
@@ -826,6 +836,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             series_mode: requestedDiscoverSeriesMode,
             author_familiarity: requestedDiscoverAuthorFamiliarity,
             release_status: requestedDiscoverReleaseStatus,
+            sort: requestedDiscoverSort,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
             recommendation_run_id: mappedSourceSlice.recommendation_run_id,
@@ -857,6 +868,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             series_mode: requestedDiscoverSeriesMode,
             author_familiarity: requestedDiscoverAuthorFamiliarity,
             release_status: requestedDiscoverReleaseStatus,
+            sort: requestedDiscoverSort,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
             recommendation_run_id: mappedSourceSlice.recommendation_run_id,
@@ -890,6 +902,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     series_mode: SeriesMode;
     author_familiarity: AuthorFamiliarity;
     release_status: ReleaseStatus;
+    sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
     similar_anchor: SimilarAnchor | null;
@@ -913,6 +926,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       series_mode: requestedDiscoverSeriesMode,
       author_familiarity: requestedDiscoverAuthorFamiliarity,
       release_status: requestedDiscoverReleaseStatus,
+      sort: requestedDiscoverSort,
       items: mappedSimilarSlice.items,
       has_more: mappedSimilarSlice.has_more,
       similar_anchor: mappedSimilarSlice.similar_anchor ?? null,
@@ -928,6 +942,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     series_mode: SeriesMode;
     author_familiarity: AuthorFamiliarity;
     release_status: ReleaseStatus;
+    sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
     recommendation_run_id: string;
@@ -953,6 +968,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       series_mode: requestedDiscoverSeriesMode,
       author_familiarity: requestedDiscoverAuthorFamiliarity,
       release_status: requestedDiscoverReleaseStatus,
+      sort: requestedDiscoverSort,
       items: mappedFilteredSlice.items,
       has_more: mappedFilteredSlice.has_more,
       recommendation_run_id: mappedFilteredSlice.recommendation_run_id,
@@ -968,6 +984,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     series_mode?: SeriesMode;
     author_familiarity?: AuthorFamiliarity;
     release_status?: ReleaseStatus;
+    sort?: DiscoverSort;
     items: typeof books;
     has_more: boolean;
     recommendation_run_id: string;

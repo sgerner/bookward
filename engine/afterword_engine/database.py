@@ -6811,8 +6811,10 @@ VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = (
     "followed_authors",
 )
 VALID_FILTER_PRESET_RELEASE_STATUSES = ("all", "published", "upcoming")
+VALID_FILTER_PRESET_DISCOVER_SORTS = ("score", "release_asc")
 VALID_FILTER_PRESET_SHORTLIST_SORTS = (
     "score",
+    "release_asc",
     "oldest_saved",
     "newest_saved",
     "published_newest",
@@ -7003,6 +7005,11 @@ def validate_saved_filter_preset(
     sort: str | None = None
     if view == "discover":
         source_id = _parse_filter_preset_source_id(filters_map.get("source_id"))
+        sort_raw = filters_map.get("sort")
+        if isinstance(sort_raw, str):
+            sort_clean = sort_raw.strip().lower()
+            if sort_clean == "release_asc":
+                sort = "release_asc"
     else:
         sort_raw = filters_map.get("sort")
         if sort_raw is None or (isinstance(sort_raw, str) and not sort_raw.strip()):
