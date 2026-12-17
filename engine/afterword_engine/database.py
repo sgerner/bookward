@@ -7946,9 +7946,10 @@ def fetch_read_completions_map(
 
 def earliest_completion_read_at_map(
     completion_rows: Iterable[Mapping[str, Any]],
-) -> dict[int, str]:
-    """Return the earliest dated ``read_at`` string per ``read_id``."""
+) -> dict[int, str | None]:
+    """Return the earliest ``read_at`` string per ``read_id``, or ``None`` if any completion is undated."""
     best_by_read_id: dict[int, tuple[tuple[datetime, str, str, int], str]] = {}
+    undated_read_ids: set[int] = set()
     for row in completion_rows:
         try:
             read_id = int(row["read_id"])
@@ -7956,9 +7957,13 @@ def earliest_completion_read_at_map(
             continue
         if read_id <= 0:
             continue
+        if read_id in undated_read_ids:
+            continue
         raw_read_at = row.get("read_at")
         read_at_str = str(raw_read_at).strip() if raw_read_at is not None else ""
         if not read_at_str:
+            undated_read_ids.add(read_id)
+            best_by_read_id.pop(read_id, None)
             continue
         parsed_dt = _parse_read_datetime(read_at_str)
         if parsed_dt is None:
@@ -7972,14 +7977,19 @@ def earliest_completion_read_at_map(
         existing = best_by_read_id.get(read_id)
         if existing is None or key < existing[0]:
             best_by_read_id[read_id] = (key, read_at_str)
-    return {read_id: value for read_id, (_, value) in best_by_read_id.items()}
+    result: dict[int, str | None] = {
+        read_id: value for read_id, (_, value) in best_by_read_id.items()
+    }
+    for read_id in undated_read_ids:
+        result[read_id] = None
+    return result
 
 
 def fetch_earliest_read_at_map(
     con: sqlite3.Connection,
     read_ids: Collection[int] | None = None,
-) -> dict[int, str]:
-    """Batch-load the earliest dated ``read_at`` per ``read_id`` from ``read_completions``."""
+) -> dict[int, str | None]:
+    """Batch-load the earliest ``read_at`` (or ``None`` if undated) per ``read_id`` from ``read_completions``."""
     if not _table_exists(con, "read_completions"):
         return {}
     fetched: list[dict[str, Any]] = []
@@ -8013,18 +8023,16 @@ def fetch_earliest_read_at_map(
 
 def resolve_earliest_read_at(
     read_row: Mapping[str, Any],
-    earliest_by_read_id: Mapping[int, str] | None = None,
+    earliest_by_read_id: Mapping[int, str | None] | None = None,
 ) -> Any:
-    """Return the earliest dated completion ``read_at``, falling back to ``reads.read_at``."""
-    if earliest_by_read_id:
+    """Return the earliest completion ``read_at`` (or ``None`` if undated), falling back to ``reads.read_at``."""
+    if earliest_by_read_id is not None:
         try:
             read_id = int(read_row["id"])
         except (KeyError, TypeError, ValueError, OverflowError):
             read_id = 0
-        if read_id > 0:
-            earliest = earliest_by_read_id.get(read_id)
-            if earliest:
-                return earliest
+        if read_id > 0 and read_id in earliest_by_read_id:
+            return earliest_by_read_id[read_id]
     return read_row.get("read_at")
 
 
