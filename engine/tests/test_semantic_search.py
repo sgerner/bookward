@@ -30,11 +30,13 @@ def _insert_candidate(
     genres: list[str] | None = None,
     description: str = "",
     page_count: int | None = None,
+    release_date: str | None = None,
+    date_kind: str = "day",
 ) -> int:
     cur = con.execute(
         "INSERT INTO candidates("
-        "title, author, description, source_id, genres, score, status, page_count, normalized_key"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "title, author, description, source_id, genres, score, status, page_count, release_date, date_kind, normalized_key"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             title,
             author,
@@ -44,6 +46,8 @@ def _insert_candidate(
             score,
             status,
             page_count,
+            release_date,
+            date_kind,
             normalize_key(title, author) + f"::{source_id}::{score}",
         ),
     )
@@ -208,11 +212,6 @@ def test_semantic_search_discover_ranks_by_cosine_preserves_filters_and_cuts_off
             page_count=390,
         )
 
-        con.executemany(
-            "UPDATE candidates SET release_date=?, date_kind='day' WHERE id=?",
-            [("2027-01-01", unrelated_id), ("2027-02-01", mid_id), ("2027-03-01", best_id)],
-        )
-
         _insert_embedding(con, entity_type="candidate", entity_id=best_id, vector=[1.0, 0.0, 0.0, 0.0])
         _insert_embedding(con, entity_type="candidate", entity_id=mid_id, vector=[0.7, 0.7, 0.0, 0.0])
         _insert_embedding(con, entity_type="candidate", entity_id=wrong_length_id, vector=[1.0, 0.0, 0.0, 0.0])
@@ -248,26 +247,6 @@ def test_semantic_search_discover_ranks_by_cosine_preserves_filters_and_cuts_off
             "cached": False,
         }
         assert len(stub.calls) == 1
-
-        # Filter out the earliest unrelated release before sorting and paginating.
-        for offset, expected in enumerate(([mid_id], [best_id], [])):
-            page = client.get(
-                "/api/recommendations",
-                params={
-                    "status": "recommended",
-                    "search": "cozy space fantasy",
-                    "search_mode": "semantic",
-                    "genre": "Fantasy",
-                    "length": "medium",
-                    "series_mode": "standalone",
-                    "sort": "release_asc",
-                    "limit": 1,
-                    "offset": offset,
-                },
-                headers=headers,
-            )
-            assert page.status_code == 200
-            assert [item["id"] for item in page.json()] == expected
 
         # Literal default still requires exact substring match (0 matches for this phrase)
         literal_res = client.get(
@@ -581,3 +560,114 @@ def test_semantic_search_rejects_similar_anchor_conflict_and_works_on_v1(monkeyp
         assert v1_res.status_code == 200
         assert [item["id"] for item in v1_res.json()] == [c1]
         assert json.loads(v1_res.headers["X-Bookward-Semantic-Search"])["status"] == "active"
+
+
+def test_semantic_search_with_release_asc_sort_excludes_unrelated_and_paginates_in_release_order(
+    monkeypatch,
+):
+    initialize(seed_demo=False)
+    stub = _StubDenseEmbedder(default_vector=[1.0, 0.0, 0.0, 0.0])
+    monkeypatch.setattr(main, "get_embedder", lambda *args, **kwargs: stub)
+
+    with transaction() as con:
+        _set_embedding_target(con, backend="fastembed", model="BAAI/bge-small-en-v1.5", generation=3)
+        source_id = _insert_source(con, "Upcoming Feed", "https://example.com/upcoming.xml")
+
+        # Earliest release date and highest base score, but orthogonal vector (similarity 0.0 < 0.15)
+        earlier_unrelated_id = _insert_candidate(
+            con,
+            title="Iron Ledger",
+            author="Victor Kane",
+            source_id=source_id,
+            score=99.0,
+            release_date="2027-01-10",
+            date_kind="day",
+        )
+        # Highest semantic similarity (1.0), but releases later than earlier_match_id
+        later_best_match_id = _insert_candidate(
+            con,
+            title="Tea Among the Asteroids",
+            author="Nora Finch",
+            source_id=source_id,
+            score=50.0,
+            release_date="2027-09-15",
+            date_kind="day",
+        )
+        # Qualifying semantic match (0.8) with earlier release date -> should sort first under release_asc
+        earlier_match_id = _insert_candidate(
+            con,
+            title="Lanterns in Orbit",
+            author="Owen Hale",
+            source_id=source_id,
+            score=40.0,
+            release_date="2027-04-20",
+            date_kind="day",
+        )
+
+        _insert_embedding(con, entity_type="candidate", entity_id=earlier_unrelated_id, vector=[0.0, 1.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=later_best_match_id, vector=[1.0, 0.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=earlier_match_id, vector=[0.8, 0.6, 0.0, 0.0])
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        page1 = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space fantasy",
+                "search_mode": "semantic",
+                "sort": "release_asc",
+                "limit": 1,
+                "offset": 0,
+            },
+            headers=headers,
+        )
+        assert page1.status_code == 200
+        assert [item["id"] for item in page1.json()] == [earlier_match_id]
+        assert page1.headers["X-Bookward-Has-More"] == "true"
+        meta1 = json.loads(page1.headers["X-Bookward-Semantic-Search"])
+        assert meta1["status"] == "active"
+        assert meta1["effective_mode"] == "semantic"
+        assert meta1["cached"] is False
+        assert len(stub.calls) == 1
+
+        page2 = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space fantasy",
+                "search_mode": "semantic",
+                "sort": "release_asc",
+                "limit": 1,
+                "offset": 1,
+            },
+            headers=headers,
+        )
+        assert page2.status_code == 200
+        assert [item["id"] for item in page2.json()] == [later_best_match_id]
+        assert page2.headers["X-Bookward-Has-More"] == "false"
+        meta2 = json.loads(page2.headers["X-Bookward-Semantic-Search"])
+        assert meta2["status"] == "active"
+        assert meta2["effective_mode"] == "semantic"
+        assert meta2["cached"] is True
+        assert len(stub.calls) == 1
+
+        # Verify /api/v1/recommendations preserves the same filtering and release_asc ordering
+        token = profiles.create_profile_api_token("legacy", "semantic-release-sort-v1")["token"]
+        v1_res = client.get(
+            "/api/v1/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space fantasy",
+                "search_mode": "semantic",
+                "sort": "release_asc",
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert v1_res.status_code == 200
+        assert [item["id"] for item in v1_res.json()] == [
+            earlier_match_id,
+            later_best_match_id,
+        ]
+        assert earlier_unrelated_id not in [item["id"] for item in v1_res.json()]
+        assert json.loads(v1_res.headers["X-Bookward-Semantic-Search"])["cached"] is True
