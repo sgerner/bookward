@@ -3115,7 +3115,7 @@
               discoverReleaseStatus === "all") ||
               matchesBookFilter(
                 book,
-                discoverSearch,
+                discoverSearchMode === "semantic" ? "" : discoverSearch,
                 discoverGenre,
                 effectiveDiscoverSourceId,
                 discoverExcludedGenres,

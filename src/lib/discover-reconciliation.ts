@@ -2059,6 +2059,9 @@ export function createDiscoverSessionController<
             filteredDiscoverBooks: finalFiltered,
             filteredDiscoverOffset: nextFilteredOffset,
             filteredDiscoverHasMore: result.items.length > 0 && result.hasMore,
+            ...(isSemanticSearch && result.semanticSearch !== undefined
+              ? { discoverSemanticSearch: result.semanticSearch }
+              : {}),
             discoverRunRetryMode: "none",
             discoverVisibleCount:
               latestSlices.discoverVisibleBooksCount !== undefined

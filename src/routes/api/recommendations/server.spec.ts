@@ -334,6 +334,62 @@ describe("GET /api/recommendations proxy", () => {
     expect(defaultForwarded.searchParams.has("sort")).toBe(false);
   });
 
+  it("forwards combined search_mode=semantic, sort=release_asc, and pagination offset to the engine", async () => {
+    mockedEngineWithHeaders.mockReset();
+    const semanticMeta = {
+      requested_mode: "semantic",
+      effective_mode: "semantic",
+      status: "active",
+      reason: null,
+      backend: "fastembed",
+      model: "BAAI/bge-small-en-v1.5",
+      cached: true,
+    };
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [
+        {
+          id: 31,
+          title: "Tea Among the Asteroids",
+          author: "Nora Finch",
+          description: "A warm starship bakery story.",
+          cover_url: "",
+          source_url: "",
+          release_date: "2027-09-15",
+          date_kind: "day",
+          genres: ["Fantasy"],
+          score: 50,
+          explanation: [],
+          status: "recommended",
+          source_name: "Upcoming Feed",
+        },
+      ],
+      headers: new Headers({
+        "X-Bookward-Has-More": "false",
+        "X-Bookward-Semantic-Search": JSON.stringify(semanticMeta),
+      }),
+    });
+
+    const response = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&search=cozy+space&search_mode=semantic&sort=release_asc&limit=1&offset=1",
+      ),
+    );
+    expect(response.status).toBe(200);
+    const [path] = mockedEngineWithHeaders.mock.calls[0];
+    const forwarded = new URL(`http://engine.local${path}`);
+    expect(forwarded.searchParams.get("search")).toBe("cozy space");
+    expect(forwarded.searchParams.get("search_mode")).toBe("semantic");
+    expect(forwarded.searchParams.get("sort")).toBe("release_asc");
+    expect(forwarded.searchParams.get("limit")).toBe("1");
+    expect(forwarded.searchParams.get("offset")).toBe("1");
+    expect(response.headers.get("X-Bookward-Semantic-Search")).toBe(
+      JSON.stringify(semanticMeta),
+    );
+    const body = await response.json();
+    expect(body.has_more).toBe(false);
+    expect(body.semantic_search).toEqual(semanticMeta);
+  });
+
   it("rejects invalid sort values with HTTP 400 and a clear message", async () => {
     mockedEngineWithHeaders.mockReset();
     const response = await GET(

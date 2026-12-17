@@ -8,6 +8,7 @@ import {
   applyReadingHistoryScores,
   applySourceEnabledToBookSlices,
   buildActiveWorkspaceReloadUrl,
+  buildDiscoverFilterKey,
   buildRecommendationsSearchParams,
   buildViewUrl,
   classifyBookReleaseStatus,
@@ -5542,5 +5543,61 @@ describe("genre exclusion URL state and query serialization", () => {
       sort: "score",
     });
     expect(defaultApiParams.has("sort")).toBe(false);
+  });
+
+  it("preserves both searchMode=semantic and sort=release_asc across Discover filter keys, URLs, and paginated query params", () => {
+    const literalReleaseKey = buildDiscoverFilterKey({
+      search: "cozy space",
+      searchMode: "literal",
+      sortKey: "release_asc",
+    });
+    const semanticScoreKey = buildDiscoverFilterKey({
+      search: "cozy space",
+      searchMode: "semantic",
+      sortKey: "",
+    });
+    const semanticReleaseKey = buildDiscoverFilterKey({
+      search: "cozy space",
+      searchMode: "semantic",
+      sortKey: "release_asc",
+    });
+    expect(semanticReleaseKey).not.toBe(literalReleaseKey);
+    expect(semanticReleaseKey).not.toBe(semanticScoreKey);
+
+    const parsed = readUrlViewState(
+      new URL(
+        "http://bookward.test/?q=cozy+space&search_mode=semantic&sort=release_asc",
+      ),
+    );
+    expect(parsed.view).toBe("discover");
+    expect(parsed.searchQuery).toBe("cozy space");
+    expect(parsed.searchMode).toBe("semantic");
+    expect(parsed.discoverSort).toBe("release_asc");
+
+    const built = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      searchQuery: "cozy space",
+      searchMode: "semantic",
+      discoverSort: "release_asc",
+    });
+    expect(built.searchParams.get("q")).toBe("cozy space");
+    expect(built.searchParams.get("search_mode")).toBe("semantic");
+    expect(built.searchParams.get("sort")).toBe("release_asc");
+
+    const page2Params = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 8,
+      offset: 8,
+      search: "cozy space",
+      searchMode: "semantic",
+      sort: "release_asc",
+    });
+    expect(page2Params.get("search")).toBe("cozy space");
+    expect(page2Params.get("search_mode")).toBe("semantic");
+    expect(page2Params.get("sort")).toBe("release_asc");
+    expect(page2Params.get("limit")).toBe("8");
+    expect(page2Params.get("offset")).toBe("8");
   });
 });
