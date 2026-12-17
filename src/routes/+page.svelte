@@ -11534,7 +11534,26 @@
         {@const releaseMonthGroups = showReleaseMonthGroups
           ? groupBooksByReleaseMonth(viewVisibleBooks)
           : []}
-        {#snippet bookCardBody(book: PageBook, index: number)}
+        {@const releaseMonthHeaderByBookId = showReleaseMonthGroups
+          ? new Map(
+              releaseMonthGroups.map((group, groupIndex) => [
+                group.books[0]?.id,
+                {
+                  key: group.key,
+                  label: group.label,
+                  count: group.books.length,
+                  groupIndex,
+                },
+              ]),
+            )
+          : null}
+        <section
+          data-release-month-groups={showReleaseMonthGroups ? "" : undefined}
+          class="grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-2 lg:items-start"
+          aria-busy={viewUnhydratedLoading || (viewInitialLoading && viewVisibleBooks.length === 0) || undefined}
+        >
+          {#each viewVisibleBooks as book, index (book.id)}
+            {@const groupHeader = releaseMonthHeaderByBookId?.get(book.id)}
             {@const releaseLabel = formatRelease(book.published_on, book.published_kind)}
             {@const isUpcomingRelease = isBookUpcomingRelease(book.published_on, book.published_kind, undefined, book.first_publication_year)}
             {@const pageCountLabel = (view === "discover" || view === "saved") && typeof book.page_count === "number" && book.page_count > 0 ? `${book.page_count} pages` : null}
@@ -11546,6 +11565,58 @@
             {@const synopsisExpanded = expandedSynopses.has(book.id)}
             {@const showSynopsisToggle = synopsisExpanded || (measuredSynopses.has(book.id) ? overflowingSynopses.has(book.id) : synopsisText.length > 140)}
             {@const formattedRank = Number(book.score).toFixed(1)}
+            <div
+              animate:flip={{ duration: motionDuration(360) }}
+              class={showReleaseMonthGroups
+                ? "contents"
+                : `min-w-0 ${index === 0 && view === "discover" ? "lg:col-span-2" : ""}`}
+            >
+              {#if groupHeader}
+                <div
+                  data-release-month-group={groupHeader.key}
+                  class={`col-span-full min-w-0 flex items-baseline justify-between gap-3 border-b border-surface-300-700/60 px-1 pb-2 sm:px-0 ${groupHeader.groupIndex > 0 ? "mt-4" : ""}`}
+                >
+                  <h2
+                    id={`release-group-${groupHeader.key}`}
+                    data-release-month-heading={groupHeader.key}
+                    class="text-lg font-semibold tracking-tight text-surface-950-50 sm:text-xl"
+                  >{groupHeader.label}</h2>
+                  <span class="text-xs font-medium text-surface-600-400">
+                    {groupHeader.count} {groupHeader.count === 1 ? "book" : "books"}
+                  </span>
+                </div>
+              {/if}
+                  <article
+                    data-book-card={book.id}
+                    use:trackRecommendation={{
+                      candidateId: book.id,
+                      runId: String(book.recommendation_run_id || "").trim(),
+                      enabled: view === "discover" && book.status === "recommended",
+                    }}
+                    out:fade={{ duration: motionDuration(160) }}
+                    class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${!showReleaseMonthGroups && index === 0 && view === "discover" ? "lg:grid-cols-[12rem_minmax(0,1fr)]" : ""} ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
+                  >
+                    <BookCoverTrigger
+                      title={book.title}
+                      score={book.score}
+                      hasCover={Boolean(book.cover_url)}
+                      expanded={expandedRecommendationDetails.has(book.id)}
+                      ariaControls={`book-rationale-${book.id}`}
+                      class="aspect-[2/3] self-start"
+                      onclick={() => toggleRecommendationDetails(book.id)}
+                    >
+                      {#if book.cover_url}<img
+                          class="absolute inset-0 h-full w-full scale-105 object-cover opacity-75 blur-[2px] sm:scale-100 sm:opacity-100 sm:blur-none sm:transition sm:duration-500 sm:group-hover:scale-[1.05]"
+                          src={book.cover_url}
+                          alt=""
+                          width="160"
+                          height="240"
+                          loading={index === 0 ? "eager" : "lazy"}
+                          fetchpriority={!showReleaseMonthGroups && index === 0 && view === "discover" ? "high" : "auto"}
+                          decoding={index === 0 ? "auto" : "async"}
+                          onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
+                        />{/if}
+                    </BookCoverTrigger>
               <div class="z-10 flex min-w-0 flex-col gap-2 p-3 sm:z-auto sm:gap-2.5 sm:p-4">
               {#if view === "saved" && shortlistSort === "custom"}
                 {@const globalShortlistPos = globalShortlistPositionById.get(book.id) ?? index + 1}
@@ -12358,145 +12429,8 @@
                   </div>
                 {/if}
               </div>
-        {/snippet}
-        {#if showReleaseMonthGroups && viewVisibleBooks.length > 0}
-          <div
-            data-release-month-groups
-            class="space-y-8"
-            aria-busy={viewUnhydratedLoading || (viewInitialLoading && viewVisibleBooks.length === 0) || undefined}
-          >
-            {#each releaseMonthGroups as group, groupIndex (group.key)}
-              <section
-                data-release-month-group={group.key}
-                aria-labelledby={`release-group-${group.key}`}
-                class="space-y-3 sm:space-y-4"
-              >
-                <div class="flex items-baseline justify-between gap-3 border-b border-surface-300-700/60 px-1 pb-2 sm:px-0">
-                  <h2
-                    id={`release-group-${group.key}`}
-                    data-release-month-heading={group.key}
-                    class="text-lg font-semibold tracking-tight text-surface-950-50 sm:text-xl"
-                  >{group.label}</h2>
-                  <span class="text-xs font-medium text-surface-600-400">
-                    {group.books.length} {group.books.length === 1 ? "book" : "books"}
-                  </span>
-                </div>
-                <div class="grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-2 lg:items-start">
-                  {#each group.books as book, index (book.id)}
-                    <article
-                      data-book-card={book.id}
-                      use:trackRecommendation={{
-                        candidateId: book.id,
-                        runId: String(book.recommendation_run_id || "").trim(),
-                        enabled: view === "discover" && book.status === "recommended",
-                      }}
-                      out:fade={{ duration: motionDuration(160) }}
-                      animate:flip={{ duration: motionDuration(360) }}
-                      class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 preset-tonal-surface shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
-                    >
-                      <BookCoverTrigger
-                        title={book.title}
-                        score={book.score}
-                        hasCover={Boolean(book.cover_url)}
-                        expanded={expandedRecommendationDetails.has(book.id)}
-                        ariaControls={`book-rationale-${book.id}`}
-                        class="aspect-[2/3] self-start"
-                        onclick={() => toggleRecommendationDetails(book.id)}
-                      >
-                        {#if book.cover_url}<img
-                            class="absolute inset-0 h-full w-full scale-105 object-cover opacity-75 blur-[2px] sm:scale-100 sm:opacity-100 sm:blur-none sm:transition sm:duration-500 sm:group-hover:scale-[1.05]"
-                            src={book.cover_url}
-                            alt=""
-                            width="160"
-                            height="240"
-                            loading={groupIndex === 0 && index === 0 ? "eager" : "lazy"}
-                            fetchpriority="auto"
-                            decoding={groupIndex === 0 && index === 0 ? "auto" : "async"}
-                            onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
-                          />{/if}
-                      </BookCoverTrigger>
-                      {@render bookCardBody(book, groupIndex === 0 ? index : index + 1)}
-                    </article>
-                  {/each}
-                </div>
-              </section>
-            {/each}
-            {#if viewShowDiscoverFooter && !digestVisible}
-              <DiscoverLoadMoreFooter
-                observeEnabled={hasMoreDiscoverBooks && !discoverQueryPending && !discoverSessionStarting && !hasUncommittedBookStatusOverrides && !hasPendingMuteAuthor}
-                loading={discoverLoading || discoverSessionStarting}
-                error={discoverLoadError}
-                resetKey={`${discoverViewVisibleBooks.length}:${hasActiveDiscoverFilter ? filteredDiscoverOffset : unfilteredDiscoverOffset}`}
-                onLoadMore={() => (discoverLoadError ? void retryDiscover() : void loadMoreDiscover())}
-              />
-            {:else if view === "discover" && viewVisibleBooks.length > 0 && discoverLoadError}
-              <div class="flex flex-col items-center gap-2 pt-1">
-                <InlineAlert message={discoverLoadError} />
-                <button
-                  type="button"
-                  data-discover-footer-retry
-                  class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary"
-                  onclick={(event) => {
-                    if (discoverSessionStarting || discoverLoading) {
-                      event.preventDefault();
-                      return;
-                    }
-                    retryDiscover();
-                  }}
-                  aria-disabled={discoverSessionStarting || discoverLoading}
-                  aria-busy={discoverSessionStarting || discoverLoading}
-                >
-                  <RefreshCw
-                    size={14}
-                    class={discoverSessionStarting || discoverLoading ? "animate-spin" : ""}
-                    aria-hidden="true"
-                  />
-                  Try again
-                </button>
-              </div>
-            {/if}
-          </div>
-        {:else}
-        <section
-          class="grid min-w-0 gap-3 sm:gap-4 lg:grid-cols-2 lg:items-start"
-          aria-busy={viewUnhydratedLoading || (viewInitialLoading && viewVisibleBooks.length === 0) || undefined}
-        >
-          {#each viewVisibleBooks as book, index (book.id)}
-            {@const decisionVariant = book.status === "maybe_later" || book.status === "dnf" ? "preset-tonal-warning" : book.status === "rejected" ? "preset-tonal-error" : "preset-tonal-success"}
-            <article
-              data-book-card={book.id}
-              use:trackRecommendation={{
-                candidateId: book.id,
-                runId: String(book.recommendation_run_id || "").trim(),
-                enabled: view === "discover" && book.status === "recommended",
-              }}
-              out:fade={{ duration: motionDuration(160) }}
-              animate:flip={{ duration: motionDuration(360) }}
-              class={`relative isolate card group grid min-w-0 grid-cols-1 bg-gradient-to-br from-primary-500/8 via-transparent to-secondary-500/8 ${view === "decisions" ? decisionVariant : "preset-tonal-surface"} shadow-lg shadow-primary-500/5 transition duration-300 hover:-translate-y-1 hover:shadow-2xl hover:shadow-primary-500/10 overflow-hidden sm:grid-cols-[10rem_minmax(0,1fr)] ${index === 0 && view === "discover" ? "lg:col-span-2 lg:grid-cols-[12rem_minmax(0,1fr)]" : ""} ${highlightedShortlistCardId === book.id ? "ring-2 ring-primary-500 ring-offset-2" : ""}`}
-            >
-              <BookCoverTrigger
-                title={book.title}
-                score={book.score}
-                hasCover={Boolean(book.cover_url)}
-                expanded={expandedRecommendationDetails.has(book.id)}
-                ariaControls={`book-rationale-${book.id}`}
-                class="aspect-[2/3] self-start"
-                onclick={() => toggleRecommendationDetails(book.id)}
-              >
-                {#if book.cover_url}<img
-                    class="absolute inset-0 h-full w-full scale-105 object-cover opacity-75 blur-[2px] sm:scale-100 sm:opacity-100 sm:blur-none sm:transition sm:duration-500 sm:group-hover:scale-[1.05]"
-                    src={book.cover_url}
-                    alt=""
-                    width="160"
-                    height="240"
-                    loading={index === 0 ? "eager" : "lazy"}
-                    fetchpriority={index === 0 && view === "discover" ? "high" : "auto"}
-                    decoding={index === 0 ? "auto" : "async"}
-                    onerror={(event) => ((event.currentTarget as HTMLImageElement).hidden = true)}
-                  />{/if}
-              </BookCoverTrigger>
-              {@render bookCardBody(book, index)}
-            </article>
+                  </article>
+            </div>
           {:else}
             {#if viewUnhydratedLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true">
                 <RefreshCw size={17} class="animate-spin" />{view === "decisions" ? "Loading past decisions…" : view === "saved" ? "Loading your shortlist…" : "Loading recommendations…"}
@@ -12663,7 +12597,6 @@
               </button>
             </div>{/if}
         </section>
-        {/if}
         {#if view === "decisions" && decisionFilter === "dnf"}
           {#if importedDnfLoading}
             <section
