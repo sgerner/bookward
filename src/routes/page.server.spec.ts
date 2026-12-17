@@ -188,6 +188,7 @@ describe("page actions", () => {
   it("loads recommendations without creating or forwarding a device cookie", async () => {
     const pageBookKeys = [
       "author",
+      "book_format",
       "cover_url",
       "explanation",
       "first_publication_year",
@@ -199,6 +200,7 @@ describe("page actions", () => {
       "known_author",
       "metadata_confidence",
       "note",
+      "owned",
       "page_count",
       "published_kind",
       "published_on",
@@ -344,6 +346,8 @@ describe("page actions", () => {
         isbn10: "0000000005",
         note: "",
         tags: [],
+        owned: false,
+        book_format: null,
       },
     ]);
     expect(Object.keys(result.decisions[0]).sort()).toEqual(pageBookKeys);
@@ -381,6 +385,8 @@ describe("page actions", () => {
         isbn10: "0000000009",
         note: "",
         tags: [],
+        owned: false,
+        book_format: null,
       },
     ]);
     expect(fetchMock.mock.calls[0][0]).toContain("/api/overview?recommendation_limit=24");

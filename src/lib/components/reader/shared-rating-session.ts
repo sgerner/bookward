@@ -16,6 +16,7 @@ import {
   formatRatingConfirmation,
   type ReadingHistoryCommittedPatch,
 } from "#lib/reading-history-ratings.js";
+import type { BookFormat } from "#lib/book-format.js";
 import type { ReadingHistoryItem } from "./types.js";
 
 export type CommittedReadingHistoryPatch = Partial<
@@ -344,6 +345,102 @@ export function markCachedReadingHistoryTags(
   if (!nextItems) return;
   entry.items = nextItems;
   notifyCachedReadingHistoryItems(cacheKey);
+}
+
+export function markCachedReadingHistoryMetadata(
+  cacheKey: object,
+  id: number,
+  patch: { owned?: boolean; book_format?: BookFormat | null },
+) {
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry || entry.items.length === 0) return;
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    if (item.id !== id) continue;
+    const nextOwned =
+      patch.owned !== undefined ? Boolean(patch.owned) : Boolean(item.owned);
+    const nextFormat =
+      patch.book_format !== undefined
+        ? patch.book_format
+        : (item.book_format ?? null);
+    if (
+      Boolean(item.owned) === nextOwned &&
+      (item.book_format ?? null) === nextFormat
+    ) {
+      continue;
+    }
+    if (!nextItems) {
+      nextItems = entry.items.slice();
+    }
+    nextItems[i] = {
+      ...item,
+      owned: nextOwned,
+      book_format: nextFormat,
+    };
+  }
+  if (!nextItems) return;
+  entry.items = nextItems;
+  notifyCachedReadingHistoryItems(cacheKey);
+}
+
+export type BulkReadingHistoryCachePatch = {
+  id: number;
+  tags?: string[];
+  exclude_from_recommendations?: boolean;
+  source?: string;
+};
+
+export function patchCachedReadingHistoryBulk(
+  cacheKey: object,
+  patches: readonly BulkReadingHistoryCachePatch[],
+): boolean {
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry || entry.items.length === 0 || patches.length === 0) return false;
+  const patchById = new Map<number, BulkReadingHistoryCachePatch>();
+  for (const patch of patches) {
+    patchById.set(patch.id, patch);
+  }
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    const patch = patchById.get(item.id);
+    if (!patch) continue;
+    const currentTags = item.tags ?? [];
+    const nextTags = patch.tags !== undefined ? patch.tags : currentTags;
+    const tagsEqual =
+      patch.tags === undefined ||
+      (currentTags.length === nextTags.length &&
+        currentTags.every((tag, idx) => tag === nextTags[idx]));
+    const currentExcluded = Boolean(item.exclude_from_recommendations);
+    const nextExcluded =
+      patch.exclude_from_recommendations !== undefined
+        ? patch.exclude_from_recommendations
+        : currentExcluded;
+    const nextSource = patch.source !== undefined ? patch.source : item.source;
+    if (
+      tagsEqual &&
+      currentExcluded === nextExcluded &&
+      item.source === nextSource
+    ) {
+      continue;
+    }
+    if (!nextItems) {
+      nextItems = entry.items.slice();
+    }
+    nextItems[i] = {
+      ...item,
+      ...(patch.tags !== undefined ? { tags: [...patch.tags] } : {}),
+      ...(patch.exclude_from_recommendations !== undefined
+        ? { exclude_from_recommendations: patch.exclude_from_recommendations }
+        : {}),
+      ...(patch.source !== undefined ? { source: patch.source } : {}),
+    };
+  }
+  if (!nextItems) return false;
+  entry.items = nextItems;
+  notifyCachedReadingHistoryItems(cacheKey);
+  return true;
 }
 
 export function markCachedReadingHistoryScoreRefreshNeeded(cacheKey: object) {

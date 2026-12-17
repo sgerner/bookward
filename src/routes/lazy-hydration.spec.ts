@@ -905,12 +905,16 @@ describe("+page.svelte lazy slice hydration, cancellation, badge deltas, and sco
         // Navigate to Sources and back via popstate -> no duplicate Discover hydration
         sourcesBtn.click();
         h.flush();
-        window.history.back();
-        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((resolve) => {
+          window.addEventListener("popstate", resolve, { once: true });
+          window.history.back();
+        });
         h.flush();
         const viewAfterBack = window.location.search || "/";
-        window.history.forward();
-        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((resolve) => {
+          window.addEventListener("popstate", resolve, { once: true });
+          window.history.forward();
+        });
         h.flush();
         const viewAfterForward = window.location.search;
 

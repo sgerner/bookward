@@ -58,6 +58,13 @@ const querySchema = z
       .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/)
       .optional(),
     search: z.string().trim().max(200).optional(),
+    search_mode: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.trim().toLowerCase() || undefined
+          : value,
+      z.enum(["literal", "semantic"]).optional(),
+    ),
     genre: z.string().trim().max(100).optional(),
     exclude_genre: z
       .array(z.string().trim().max(MAX_EXCLUDE_GENRE_LENGTH))
@@ -102,6 +109,34 @@ const querySchema = z
         })
         .optional(),
     ),
+    owned_only: z.preprocess(
+      (value) => {
+        if (value === undefined || value === null || value === "") return undefined;
+        if (typeof value === "boolean") return value;
+        if (typeof value === "string") {
+          const cleaned = value.trim().toLowerCase();
+          if (cleaned === "1" || cleaned === "true" || cleaned === "yes" || cleaned === "on") {
+            return true;
+          }
+          if (cleaned === "0" || cleaned === "false" || cleaned === "no" || cleaned === "off") {
+            return false;
+          }
+        }
+        return value;
+      },
+      z.boolean({ message: "owned_only must be a boolean." }).optional(),
+    ),
+    book_format: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.trim().toLowerCase() || undefined
+          : value,
+      z
+        .enum(["print", "ebook", "audiobook"], {
+          message: "Invalid book_format filter. Choose print, ebook, or audiobook.",
+        })
+        .optional(),
+    ),
     sort: z.preprocess(
       (value) =>
         typeof value === "string"
@@ -122,6 +157,18 @@ const querySchema = z
       ),
     {
       message: "Choose either similar_to_read or similar_to_candidate, not both.",
+    },
+  )
+  .refine(
+    (data) =>
+      !(
+        data.search_mode === "semantic" &&
+        (data.similar_to_read !== undefined ||
+          data.similar_to_candidate !== undefined)
+      ),
+    {
+      message:
+        "Choose either semantic search or similar-book filtering, not both.",
     },
   )
   .refine(
@@ -150,6 +197,8 @@ export const GET: RequestHandler = async ({ url }) => {
         issue.path[0] === "published_after" ||
         issue.path[0] === "published_before" ||
         issue.path[0] === "release_status" ||
+        issue.path[0] === "owned_only" ||
+        issue.path[0] === "book_format" ||
         issue.path[0] === "sort",
     );
     return Response.json(
@@ -165,6 +214,9 @@ export const GET: RequestHandler = async ({ url }) => {
     ...(parsed.data.seed_run_id ? { seed_run_id: parsed.data.seed_run_id } : {}),
   });
   if (parsed.data.search) params.set("search", parsed.data.search);
+  if (parsed.data.search_mode === "semantic") {
+    params.set("search_mode", "semantic");
+  }
   if (parsed.data.genre) params.set("genre", parsed.data.genre);
   for (const excluded of parsed.data.exclude_genre) {
     params.append("exclude_genre", excluded);
@@ -199,6 +251,12 @@ export const GET: RequestHandler = async ({ url }) => {
   if (parsed.data.release_status && parsed.data.release_status !== "all") {
     params.set("release_status", parsed.data.release_status);
   }
+  if (parsed.data.owned_only) {
+    params.set("owned_only", "true");
+  }
+  if (parsed.data.book_format) {
+    params.set("book_format", parsed.data.book_format);
+  }
   if (parsed.data.sort && parsed.data.sort !== "score") {
     params.set("sort", parsed.data.sort);
   }
@@ -231,6 +289,10 @@ export const GET: RequestHandler = async ({ url }) => {
     const upstreamSimilarAnchor = headers.get("x-bookward-similar-anchor")?.trim();
     if (upstreamSimilarAnchor) {
       responseHeaders.set("X-Bookward-Similar-Anchor", upstreamSimilarAnchor);
+    }
+    const upstreamSemanticSearch = headers.get("x-bookward-semantic-search")?.trim();
+    if (upstreamSemanticSearch) {
+      responseHeaders.set("X-Bookward-Semantic-Search", upstreamSemanticSearch);
     }
     return Response.json(page, { headers: responseHeaders });
   } catch (error) {

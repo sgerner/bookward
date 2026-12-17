@@ -36,6 +36,11 @@ from bs4 import (
     ProcessingInstruction,
     Tag,
 )
+from .book_format import (
+    normalize_book_format,
+    parse_csv_book_format,
+    parse_csv_owned_flag,
+)
 from .catalog_guards import (
     catalog_derivative_subjects_conflict,
     catalog_language_allowed,
@@ -2927,6 +2932,17 @@ def _merge_csv_read_entry(existing: dict, incoming: dict) -> None:
     existing["tags"] = normalize_personal_tags(
         [*(existing.get("tags") or ()), *(incoming.get("tags") or ())]
     )
+    existing["owned"] = int(bool(existing.get("owned")) or bool(incoming.get("owned")))
+    incoming_format = normalize_book_format(incoming.get("book_format"))
+    existing_format = normalize_book_format(existing.get("book_format"))
+    if incoming_format is not None and (
+        existing_format is None
+        or (existing_day is not None and incoming_day is not None and incoming_day >= existing_day)
+        or (incoming_day is not None and existing_day is None)
+    ):
+        existing["book_format"] = incoming_format
+    else:
+        existing["book_format"] = existing_format
 
     existing_completions = list(existing.get("completions") or ())
     incoming_completions = list(incoming.get("completions") or ())
@@ -3962,6 +3978,8 @@ def _parse_csv_import(
                     raw_value=author if not title else title,
                 )
                 continue
+            owned = parse_csv_owned_flag(row_map)
+            book_format = parse_csv_book_format(row_map)
             if shelf in GOODREADS_SHELF_NAMES:
                 shelf_rows.append(
                     (
@@ -3972,6 +3990,8 @@ def _parse_csv_import(
                         isbn,
                         added_at,
                         openlibrary_work_id or None,
+                        owned,
+                        book_format,
                     )
                 )
                 shelf_dedupe_key = (shelf, _csv_read_work_key(title, author))
@@ -4071,6 +4091,8 @@ def _parse_csv_import(
                 "review": review,
                 "page_count": page_count,
                 "tags": tags,
+                "owned": owned,
+                "book_format": book_format,
                 "completions": _build_row_completions(
                     row_read_dates,
                     read_at=read_at,
@@ -4155,6 +4177,12 @@ def preview_csv(content: bytes) -> dict[str, Any]:
             "read_at": entry["read_at"],
             **({"isbn": entry["isbn"]} if entry.get("isbn") else {}),
             **({"tags": list(entry["tags"])} if entry.get("tags") else {}),
+            **({"owned": True} if entry.get("owned") else {}),
+            **(
+                {"book_format": entry["book_format"]}
+                if entry.get("book_format")
+                else {}
+            ),
         }
         for entry in list(parsed_reads.values())[:MAX_CSV_PREVIEW_ITEMS]
     ]
@@ -4886,7 +4914,7 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     shortlisted = [
         dict(row)
         for row in con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,{quality_projection} "
+            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,{quality_projection} "
             "FROM candidates c "
             "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.status IN ('saved','imported') "
@@ -4898,13 +4926,17 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     read_index = ReadIdentityIndex.from_reads(rows_list, retain_rows=True)
     matched_ids: list[int] = []
     tags_by_read_id: dict[int, list[str]] = {}
+    owned_by_read_id: dict[int, int] = {}
+    format_by_read_id: dict[int, str] = {}
     for candidate in shortlisted:
         matched_rows = read_index.matching_rows(candidate)
         if not matched_rows:
             continue
         matched_ids.append(int(candidate["id"]))
         candidate_tags = parse_stored_personal_tags(candidate.get("tags"))
-        if not candidate_tags:
+        candidate_owned = int(bool(candidate.get("owned")))
+        candidate_format = normalize_book_format(candidate.get("book_format"))
+        if not candidate_tags and not candidate_owned and candidate_format is None:
             continue
         target_read_ids: list[int] = []
         for matched_row in matched_rows:
@@ -4920,7 +4952,12 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
             if read_id > 0 and read_id not in target_read_ids:
                 target_read_ids.append(read_id)
         for read_id in target_read_ids:
-            tags_by_read_id.setdefault(read_id, []).extend(candidate_tags)
+            if candidate_tags:
+                tags_by_read_id.setdefault(read_id, []).extend(candidate_tags)
+            if candidate_owned:
+                owned_by_read_id[read_id] = 1
+            if candidate_format is not None and read_id not in format_by_read_id:
+                format_by_read_id[read_id] = candidate_format
     for start in range(0, len(matched_ids), 400):
         chunk = matched_ids[start : start + 400]
         placeholders = ",".join("?" for _ in chunk)
@@ -4928,28 +4965,44 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
             f"UPDATE candidates SET status='read',shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
             chunk,
         )
-    if tags_by_read_id:
-        read_ids = list(tags_by_read_id)
-        existing_tags_by_read_id: dict[int, list[str]] = {}
-        for start in range(0, len(read_ids), 400):
-            chunk = read_ids[start : start + 400]
+    metadata_read_ids = list(
+        dict.fromkeys((*tags_by_read_id.keys(), *owned_by_read_id.keys(), *format_by_read_id.keys()))
+    )
+    if metadata_read_ids:
+        existing_meta_by_read_id: dict[int, tuple[list[str], int, str | None]] = {}
+        for start in range(0, len(metadata_read_ids), 400):
+            chunk = metadata_read_ids[start : start + 400]
             placeholders = ",".join("?" for _ in chunk)
             for read_row in con.execute(
-                f"SELECT id,tags FROM reads WHERE id IN ({placeholders})",
+                f"SELECT id,tags,owned,book_format FROM reads WHERE id IN ({placeholders})",
                 chunk,
             ).fetchall():
-                existing_tags_by_read_id[int(read_row["id"])] = (
-                    parse_stored_personal_tags(read_row["tags"])
+                existing_meta_by_read_id[int(read_row["id"])] = (
+                    parse_stored_personal_tags(read_row["tags"]),
+                    int(bool(read_row["owned"])),
+                    normalize_book_format(read_row["book_format"]),
                 )
-        for read_id, incoming_tags in tags_by_read_id.items():
-            if read_id not in existing_tags_by_read_id:
+        for read_id in metadata_read_ids:
+            if read_id not in existing_meta_by_read_id:
                 continue
-            existing_tags = existing_tags_by_read_id[read_id]
+            existing_tags, existing_owned, existing_format = existing_meta_by_read_id[read_id]
+            incoming_tags = tags_by_read_id.get(read_id, [])
             merged_tags = normalize_personal_tags([*existing_tags, *incoming_tags])
-            if merged_tags != existing_tags:
+            merged_owned = 1 if (existing_owned or owned_by_read_id.get(read_id, 0)) else 0
+            merged_format = existing_format or format_by_read_id.get(read_id)
+            if (
+                merged_tags != existing_tags
+                or merged_owned != existing_owned
+                or merged_format != existing_format
+            ):
                 con.execute(
-                    "UPDATE reads SET tags=? WHERE id=?",
-                    (json.dumps(merged_tags, ensure_ascii=False), read_id),
+                    "UPDATE reads SET tags=?, owned=?, book_format=? WHERE id=?",
+                    (
+                        json.dumps(merged_tags, ensure_ascii=False),
+                        merged_owned,
+                        merged_format,
+                        read_id,
+                    ),
                 )
     if matched_ids:
         ranked_rows = con.execute(
@@ -5072,7 +5125,28 @@ class ExistingReadReconciler:
             raw_page_count: object = None
             raw_tags: object = None
             raw_completions: Sequence[Mapping[str, Any]] | None = None
-            if len(raw_row) == 13:
+            raw_owned: object = 0
+            raw_book_format: object = None
+            if len(raw_row) == 15:
+                (
+                    title,
+                    author,
+                    additional_authors,
+                    raw_rating,
+                    raw_read_at,
+                    raw_isbn,
+                    source,
+                    raw_allow_isbn_update,
+                    raw_openlibrary_work_id,
+                    raw_review,
+                    raw_page_count,
+                    raw_tags,
+                    raw_completions,
+                    raw_owned,
+                    raw_book_format,
+                ) = raw_row
+                allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
+            elif len(raw_row) == 13:
                 (
                     title,
                     author,
@@ -5088,7 +5162,7 @@ class ExistingReadReconciler:
                     raw_tags,
                     raw_completions,
                 ) = raw_row
-                allow_isbn_update: bool | None = bool(raw_allow_isbn_update)
+                allow_isbn_update = bool(raw_allow_isbn_update)
             elif len(raw_row) == 12:
                 (
                     title,
@@ -5199,6 +5273,8 @@ class ExistingReadReconciler:
             page_count = parse_page_count(raw_page_count)
             incoming_tags = parse_stored_personal_tags(raw_tags)
             incoming_tags_json = json.dumps(incoming_tags, ensure_ascii=False)
+            incoming_owned = int(bool(raw_owned))
+            incoming_book_format = normalize_book_format(raw_book_format)
             incoming = {
                 "title": title,
                 "author": author,
@@ -5211,6 +5287,8 @@ class ExistingReadReconciler:
                 "review": review,
                 "page_count": page_count,
                 "tags": incoming_tags_json,
+                "owned": incoming_owned,
+                "book_format": incoming_book_format,
             }
             shelf_delete_keys.append((str(title), str(author)))
             self._touched_items.append(incoming)
@@ -5222,9 +5300,9 @@ class ExistingReadReconciler:
                 cursor = self.con.execute(
                     "INSERT INTO reads("
                     "title,author,additional_authors,rating,read_at,isbn,source,"
-                    "openlibrary_work_id,openlibrary_lookup_attempted_at,review,page_count,tags"
+                    "openlibrary_work_id,openlibrary_lookup_attempted_at,review,page_count,tags,owned,book_format"
                     ") VALUES(?,?,?,?,?,?,?,?,"
-                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?)",
+                    "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?,?)",
                     (
                         title,
                         author,
@@ -5238,6 +5316,8 @@ class ExistingReadReconciler:
                         review,
                         page_count,
                         incoming_tags_json,
+                        incoming_owned,
+                        incoming_book_format,
                     ),
                 )
                 inserted_read_id = int(cursor.lastrowid)
@@ -5286,6 +5366,8 @@ class ExistingReadReconciler:
                     "review": review,
                     "page_count": page_count,
                     "tags": incoming_tags_json,
+                    "owned": incoming_owned,
+                    "book_format": incoming_book_format,
                 }
                 projected = self._project_row(inserted)
                 idx = self._matcher.add(projected)
@@ -5410,9 +5492,22 @@ class ExistingReadReconciler:
             target_tags = normalize_personal_tags([*existing_tags, *incoming_tags])
             target_tags_json = json.dumps(target_tags, ensure_ascii=False)
 
+            existing_owned = int(bool(matched.get("owned")))
+            target_owned = 1 if (existing_owned or incoming_owned) else 0
+
+            existing_book_format = normalize_book_format(matched.get("book_format"))
+            if incoming_book_format is None:
+                target_book_format = existing_book_format
+            elif existing_book_format is None:
+                target_book_format = incoming_book_format
+            elif older_than_prior_batch or older_dated_variant:
+                target_book_format = existing_book_format
+            else:
+                target_book_format = incoming_book_format
+
             self.con.execute(
                 "UPDATE reads SET additional_authors=?,rating=?,read_at=?,"
-                "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=?,review=?,page_count=?,tags=? "
+                "openlibrary_work_id=?,openlibrary_lookup_attempted_at=?,isbn=?,review=?,page_count=?,tags=?,owned=?,book_format=? "
                 "WHERE id=?",
                 (
                     target_additional,
@@ -5424,6 +5519,8 @@ class ExistingReadReconciler:
                     target_review,
                     target_page_count,
                     target_tags_json,
+                    target_owned,
+                    target_book_format,
                     read_id,
                 ),
             )
@@ -5480,6 +5577,8 @@ class ExistingReadReconciler:
                 review=target_review,
                 page_count=target_page_count,
                 tags=target_tags_json,
+                owned=target_owned,
+                book_format=target_book_format,
             )
             projected = self._project_row(updated)
             self.items[match_idx] = projected
@@ -7132,6 +7231,7 @@ GoodreadsShelfRow = tuple[str, str, str, str | None, str | None]
 GoodreadsCsvShelfRow = (
     tuple[str, str, str, str, str | None, str | None]
     | tuple[str, str, str, str, str | None, str | None, str | None]
+    | tuple[str, str, str, str, str | None, str | None, str | None, int, str | None]
 )
 ImportedReadRow = (
     tuple[str, str, str, float | None, str | None, str | None, str]
@@ -7152,6 +7252,38 @@ ImportedReadRow = (
         str,
         int | None,
         Sequence[Mapping[str, Any]],
+    ]
+    | tuple[
+        str,
+        str,
+        str,
+        float | None,
+        str | None,
+        str | None,
+        str,
+        bool,
+        str | None,
+        str,
+        int | None,
+        list[str],
+        Sequence[Mapping[str, Any]],
+    ]
+    | tuple[
+        str,
+        str,
+        str,
+        float | None,
+        str | None,
+        str | None,
+        str,
+        bool,
+        str | None,
+        str,
+        int | None,
+        list[str],
+        Sequence[Mapping[str, Any]],
+        int,
+        str | None,
     ]
 )
 _GOODREADS_SHELF_SNAPSHOT_COLUMNS: tuple[str, ...] = (
@@ -7351,9 +7483,12 @@ def _upsert_goodreads_shelf_items(
     *,
     source: str,
 ) -> None:
-    """Upsert 5-, 6-, or 7-tuple shelf rows while preserving non-empty metadata on conflict."""
+    """Upsert 5-, 6-, 7-, or 9-tuple shelf rows while preserving non-empty metadata on conflict."""
     normalized_rows = []
+    candidate_metadata_rows: list[dict[str, Any]] = []
     for item in shelf_rows:
+        owned_val = 0
+        book_format_val: str | None = None
         if len(item) == 5:
             shelf, title, author, isbn, added_at = item
             additional_authors = ""
@@ -7365,8 +7500,25 @@ def _upsert_goodreads_shelf_items(
         elif len(item) == 7:
             shelf, title, author, additional_authors, isbn, added_at, raw_work_id = item
             additional_authors = additional_authors or ""
+        elif len(item) == 9:
+            (
+                shelf,
+                title,
+                author,
+                additional_authors,
+                isbn,
+                added_at,
+                raw_work_id,
+                raw_owned,
+                raw_book_format,
+            ) = item
+            additional_authors = additional_authors or ""
+            owned_val = int(bool(raw_owned))
+            book_format_val = normalize_book_format(raw_book_format)
         else:
-            raise ValueError(f"Expected 5-, 6-, or 7-tuple shelf row, got {len(item)} values")
+            raise ValueError(
+                f"Expected 5-, 6-, 7-, or 9-tuple shelf row, got {len(item)} values"
+            )
         openlibrary_work_id = (
             book_openlibrary_work_id({"openlibrary_work_id": raw_work_id}) or None
         )
@@ -7382,6 +7534,18 @@ def _upsert_goodreads_shelf_items(
                 added_at or None,
             )
         )
+        if owned_val or book_format_val is not None:
+            candidate_metadata_rows.append(
+                {
+                    "title": title,
+                    "author": author,
+                    "additional_authors": additional_authors,
+                    "isbn": isbn or None,
+                    "openlibrary_work_id": openlibrary_work_id or "",
+                    "owned": owned_val,
+                    "book_format": book_format_val,
+                }
+            )
     if not normalized_rows:
         return
     sql = (
@@ -7405,6 +7569,58 @@ def _upsert_goodreads_shelf_items(
             sql,
             normalized_rows[start : start + IMPORT_SHELF_UPSERT_BATCH_SIZE],
         )
+    if candidate_metadata_rows:
+        _propagate_shelf_owned_format_to_candidates(con, candidate_metadata_rows)
+
+
+def _propagate_shelf_owned_format_to_candidates(
+    con,
+    metadata_rows: Sequence[dict[str, Any]],
+) -> None:
+    """Propagate imported shelf ownership and format onto matching candidates without rescoring."""
+    if not metadata_rows:
+        return
+    quality_projection = candidate_quality_identity_projection(
+        con, exclude_quarantined=True
+    )
+    candidates = [
+        dict(row)
+        for row in con.execute(
+            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.owned,c.book_format,{quality_projection} "
+            "FROM candidates c "
+            "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            "WHERE c.status != 'read' "
+            "ORDER BY c.id"
+        ).fetchall()
+    ]
+    if not candidates:
+        return
+    shelf_index = ReadIdentityIndex.from_reads(list(metadata_rows), retain_rows=True)
+    updates: list[tuple[int, str | None, int]] = []
+    for candidate in candidates:
+        matched = shelf_index.matching_rows(candidate)
+        if not matched:
+            continue
+        existing_owned = int(bool(candidate.get("owned")))
+        existing_format = normalize_book_format(candidate.get("book_format"))
+        next_owned = existing_owned
+        next_format = existing_format
+        for item in matched:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("owned"):
+                next_owned = 1
+            if next_format is None:
+                incoming_fmt = normalize_book_format(item.get("book_format"))
+                if incoming_fmt is not None:
+                    next_format = incoming_fmt
+        if next_owned != existing_owned or next_format != existing_format:
+            updates.append((next_owned, next_format, int(candidate["id"])))
+    if updates:
+        con.executemany(
+            "UPDATE candidates SET owned=?, book_format=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            updates,
+        )
 
 
 def _read_promotion_shelf_sources(source: str) -> tuple[str, ...]:
@@ -7426,7 +7642,44 @@ def _upsert_imported_reads(
 
     normalized_rows: list[tuple] = []
     for raw_item in read_rows:
-        if len(raw_item) == 13:
+        if len(raw_item) == 15:
+            (
+                title,
+                author,
+                additional_authors,
+                rating,
+                read_at,
+                isbn,
+                source,
+                allow_isbn_update,
+                openlibrary_work_id,
+                review,
+                page_count,
+                tags,
+                completions,
+                owned,
+                book_format,
+            ) = raw_item
+            normalized_rows.append(
+                (
+                    title,
+                    author,
+                    additional_authors or "",
+                    rating,
+                    read_at or None,
+                    isbn or None,
+                    source,
+                    bool(allow_isbn_update),
+                    book_openlibrary_work_id({"openlibrary_work_id": openlibrary_work_id}),
+                    normalize_read_review(review, truncate=True),
+                    parse_page_count(page_count),
+                    parse_stored_personal_tags(tags),
+                    tuple(completions or ()),
+                    int(bool(owned)),
+                    normalize_book_format(book_format),
+                )
+            )
+        elif len(raw_item) == 13:
             (
                 title,
                 author,
@@ -7872,6 +8125,8 @@ def _persist_imported_history(
                         entry.get("page_count"),
                         entry.get("tags") or [],
                         tuple(entry.get("completions") or ()),
+                        int(bool(entry.get("owned"))),
+                        normalize_book_format(entry.get("book_format")),
                     )
                     for entry in parsed_read_entries
                 ],

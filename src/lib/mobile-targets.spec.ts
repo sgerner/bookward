@@ -207,7 +207,7 @@ describe("mobile target sizes and modal bounds", () => {
     const visibleCheckboxes = checkboxes.filter(
       ({ element }) => !getRawAttrSlice(source, element, "class").includes("sr-only"),
     );
-    expect(visibleCheckboxes.length).toBe(12);
+    expect(visibleCheckboxes.length).toBe(14);
 
     for (const { element, ancestors } of visibleCheckboxes) {
       const cls = getRawAttrSlice(source, element, "class");
@@ -223,8 +223,15 @@ describe("mobile target sizes and modal bounds", () => {
           /\bmin-h-(10|11|12)\b/.test(labelClass),
           `Settings checkbox label must be at least 40px tall: ${labelClass}`,
         ).toBe(true);
+      } else if (getRawAttrSlice(source, element, "data-history-select-checkbox")) {
+        // Reading History bulk-selection checkbox label: in-flow touch-friendly box (>=32px)
+        expect(
+          /\bsize-(8|9|10|11|12)\b/.test(labelClass),
+          `Reading History selection checkbox label must be at least 32x32px: ${labelClass}`,
+        ).toBe(true);
+        expect(labelClass).not.toMatch(/(^|\s|")absolute(\s|")/);
       } else {
-        // Digest Review selection checkbox label: flow on mobile, absolute on sm+
+        // Digest Review and Shortlist selection checkbox labels: flow on mobile, absolute on sm+
         expect(labelClass).toContain("size-8");
         expect(labelClass).toContain("sm:absolute");
         expect(labelClass).toContain("sm:left-3");

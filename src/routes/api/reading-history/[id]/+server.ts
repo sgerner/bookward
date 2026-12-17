@@ -14,6 +14,10 @@ import {
   parseReadAtUpdatePayload,
 } from "#lib/reading-history-dates.js";
 import { parseReadReviewPayload } from "#lib/reading-history-reviews.js";
+import {
+  parseBookFormatPayload,
+  type BookFormat,
+} from "#lib/book-format.js";
 import { parsePersonalTagsPayload } from "#lib/personal-tags.js";
 import { engine, engineStatus } from "#lib/server/engine.js";
 import type { ReadCompletion } from "#lib/components/reader/types.js";
@@ -31,6 +35,8 @@ type ReadingHistoryRatingResponse = {
   review?: string;
   exclude_from_recommendations?: boolean;
   tags?: string[];
+  owned?: boolean;
+  book_format?: BookFormat | null;
   completions?: ReadCompletion[];
   job_id: string | null;
 };
@@ -77,7 +83,20 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     "exclude_from_recommendations",
   );
   const hasTags = Object.prototype.hasOwnProperty.call(record, "tags");
-  if (!hasRating && !hasReadAt && !hasReview && !hasExclude && !hasTags) {
+  const hasOwned = Object.prototype.hasOwnProperty.call(record, "owned");
+  const hasBookFormat = Object.prototype.hasOwnProperty.call(
+    record,
+    "book_format",
+  );
+  if (
+    !hasRating &&
+    !hasReadAt &&
+    !hasReview &&
+    !hasExclude &&
+    !hasTags &&
+    !hasOwned &&
+    !hasBookFormat
+  ) {
     return Response.json({ message: RATING_VALIDATION_MESSAGE }, { status: 400 });
   }
 
@@ -87,6 +106,8 @@ export const PUT: RequestHandler = async ({ params, request }) => {
     review?: string;
     exclude_from_recommendations?: boolean;
     tags?: string[];
+    owned?: boolean;
+    book_format?: BookFormat | null;
     timezone?: string;
   } = {};
   if (hasRating) {
@@ -125,6 +146,22 @@ export const PUT: RequestHandler = async ({ params, request }) => {
       return Response.json({ message: parsedTags.message }, { status: 400 });
     }
     payload.tags = parsedTags.value;
+  }
+  if (hasOwned) {
+    if (typeof record.owned !== "boolean") {
+      return Response.json(
+        { message: "owned must be a boolean." },
+        { status: 400 },
+      );
+    }
+    payload.owned = record.owned;
+  }
+  if (hasBookFormat) {
+    const parsedFormat = parseBookFormatPayload(record.book_format);
+    if (!parsedFormat.ok) {
+      return Response.json({ message: parsedFormat.message }, { status: 400 });
+    }
+    payload.book_format = parsedFormat.value;
   }
   if (timezone) payload.timezone = timezone;
 

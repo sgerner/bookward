@@ -59,6 +59,13 @@
   import ToggleButtonGroup from "#lib/components/ToggleButtonGroup.svelte";
   import type { ApiTokenCopyStatus } from "#lib/api-token-clipboard.js";
   import {
+    BOOK_FORMAT_OPTIONS,
+    normalizeBookFormat,
+    normalizeBookFormatFilter,
+    type BookFormat,
+    type BookFormatFilter,
+  } from "#lib/book-format.js";
+  import {
     buildFollowedAuthorKeySet,
     buildMutedAuthorKeySet,
     extractPrimaryFollowedAuthor,
@@ -68,6 +75,11 @@
   } from "#lib/muted-authors.js";
   import { formatReadingSourceProvider } from "#lib/reading-sources.js";
   import { actionResultMessage } from "#lib/action-result-message.js";
+  import {
+    MAX_BULK_CURATION_IDS,
+    type BulkRecommendationsEditResponse,
+    parseBulkTagInput,
+  } from "#lib/bulk-curation.js";
   import {
     compareBooksByReleaseAsc,
     formatSavedWaitTime,
@@ -227,6 +239,7 @@
     readAuthorFamiliarity,
     readPublicationYear,
     readReleaseStatus,
+    readSearchMode,
     readSeriesMode,
     readUrlViewState,
     reconcilePagedBooks,
@@ -247,6 +260,8 @@
     type ReadHistoryDelta,
     type RecommendationsStatus,
     type ReleaseStatus,
+    type SearchMode,
+    type SemanticSearchMeta,
     type SeriesMode,
     type SimilarAnchor,
     type SliceRecommendationRunIds,
@@ -587,11 +602,25 @@
         : "",
     ),
   );
+  let discoverSearchMode = $state<SearchMode>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? readSearchMode(initialUrlState.searchMode)
+        : "literal",
+    ),
+  );
   let savedSearch = $state(
     untrack(() =>
       initialUrlState.view === "saved"
         ? (initialUrlState.searchQuery ?? "")
         : "",
+    ),
+  );
+  let savedSearchMode = $state<SearchMode>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? readSearchMode(initialUrlState.searchMode)
+        : "literal",
     ),
   );
   let decisionsSearch = $state("");
@@ -680,6 +709,22 @@
     untrack(() =>
       initialUrlState.view === "saved"
         ? (initialUrlState.tag ?? initialUrlState.savedTag ?? "")
+        : "",
+    ),
+  );
+  let savedOwnedOnly = $state(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? Boolean(initialUrlState.ownedOnly ?? initialUrlState.savedOwnedOnly)
+        : false,
+    ),
+  );
+  let savedBookFormat = $state<BookFormatFilter>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizeBookFormatFilter(
+            initialUrlState.bookFormat ?? initialUrlState.savedBookFormat,
+          )
         : "",
     ),
   );
@@ -852,6 +897,7 @@
     initialDiscoverSortKey !== "";
   type DiscoverSliceFilterFields = {
     q?: string | null;
+    search_mode?: SearchMode | null;
     genre?: string | null;
     source_id?: number | null;
     similar_to_read?: number | null;
@@ -874,6 +920,7 @@
     const sort = normalizeDiscoverSort(slice.sort ?? undefined);
     return buildDiscoverFilterKey({
       search: slice.q ?? "",
+      searchMode: readSearchMode(slice.search_mode ?? undefined),
       genre: slice.genre ?? "",
       sourceId: slice.source_id ?? null,
       similarToRead: slice.similar_to_read ?? null,
@@ -891,6 +938,7 @@
   const initialDiscoverFilterKey = initialHasDiscoverUrlFilter
     ? buildDiscoverFilterKey({
         search: initialDiscoverSearch,
+        searchMode: readSearchMode(initialUrlState.searchMode),
         genre: initialDiscoverGenre,
         sourceId: initialDiscoverSourceId,
         similarToRead: initialSimilarToRead,
@@ -966,6 +1014,16 @@
   let discoverSimilarAnchor = $state<SimilarAnchor | null>(
     initialHydratedDiscoverSimilarSlice?.similar_anchor ?? null,
   );
+  let discoverSemanticSearch = $state<SemanticSearchMeta | null>(
+    initialHydratedDiscoverFilteredSliceCandidate?.semantic_search ?? null,
+  );
+  let savedSemanticBooks = $state<PageBook[]>([]);
+  let savedSemanticMeta = $state<SemanticSearchMeta | null>(null);
+  let savedSemanticLoadedKey = $state("");
+  let savedSemanticLoading = $state(false);
+  let savedSemanticError = $state("");
+  let savedSemanticAbortController: AbortController | null = null;
+  let savedSemanticDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let discoverSourceNotice = $state<DiscoverSourceNotice | null>(
     untrack(() => data.discover_source_notice ?? null),
   );
@@ -1056,6 +1114,10 @@
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? readReleaseStatus(initialUrlState.releaseStatus)
       : "all";
+  let previousDiscoverFilterSearchMode: SearchMode =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? readSearchMode(initialUrlState.searchMode)
+      : "literal";
   let previousDiscoverFilterSort: DiscoverSort =
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? normalizeDiscoverSort(initialUrlState.discoverSort)
@@ -1295,6 +1357,18 @@
   let librarrNeedsInvalidate = false;
   let digestMode = $state(initialUrlState.digestMode);
   let selectedDigestIds = $state<Set<number>>(new Set());
+  let shortlistSelectMode = $state(false);
+  let selectedShortlistIds = $state<Set<number>>(new Set());
+  let shortlistBulkTagInput = $state("");
+  let shortlistBulkRemoveTag = $state("");
+  let shortlistBulkPending = $state(false);
+  let shortlistBulkError = $state("");
+  let shortlistSelectToggleButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkBarEl = $state<HTMLElement | null>(null);
+  let shortlistBulkSelectAllButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkClearButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkDoneButtonEl = $state<HTMLButtonElement | null>(null);
+  let shortlistBulkUndoCounter = 0;
   let apiTokenCopyStatus = $state<ApiTokenCopyStatus | null>(null);
   let revealedApiToken = $state<string | null>(null);
   let transientNotice = $state<TransientNotice | null>(null);
@@ -1341,6 +1415,11 @@
   let bookTagsEpoch = 0;
   let bookSavedAtOverrides = $state<Record<number, string | null>>({});
   let bookShortlistPositionOverrides = $state<Record<number, number | null>>({});
+  let bookOwnedOverrides = $state<Record<number, boolean>>({});
+  let bookFormatOverrides = $state<Record<number, BookFormat | null>>({});
+  let pendingBookMetadataIds = $state<Set<number>>(new Set());
+  let bookMetadataErrors = $state<Record<number, string>>({});
+  let bookMetadataEpoch = 0;
   let shortlistPositionDrafts = $state<Record<number, string>>({});
   let shortlistPositionErrors = $state<Record<number, string>>({});
   let pendingShortlistPosition = $state(false);
@@ -1383,6 +1462,44 @@
     if (view === "saved") return savedSearch;
     if (view === "decisions") return decisionsSearch;
     return discoverSearch;
+  }
+  function searchModeForView(view: FilterableView): SearchMode {
+    if (view === "saved") return savedSearchMode;
+    if (view === "discover") return discoverSearchMode;
+    return "literal";
+  }
+  function setSearchModeForView(view: FilterableView, mode: SearchMode) {
+    const nextMode = readSearchMode(mode);
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      if (savedSearchMode === nextMode) return;
+      savedSearchMode = nextMode;
+      if (nextMode === "literal") {
+        savedSemanticMeta = null;
+        savedSemanticError = "";
+      }
+      syncViewFilterUrl("saved", { searchMode: nextMode });
+      return;
+    }
+    if (view === "discover") {
+      if (discoverSearchMode === nextMode) return;
+      discoverSearchMode = nextMode;
+      if (nextMode === "semantic") {
+        if (similarToRead !== null || similarToCandidate !== null) {
+          discoverSimilarAnchor = null;
+          urlNavigation.selectDiscoverSimilar(null);
+        }
+      } else {
+        discoverSemanticSearch = null;
+      }
+      syncViewFilterUrl("discover", { searchMode: nextMode });
+    }
+  }
+  function toggleSearchModeForView(view: FilterableView) {
+    setSearchModeForView(
+      view,
+      searchModeForView(view) === "semantic" ? "literal" : "semantic",
+    );
   }
   function setSearchForView(view: FilterableView, value: string) {
     if (view === "decisions" && decisionFilter === "read") {
@@ -1524,6 +1641,7 @@
     targetView: "discover" | "saved",
     overrides?: {
       searchQuery?: string;
+      searchMode?: SearchMode;
       genre?: string;
       discoverSort?: DiscoverSort;
       shortlistSort?: ShortlistSort;
@@ -1536,6 +1654,8 @@
       authorFamiliarity?: AuthorFamiliarity;
       length?: BookLengthBucket;
       tag?: string;
+      ownedOnly?: boolean;
+      bookFormat?: BookFormatFilter;
     },
   ) {
     if (typeof window === "undefined") return;
@@ -1549,6 +1669,12 @@
         : targetView === "saved"
           ? savedSearch
           : discoverSearch;
+    const nextSearchMode =
+      overrides && "searchMode" in overrides && overrides.searchMode !== undefined
+        ? readSearchMode(overrides.searchMode)
+        : targetView === "saved"
+          ? savedSearchMode
+          : discoverSearchMode;
     const nextGenre =
       overrides && "genre" in overrides && overrides.genre !== undefined
         ? overrides.genre
@@ -1616,6 +1742,18 @@
         : targetView === "saved"
           ? savedTag
           : "";
+    const nextOwnedOnly =
+      overrides && "ownedOnly" in overrides && overrides.ownedOnly !== undefined
+        ? Boolean(overrides.ownedOnly)
+        : targetView === "saved"
+          ? savedOwnedOnly
+          : false;
+    const nextBookFormat =
+      overrides && "bookFormat" in overrides && overrides.bookFormat !== undefined
+        ? normalizeBookFormatFilter(overrides.bookFormat)
+        : targetView === "saved"
+          ? savedBookFormat
+          : "";
     const currentLocation = new URL(window.location.href);
     const nextUrl = buildViewUrl(currentLocation, {
       view: targetView,
@@ -1625,6 +1763,7 @@
       similarToRead: targetView === "discover" ? similarToRead : null,
       similarToCandidate: targetView === "discover" ? similarToCandidate : null,
       searchQuery: nextSearchQuery,
+      searchMode: nextSearchMode,
       genre: nextGenre,
       discoverSort: targetView === "discover" ? nextDiscoverSort : "score",
       shortlistSort: targetView === "saved" ? nextShortlistSort : "score",
@@ -1636,6 +1775,8 @@
       authorFamiliarity: nextAuthorFamiliarity,
       length: nextLength,
       tag: targetView === "saved" ? nextTag : "",
+      ownedOnly: targetView === "saved" ? nextOwnedOnly : false,
+      bookFormat: targetView === "saved" ? nextBookFormat : "",
       clearDigestPeriod: !digestMode,
     });
     if (nextUrl.href !== currentLocation.href) {
@@ -1743,6 +1884,15 @@
   function setSavedTag(value: string) {
     savedTag = value;
     syncViewFilterUrl("saved", { tag: value });
+  }
+  function setSavedOwnedOnly(value: boolean) {
+    savedOwnedOnly = value;
+    syncViewFilterUrl("saved", { ownedOnly: value });
+  }
+  function setSavedBookFormat(value: string) {
+    const normalized = normalizeBookFormatFilter(value);
+    savedBookFormat = normalized;
+    syncViewFilterUrl("saved", { bookFormat: normalized });
   }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
@@ -1868,6 +2018,8 @@
     selectedAuthorFamiliarity: AuthorFamiliarity = "all",
     selectedReleaseStatus: ReleaseStatus = "all",
     selectedTag = "",
+    ownedOnly = false,
+    selectedBookFormat: BookFormatFilter = "",
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
@@ -1931,6 +2083,9 @@
       (!genre ||
         book.genres.some((item) => item.trim().toLowerCase() === genre)) &&
       (!selectedTag.trim() || hasPersonalTag(tags, selectedTag)) &&
+      (!ownedOnly || book.owned === true) &&
+      (!selectedBookFormat ||
+        normalizeBookFormat(book.book_format) === selectedBookFormat) &&
       (!excluded ||
         excluded.size === 0 ||
         !book.genres.some((item) => excluded.has(item.trim().toLowerCase()))) &&
@@ -1949,12 +2104,17 @@
     const tags = bookTagsOverrides[book.id];
     const savedAtOverride = bookSavedAtOverrides[book.id];
     const shortlistPosOverride = bookShortlistPositionOverrides[book.id];
+    const ownedOverride = bookOwnedOverrides[book.id];
+    const formatOverride =
+      book.id in bookFormatOverrides ? bookFormatOverrides[book.id] : undefined;
     const patched =
       status === undefined &&
       note === undefined &&
       tags === undefined &&
       savedAtOverride === undefined &&
-      shortlistPosOverride === undefined
+      shortlistPosOverride === undefined &&
+      ownedOverride === undefined &&
+      formatOverride === undefined
         ? book
         : {
             ...book,
@@ -1964,6 +2124,10 @@
             ...(savedAtOverride !== undefined ? { saved_at: savedAtOverride } : {}),
             ...(shortlistPosOverride !== undefined
               ? { shortlist_position: shortlistPosOverride }
+              : {}),
+            ...(ownedOverride !== undefined ? { owned: ownedOverride } : {}),
+            ...(formatOverride !== undefined
+              ? { book_format: formatOverride }
               : {}),
           };
     return normalizeBookProvenance(patched);
@@ -1979,12 +2143,17 @@
     const tags = bookTagsOverrides[book.id];
     const savedAtOverride = bookSavedAtOverrides[book.id];
     const shortlistPosOverride = bookShortlistPositionOverrides[book.id];
+    const ownedOverride = bookOwnedOverrides[book.id];
+    const formatOverride =
+      book.id in bookFormatOverrides ? bookFormatOverrides[book.id] : undefined;
     const nextBook =
       status === undefined &&
       note === undefined &&
       tags === undefined &&
       savedAtOverride === undefined &&
-      shortlistPosOverride === undefined
+      shortlistPosOverride === undefined &&
+      ownedOverride === undefined &&
+      formatOverride === undefined
         ? book
         : {
             ...book,
@@ -1994,6 +2163,10 @@
             ...(savedAtOverride !== undefined ? { saved_at: savedAtOverride } : {}),
             ...(shortlistPosOverride !== undefined
               ? { shortlist_position: shortlistPosOverride }
+              : {}),
+            ...(ownedOverride !== undefined ? { owned: ownedOverride } : {}),
+            ...(formatOverride !== undefined
+              ? { book_format: formatOverride }
               : {}),
           };
     if (nextBook.status !== "recommended") {
@@ -2046,6 +2219,17 @@
     shortlistPositionDrafts = {};
     shortlistPositionErrors = {};
     pendingShortlistPosition = false;
+    bookMetadataEpoch += 1;
+    bookOwnedOverrides = {};
+    bookFormatOverrides = {};
+    pendingBookMetadataIds = new Set();
+    bookMetadataErrors = {};
+    shortlistSelectMode = false;
+    selectedShortlistIds = new Set();
+    shortlistBulkTagInput = "";
+    shortlistBulkRemoveTag = "";
+    shortlistBulkPending = false;
+    shortlistBulkError = "";
   }
   function clearBookTagError(bookId: number) {
     if (!(bookId in bookTagErrors)) return;
@@ -2894,6 +3078,7 @@
   const activeDiscoverFilterKey = $derived(
     buildDiscoverFilterKey({
       search: discoverSearch,
+      searchMode: discoverSearchMode,
       genre: discoverGenre,
       sourceId: effectiveDiscoverSourceId,
       similarKey: activeDiscoverSimilarKey,
@@ -3034,7 +3219,7 @@
               discoverReleaseStatus === "all") ||
               matchesBookFilter(
                 book,
-                discoverSearch,
+                discoverSearchMode === "semantic" ? "" : discoverSearch,
                 discoverGenre,
                 effectiveDiscoverSourceId,
                 discoverExcludedGenres,
@@ -3115,8 +3300,41 @@
       allShortlistCustomOrder.map((book, idx) => [book.id, idx + 1] as const),
     ),
   );
-  const shortlistBooks = $derived.by(() =>
-    sortShortlistBooks(
+  const activeSavedSemanticKey = $derived.by(() => {
+    const query = savedSearch.trim();
+    if (savedSearchMode !== "semantic" || !query) return "";
+    return buildDiscoverFilterKey({
+      search: query,
+      searchMode: "semantic",
+      genre: savedGenre,
+      excludeGenres: savedExcludedGenres,
+      yearKey: `${savedPublishedAfter ?? ""}:${savedPublishedBefore ?? ""}`,
+      lengthKey: savedLength,
+      seriesKey: savedSeriesMode !== "all" ? savedSeriesMode : "",
+      authorFamiliarityKey:
+        savedAuthorFamiliarity !== "all" ? savedAuthorFamiliarity : "",
+      releaseStatusKey:
+        savedReleaseStatus !== "all" ? savedReleaseStatus : "",
+    });
+  });
+  const shortlistBooks = $derived.by(() => {
+    if (
+      activeSavedSemanticKey !== "" &&
+      savedSemanticLoadedKey === activeSavedSemanticKey &&
+      !savedSemanticError
+    ) {
+      const reconciled = savedSemanticBooks
+        .map(withStatusOverride)
+        .filter((book) => book.status === "saved" || book.status === "imported")
+        .filter((book) =>
+          !savedTag.trim() ? true : hasPersonalTag(book.tags ?? [], savedTag),
+        );
+      if (savedSemanticMeta?.effective_mode === "semantic") {
+        return reconciled;
+      }
+      return sortShortlistBooks(reconciled, shortlistSort);
+    }
+    return sortShortlistBooks(
       savedBooks.filter((book) =>
         matchesBookFilter(
           book,
@@ -3131,14 +3349,113 @@
           savedAuthorFamiliarity,
           savedReleaseStatus,
           savedTag,
+          savedOwnedOnly,
+          savedBookFormat,
         ),
       ),
       shortlistSort,
-    ),
-  );
+    );
+  });
   const shortlistFiltersHideItems = $derived(
     shortlistBooks.length < savedBooks.length,
   );
+
+  async function updateBookOwnedAndFormat(
+    book: PageBook,
+    patch: { owned?: boolean; book_format?: BookFormat | null },
+  ) {
+    if (pendingBookMetadataIds.has(book.id)) return;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const hadOwnedOverride = book.id in bookOwnedOverrides;
+    const prevOwnedOverride = bookOwnedOverrides[book.id];
+    const hadFormatOverride = book.id in bookFormatOverrides;
+    const prevFormatOverride = bookFormatOverrides[book.id];
+
+    const nextPending = new Set(pendingBookMetadataIds);
+    nextPending.add(book.id);
+    pendingBookMetadataIds = nextPending;
+    if (book.id in bookMetadataErrors) {
+      const nextErrors = { ...bookMetadataErrors };
+      delete nextErrors[book.id];
+      bookMetadataErrors = nextErrors;
+    }
+    if (patch.owned !== undefined) {
+      bookOwnedOverrides = { ...bookOwnedOverrides, [book.id]: patch.owned };
+    }
+    if (patch.book_format !== undefined) {
+      bookFormatOverrides = {
+        ...bookFormatOverrides,
+        [book.id]: patch.book_format,
+      };
+    }
+
+    try {
+      const response = await fetch(`/api/recommendations/${book.id}/metadata`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify(patch),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        owned?: boolean;
+        book_format?: BookFormat | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Book ownership and format could not be saved.",
+          ),
+        );
+      }
+      if (payload.owned !== undefined) {
+        bookOwnedOverrides = {
+          ...bookOwnedOverrides,
+          [book.id]: Boolean(payload.owned),
+        };
+      }
+      if ("book_format" in payload) {
+        bookFormatOverrides = {
+          ...bookFormatOverrides,
+          [book.id]: normalizeBookFormat(payload.book_format),
+        };
+      }
+    } catch (error) {
+      if (isStale()) return;
+      if (patch.owned !== undefined) {
+        const rolledBack = { ...bookOwnedOverrides };
+        if (hadOwnedOverride) rolledBack[book.id] = prevOwnedOverride;
+        else delete rolledBack[book.id];
+        bookOwnedOverrides = rolledBack;
+      }
+      if (patch.book_format !== undefined) {
+        const rolledBack = { ...bookFormatOverrides };
+        if (hadFormatOverride) rolledBack[book.id] = prevFormatOverride;
+        else delete rolledBack[book.id];
+        bookFormatOverrides = rolledBack;
+      }
+      const message = clientFetchErrorMessage(
+        error,
+        "Book ownership and format could not be saved.",
+      );
+      bookMetadataErrors = { ...bookMetadataErrors, [book.id]: message };
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookMetadataIds);
+        remaining.delete(book.id);
+        pendingBookMetadataIds = remaining;
+      }
+    }
+  }
 
   function clearShortlistPositionDraft(bookId: number) {
     if (!(bookId in shortlistPositionDrafts)) return;
@@ -3801,6 +4118,8 @@
         savedAuthorFamiliarity !== "all" ||
         savedReleaseStatus !== "all" ||
         Boolean(savedTag.trim()) ||
+        savedOwnedOnly ||
+        savedBookFormat !== "" ||
         savedLength !== "";
       savedSearch = "";
       savedGenre = "";
@@ -3812,6 +4131,8 @@
       savedAuthorFamiliarity = "all";
       savedReleaseStatus = "all";
       savedTag = "";
+      savedOwnedOnly = false;
+      savedBookFormat = "";
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -3824,6 +4145,8 @@
           authorFamiliarity: "all",
           length: "",
           tag: "",
+          ownedOnly: false,
+          bookFormat: "",
         });
       }
       return;
@@ -4233,6 +4556,8 @@
           : discoverAuthorFamiliarity,
       length: activeView === "saved" ? savedLength : discoverLength,
       tag: activeView === "saved" ? savedTag : "",
+      ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
+      bookFormat: activeView === "saved" ? savedBookFormat : "",
       preserveDigestPeriod,
     });
     if (
@@ -4623,6 +4948,10 @@
         savedLength,
         savedTag,
         tag: activeView === "saved" ? savedTag : "",
+        savedOwnedOnly,
+        ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
+        savedBookFormat,
+        bookFormat: activeView === "saved" ? savedBookFormat : "",
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -4661,6 +4990,16 @@
         savedTag = patch.savedTag;
       } else if (patch.tag !== undefined) {
         savedTag = patch.tag;
+      }
+      if (patch.savedOwnedOnly !== undefined) {
+        savedOwnedOnly = Boolean(patch.savedOwnedOnly);
+      } else if (patch.ownedOnly !== undefined) {
+        savedOwnedOnly = Boolean(patch.ownedOnly);
+      }
+      if (patch.savedBookFormat !== undefined) {
+        savedBookFormat = normalizeBookFormatFilter(patch.savedBookFormat);
+      } else if (patch.bookFormat !== undefined) {
+        savedBookFormat = normalizeBookFormatFilter(patch.bookFormat);
       }
       if (patch.discoverSort !== undefined) {
         discoverSort = normalizeDiscoverSort(patch.discoverSort);
@@ -4780,6 +5119,7 @@
     onViewChange: () => {
       notifications.dismissUndo();
       undoBookSnapshots.clear();
+      exitShortlistSelectMode({ restoreFocus: false });
     },
     onResetDecisionPagination: () => {
       readingHistoryVisibleCount = 30;
@@ -4872,6 +5212,8 @@
       Number.isSafeInteger(next.entityId) &&
       next.entityId > 0
     ) {
+      discoverSearchMode = "literal";
+      discoverSemanticSearch = null;
       discoverSimilarAnchor = {
         entity_type: next.entityType,
         entity_id: next.entityId,
@@ -5145,6 +5487,9 @@
   }
   async function goToFollowedAuthorsSettings() {
     await jumpToSettingsSection("followed-authors-settings");
+  }
+  function goToEmbeddingSettings() {
+    go("settings");
   }
   function announceActionError(message: string) {
     notifications.announceError(message);
@@ -8193,6 +8538,7 @@
       hasActiveFilter: hasActiveDiscoverFilter,
       activeFilterKey: activeDiscoverFilterKey,
       search: discoverSearch,
+      searchMode: discoverSearchMode,
       genre: discoverGenre,
       length: discoverLength,
       excludeGenres: discoverExcludedGenres,
@@ -8238,7 +8584,7 @@
       activeFilterMatcher: (candidate) =>
         matchesBookFilter(
           candidate,
-          discoverSearch,
+          discoverSearchMode === "semantic" ? "" : discoverSearch,
           discoverGenre,
           effectiveDiscoverSourceId,
           discoverExcludedGenres,
@@ -8289,6 +8635,9 @@
       if ("discoverSimilarAnchor" in patch && patch.discoverSimilarAnchor !== undefined) {
         discoverSimilarAnchor = patch.discoverSimilarAnchor;
       }
+      if ("discoverSemanticSearch" in patch && patch.discoverSemanticSearch !== undefined) {
+        discoverSemanticSearch = patch.discoverSemanticSearch;
+      }
       if (patch.unfilteredDecisionOffset !== undefined) unfilteredDecisionOffset = patch.unfilteredDecisionOffset;
       if (patch.queriedDecisionOffset !== undefined) queriedDecisionOffset = patch.queriedDecisionOffset;
       if (patch.discoverVisibleCount !== undefined) discoverVisibleCount = patch.discoverVisibleCount;
@@ -8322,6 +8671,7 @@
     selectedSeriesMode: SeriesMode = "all",
     selectedAuthorFamiliarity: AuthorFamiliarity = "all",
     selectedReleaseStatus: ReleaseStatus = "all",
+    selectedSearchMode: SearchMode = "literal",
     selectedSort: DiscoverSort = "score",
   ) {
     await discoverSession.fetchInitialFiltered(
@@ -8338,6 +8688,7 @@
       selectedSeriesMode,
       selectedAuthorFamiliarity,
       selectedReleaseStatus,
+      selectedSearchMode,
       selectedSort,
     );
   }
@@ -8713,6 +9064,409 @@
     selectedDigestIds = new Set();
     if (shouldRestoreFocus) {
       (digestSelectAllButtonEl ?? digestViewAllButtonEl)?.focus();
+    }
+  }
+
+  const selectedShortlistCount = $derived(selectedShortlistIds.size);
+  const selectedShortlistTags = $derived.by(() => {
+    if (!selectedShortlistIds.size) return [] as string[];
+    const selectedBooks = shortlistBooks.filter((book) =>
+      selectedShortlistIds.has(book.id),
+    );
+    return collectUniqueTags(selectedBooks);
+  });
+
+  $effect(() => {
+    if (activeView !== "saved" && (shortlistSelectMode || selectedShortlistIds.size > 0)) {
+      shortlistSelectMode = false;
+      selectedShortlistIds = new Set();
+      shortlistBulkTagInput = "";
+      shortlistBulkRemoveTag = "";
+      shortlistBulkError = "";
+    }
+  });
+
+  $effect(() => {
+    if (
+      shortlistBulkRemoveTag &&
+      !selectedShortlistTags.some(
+        (tag) => tag.toLowerCase() === shortlistBulkRemoveTag.toLowerCase(),
+      )
+    ) {
+      shortlistBulkRemoveTag = "";
+    }
+  });
+
+  function toggleShortlistSelectMode() {
+    if (shortlistSelectMode) {
+      exitShortlistSelectMode({ restoreFocus: false });
+      return;
+    }
+    shortlistSelectMode = true;
+    selectedShortlistIds = new Set();
+    shortlistBulkTagInput = "";
+    shortlistBulkRemoveTag = "";
+    shortlistBulkError = "";
+  }
+
+  function exitShortlistSelectMode(
+    options: { restoreFocus?: boolean } = { restoreFocus: true },
+  ) {
+    const hadFocusInside =
+      options.restoreFocus !== false &&
+      typeof document !== "undefined" &&
+      document.activeElement instanceof Node &&
+      ((shortlistBulkBarEl !== null &&
+        shortlistBulkBarEl.contains(document.activeElement)) ||
+        (document.activeElement instanceof HTMLElement &&
+          document.activeElement.hasAttribute("data-shortlist-select-checkbox")));
+    shortlistSelectMode = false;
+    selectedShortlistIds = new Set();
+    shortlistBulkTagInput = "";
+    shortlistBulkRemoveTag = "";
+    shortlistBulkError = "";
+    if (hadFocusInside) {
+      void tick().then(() => {
+        shortlistSelectToggleButtonEl?.focus({ preventScroll: true });
+      });
+    }
+  }
+
+  function toggleShortlistBook(id: number) {
+    shortlistBulkError = "";
+    const next = new Set(selectedShortlistIds);
+    if (next.has(id)) {
+      next.delete(id);
+    } else {
+      if (next.size >= MAX_BULK_CURATION_IDS) {
+        shortlistBulkError = `You can select up to ${MAX_BULK_CURATION_IDS} books at a time.`;
+        return;
+      }
+      next.add(id);
+    }
+    selectedShortlistIds = next;
+  }
+
+  function selectVisibleShortlistBooks(books: Array<{ id: number }>) {
+    const limited = books.slice(0, MAX_BULK_CURATION_IDS).map((book) => book.id);
+    selectedShortlistIds = new Set(limited);
+    shortlistBulkError =
+      books.length > MAX_BULK_CURATION_IDS
+        ? `Selected the first ${MAX_BULK_CURATION_IDS} visible books (maximum per batch).`
+        : "";
+  }
+
+  function clearShortlistSelection(
+    options: { restoreFocus?: boolean } = { restoreFocus: true },
+  ) {
+    const shouldRestoreFocus =
+      options.restoreFocus !== false &&
+      typeof document !== "undefined" &&
+      shortlistBulkClearButtonEl !== null &&
+      document.activeElement === shortlistBulkClearButtonEl;
+    selectedShortlistIds = new Set();
+    shortlistBulkRemoveTag = "";
+    shortlistBulkError = "";
+    if (shouldRestoreFocus) {
+      (shortlistBulkSelectAllButtonEl ?? shortlistBulkDoneButtonEl)?.focus();
+    }
+  }
+
+  async function applyShortlistBulkEdit(action: {
+    addTags?: string[];
+    removeTags?: string[];
+    removeFromShortlist?: boolean;
+  }) {
+    if (shortlistBulkPending) return;
+    const ids = [...selectedShortlistIds];
+    if (!ids.length) {
+      shortlistBulkError = "Select at least one book first.";
+      return;
+    }
+    const addTags = action.addTags ?? [];
+    const removeTags = action.removeTags ?? [];
+    const removeFromShortlist = Boolean(action.removeFromShortlist);
+    if (!addTags.length && !removeTags.length && !removeFromShortlist) return;
+
+    const capturedEpoch = bookTagsEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookTagsEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+
+    shortlistBulkPending = true;
+    shortlistBulkError = "";
+    try {
+      const response = await fetch("/api/recommendations/bulk-edit", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          ids,
+          add_tags: addTags,
+          remove_tags: removeTags,
+          remove_from_shortlist: removeFromShortlist,
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as Partial<
+        BulkRecommendationsEditResponse
+      > & { message?: string; detail?: string };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Bulk shortlist edit could not be saved."),
+        );
+      }
+
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      const decisions = Array.isArray(payload.decisions) ? payload.decisions : [];
+      const positions = Array.isArray(payload.positions) ? payload.positions : [];
+      const cappedCount = Number(payload.capped_count ?? 0);
+
+      // Single-pass bookTagsOverrides update
+      const tagChangedItems = items.filter((item) => {
+        const prev = item.previous_tags ?? [];
+        const next = item.tags ?? [];
+        return (
+          prev.length !== next.length || prev.some((tag, idx) => tag !== next[idx])
+        );
+      });
+      if (tagChangedItems.length > 0) {
+        const nextTagOverrides: Record<number, string[]> = { ...bookTagsOverrides };
+        for (const item of tagChangedItems) {
+          nextTagOverrides[item.id] = normalizePersonalTags(item.tags);
+        }
+        bookTagsOverrides = nextTagOverrides;
+      }
+
+      if (removeFromShortlist) {
+        const removedItems = items.filter(
+          (item) => item.status !== item.previous_status,
+        );
+        if (removedItems.length > 0) {
+          const fallbackSnapshots = new Map<number, PageBook>();
+          for (const item of removedItems) {
+            const book = allBooks.find((entry) => entry.id === item.id);
+            if (!book) continue;
+            const snapshotBook: PageBook = { ...book };
+            fallbackSnapshots.set(item.id, snapshotBook);
+            if (book.status !== "read") {
+              const discoverIndex = additionalDiscoverBooks.findIndex(
+                (entry) => entry.id === item.id,
+              );
+              const discoverViewIndex = unfilteredDiscoverBooks.findIndex(
+                (entry) => entry.id === item.id,
+              );
+              const filteredDiscoverIndex =
+                filteredDiscoverLoadedKey !== "" &&
+                filteredDiscoverLoadedKey === activeDiscoverFilterKey
+                  ? discoverBooks.findIndex((entry) => entry.id === item.id)
+                  : -1;
+              const filteredDiscoverKey =
+                filteredDiscoverIndex >= 0 ? filteredDiscoverLoadedKey : "";
+              const decisionIndex = additionalDecisionBooks.findIndex(
+                (entry) => entry.id === item.id,
+              );
+              const decisionViewIndex = unfilteredDecisionBooks.findIndex(
+                (entry) => entry.id === item.id,
+              );
+              const queriedDecisionIndex = queriedDecisionBooks.findIndex(
+                (entry) => entry.id === item.id,
+              );
+              const queriedDecisionKey = queriedDecisionLoadedKey;
+              undoBookSnapshots.set(item.id, {
+                book: { ...snapshotBook, recommendation_run_id: "" },
+                previousStatus: book.status,
+                sliceRunIds: captureSliceRunIds(item.id),
+                discoverIndex,
+                discoverViewIndex,
+                filteredDiscoverIndex,
+                filteredDiscoverKey,
+                decisionIndex,
+                decisionViewIndex,
+                queriedDecisionIndex,
+                queriedDecisionKey,
+              });
+            }
+          }
+          commitBookStatusDeltas(
+            removedItems.map((item) => ({
+              id: item.id,
+              status: item.status,
+              shortlist_position: null,
+            })),
+            fallbackSnapshots,
+            { skipRefill: true },
+          );
+          if (positions.length > 0) {
+            applyShortlistPositions(positions);
+          }
+
+          const removedSet = new Set(removedItems.map((item) => item.id));
+          const remainingSelected = new Set(
+            [...selectedShortlistIds].filter((id) => !removedSet.has(id)),
+          );
+          selectedShortlistIds = remainingSelected;
+          void refreshCurrentView();
+          void tick().then(() => {
+            if (typeof document !== "undefined" && isFocusLost()) {
+              (
+                shortlistBulkSelectAllButtonEl ??
+                shortlistBulkDoneButtonEl ??
+                shortlistSelectToggleButtonEl
+              )?.focus({ preventScroll: true });
+            }
+          });
+        }
+      }
+
+      if (addTags.length > 0) {
+        shortlistBulkTagInput = "";
+      }
+      if (removeTags.length > 0) {
+        shortlistBulkRemoveTag = "";
+      }
+
+      const updatedCount = Number(payload.updated ?? 0);
+      const capSuffix =
+        cappedCount > 0
+          ? ` ${cappedCount} ${cappedCount === 1 ? "book" : "books"} reached the ${MAX_PERSONAL_TAGS}-tag limit.`
+          : "";
+
+      let summaryMessage = "";
+      let undoLabel = "this bulk edit";
+      if (removeFromShortlist) {
+        const removedCount = decisions.length;
+        summaryMessage =
+          removedCount > 0
+            ? `Removed ${removedCount} ${removedCount === 1 ? "book" : "books"} from your shortlist.${capSuffix}`
+            : `No shortlisted books were removed.${capSuffix}`;
+        undoLabel = `removing ${removedCount} ${removedCount === 1 ? "book" : "books"} from shortlist`;
+      } else if (addTags.length > 0 && removeTags.length === 0) {
+        summaryMessage =
+          updatedCount > 0
+            ? `Added ${addTags.length === 1 ? `“${addTags[0]}”` : `${addTags.length} tags`} to ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.${capSuffix}`
+            : `All selected books already had ${addTags.length === 1 ? `“${addTags[0]}”` : "those tags"}.${capSuffix}`;
+        undoLabel = `adding tags to ${updatedCount} ${updatedCount === 1 ? "book" : "books"}`;
+      } else if (removeTags.length > 0 && addTags.length === 0) {
+        summaryMessage =
+          updatedCount > 0
+            ? `Removed ${removeTags.length === 1 ? `“${removeTags[0]}”` : `${removeTags.length} tags`} from ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
+            : `None of the selected books had ${removeTags.length === 1 ? `“${removeTags[0]}”` : "those tags"}.`;
+        undoLabel = `removing tags from ${updatedCount} ${updatedCount === 1 ? "book" : "books"}`;
+      } else {
+        summaryMessage = `Updated ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.${capSuffix}`;
+      }
+
+      if (removeFromShortlist && decisions.length > 0 && tagChangedItems.length === 0) {
+        notifications.applyForm({
+          message: summaryMessage,
+          undo_decisions: decisions,
+          undo_label: undoLabel,
+          profileId: capturedProfileId,
+        });
+      } else if (tagChangedItems.length > 0) {
+        const undoKey = `shortlist-bulk-undo-${++shortlistBulkUndoCounter}`;
+        notifications.applyForm({
+          message: summaryMessage,
+          undo_bulk_edit: {
+            key: undoKey,
+            tagSnapshots: tagChangedItems.map((item) => ({
+              id: item.id,
+              tags: item.previous_tags,
+            })),
+            ...(decisions.length ? { decisions } : {}),
+          },
+          undo_label: undoLabel,
+          profileId: capturedProfileId,
+        });
+      } else {
+        announceActionSuccess(summaryMessage);
+      }
+    } catch (error) {
+      if (isStale()) return;
+      shortlistBulkError =
+        error instanceof Error
+          ? error.message
+          : "Bulk shortlist edit could not be saved.";
+    } finally {
+      if (!isStale()) {
+        shortlistBulkPending = false;
+      }
+    }
+  }
+
+  function submitShortlistBulkAddTags() {
+    const parsed = parseBulkTagInput(shortlistBulkTagInput);
+    if (!parsed.ok) {
+      shortlistBulkError = parsed.message;
+      return;
+    }
+    void applyShortlistBulkEdit({ addTags: parsed.tags });
+  }
+
+  function submitShortlistBulkRemoveTag() {
+    if (!shortlistBulkRemoveTag.trim()) {
+      shortlistBulkError = "Choose a tag to remove.";
+      return;
+    }
+    void applyShortlistBulkEdit({ removeTags: [shortlistBulkRemoveTag] });
+  }
+
+  async function undoShortlistBulkEdit(banner: UndoBanner) {
+    const bulk = banner.bulkEditUndo;
+    if (!bulk || isPending(banner.key)) return;
+    const capturedEpoch = bookTagsEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookTagsEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingActions);
+    nextPending.add(banner.key);
+    pendingActions = nextPending;
+    try {
+      if (bulk.tagSnapshots.length > 0) {
+        const response = await fetch("/api/recommendations/bulk-edit", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify({
+            restore_items: bulk.tagSnapshots,
+          }),
+        });
+        const payload = (await response.json().catch(() => ({}))) as Partial<
+          BulkRecommendationsEditResponse
+        > & { message?: string; detail?: string };
+        if (isStale()) return;
+        if (!response.ok) {
+          throw new Error(
+            payloadErrorMessage(payload, "Bulk shortlist edit could not be undone."),
+          );
+        }
+        const restoredItems = Array.isArray(payload.items) ? payload.items : [];
+        const nextTagOverrides: Record<number, string[]> = { ...bookTagsOverrides };
+        for (const item of restoredItems) {
+          nextTagOverrides[item.id] = normalizePersonalTags(item.tags);
+        }
+        bookTagsOverrides = nextTagOverrides;
+      }
+      notifications.dismissUndo(banner.key);
+      announceActionSuccess("Restored previous tags.");
+    } catch (error) {
+      if (isStale()) return;
+      notifications.announceError(
+        error instanceof Error
+          ? error.message
+          : "Bulk shortlist edit could not be undone.",
+      );
+    } finally {
+      const cleaned = new Set(pendingActions);
+      cleaned.delete(banner.key);
+      pendingActions = cleaned;
     }
   }
 
@@ -9859,6 +10613,7 @@
     const key = activeDiscoverFilterKey;
     const loadedKey = untrack(() => filteredDiscoverLoadedKey);
     const searchQuery = discoverSearch.trim();
+    const selectedSearchMode = discoverSearchMode;
     const selectedGenre = discoverGenre.trim();
     const selectedLength = discoverLength;
     const selectedExcludeGenres = [...discoverExcludedGenres];
@@ -9888,6 +10643,7 @@
       filteredDiscoverHasMore = false;
       filteredDiscoverLoadedKey = "";
       filteredDiscoverCommitted = false;
+      discoverSemanticSearch = null;
       previousDiscoverFilterSourceId = selectedSourceId;
       previousDiscoverFilterSimilarKey = selectedSimilarKey;
       previousDiscoverFilterExcludeKey = selectedExcludeKey;
@@ -9896,6 +10652,7 @@
       previousDiscoverFilterSeriesMode = selectedSeriesMode;
       previousDiscoverFilterAuthorFamiliarity = selectedAuthorFamiliarity;
       previousDiscoverFilterReleaseStatus = selectedReleaseStatus;
+      previousDiscoverFilterSearchMode = selectedSearchMode;
       previousDiscoverFilterSort = selectedSort;
       if (!inDiscover && untrack(() => discoverRunRetryMode) === "pagination") {
         discoverLoading = false;
@@ -9955,6 +10712,8 @@
       previousDiscoverFilterAuthorFamiliarity !== selectedAuthorFamiliarity;
     const releaseStatusChanged =
       previousDiscoverFilterReleaseStatus !== selectedReleaseStatus;
+    const searchModeChanged =
+      previousDiscoverFilterSearchMode !== selectedSearchMode;
     const sortChanged = previousDiscoverFilterSort !== selectedSort;
     previousDiscoverFilterSourceId = selectedSourceId;
     previousDiscoverFilterSimilarKey = selectedSimilarKey;
@@ -9962,6 +10721,7 @@
     previousDiscoverFilterSeriesMode = selectedSeriesMode;
     previousDiscoverFilterAuthorFamiliarity = selectedAuthorFamiliarity;
     previousDiscoverFilterReleaseStatus = selectedReleaseStatus;
+    previousDiscoverFilterSearchMode = selectedSearchMode;
     previousDiscoverFilterSort = selectedSort;
     if (discoverSession.getInFlightFilterKey() === key) return;
     if (loadedKey === key) {
@@ -9978,6 +10738,7 @@
       seriesModeChanged ||
       authorFamiliarityChanged ||
       releaseStatusChanged ||
+      searchModeChanged ||
       sortChanged ||
       (loadedKey === "" &&
         !searchQuery &&
@@ -10011,6 +10772,7 @@
         selectedSeriesMode,
         selectedAuthorFamiliarity,
         selectedReleaseStatus,
+        selectedSearchMode,
         selectedSort,
       );
       return;
@@ -10031,6 +10793,7 @@
         selectedSeriesMode,
         selectedAuthorFamiliarity,
         selectedReleaseStatus,
+        selectedSearchMode,
         selectedSort,
       );
     }, delay);
@@ -10038,6 +10801,111 @@
       if (discoverFilterDebounceTimer) {
         clearTimeout(discoverFilterDebounceTimer);
         discoverFilterDebounceTimer = null;
+      }
+    };
+  });
+
+  $effect(() => {
+    if (savedSemanticDebounceTimer) {
+      clearTimeout(savedSemanticDebounceTimer);
+      savedSemanticDebounceTimer = null;
+    }
+    const inSaved = activeView === "saved";
+    const key = activeSavedSemanticKey;
+    const searchQuery = savedSearch.trim();
+    const selectedGenre = savedGenre.trim();
+    const selectedExcludeGenres = [...savedExcludedGenres];
+    const selectedPublishedAfter = savedPublishedAfter;
+    const selectedPublishedBefore = savedPublishedBefore;
+    const selectedLength = savedLength;
+    const selectedSeriesMode = savedSeriesMode;
+    const selectedAuthorFamiliarity = savedAuthorFamiliarity;
+    const selectedReleaseStatus = savedReleaseStatus;
+    if (!key) {
+      savedSemanticAbortController?.abort();
+      savedSemanticAbortController = null;
+      savedSemanticBooks = [];
+      savedSemanticMeta = null;
+      savedSemanticLoadedKey = "";
+      savedSemanticLoading = false;
+      savedSemanticError = "";
+      return;
+    }
+    if (!inSaved || !hydratedSlices.saved) {
+      return;
+    }
+    if (untrack(() => savedSemanticLoadedKey) === key) {
+      return;
+    }
+    const capturedProfileId = data.user?.profile_id ?? "";
+    const runFetch = () => {
+      void runPagedRecommendationsRequest<PageBook>({
+        query: {
+          status: "saved",
+          limit: 24,
+          offset: 0,
+          search: searchQuery,
+          searchMode: "semantic",
+          genre: selectedGenre,
+          ...(normalizeBookLength(selectedLength)
+            ? { length: normalizeBookLength(selectedLength) }
+            : {}),
+          ...(selectedExcludeGenres.length > 0
+            ? { excludeGenres: selectedExcludeGenres }
+            : {}),
+          ...(selectedSeriesMode !== "all"
+            ? { seriesMode: selectedSeriesMode }
+            : {}),
+          ...(selectedAuthorFamiliarity !== "all"
+            ? { authorFamiliarity: selectedAuthorFamiliarity }
+            : {}),
+          ...(selectedPublishedAfter !== null
+            ? { publishedAfter: selectedPublishedAfter }
+            : {}),
+          ...(selectedPublishedBefore !== null
+            ? { publishedBefore: selectedPublishedBefore }
+            : {}),
+          ...(selectedReleaseStatus !== "all"
+            ? { releaseStatus: selectedReleaseStatus }
+            : {}),
+        },
+        headers: profileHeaders,
+        fallbackError: "Shortlist search could not be loaded.",
+        getController: () => savedSemanticAbortController,
+        setController: (controller) => {
+          savedSemanticAbortController = controller;
+        },
+        setLoading: (loading) => {
+          savedSemanticLoading = loading;
+        },
+        setError: (message) => {
+          savedSemanticError = message;
+        },
+        isCurrent: () =>
+          activeView === "saved" &&
+          activeSavedSemanticKey === key &&
+          (data.user?.profile_id ?? "") === capturedProfileId,
+        onSuccess: (result) => {
+          savedSemanticBooks = result.items;
+          savedSemanticMeta = result.semanticSearch ?? null;
+          savedSemanticLoadedKey = key;
+          savedSemanticError = "";
+        },
+        onError: () => {
+          savedSemanticBooks = [];
+          savedSemanticMeta = null;
+          savedSemanticLoadedKey = "";
+        },
+      });
+    };
+    savedSemanticDebounceTimer = setTimeout(() => {
+      savedSemanticDebounceTimer = null;
+      runFetch();
+    }, FILTER_DEBOUNCE_MS);
+    return () => {
+      if (savedSemanticDebounceTimer) {
+        clearTimeout(savedSemanticDebounceTimer);
+        savedSemanticDebounceTimer = null;
       }
     };
   });
@@ -10483,7 +11351,8 @@
     const viewHasFilter = Boolean(
       viewSearch.trim() ||
         viewGenre.trim() ||
-        (view === "saved" && savedTag.trim()) ||
+        (view === "saved" &&
+          (savedTag.trim() || savedOwnedOnly || savedBookFormat !== "")) ||
         viewLength !== "" ||
         excludedGenresForView(view).length > 0 ||
         (view === "discover" && !digestVisible
@@ -10886,6 +11755,22 @@
                           Undo
                         </button>
                       </form>
+                    {:else if banner.bulkEditUndo}
+                      <div class="mt-3">
+                        <button
+                          type="button"
+                          class="btn btn-sm min-h-9 preset-tonal-primary"
+                          data-undo-button={banner.key}
+                          data-shortlist-bulk-undo-btn
+                          disabled={isPending(banner.key)}
+                          aria-busy={isPending(banner.key)}
+                          aria-label={`Undo ${banner.undo_label ?? "this bulk edit"}`}
+                          onclick={() => void undoShortlistBulkEdit(banner)}
+                        >
+                          {#if isPending(banner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
+                          Undo
+                        </button>
+                      </div>
                     {:else if banner.mutedGenre}
                       {@const mutedGenre = banner.mutedGenre}
                       <form
@@ -11213,10 +12098,24 @@
                     oninput={(event) => setSearchForView(view, event.currentTarget.value)}
                     class="input-ghost min-h-11 min-w-0 flex-1 self-stretch"
                     aria-label={view === "saved" ? "Search shortlist" : view === "decisions" && decisionFilter === "read" ? "Search reading history" : view === "decisions" ? "Search past decisions" : "Search recommendations"}
-                    placeholder={view === "saved" ? "Search shortlist or notes" : view === "decisions" ? "Search history or notes" : "Search books"}
+                    placeholder={(view === "discover" && !digestVisible || view === "saved") && searchModeForView(view) === "semantic" ? "Describe a mood, theme, or vibe" : view === "saved" ? "Search shortlist or notes" : view === "decisions" ? "Search history or notes" : "Search books"}
                   />
                 </label>
-                {#if viewSearch}<button type="button" class="btn-icon btn-icon-sm mr-1.5 min-h-8 min-w-8 shrink-0 preset-tonal-surface" aria-label="Clear book search" onclick={() => setSearchForView(view, "")}><X size={15} /></button>{/if}
+                {#if viewSearch}<button type="button" class="btn-icon btn-icon-sm mr-1 min-h-8 min-w-8 shrink-0 preset-tonal-surface" aria-label="Clear book search" onclick={() => setSearchForView(view, "")}><X size={15} /></button>{/if}
+                {#if (view === "discover" && !digestVisible) || view === "saved"}
+                  {@const isSemanticSearch = searchModeForView(view) === "semantic"}
+                  <button
+                    type="button"
+                    data-semantic-search-toggle
+                    aria-pressed={isSemanticSearch}
+                    aria-label={isSemanticSearch ? "Semantic mood search enabled; switch to literal text search" : "Switch to semantic mood search"}
+                    class={`focus-ring btn mr-1.5 min-h-8 shrink-0 gap-1.5 px-2.5 text-xs font-medium ${isSemanticSearch ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                    onclick={() => toggleSearchModeForView(view)}
+                  >
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>Semantic</span>
+                  </button>
+                {/if}
               </div>
               {#if viewGenres.length && !(view === "decisions" && decisionFilter === "read")}
                 <LabeledSelect
@@ -11372,6 +12271,31 @@
               {#if view === "saved"}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass={`select mt-1 min-h-11 w-full ${savedBookFormat ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                  label="Format"
+                  srLabel="for shortlist"
+                  bind:value={() => savedBookFormat, (next) => setSavedBookFormat(next)}
+                >
+                  <option value="">Any format</option>
+                  {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
+                    <option value={opt.value}>{opt.label}</option>
+                  {/each}
+                </LabeledSelect>
+                <button
+                  type="button"
+                  data-shortlist-owned-only
+                  aria-pressed={savedOwnedOnly}
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                    savedOwnedOnly
+                      ? "border-primary-500/60 preset-tonal-primary"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => setSavedOwnedOnly(!savedOwnedOnly)}
+                >
+                  Owned only
+                </button>
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
                   selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
                   label="Sort by"
                   srLabel="for shortlist"
@@ -11399,6 +12323,18 @@
                 >
                   <Shuffle size={15} aria-hidden="true" /> Pick one for me
                 </button>
+                {#if shortlistBooks.length > 0}
+                  <button
+                    bind:this={shortlistSelectToggleButtonEl}
+                    type="button"
+                    data-shortlist-select-toggle
+                    class={`btn btn-sm btn-reflow min-h-11 shrink-0 ${shortlistSelectMode ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+                    aria-pressed={shortlistSelectMode}
+                    onclick={toggleShortlistSelectMode}
+                  >
+                    <Check size={15} aria-hidden="true" /> {shortlistSelectMode ? "Done selecting" : "Select"}
+                  </button>
+                {/if}
               {/if}
           </div>
         </section>
@@ -11620,6 +12556,39 @@
             </button>
           </div>
         {/if}
+        {#if ((view === "discover" && !digestVisible && discoverSearchMode === "semantic" && discoverSearch.trim() !== "" && discoverSemanticSearch?.status === "fallback") || (view === "saved" && savedSearchMode === "semantic" && savedSearch.trim() !== "" && savedSemanticMeta?.status === "fallback"))}
+          {@const activeSemanticFallback = view === "saved" ? savedSemanticMeta : discoverSemanticSearch}
+          <div
+            data-semantic-search-notice
+            class="mb-6 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-sm text-surface-700-300 sm:px-0"
+          >
+            <span>
+              {#if activeSemanticFallback?.reason === "unsupported_backend"}
+                Semantic search requires a dense embedding provider (such as FastEmbed, Ollama, or an OpenAI-compatible endpoint). Showing literal text matches instead.
+              {:else}
+                Semantic search is temporarily unavailable from your embedding provider. Showing literal text matches instead.
+              {/if}
+            </span>
+            {#if activeSemanticFallback?.reason === "unsupported_backend"}
+              <button
+                type="button"
+                data-semantic-settings-link
+                class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+                onclick={goToEmbeddingSettings}
+              >
+                Open Settings
+              </button>
+            {/if}
+            <button
+              type="button"
+              data-semantic-switch-literal
+              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+              onclick={() => setSearchModeForView(view, "literal")}
+            >
+              Switch to literal search
+            </button>
+          </div>
+        {/if}
         {#if (view === "discover" || view === "saved") && !digestVisible && viewAuthorFamiliarity === "followed_authors"}
           <div
             data-followed-authors-strip
@@ -11697,6 +12666,133 @@
               {/if}
               <button bind:this={digestViewAllButtonEl} type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" onclick={exitDigestMode}>View all</button>
             </div>
+          </section>
+        {/if}
+        {#if view === "saved" && shortlistSelectMode}
+          <section
+            bind:this={shortlistBulkBarEl}
+            data-shortlist-bulk-bar
+            class="mb-6 flex flex-col gap-3 rounded-2xl border border-secondary-500/30 preset-tonal-secondary p-4"
+            aria-label="Shortlist bulk actions"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="badge preset-filled-secondary-500 tabular-nums" data-shortlist-selected-count>
+                  {selectedShortlistCount} selected
+                </span>
+                <button
+                  bind:this={shortlistBulkSelectAllButtonEl}
+                  type="button"
+                  data-shortlist-select-all
+                  class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                  disabled={shortlistBulkPending || viewVisibleBooks.length === 0}
+                  onclick={() => selectVisibleShortlistBooks(viewVisibleBooks)}
+                >
+                  Select all visible
+                </button>
+                {#if selectedShortlistCount > 0}
+                  <button
+                    bind:this={shortlistBulkClearButtonEl}
+                    type="button"
+                    data-shortlist-clear-selection
+                    class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                    disabled={shortlistBulkPending}
+                    onclick={() => clearShortlistSelection()}
+                  >
+                    Clear selection
+                  </button>
+                {/if}
+              </div>
+              <button
+                bind:this={shortlistBulkDoneButtonEl}
+                type="button"
+                data-shortlist-select-done
+                class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                disabled={shortlistBulkPending}
+                onclick={() => exitShortlistSelectMode({ restoreFocus: true })}
+              >
+                Done
+              </button>
+            </div>
+            <div class="flex flex-wrap items-end gap-2.5">
+              <form
+                class="flex min-w-0 flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+                onsubmit={(event) => {
+                  event.preventDefault();
+                  submitShortlistBulkAddTags();
+                }}
+              >
+                <label class="block min-w-[12rem] flex-1 text-xs font-medium text-surface-800-200">
+                  <span>Add tags (comma-separated)</span>
+                  <input
+                    type="text"
+                    data-shortlist-bulk-add-input
+                    list="shortlist-bulk-tag-suggestions"
+                    class="input mt-1 min-h-10 w-full preset-tonal-surface"
+                    placeholder="e.g. summer, book club"
+                    bind:value={shortlistBulkTagInput}
+                    disabled={shortlistBulkPending}
+                  />
+                </label>
+                <button
+                  type="submit"
+                  data-shortlist-bulk-add-btn
+                  class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-filled-primary-500"
+                  disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                  aria-busy={shortlistBulkPending}
+                >
+                  {#if shortlistBulkPending}<RefreshCw size={14} class="animate-spin" />{:else}<Tag size={14} aria-hidden="true" />{/if}
+                  Add tags
+                </button>
+              </form>
+              <datalist id="shortlist-bulk-tag-suggestions">
+                {#each savedTags as tag (tag)}
+                  <option value={tag}></option>
+                {/each}
+              </datalist>
+              {#if selectedShortlistTags.length > 0}
+                <div class="flex flex-wrap items-end gap-2">
+                  <label class="block min-w-[10rem] text-xs font-medium text-surface-800-200">
+                    <span>Remove tag</span>
+                    <select
+                      data-shortlist-bulk-remove-select
+                      class="select mt-1 min-h-10 w-full preset-tonal-surface"
+                      bind:value={shortlistBulkRemoveTag}
+                      disabled={shortlistBulkPending}
+                    >
+                      <option value="">Choose tag…</option>
+                      {#each selectedShortlistTags as tag (tag)}
+                        <option value={tag}>{tag}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    data-shortlist-bulk-remove-tag-btn
+                    class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                    disabled={shortlistBulkPending || !shortlistBulkRemoveTag}
+                    onclick={submitShortlistBulkRemoveTag}
+                  >
+                    Remove tag
+                  </button>
+                </div>
+              {/if}
+              <button
+                type="button"
+                data-shortlist-bulk-remove-books-btn
+                class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-error"
+                disabled={shortlistBulkPending || selectedShortlistCount === 0}
+                aria-busy={shortlistBulkPending}
+                onclick={() => void applyShortlistBulkEdit({ removeFromShortlist: true })}
+              >
+                <Bookmark size={14} aria-hidden="true" /> Remove from shortlist
+              </button>
+            </div>
+            {#if shortlistBulkError}
+              <p class="text-xs font-medium text-error-700-300" role="alert" data-shortlist-bulk-error>
+                {shortlistBulkError}
+              </p>
+            {/if}
           </section>
         {/if}
         {#if viewInitialLoading && viewVisibleBooks.length > 0}
@@ -12054,6 +13150,17 @@
                         aria-label={`Select ${book.title} for shortlist`}
                       />
                     </label>
+                  {:else if view === "saved" && shortlistSelectMode}
+                    <label class="grid size-8 shrink-0 cursor-pointer place-items-center preset-filled-surface-50-950 opacity-90 shadow-lg sm:absolute sm:left-3 sm:top-3 sm:z-30" title={`Select ${book.title}`}>
+                      <input
+                        class="checkbox size-6 accent-secondary-500"
+                        type="checkbox"
+                        data-shortlist-select-checkbox={book.id}
+                        checked={selectedShortlistIds.has(book.id)}
+                        onchange={() => toggleShortlistBook(book.id)}
+                        aria-label={`Select ${book.title}`}
+                      />
+                    </label>
                   {/if}
                   <span class="badge badge-sm preset-filled-primary-500 sm:hidden" title="Relative ranking score, not a probability or star rating">Rank {formattedRank}</span>
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
@@ -12280,6 +13387,53 @@
                       <p role="alert" class="mt-1 text-[11px] font-medium leading-4 text-error-600-400">{tagError}</p>
                     {/if}
                   </div>
+                {/if}
+                {#if view === "saved"}
+                  {@const bookOwned = Boolean(book.owned)}
+                  {@const bookFormat = normalizeBookFormat(book.book_format) ?? ""}
+                  {@const bookMetaPending = pendingBookMetadataIds.has(book.id)}
+                  {@const bookMetaError = bookMetadataErrors[book.id] ?? ""}
+                  <div class="flex flex-wrap items-center gap-2 pt-1" data-book-owned-format-controls={book.id}>
+                    <button
+                      type="button"
+                      data-book-owned-toggle={book.id}
+                      aria-pressed={bookOwned}
+                      aria-busy={bookMetaPending}
+                      disabled={bookMetaPending}
+                      aria-label={bookOwned
+                        ? `Owned · Mark ${book.title} as not owned`
+                        : `Mark ${book.title} as owned`}
+                      class={`btn btn-xs btn-reflow min-h-9 border ${
+                        bookOwned
+                          ? "border-primary-500/60 preset-tonal-primary"
+                          : "border-surface-400-600/40 preset-tonal-surface"
+                      }`}
+                      onclick={() => void updateBookOwnedAndFormat(book, { owned: !bookOwned })}
+                    >
+                      {bookOwned ? "Owned" : "Not owned"}
+                    </button>
+                    <select
+                      data-book-format-select={book.id}
+                      aria-label={`Format for ${book.title}`}
+                      disabled={bookMetaPending}
+                      value={bookFormat}
+                      onchange={(event) => {
+                        const nextVal = (event.currentTarget as HTMLSelectElement).value;
+                        void updateBookOwnedAndFormat(book, {
+                          book_format: normalizeBookFormat(nextVal),
+                        });
+                      }}
+                      class="select min-h-9 max-w-36 rounded-lg px-2 py-1 text-xs preset-tonal-surface"
+                    >
+                      <option value="">Format…</option>
+                      {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
+                        <option value={opt.value}>{opt.label}</option>
+                      {/each}
+                    </select>
+                  </div>
+                  {#if bookMetaError}
+                    <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{bookMetaError}</p>
+                  {/if}
                 {/if}
                 {#if book.status === "saved" || book.status === "imported" || book.status === "maybe_later" || book.status === "rejected" || book.status === "dnf"}
                   {@const savedNote = book.note ?? ""}

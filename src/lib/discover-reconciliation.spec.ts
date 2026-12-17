@@ -3709,4 +3709,151 @@ describe("+page.svelte UI form wiring & multi-click Discover session flow", () =
     expect(unloadedFiltered.workspaceDigestBooks).toBeUndefined();
     expect(unloadedFiltered.removedDigestCount).toBe(0);
   });
+
+  it("preserves both searchMode=semantic and sort=release_asc across reloadFiltered and loadMore pagination", async () => {
+    const requestedUrls: string[] = [];
+    const page1Meta = {
+      requested_mode: "semantic" as const,
+      effective_mode: "semantic" as const,
+      status: "active" as const,
+      reason: null,
+      backend: "fastembed",
+      model: "BAAI/bge-small-en-v1.5",
+      cached: false,
+    };
+    const page2Meta = { ...page1Meta, cached: true };
+
+    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requestedUrls.push(url);
+      if (requestedUrls.length === 1) {
+        return new Response(
+          JSON.stringify({
+            items: [makeBook(911, "recommended", "run-sem-rel-1")],
+            has_more: true,
+            recommendation_run_id: "run-sem-rel-1",
+            semantic_search: page1Meta,
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-bookward-semantic-search": JSON.stringify(page1Meta),
+            },
+          },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          items: [makeBook(912, "recommended", "run-sem-rel-1")],
+          has_more: false,
+          recommendation_run_id: "run-sem-rel-1",
+          semantic_search: page2Meta,
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-bookward-semantic-search": JSON.stringify(page2Meta),
+          },
+        },
+      );
+    }) as unknown as typeof fetch;
+
+    const filterKey = "cozy space\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000release_asc\u0000semantic";
+    let filteredBooks: TestBook[] = [];
+    let filteredOffset = 0;
+    let filteredHasMore = false;
+    let filteredLoadedKey = "";
+    let discoverVisibleCount = 1;
+    let discoverSemanticSearch: unknown = null;
+
+    const controller = createDiscoverSessionController<TestBook>({
+      pageSize: 1,
+      initialLimit: 24,
+      fetchFn,
+      getContext: () => ({
+        profileId: "profile-a",
+        headers: { "x-bookward-profile": "profile-a" },
+        activeView: "discover",
+        hasActiveFilter: true,
+        activeFilterKey: filterKey,
+        search: "cozy space",
+        searchMode: "semantic",
+        genre: "",
+        sourceId: null,
+        sort: "release_asc",
+        digestRequested: false,
+        ssrRunId: "unfiltered-run-9999",
+      }),
+      getSlices: () => ({
+        workspaceBooks: [],
+        workspaceDecisions: [],
+        workspaceDigestBooks: undefined,
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: filteredBooks,
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+        unfilteredDiscoverOffset: 0,
+        unfilteredDiscoverHasMore: false,
+        filteredDiscoverOffset: filteredOffset,
+        filteredDiscoverHasMore: filteredHasMore,
+        filteredDiscoverLoadedKey: filteredLoadedKey,
+        unfilteredDecisionOffset: 0,
+        queriedDecisionOffset: 0,
+        discoverVisibleCount,
+        discoverViewCount: filteredBooks.length,
+        activeRunIdOverride: "unfiltered-run-9999",
+        discoverSessionInitializedOverride: true,
+        discoverLoading: false,
+        filteredDiscoverPending: false,
+        bookStatusOverrides: {},
+        pendingOverrideIds: new Set(),
+        queriedDecisionApiStatus: "decisions",
+        hasLoadedQueriedDecisions: false,
+      }),
+      applyState: (patch) => {
+        if (patch.filteredDiscoverBooks !== undefined) {
+          filteredBooks = patch.filteredDiscoverBooks;
+        }
+        if (patch.filteredDiscoverOffset !== undefined) {
+          filteredOffset = patch.filteredDiscoverOffset;
+        }
+        if (patch.filteredDiscoverHasMore !== undefined) {
+          filteredHasMore = patch.filteredDiscoverHasMore;
+        }
+        if (patch.filteredDiscoverLoadedKey !== undefined) {
+          filteredLoadedKey = patch.filteredDiscoverLoadedKey;
+        }
+        if (patch.discoverVisibleCount !== undefined) {
+          discoverVisibleCount = patch.discoverVisibleCount;
+        }
+        if ("discoverSemanticSearch" in patch) {
+          discoverSemanticSearch = patch.discoverSemanticSearch;
+        }
+      },
+    });
+
+    await controller.reloadFiltered();
+    const firstUrl = new URL(`http://bookward.test${requestedUrls[0]}`);
+    expect(firstUrl.searchParams.get("search")).toBe("cozy space");
+    expect(firstUrl.searchParams.get("search_mode")).toBe("semantic");
+    expect(firstUrl.searchParams.get("sort")).toBe("release_asc");
+    expect(firstUrl.searchParams.get("offset")).toBe("0");
+    expect(firstUrl.searchParams.has("seed_run_id")).toBe(false);
+    expect(filteredBooks.map((book) => book.id)).toEqual([911]);
+    expect(discoverSemanticSearch).toEqual(page1Meta);
+
+    await controller.loadMore();
+    const secondUrl = new URL(`http://bookward.test${requestedUrls[1]}`);
+    expect(secondUrl.searchParams.get("search")).toBe("cozy space");
+    expect(secondUrl.searchParams.get("search_mode")).toBe("semantic");
+    expect(secondUrl.searchParams.get("sort")).toBe("release_asc");
+    expect(secondUrl.searchParams.get("offset")).toBe("1");
+    expect(secondUrl.searchParams.get("seed_run_id")).toBe("run-sem-rel-1");
+    expect(filteredBooks.map((book) => book.id)).toEqual([911, 912]);
+    expect(filteredHasMore).toBe(false);
+    expect(discoverSemanticSearch).toEqual(page2Meta);
+  });
 });

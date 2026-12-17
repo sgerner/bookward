@@ -112,7 +112,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		expect(body).toContain('<label for="genre-filter" class="block">Genre');
 	});
 
-	it('wires all fifteen filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
+	it('wires all seventeen filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
 		const pageOnlySource = readFileSync(
 			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
 			'utf8',
@@ -125,7 +125,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		);
 		const pageSource = `${pageOnlySource}\n${historyPanelMarkup}`;
 		const selects = collectLabeledSelects(parse(pageSource, { modern: true }).fragment);
-		expect(selects).toHaveLength(15);
+		expect(selects).toHaveLength(17);
 
 		const wiredBindings = selects.map((select) => {
 			expect(
@@ -202,6 +202,10 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 				boundState: 'bind:value={() => discoverSort, (next) => setDiscoverSort(next)}',
 			},
 			{
+				label: 'Format',
+				boundState: 'bind:value={() => savedBookFormat, (next) => setSavedBookFormat(next)}',
+			},
+			{
 				label: 'Sort by',
 				boundState:
 					'bind:value={() => shortlistSort, (next) => setShortlistSort(next)}',
@@ -210,6 +214,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 			{ label: 'Source', boundState: 'readingHistorySourceFilter' },
 			{ label: 'Tag', boundState: 'readingHistoryTagFilter' },
 			{ label: 'Recommendations', boundState: 'readingHistoryExclusionFilter' },
+			{ label: 'Format', boundState: 'readingHistoryFormatFilter' },
 			{ label: 'Sort by', boundState: 'readingHistorySort' },
 		]);
 	});
@@ -748,7 +753,7 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 				await new Promise((r) => setTimeout(r, 40));
 				window.__flush();
 
-				const selects = Array.from(document.querySelectorAll('section[aria-label="Read books"] select'));
+				const selects = Array.from(document.querySelectorAll('section[aria-label="Read books"] [role="group"] select'));
 				const readTitles = () =>
 					Array.from(document.querySelectorAll('section[aria-label="Read books"] h2')).map(
 						(el) => el.textContent?.trim() ?? '',
@@ -762,8 +767,8 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 
 				selects[0].value = 'all';
 				selects[0].dispatchEvent(new Event('change', { bubbles: true }));
-				selects[3].value = 'title';
-				selects[3].dispatchEvent(new Event('change', { bubbles: true }));
+				selects[4].value = 'title';
+				selects[4].dispatchEvent(new Event('change', { bubbles: true }));
 				window.__flush();
 				const sortedByTitle = readTitles();
 
@@ -789,6 +794,9 @@ describe('+page.svelte interactive client DOM wiring across views', () => {
 			'Recommendations for read books',
 		);
 		expect((await session.getAxSummary(`#${historyResult.selectIds[3]}`)).name).toBe(
+			'Format for read books',
+		);
+		expect((await session.getAxSummary(`#${historyResult.selectIds[4]}`)).name).toBe(
 			'Sort by for read books',
 		);
 

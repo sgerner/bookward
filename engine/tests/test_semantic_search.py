@@ -1,0 +1,673 @@
+import asyncio
+import json
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from auth_helpers import authenticated_headers
+
+from afterword_engine import embeddings, main, profiles
+from afterword_engine.database import initialize, normalize_key, transaction
+
+
+def _insert_source(con, name: str, url: str) -> int:
+    cur = con.execute(
+        "INSERT INTO sources(name, url, enabled, kind, is_default) VALUES (?, ?, 1, 'rss', 0)",
+        (name, url),
+    )
+    return int(cur.lastrowid)
+
+
+def _insert_candidate(
+    con,
+    *,
+    title: str,
+    author: str,
+    source_id: int,
+    score: float,
+    status: str = "recommended",
+    genres: list[str] | None = None,
+    description: str = "",
+    page_count: int | None = None,
+    release_date: str | None = None,
+    date_kind: str = "day",
+) -> int:
+    cur = con.execute(
+        "INSERT INTO candidates("
+        "title, author, description, source_id, genres, score, status, page_count, release_date, date_kind, normalized_key"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            title,
+            author,
+            description,
+            source_id,
+            json.dumps(genres or []),
+            score,
+            status,
+            page_count,
+            release_date,
+            date_kind,
+            normalize_key(title, author) + f"::{source_id}::{score}",
+        ),
+    )
+    cid = int(cur.lastrowid)
+    con.execute(
+        "UPDATE candidate_quality SET quality_status='accepted' WHERE candidate_id=?",
+        (cid,),
+    )
+    return cid
+
+
+def _insert_embedding(
+    con,
+    *,
+    entity_type: str,
+    entity_id: int,
+    vector: list[float],
+    backend: str = "fastembed",
+    model: str = "BAAI/bge-small-en-v1.5",
+) -> None:
+    arr = np.asarray(vector, dtype=np.float32)
+    con.execute(
+        "INSERT OR REPLACE INTO embeddings(entity_type, entity_id, backend, model, vector, dimensions, content_hash) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (entity_type, entity_id, backend, model, arr.tobytes(), int(arr.size), "hash-1"),
+    )
+
+
+def _set_embedding_target(
+    con,
+    *,
+    backend: str = "fastembed",
+    model: str = "BAAI/bge-small-en-v1.5",
+    url: str = "",
+    generation: int = 0,
+) -> None:
+    con.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('embedding_backend', ?)",
+        (backend,),
+    )
+    con.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('embedding_model', ?)",
+        (model,),
+    )
+    con.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('embedding_url', ?)",
+        (url,),
+    )
+    con.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('embedding_target_generation', ?)",
+        (str(generation),),
+    )
+
+
+class _StubDenseEmbedder(embeddings.Embedder):
+    def __init__(
+        self,
+        *,
+        backend: str = "fastembed",
+        model: str = "BAAI/bge-small-en-v1.5",
+        vectors_by_query: dict[str, list[float]] | None = None,
+        default_vector: list[float] | None = None,
+        error: Exception | None = None,
+        delay_seconds: float = 0.0,
+    ) -> None:
+        self.name = backend
+        self.model = model
+        self.vectors_by_query = vectors_by_query or {}
+        self.default_vector = default_vector if default_vector is not None else [1.0, 0.0, 0.0, 0.0]
+        self.error = error
+        self.delay_seconds = delay_seconds
+        self.calls: list[list[str]] = []
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        self.calls.append(list(texts))
+        if self.delay_seconds > 0:
+            await asyncio.sleep(self.delay_seconds)
+        if self.error is not None:
+            raise self.error
+        return [
+            self.vectors_by_query.get(text, self.default_vector)
+            for text in texts
+        ]
+
+
+@pytest.fixture(autouse=True)
+def _clear_semantic_cache():
+    embeddings.clear_semantic_query_vector_cache()
+    yield
+    embeddings.clear_semantic_query_vector_cache()
+
+
+def test_semantic_search_discover_ranks_by_cosine_preserves_filters_and_cuts_off_unrelated(
+    monkeypatch,
+):
+    initialize(seed_demo=False)
+    stub = _StubDenseEmbedder(default_vector=[1.0, 0.0, 0.0, 0.0])
+    monkeypatch.setattr(main, "get_embedder", lambda *args, **kwargs: stub)
+
+    with transaction() as con:
+        _set_embedding_target(con, backend="fastembed", model="BAAI/bge-small-en-v1.5")
+        source_id = _insert_source(con, "Speculative Feed", "https://example.com/spec.xml")
+
+        # None of these titles/descriptions contain the literal phrase "cozy space fantasy"
+        best_id = _insert_candidate(
+            con,
+            title="Tea Among the Asteroids",
+            author="Nora Finch",
+            source_id=source_id,
+            score=45.0,
+            genres=["Fantasy"],
+            page_count=340,
+            description="A warm starship bakery story.",
+        )
+        mid_id = _insert_candidate(
+            con,
+            title="Lanterns in Orbit",
+            author="Owen Hale",
+            source_id=source_id,
+            score=85.0,
+            genres=["Fantasy"],
+            page_count=380,
+            description="Gentle travelers drifting between moons.",
+        )
+        # High similarity but excluded by length=medium (short is <=299)
+        wrong_length_id = _insert_candidate(
+            con,
+            title="Pocket Nebula",
+            author="Tessa Wren",
+            source_id=source_id,
+            score=96.0,
+            genres=["Fantasy"],
+            page_count=180,
+        )
+        # High similarity but excluded by series_mode=standalone
+        wrong_series_id = _insert_candidate(
+            con,
+            title="Starlight Hearth (Galactic Cozy #2)",
+            author="Mina Park",
+            source_id=source_id,
+            score=95.0,
+            genres=["Fantasy"],
+            page_count=350,
+        )
+        wrong_genre_id = _insert_candidate(
+            con,
+            title="Orbital Recipes",
+            author="Eli Cruz",
+            source_id=source_id,
+            score=92.0,
+            genres=["Nonfiction"],
+            page_count=350,
+        )
+        # Orthogonal vector (similarity 0.0 < min threshold) should be excluded
+        unrelated_id = _insert_candidate(
+            con,
+            title="Iron Dreadnought",
+            author="Victor Kane",
+            source_id=source_id,
+            score=99.0,
+            genres=["Fantasy"],
+            page_count=390,
+        )
+
+        _insert_embedding(con, entity_type="candidate", entity_id=best_id, vector=[1.0, 0.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=mid_id, vector=[0.7, 0.7, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=wrong_length_id, vector=[1.0, 0.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=wrong_series_id, vector=[1.0, 0.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=wrong_genre_id, vector=[1.0, 0.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=unrelated_id, vector=[0.0, 1.0, 0.0, 0.0])
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        res = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space fantasy",
+                "search_mode": "semantic",
+                "genre": "Fantasy",
+                "length": "medium",
+                "series_mode": "standalone",
+            },
+            headers=headers,
+        )
+        assert res.status_code == 200
+        items = res.json()
+        assert [item["id"] for item in items] == [best_id, mid_id]
+        meta = json.loads(res.headers["X-Bookward-Semantic-Search"])
+        assert meta == {
+            "requested_mode": "semantic",
+            "effective_mode": "semantic",
+            "status": "active",
+            "reason": None,
+            "backend": "fastembed",
+            "model": "BAAI/bge-small-en-v1.5",
+            "cached": False,
+        }
+        assert len(stub.calls) == 1
+
+        # Literal default still requires exact substring match (0 matches for this phrase)
+        literal_res = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space fantasy",
+            },
+            headers=headers,
+        )
+        assert literal_res.status_code == 200
+        assert literal_res.json() == []
+        assert "X-Bookward-Semantic-Search" not in literal_res.headers
+
+
+def test_semantic_search_shortlist_ranks_saved_candidates_by_cosine(monkeypatch):
+    initialize(seed_demo=False)
+    stub = _StubDenseEmbedder(default_vector=[0.0, 1.0, 0.0, 0.0])
+    monkeypatch.setattr(main, "get_embedder", lambda *args, **kwargs: stub)
+
+    with transaction() as con:
+        _set_embedding_target(con, backend="fastembed", model="BAAI/bge-small-en-v1.5")
+        source_id = _insert_source(con, "Mystery Feed", "https://example.com/mystery.xml")
+
+        saved_close = _insert_candidate(
+            con,
+            title="Fog Over Moorhouse",
+            author="Clara Bell",
+            source_id=source_id,
+            score=52.0,
+            status="saved",
+            genres=["Mystery"],
+        )
+        saved_mid = _insert_candidate(
+            con,
+            title="The Quiet Pier",
+            author="Jules Mercer",
+            source_id=source_id,
+            score=91.0,
+            status="saved",
+            genres=["Mystery"],
+        )
+        saved_unrelated = _insert_candidate(
+            con,
+            title="Turbo Kitchen",
+            author="Sam Lin",
+            source_id=source_id,
+            score=98.0,
+            status="saved",
+            genres=["Cooking"],
+        )
+
+        _insert_embedding(con, entity_type="candidate", entity_id=saved_close, vector=[0.0, 1.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=saved_mid, vector=[0.6, 0.8, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=saved_unrelated, vector=[1.0, 0.0, 0.0, 0.0])
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        res = client.get(
+            "/api/recommendations",
+            params={
+                "status": "saved",
+                "search": "slow-burn atmospheric mystery",
+                "search_mode": "semantic",
+            },
+            headers=headers,
+        )
+        assert res.status_code == 200
+        assert [item["id"] for item in res.json()] == [saved_close, saved_mid]
+        meta = json.loads(res.headers["X-Bookward-Semantic-Search"])
+        assert meta["status"] == "active"
+        assert meta["effective_mode"] == "semantic"
+
+
+def test_semantic_search_pagination_reuses_lru_cache_and_fence_change_invalidates(
+    monkeypatch,
+):
+    initialize(seed_demo=False)
+    stub = _StubDenseEmbedder(default_vector=[1.0, 0.0, 0.0, 0.0])
+    monkeypatch.setattr(main, "get_embedder", lambda *args, **kwargs: stub)
+
+    with transaction() as con:
+        _set_embedding_target(con, backend="fastembed", model="BAAI/bge-small-en-v1.5", generation=1)
+        source_id = _insert_source(con, "Feed", "https://example.com/feed.xml")
+        c1 = _insert_candidate(con, title="First", author="A", source_id=source_id, score=50.0)
+        c2 = _insert_candidate(con, title="Second", author="B", source_id=source_id, score=60.0)
+        _insert_embedding(con, entity_type="candidate", entity_id=c1, vector=[1.0, 0.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=c2, vector=[0.8, 0.6, 0.0, 0.0])
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        page1 = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "search": "  Cozy   Space Fantasy  ",
+                "search_mode": "semantic",
+                "limit": 1,
+                "offset": 0,
+            },
+            headers=headers,
+        )
+        assert page1.status_code == 200
+        assert [item["id"] for item in page1.json()] == [c1]
+        assert page1.headers["X-Bookward-Has-More"] == "true"
+        assert json.loads(page1.headers["X-Bookward-Semantic-Search"])["cached"] is False
+        assert len(stub.calls) == 1
+
+        # Second page with different spacing/casing hits the LRU cache
+        page2 = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space fantasy",
+                "search_mode": "semantic",
+                "limit": 1,
+                "offset": 1,
+            },
+            headers=headers,
+        )
+        assert page2.status_code == 200
+        assert [item["id"] for item in page2.json()] == [c2]
+        assert page2.headers["X-Bookward-Has-More"] == "false"
+        assert json.loads(page2.headers["X-Bookward-Semantic-Search"])["cached"] is True
+        assert len(stub.calls) == 1
+
+        # Bump embedding_target_generation -> cache bypassed, embedder called again
+        with transaction() as con:
+            _set_embedding_target(con, backend="fastembed", model="BAAI/bge-small-en-v1.5", generation=2)
+
+        page3 = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space fantasy",
+                "search_mode": "semantic",
+                "limit": 2,
+                "offset": 0,
+            },
+            headers=headers,
+        )
+        assert page3.status_code == 200
+        assert json.loads(page3.headers["X-Bookward-Semantic-Search"])["cached"] is False
+        assert len(stub.calls) == 2
+
+
+def test_semantic_search_falls_back_cleanly_for_local_backend_provider_error_and_timeout(
+    monkeypatch,
+):
+    initialize(seed_demo=False)
+    with transaction() as con:
+        _set_embedding_target(con, backend="local", model="hashing-768")
+        source_id = _insert_source(con, "Feed", "https://example.com/feed.xml")
+        lit_id = _insert_candidate(
+            con,
+            title="Cozy Space Fantasy Tales",
+            author="Lina Roe",
+            source_id=source_id,
+            score=70.0,
+        )
+        _insert_candidate(
+            con,
+            title="Unrelated Manual",
+            author="Dan Poe",
+            source_id=source_id,
+            score=90.0,
+        )
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        # 1. Local hashing backend -> fallback to literal without calling get_embedder
+        monkeypatch.setattr(
+            main,
+            "get_embedder",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("should not embed on local")),
+        )
+        res_local = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space",
+                "search_mode": "semantic",
+            },
+            headers=headers,
+        )
+        assert res_local.status_code == 200
+        assert [item["id"] for item in res_local.json()] == [lit_id]
+        meta_local = json.loads(res_local.headers["X-Bookward-Semantic-Search"])
+        assert meta_local["status"] == "fallback"
+        assert meta_local["effective_mode"] == "literal"
+        assert meta_local["reason"] == "unsupported_backend"
+
+        # 2. Provider error (with secret key in exception text) -> fallback to literal, no key leak
+        secret_key = "sk-test-super-secret-value-12345"
+        with transaction() as con:
+            _set_embedding_target(
+                con,
+                backend="openai-compatible",
+                model="text-embedding-3-small",
+                url="https://api.example.com",
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO settings(key, value, secret) VALUES ('embedding_api_key', ?, 0)",
+                (secret_key,),
+            )
+        err_stub = _StubDenseEmbedder(
+            backend="openai-compatible",
+            model="text-embedding-3-small",
+            error=RuntimeError(f"upstream failed with Bearer {secret_key}"),
+        )
+        monkeypatch.setattr(main, "get_embedder", lambda *args, **kwargs: err_stub)
+        res_err = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space",
+                "search_mode": "semantic",
+            },
+            headers=headers,
+        )
+        assert res_err.status_code == 200
+        assert [item["id"] for item in res_err.json()] == [lit_id]
+        assert secret_key not in res_err.text
+        assert secret_key not in res_err.headers.get("X-Bookward-Semantic-Search", "")
+        meta_err = json.loads(res_err.headers["X-Bookward-Semantic-Search"])
+        assert meta_err["status"] == "fallback"
+        assert meta_err["reason"] == "provider_error"
+
+        # 3. Timeout -> fallback to literal with reason="timeout"
+        monkeypatch.setattr(main, "SEMANTIC_QUERY_TIMEOUT_SECONDS", 0.05)
+        slow_stub = _StubDenseEmbedder(
+            backend="openai-compatible",
+            model="text-embedding-3-small",
+            delay_seconds=0.5,
+        )
+        monkeypatch.setattr(main, "get_embedder", lambda *args, **kwargs: slow_stub)
+        res_timeout = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space",
+                "search_mode": "semantic",
+            },
+            headers=headers,
+        )
+        assert res_timeout.status_code == 200
+        assert [item["id"] for item in res_timeout.json()] == [lit_id]
+        meta_timeout = json.loads(res_timeout.headers["X-Bookward-Semantic-Search"])
+        assert meta_timeout["status"] == "fallback"
+        assert meta_timeout["reason"] == "timeout"
+
+        # 4. Zero/invalid vector -> fallback to literal with reason="invalid_vector"
+        monkeypatch.setattr(main, "SEMANTIC_QUERY_TIMEOUT_SECONDS", 15.0)
+        zero_stub = _StubDenseEmbedder(
+            backend="openai-compatible",
+            model="text-embedding-3-small",
+            default_vector=[0.0, 0.0, 0.0, 0.0],
+        )
+        monkeypatch.setattr(main, "get_embedder", lambda *args, **kwargs: zero_stub)
+        res_zero = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space",
+                "search_mode": "semantic",
+            },
+            headers=headers,
+        )
+        assert res_zero.status_code == 200
+        assert [item["id"] for item in res_zero.json()] == [lit_id]
+        meta_zero = json.loads(res_zero.headers["X-Bookward-Semantic-Search"])
+        assert meta_zero["status"] == "fallback"
+        assert meta_zero["reason"] == "invalid_vector"
+
+
+def test_semantic_search_rejects_similar_anchor_conflict_and_works_on_v1(monkeypatch):
+    initialize(seed_demo=False)
+    stub = _StubDenseEmbedder(default_vector=[1.0, 0.0, 0.0, 0.0])
+    monkeypatch.setattr(main, "get_embedder", lambda *args, **kwargs: stub)
+
+    with transaction() as con:
+        _set_embedding_target(con, backend="fastembed", model="BAAI/bge-small-en-v1.5")
+        source_id = _insert_source(con, "Feed", "https://example.com/feed.xml")
+        c1 = _insert_candidate(con, title="Starlight Bakery", author="A", source_id=source_id, score=50.0)
+        _insert_embedding(con, entity_type="candidate", entity_id=c1, vector=[1.0, 0.0, 0.0, 0.0])
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        conflict = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space",
+                "search_mode": "semantic",
+                "similar_to_read": 1,
+            },
+            headers=headers,
+        )
+        assert conflict.status_code == 400
+
+        token = profiles.create_profile_api_token("legacy", "semantic-v1")["token"]
+        v1_res = client.get(
+            "/api/v1/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space",
+                "search_mode": "semantic",
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert v1_res.status_code == 200
+        assert [item["id"] for item in v1_res.json()] == [c1]
+        assert json.loads(v1_res.headers["X-Bookward-Semantic-Search"])["status"] == "active"
+
+
+def test_semantic_search_with_release_asc_sort_excludes_unrelated_and_paginates_in_release_order(
+    monkeypatch,
+):
+    initialize(seed_demo=False)
+    stub = _StubDenseEmbedder(default_vector=[1.0, 0.0, 0.0, 0.0])
+    monkeypatch.setattr(main, "get_embedder", lambda *args, **kwargs: stub)
+
+    with transaction() as con:
+        _set_embedding_target(con, backend="fastembed", model="BAAI/bge-small-en-v1.5", generation=3)
+        source_id = _insert_source(con, "Upcoming Feed", "https://example.com/upcoming.xml")
+
+        # Earliest release date and highest base score, but orthogonal vector (similarity 0.0 < 0.15)
+        earlier_unrelated_id = _insert_candidate(
+            con,
+            title="Iron Ledger",
+            author="Victor Kane",
+            source_id=source_id,
+            score=99.0,
+            release_date="2027-01-10",
+            date_kind="day",
+        )
+        # Highest semantic similarity (1.0), but releases later than earlier_match_id
+        later_best_match_id = _insert_candidate(
+            con,
+            title="Tea Among the Asteroids",
+            author="Nora Finch",
+            source_id=source_id,
+            score=50.0,
+            release_date="2027-09-15",
+            date_kind="day",
+        )
+        # Qualifying semantic match (0.8) with earlier release date -> should sort first under release_asc
+        earlier_match_id = _insert_candidate(
+            con,
+            title="Lanterns in Orbit",
+            author="Owen Hale",
+            source_id=source_id,
+            score=40.0,
+            release_date="2027-04-20",
+            date_kind="day",
+        )
+
+        _insert_embedding(con, entity_type="candidate", entity_id=earlier_unrelated_id, vector=[0.0, 1.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=later_best_match_id, vector=[1.0, 0.0, 0.0, 0.0])
+        _insert_embedding(con, entity_type="candidate", entity_id=earlier_match_id, vector=[0.8, 0.6, 0.0, 0.0])
+
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+        page1 = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space fantasy",
+                "search_mode": "semantic",
+                "sort": "release_asc",
+                "limit": 1,
+                "offset": 0,
+            },
+            headers=headers,
+        )
+        assert page1.status_code == 200
+        assert [item["id"] for item in page1.json()] == [earlier_match_id]
+        assert page1.headers["X-Bookward-Has-More"] == "true"
+        meta1 = json.loads(page1.headers["X-Bookward-Semantic-Search"])
+        assert meta1["status"] == "active"
+        assert meta1["effective_mode"] == "semantic"
+        assert meta1["cached"] is False
+        assert len(stub.calls) == 1
+
+        page2 = client.get(
+            "/api/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space fantasy",
+                "search_mode": "semantic",
+                "sort": "release_asc",
+                "limit": 1,
+                "offset": 1,
+            },
+            headers=headers,
+        )
+        assert page2.status_code == 200
+        assert [item["id"] for item in page2.json()] == [later_best_match_id]
+        assert page2.headers["X-Bookward-Has-More"] == "false"
+        meta2 = json.loads(page2.headers["X-Bookward-Semantic-Search"])
+        assert meta2["status"] == "active"
+        assert meta2["effective_mode"] == "semantic"
+        assert meta2["cached"] is True
+        assert len(stub.calls) == 1
+
+        # Verify /api/v1/recommendations preserves the same filtering and release_asc ordering
+        token = profiles.create_profile_api_token("legacy", "semantic-release-sort-v1")["token"]
+        v1_res = client.get(
+            "/api/v1/recommendations",
+            params={
+                "status": "recommended",
+                "search": "cozy space fantasy",
+                "search_mode": "semantic",
+                "sort": "release_asc",
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert v1_res.status_code == 200
+        assert [item["id"] for item in v1_res.json()] == [
+            earlier_match_id,
+            later_best_match_id,
+        ]
+        assert earlier_unrelated_id not in [item["id"] for item in v1_res.json()]
+        assert json.loads(v1_res.headers["X-Bookward-Semantic-Search"])["cached"] is True
