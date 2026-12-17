@@ -5,6 +5,7 @@ import type { ExternalLinkTemplate } from "#lib/external-links.js";
 import type { SavedFilterPreset } from "#lib/filter-presets.js";
 import type { ReadingGoalsMap } from "#lib/reading-goals.js";
 import type { FollowedAuthor, MutedAuthor } from "#lib/muted-authors.js";
+import type { MutedGenre } from "#lib/muted-genres.js";
 import type { UndoFollowedAuthor } from "#lib/notification-channels.js";
 import type { MutedSeries } from "#lib/muted-series.js";
 import type {
@@ -35,6 +36,7 @@ export type PageProfile = Omit<
   | "muted_authors"
   | "followed_authors"
   | "muted_series"
+  | "muted_genres"
   | "external_link_templates"
   | "saved_filter_presets"
   | "reading_goals"
@@ -43,6 +45,7 @@ export type PageProfile = Omit<
   muted_authors?: MutedAuthor[];
   followed_authors?: FollowedAuthor[];
   muted_series?: MutedSeries[];
+  muted_genres?: MutedGenre[];
   external_link_templates?: ExternalLinkTemplate[];
   saved_filter_presets?: SavedFilterPreset[];
   reading_goals?: ReadingGoalsMap;
@@ -52,6 +55,7 @@ export type ApiTokenEntry = PageProfile["api_tokens"][number];
 
 export type ActionDeltaPayload = {
   books?: BookStatusDelta[];
+  shortlistPositions?: Array<{ id: number; shortlist_position: number | null }>;
   read?: ReadHistoryDelta;
   sourceUpsert?: PageSource;
   sourceUpserts?: PageSource[];
@@ -95,6 +99,7 @@ export type FormState =
       undo_muted_author?: MutedAuthor;
       undo_followed_author?: UndoFollowedAuthor;
       undo_muted_series?: MutedSeries;
+      undo_muted_genre?: MutedGenre;
       undo_label?: string;
       editSource?: {
         id: number;

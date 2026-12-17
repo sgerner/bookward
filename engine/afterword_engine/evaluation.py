@@ -24,6 +24,7 @@ from typing import Any
 
 from .database import (
     earliest_completion_read_at_map,
+    resolve_earliest_read_at,
 )
 from .identity import (
     _isbn_match_keys,
@@ -1038,11 +1039,14 @@ def _enrich_candidates_with_quality(
     )
 
 
+_UNSET: object = object()
+
+
 def _effective_read_timing(
     *,
     read_row: Mapping[str, Any] | None,
     event: Mapping[str, Any] | None,
-    earliest_read_at: Any = None,
+    earliest_read_at: Any = _UNSET,
 ) -> tuple[datetime | None, bool, Any, str]:
     meta = _parse_event_metadata(event.get("metadata")) if event is not None else {}
     source_name = (
@@ -1061,9 +1065,9 @@ def _effective_read_timing(
 
     if read_row is not None:
         effective_raw_read_at = (
-            earliest_read_at
-            if str(earliest_read_at or "").strip()
-            else read_row.get("read_at")
+            read_row.get("read_at")
+            if earliest_read_at is _UNSET
+            else earliest_read_at
         )
         read_time, day_precision = _parse_read_time(effective_raw_read_at)
         if read_time is not None:
@@ -2158,9 +2162,9 @@ def load_rows(
                 read_row=read_row,
                 event=ev,
                 earliest_read_at=(
-                    earliest_read_at_by_id.get(parsed_read_id)
-                    if parsed_read_id is not None
-                    else None
+                    resolve_earliest_read_at(read_row, earliest_read_at_by_id)
+                    if read_row is not None
+                    else _UNSET
                 ),
             )
 
@@ -2291,7 +2295,9 @@ def load_rows(
         read_time, day_precision, completion_raw, _source_name = _effective_read_timing(
             read_row=read_row,
             event=None,
-            earliest_read_at=earliest_read_at_by_id.get(read_id),
+            earliest_read_at=resolve_earliest_read_at(
+                read_row, earliest_read_at_by_id
+            ),
         )
         if read_time is None:
             continue

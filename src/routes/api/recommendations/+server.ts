@@ -130,6 +130,17 @@ const querySchema = z
         })
         .optional(),
     ),
+    sort: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.trim().toLowerCase() || undefined
+          : value,
+      z
+        .enum(["score", "release_asc"], {
+          message: "Invalid sort order. Choose score or release_asc.",
+        })
+        .optional(),
+    ),
   })
   .refine(
     (data) =>
@@ -168,7 +179,8 @@ export const GET: RequestHandler = async ({ url }) => {
         issue.path[0] === "published_before" ||
         issue.path[0] === "release_status" ||
         issue.path[0] === "owned_only" ||
-        issue.path[0] === "book_format",
+        issue.path[0] === "book_format" ||
+        issue.path[0] === "sort",
     );
     return Response.json(
       { message: specificIssue?.message ?? "Choose a valid recommendation page." },
@@ -222,6 +234,9 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.book_format) {
     params.set("book_format", parsed.data.book_format);
+  }
+  if (parsed.data.sort && parsed.data.sort !== "score") {
+    params.set("sort", parsed.data.sort);
   }
   try {
     const { data, headers } = await engineWithHeaders<UpstreamRecommendationsPage>(

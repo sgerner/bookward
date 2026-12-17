@@ -11,6 +11,7 @@ from afterword_engine.book_format import (
 )
 from afterword_engine.config import settings
 from afterword_engine.database import (
+    FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION,
     MIGRATIONS,
     OWNED_FORMAT_MIGRATION_VERSION,
     connect,
@@ -67,16 +68,24 @@ def _seed_candidate(
     return cid
 
 
-def test_migration_56_adds_owned_and_book_format_columns_with_safe_defaults(
+def test_migration_57_upgrades_rank_enabled_v56_schema_preserving_reads_candidates_and_feedback(
     tmp_path: Path, monkeypatch
 ):
-    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade56.db"))
+    assert FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION == 56
+    assert OWNED_FORMAT_MIGRATION_VERSION == 57
+    assert OWNED_FORMAT_MIGRATION_VERSION == MIGRATIONS[-1][0]
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade56_to_57.db"))
     monkeypatch.setattr(settings, "backup_dir", "")
     full_migrations = list(MIGRATIONS)
     monkeypatch.setattr(
         db_module,
         "MIGRATIONS",
-        [entry for entry in full_migrations if entry[0] < OWNED_FORMAT_MIGRATION_VERSION],
+        [
+            entry
+            for entry in full_migrations
+            if entry[0] <= FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION
+        ],
     )
     initialize(seed_demo=False)
 
@@ -87,17 +96,43 @@ def test_migration_56_adds_owned_and_book_format_columns_with_safe_defaults(
         read_cols_before = {
             str(col[1]) for col in con.execute("PRAGMA table_info(reads)").fetchall()
         }
+        feedback_cols_before = {
+            str(col[1]) for col in con.execute("PRAGMA table_info(feedback)").fetchall()
+        }
+        assert "shortlist_position" in cand_cols_before
+        assert "previous_shortlist_position" in feedback_cols_before
         assert "owned" not in cand_cols_before
         assert "book_format" not in cand_cols_before
         assert "owned" not in read_cols_before
         assert "book_format" not in read_cols_before
+
         con.execute(
-            "INSERT INTO reads(title,author,rating,source) "
-            "VALUES('The Left Hand of Darkness','Ursula K. Le Guin',5,'manual')"
+            "INSERT INTO reads(title,author,rating,review,read_at,source) "
+            "VALUES('The Left Hand of Darkness','Ursula K. Le Guin',5,'A classic','2025-11-10','manual')"
+        )
+        ranked_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,source_url,status,shortlist_position,normalized_key) "
+                "VALUES('Piranesi','Susanna Clarke','Labyrinth house','https://example.test/piranesi','saved',1,'piranesi::susanna clarke') "
+                "RETURNING id"
+            ).fetchone()[0]
+        )
+        removed_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,source_url,status,shortlist_position,normalized_key) "
+                "VALUES('A Wizard of Earthsea','Ursula K. Le Guin','Archipelago magic','https://example.test/earthsea','rejected',NULL,'a wizard of earthsea::ursula k. le guin') "
+                "RETURNING id"
+            ).fetchone()[0]
         )
         con.execute(
-            "INSERT INTO candidates(title,author,description,source_url,status,normalized_key) "
-            "VALUES('Piranesi','Susanna Clarke','Labyrinth house','https://example.test/piranesi','saved','piranesi::susanna clarke')"
+            "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) "
+            "VALUES(?, 'save', 'recommended', NULL)",
+            (ranked_cid,),
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) "
+            "VALUES(?, 'reject', 'saved', 2)",
+            (removed_cid,),
         )
         con.commit()
 
@@ -106,27 +141,75 @@ def test_migration_56_adds_owned_and_book_format_columns_with_safe_defaults(
     initialize(seed_demo=False)
 
     with connect() as con:
+        applied_versions = {
+            int(row["version"])
+            for row in con.execute("SELECT version FROM schema_migrations").fetchall()
+        }
         cand_cols_after = {
             str(col[1]) for col in con.execute("PRAGMA table_info(candidates)").fetchall()
         }
         read_cols_after = {
             str(col[1]) for col in con.execute("PRAGMA table_info(reads)").fetchall()
         }
+        feedback_cols_after = {
+            str(col[1]) for col in con.execute("PRAGMA table_info(feedback)").fetchall()
+        }
         read_row = con.execute(
-            "SELECT owned, book_format FROM reads WHERE title='The Left Hand of Darkness'"
+            "SELECT title, author, rating, review, read_at, owned, book_format "
+            "FROM reads WHERE title='The Left Hand of Darkness'"
         ).fetchone()
-        cand_row = con.execute(
-            "SELECT owned, book_format FROM candidates WHERE title='Piranesi'"
+        ranked_cand_row = con.execute(
+            "SELECT status, shortlist_position, owned, book_format "
+            "FROM candidates WHERE id=?",
+            (ranked_cid,),
         ).fetchone()
+        removed_cand_row = con.execute(
+            "SELECT status, shortlist_position, owned, book_format "
+            "FROM candidates WHERE id=?",
+            (removed_cid,),
+        ).fetchone()
+        feedback_rows = con.execute(
+            "SELECT candidate_id, action, previous_status, previous_shortlist_position "
+            "FROM feedback ORDER BY id"
+        ).fetchall()
 
-    assert {"owned", "book_format"} <= cand_cols_after
+    assert {
+        FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION,
+        OWNED_FORMAT_MIGRATION_VERSION,
+    } <= applied_versions
+    assert {"shortlist_position", "owned", "book_format"} <= cand_cols_after
     assert {"owned", "book_format"} <= read_cols_after
+    assert "previous_shortlist_position" in feedback_cols_after
+
     assert read_row is not None
+    assert read_row["author"] == "Ursula K. Le Guin"
+    assert int(read_row["rating"]) == 5
+    assert read_row["review"] == "A classic"
+    assert read_row["read_at"] == "2025-11-10"
     assert int(read_row["owned"]) == 0
     assert read_row["book_format"] is None
-    assert cand_row is not None
-    assert int(cand_row["owned"]) == 0
-    assert cand_row["book_format"] is None
+
+    assert ranked_cand_row is not None
+    assert ranked_cand_row["status"] == "saved"
+    assert int(ranked_cand_row["shortlist_position"]) == 1
+    assert int(ranked_cand_row["owned"]) == 0
+    assert ranked_cand_row["book_format"] is None
+
+    assert removed_cand_row is not None
+    assert removed_cand_row["status"] == "rejected"
+    assert removed_cand_row["shortlist_position"] is None
+    assert int(removed_cand_row["owned"]) == 0
+    assert removed_cand_row["book_format"] is None
+
+    assert len(feedback_rows) == 2
+    assert int(feedback_rows[0]["candidate_id"]) == ranked_cid
+    assert feedback_rows[0]["action"] == "save"
+    assert feedback_rows[0]["previous_status"] == "recommended"
+    assert feedback_rows[0]["previous_shortlist_position"] is None
+    assert int(feedback_rows[1]["candidate_id"]) == removed_cid
+    assert feedback_rows[1]["action"] == "reject"
+    assert feedback_rows[1]["previous_status"] == "saved"
+    assert int(feedback_rows[1]["previous_shortlist_position"]) == 2
 
 
 def test_book_format_and_owned_normalization_helpers():
@@ -476,3 +559,64 @@ def test_candidate_to_read_transition_preserves_and_overrides_owned_and_book_for
     assert row2 is not None
     assert int(row2["owned"]) == 0
     assert row2["book_format"] == "audiobook"
+
+
+def test_recommendations_combines_owned_format_and_release_asc_sort(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "owned_format_release_sort.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        later_id = _seed_candidate(
+            con,
+            title="Later Owned Print",
+            author="Author A",
+            score=0.95,
+            status="saved",
+            owned=1,
+            book_format="print",
+        )
+        sooner_id = _seed_candidate(
+            con,
+            title="Sooner Owned Print",
+            author="Author B",
+            score=0.70,
+            status="saved",
+            owned=1,
+            book_format="print",
+        )
+        other_fmt_id = _seed_candidate(
+            con,
+            title="Owned Ebook",
+            author="Author C",
+            score=0.99,
+            status="saved",
+            owned=1,
+            book_format="ebook",
+        )
+        con.execute(
+            "UPDATE candidates SET release_date='2027-08-15', date_kind='day' WHERE id=?",
+            (later_id,),
+        )
+        con.execute(
+            "UPDATE candidates SET release_date='2027-03-01', date_kind='day' WHERE id=?",
+            (sooner_id,),
+        )
+        con.execute(
+            "UPDATE candidates SET release_date='2027-01-10', date_kind='day' WHERE id=?",
+            (other_fmt_id,),
+        )
+        con.commit()
+
+    client = TestClient(app)
+    headers = authenticated_headers()
+    resp = client.get(
+        "/api/recommendations?status=saved&owned_only=true&book_format=print&sort=release_asc",
+        headers=headers,
+    )
+    assert resp.status_code == 200
+    titles = [item["title"] for item in resp.json()]
+    assert titles == ["Sooner Owned Print", "Later Owned Print"]
+

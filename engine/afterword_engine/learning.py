@@ -1833,7 +1833,9 @@ def sync_read_rating_in_connection(
         else (rated_at or utc_now())
     )
 
-    read_time, day_precision = _read_time(read.get("read_at"))
+    earliest_read_at_by_id = fetch_earliest_read_at_map(con, [read_id])
+    effective_read_at = resolve_earliest_read_at(read, earliest_read_at_by_id)
+    read_time, day_precision = _read_time(effective_read_at)
     source = str(read.get("source") or "").strip().casefold()
     if read_time is None and source not in HISTORICAL_READ_SOURCES:
         read_time, day_precision = _read_time(read.get("created_at"))
@@ -2061,7 +2063,7 @@ def sync_read_rating_in_connection(
                 value=rating_value,
                 source="read_import",
                 metadata=fallback_meta,
-                occurred_at=read.get("read_at") or read.get("created_at") or utc_now(),
+                occurred_at=effective_read_at or read.get("created_at") or utc_now(),
                 label=label,
                 label_kind=label_kind,
                 confidence=confidence,
@@ -2119,7 +2121,7 @@ def sync_read_rating_in_connection(
         value=rating_value,
         source="read_import",
         metadata=metadata,
-        occurred_at=read.get("read_at") or read.get("created_at") or utc_now(),
+        occurred_at=effective_read_at or read.get("created_at") or utc_now(),
         label=label if impression is not None else None,
         label_kind=label_kind if impression is not None else None,
         confidence=confidence if impression is not None else None,

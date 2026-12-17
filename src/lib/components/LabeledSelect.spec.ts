@@ -112,7 +112,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		expect(body).toContain('<label for="genre-filter" class="block">Genre');
 	});
 
-	it('wires all fourteen filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
+	it('wires all seventeen filter and sort selects in +page.svelte via srLabel and bind:value without aria-label overrides', () => {
 		const pageOnlySource = readFileSync(
 			fileURLToPath(new URL('../../routes/+page.svelte', import.meta.url)),
 			'utf8',
@@ -125,7 +125,7 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 		);
 		const pageSource = `${pageOnlySource}\n${historyPanelMarkup}`;
 		const selects = collectLabeledSelects(parse(pageSource, { modern: true }).fragment);
-		expect(selects).toHaveLength(16);
+		expect(selects).toHaveLength(17);
 
 		const wiredBindings = selects.map((select) => {
 			expect(
@@ -196,6 +196,10 @@ describe('LabeledSelect component and +page.svelte AST contract', () => {
 				label: 'Release',
 				boundState:
 					'bind:value={() => viewReleaseStatus, (next) => setReleaseStatusForView(view, next)}',
+			},
+			{
+				label: 'Sort by',
+				boundState: 'bind:value={() => discoverSort, (next) => setDiscoverSort(next)}',
 			},
 			{
 				label: 'Format',

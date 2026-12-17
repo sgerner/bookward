@@ -849,6 +849,81 @@ describe("page actions", () => {
     });
   });
 
+  it("forwards shortlist_position and compacted shortlistPositions from decide and undoDecision", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 9,
+            status: "rejected",
+            shortlist_position: null,
+            positions: [{ id: 10, shortlist_position: 1 }],
+            decision_id: 81,
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 9,
+            status: "saved",
+            shortlist_position: 1,
+            positions: [
+              { id: 9, shortlist_position: 1 },
+              { id: 10, shortlist_position: 2 },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const rejectBody = new FormData();
+    rejectBody.set("id", "9");
+    rejectBody.set("status", "rejected");
+    const rejectResult = await actions.decide!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: rejectBody,
+      }),
+    } as never);
+    expect(rejectResult).toMatchObject({
+      delta: {
+        books: [{ id: 9, status: "rejected", shortlist_position: null }],
+        shortlistPositions: [{ id: 10, shortlist_position: 1 }],
+      },
+    });
+
+    const undoBody = new FormData();
+    undoBody.set("id", "9");
+    undoBody.set("decision_id", "81");
+    const undoResult = await actions.undoDecision!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: undoBody,
+      }),
+    } as never);
+    expect(undoResult).toEqual({
+      message: "Decision undone.",
+      delta: {
+        books: [{ id: 9, status: "saved", shortlist_position: 1 }],
+        shortlistPositions: [
+          { id: 9, shortlist_position: 1 },
+          { id: 10, shortlist_position: 2 },
+        ],
+      },
+      undone_items: [{ id: 9, status: "saved" }],
+    });
+  });
+
   it("exposes a restore Undo token when returning a book to Discover", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ id: 9, status: "recommended", decision_id: 61 }), {

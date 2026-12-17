@@ -235,4 +235,67 @@ describe("GET /api/recommendations proxy", () => {
     expect(response.status).toBe(400);
     expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
   });
+
+  it("forwards valid sort=release_asc to engine and omits default sort=score", async () => {
+    mockedEngineWithHeaders.mockReset();
+    mockedEngineWithHeaders.mockResolvedValue({
+      data: [],
+      headers: new Headers({ "X-Bookward-Has-More": "false" }),
+    });
+
+    const ascResponse = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&release_status=upcoming&sort=RELEASE_ASC",
+      ),
+    );
+    expect(ascResponse.status).toBe(200);
+    const [ascPath] = mockedEngineWithHeaders.mock.calls[0];
+    const ascForwarded = new URL(`http://engine.local${ascPath}`);
+    expect(ascForwarded.searchParams.get("release_status")).toBe("upcoming");
+    expect(ascForwarded.searchParams.get("sort")).toBe("release_asc");
+
+    const defaultResponse = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&sort=score",
+      ),
+    );
+    expect(defaultResponse.status).toBe(200);
+    const [defaultPath] = mockedEngineWithHeaders.mock.calls[1];
+    const defaultForwarded = new URL(`http://engine.local${defaultPath}`);
+    expect(defaultForwarded.searchParams.has("sort")).toBe(false);
+  });
+
+  it("rejects invalid sort values with HTTP 400 and a clear message", async () => {
+    mockedEngineWithHeaders.mockReset();
+    const response = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&sort=release_desc",
+      ),
+    );
+    expect(response.status).toBe(400);
+    const body = await response.json();
+    expect(body.message).toContain("release_asc");
+    expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
+  });
+
+  it("forwards owned_only, book_format, and sort=release_asc together cleanly", async () => {
+    mockedEngineWithHeaders.mockReset();
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [],
+      headers: new Headers({ "X-Bookward-Has-More": "false" }),
+    });
+
+    const response = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=saved&owned_only=1&book_format=PRINT&sort=release_asc",
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngineWithHeaders).toHaveBeenCalledTimes(1);
+    const [path] = mockedEngineWithHeaders.mock.calls[0];
+    const forwarded = new URL(`http://engine.local${path}`);
+    expect(forwarded.searchParams.get("owned_only")).toBe("true");
+    expect(forwarded.searchParams.get("book_format")).toBe("print");
+    expect(forwarded.searchParams.get("sort")).toBe("release_asc");
+  });
 });
