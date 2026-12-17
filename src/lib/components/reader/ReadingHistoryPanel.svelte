@@ -256,6 +256,7 @@
     visibleCount = $bindable(30),
     statusMessage = $bindable(""),
     immediate = $bindable(false),
+    todayIsoDate = "",
     browserTimeZone = "",
     onRefreshToday,
     profileHeaders,
@@ -291,6 +292,7 @@
     visibleCount?: number;
     statusMessage?: string;
     immediate?: boolean;
+    todayIsoDate?: string;
     browserTimeZone?: string;
     onRefreshToday?: () => string;
     profileHeaders: Record<string, string>;
@@ -1737,11 +1739,25 @@
 
   const normalizedReadingGoals = $derived(normalizeReadingGoals(readingGoals));
   const currentCalendarYear = $derived.by(() => {
-    const today = onRefreshToday?.() ?? formatLocalIsoDate();
+    const today = todayIsoDate || formatLocalIsoDate();
     const candidate = today.slice(0, 4);
     return isValidReadingGoalYear(candidate)
       ? candidate
       : String(new Date().getFullYear());
+  });
+  $effect(() => {
+    if (!isOpen) return;
+    untrack(() => {
+      onRefreshToday?.();
+    });
+    if (typeof window === "undefined") return;
+    const handleWindowFocus = () => {
+      onRefreshToday?.();
+    };
+    window.addEventListener("focus", handleWindowFocus);
+    return () => {
+      window.removeEventListener("focus", handleWindowFocus);
+    };
   });
   const activeGoalYear = $derived(
     isValidReadingGoalYear(readingHistoryYearFilter)
@@ -1794,6 +1810,7 @@
       goalFormError = "";
       return;
     }
+    onRefreshToday?.();
     syncGoalDraftsFromActive();
     goalFormOpen = true;
     await tick();
@@ -2805,6 +2822,7 @@
                         aria-invalid={goalFormError ? "true" : undefined}
                         data-reading-goal-books-input
                         bind:value={goalBooksDraft}
+                        onfocus={() => onRefreshToday?.()}
                         onkeydown={handleGoalFormKeydown}
                         oninput={() => {
                           if (goalFormError) goalFormError = "";
@@ -2831,6 +2849,7 @@
                         aria-invalid={goalFormError ? "true" : undefined}
                         data-reading-goal-pages-input
                         bind:value={goalPagesDraft}
+                        onfocus={() => onRefreshToday?.()}
                         onkeydown={handleGoalFormKeydown}
                         oninput={() => {
                           if (goalFormError) goalFormError = "";

@@ -12522,6 +12522,7 @@
             bind:visibleCount={readingHistoryVisibleCount}
             bind:statusMessage={readingHistoryStatusMessage}
             bind:immediate={readingHistoryImmediate}
+            {todayIsoDate}
             {browserTimeZone}
             onRefreshToday={refreshLocalToday}
             {profileHeaders}

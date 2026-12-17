@@ -18,30 +18,65 @@ describe("ReadingHistoryPanel yearly reading goals in Chromium", () => {
 
             const cacheKey = {};
             const sessionKey = {};
+            let showPanel = $state(true);
+            let isOpen = $state(true);
+            let todayIsoDate = $state('2026-06-15');
+            let browserTimeZone = $state('UTC');
+            let simulatedToday = '2026-06-15';
+            let simulatedTimeZone = 'UTC';
             let readingGoals = $state<ReadingGoalsMap>({
               '2026': { books_target: 4, pages_target: 1000 },
               '2025': { books_target: 10, pages_target: null },
             });
 
+            function refreshLocalToday(): string {
+              if (todayIsoDate !== simulatedToday) todayIsoDate = simulatedToday;
+              if (browserTimeZone !== simulatedTimeZone) browserTimeZone = simulatedTimeZone;
+              return simulatedToday;
+            }
+
             (window as unknown as Record<string, unknown>).__setGoals = (next: ReadingGoalsMap) => {
               readingGoals = next;
+            };
+            (window as unknown as Record<string, unknown>).__setClock = (
+              nextToday: string,
+              nextTimeZone = 'UTC',
+            ) => {
+              simulatedToday = nextToday;
+              simulatedTimeZone = nextTimeZone;
+            };
+            (window as unknown as Record<string, unknown>).__setStaleToday = (
+              staleToday: string,
+              staleTimeZone = 'America/New_York',
+            ) => {
+              todayIsoDate = staleToday;
+              browserTimeZone = staleTimeZone;
+            };
+            (window as unknown as Record<string, unknown>).__setOpen = (open: boolean) => {
+              isOpen = open;
+            };
+            (window as unknown as Record<string, unknown>).__setMounted = (mounted: boolean) => {
+              showPanel = mounted;
             };
           </script>
 
           <main>
-            <ReadingHistoryPanel
-              {cacheKey}
-              {sessionKey}
-              isOpen={true}
-              serverHistory={[]}
-              decisionsSearch=""
-              browserTimeZone="UTC"
-              onRefreshToday={() => '2026-06-15'}
-              profileHeaders={{}}
-              {readingGoals}
-              announceActionSuccess={() => {}}
-              announceActionError={() => {}}
-            />
+            {#if showPanel}
+              <ReadingHistoryPanel
+                {cacheKey}
+                {sessionKey}
+                {isOpen}
+                serverHistory={[]}
+                decisionsSearch=""
+                {todayIsoDate}
+                {browserTimeZone}
+                onRefreshToday={refreshLocalToday}
+                profileHeaders={{}}
+                {readingGoals}
+                announceActionSuccess={() => {}}
+                announceActionError={() => {}}
+              />
+            {/if}
           </main>
         `,
         "src/lib/components/reader/__virtual_reading_goals_entry.ts": `
@@ -115,6 +150,15 @@ describe("ReadingHistoryPanel yearly reading goals in Chromium", () => {
               headers: { 'content-type': 'application/json' },
             });
           }) as typeof window.fetch;
+
+          const runtimeErrors: string[] = [];
+          (window as unknown as Record<string, unknown>).__runtimeErrors = runtimeErrors;
+          window.addEventListener('error', (event) => {
+            runtimeErrors.push(String(event.error?.message ?? event.message ?? 'error'));
+          });
+          window.addEventListener('unhandledrejection', (event) => {
+            runtimeErrors.push(String(event.reason?.message ?? event.reason ?? 'rejection'));
+          });
 
           mount(Host, { target: document.getElementById('app')! });
         `,
@@ -200,5 +244,139 @@ describe("ReadingHistoryPanel yearly reading goals in Chromium", () => {
     })()`);
     expect(emptyState.toggleText).toBe("Set 2025 goal");
     expect(emptyState.hasBooksBar).toBe(false);
+  });
+
+  it("refreshes a stale Dec 31 parent date across Jan 1 on mount and focus without state_unsafe_mutation while keeping an explicitly selected past year", async () => {
+    // 1. Mount ReadingHistoryPanel while parent holds a stale Dec 31 date after midnight crossed to Jan 1
+    const afterStaleMount = await session.evaluate<{
+      errors: string[];
+      year: string | null;
+      booksLabel: string | undefined;
+      hiddenYear: string | null;
+    }>(`(async () => {
+      window.__runtimeErrors.length = 0;
+      window.__setGoals({
+        '2026': { books_target: 4, pages_target: 1000 },
+        '2025': { books_target: 10, pages_target: null },
+      });
+      window.__setMounted(false);
+      await new Promise((r) => setTimeout(r, 30));
+      window.__setStaleToday('2025-12-31', 'America/New_York');
+      window.__setClock('2026-01-01', 'UTC');
+      window.__setMounted(true);
+      for (let i = 0; i < 60 && !document.querySelector('[data-reading-goal-strip]'); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      document.querySelector('[data-reading-goal-toggle]')?.click();
+      await new Promise((r) => setTimeout(r, 50));
+      const hiddenInput = document.querySelector('[data-reading-goal-form] input[name="year"]');
+      return {
+        errors: [...window.__runtimeErrors],
+        year: document.querySelector('[data-reading-goal-strip]')?.getAttribute('data-reading-goal-year') ?? null,
+        booksLabel: document.querySelector('[data-reading-goal-books-label]')?.textContent?.trim(),
+        hiddenYear: hiddenInput ? hiddenInput.value : null,
+      };
+    })()`);
+    expect(afterStaleMount.errors).toEqual([]);
+    expect(afterStaleMount.year).toBe("2026");
+    expect(afterStaleMount.booksLabel).toBe("2 / 4 books");
+    expect(afterStaleMount.hiddenYear).toBe("2026");
+
+    // 2. While mounted on Dec 31 (All time), cross midnight to Jan 1 and refresh on window focus
+    const afterFocusRollover = await session.evaluate<{
+      errors: string[];
+      beforeYear: string | null;
+      beforeHiddenYear: string | null;
+      afterYear: string | null;
+      afterBooksLabel: string | undefined;
+      afterHiddenYear: string | null;
+    }>(`(async () => {
+      window.__runtimeErrors.length = 0;
+      window.__setMounted(false);
+      await new Promise((r) => setTimeout(r, 30));
+      window.__setStaleToday('2025-12-31', 'America/New_York');
+      window.__setClock('2025-12-31', 'America/New_York');
+      window.__setMounted(true);
+      for (let i = 0; i < 60 && !document.querySelector('[data-reading-goal-strip]'); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      document.querySelector('[data-reading-goal-toggle]')?.click();
+      await new Promise((r) => setTimeout(r, 50));
+      const beforeYear = document.querySelector('[data-reading-goal-strip]')?.getAttribute('data-reading-goal-year') ?? null;
+      const beforeHidden = document.querySelector('[data-reading-goal-form] input[name="year"]');
+      const beforeHiddenYear = beforeHidden ? beforeHidden.value : null;
+
+      window.__setClock('2026-01-01', 'UTC');
+      window.dispatchEvent(new Event('focus'));
+      await new Promise((r) => setTimeout(r, 50));
+
+      const afterHidden = document.querySelector('[data-reading-goal-form] input[name="year"]');
+      return {
+        errors: [...window.__runtimeErrors],
+        beforeYear,
+        beforeHiddenYear,
+        afterYear: document.querySelector('[data-reading-goal-strip]')?.getAttribute('data-reading-goal-year') ?? null,
+        afterBooksLabel: document.querySelector('[data-reading-goal-books-label]')?.textContent?.trim(),
+        afterHiddenYear: afterHidden ? afterHidden.value : null,
+      };
+    })()`);
+    expect(afterFocusRollover.errors).toEqual([]);
+    expect(afterFocusRollover.beforeYear).toBe("2025");
+    expect(afterFocusRollover.beforeHiddenYear).toBe("2025");
+    expect(afterFocusRollover.afterYear).toBe("2026");
+    expect(afterFocusRollover.afterBooksLabel).toBe("2 / 4 books");
+    expect(afterFocusRollover.afterHiddenYear).toBe("2026");
+
+    // 3. Explicitly select past year 2025 on Dec 31, cross midnight to Jan 1 on focus, and verify 2025 stays selected
+    const pastYearPreserved = await session.evaluate<{
+      errors: string[];
+      selectedYearAfterFocus: string | null;
+      selectedBooksLabel: string | undefined;
+      selectedHiddenYear: string | null;
+      deselectedYear: string | null;
+      deselectedHiddenYear: string | null;
+    }>(`(async () => {
+      window.__runtimeErrors.length = 0;
+      window.__setMounted(false);
+      await new Promise((r) => setTimeout(r, 30));
+      window.__setStaleToday('2025-12-31', 'America/New_York');
+      window.__setClock('2025-12-31', 'America/New_York');
+      window.__setMounted(true);
+      for (let i = 0; i < 60 && !document.querySelector('[data-taste-year="2025"]'); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      document.querySelector('[data-taste-year="2025"]')?.click();
+      await new Promise((r) => setTimeout(r, 50));
+      document.querySelector('[data-reading-goal-toggle]')?.click();
+      await new Promise((r) => setTimeout(r, 50));
+
+      window.__setClock('2026-01-01', 'UTC');
+      window.dispatchEvent(new Event('focus'));
+      await new Promise((r) => setTimeout(r, 50));
+
+      const selectedHidden = document.querySelector('[data-reading-goal-form] input[name="year"]');
+      const selectedYearAfterFocus = document.querySelector('[data-reading-goal-strip]')?.getAttribute('data-reading-goal-year') ?? null;
+      const selectedBooksLabel = document.querySelector('[data-reading-goal-books-label]')?.textContent?.trim();
+      const selectedHiddenYear = selectedHidden ? selectedHidden.value : null;
+
+      // Clear explicit past year filter -> falls back to refreshed current year 2026
+      document.querySelector('[data-taste-year="2025"]')?.click();
+      await new Promise((r) => setTimeout(r, 50));
+      const deselectedHidden = document.querySelector('[data-reading-goal-form] input[name="year"]');
+      return {
+        errors: [...window.__runtimeErrors],
+        selectedYearAfterFocus,
+        selectedBooksLabel,
+        selectedHiddenYear,
+        deselectedYear: document.querySelector('[data-reading-goal-strip]')?.getAttribute('data-reading-goal-year') ?? null,
+        deselectedHiddenYear: deselectedHidden ? deselectedHidden.value : null,
+      };
+    })()`);
+    expect(pastYearPreserved.errors).toEqual([]);
+    expect(pastYearPreserved.selectedYearAfterFocus).toBe("2025");
+    expect(pastYearPreserved.selectedBooksLabel).toBe("1 / 10 books");
+    expect(pastYearPreserved.selectedHiddenYear).toBe("2025");
+    expect(pastYearPreserved.deselectedYear).toBe("2026");
+    expect(pastYearPreserved.deselectedHiddenYear).toBe("2026");
   });
 });
