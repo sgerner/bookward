@@ -2806,7 +2806,7 @@
             <span class="badge preset-tonal-surface">CSV &amp; JSON</span>
           </div>
           <p class="mt-1 text-sm leading-6 text-surface-700-300">
-            Download your active profile&rsquo;s reading history, shortlist, and past decisions in open formats. CSV opens safely in spreadsheets and re-imports into Bookward; JSON preserves full reread history, shortlist positions, tags, and notes.
+            Download your active profile&rsquo;s reading history, shortlist, and past decisions in open formats. CSV opens in spreadsheets. Bookward can re-import reading history from CSV, but skips shortlist and decision rows. JSON preserves full reread history, shortlist positions, tags, and notes.
           </p>
         </div>
       </div>

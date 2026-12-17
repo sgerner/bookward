@@ -10,7 +10,9 @@ export function canonicalGenreKey(value: string | null | undefined): string {
 		.normalize('NFKC')
 		.replace(/\s+/g, ' ')
 		.replace(TRIM_DELIMITERS_RE, '')
-		.toLowerCase();
+		.toLowerCase()
+		.replace(/ß/g, 'ss')
+		.replace(/ς/g, 'σ');
 }
 
 export function extractMutedGenreEntry(

@@ -23,6 +23,16 @@ describe('muted-genres helpers', () => {
 		expect(canonicalGenreKey(null)).toBe('');
 	});
 
+	it('matches engine-folded keys when pruning loaded cards', () => {
+		const keys = buildMutedGenreKeySet([
+			{ key: 'strasse', name: 'Straße' },
+			{ key: 'οσ', name: 'ΟΣ' }
+		]);
+		expect(isBookGenreMuted({ genres: ['Straße'] }, keys)).toBe(true);
+		expect(isBookGenreMuted({ genres: ['STRAẞE'] }, keys)).toBe(true);
+		expect(isBookGenreMuted({ genres: ['ος'] }, keys)).toBe(true);
+	});
+
 	it('extracts normalized muted genre entries', () => {
 		expect(extractMutedGenreEntry('  True   Crime  ')).toEqual({
 			key: 'true crime',
