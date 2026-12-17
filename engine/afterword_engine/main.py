@@ -67,14 +67,18 @@ from .database import (
     scheduler_fenced,
     transaction,
     is_book_author_muted,
+    is_book_genre_muted,
     follow_author,
     followed_author_keys,
     followed_authors_list,
     is_book_series_muted,
     mute_author,
+    mute_genre,
     mute_series,
     muted_author_keys,
     muted_authors_list,
+    muted_genre_keys,
+    muted_genres_list,
     earliest_completion_read_at_map,
     unfollow_author,
     muted_series_list,
@@ -94,6 +98,7 @@ from .database import (
     sync_latest_completion_from_read,
     sync_read_from_completions,
     unmute_author,
+    unmute_genre,
     unmute_series,
     upsert_read_completion,
     upsert_setting,
@@ -11879,6 +11884,11 @@ def _recommendation_rows(
         if is_decision_archive or is_shortlist_only
         else muted_series_list(connection=connection)
     )
+    muted_genres = (
+        frozenset()
+        if is_decision_archive or is_shortlist_only
+        else muted_genre_keys(connection=connection)
+    )
     clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
@@ -11948,6 +11958,7 @@ def _recommendation_rows(
             if item.get("status") in {"recommended", "new"} and (
                 (muted_keys and is_book_author_muted(item, muted_keys))
                 or (muted_series and is_book_series_muted(item, muted_series))
+                or (muted_genres and is_book_genre_muted(item, muted_genres))
             ):
                 continue
             eligible_source = eligible_sources.get(int(item["id"]))
@@ -18019,6 +18030,7 @@ def safe_settings(
         "muted_authors": muted_authors_list(connection=connection, private=private),
         "followed_authors": followed_authors_list(connection=connection, private=private),
         "muted_series": muted_series_list(connection=connection, private=private),
+        "muted_genres": muted_genres_list(connection=connection, private=private),
         "external_link_templates": external_link_templates_list(
             connection=connection, private=private
         ),
@@ -18177,6 +18189,32 @@ def remove_muted_series(payload: MutedSeriesUnmuteIn):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"removed": removed, "unmuted": removed_entry, "muted_series": updated}
+
+
+class MutedGenreIn(BaseModel):
+    genre: str = Field(min_length=1, max_length=256)
+
+
+class MutedGenreUnmuteIn(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+
+
+@app.post("/api/settings/muted-genres")
+def add_muted_genre(payload: MutedGenreIn):
+    try:
+        entry, updated, added = mute_genre(payload.genre)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"muted": entry, "added": added, "muted_genres": updated}
+
+
+@app.post("/api/settings/muted-genres/unmute")
+def remove_muted_genre(payload: MutedGenreUnmuteIn):
+    try:
+        removed_entry, updated, removed = unmute_genre(payload.key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"removed": removed, "unmuted": removed_entry, "muted_genres": updated}
 
 
 class ExternalLinkTemplateIn(BaseModel):

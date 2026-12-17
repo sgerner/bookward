@@ -17,6 +17,10 @@ import {
 } from "#lib/filter-presets.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
 import {
+  canonicalGenreKey,
+  type MutedGenre,
+} from "#lib/muted-genres.js";
+import {
   canonicalSeriesKey,
   type MutedSeries,
 } from "#lib/muted-series.js";
@@ -230,6 +234,7 @@ type Overview = {
     muted_authors?: MutedAuthor[];
     followed_authors?: FollowedAuthor[];
     muted_series?: MutedSeries[];
+    muted_genres?: MutedGenre[];
     external_link_templates?: ExternalLinkTemplate[];
     saved_filter_presets?: SavedFilterPreset[];
     unreadable_secrets?: string[];
@@ -722,6 +727,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           muted_authors: [] as MutedAuthor[],
           followed_authors: [] as FollowedAuthor[],
           muted_series: [] as MutedSeries[],
+          muted_genres: [] as MutedGenre[],
           external_link_templates: [] as ExternalLinkTemplate[],
           saved_filter_presets: [] as SavedFilterPreset[],
           unreadable_secrets: [] as string[],
@@ -1110,6 +1116,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       muted_series: Array.isArray(overview.settings.muted_series)
         ? overview.settings.muted_series.filter(
             (entry): entry is MutedSeries =>
+              Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
+          )
+        : [],
+      muted_genres: Array.isArray(overview.settings.muted_genres)
+        ? overview.settings.muted_genres.filter(
+            (entry): entry is MutedGenre =>
               Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
           )
         : [],
@@ -2578,6 +2590,92 @@ export const actions: Actions = {
         delta: {
           profile: {
             muted_series: mutedSeries,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  muteGenre: async ({ request }) => {
+    const data = await request.formData();
+    const genre = z
+      .string()
+      .trim()
+      .min(1, "Genre name is required.")
+      .max(256, "Genre name is too long.")
+      .safeParse(data.get("genre"));
+    if (!genre.success) {
+      return fail(400, { message: "Genre name is required." });
+    }
+    try {
+      const result = await engine<{
+        muted?: MutedGenre;
+        added?: boolean;
+        muted_genres?: MutedGenre[];
+      }>("/api/settings/muted-genres", {
+        method: "POST",
+        body: JSON.stringify({ genre: genre.data }),
+      });
+      const mutedGenres = Array.isArray(result?.muted_genres)
+        ? result.muted_genres
+        : [];
+      const muted = result?.muted ?? {
+        key: canonicalGenreKey(genre.data) || genre.data.toLowerCase(),
+        name: genre.data,
+      };
+      return {
+        message: `Muted ${muted.name}. Hidden from Discover and weekly digests.`,
+        undo_muted_genre: muted,
+        undo_label: `muting ${muted.name}`,
+        delta: {
+          profile: {
+            muted_genres: mutedGenres,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  unmuteGenre: async ({ request }) => {
+    const data = await request.formData();
+    const key = z
+      .string()
+      .trim()
+      .min(1, "Muted genre key is required.")
+      .max(256, "Muted genre key is too long.")
+      .safeParse(data.get("key"));
+    const fallbackName = z
+      .string()
+      .trim()
+      .max(256)
+      .catch("")
+      .parse(data.get("name"));
+    if (!key.success) {
+      return fail(400, { message: "Muted genre key is required." });
+    }
+    try {
+      const result = await engine<{
+        removed?: boolean;
+        unmuted?: MutedGenre | null;
+        muted_genres?: MutedGenre[];
+      }>("/api/settings/muted-genres/unmute", {
+        method: "POST",
+        body: JSON.stringify({ key: key.data }),
+      });
+      const mutedGenres = Array.isArray(result?.muted_genres)
+        ? result.muted_genres
+        : [];
+      const unmutedName = result?.unmuted?.name?.trim() || fallbackName;
+      return {
+        message: unmutedName
+          ? `Unmuted ${unmutedName}.`
+          : "Genre unmuted.",
+        reloadWorkspace: true,
+        delta: {
+          profile: {
+            muted_genres: mutedGenres,
           },
         },
       };

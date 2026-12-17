@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import unicodedata
 import weakref
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -62,6 +63,7 @@ from .scoring_batch_lineage import (
     SCORING_BATCH_LINEAGE_MIGRATION_MARKER,
     SCORING_BATCH_LINEAGE_MIGRATION_VERSION,
 )
+from .subjects import normalize_subjects
 from . import secrets as _secrets_module
 from .secrets import (
     auth_registry_key_path,
@@ -6447,6 +6449,199 @@ def unmute_series(
             return None, current, False
         upsert_setting(
             MUTED_SERIES_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return removed_entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+MUTED_GENRES_SETTING_KEY = "muted_genres"
+
+
+def canonical_genre_key(value: object) -> str:
+    """Return an NFKC-normalized, whitespace-collapsed, casefolded genre key."""
+
+    raw = unicodedata.normalize("NFKC", str(value or ""))
+    cleaned = " ".join(raw.split()).strip(" \t\r\n,;|")
+    return cleaned.casefold()
+
+
+def normalize_muted_genre_entry(
+    name: object,
+    key: object = None,
+) -> dict[str, str] | None:
+    """Normalize a genre name/key into a canonical {key, name} entry."""
+
+    raw_name = " ".join(unicodedata.normalize("NFKC", str(name or "")).split()).strip(
+        " \t\r\n,;|\u200b"
+    )
+    raw_key = " ".join(unicodedata.normalize("NFKC", str(key or "")).split()).strip(
+        " \t\r\n,;|\u200b"
+    )
+    genre_key = canonical_genre_key(raw_key or raw_name)
+    if not genre_key:
+        genre_key = canonical_genre_key(raw_name)
+    if not genre_key:
+        return None
+    display_name = raw_name or raw_key or genre_key
+    return {"key": genre_key, "name": display_name}
+
+
+def parse_muted_genres(raw: object) -> list[dict[str, str]]:
+    """Parse stored muted_genres JSON into a deduplicated list of {key, name} dicts."""
+
+    if raw is None or raw == "":
+        return []
+    parsed: object = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return []
+    if not isinstance(parsed, list):
+        return []
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in parsed:
+        if isinstance(item, Mapping):
+            entry = normalize_muted_genre_entry(item.get("name"), item.get("key"))
+        elif isinstance(item, str):
+            entry = normalize_muted_genre_entry(item)
+        else:
+            entry = None
+        if not entry or entry["key"] in seen:
+            continue
+        seen.add(entry["key"])
+        result.append(entry)
+    return result
+
+
+def muted_genres_list(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> list[dict[str, str]]:
+    """Return the profile's muted genres list from the settings table."""
+
+    if private is not None:
+        raw = private.get(MUTED_GENRES_SETTING_KEY, "")
+    else:
+        try:
+            if connection is not None:
+                found = connection.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (MUTED_GENRES_SETTING_KEY,),
+                ).fetchone()
+                raw = (
+                    found["value"]
+                    if isinstance(found, Mapping)
+                    else (found[0] if found else "")
+                )
+            else:
+                found = row(
+                    "SELECT value FROM settings WHERE key=?",
+                    (MUTED_GENRES_SETTING_KEY,),
+                )
+                raw = found["value"] if found else ""
+        except sqlite3.OperationalError:
+            return []
+    return parse_muted_genres(raw)
+
+
+def muted_genre_keys(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> frozenset[str]:
+    """Return the set of canonical muted genre keys for fast read-time checks."""
+
+    return frozenset(
+        item["key"]
+        for item in muted_genres_list(connection=connection, private=private)
+    )
+
+
+def is_book_genre_muted(
+    item: Mapping[str, object],
+    muted_keys: Collection[str],
+) -> bool:
+    """Return True if any normalized subject on the book row matches a muted genre key."""
+
+    if not muted_keys:
+        return False
+    raw_subjects: object = item.get("_raw_genres")
+    if raw_subjects is None:
+        raw_subjects = item.get("genres")
+    if raw_subjects is None:
+        raw_subjects = item.get("subjects")
+    if raw_subjects is None or raw_subjects == "":
+        return False
+    all_subjects = normalize_subjects(raw_subjects, limit=None)
+    return any(canonical_genre_key(subject) in muted_keys for subject in all_subjects)
+
+
+def mute_genre(
+    name: str,
+    *,
+    key: str | None = None,
+    connection=None,
+) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+    """Append a normalized {key, name} entry to settings.muted_genres atomically."""
+
+    entry = normalize_muted_genre_entry(name, key=key)
+    if entry is None:
+        raise ValueError("Genre name is required.")
+
+    def _apply(con) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+        current = muted_genres_list(connection=con)
+        for existing in current:
+            if existing["key"] == entry["key"]:
+                return existing, current, False
+        updated = [*current, entry]
+        upsert_setting(
+            MUTED_GENRES_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def unmute_genre(
+    key: str,
+    *,
+    connection=None,
+) -> tuple[dict[str, str] | None, list[dict[str, str]], bool]:
+    """Remove a muted genre entry by key (or genre name) from settings.muted_genres."""
+
+    raw_key = str(key or "").strip()
+    if not raw_key:
+        raise ValueError("Muted genre key is required.")
+    target_keys = {raw_key.casefold()}
+    canonical = canonical_genre_key(raw_key)
+    if canonical:
+        target_keys.add(canonical)
+
+    def _apply(con) -> tuple[dict[str, str] | None, list[dict[str, str]], bool]:
+        current = muted_genres_list(connection=con)
+        removed_entry: dict[str, str] | None = None
+        updated: list[dict[str, str]] = []
+        for item in current:
+            if removed_entry is None and item["key"] in target_keys:
+                removed_entry = item
+                continue
+            updated.append(item)
+        if removed_entry is None:
+            return None, current, False
+        upsert_setting(
+            MUTED_GENRES_SETTING_KEY,
             json.dumps(updated, separators=(",", ":")),
             connection=con,
         )

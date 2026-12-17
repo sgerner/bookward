@@ -1,5 +1,6 @@
 import { clientFetchErrorMessage } from "./client-errors.js";
 import { isAuthorMuted } from "./muted-authors.js";
+import { isBookGenreMuted } from "./muted-genres.js";
 import { isBookSeriesMuted, type MutedSeries } from "./muted-series.js";
 import {
   appendPagedBooks,
@@ -22,6 +23,7 @@ export type ReconcilableBook = {
   id: number;
   status: string;
   author?: string | null;
+  genres?: readonly string[] | null;
   series_name?: string | null;
   series_label?: string | null;
   score?: number;
@@ -193,6 +195,117 @@ export function reconcileDiscoverMutedSeries<T extends ReconcilableBook>(
   }
   const shouldPrune = (book: T) =>
     book.status === "recommended" && isBookSeriesMuted(book, mutedSeriesMap);
+
+  const removedUnfilteredIds = new Set<number>();
+  const nextWorkspaceDiscoverBooks: T[] = [];
+  for (const book of workspaceDiscoverBooks) {
+    if (shouldPrune(book)) {
+      removedUnfilteredIds.add(book.id);
+    } else {
+      nextWorkspaceDiscoverBooks.push(book);
+    }
+  }
+  const nextAdditionalDiscoverBooks: T[] = [];
+  for (const book of additionalDiscoverBooks) {
+    if (shouldPrune(book)) {
+      removedUnfilteredIds.add(book.id);
+    } else {
+      nextAdditionalDiscoverBooks.push(book);
+    }
+  }
+
+  const removedFilteredIds = new Set<number>();
+  const nextFilteredDiscoverBooks: T[] = [];
+  for (const book of filteredDiscoverBooks) {
+    if (shouldPrune(book)) {
+      removedFilteredIds.add(book.id);
+    } else {
+      nextFilteredDiscoverBooks.push(book);
+    }
+  }
+
+  const removedDigestIds = new Set<number>();
+  const nextWorkspaceDigestBooks: T[] | undefined =
+    workspaceDigestBooks !== undefined
+      ? workspaceDigestBooks.filter((book) => {
+          if (shouldPrune(book)) {
+            removedDigestIds.add(book.id);
+            return false;
+          }
+          return true;
+        })
+      : undefined;
+
+  const removedUnfilteredCount = removedUnfilteredIds.size;
+  const removedFilteredCount = removedFilteredIds.size;
+  const nextUnfilteredDiscoverOffset = Math.max(
+    0,
+    unfilteredDiscoverOffset - removedUnfilteredCount,
+  );
+  const nextFilteredDiscoverOffset =
+    filteredDiscoverLoadedKey !== ""
+      ? Math.max(0, filteredDiscoverOffset - removedFilteredCount)
+      : filteredDiscoverOffset;
+
+  const removedDigestCount = removedDigestIds.size;
+  return {
+    workspaceDiscoverBooks: nextWorkspaceDiscoverBooks,
+    additionalDiscoverBooks: nextAdditionalDiscoverBooks,
+    filteredDiscoverBooks: nextFilteredDiscoverBooks,
+    workspaceDigestBooks: nextWorkspaceDigestBooks,
+    unfilteredDiscoverOffset: nextUnfilteredDiscoverOffset,
+    filteredDiscoverOffset: nextFilteredDiscoverOffset,
+    removedUnfilteredCount,
+    removedFilteredCount,
+    removedDigestCount,
+    didPrune:
+      removedUnfilteredCount > 0 ||
+      removedFilteredCount > 0 ||
+      removedDigestCount > 0,
+  };
+}
+
+export type ReconcileDiscoverMutedGenresParams<T extends ReconcilableBook> = {
+  workspaceDiscoverBooks: readonly T[];
+  additionalDiscoverBooks: readonly T[];
+  filteredDiscoverBooks: readonly T[];
+  workspaceDigestBooks?: readonly T[];
+  unfilteredDiscoverOffset: number;
+  filteredDiscoverOffset: number;
+  filteredDiscoverLoadedKey: string;
+  mutedGenreKeys: ReadonlySet<string>;
+};
+
+export function reconcileDiscoverMutedGenres<T extends ReconcilableBook>(
+  params: ReconcileDiscoverMutedGenresParams<T>,
+): ReconcileDiscoverMutedAuthorsResult<T> {
+  const {
+    workspaceDiscoverBooks,
+    additionalDiscoverBooks,
+    filteredDiscoverBooks,
+    workspaceDigestBooks,
+    unfilteredDiscoverOffset,
+    filteredDiscoverOffset,
+    filteredDiscoverLoadedKey,
+    mutedGenreKeys,
+  } = params;
+  if (mutedGenreKeys.size === 0) {
+    return {
+      workspaceDiscoverBooks: [...workspaceDiscoverBooks],
+      additionalDiscoverBooks: [...additionalDiscoverBooks],
+      filteredDiscoverBooks: [...filteredDiscoverBooks],
+      workspaceDigestBooks:
+        workspaceDigestBooks !== undefined ? [...workspaceDigestBooks] : undefined,
+      unfilteredDiscoverOffset,
+      filteredDiscoverOffset,
+      removedUnfilteredCount: 0,
+      removedFilteredCount: 0,
+      removedDigestCount: 0,
+      didPrune: false,
+    };
+  }
+  const shouldPrune = (book: T) =>
+    book.status === "recommended" && isBookGenreMuted(book, mutedGenreKeys);
 
   const removedUnfilteredIds = new Set<number>();
   const nextWorkspaceDiscoverBooks: T[] = [];

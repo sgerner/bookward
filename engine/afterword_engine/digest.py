@@ -34,8 +34,10 @@ from .database import (
     fenced_async,
     followed_author_keys,
     is_book_author_muted,
+    is_book_genre_muted,
     is_book_series_muted,
     muted_author_keys,
+    muted_genre_keys,
     muted_series_list,
     row,
     rows,
@@ -800,12 +802,15 @@ def _candidate_rows(
     decision_index = active_decision_identity_index()
     suppressed_shelf_index = suppressed_shelf_identity_index()
     muted_keys = muted_author_keys()
+    muted_genres = muted_genre_keys()
     followed_keys = followed_author_keys()
     selected = []
     seen_candidates = WorkIdentityIndex()
     for item in result:
-        if (muted_keys and is_book_author_muted(item, muted_keys)) or (
-            muted_series and is_book_series_muted(item, muted_series)
+        if (
+            (muted_keys and is_book_author_muted(item, muted_keys))
+            or (muted_series and is_book_series_muted(item, muted_series))
+            or (muted_genres and is_book_genre_muted(item, muted_genres))
         ):
             continue
         projected_item = _projected_verified_identity_row(item)
