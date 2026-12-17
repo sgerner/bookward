@@ -122,7 +122,7 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import { onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, BookOpen, ChevronDown, ChevronUp, Pencil, Plus, RefreshCw, Sparkles, Star, Tag, Trash, UserCheck, UserPlus, VolumeX, X } from "@lucide/svelte";
+  import { ArrowRight, BookOpen, Check, ChevronDown, ChevronUp, Pencil, Plus, RefreshCw, RotateCcwClock, Sparkles, Star, Tag, Trash, UserCheck, UserPlus, VolumeX, X } from "@lucide/svelte";
   import FormField from "#lib/components/FormField.svelte";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import { focusFirstInvalidControl } from "#lib/form-errors.js";
@@ -173,6 +173,12 @@
     normalizeReadReview,
   } from "#lib/reading-history-reviews.js";
   import {
+    MAX_BULK_CURATION_IDS,
+    type BulkReadingHistoryEditResponse,
+    type BulkReadingHistoryRestoreItem,
+    parseBulkTagInput,
+  } from "#lib/bulk-curation.js";
+  import {
     MAX_PERSONAL_TAGS,
     MAX_PERSONAL_TAG_LENGTH,
     addPersonalTag,
@@ -219,6 +225,7 @@
     markCachedReadingHistoryScoreRefreshNeeded,
     markCachedReadingHistoryTags,
     notifyCachedReadingHistoryItems,
+    patchCachedReadingHistoryBulk,
     subscribeCachedReadingHistoryItems,
     type ExclusionSessionState,
     type ReviewSessionState,
@@ -399,6 +406,22 @@
   let readTagInputs = $state<Record<number, string>>({});
   let readTagErrors = $state<Record<number, string>>({});
   let pendingReadTagsIds = $state<Set<number>>(new Set());
+  let historySelectMode = $state(false);
+  let selectedHistoryIds = $state<Set<number>>(new Set());
+  let historyBulkTagInput = $state("");
+  let historyBulkRemoveTag = $state("");
+  let historyBulkPending = $state(false);
+  let historyBulkError = $state("");
+  let historyBulkUndoPending = $state(false);
+  let historyBulkUndoBanner = $state<{
+    message: string;
+    restoreItems: BulkReadingHistoryRestoreItem[];
+  } | null>(null);
+  let historySelectToggleButtonEl = $state<HTMLButtonElement | null>(null);
+  let historyBulkBarEl = $state<HTMLElement | null>(null);
+  let historyBulkSelectAllButtonEl = $state<HTMLButtonElement | null>(null);
+  let historyBulkClearButtonEl = $state<HTMLButtonElement | null>(null);
+  let historyBulkDoneButtonEl = $state<HTMLButtonElement | null>(null);
   let openReadHistoryIds = $state<Set<number>>(new Set());
   let openNewReadthroughIds = $state<Set<number>>(new Set());
   let newReadthroughDrafts = $state<
@@ -1877,6 +1900,338 @@
     filteredReadingHistory.slice(0, visibleCount),
   );
 
+  const selectedHistoryCount = $derived(selectedHistoryIds.size);
+  const selectedHistoryTags = $derived.by(() => {
+    if (!selectedHistoryIds.size) return [] as string[];
+    const selectedItems = synchronizedReadingHistory.filter((item) =>
+      selectedHistoryIds.has(item.id),
+    );
+    return collectUniqueTags(selectedItems);
+  });
+
+  $effect(() => {
+    if (
+      historyBulkRemoveTag &&
+      !selectedHistoryTags.some(
+        (tag) => tag.toLowerCase() === historyBulkRemoveTag.toLowerCase(),
+      )
+    ) {
+      historyBulkRemoveTag = "";
+    }
+  });
+
+  $effect(() => {
+    if (!isOpen && (historySelectMode || selectedHistoryIds.size > 0 || historyBulkUndoBanner)) {
+      historySelectMode = false;
+      selectedHistoryIds = new Set();
+      historyBulkTagInput = "";
+      historyBulkRemoveTag = "";
+      historyBulkError = "";
+      historyBulkUndoBanner = null;
+    }
+  });
+
+  function toggleHistorySelectMode() {
+    if (historySelectMode) {
+      exitHistorySelectMode({ restoreFocus: false });
+      return;
+    }
+    historySelectMode = true;
+    selectedHistoryIds = new Set();
+    historyBulkTagInput = "";
+    historyBulkRemoveTag = "";
+    historyBulkError = "";
+  }
+
+  function exitHistorySelectMode(
+    options: { restoreFocus?: boolean } = { restoreFocus: true },
+  ) {
+    const hadFocusInside =
+      options.restoreFocus !== false &&
+      typeof document !== "undefined" &&
+      document.activeElement instanceof Node &&
+      ((historyBulkBarEl !== null &&
+        historyBulkBarEl.contains(document.activeElement)) ||
+        (document.activeElement instanceof HTMLElement &&
+          document.activeElement.hasAttribute("data-history-select-checkbox")));
+    historySelectMode = false;
+    selectedHistoryIds = new Set();
+    historyBulkTagInput = "";
+    historyBulkRemoveTag = "";
+    historyBulkError = "";
+    if (hadFocusInside) {
+      void tick().then(() => {
+        historySelectToggleButtonEl?.focus({ preventScroll: true });
+      });
+    }
+  }
+
+  function toggleHistoryBook(id: number) {
+    historyBulkError = "";
+    const next = new Set(selectedHistoryIds);
+    if (next.has(id)) {
+      next.delete(id);
+    } else {
+      if (next.size >= MAX_BULK_CURATION_IDS) {
+        historyBulkError = `You can select up to ${MAX_BULK_CURATION_IDS} books at a time.`;
+        return;
+      }
+      next.add(id);
+    }
+    selectedHistoryIds = next;
+  }
+
+  function selectVisibleHistoryBooks(items: readonly ReadingHistoryItem[]) {
+    const limited = items.slice(0, MAX_BULK_CURATION_IDS).map((item) => item.id);
+    selectedHistoryIds = new Set(limited);
+    historyBulkError =
+      items.length > MAX_BULK_CURATION_IDS
+        ? `Selected the first ${MAX_BULK_CURATION_IDS} visible books (maximum per batch).`
+        : "";
+  }
+
+  function clearHistorySelection(
+    options: { restoreFocus?: boolean } = { restoreFocus: true },
+  ) {
+    const shouldRestoreFocus =
+      options.restoreFocus !== false &&
+      typeof document !== "undefined" &&
+      historyBulkClearButtonEl !== null &&
+      document.activeElement === historyBulkClearButtonEl;
+    selectedHistoryIds = new Set();
+    historyBulkRemoveTag = "";
+    historyBulkError = "";
+    if (shouldRestoreFocus) {
+      (historyBulkSelectAllButtonEl ?? historyBulkDoneButtonEl)?.focus();
+    }
+  }
+
+  async function applyHistoryBulkEdit(action: {
+    addTags?: string[];
+    removeTags?: string[];
+    excludeFromRecommendations?: boolean;
+  }) {
+    if (historyBulkPending) return;
+    const ids = [...selectedHistoryIds];
+    if (!ids.length) {
+      historyBulkError = "Select at least one read first.";
+      return;
+    }
+    const addTags = action.addTags ?? [];
+    const removeTags = action.removeTags ?? [];
+    const hasExclude = action.excludeFromRecommendations !== undefined;
+    if (!addTags.length && !removeTags.length && !hasExclude) return;
+
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    historyBulkPending = true;
+    historyBulkError = "";
+    const actionKey = "reading-history-bulk-edit";
+    const trackedMutation = hasExclude
+      ? beginScoreMutation?.(actionKey)
+      : undefined;
+    try {
+      const response = await fetch("/api/reading-history/bulk-edit", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          ids,
+          add_tags: addTags,
+          remove_tags: removeTags,
+          ...(hasExclude
+            ? { exclude_from_recommendations: action.excludeFromRecommendations }
+            : {}),
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as Partial<
+        BulkReadingHistoryEditResponse
+      > & { message?: string; detail?: string };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Bulk reading history edit could not be saved."),
+        );
+      }
+
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      const changedItems = items.filter((item) => item.changed);
+      const cappedCount = Number(payload.capped_count ?? 0);
+      const updatedCount = Number(payload.updated ?? 0);
+
+      if (changedItems.length > 0) {
+        patchCachedReadingHistoryBulk(
+          requestCacheKey,
+          changedItems.map((item) => ({
+            id: item.id,
+            tags: normalizePersonalTags(item.tags),
+            exclude_from_recommendations: Boolean(item.exclude_from_recommendations),
+            source: item.source,
+          })),
+        );
+      }
+
+      if (payload.job_id) {
+        onScoreJobQueued?.(actionKey, payload, trackedMutation?.seq);
+        invalidateReadingHistoryScores();
+      }
+
+      if (addTags.length > 0) {
+        historyBulkTagInput = "";
+      }
+      if (removeTags.length > 0) {
+        historyBulkRemoveTag = "";
+      }
+
+      const capSuffix =
+        cappedCount > 0
+          ? ` ${cappedCount} ${cappedCount === 1 ? "book" : "books"} reached the ${MAX_PERSONAL_TAGS}-tag limit.`
+          : "";
+
+      let summaryMessage = "";
+      if (hasExclude && addTags.length === 0 && removeTags.length === 0) {
+        const label = action.excludeFromRecommendations
+          ? "Excluded"
+          : "Included";
+        const prep = action.excludeFromRecommendations ? "from" : "in";
+        summaryMessage =
+          updatedCount > 0
+            ? `${label} ${updatedCount} ${updatedCount === 1 ? "book" : "books"} ${prep} recommendations.`
+            : `All selected books were already ${label.toLowerCase()} ${prep} recommendations.`;
+      } else if (addTags.length > 0 && removeTags.length === 0 && !hasExclude) {
+        summaryMessage =
+          updatedCount > 0
+            ? `Added ${addTags.length === 1 ? `“${addTags[0]}”` : `${addTags.length} tags`} to ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.${capSuffix}`
+            : `All selected books already had ${addTags.length === 1 ? `“${addTags[0]}”` : "those tags"}.${capSuffix}`;
+      } else if (removeTags.length > 0 && addTags.length === 0 && !hasExclude) {
+        summaryMessage =
+          updatedCount > 0
+            ? `Removed ${removeTags.length === 1 ? `“${removeTags[0]}”` : `${removeTags.length} tags`} from ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.`
+            : `None of the selected books had ${removeTags.length === 1 ? `“${removeTags[0]}”` : "those tags"}.`;
+      } else {
+        summaryMessage = `Updated ${updatedCount} ${updatedCount === 1 ? "book" : "books"}.${capSuffix}`;
+      }
+
+      if (changedItems.length > 0) {
+        historyBulkUndoBanner = {
+          message: summaryMessage,
+          restoreItems: changedItems.map((item) => ({
+            id: item.id,
+            tags: normalizePersonalTags(item.previous_tags),
+            exclude_from_recommendations: Boolean(item.previous_excluded),
+          })),
+        };
+      } else {
+        historyBulkUndoBanner = null;
+      }
+      announceActionSuccess(summaryMessage);
+    } catch (error) {
+      if (isStale()) return;
+      historyBulkError =
+        error instanceof Error
+          ? error.message
+          : "Bulk reading history edit could not be saved.";
+    } finally {
+      trackedMutation?.finish();
+      if (!isStale()) {
+        historyBulkPending = false;
+      }
+    }
+  }
+
+  function submitHistoryBulkAddTags() {
+    const parsed = parseBulkTagInput(historyBulkTagInput);
+    if (!parsed.ok) {
+      historyBulkError = parsed.message;
+      return;
+    }
+    void applyHistoryBulkEdit({ addTags: parsed.tags });
+  }
+
+  function submitHistoryBulkRemoveTag() {
+    if (!historyBulkRemoveTag.trim()) {
+      historyBulkError = "Choose a tag to remove.";
+      return;
+    }
+    void applyHistoryBulkEdit({ removeTags: [historyBulkRemoveTag] });
+  }
+
+  async function undoHistoryBulkEdit() {
+    const banner = historyBulkUndoBanner;
+    if (!banner || historyBulkUndoPending) return;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    historyBulkUndoPending = true;
+    historyBulkError = "";
+    const actionKey = "reading-history-bulk-undo";
+    const trackedMutation = beginScoreMutation?.(actionKey);
+    try {
+      const response = await fetch("/api/reading-history/bulk-edit", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          restore_items: banner.restoreItems,
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as Partial<
+        BulkReadingHistoryEditResponse
+      > & { message?: string; detail?: string };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Bulk reading history edit could not be undone."),
+        );
+      }
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      if (items.length > 0) {
+        patchCachedReadingHistoryBulk(
+          requestCacheKey,
+          items.map((item) => ({
+            id: item.id,
+            tags: normalizePersonalTags(item.tags),
+            exclude_from_recommendations: Boolean(item.exclude_from_recommendations),
+            source: item.source,
+          })),
+        );
+      }
+      if (payload.job_id) {
+        onScoreJobQueued?.(actionKey, payload, trackedMutation?.seq);
+        invalidateReadingHistoryScores();
+      }
+      historyBulkUndoBanner = null;
+      announceActionSuccess("Restored previous reading history values.");
+    } catch (error) {
+      if (isStale()) return;
+      announceActionError(
+        error instanceof Error
+          ? error.message
+          : "Bulk reading history edit could not be undone.",
+      );
+    } finally {
+      trackedMutation?.finish();
+      if (!isStale()) {
+        historyBulkUndoPending = false;
+      }
+    }
+  }
+
+  function dismissHistoryBulkUndoBanner() {
+    historyBulkUndoBanner = null;
+  }
+
   function isReadingHistoryItemScorePending(item: ReadingHistoryItem) {
     if (item.algorithm_score !== null) return false;
     if (readingHistoryScoreState === "loading") return true;
@@ -2410,6 +2765,14 @@
       readTagInputs = {};
       readTagErrors = {};
       pendingReadTagsIds = new Set();
+      historySelectMode = false;
+      selectedHistoryIds = new Set();
+      historyBulkTagInput = "";
+      historyBulkRemoveTag = "";
+      historyBulkPending = false;
+      historyBulkError = "";
+      historyBulkUndoPending = false;
+      historyBulkUndoBanner = null;
       readingHistoryState = entry.state === "loading" ? "idle" : entry.state;
       readingHistoryError = entry.error;
       readingHistoryRatingFilter = "all";
@@ -3131,7 +3494,185 @@
         >Clear tag</button>
       </div>
     {/if}
-    <p class="mb-3 text-xs text-surface-700-300">Showing {visibleReadingHistory.length} of {filteredReadingHistory.length} books</p>
+    <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <p class="text-xs text-surface-700-300">Showing {visibleReadingHistory.length} of {filteredReadingHistory.length} books</p>
+      <button
+        bind:this={historySelectToggleButtonEl}
+        type="button"
+        data-history-select-toggle
+        class={`btn btn-sm btn-reflow min-h-9 shrink-0 ${historySelectMode ? "preset-filled-secondary-500" : "preset-tonal-surface"}`}
+        aria-pressed={historySelectMode}
+        onclick={toggleHistorySelectMode}
+      >
+        <Check size={14} aria-hidden="true" /> {historySelectMode ? "Done selecting" : "Select"}
+      </button>
+    </div>
+    {#if historyBulkUndoBanner}
+      <div
+        data-history-bulk-undo-banner
+        role="group"
+        aria-label="Bulk edit undo notification"
+        class="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-success-500/30 preset-tonal-success px-4 py-3 text-sm"
+      >
+        <p class="min-w-0 flex-1 text-surface-950-50">{historyBulkUndoBanner.message}</p>
+        <div class="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            data-history-bulk-undo-btn
+            class="btn btn-sm min-h-9 preset-tonal-primary"
+            disabled={historyBulkUndoPending}
+            aria-busy={historyBulkUndoPending}
+            onclick={() => void undoHistoryBulkEdit()}
+          >
+            {#if historyBulkUndoPending}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} aria-hidden="true" />{/if}
+            Undo
+          </button>
+          <button
+            type="button"
+            data-history-bulk-undo-dismiss
+            class="btn btn-icon btn-sm min-h-8 min-w-8 preset-tonal-surface"
+            aria-label="Dismiss undo notification"
+            onclick={dismissHistoryBulkUndoBanner}
+          >
+            <X size={15} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    {/if}
+    {#if historySelectMode}
+      <section
+        bind:this={historyBulkBarEl}
+        data-history-bulk-bar
+        aria-label="Reading history bulk actions"
+        class="mb-4 flex flex-col gap-3 rounded-2xl border border-secondary-500/30 preset-tonal-secondary p-4"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="badge preset-filled-secondary-500 tabular-nums" data-history-selected-count>
+              {selectedHistoryCount} selected
+            </span>
+            <button
+              bind:this={historyBulkSelectAllButtonEl}
+              type="button"
+              data-history-select-all
+              class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+              disabled={historyBulkPending || visibleReadingHistory.length === 0}
+              onclick={() => selectVisibleHistoryBooks(visibleReadingHistory)}
+            >
+              Select all visible
+            </button>
+            {#if selectedHistoryCount > 0}
+              <button
+                bind:this={historyBulkClearButtonEl}
+                type="button"
+                data-history-clear-selection
+                class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                disabled={historyBulkPending}
+                onclick={() => clearHistorySelection()}
+              >
+                Clear selection
+              </button>
+            {/if}
+          </div>
+          <button
+            bind:this={historyBulkDoneButtonEl}
+            type="button"
+            data-history-select-done
+            class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+            disabled={historyBulkPending}
+            onclick={() => exitHistorySelectMode({ restoreFocus: true })}
+          >
+            Done
+          </button>
+        </div>
+        <div class="flex flex-wrap items-end gap-2.5">
+          <form
+            class="flex min-w-0 flex-1 flex-wrap items-end gap-2 sm:flex-nowrap"
+            onsubmit={(event) => {
+              event.preventDefault();
+              submitHistoryBulkAddTags();
+            }}
+          >
+            <label class="block min-w-[12rem] flex-1 text-xs font-medium text-surface-800-200">
+              <span>Add tags (comma-separated)</span>
+              <input
+                type="text"
+                data-history-bulk-add-input
+                list="reading-history-tag-suggestions"
+                class="input mt-1 min-h-10 w-full preset-tonal-surface"
+                placeholder="e.g. technical, reference"
+                bind:value={historyBulkTagInput}
+                disabled={historyBulkPending}
+              />
+            </label>
+            <button
+              type="submit"
+              data-history-bulk-add-btn
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-filled-primary-500"
+              disabled={historyBulkPending || selectedHistoryCount === 0}
+              aria-busy={historyBulkPending}
+            >
+              {#if historyBulkPending}<RefreshCw size={14} class="animate-spin" />{:else}<Tag size={14} aria-hidden="true" />{/if}
+              Add tags
+            </button>
+          </form>
+          {#if selectedHistoryTags.length > 0}
+            <div class="flex flex-wrap items-end gap-2">
+              <label class="block min-w-[10rem] text-xs font-medium text-surface-800-200">
+                <span>Remove tag</span>
+                <select
+                  data-history-bulk-remove-select
+                  class="select mt-1 min-h-10 w-full preset-tonal-surface"
+                  bind:value={historyBulkRemoveTag}
+                  disabled={historyBulkPending}
+                >
+                  <option value="">Choose tag…</option>
+                  {#each selectedHistoryTags as tag (tag)}
+                    <option value={tag}>{tag}</option>
+                  {/each}
+                </select>
+              </label>
+              <button
+                type="button"
+                data-history-bulk-remove-tag-btn
+                class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+                disabled={historyBulkPending || !historyBulkRemoveTag}
+                onclick={submitHistoryBulkRemoveTag}
+              >
+                Remove tag
+              </button>
+            </div>
+          {/if}
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-history-bulk-exclude-btn
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-warning"
+              disabled={historyBulkPending || selectedHistoryCount === 0}
+              aria-busy={historyBulkPending}
+              onclick={() => void applyHistoryBulkEdit({ excludeFromRecommendations: true })}
+            >
+              Exclude from recs
+            </button>
+            <button
+              type="button"
+              data-history-bulk-include-btn
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
+              disabled={historyBulkPending || selectedHistoryCount === 0}
+              aria-busy={historyBulkPending}
+              onclick={() => void applyHistoryBulkEdit({ excludeFromRecommendations: false })}
+            >
+              Include in recs
+            </button>
+          </div>
+        </div>
+        {#if historyBulkError}
+          <p class="text-xs font-medium text-error-700-300" role="alert" data-history-bulk-error>
+            {historyBulkError}
+          </p>
+        {/if}
+      </section>
+    {/if}
     <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {#each visibleReadingHistory as item (item.id)}
         {@const contributors = formatReadContributors(item.author, item.additional_authors)}
@@ -3154,7 +3695,20 @@
         {@const completionPending = pendingCompletionReadIds.has(item.id)}
         <article class="card min-w-0 preset-tonal-success p-4">
           <div class="flex flex-wrap items-start gap-3">
-            <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary"><BookOpen size={16} /></span>
+            {#if historySelectMode}
+              <label class="grid size-9 shrink-0 cursor-pointer place-items-center rounded-lg preset-filled-surface-50-950 shadow-sm" title={`Select ${item.title}`}>
+                <input
+                  class="checkbox size-5 accent-secondary-500"
+                  type="checkbox"
+                  data-history-select-checkbox={item.id}
+                  checked={selectedHistoryIds.has(item.id)}
+                  onchange={() => toggleHistoryBook(item.id)}
+                  aria-label={`Select ${item.title}`}
+                />
+              </label>
+            {:else}
+              <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary"><BookOpen size={16} /></span>
+            {/if}
             <div class="min-w-0 flex-1 basis-[8rem]">
               <h2 class="text-reflow font-semibold leading-5 text-surface-950-50">{item.title}</h2>
               <p class="text-reflow mt-1 text-sm text-surface-700-300">{contributors}</p>

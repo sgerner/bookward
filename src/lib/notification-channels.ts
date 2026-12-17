@@ -36,12 +36,19 @@ export type UndoMutedSeries = {
 	author_keys?: string[];
 };
 
+export type UndoBulkEdit = {
+	key: string;
+	tagSnapshots: Array<{ id: number; tags: string[] }>;
+	decisions?: UndoDecisionItem[];
+};
+
 export type UndoBanner = {
 	key: string;
 	decisions: UndoDecisionItem[];
 	mutedAuthor?: UndoMutedAuthor;
 	followedAuthor?: UndoFollowedAuthor;
 	mutedSeries?: UndoMutedSeries;
+	bulkEditUndo?: UndoBulkEdit;
 	id?: number;
 	undo_id?: number;
 	message: string;
@@ -66,6 +73,7 @@ export type NotificationFormPayload = {
 	undo_muted_author?: UndoMutedAuthor;
 	undo_followed_author?: UndoFollowedAuthor;
 	undo_muted_series?: UndoMutedSeries;
+	undo_bulk_edit?: UndoBulkEdit;
 	undo_label?: string;
 	profileId?: string;
 } | null | undefined;
@@ -354,6 +362,34 @@ export function createNotificationChannels(
 							...(Array.isArray(form.undo_muted_series?.author_keys)
 								? { author_keys: form.undo_muted_series.author_keys }
 								: {})
+						},
+						message: form.message.trim(),
+						undo_label: form.undo_label,
+						...(resolvedProfileId ? { profileId: resolvedProfileId } : {})
+					};
+					const pruned = undoBanners.filter((banner) => banner.key !== bannerKey);
+					undoBanners = [nextBanner, ...pruned].slice(0, maxUndoBanners);
+					announcedUndo = nextBanner;
+					emit();
+					return;
+				}
+				const bulkEditUndo = form.undo_bulk_edit;
+				if (
+					bulkEditUndo?.key?.trim() &&
+					(bulkEditUndo.tagSnapshots.length > 0 || (bulkEditUndo.decisions?.length ?? 0) > 0)
+				) {
+					const resolvedProfileId = formProfileId ?? activeProfileId;
+					const bannerKey = bulkEditUndo.key.trim();
+					const nextBanner: UndoBanner = {
+						key: bannerKey,
+						decisions: bulkEditUndo.decisions ?? [],
+						bulkEditUndo: {
+							key: bannerKey,
+							tagSnapshots: bulkEditUndo.tagSnapshots.map((snap) => ({
+								id: snap.id,
+								tags: [...snap.tags]
+							})),
+							...(bulkEditUndo.decisions?.length ? { decisions: [...bulkEditUndo.decisions] } : {})
 						},
 						message: form.message.trim(),
 						undo_label: form.undo_label,

@@ -346,6 +346,65 @@ export function markCachedReadingHistoryTags(
   notifyCachedReadingHistoryItems(cacheKey);
 }
 
+export type BulkReadingHistoryCachePatch = {
+  id: number;
+  tags?: string[];
+  exclude_from_recommendations?: boolean;
+  source?: string;
+};
+
+export function patchCachedReadingHistoryBulk(
+  cacheKey: object,
+  patches: readonly BulkReadingHistoryCachePatch[],
+): boolean {
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry || entry.items.length === 0 || patches.length === 0) return false;
+  const patchById = new Map<number, BulkReadingHistoryCachePatch>();
+  for (const patch of patches) {
+    patchById.set(patch.id, patch);
+  }
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    const patch = patchById.get(item.id);
+    if (!patch) continue;
+    const currentTags = item.tags ?? [];
+    const nextTags = patch.tags !== undefined ? patch.tags : currentTags;
+    const tagsEqual =
+      patch.tags === undefined ||
+      (currentTags.length === nextTags.length &&
+        currentTags.every((tag, idx) => tag === nextTags[idx]));
+    const currentExcluded = Boolean(item.exclude_from_recommendations);
+    const nextExcluded =
+      patch.exclude_from_recommendations !== undefined
+        ? patch.exclude_from_recommendations
+        : currentExcluded;
+    const nextSource = patch.source !== undefined ? patch.source : item.source;
+    if (
+      tagsEqual &&
+      currentExcluded === nextExcluded &&
+      item.source === nextSource
+    ) {
+      continue;
+    }
+    if (!nextItems) {
+      nextItems = entry.items.slice();
+    }
+    nextItems[i] = {
+      ...item,
+      ...(patch.tags !== undefined ? { tags: [...patch.tags] } : {}),
+      ...(patch.exclude_from_recommendations !== undefined
+        ? { exclude_from_recommendations: patch.exclude_from_recommendations }
+        : {}),
+      ...(patch.source !== undefined ? { source: patch.source } : {}),
+    };
+  }
+  if (!nextItems) return false;
+  entry.items = nextItems;
+  notifyCachedReadingHistoryItems(cacheKey);
+  return true;
+}
+
 export function markCachedReadingHistoryScoreRefreshNeeded(cacheKey: object) {
   const entry = readingHistoryCache.get(cacheKey);
   if (!entry || entry.state !== "ready" || entry.isPanelMounted) return;

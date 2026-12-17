@@ -5,6 +5,7 @@ import {
   getSharedExclusionSession,
   getSharedRatingSession,
   getSharedReviewSession,
+  patchCachedReadingHistoryBulk,
   removeCachedReadingHistoryItem,
   subscribeCachedReadingHistoryItems,
 } from "./shared-rating-session.js";
@@ -1539,5 +1540,61 @@ describe("shared reading-history sessions", () => {
     expect(entry.items[0]?.read_at).toBe("2026-11-27");
     expect(entry.items[0]?.rating).toBe(5);
     expect(entry.items[0]?.review).toBe("Fresh review");
+  });
+
+  it("patches multiple reading history items in one pass and notifies subscribers once", () => {
+    const cacheKey = {};
+    const entry = getOrCreateReadingHistoryCacheEntry(cacheKey);
+    const originalItems = [
+      makeHistoryItem({
+        id: 1,
+        title: "Book A",
+        tags: ["systems"],
+        exclude_from_recommendations: false,
+      }),
+      makeHistoryItem({
+        id: 2,
+        title: "Book B",
+        tags: ["systems", "old"],
+        exclude_from_recommendations: false,
+      }),
+      makeHistoryItem({
+        id: 3,
+        title: "Book C",
+        tags: ["fiction"],
+        exclude_from_recommendations: false,
+      }),
+    ];
+    entry.items = originalItems;
+    entry.state = "ready";
+
+    const notifications: ReadingHistoryItem[][] = [];
+    const unsubscribe = subscribeCachedReadingHistoryItems(cacheKey, (items) => {
+      notifications.push(items);
+    });
+    notifications.length = 0;
+
+    const changed = patchCachedReadingHistoryBulk(cacheKey, [
+      { id: 1, tags: ["systems", "technical"], exclude_from_recommendations: true },
+      { id: 2, tags: ["systems", "technical"], exclude_from_recommendations: true },
+    ]);
+    expect(changed).toBe(true);
+    expect(notifications).toHaveLength(1);
+    expect(entry.items).not.toBe(originalItems);
+    expect(entry.items[0]?.tags).toEqual(["systems", "technical"]);
+    expect(entry.items[0]?.exclude_from_recommendations).toBe(true);
+    expect(entry.items[1]?.tags).toEqual(["systems", "technical"]);
+    expect(entry.items[1]?.exclude_from_recommendations).toBe(true);
+    expect(entry.items[2]).toBe(originalItems[2]);
+
+    // No-op patch does not copy or notify
+    const refAfterFirst = entry.items;
+    const secondChanged = patchCachedReadingHistoryBulk(cacheKey, [
+      { id: 1, tags: ["systems", "technical"], exclude_from_recommendations: true },
+    ]);
+    expect(secondChanged).toBe(false);
+    expect(entry.items).toBe(refAfterFirst);
+    expect(notifications).toHaveLength(1);
+    unsubscribe();
   });
 });

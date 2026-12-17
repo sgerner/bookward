@@ -41,6 +41,8 @@ from .personal_tags import (
     PERSONAL_TAGS_TYPE_ERROR,
     normalize_personal_tags,
     normalize_single_personal_tag,
+    parse_stored_personal_tags,
+    remove_personal_tag,
 )
 from .database import (
     DEFAULT_DIGEST_APP_URLS,
@@ -4576,6 +4578,131 @@ class BulkUndoFeedbackIn(BaseModel):
     decisions: list[BulkUndoItemIn] = Field(min_length=1, max_length=100)
 
 
+MAX_BULK_CURATION_IDS = 100
+
+
+def _validate_positive_id_list(value: Any, label: str) -> list[int]:
+    if not isinstance(value, list):
+        raise ValueError(f"{label} must be a list of positive integers")
+    if len(value) > MAX_BULK_CURATION_IDS:
+        raise ValueError(f"Select at most {MAX_BULK_CURATION_IDS} books at a time")
+    normalized: list[int] = []
+    seen: set[int] = set()
+    for raw_id in value:
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
+            raise ValueError(f"{label} must contain positive integers")
+        if raw_id in seen:
+            continue
+        seen.add(raw_id)
+        normalized.append(raw_id)
+    return normalized
+
+
+class BulkRecommendationRestoreItemIn(BaseModel):
+    id: int = Field(gt=0)
+    tags: list[str] = Field(default_factory=list)
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def validate_tags(cls, value: Any) -> list[str]:
+        return _validate_personal_tags(value)
+
+
+class BulkRecommendationsEditIn(BaseModel):
+    ids: list[int] = Field(default_factory=list, max_length=MAX_BULK_CURATION_IDS)
+    add_tags: list[str] = Field(default_factory=list)
+    remove_tags: list[str] = Field(default_factory=list)
+    remove_from_shortlist: bool = False
+    restore_items: list[BulkRecommendationRestoreItemIn] | None = Field(
+        default=None, min_length=1, max_length=MAX_BULK_CURATION_IDS
+    )
+
+    @field_validator("ids", mode="before")
+    @classmethod
+    def validate_ids(cls, value: Any) -> list[int]:
+        if value is None:
+            return []
+        return _validate_positive_id_list(value, "Candidate IDs")
+
+    @field_validator("add_tags", "remove_tags", mode="before")
+    @classmethod
+    def validate_tag_deltas(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        return _validate_personal_tags(value)
+
+    @model_validator(mode="after")
+    def validate_operation(self) -> "BulkRecommendationsEditIn":
+        if self.restore_items is not None:
+            if len({item.id for item in self.restore_items}) > MAX_BULK_CURATION_IDS:
+                raise ValueError(f"Select at most {MAX_BULK_CURATION_IDS} books at a time")
+            return self
+        if not self.ids:
+            raise ValueError("Select at least one book to edit")
+        if not self.add_tags and not self.remove_tags and not self.remove_from_shortlist:
+            raise HTTPException(
+                400,
+                "Provide add_tags, remove_tags, or remove_from_shortlist to update.",
+            )
+        return self
+
+
+class BulkReadingHistoryRestoreItemIn(BaseModel):
+    id: int = Field(gt=0)
+    tags: list[str] | None = None
+    exclude_from_recommendations: bool | None = None
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def validate_tags(cls, value: Any) -> list[str] | None:
+        if value is None:
+            return None
+        return _validate_personal_tags(value)
+
+
+class BulkReadingHistoryEditIn(BaseModel):
+    ids: list[int] = Field(default_factory=list, max_length=MAX_BULK_CURATION_IDS)
+    add_tags: list[str] = Field(default_factory=list)
+    remove_tags: list[str] = Field(default_factory=list)
+    exclude_from_recommendations: bool | None = None
+    restore_items: list[BulkReadingHistoryRestoreItemIn] | None = Field(
+        default=None, min_length=1, max_length=MAX_BULK_CURATION_IDS
+    )
+
+    @field_validator("ids", mode="before")
+    @classmethod
+    def validate_ids(cls, value: Any) -> list[int]:
+        if value is None:
+            return []
+        return _validate_positive_id_list(value, "Read IDs")
+
+    @field_validator("add_tags", "remove_tags", mode="before")
+    @classmethod
+    def validate_tag_deltas(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        return _validate_personal_tags(value)
+
+    @model_validator(mode="after")
+    def validate_operation(self) -> "BulkReadingHistoryEditIn":
+        if self.restore_items is not None:
+            if len({item.id for item in self.restore_items}) > MAX_BULK_CURATION_IDS:
+                raise ValueError(f"Select at most {MAX_BULK_CURATION_IDS} books at a time")
+            return self
+        if not self.ids:
+            raise ValueError("Select at least one read to edit")
+        if (
+            not self.add_tags
+            and not self.remove_tags
+            and self.exclude_from_recommendations is None
+        ):
+            raise HTTPException(
+                400,
+                "Provide add_tags, remove_tags, or exclude_from_recommendations to update.",
+            )
+        return self
+
+
 ApiTokenScope = Literal["read", "read_write"]
 ApiTokenExpirationPreset = Literal["7d", "30d", "90d", "1y", "custom", "never"]
 
@@ -8848,6 +8975,144 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         job_id = None
     return {
         **_serialize_reading_history_read_row(updated, completions),
+        "job_id": job_id,
+    }
+
+
+def _apply_bulk_personal_tag_delta(
+    current_tags: list[str],
+    *,
+    add_tags: list[str],
+    remove_tags: list[str],
+) -> tuple[list[str], list[str]]:
+    """Apply remove_tags then add_tags as set deltas against current_tags within MAX_PERSONAL_TAGS."""
+    working = normalize_personal_tags(current_tags)
+    for raw_remove in remove_tags:
+        working, _ = remove_personal_tag(working, raw_remove)
+    existing_keys = {tag.casefold() for tag in working}
+    capped: list[str] = []
+    for raw_add in add_tags:
+        cleaned = normalize_single_personal_tag(raw_add)
+        if not cleaned:
+            continue
+        if len(cleaned) > MAX_PERSONAL_TAG_LENGTH:
+            cleaned = cleaned[:MAX_PERSONAL_TAG_LENGTH].rstrip()
+            if not cleaned:
+                continue
+        key = cleaned.casefold()
+        if key in existing_keys:
+            continue
+        if len(working) >= MAX_PERSONAL_TAGS:
+            capped.append(cleaned)
+            continue
+        existing_keys.add(key)
+        working.append(cleaned)
+    return normalize_personal_tags(working), capped
+
+
+@app.post("/api/reading-history/bulk-edit")
+def bulk_edit_reading_history(payload: BulkReadingHistoryEditIn):
+    """Atomically edit personal tags and/or recommendation exclusion across up to 100 reads."""
+    restore_map: dict[int, BulkReadingHistoryRestoreItemIn] = {}
+    if payload.restore_items is not None:
+        for item in payload.restore_items:
+            restore_map[item.id] = item
+        ids = list(restore_map.keys())
+    else:
+        ids = list(dict.fromkeys(payload.ids))
+
+    items_out: list[dict[str, Any]] = []
+    updated_count = 0
+    capped_count = 0
+    exclusion_changed_count = 0
+
+    with transaction() as con:
+        placeholders = ",".join("?" for _ in ids)
+        rows = con.execute(
+            f"SELECT id, source, tags, exclude_from_recommendations FROM reads WHERE id IN ({placeholders})",
+            ids,
+        ).fetchall()
+        rows_by_id = {int(row["id"]): row for row in rows}
+        found_ids = [read_id for read_id in ids if read_id in rows_by_id]
+
+        for read_id in found_ids:
+            row = rows_by_id[read_id]
+            previous_tags = parse_stored_personal_tags(row["tags"])
+            previous_excluded = bool(row["exclude_from_recommendations"])
+            previous_source = str(row["source"] or "manual")
+
+            capped_tags: list[str] = []
+            if restore_map:
+                restore_item = restore_map[read_id]
+                next_tags = (
+                    normalize_personal_tags(restore_item.tags)
+                    if restore_item.tags is not None
+                    else list(previous_tags)
+                )
+                next_excluded = (
+                    bool(restore_item.exclude_from_recommendations)
+                    if restore_item.exclude_from_recommendations is not None
+                    else previous_excluded
+                )
+            else:
+                next_tags, capped_tags = _apply_bulk_personal_tag_delta(
+                    previous_tags,
+                    add_tags=payload.add_tags,
+                    remove_tags=payload.remove_tags,
+                )
+                next_excluded = (
+                    bool(payload.exclude_from_recommendations)
+                    if payload.exclude_from_recommendations is not None
+                    else previous_excluded
+                )
+
+            tags_changed = next_tags != previous_tags
+            exclusion_changed = next_excluded != previous_excluded
+            next_source = previous_source
+            if exclusion_changed and next_source == "demo":
+                next_source = "manual_history"
+
+            if tags_changed or exclusion_changed:
+                con.execute(
+                    "UPDATE reads SET source=?, exclude_from_recommendations=?, tags=? WHERE id=?",
+                    (
+                        next_source,
+                        int(next_excluded),
+                        json.dumps(next_tags, ensure_ascii=False),
+                        read_id,
+                    ),
+                )
+                updated_count += 1
+            if exclusion_changed:
+                exclusion_changed_count += 1
+            if capped_tags:
+                capped_count += 1
+
+            items_out.append(
+                {
+                    "id": read_id,
+                    "tags": next_tags,
+                    "previous_tags": previous_tags,
+                    "exclude_from_recommendations": next_excluded,
+                    "previous_excluded": previous_excluded,
+                    "source": next_source,
+                    "changed": tags_changed or exclusion_changed,
+                    "capped_tags": capped_tags,
+                }
+            )
+
+    if exclusion_changed_count > 0:
+        clear_llm_rerank_cache(current_profile_id() or "legacy")
+        job_id: str | None = enqueue_followup_job("score")
+    else:
+        job_id = None
+
+    return {
+        "updated": updated_count,
+        "skipped": len(ids) - len(found_ids),
+        "capped_count": capped_count,
+        "exclusion_changed_count": exclusion_changed_count,
+        "items": items_out,
         "job_id": job_id,
     }
 
@@ -13978,6 +14243,160 @@ def _apply_bulk_feedback(
 @app.post("/api/recommendations/bulk-feedback")
 def bulk_feedback(payload: BulkFeedbackIn):
     return _apply_bulk_feedback(payload, source="ui")
+
+
+@app.post("/api/recommendations/bulk-edit")
+def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
+    """Atomically edit personal tags and/or remove up to 100 shortlisted candidates."""
+    restore_map: dict[int, BulkRecommendationRestoreItemIn] = {}
+    if payload.restore_items is not None:
+        for item in payload.restore_items:
+            restore_map[item.id] = item
+        ids = list(restore_map.keys())
+    else:
+        ids = list(dict.fromkeys(payload.ids))
+
+    items_out: list[dict[str, Any]] = []
+    decisions: list[dict[str, int]] = []
+    positions: list[dict[str, int]] = []
+    updated_count = 0
+    capped_count = 0
+    removed_ids: list[int] = []
+    needs_rescore = False
+
+    with transaction() as con:
+        placeholders = ",".join("?" for _ in ids)
+        rows_found = con.execute(
+            "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, c.tags, "
+            "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
+            "COALESCE(q.quality_status, 'pending') AS quality_status, "
+            "COALESCE(q.flags_json, '[]') AS flags_json "
+            "FROM candidates c "
+            "LEFT JOIN sources s ON s.id=c.source_id "
+            "LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
+            f"WHERE c.id IN ({placeholders})",
+            ids,
+        ).fetchall()
+        rows_by_id = {int(row["id"]): row for row in rows_found}
+        found_ids = [candidate_id for candidate_id in ids if candidate_id in rows_by_id]
+
+        for candidate_id in found_ids:
+            row = rows_by_id[candidate_id]
+            previous_tags = parse_stored_personal_tags(row["tags"])
+            previous_status = str(row["status"] or "")
+            capped_tags: list[str] = []
+
+            if restore_map:
+                next_tags = normalize_personal_tags(restore_map[candidate_id].tags)
+                remove_this = False
+            else:
+                next_tags, capped_tags = _apply_bulk_personal_tag_delta(
+                    previous_tags,
+                    add_tags=payload.add_tags,
+                    remove_tags=payload.remove_tags,
+                )
+                remove_this = bool(
+                    payload.remove_from_shortlist and previous_status in {"saved", "imported"}
+                )
+
+            tags_changed = next_tags != previous_tags
+            target_status = previous_status
+            decision_id: int | None = None
+
+            if remove_this:
+                target_status = _resolve_restore_target_status(
+                    row,
+                    previous_status=previous_status,
+                    con=con,
+                )
+                con.execute(
+                    "UPDATE candidates SET status=?, shortlist_position=NULL, tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (
+                        target_status,
+                        json.dumps(next_tags, ensure_ascii=False),
+                        candidate_id,
+                    ),
+                )
+                raw_feedback_id = con.execute(
+                    "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
+                    (candidate_id, "restore", previous_status),
+                ).lastrowid
+                if raw_feedback_id is not None:
+                    decision_id = int(raw_feedback_id)
+                _clear_explicit_feedback_outcomes(
+                    con,
+                    candidate_id,
+                    event_type="restore",
+                    source="ui",
+                    label_kinds=FEEDBACK_DECISION_OUTCOME_LABEL_KINDS,
+                    delete_live=True,
+                )
+                if decision_id is not None:
+                    try:
+                        record_event_in_connection(
+                            con,
+                            event_key=f"feedback:{decision_id}",
+                            candidate_id=candidate_id,
+                            event_type="restore",
+                            run_id=None,
+                            source="ui",
+                            label=None,
+                            label_kind=None,
+                            confidence=0.5,
+                        )
+                    except ValueError as exc:
+                        raise HTTPException(400, str(exc)) from exc
+                    decisions.append({"id": candidate_id, "decision_id": decision_id})
+                removed_ids.append(candidate_id)
+                updated_count += 1
+            elif tags_changed:
+                con.execute(
+                    "UPDATE candidates SET tags=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (json.dumps(next_tags, ensure_ascii=False), candidate_id),
+                )
+                updated_count += 1
+
+            if capped_tags:
+                capped_count += 1
+
+            items_out.append(
+                {
+                    "id": candidate_id,
+                    "tags": next_tags,
+                    "previous_tags": previous_tags,
+                    "status": target_status,
+                    "previous_status": previous_status,
+                    "decision_id": decision_id,
+                    "changed": tags_changed or remove_this,
+                    "capped_tags": capped_tags,
+                }
+            )
+
+        if removed_ids:
+            positions = _compact_shortlist_positions_in_connection(con)
+            unhidden_ids: set[int] = set()
+            reconcile_hidden_candidates(
+                con,
+                candidate_ids=removed_ids,
+                unhidden_ids_out=unhidden_ids,
+            )
+            check_ids = _collect_rescore_check_ids(con, [*removed_ids, *sorted(unhidden_ids)])
+            needs_rescore = bool(check_ids) and _candidates_need_rescore(con, check_ids)
+
+    if removed_ids:
+        clear_llm_rerank_cache(current_profile_id() or "legacy")
+        if needs_rescore:
+            schedule_eager_rescore_if_needed()
+
+    return {
+        "updated": updated_count,
+        "skipped": len(ids) - len(found_ids),
+        "capped_count": capped_count,
+        "items": items_out,
+        "decisions": decisions,
+        "positions": positions,
+        "job_id": None,
+    }
 
 
 def _apply_bulk_undo_feedback(
