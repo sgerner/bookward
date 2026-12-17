@@ -523,6 +523,25 @@ export function toPageBook(book: Recommendation): PageBook {
   };
 }
 
+export type SearchMode = "literal" | "semantic";
+
+export type SemanticSearchFallbackReason =
+  | "unsupported_backend"
+  | "provider_error"
+  | "timeout"
+  | "invalid_vector"
+  | "target_changed";
+
+export type SemanticSearchMeta = {
+  requested_mode: "semantic";
+  effective_mode: SearchMode;
+  status: "active" | "fallback";
+  reason: SemanticSearchFallbackReason | null;
+  backend: string;
+  model: string;
+  cached: boolean;
+};
+
 export type SimilarAnchor = {
   entity_type: "read" | "candidate";
   entity_id: number;
@@ -536,6 +555,7 @@ export type RecommendationsPagePayload = {
   has_more: boolean;
   recommendation_run_id: string;
   similar_anchor?: SimilarAnchor | null;
+  semantic_search?: SemanticSearchMeta | null;
 };
 
 export type UpstreamRecommendationsPage =
@@ -545,7 +565,54 @@ export type UpstreamRecommendationsPage =
       has_more?: boolean;
       recommendation_run_id?: string;
       similar_anchor?: SimilarAnchor | null;
+      semantic_search?: SemanticSearchMeta | null;
     };
+
+const VALID_SEMANTIC_FALLBACK_REASONS = new Set<SemanticSearchFallbackReason>([
+  "unsupported_backend",
+  "provider_error",
+  "timeout",
+  "invalid_vector",
+  "target_changed",
+]);
+
+export function parseSemanticSearchMeta(raw: unknown): SemanticSearchMeta | null {
+  let candidate: unknown = raw;
+  if (typeof candidate === "string") {
+    const trimmed = candidate.trim();
+    if (!trimmed) return null;
+    try {
+      candidate = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!candidate || typeof candidate !== "object") return null;
+  const obj = candidate as Record<string, unknown>;
+  if (obj.requested_mode !== "semantic") return null;
+  const effectiveMode =
+    obj.effective_mode === "semantic" || obj.effective_mode === "literal"
+      ? obj.effective_mode
+      : null;
+  const status =
+    obj.status === "active" || obj.status === "fallback" ? obj.status : null;
+  if (!effectiveMode || !status) return null;
+  const rawReason = obj.reason;
+  const reason =
+    typeof rawReason === "string" &&
+    VALID_SEMANTIC_FALLBACK_REASONS.has(rawReason as SemanticSearchFallbackReason)
+      ? (rawReason as SemanticSearchFallbackReason)
+      : null;
+  return {
+    requested_mode: "semantic",
+    effective_mode: effectiveMode,
+    status,
+    reason,
+    backend: typeof obj.backend === "string" ? obj.backend : "",
+    model: typeof obj.model === "string" ? obj.model : "",
+    cached: obj.cached === true,
+  };
+}
 
 export function parseSimilarAnchor(raw: unknown): SimilarAnchor | null {
   let candidate: unknown = raw;
@@ -612,6 +679,9 @@ export function toRecommendationsPage(options: {
   const similarAnchor =
     parseSimilarAnchor(headers.get("x-bookward-similar-anchor")) ??
     (isEnvelope ? parseSimilarAnchor(data.similar_anchor) : null);
+  const semanticSearch =
+    parseSemanticSearchMeta(headers.get("x-bookward-semantic-search")) ??
+    (isEnvelope ? parseSemanticSearchMeta(data.semantic_search) : null);
   const sliced = rawItems.slice(0, limit);
   const hasEligibleExposure = sliced.some((item) => item.status === "recommended");
   const fallbackRunId = hasEligibleExposure ? headerRunId || envelopeRunId : "";
@@ -635,5 +705,6 @@ export function toRecommendationsPage(options: {
     has_more: hasMore,
     recommendation_run_id: recommendationRunId,
     ...(similarAnchor ? { similar_anchor: similarAnchor } : {}),
+    ...(semanticSearch ? { semantic_search: semanticSearch } : {}),
   };
 }

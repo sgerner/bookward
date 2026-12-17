@@ -15,6 +15,7 @@ import uuid
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta, timezone
 from functools import lru_cache, partial
 from pathlib import Path
@@ -151,12 +152,17 @@ from .embeddings import (
     EmbeddingTargetSupersededError,
     FASTEMBED_MODEL_PRESETS,
     IN_PROCESS_EMBEDDING_BACKENDS,
+    SEMANTIC_QUERY_TIMEOUT_SECONDS,
+    SEMANTIC_SEARCH_MIN_SIMILARITY,
     canonical_embedding_endpoint_key,
     discover_embedding_models,
     embedding_allowed_hosts,
     embedding_target_fence_from_settings,
     embedding_target_fence_scope,
+    get_cached_semantic_query_vector,
     get_embedder,
+    normalize_semantic_query_text,
+    put_cached_semantic_query_vector,
     read_embedding_target_fence,
     resolve_embedding_target,
     sanitize_embedding_error,
@@ -6205,6 +6211,9 @@ def _prepare_tracked_recommendations(
     limit: int | None = 100,
     offset: int = 0,
     search: str | None = None,
+    search_mode: str = "literal",
+    semantic_query_vector: Any | None = None,
+    semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
@@ -6242,6 +6251,10 @@ def _prepare_tracked_recommendations(
         )
     has_similarity_anchor = (
         similar_to_read is not None or similar_to_candidate is not None
+    )
+    has_active_semantic_search = (
+        str(search_mode or "literal").strip().casefold() == "semantic"
+        and semantic_query_vector is not None
     )
     effective_track = bool(track and track_impressions)
     if isinstance(status, str):
@@ -6348,7 +6361,9 @@ def _prepare_tracked_recommendations(
         "max_score_adjustment": 0.0,
     }
     can_personalize = (
-        status in (None, "", "all", "recommended") and not has_similarity_anchor
+        status in (None, "", "all", "recommended")
+        and not has_similarity_anchor
+        and not has_active_semantic_search
     )
     fallback_triggered = False
     candidate_match_keys: dict[
@@ -6684,6 +6699,9 @@ def _prepare_tracked_recommendations(
             limit=fetch_limit,
             offset=offset,
             search=search,
+            search_mode=search_mode,
+            semantic_query_vector=semantic_query_vector,
+            semantic_target_fence=semantic_target_fence,
             genre=genre,
             exclude_genres=clean_exclude_genres,
             source_id=source_id,
@@ -7740,6 +7758,9 @@ def tracked_recommendations_page(
     limit: int | None = 100,
     offset: int = 0,
     search: str | None = None,
+    search_mode: str = "literal",
+    semantic_query_vector: Any | None = None,
+    semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
@@ -7774,6 +7795,9 @@ def tracked_recommendations_page(
         limit=limit,
         offset=offset,
         search=search,
+        search_mode=search_mode,
+        semantic_query_vector=semantic_query_vector,
+        semantic_target_fence=semantic_target_fence,
         genre=genre,
         exclude_genres=exclude_genres,
         source_id=source_id,
@@ -7813,6 +7837,9 @@ def tracked_recommendations(
     limit: int | None = 100,
     offset: int = 0,
     search: str | None = None,
+    search_mode: str = "literal",
+    semantic_query_vector: Any | None = None,
+    semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
@@ -7850,6 +7877,9 @@ def tracked_recommendations(
             limit=limit,
             offset=offset,
             search=search,
+            search_mode=search_mode,
+            semantic_query_vector=semantic_query_vector,
+            semantic_target_fence=semantic_target_fence,
             genre=genre,
             exclude_genres=exclude_genres,
             source_id=source_id,
@@ -7893,6 +7923,9 @@ def tracked_recommendations(
             limit=limit,
             offset=offset,
             search=search,
+            search_mode=search_mode,
+            semantic_query_vector=semantic_query_vector,
+            semantic_target_fence=semantic_target_fence,
             genre=genre,
             exclude_genres=exclude_genres,
             source_id=source_id,
@@ -12085,6 +12118,310 @@ def _apply_similarity_filter(
         )
 
 
+def _run_semantic_embed_sync(
+    embedder,
+    normalized_query: str,
+    *,
+    timeout: float = SEMANTIC_QUERY_TIMEOUT_SECONDS,
+) -> list[list[float]]:
+    async def _run() -> list[list[float]]:
+        return await asyncio.wait_for(
+            embedder.embed([normalized_query]),
+            timeout=timeout,
+        )
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_run())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(asyncio.run, _run())
+        return future.result(timeout=timeout + 1.0)
+
+
+def _semantic_search_meta(
+    *,
+    effective_mode: Literal["semantic", "literal"],
+    status: Literal["active", "fallback"],
+    reason: str | None,
+    backend: str,
+    model: str,
+    cached: bool = False,
+) -> dict[str, Any]:
+    return {
+        "requested_mode": "semantic",
+        "effective_mode": effective_mode,
+        "status": status,
+        "reason": reason,
+        "backend": backend,
+        "model": model,
+        "cached": cached,
+    }
+
+
+def _resolve_semantic_search_query(
+    search: str,
+    *,
+    connection=None,
+) -> tuple[np.ndarray | None, EmbeddingTargetFence, dict[str, Any]]:
+    normalized_query = normalize_semantic_query_text(search)
+    if connection is not None:
+        config = private_settings(connection)
+        fence = read_embedding_target_fence(connection)
+    else:
+        with connect() as con:
+            config = private_settings(con)
+            fence = read_embedding_target_fence(con)
+
+    if fence.backend == "local":
+        return (
+            None,
+            fence,
+            _semantic_search_meta(
+                effective_mode="literal",
+                status="fallback",
+                reason="unsupported_backend",
+                backend=fence.backend,
+                model=fence.model,
+            ),
+        )
+
+    cached_unit = get_cached_semantic_query_vector(fence, normalized_query)
+    if cached_unit is not None:
+        return (
+            cached_unit,
+            fence,
+            _semantic_search_meta(
+                effective_mode="semantic",
+                status="active",
+                reason=None,
+                backend=fence.backend,
+                model=fence.model,
+                cached=True,
+            ),
+        )
+
+    api_key = str(config.get("embedding_api_key") or "")
+    effective_url = fence.url or str(config.get("embedding_url") or "")
+    try:
+        embedder = get_embedder(
+            fence.backend,
+            fence.model,
+            effective_url,
+            api_key,
+        )
+        vectors = _run_semantic_embed_sync(
+            embedder,
+            normalized_query,
+            timeout=SEMANTIC_QUERY_TIMEOUT_SECONDS,
+        )
+        if connection is not None:
+            verify_embedding_target_fence(connection, fence)
+        else:
+            with connect() as verify_con:
+                verify_embedding_target_fence(verify_con, fence)
+    except TimeoutError:
+        LOGGER.warning(
+            "Semantic query embedding timed out for backend=%s; falling back to literal search.",
+            fence.backend,
+        )
+        return (
+            None,
+            fence,
+            _semantic_search_meta(
+                effective_mode="literal",
+                status="fallback",
+                reason="timeout",
+                backend=fence.backend,
+                model=fence.model,
+            ),
+        )
+    except EmbeddingTargetSupersededError:
+        LOGGER.warning(
+            "Embedding target changed during semantic query embedding; falling back to literal search."
+        )
+        return (
+            None,
+            fence,
+            _semantic_search_meta(
+                effective_mode="literal",
+                status="fallback",
+                reason="target_changed",
+                backend=fence.backend,
+                model=fence.model,
+            ),
+        )
+    except Exception as exc:
+        safe_detail = (
+            sanitize_embedding_error(exc, api_key=api_key, limit=240)
+            .replace("\r", " ")
+            .replace("\n", " ")
+        )
+        LOGGER.warning(
+            "Semantic query embedding failed for backend=%s: %s",
+            fence.backend,
+            safe_detail,
+        )
+        return (
+            None,
+            fence,
+            _semantic_search_meta(
+                effective_mode="literal",
+                status="fallback",
+                reason="provider_error",
+                backend=fence.backend,
+                model=fence.model,
+            ),
+        )
+
+    if not isinstance(vectors, list) or len(vectors) != 1 or not vectors[0]:
+        return (
+            None,
+            fence,
+            _semantic_search_meta(
+                effective_mode="literal",
+                status="fallback",
+                reason="invalid_vector",
+                backend=fence.backend,
+                model=fence.model,
+            ),
+        )
+    try:
+        query_matrix = normalized_vector_matrix([vectors[0]])
+    except ValueError:
+        return (
+            None,
+            fence,
+            _semantic_search_meta(
+                effective_mode="literal",
+                status="fallback",
+                reason="invalid_vector",
+                backend=fence.backend,
+                model=fence.model,
+            ),
+        )
+    if query_matrix.shape[0] != 1 or not np.any(query_matrix[0]):
+        return (
+            None,
+            fence,
+            _semantic_search_meta(
+                effective_mode="literal",
+                status="fallback",
+                reason="invalid_vector",
+                backend=fence.backend,
+                model=fence.model,
+            ),
+        )
+    query_unit = query_matrix[0]
+    put_cached_semantic_query_vector(fence, normalized_query, query_unit)
+    return (
+        query_unit,
+        fence,
+        _semantic_search_meta(
+            effective_mode="semantic",
+            status="active",
+            reason=None,
+            backend=fence.backend,
+            model=fence.model,
+            cached=False,
+        ),
+    )
+
+
+def _apply_semantic_search_in_connection(
+    con,
+    items: list[dict[str, Any]],
+    *,
+    query_unit: np.ndarray,
+    target_fence: EmbeddingTargetFence | None = None,
+    min_similarity: float = SEMANTIC_SEARCH_MIN_SIMILARITY,
+) -> list[dict[str, Any]]:
+    if not items:
+        return []
+    fence = (
+        target_fence if target_fence is not None else read_embedding_target_fence(con)
+    )
+    query_dims = int(query_unit.shape[0])
+    if query_dims <= 0:
+        return []
+
+    eligible_items = [item for item in items if item.get("id") is not None]
+    if not eligible_items:
+        return []
+
+    eligible_ids = [int(item["id"]) for item in eligible_items]
+    candidate_vectors_by_id: dict[int, Any] = {}
+    for start in range(0, len(eligible_ids), 500):
+        batch_ids = eligible_ids[start : start + 500]
+        placeholders = ",".join("?" for _ in batch_ids)
+        fetched_rows = con.execute(
+            "SELECT entity_id, vector, dimensions FROM embeddings "
+            f"WHERE entity_type='candidate' AND backend=? AND model=? AND entity_id IN ({placeholders})",
+            (fence.backend, fence.model, *batch_ids),
+        ).fetchall()
+        for emb_row in fetched_rows:
+            vec = _cached_vector_values(dict(emb_row), as_numpy=True)
+            if vec is not None and len(vec) == query_dims:
+                candidate_vectors_by_id[int(emb_row["entity_id"])] = vec
+
+    scored_items: list[dict[str, Any]] = []
+    scored_vectors: list[Any] = []
+    for item in eligible_items:
+        vec = candidate_vectors_by_id.get(int(item["id"]))
+        if vec is not None:
+            scored_items.append(item)
+            scored_vectors.append(vec)
+
+    if not scored_items:
+        return []
+
+    candidate_matrix = normalized_vector_matrix(scored_vectors, dimensions=query_dims)
+    similarities = candidate_matrix @ query_unit
+    qualifying = [
+        idx
+        for idx in range(len(scored_items))
+        if float(similarities[idx]) >= float(min_similarity)
+    ]
+    if not qualifying:
+        return []
+    order = sorted(
+        qualifying,
+        key=lambda idx: (
+            float(similarities[idx]),
+            float(scored_items[idx].get("score") or 0.0),
+            int(scored_items[idx].get("id") or 0),
+        ),
+        reverse=True,
+    )
+    return [scored_items[idx] for idx in order]
+
+
+def _apply_semantic_search(
+    connection,
+    items: list[dict[str, Any]],
+    *,
+    query_unit: np.ndarray,
+    target_fence: EmbeddingTargetFence | None = None,
+    min_similarity: float = SEMANTIC_SEARCH_MIN_SIMILARITY,
+) -> list[dict[str, Any]]:
+    if connection is not None:
+        return _apply_semantic_search_in_connection(
+            connection,
+            items,
+            query_unit=query_unit,
+            target_fence=target_fence,
+            min_similarity=min_similarity,
+        )
+    with connect() as read_con:
+        return _apply_semantic_search_in_connection(
+            read_con,
+            items,
+            query_unit=query_unit,
+            target_fence=target_fence,
+            min_similarity=min_similarity,
+        )
+
+
 def _normalize_saved_at_iso(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
@@ -12159,6 +12496,9 @@ def _recommendation_rows(
     limit: int | None = 100,
     offset: int = 0,
     search: str | None = None,
+    search_mode: str = "literal",
+    semantic_query_vector: Any | None = None,
+    semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
@@ -12502,6 +12842,12 @@ def _recommendation_rows(
             if _matches_recommendation_filter(
                 item,
                 search=search,
+                search_mode=(
+                    "semantic"
+                    if semantic_query_vector is not None
+                    and str(search_mode or "literal").strip().casefold() == "semantic"
+                    else "literal"
+                ),
                 genre=genre,
                 exclude_genres=clean_exclude_genres,
                 source_id=(
@@ -12534,6 +12880,16 @@ def _recommendation_rows(
         )
         if page_summary is not None:
             page_summary["similar_anchor"] = anchor_meta
+    elif (
+        semantic_query_vector is not None
+        and str(search_mode or "literal").strip().casefold() == "semantic"
+    ):
+        visible = _apply_semantic_search(
+            connection,
+            visible,
+            query_unit=semantic_query_vector,
+            target_fence=semantic_target_fence,
+        )
     if clean_sort == "release_asc":
         visible.sort(key=release_date_sort_key)
     end = None if limit is None else offset + limit
@@ -12671,6 +13027,9 @@ def recommendation_list(
     limit: int | None = 100,
     offset: int = 0,
     search: str | None = None,
+    search_mode: str = "literal",
+    semantic_query_vector: Any | None = None,
+    semantic_target_fence: EmbeddingTargetFence | None = None,
     genre: str | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
@@ -12713,6 +13072,9 @@ def recommendation_list(
             statuses=("recommended",),
             limit=recommended_limit,
             search=search,
+            search_mode=search_mode,
+            semantic_query_vector=semantic_query_vector,
+            semantic_target_fence=semantic_target_fence,
             genre=genre,
             exclude_genres=exclude_genres,
             source_id=source_id,
@@ -12774,6 +13136,9 @@ def recommendation_list(
             limit=limit,
             offset=offset,
             search=search,
+            search_mode=search_mode,
+            semantic_query_vector=semantic_query_vector,
+            semantic_target_fence=semantic_target_fence,
             genre=genre,
             exclude_genres=exclude_genres,
             source_id=source_id,
@@ -12835,6 +13200,7 @@ def recommendations(
     limit: Annotated[int, Query(ge=1, le=100)] = 100,
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
+    search_mode: Annotated[Literal["literal", "semantic"], Query()] = "literal",
     genre: Annotated[str | None, Query(max_length=100)] = None,
     exclude_genre: Annotated[list[str] | None, Query()] = None,
     source_id: Annotated[int | None, Query(ge=1)] = None,
@@ -12863,6 +13229,13 @@ def recommendations(
             status_code=400,
             detail="Choose either similar_to_read or similar_to_candidate, not both.",
         )
+    if search_mode == "semantic" and (
+        similar_to_read is not None or similar_to_candidate is not None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Choose either semantic search or similar-book filtering, not both.",
+        )
     clean_exclude_genres = _validate_exclude_genres_query(exclude_genre)
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
@@ -12872,11 +13245,24 @@ def recommendations(
     clean_length = _validate_length_query(length)
     clean_book_format = _validate_book_format_query(book_format)
     page_summary: dict[str, Any] = {}
+    effective_search_mode: Literal["literal", "semantic"] = "literal"
+    semantic_query_vector: np.ndarray | None = None
+    semantic_target_fence: EmbeddingTargetFence | None = None
+    if search_mode == "semantic" and search and search.strip():
+        semantic_query_vector, semantic_target_fence, semantic_meta = (
+            _resolve_semantic_search_query(search)
+        )
+        page_summary["semantic_search"] = semantic_meta
+        if semantic_query_vector is not None:
+            effective_search_mode = "semantic"
     values, run_id, has_more = tracked_recommendations_page(
         status=status,
         limit=limit,
         offset=offset,
         search=search,
+        search_mode=effective_search_mode,
+        semantic_query_vector=semantic_query_vector,
+        semantic_target_fence=semantic_target_fence,
         genre=genre,
         exclude_genres=clean_exclude_genres,
         source_id=source_id,
@@ -12924,6 +13310,11 @@ def recommendations(
     if isinstance(similar_anchor, dict):
         response.headers["X-Bookward-Similar-Anchor"] = json.dumps(
             similar_anchor, ensure_ascii=True, separators=(",", ":")
+        )
+    semantic_search_meta = page_summary.get("semantic_search")
+    if isinstance(semantic_search_meta, dict):
+        response.headers["X-Bookward-Semantic-Search"] = json.dumps(
+            semantic_search_meta, ensure_ascii=True, separators=(",", ":")
         )
     return values
 
@@ -19625,6 +20016,7 @@ def api_recommendations(
     limit: Annotated[int, Query(ge=1, le=100)] = 100,
     offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
+    search_mode: Annotated[Literal["literal", "semantic"], Query()] = "literal",
     genre: Annotated[str | None, Query(max_length=100)] = None,
     exclude_genre: Annotated[list[str] | None, Query()] = None,
     source_id: Annotated[int | None, Query(ge=1)] = None,
@@ -19654,6 +20046,7 @@ def api_recommendations(
         limit,
         offset,
         search=search,
+        search_mode=search_mode,
         genre=genre,
         exclude_genre=exclude_genre,
         source_id=source_id,

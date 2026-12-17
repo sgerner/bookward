@@ -239,6 +239,7 @@
     readAuthorFamiliarity,
     readPublicationYear,
     readReleaseStatus,
+    readSearchMode,
     readSeriesMode,
     readUrlViewState,
     reconcilePagedBooks,
@@ -259,6 +260,8 @@
     type ReadHistoryDelta,
     type RecommendationsStatus,
     type ReleaseStatus,
+    type SearchMode,
+    type SemanticSearchMeta,
     type SeriesMode,
     type SimilarAnchor,
     type SliceRecommendationRunIds,
@@ -599,11 +602,25 @@
         : "",
     ),
   );
+  let discoverSearchMode = $state<SearchMode>(
+    untrack(() =>
+      initialUrlState.view === "discover" && !initialUrlState.digestMode
+        ? readSearchMode(initialUrlState.searchMode)
+        : "literal",
+    ),
+  );
   let savedSearch = $state(
     untrack(() =>
       initialUrlState.view === "saved"
         ? (initialUrlState.searchQuery ?? "")
         : "",
+    ),
+  );
+  let savedSearchMode = $state<SearchMode>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? readSearchMode(initialUrlState.searchMode)
+        : "literal",
     ),
   );
   let decisionsSearch = $state("");
@@ -880,6 +897,7 @@
     initialDiscoverSortKey !== "";
   type DiscoverSliceFilterFields = {
     q?: string | null;
+    search_mode?: SearchMode | null;
     genre?: string | null;
     source_id?: number | null;
     similar_to_read?: number | null;
@@ -902,6 +920,7 @@
     const sort = normalizeDiscoverSort(slice.sort ?? undefined);
     return buildDiscoverFilterKey({
       search: slice.q ?? "",
+      searchMode: readSearchMode(slice.search_mode ?? undefined),
       genre: slice.genre ?? "",
       sourceId: slice.source_id ?? null,
       similarToRead: slice.similar_to_read ?? null,
@@ -919,6 +938,7 @@
   const initialDiscoverFilterKey = initialHasDiscoverUrlFilter
     ? buildDiscoverFilterKey({
         search: initialDiscoverSearch,
+        searchMode: readSearchMode(initialUrlState.searchMode),
         genre: initialDiscoverGenre,
         sourceId: initialDiscoverSourceId,
         similarToRead: initialSimilarToRead,
@@ -994,6 +1014,16 @@
   let discoverSimilarAnchor = $state<SimilarAnchor | null>(
     initialHydratedDiscoverSimilarSlice?.similar_anchor ?? null,
   );
+  let discoverSemanticSearch = $state<SemanticSearchMeta | null>(
+    initialHydratedDiscoverFilteredSliceCandidate?.semantic_search ?? null,
+  );
+  let savedSemanticBooks = $state<PageBook[]>([]);
+  let savedSemanticMeta = $state<SemanticSearchMeta | null>(null);
+  let savedSemanticLoadedKey = $state("");
+  let savedSemanticLoading = $state(false);
+  let savedSemanticError = $state("");
+  let savedSemanticAbortController: AbortController | null = null;
+  let savedSemanticDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let discoverSourceNotice = $state<DiscoverSourceNotice | null>(
     untrack(() => data.discover_source_notice ?? null),
   );
@@ -1084,6 +1114,10 @@
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? readReleaseStatus(initialUrlState.releaseStatus)
       : "all";
+  let previousDiscoverFilterSearchMode: SearchMode =
+    initialUrlState.view === "discover" && !initialUrlState.digestMode
+      ? readSearchMode(initialUrlState.searchMode)
+      : "literal";
   let previousDiscoverFilterSort: DiscoverSort =
     initialUrlState.view === "discover" && !initialUrlState.digestMode
       ? normalizeDiscoverSort(initialUrlState.discoverSort)
@@ -1429,6 +1463,44 @@
     if (view === "decisions") return decisionsSearch;
     return discoverSearch;
   }
+  function searchModeForView(view: FilterableView): SearchMode {
+    if (view === "saved") return savedSearchMode;
+    if (view === "discover") return discoverSearchMode;
+    return "literal";
+  }
+  function setSearchModeForView(view: FilterableView, mode: SearchMode) {
+    const nextMode = readSearchMode(mode);
+    recommendationsImmediate = false;
+    if (view === "saved") {
+      if (savedSearchMode === nextMode) return;
+      savedSearchMode = nextMode;
+      if (nextMode === "literal") {
+        savedSemanticMeta = null;
+        savedSemanticError = "";
+      }
+      syncViewFilterUrl("saved", { searchMode: nextMode });
+      return;
+    }
+    if (view === "discover") {
+      if (discoverSearchMode === nextMode) return;
+      discoverSearchMode = nextMode;
+      if (nextMode === "semantic") {
+        if (similarToRead !== null || similarToCandidate !== null) {
+          discoverSimilarAnchor = null;
+          urlNavigation.selectDiscoverSimilar(null);
+        }
+      } else {
+        discoverSemanticSearch = null;
+      }
+      syncViewFilterUrl("discover", { searchMode: nextMode });
+    }
+  }
+  function toggleSearchModeForView(view: FilterableView) {
+    setSearchModeForView(
+      view,
+      searchModeForView(view) === "semantic" ? "literal" : "semantic",
+    );
+  }
   function setSearchForView(view: FilterableView, value: string) {
     if (view === "decisions" && decisionFilter === "read") {
       readingHistoryImmediate = false;
@@ -1569,6 +1641,7 @@
     targetView: "discover" | "saved",
     overrides?: {
       searchQuery?: string;
+      searchMode?: SearchMode;
       genre?: string;
       discoverSort?: DiscoverSort;
       shortlistSort?: ShortlistSort;
@@ -1596,6 +1669,12 @@
         : targetView === "saved"
           ? savedSearch
           : discoverSearch;
+    const nextSearchMode =
+      overrides && "searchMode" in overrides && overrides.searchMode !== undefined
+        ? readSearchMode(overrides.searchMode)
+        : targetView === "saved"
+          ? savedSearchMode
+          : discoverSearchMode;
     const nextGenre =
       overrides && "genre" in overrides && overrides.genre !== undefined
         ? overrides.genre
@@ -1684,6 +1763,7 @@
       similarToRead: targetView === "discover" ? similarToRead : null,
       similarToCandidate: targetView === "discover" ? similarToCandidate : null,
       searchQuery: nextSearchQuery,
+      searchMode: nextSearchMode,
       genre: nextGenre,
       discoverSort: targetView === "discover" ? nextDiscoverSort : "score",
       shortlistSort: targetView === "saved" ? nextShortlistSort : "score",
@@ -2998,6 +3078,7 @@
   const activeDiscoverFilterKey = $derived(
     buildDiscoverFilterKey({
       search: discoverSearch,
+      searchMode: discoverSearchMode,
       genre: discoverGenre,
       sourceId: effectiveDiscoverSourceId,
       similarKey: activeDiscoverSimilarKey,
@@ -3219,8 +3300,41 @@
       allShortlistCustomOrder.map((book, idx) => [book.id, idx + 1] as const),
     ),
   );
-  const shortlistBooks = $derived.by(() =>
-    sortShortlistBooks(
+  const activeSavedSemanticKey = $derived.by(() => {
+    const query = savedSearch.trim();
+    if (savedSearchMode !== "semantic" || !query) return "";
+    return buildDiscoverFilterKey({
+      search: query,
+      searchMode: "semantic",
+      genre: savedGenre,
+      excludeGenres: savedExcludedGenres,
+      yearKey: `${savedPublishedAfter ?? ""}:${savedPublishedBefore ?? ""}`,
+      lengthKey: savedLength,
+      seriesKey: savedSeriesMode !== "all" ? savedSeriesMode : "",
+      authorFamiliarityKey:
+        savedAuthorFamiliarity !== "all" ? savedAuthorFamiliarity : "",
+      releaseStatusKey:
+        savedReleaseStatus !== "all" ? savedReleaseStatus : "",
+    });
+  });
+  const shortlistBooks = $derived.by(() => {
+    if (
+      activeSavedSemanticKey !== "" &&
+      savedSemanticLoadedKey === activeSavedSemanticKey &&
+      !savedSemanticError
+    ) {
+      const reconciled = savedSemanticBooks
+        .map(withStatusOverride)
+        .filter((book) => book.status === "saved" || book.status === "imported")
+        .filter((book) =>
+          !savedTag.trim() ? true : hasPersonalTag(book.tags ?? [], savedTag),
+        );
+      if (savedSemanticMeta?.effective_mode === "semantic") {
+        return reconciled;
+      }
+      return sortShortlistBooks(reconciled, shortlistSort);
+    }
+    return sortShortlistBooks(
       savedBooks.filter((book) =>
         matchesBookFilter(
           book,
@@ -3240,8 +3354,8 @@
         ),
       ),
       shortlistSort,
-    ),
-  );
+    );
+  });
   const shortlistFiltersHideItems = $derived(
     shortlistBooks.length < savedBooks.length,
   );
@@ -5098,6 +5212,8 @@
       Number.isSafeInteger(next.entityId) &&
       next.entityId > 0
     ) {
+      discoverSearchMode = "literal";
+      discoverSemanticSearch = null;
       discoverSimilarAnchor = {
         entity_type: next.entityType,
         entity_id: next.entityId,
@@ -5371,6 +5487,9 @@
   }
   async function goToFollowedAuthorsSettings() {
     await jumpToSettingsSection("followed-authors-settings");
+  }
+  function goToEmbeddingSettings() {
+    go("settings");
   }
   function announceActionError(message: string) {
     notifications.announceError(message);
@@ -8419,6 +8538,7 @@
       hasActiveFilter: hasActiveDiscoverFilter,
       activeFilterKey: activeDiscoverFilterKey,
       search: discoverSearch,
+      searchMode: discoverSearchMode,
       genre: discoverGenre,
       length: discoverLength,
       excludeGenres: discoverExcludedGenres,
@@ -8464,7 +8584,7 @@
       activeFilterMatcher: (candidate) =>
         matchesBookFilter(
           candidate,
-          discoverSearch,
+          discoverSearchMode === "semantic" ? "" : discoverSearch,
           discoverGenre,
           effectiveDiscoverSourceId,
           discoverExcludedGenres,
@@ -8515,6 +8635,9 @@
       if ("discoverSimilarAnchor" in patch && patch.discoverSimilarAnchor !== undefined) {
         discoverSimilarAnchor = patch.discoverSimilarAnchor;
       }
+      if ("discoverSemanticSearch" in patch && patch.discoverSemanticSearch !== undefined) {
+        discoverSemanticSearch = patch.discoverSemanticSearch;
+      }
       if (patch.unfilteredDecisionOffset !== undefined) unfilteredDecisionOffset = patch.unfilteredDecisionOffset;
       if (patch.queriedDecisionOffset !== undefined) queriedDecisionOffset = patch.queriedDecisionOffset;
       if (patch.discoverVisibleCount !== undefined) discoverVisibleCount = patch.discoverVisibleCount;
@@ -8548,6 +8671,7 @@
     selectedSeriesMode: SeriesMode = "all",
     selectedAuthorFamiliarity: AuthorFamiliarity = "all",
     selectedReleaseStatus: ReleaseStatus = "all",
+    selectedSearchMode: SearchMode = "literal",
     selectedSort: DiscoverSort = "score",
   ) {
     await discoverSession.fetchInitialFiltered(
@@ -8564,6 +8688,7 @@
       selectedSeriesMode,
       selectedAuthorFamiliarity,
       selectedReleaseStatus,
+      selectedSearchMode,
       selectedSort,
     );
   }
@@ -10488,6 +10613,7 @@
     const key = activeDiscoverFilterKey;
     const loadedKey = untrack(() => filteredDiscoverLoadedKey);
     const searchQuery = discoverSearch.trim();
+    const selectedSearchMode = discoverSearchMode;
     const selectedGenre = discoverGenre.trim();
     const selectedLength = discoverLength;
     const selectedExcludeGenres = [...discoverExcludedGenres];
@@ -10517,6 +10643,7 @@
       filteredDiscoverHasMore = false;
       filteredDiscoverLoadedKey = "";
       filteredDiscoverCommitted = false;
+      discoverSemanticSearch = null;
       previousDiscoverFilterSourceId = selectedSourceId;
       previousDiscoverFilterSimilarKey = selectedSimilarKey;
       previousDiscoverFilterExcludeKey = selectedExcludeKey;
@@ -10525,6 +10652,7 @@
       previousDiscoverFilterSeriesMode = selectedSeriesMode;
       previousDiscoverFilterAuthorFamiliarity = selectedAuthorFamiliarity;
       previousDiscoverFilterReleaseStatus = selectedReleaseStatus;
+      previousDiscoverFilterSearchMode = selectedSearchMode;
       previousDiscoverFilterSort = selectedSort;
       if (!inDiscover && untrack(() => discoverRunRetryMode) === "pagination") {
         discoverLoading = false;
@@ -10584,6 +10712,8 @@
       previousDiscoverFilterAuthorFamiliarity !== selectedAuthorFamiliarity;
     const releaseStatusChanged =
       previousDiscoverFilterReleaseStatus !== selectedReleaseStatus;
+    const searchModeChanged =
+      previousDiscoverFilterSearchMode !== selectedSearchMode;
     const sortChanged = previousDiscoverFilterSort !== selectedSort;
     previousDiscoverFilterSourceId = selectedSourceId;
     previousDiscoverFilterSimilarKey = selectedSimilarKey;
@@ -10591,6 +10721,7 @@
     previousDiscoverFilterSeriesMode = selectedSeriesMode;
     previousDiscoverFilterAuthorFamiliarity = selectedAuthorFamiliarity;
     previousDiscoverFilterReleaseStatus = selectedReleaseStatus;
+    previousDiscoverFilterSearchMode = selectedSearchMode;
     previousDiscoverFilterSort = selectedSort;
     if (discoverSession.getInFlightFilterKey() === key) return;
     if (loadedKey === key) {
@@ -10607,6 +10738,7 @@
       seriesModeChanged ||
       authorFamiliarityChanged ||
       releaseStatusChanged ||
+      searchModeChanged ||
       sortChanged ||
       (loadedKey === "" &&
         !searchQuery &&
@@ -10640,6 +10772,7 @@
         selectedSeriesMode,
         selectedAuthorFamiliarity,
         selectedReleaseStatus,
+        selectedSearchMode,
         selectedSort,
       );
       return;
@@ -10660,6 +10793,7 @@
         selectedSeriesMode,
         selectedAuthorFamiliarity,
         selectedReleaseStatus,
+        selectedSearchMode,
         selectedSort,
       );
     }, delay);
@@ -10667,6 +10801,111 @@
       if (discoverFilterDebounceTimer) {
         clearTimeout(discoverFilterDebounceTimer);
         discoverFilterDebounceTimer = null;
+      }
+    };
+  });
+
+  $effect(() => {
+    if (savedSemanticDebounceTimer) {
+      clearTimeout(savedSemanticDebounceTimer);
+      savedSemanticDebounceTimer = null;
+    }
+    const inSaved = activeView === "saved";
+    const key = activeSavedSemanticKey;
+    const searchQuery = savedSearch.trim();
+    const selectedGenre = savedGenre.trim();
+    const selectedExcludeGenres = [...savedExcludedGenres];
+    const selectedPublishedAfter = savedPublishedAfter;
+    const selectedPublishedBefore = savedPublishedBefore;
+    const selectedLength = savedLength;
+    const selectedSeriesMode = savedSeriesMode;
+    const selectedAuthorFamiliarity = savedAuthorFamiliarity;
+    const selectedReleaseStatus = savedReleaseStatus;
+    if (!key) {
+      savedSemanticAbortController?.abort();
+      savedSemanticAbortController = null;
+      savedSemanticBooks = [];
+      savedSemanticMeta = null;
+      savedSemanticLoadedKey = "";
+      savedSemanticLoading = false;
+      savedSemanticError = "";
+      return;
+    }
+    if (!inSaved || !hydratedSlices.saved) {
+      return;
+    }
+    if (untrack(() => savedSemanticLoadedKey) === key) {
+      return;
+    }
+    const capturedProfileId = data.user?.profile_id ?? "";
+    const runFetch = () => {
+      void runPagedRecommendationsRequest<PageBook>({
+        query: {
+          status: "saved",
+          limit: 24,
+          offset: 0,
+          search: searchQuery,
+          searchMode: "semantic",
+          genre: selectedGenre,
+          ...(normalizeBookLength(selectedLength)
+            ? { length: normalizeBookLength(selectedLength) }
+            : {}),
+          ...(selectedExcludeGenres.length > 0
+            ? { excludeGenres: selectedExcludeGenres }
+            : {}),
+          ...(selectedSeriesMode !== "all"
+            ? { seriesMode: selectedSeriesMode }
+            : {}),
+          ...(selectedAuthorFamiliarity !== "all"
+            ? { authorFamiliarity: selectedAuthorFamiliarity }
+            : {}),
+          ...(selectedPublishedAfter !== null
+            ? { publishedAfter: selectedPublishedAfter }
+            : {}),
+          ...(selectedPublishedBefore !== null
+            ? { publishedBefore: selectedPublishedBefore }
+            : {}),
+          ...(selectedReleaseStatus !== "all"
+            ? { releaseStatus: selectedReleaseStatus }
+            : {}),
+        },
+        headers: profileHeaders,
+        fallbackError: "Shortlist search could not be loaded.",
+        getController: () => savedSemanticAbortController,
+        setController: (controller) => {
+          savedSemanticAbortController = controller;
+        },
+        setLoading: (loading) => {
+          savedSemanticLoading = loading;
+        },
+        setError: (message) => {
+          savedSemanticError = message;
+        },
+        isCurrent: () =>
+          activeView === "saved" &&
+          activeSavedSemanticKey === key &&
+          (data.user?.profile_id ?? "") === capturedProfileId,
+        onSuccess: (result) => {
+          savedSemanticBooks = result.items;
+          savedSemanticMeta = result.semanticSearch ?? null;
+          savedSemanticLoadedKey = key;
+          savedSemanticError = "";
+        },
+        onError: () => {
+          savedSemanticBooks = [];
+          savedSemanticMeta = null;
+          savedSemanticLoadedKey = "";
+        },
+      });
+    };
+    savedSemanticDebounceTimer = setTimeout(() => {
+      savedSemanticDebounceTimer = null;
+      runFetch();
+    }, FILTER_DEBOUNCE_MS);
+    return () => {
+      if (savedSemanticDebounceTimer) {
+        clearTimeout(savedSemanticDebounceTimer);
+        savedSemanticDebounceTimer = null;
       }
     };
   });
@@ -11859,10 +12098,24 @@
                     oninput={(event) => setSearchForView(view, event.currentTarget.value)}
                     class="input-ghost min-h-11 min-w-0 flex-1 self-stretch"
                     aria-label={view === "saved" ? "Search shortlist" : view === "decisions" && decisionFilter === "read" ? "Search reading history" : view === "decisions" ? "Search past decisions" : "Search recommendations"}
-                    placeholder={view === "saved" ? "Search shortlist or notes" : view === "decisions" ? "Search history or notes" : "Search books"}
+                    placeholder={(view === "discover" && !digestVisible || view === "saved") && searchModeForView(view) === "semantic" ? "Describe a mood, theme, or vibe" : view === "saved" ? "Search shortlist or notes" : view === "decisions" ? "Search history or notes" : "Search books"}
                   />
                 </label>
-                {#if viewSearch}<button type="button" class="btn-icon btn-icon-sm mr-1.5 min-h-8 min-w-8 shrink-0 preset-tonal-surface" aria-label="Clear book search" onclick={() => setSearchForView(view, "")}><X size={15} /></button>{/if}
+                {#if viewSearch}<button type="button" class="btn-icon btn-icon-sm mr-1 min-h-8 min-w-8 shrink-0 preset-tonal-surface" aria-label="Clear book search" onclick={() => setSearchForView(view, "")}><X size={15} /></button>{/if}
+                {#if (view === "discover" && !digestVisible) || view === "saved"}
+                  {@const isSemanticSearch = searchModeForView(view) === "semantic"}
+                  <button
+                    type="button"
+                    data-semantic-search-toggle
+                    aria-pressed={isSemanticSearch}
+                    aria-label={isSemanticSearch ? "Semantic mood search enabled; switch to literal text search" : "Switch to semantic mood search"}
+                    class={`focus-ring btn mr-1.5 min-h-8 shrink-0 gap-1.5 px-2.5 text-xs font-medium ${isSemanticSearch ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                    onclick={() => toggleSearchModeForView(view)}
+                  >
+                    <Sparkles size={14} aria-hidden="true" />
+                    <span>Semantic</span>
+                  </button>
+                {/if}
               </div>
               {#if viewGenres.length && !(view === "decisions" && decisionFilter === "read")}
                 <LabeledSelect
@@ -12300,6 +12553,39 @@
               onclick={() => selectDiscoverSimilar(null)}
             >
               Clear similar filter
+            </button>
+          </div>
+        {/if}
+        {#if ((view === "discover" && !digestVisible && discoverSearchMode === "semantic" && discoverSearch.trim() !== "" && discoverSemanticSearch?.status === "fallback") || (view === "saved" && savedSearchMode === "semantic" && savedSearch.trim() !== "" && savedSemanticMeta?.status === "fallback"))}
+          {@const activeSemanticFallback = view === "saved" ? savedSemanticMeta : discoverSemanticSearch}
+          <div
+            data-semantic-search-notice
+            class="mb-6 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-sm text-surface-700-300 sm:px-0"
+          >
+            <span>
+              {#if activeSemanticFallback?.reason === "unsupported_backend"}
+                Semantic search requires a dense embedding provider (such as FastEmbed, Ollama, or an OpenAI-compatible endpoint). Showing literal text matches instead.
+              {:else}
+                Semantic search is temporarily unavailable from your embedding provider. Showing literal text matches instead.
+              {/if}
+            </span>
+            {#if activeSemanticFallback?.reason === "unsupported_backend"}
+              <button
+                type="button"
+                data-semantic-settings-link
+                class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+                onclick={goToEmbeddingSettings}
+              >
+                Open Settings
+              </button>
+            {/if}
+            <button
+              type="button"
+              data-semantic-switch-literal
+              class="focus-ring inline-flex min-h-8 items-center font-medium text-primary-600-400 underline decoration-primary-500/50 underline-offset-4 hover:text-primary-800-200"
+              onclick={() => setSearchModeForView(view, "literal")}
+            >
+              Switch to literal search
             </button>
           </div>
         {/if}

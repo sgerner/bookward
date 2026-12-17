@@ -58,6 +58,13 @@ const querySchema = z
       .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/)
       .optional(),
     search: z.string().trim().max(200).optional(),
+    search_mode: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.trim().toLowerCase() || undefined
+          : value,
+      z.enum(["literal", "semantic"]).optional(),
+    ),
     genre: z.string().trim().max(100).optional(),
     exclude_genre: z
       .array(z.string().trim().max(MAX_EXCLUDE_GENRE_LENGTH))
@@ -155,6 +162,18 @@ const querySchema = z
   .refine(
     (data) =>
       !(
+        data.search_mode === "semantic" &&
+        (data.similar_to_read !== undefined ||
+          data.similar_to_candidate !== undefined)
+      ),
+    {
+      message:
+        "Choose either semantic search or similar-book filtering, not both.",
+    },
+  )
+  .refine(
+    (data) =>
+      !(
         data.published_after !== undefined &&
         data.published_before !== undefined &&
         data.published_after > data.published_before
@@ -195,6 +214,9 @@ export const GET: RequestHandler = async ({ url }) => {
     ...(parsed.data.seed_run_id ? { seed_run_id: parsed.data.seed_run_id } : {}),
   });
   if (parsed.data.search) params.set("search", parsed.data.search);
+  if (parsed.data.search_mode === "semantic") {
+    params.set("search_mode", "semantic");
+  }
   if (parsed.data.genre) params.set("genre", parsed.data.genre);
   for (const excluded of parsed.data.exclude_genre) {
     params.append("exclude_genre", excluded);
@@ -267,6 +289,10 @@ export const GET: RequestHandler = async ({ url }) => {
     const upstreamSimilarAnchor = headers.get("x-bookward-similar-anchor")?.trim();
     if (upstreamSimilarAnchor) {
       responseHeaders.set("X-Bookward-Similar-Anchor", upstreamSimilarAnchor);
+    }
+    const upstreamSemanticSearch = headers.get("x-bookward-semantic-search")?.trim();
+    if (upstreamSemanticSearch) {
+      responseHeaders.set("X-Bookward-Semantic-Search", upstreamSemanticSearch);
     }
     return Response.json(page, { headers: responseHeaders });
   } catch (error) {

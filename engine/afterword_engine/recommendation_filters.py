@@ -308,6 +308,7 @@ def _matches_recommendation_filter(
     item: dict[str, Any],
     *,
     search: str | None = None,
+    search_mode: str = "literal",
     genre: str | None = None,
     exclude_genres: Sequence[str] | None = None,
     source_id: int | None = None,
@@ -324,7 +325,12 @@ def _matches_recommendation_filter(
     book_format: str | None = None,
     today: date | None = None,
 ) -> bool:
-    search_norm = (search or "").strip().casefold()
+    clean_search_mode = str(search_mode or "literal").strip().casefold()
+    search_norm = (
+        ""
+        if clean_search_mode == "semantic"
+        else (search or "").strip().casefold()
+    )
     genre_norm = (genre or "").strip().casefold()
     length_norm = (length or "").strip().lower()
     clean_release_status = _normalize_release_status(release_status)

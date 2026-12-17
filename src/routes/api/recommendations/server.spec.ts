@@ -236,6 +236,75 @@ describe("GET /api/recommendations proxy", () => {
     expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
   });
 
+  it("forwards search_mode=semantic and returns parsed semantic_search header and payload", async () => {
+    mockedEngineWithHeaders.mockReset();
+    const semanticMeta = {
+      requested_mode: "semantic",
+      effective_mode: "semantic",
+      status: "active",
+      reason: null,
+      backend: "ollama",
+      model: "nomic-embed-text",
+      cached: false,
+    };
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [
+        {
+          id: 21,
+          title: "The Left Hand of Darkness",
+          author: "Ursula K. Le Guin",
+          description: "Diplomatic envoy on a winter world.",
+          cover_url: "",
+          source_url: "",
+          release_date: "1969-03-01",
+          date_kind: "published",
+          genres: ["Science Fiction"],
+          score: 86,
+          explanation: ["Semantic match (0.86)"],
+          status: "recommended",
+          source_name: "Test Source",
+        },
+      ],
+      headers: new Headers({
+        "X-Bookward-Has-More": "false",
+        "X-Bookward-Semantic-Search": JSON.stringify(semanticMeta),
+      }),
+    });
+
+    const response = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=recommended&search=melancholy+space+opera&search_mode=semantic",
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngineWithHeaders).toHaveBeenCalledTimes(1);
+    const [path] = mockedEngineWithHeaders.mock.calls[0];
+    const forwarded = new URL(`http://engine.local${path}`);
+    expect(forwarded.searchParams.get("search")).toBe("melancholy space opera");
+    expect(forwarded.searchParams.get("search_mode")).toBe("semantic");
+    expect(response.headers.get("X-Bookward-Semantic-Search")).toBe(
+      JSON.stringify(semanticMeta),
+    );
+    const body = await response.json();
+    expect(body.items).toHaveLength(1);
+    expect(body.semantic_search).toEqual(semanticMeta);
+  });
+
+  it("rejects search_mode=semantic combined with similar_to_read or invalid search_mode with HTTP 400", async () => {
+    mockedEngineWithHeaders.mockReset();
+    for (const query of [
+      "status=recommended&search=space&search_mode=semantic&similar_to_read=42",
+      "status=recommended&search=space&search_mode=semantic&similar_to_candidate=9",
+      "status=recommended&search=space&search_mode=fuzzy",
+    ]) {
+      const response = await GET(
+        makeEvent(`http://bookward.test/api/recommendations?${query}`),
+      );
+      expect(response.status).toBe(400);
+    }
+    expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
+  });
+
   it("forwards valid sort=release_asc to engine and omits default sort=score", async () => {
     mockedEngineWithHeaders.mockReset();
     mockedEngineWithHeaders.mockResolvedValue({

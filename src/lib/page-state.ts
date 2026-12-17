@@ -28,6 +28,28 @@ export type AuthorFamiliarity =
   | "new_authors"
   | "followed_authors";
 export type ReleaseStatus = "all" | "published" | "upcoming";
+export type SearchMode = "literal" | "semantic";
+export type SemanticSearchFallbackReason =
+  | "unsupported_backend"
+  | "provider_error"
+  | "timeout"
+  | "invalid_vector"
+  | "target_changed";
+export type SemanticSearchMeta = {
+  requested_mode: "semantic";
+  effective_mode: SearchMode;
+  status: "active" | "fallback";
+  reason: SemanticSearchFallbackReason | null;
+  backend: string;
+  model: string;
+  cached: boolean;
+};
+
+export function readSearchMode(value: unknown): SearchMode {
+  if (typeof value !== "string") return "literal";
+  return value.trim().toLowerCase() === "semantic" ? "semantic" : "literal";
+}
+
 export type { DiscoverSort };
 export { normalizeDiscoverSort };
 
@@ -702,6 +724,7 @@ export function buildDiscoverExcludeKey(
 
 export function buildDiscoverFilterKey(params: {
   search?: string | null;
+  searchMode?: SearchMode | null;
   genre?: string | null;
   sourceId?: number | null;
   similarToRead?: number | null;
@@ -716,6 +739,7 @@ export function buildDiscoverFilterKey(params: {
   sortKey?: string | null;
 }): string {
   const search = (params.search ?? "").trim().toLowerCase();
+  const searchMode = readSearchMode(params.searchMode);
   const genre = (params.genre ?? "").trim().toLowerCase();
   const sourceId = params.sourceId ?? "";
   const similar =
@@ -733,7 +757,8 @@ export function buildDiscoverFilterKey(params: {
   const authorFamiliarityKey = params.authorFamiliarityKey ?? "";
   const releaseStatusKey = params.releaseStatusKey ?? "";
   const sortKey = params.sortKey ?? "";
-  return `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${sortKey}`;
+  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${sortKey}`;
+  return search && searchMode === "semantic" ? `${baseKey}\u0000semantic` : baseKey;
 }
 
 function areGenreListsEqual(
@@ -759,6 +784,7 @@ export function readUrlViewState(
   similarToRead: number | null;
   similarToCandidate: number | null;
   searchQuery?: string;
+  searchMode?: SearchMode;
   genre?: string;
   discoverSort?: DiscoverSort;
   shortlistSort?: ShortlistSort;
@@ -802,6 +828,10 @@ export function readUrlViewState(
   const searchQuery = supportsViewFilters
     ? (url.searchParams.get("q")?.trim() ?? "").slice(0, MAX_URL_SEARCH_QUERY_LENGTH)
     : "";
+  const searchMode: SearchMode =
+    supportsViewFilters && rawSimilarToRead === null && rawSimilarToCandidate === null
+      ? readSearchMode(url.searchParams.get("search_mode"))
+      : "literal";
   const genre = supportsViewFilters
     ? (url.searchParams.get("genre")?.trim() ?? "").slice(0, MAX_EXCLUDE_GENRE_LENGTH)
     : "";
@@ -854,6 +884,7 @@ export function readUrlViewState(
     similarToRead: rawSimilarToRead,
     similarToCandidate: rawSimilarToCandidate,
     ...(searchQuery ? { searchQuery } : {}),
+    ...(searchMode === "semantic" ? { searchMode } : {}),
     ...(genre ? { genre } : {}),
     ...(discoverSort !== "score" ? { discoverSort } : {}),
     ...(shortlistSort !== "score" ? { shortlistSort } : {}),
@@ -880,6 +911,7 @@ export function buildViewUrl(
     similarToRead?: number | null;
     similarToCandidate?: number | null;
     searchQuery?: string;
+    searchMode?: SearchMode;
     genre?: string;
     discoverSort?: DiscoverSort;
     shortlistSort?: ShortlistSort;
@@ -969,6 +1001,7 @@ export function buildViewUrl(
   }
 
   url.searchParams.delete("q");
+  url.searchParams.delete("search_mode");
   url.searchParams.delete("genre");
   url.searchParams.delete("sort");
   url.searchParams.delete("exclude_genre");
@@ -987,6 +1020,13 @@ export function buildViewUrl(
       .slice(0, MAX_URL_SEARCH_QUERY_LENGTH);
     if (normalizedSearch) {
       url.searchParams.set("q", normalizedSearch);
+    }
+    const normalizedSearchMode =
+      similarToRead === null && similarToCandidate === null
+        ? readSearchMode(next.searchMode)
+        : "literal";
+    if (normalizedSearchMode === "semantic") {
+      url.searchParams.set("search_mode", "semantic");
     }
     const normalizedGenre = (next.genre ?? "")
       .trim()
@@ -2028,6 +2068,7 @@ export type PagedRecommendationsQuery = {
   offset: number;
   seedRunId?: string;
   search?: string;
+  searchMode?: SearchMode;
   genre?: string;
   length?: BookLengthBucket;
   excludeGenres?: readonly string[];
@@ -2047,6 +2088,7 @@ export type PagedRecommendationsResult<T> = {
   hasMore: boolean;
   recommendationRunId: string;
   similarAnchor?: SimilarAnchor | null;
+  semanticSearch?: SemanticSearchMeta | null;
 };
 
 export type PagedRecommendationsOutcome<T> =
@@ -2056,6 +2098,7 @@ export type PagedRecommendationsOutcome<T> =
       hasMore: boolean;
       recommendationRunId: string;
       similarAnchor?: SimilarAnchor | null;
+      semanticSearch?: SemanticSearchMeta | null;
     }
   | { status: "aborted" }
   | { status: "stale" }
@@ -2086,6 +2129,9 @@ export function buildRecommendationsSearchParams(
   }
   const search = query.search?.trim();
   if (search) params.set("search", search);
+  if (readSearchMode(query.searchMode) === "semantic") {
+    params.set("search_mode", "semantic");
+  }
   const genre = query.genre?.trim();
   if (genre) params.set("genre", genre);
   const length = normalizeBookLength(query.length);
@@ -2140,6 +2186,54 @@ export function buildRecommendationsSearchParams(
     params.set("sort", sort);
   }
   return params;
+}
+
+const VALID_CLIENT_SEMANTIC_FALLBACK_REASONS = new Set<SemanticSearchFallbackReason>([
+  "unsupported_backend",
+  "provider_error",
+  "timeout",
+  "invalid_vector",
+  "target_changed",
+]);
+
+function parseClientSemanticSearchMeta(raw: unknown): SemanticSearchMeta | null {
+  let candidate: unknown = raw;
+  if (typeof candidate === "string") {
+    const trimmed = candidate.trim();
+    if (!trimmed) return null;
+    try {
+      candidate = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!candidate || typeof candidate !== "object") return null;
+  const obj = candidate as Record<string, unknown>;
+  if (obj.requested_mode !== "semantic") return null;
+  const effectiveMode =
+    obj.effective_mode === "semantic" || obj.effective_mode === "literal"
+      ? obj.effective_mode
+      : null;
+  const status =
+    obj.status === "active" || obj.status === "fallback" ? obj.status : null;
+  if (!effectiveMode || !status) return null;
+  const rawReason = obj.reason;
+  const reason =
+    typeof rawReason === "string" &&
+    VALID_CLIENT_SEMANTIC_FALLBACK_REASONS.has(
+      rawReason as SemanticSearchFallbackReason,
+    )
+      ? (rawReason as SemanticSearchFallbackReason)
+      : null;
+  return {
+    requested_mode: "semantic",
+    effective_mode: effectiveMode,
+    status,
+    reason,
+    backend: typeof obj.backend === "string" ? obj.backend : "",
+    model: typeof obj.model === "string" ? obj.model : "",
+    cached: obj.cached === true,
+  };
 }
 
 function parseClientSimilarAnchor(raw: unknown): SimilarAnchor | null {
@@ -2215,6 +2309,7 @@ export async function fetchRecommendationsPage<T>(params: {
     has_more?: unknown;
     recommendation_run_id?: unknown;
     similar_anchor?: unknown;
+    semantic_search?: unknown;
     message?: unknown;
     detail?: unknown;
   };
@@ -2289,11 +2384,17 @@ export async function fetchRecommendationsPage<T>(params: {
     parseClientSimilarAnchor(
       response.headers?.get?.("x-bookward-similar-anchor"),
     );
+  const semanticSearch =
+    parseClientSemanticSearchMeta(payload.semantic_search) ??
+    parseClientSemanticSearchMeta(
+      response.headers?.get?.("x-bookward-semantic-search"),
+    );
   return {
     items,
     hasMore,
     recommendationRunId,
     ...(similarAnchor ? { similarAnchor } : {}),
+    ...(semanticSearch ? { semanticSearch } : {}),
   };
 }
 
@@ -2339,6 +2440,7 @@ export async function runPagedRecommendationsRequest<T>(params: {
       hasMore: result.hasMore,
       recommendationRunId: result.recommendationRunId,
       ...(result.similarAnchor ? { similarAnchor: result.similarAnchor } : {}),
+      ...(result.semanticSearch ? { semanticSearch: result.semanticSearch } : {}),
     };
   } catch (error) {
     if (
