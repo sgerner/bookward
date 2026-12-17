@@ -48,6 +48,7 @@ export type ApiTokenEntry = PageProfile["api_tokens"][number];
 
 export type ActionDeltaPayload = {
   books?: BookStatusDelta[];
+  shortlistPositions?: Array<{ id: number; shortlist_position: number | null }>;
   read?: ReadHistoryDelta;
   sourceUpsert?: PageSource;
   sourceUpserts?: PageSource[];

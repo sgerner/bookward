@@ -5728,12 +5728,85 @@
     if (overridesChanged) {
       bookStatusOverrides = cleanedOverrides;
     }
+    pruneShortlistPositionOverrides(updates.map((item) => item.id));
     if (!commitOptions?.skipRefill) {
       refillDrainedActiveSlice(
         commitOptions?.focusSnapshot ?? lastCardActionFocusSnapshot,
       );
     }
     return applied.unknownBookIds;
+  }
+
+  function pruneShortlistPositionOverrides(ids: Iterable<number>) {
+    let changed = false;
+    let draftsChanged = false;
+    const next = { ...bookShortlistPositionOverrides };
+    const nextDrafts = { ...shortlistPositionDrafts };
+    for (const id of ids) {
+      if (id in next) {
+        delete next[id];
+        changed = true;
+      }
+      if (id in nextDrafts) {
+        delete nextDrafts[id];
+        draftsChanged = true;
+      }
+    }
+    if (changed) {
+      bookShortlistPositionOverrides = next;
+    }
+    if (draftsChanged) {
+      shortlistPositionDrafts = nextDrafts;
+    }
+  }
+
+  function applyShortlistPositions(
+    positions: ReadonlyArray<{ id: number; shortlist_position: number | null }>,
+  ) {
+    if (!positions.length) return;
+    const posById = new Map<number, number | null>();
+    for (const entry of positions) {
+      if (Number.isInteger(entry.id) && entry.id > 0) {
+        posById.set(entry.id, normalizeShortlistPosition(entry.shortlist_position));
+      }
+    }
+    if (!posById.size) return;
+    const patchSlice = (list: PageBook[]): PageBook[] => {
+      let changed = false;
+      const next = list.map((book) => {
+        if (!posById.has(book.id)) return book;
+        const nextPos = posById.get(book.id) ?? null;
+        if ((book.shortlist_position ?? null) === nextPos) return book;
+        changed = true;
+        return { ...book, shortlist_position: nextPos };
+      });
+      return changed ? next : list;
+    };
+    workspaceDiscoverBooks = patchSlice(workspaceDiscoverBooks);
+    workspaceShortlistBooks = patchSlice(workspaceShortlistBooks);
+    workspaceDecisions = patchSlice(workspaceDecisions);
+    if (Array.isArray(workspaceDigestBooks)) {
+      workspaceDigestBooks = patchSlice(workspaceDigestBooks);
+    }
+    additionalDiscoverBooks = patchSlice(additionalDiscoverBooks);
+    additionalDecisionBooks = patchSlice(additionalDecisionBooks);
+    filteredDiscoverBooks = patchSlice(filteredDiscoverBooks);
+    queriedDecisionBooks = patchSlice(queriedDecisionBooks);
+    if (detachedBooks.size > 0) {
+      let detachedChanged = false;
+      const nextDetached = new Map(detachedBooks);
+      for (const [bookId, book] of nextDetached.entries()) {
+        if (!posById.has(bookId)) continue;
+        const nextPos = posById.get(bookId) ?? null;
+        if ((book.shortlist_position ?? null) === nextPos) continue;
+        nextDetached.set(bookId, { ...book, shortlist_position: nextPos });
+        detachedChanged = true;
+      }
+      if (detachedChanged) {
+        detachedBooks = nextDetached;
+      }
+    }
+    pruneShortlistPositionOverrides(posById.keys());
   }
 
   function applyActionDelta(
@@ -5776,6 +5849,9 @@
         ...commitOptions,
         skipRefill: true,
       });
+    }
+    if (delta.shortlistPositions?.length) {
+      applyShortlistPositions(delta.shortlistPositions);
     }
     if (delta.sourceUpsert && !delta.sourceUpsert.is_default) {
       const upserted = delta.sourceUpsert;
@@ -7207,9 +7283,17 @@
     const snapshot = { ...book };
     const previous = bookStatusOverrides[id];
     const previousSavedAt = bookSavedAtOverrides[id];
+    const previousShortlistPos = bookShortlistPositionOverrides[id];
+    const leavingShortlist = status !== "saved" && status !== "imported";
     bookStatusOverrides = { ...bookStatusOverrides, [id]: status };
     if (optimisticSavedAt !== undefined) {
       bookSavedAtOverrides = { ...bookSavedAtOverrides, [id]: optimisticSavedAt };
+    }
+    if (leavingShortlist) {
+      bookShortlistPositionOverrides = {
+        ...bookShortlistPositionOverrides,
+        [id]: null,
+      };
     }
     return {
       commit: (result?: ActionResultLike) => {
@@ -7228,6 +7312,7 @@
             else nextSavedAt[id] = previousSavedAt;
             bookSavedAtOverrides = nextSavedAt;
           }
+          pruneShortlistPositionOverrides([id]);
           return;
         }
         commitBookStatusDeltas(
@@ -7236,6 +7321,7 @@
               id,
               status,
               ...(optimisticSavedAt !== undefined ? { saved_at: optimisticSavedAt } : {}),
+              ...(leavingShortlist ? { shortlist_position: null } : {}),
             },
           ],
           new Map([[id, snapshot]]),
@@ -7266,6 +7352,12 @@
           if (previousSavedAt === undefined) delete nextSavedAt[id];
           else nextSavedAt[id] = previousSavedAt;
           bookSavedAtOverrides = nextSavedAt;
+        }
+        if (leavingShortlist && bookShortlistPositionOverrides[id] === null) {
+          const nextShortlistPos = { ...bookShortlistPositionOverrides };
+          if (previousShortlistPos === undefined) delete nextShortlistPos[id];
+          else nextShortlistPos[id] = previousShortlistPos;
+          bookShortlistPositionOverrides = nextShortlistPos;
         }
       },
     };
@@ -7553,6 +7645,7 @@
             undoBookSnapshots.delete(entry.id);
           }
           if (changed) bookStatusOverrides = next;
+          pruneShortlistPositionOverrides(entries.map((entry) => entry.id));
           // The server delta was already applied via applyActionDelta before
           // this commit, using any stale saved_at override still present at
           // that point. For a book undo returns to the shortlist, explicitly
@@ -7617,7 +7710,12 @@
             pendingCommits.push({
               id: entry.id,
               status: entry.restoredStatus,
-              ...(keepsSavedAt ? { saved_at: entry.snapshot?.saved_at ?? null } : {}),
+              ...(keepsSavedAt
+                ? {
+                    saved_at: entry.snapshot?.saved_at ?? null,
+                    shortlist_position: entry.snapshot?.shortlist_position ?? null,
+                  }
+                : { shortlist_position: null }),
             });
             if (keepsSavedAt && bookSavedAtOverrides[entry.id] !== undefined) {
               const nextSavedAt = { ...bookSavedAtOverrides };
@@ -9339,6 +9437,9 @@
     }
 
     workspaceShortlistBooks = nextHydrated.saved ? split.shortlistBooks : [];
+    if (serverDataChanged && !untrack(() => pendingShortlistPosition)) {
+      bookShortlistPositionOverrides = {};
+    }
     workspaceDecisions = nextHydrated.decisions ? nextDecisions : [];
     if (!nextHydrated.discover) {
       workspaceRecommendationGenres = [];

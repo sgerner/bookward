@@ -13039,6 +13039,7 @@ def _apply_feedback(
     with transaction() as con:
         candidate = con.execute(
             "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, "
+            "c.shortlist_position, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(q.flags_json, '[]') AS flags_json "
@@ -13051,6 +13052,9 @@ def _apply_feedback(
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
         previous_status = str(candidate["status"])
+        previous_shortlist_position = _normalize_shortlist_position(
+            candidate["shortlist_position"]
+        )
         if payload.action == "restore":
             status = _resolve_restore_target_status(
                 candidate,
@@ -13066,20 +13070,28 @@ def _apply_feedback(
             "saved",
             "imported",
         }
+        compacted_positions: list[dict[str, int]] | None = None
         if leaving_shortlist:
             con.execute(
                 "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (status, candidate_id),
             )
-            _compact_shortlist_positions_in_connection(con)
+            compacted_positions = _compact_shortlist_positions_in_connection(con)
+            recorded_previous_shortlist_position = previous_shortlist_position
         else:
             con.execute(
                 "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (status, candidate_id),
             )
+            recorded_previous_shortlist_position = None
         feedback_id = con.execute(
-            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
-            (candidate_id, payload.action, previous_status),
+            "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) VALUES(?,?,?,?)",
+            (
+                candidate_id,
+                payload.action,
+                previous_status,
+                recorded_previous_shortlist_position,
+            ),
         ).lastrowid
         if payload.action in {"maybe_later", "restore"}:
             _clear_explicit_feedback_outcomes(
@@ -13166,10 +13178,13 @@ def _apply_feedback(
     clear_llm_rerank_cache(current_profile_id() or "legacy")
     if needs_rescore:
         schedule_eager_rescore_if_needed()
-    result = {
+    result: dict[str, Any] = {
         "id": candidate_id,
         "status": status,
     }
+    if leaving_shortlist and previous_shortlist_position is not None:
+        result["shortlist_position"] = None
+        result["positions"] = compacted_positions or []
     if (
         payload.action in {"save", "reject", "maybe_later", "dnf", "restore"}
         and previous_status
@@ -13255,6 +13270,62 @@ def _compact_shortlist_positions_in_connection(con) -> list[dict[str, int]]:
     return positions
 
 
+def _set_shortlist_position_in_connection(
+    con,
+    candidate_id: int,
+    target_position: int | None,
+) -> tuple[int | None, list[dict[str, int]]]:
+    shortlisted_rows = con.execute(
+        "SELECT id, shortlist_position FROM candidates "
+        "WHERE status IN ('saved','imported') "
+        "ORDER BY CASE WHEN shortlist_position IS NULL THEN 1 ELSE 0 END, "
+        "shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
+    ).fetchall()
+    current_positions: dict[int, int | None] = {
+        int(item["id"]): _normalize_shortlist_position(item["shortlist_position"])
+        for item in shortlisted_rows
+    }
+    if target_position is None:
+        if current_positions.get(candidate_id) is not None:
+            con.execute(
+                "UPDATE candidates SET shortlist_position=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (candidate_id,),
+            )
+        positions = _compact_shortlist_positions_in_connection(con)
+        return None, positions
+    total_count = len(shortlisted_rows)
+    if total_count == 0 or candidate_id not in current_positions:
+        positions = _compact_shortlist_positions_in_connection(con)
+        return None, positions
+    clamped_target = max(1, min(target_position, total_count))
+    ranked_ids = [
+        int(item["id"])
+        for item in shortlisted_rows
+        if current_positions[int(item["id"])] is not None
+        and int(item["id"]) != candidate_id
+    ]
+    unranked_ids = [
+        int(item["id"])
+        for item in shortlisted_rows
+        if current_positions[int(item["id"])] is None
+        and int(item["id"]) != candidate_id
+    ]
+    needed_before = clamped_target - 1
+    if len(ranked_ids) < needed_before:
+        promote_count = needed_before - len(ranked_ids)
+        ranked_ids.extend(unranked_ids[:promote_count])
+    ranked_ids.insert(needed_before, candidate_id)
+    positions = []
+    for pos, row_id in enumerate(ranked_ids, start=1):
+        if current_positions.get(row_id) != pos:
+            con.execute(
+                "UPDATE candidates SET shortlist_position=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (pos, row_id),
+            )
+        positions.append({"id": row_id, "shortlist_position": pos})
+    return clamped_target, positions
+
+
 @app.put("/api/recommendations/{candidate_id}/shortlist-position")
 def update_candidate_shortlist_position(
     candidate_id: int, payload: CandidateShortlistPositionIn
@@ -13276,53 +13347,9 @@ def update_candidate_shortlist_position(
                 400,
                 "Only shortlisted books can be reordered.",
             )
-        shortlisted_rows = con.execute(
-            "SELECT id, shortlist_position FROM candidates "
-            "WHERE status IN ('saved','imported') "
-            "ORDER BY CASE WHEN shortlist_position IS NULL THEN 1 ELSE 0 END, "
-            "shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
-        ).fetchall()
-        current_positions: dict[int, int | None] = {
-            int(item["id"]): _normalize_shortlist_position(item["shortlist_position"])
-            for item in shortlisted_rows
-        }
-        if target_position is None:
-            if current_positions.get(candidate_id) is not None:
-                con.execute(
-                    "UPDATE candidates SET shortlist_position=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (candidate_id,),
-                )
-            positions = _compact_shortlist_positions_in_connection(con)
-            final_position: int | None = None
-        else:
-            total_count = len(shortlisted_rows)
-            clamped_target = max(1, min(target_position, total_count))
-            ranked_ids = [
-                int(item["id"])
-                for item in shortlisted_rows
-                if current_positions[int(item["id"])] is not None
-                and int(item["id"]) != candidate_id
-            ]
-            unranked_ids = [
-                int(item["id"])
-                for item in shortlisted_rows
-                if current_positions[int(item["id"])] is None
-                and int(item["id"]) != candidate_id
-            ]
-            needed_before = clamped_target - 1
-            if len(ranked_ids) < needed_before:
-                promote_count = needed_before - len(ranked_ids)
-                ranked_ids.extend(unranked_ids[:promote_count])
-            ranked_ids.insert(needed_before, candidate_id)
-            positions = []
-            for pos, row_id in enumerate(ranked_ids, start=1):
-                if current_positions.get(row_id) != pos:
-                    con.execute(
-                        "UPDATE candidates SET shortlist_position=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (pos, row_id),
-                    )
-                positions.append({"id": row_id, "shortlist_position": pos})
-            final_position = clamped_target
+        final_position, positions = _set_shortlist_position_in_connection(
+            con, candidate_id, target_position
+        )
     return {
         "id": candidate_id,
         "shortlist_position": final_position,
@@ -13366,7 +13393,7 @@ def _undo_feedback_in_connection(
     _unhidden_ids_out: set[int] | None = None,
 ):
     decision = con.execute(
-        "SELECT id,action,previous_status,undone_at FROM feedback "
+        "SELECT id,action,previous_status,previous_shortlist_position,undone_at FROM feedback "
         "WHERE id=? AND candidate_id=?",
         (decision_id, candidate_id),
     ).fetchone()
@@ -13389,7 +13416,7 @@ def _undo_feedback_in_connection(
     if not latest or int(latest["id"]) != decision_id:
         raise HTTPException(409, "Only the latest decision can be undone")
     current = con.execute(
-        "SELECT c.status, c.title, c.author, c.source_url, c.isbn13, c.isbn10, c.genres, "
+        "SELECT c.status, c.shortlist_position, c.title, c.author, c.source_url, c.isbn13, c.isbn10, c.genres, "
         "COALESCE(q.quality_status, 'pending') AS quality_status, "
         "COALESCE(q.flags_json, '[]') AS flags_json "
         "FROM candidates c "
@@ -13399,6 +13426,13 @@ def _undo_feedback_in_connection(
     ).fetchone()
     if not current:
         raise HTTPException(404, "Recommendation not found")
+    current_status = str(current["status"])
+    current_shortlist_position = _normalize_shortlist_position(
+        current["shortlist_position"]
+    )
+    previous_shortlist_position = _normalize_shortlist_position(
+        decision["previous_shortlist_position"]
+    )
     raw_previous_status = str(decision["previous_status"])
     expected_status = {
         "save": "saved",
@@ -13414,10 +13448,10 @@ def _undo_feedback_in_connection(
     )
     is_hidden_duplicate_after_restore = (
         decision["action"] == "restore"
-        and str(current["status"]) == "hidden"
+        and current_status == "hidden"
         and "duplicate_identity" in _parse_quality_flags(current["flags_json"])
     )
-    if str(current["status"]) not in expected_statuses and not is_hidden_duplicate_after_restore:
+    if current_status not in expected_statuses and not is_hidden_duplicate_after_restore:
         raise HTTPException(409, "The recommendation changed after this decision")
     if raw_previous_status in {"new", "recommended", "hidden"} and is_intrinsically_rejected_candidate(
         current, check_local_defects=True
@@ -13444,10 +13478,45 @@ def _undo_feedback_in_connection(
                 "WHERE candidate_id=?",
                 (stripped_undo_flags, candidate_id),
             )
-    con.execute(
-        "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-        (previous_status, candidate_id),
-    )
+    leaving_shortlist = current_status in {"saved", "imported"} and previous_status not in {
+        "saved",
+        "imported",
+    }
+    returning_to_shortlist = current_status not in {
+        "saved",
+        "imported",
+    } and previous_status in {"saved", "imported"}
+    restored_shortlist_position: int | None = current_shortlist_position
+    compacted_positions: list[dict[str, int]] | None = None
+    shortlist_position_changed = False
+    if leaving_shortlist:
+        con.execute(
+            "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (previous_status, candidate_id),
+        )
+        compacted_positions = _compact_shortlist_positions_in_connection(con)
+        restored_shortlist_position = None
+        shortlist_position_changed = current_shortlist_position is not None
+    elif returning_to_shortlist:
+        con.execute(
+            "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (previous_status, candidate_id),
+        )
+        if previous_shortlist_position is not None:
+            (
+                restored_shortlist_position,
+                compacted_positions,
+            ) = _set_shortlist_position_in_connection(
+                con, candidate_id, previous_shortlist_position
+            )
+            shortlist_position_changed = True
+        else:
+            restored_shortlist_position = None
+    else:
+        con.execute(
+            "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (previous_status, candidate_id),
+        )
     con.execute(
         "UPDATE feedback SET undone_at=CURRENT_TIMESTAMP WHERE id=?",
         (decision_id,),
@@ -13615,11 +13684,18 @@ def _undo_feedback_in_connection(
             unhidden_ids_out=_unhidden_ids_out,
         )
         refreshed = con.execute(
-            "SELECT status FROM candidates WHERE id=?", (candidate_id,)
+            "SELECT status, shortlist_position FROM candidates WHERE id=?", (candidate_id,)
         ).fetchone()
         if refreshed is not None:
             final_status = str(refreshed["status"])
-    return {"id": candidate_id, "status": final_status}
+            restored_shortlist_position = _normalize_shortlist_position(
+                refreshed["shortlist_position"]
+            )
+    undo_result: dict[str, Any] = {"id": candidate_id, "status": final_status}
+    if shortlist_position_changed:
+        undo_result["shortlist_position"] = restored_shortlist_position
+        undo_result["positions"] = compacted_positions or []
+    return undo_result
 
 
 def _apply_undo_feedback(
@@ -13811,6 +13887,7 @@ def _apply_bulk_feedback(
         placeholders = ",".join("?" for _ in ids)
         rows_found = con.execute(
             "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, "
+            "c.shortlist_position, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(q.flags_json, '[]') AS flags_json "
@@ -13857,8 +13934,13 @@ def _apply_bulk_feedback(
             }
         applied_statuses: set[str] = set()
         restored_recommended_ids: list[int] = []
+        any_left_shortlist = False
+        any_ranked_left_shortlist = False
         for candidate_id in found:
             previous_status = candidate_rows[candidate_id]
+            previous_shortlist_position = _normalize_shortlist_position(
+                rows_found_by_id[candidate_id]["shortlist_position"]
+            )
             target_status = (
                 target_statuses[candidate_id]
                 if payload.action == "restore"
@@ -13867,13 +13949,33 @@ def _apply_bulk_feedback(
             applied_statuses.add(target_status)
             if target_status == "recommended":
                 restored_recommended_ids.append(candidate_id)
-            con.execute(
-                "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (target_status, candidate_id),
-            )
+            leaving_shortlist = previous_status in {
+                "saved",
+                "imported",
+            } and target_status not in {"saved", "imported"}
+            if leaving_shortlist:
+                any_left_shortlist = True
+                if previous_shortlist_position is not None:
+                    any_ranked_left_shortlist = True
+                con.execute(
+                    "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (target_status, candidate_id),
+                )
+                recorded_previous_shortlist_position = previous_shortlist_position
+            else:
+                con.execute(
+                    "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (target_status, candidate_id),
+                )
+                recorded_previous_shortlist_position = None
             feedback_id = con.execute(
-                "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
-                (candidate_id, payload.action, previous_status),
+                "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) VALUES(?,?,?,?)",
+                (
+                    candidate_id,
+                    payload.action,
+                    previous_status,
+                    recorded_previous_shortlist_position,
+                ),
             ).lastrowid
             if payload.action == "restore":
                 _clear_explicit_feedback_outcomes(
@@ -13942,6 +14044,11 @@ def _apply_bulk_feedback(
                 and previous_status != "read"
             ):
                 decisions.append({"id": candidate_id, "decision_id": int(feedback_id)})
+        compacted_positions = (
+            _compact_shortlist_positions_in_connection(con)
+            if any_left_shortlist
+            else None
+        )
         reconcile_ids = [
             candidate_id
             for candidate_id in found
@@ -13966,13 +14073,16 @@ def _apply_bulk_feedback(
         if payload.action == "restore" and applied_statuses == {"new"}
         else status
     )
-    return {
+    bulk_result: dict[str, Any] = {
         "updated": len(found),
         "skipped": len(ids) - len(found),
         "status": effective_status,
         "ids": sorted(found),
         "decisions": decisions,
     }
+    if any_ranked_left_shortlist:
+        bulk_result["positions"] = compacted_positions or []
+    return bulk_result
 
 
 @app.post("/api/recommendations/bulk-feedback")
@@ -13991,23 +14101,55 @@ def _apply_bulk_undo_feedback(
         by_candidate.setdefault(candidate_id, []).append(decision_id)
     for candidate_decisions in by_candidate.values():
         candidate_decisions.sort(reverse=True)
-    ordered_items: list[tuple[int, int]] = []
+    ordered_candidates: list[int] = []
     seen_candidates: set[int] = set()
     for candidate_id, _decision_id in deduped:
         if candidate_id in seen_candidates:
             continue
         seen_candidates.add(candidate_id)
-        for sorted_decision_id in by_candidate[candidate_id]:
-            ordered_items.append((candidate_id, sorted_decision_id))
-    restored = []
+        ordered_candidates.append(candidate_id)
+    restored: list[dict[str, Any]] = []
+    any_shortlist_position_changed = False
+    final_positions: list[dict[str, int]] | None = None
     needs_rescore = False
     with transaction() as con:
-        for candidate_id, decision_id in ordered_items:
-            restored.append(
-                _undo_feedback_in_connection(
-                    con, candidate_id, decision_id, source=source, _reconcile=False
+        candidate_sort_meta: dict[int, tuple[int, int, int]] = {}
+        first_decision_ids = [by_candidate[cid][0] for cid in ordered_candidates]
+        if first_decision_ids:
+            decision_placeholders = ",".join("?" for _ in first_decision_ids)
+            feedback_meta = {
+                int(row["id"]): (
+                    str(row["previous_status"] or ""),
+                    _normalize_shortlist_position(row["previous_shortlist_position"]),
                 )
+                for row in con.execute(
+                    f"SELECT id, previous_status, previous_shortlist_position "
+                    f"FROM feedback WHERE id IN ({decision_placeholders})",
+                    first_decision_ids,
+                ).fetchall()
+            }
+            for idx, cid in enumerate(ordered_candidates):
+                prev_status, prev_pos = feedback_meta.get(by_candidate[cid][0], ("", None))
+                if prev_status in {"saved", "imported"}:
+                    if prev_pos is not None:
+                        candidate_sort_meta[cid] = (1, prev_pos, idx)
+                    else:
+                        candidate_sort_meta[cid] = (2, 0, idx)
+                else:
+                    candidate_sort_meta[cid] = (0, 0, idx)
+            ordered_candidates.sort(key=lambda cid: candidate_sort_meta[cid])
+        ordered_items: list[tuple[int, int]] = []
+        for candidate_id in ordered_candidates:
+            for sorted_decision_id in by_candidate[candidate_id]:
+                ordered_items.append((candidate_id, sorted_decision_id))
+        for candidate_id, decision_id in ordered_items:
+            item_result = _undo_feedback_in_connection(
+                con, candidate_id, decision_id, source=source, _reconcile=False
             )
+            if "positions" in item_result:
+                any_shortlist_position_changed = True
+                item_result.pop("positions", None)
+            restored.append(item_result)
         unhidden_ids: set[int] = set()
         if restored:
             restored_ids = [int(item["id"]) for item in restored]
@@ -14016,16 +14158,25 @@ def _apply_bulk_undo_feedback(
                 candidate_ids=restored_ids,
                 unhidden_ids_out=unhidden_ids,
             )
+            if any_shortlist_position_changed:
+                final_positions = _compact_shortlist_positions_in_connection(con)
             placeholders = ",".join("?" for _ in restored)
-            current_statuses = {
-                int(item["id"]): str(item["status"])
+            current_rows = {
+                int(item["id"]): (
+                    str(item["status"]),
+                    _normalize_shortlist_position(item["shortlist_position"]),
+                )
                 for item in con.execute(
-                    f"SELECT id, status FROM candidates WHERE id IN ({placeholders})",
+                    f"SELECT id, status, shortlist_position FROM candidates WHERE id IN ({placeholders})",
                     [int(item["id"]) for item in restored],
                 ).fetchall()
             }
             for item in restored:
-                item["status"] = current_statuses.get(int(item["id"]), item["status"])
+                cid = int(item["id"])
+                if cid in current_rows:
+                    item["status"] = current_rows[cid][0]
+                    if any_shortlist_position_changed:
+                        item["shortlist_position"] = current_rows[cid][1]
         check_ids = _collect_rescore_check_ids(
             con,
             [*(int(item["id"]) for item in restored), *sorted(unhidden_ids)],
@@ -14035,7 +14186,10 @@ def _apply_bulk_undo_feedback(
     clear_llm_rerank_cache(current_profile_id() or "legacy")
     if needs_rescore:
         schedule_eager_rescore_if_needed()
-    return {"undone": len(restored), "items": restored}
+    bulk_undo_result: dict[str, Any] = {"undone": len(restored), "items": restored}
+    if any_shortlist_position_changed:
+        bulk_undo_result["positions"] = final_positions or []
+    return bulk_undo_result
 
 
 @app.post("/api/recommendations/bulk-undo")

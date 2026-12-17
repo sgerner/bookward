@@ -5319,4 +5319,78 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(state.discoverSearch).toBe("");
     expect(state.discoverGenre).toBe("");
   });
+
+  it("applies shortlist_position on restore/compaction and clears it when leaving the shortlist", () => {
+    type RankedBook = TestBook & { shortlist_position?: number | null };
+    const b1: RankedBook = { ...book(1, "saved"), shortlist_position: 1 };
+    const b2: RankedBook = { ...book(2, "imported"), shortlist_position: 2 };
+    const b3: RankedBook = { ...book(3, "saved"), shortlist_position: 3 };
+
+    // Leaving shortlist clears shortlist_position to null even if delta omits shortlist_position
+    const afterReject = applyBookStatusDeltas<RankedBook>(
+      {
+        serverBooks: [],
+        serverShortlistBooks: [b1, b2, b3],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [
+        { id: 1, status: "rejected" },
+        { id: 2, status: "imported", shortlist_position: 1 },
+        { id: 3, status: "saved", shortlist_position: 2 },
+      ],
+    );
+
+    expect(
+      afterReject.serverDecisions.find((item) => item.id === 1)?.shortlist_position,
+    ).toBeNull();
+    expect(
+      afterReject.serverShortlistBooks.map((item) => [
+        item.id,
+        item.status,
+        item.shortlist_position,
+      ]),
+    ).toEqual([
+      [1, "rejected", null],
+      [2, "imported", 1],
+      [3, "saved", 2],
+    ]);
+
+    // Undo returning book 1 to shortlist restores explicit shortlist_position
+    const afterUndo = applyBookStatusDeltas<RankedBook>(
+      {
+        serverBooks: afterReject.serverBooks,
+        serverShortlistBooks: afterReject.serverShortlistBooks,
+        serverDecisions: afterReject.serverDecisions,
+        digestReviewBooks: afterReject.digestReviewBooks,
+        additionalDiscoverBooks: afterReject.additionalDiscoverBooks,
+        additionalDecisionBooks: afterReject.additionalDecisionBooks,
+        filteredDiscoverBooks: afterReject.filteredDiscoverBooks,
+        queriedDecisionBooks: afterReject.queriedDecisionBooks,
+        detachedBooks: afterReject.detachedBooks,
+      },
+      [
+        { id: 1, status: "saved", shortlist_position: 1 },
+        { id: 2, status: "imported", shortlist_position: 2 },
+        { id: 3, status: "saved", shortlist_position: 3 },
+      ],
+    );
+
+    expect(
+      afterUndo.serverShortlistBooks.map((item) => [
+        item.id,
+        item.status,
+        item.shortlist_position,
+      ]),
+    ).toEqual([
+      [1, "saved", 1],
+      [2, "imported", 2],
+      [3, "saved", 3],
+    ]);
+  });
 });
