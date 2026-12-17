@@ -5418,4 +5418,129 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(result.items).toEqual([book(7, "saved")]);
     expect(result.semanticSearch).toEqual(fallbackMeta);
   });
+
+  it("applies shortlist_position on restore/compaction and clears it when leaving the shortlist", () => {
+    type RankedBook = TestBook & { shortlist_position?: number | null };
+    const b1: RankedBook = { ...book(1, "saved"), shortlist_position: 1 };
+    const b2: RankedBook = { ...book(2, "imported"), shortlist_position: 2 };
+    const b3: RankedBook = { ...book(3, "saved"), shortlist_position: 3 };
+
+    // Leaving shortlist clears shortlist_position to null even if delta omits shortlist_position
+    const afterReject = applyBookStatusDeltas<RankedBook>(
+      {
+        serverBooks: [],
+        serverShortlistBooks: [b1, b2, b3],
+        serverDecisions: [],
+        digestReviewBooks: [],
+        additionalDiscoverBooks: [],
+        additionalDecisionBooks: [],
+        filteredDiscoverBooks: [],
+        queriedDecisionBooks: [],
+        detachedBooks: new Map(),
+      },
+      [
+        { id: 1, status: "rejected" },
+        { id: 2, status: "imported", shortlist_position: 1 },
+        { id: 3, status: "saved", shortlist_position: 2 },
+      ],
+    );
+
+    expect(
+      afterReject.serverDecisions.find((item) => item.id === 1)?.shortlist_position,
+    ).toBeNull();
+    expect(
+      afterReject.serverShortlistBooks.map((item) => [
+        item.id,
+        item.status,
+        item.shortlist_position,
+      ]),
+    ).toEqual([
+      [1, "rejected", null],
+      [2, "imported", 1],
+      [3, "saved", 2],
+    ]);
+
+    // Undo returning book 1 to shortlist restores explicit shortlist_position
+    const afterUndo = applyBookStatusDeltas<RankedBook>(
+      {
+        serverBooks: afterReject.serverBooks,
+        serverShortlistBooks: afterReject.serverShortlistBooks,
+        serverDecisions: afterReject.serverDecisions,
+        digestReviewBooks: afterReject.digestReviewBooks,
+        additionalDiscoverBooks: afterReject.additionalDiscoverBooks,
+        additionalDecisionBooks: afterReject.additionalDecisionBooks,
+        filteredDiscoverBooks: afterReject.filteredDiscoverBooks,
+        queriedDecisionBooks: afterReject.queriedDecisionBooks,
+        detachedBooks: afterReject.detachedBooks,
+      },
+      [
+        { id: 1, status: "saved", shortlist_position: 1 },
+        { id: 2, status: "imported", shortlist_position: 2 },
+        { id: 3, status: "saved", shortlist_position: 3 },
+      ],
+    );
+
+    expect(
+      afterUndo.serverShortlistBooks.map((item) => [
+        item.id,
+        item.status,
+        item.shortlist_position,
+      ]),
+    ).toEqual([
+      [1, "saved", 1],
+      [2, "imported", 2],
+      [3, "saved", 3],
+    ]);
+  });
+
+  it("parses, serializes, and forwards Discover sort=release_asc while ignoring shortlist-only sorts", () => {
+    const parsedDiscover = readUrlViewState(
+      new URL("http://bookward.test/?release_status=upcoming&sort=release_asc"),
+    );
+    expect(parsedDiscover.view).toBe("discover");
+    expect(parsedDiscover.releaseStatus).toBe("upcoming");
+    expect(parsedDiscover.discoverSort).toBe("release_asc");
+
+    const parsedInvalidDiscoverSort = readUrlViewState(
+      new URL("http://bookward.test/?sort=oldest_saved"),
+    );
+    expect(parsedInvalidDiscoverSort.discoverSort).toBeUndefined();
+
+    const builtDiscover = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      releaseStatus: "upcoming",
+      discoverSort: "release_asc",
+    });
+    expect(builtDiscover.searchParams.get("release_status")).toBe("upcoming");
+    expect(builtDiscover.searchParams.get("sort")).toBe("release_asc");
+
+    const builtDefaultDiscover = buildViewUrl(builtDiscover, {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      releaseStatus: "upcoming",
+      discoverSort: "score",
+    });
+    expect(builtDefaultDiscover.searchParams.has("sort")).toBe(false);
+
+    const apiParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      releaseStatus: "upcoming",
+      sort: "release_asc",
+    });
+    expect(apiParams.get("release_status")).toBe("upcoming");
+    expect(apiParams.get("sort")).toBe("release_asc");
+
+    const defaultApiParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      sort: "score",
+    });
+    expect(defaultApiParams.has("sort")).toBe(false);
+  });
 });

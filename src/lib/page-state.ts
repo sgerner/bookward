@@ -7,7 +7,9 @@ import {
   parsePartialCalendarDate,
 } from "./reading-history-dates.js";
 import {
+  normalizeDiscoverSort,
   normalizeShortlistSort,
+  type DiscoverSort,
   type ShortlistSort,
 } from "./shortlist-picker.js";
 import { MAX_PERSONAL_TAG_LENGTH } from "./personal-tags.js";
@@ -41,6 +43,13 @@ export type SemanticSearchMeta = {
 export function readSearchMode(value: unknown): SearchMode {
   if (typeof value !== "string") return "literal";
   return value.trim().toLowerCase() === "semantic" ? "semantic" : "literal";
+}
+
+export type { DiscoverSort };
+export { normalizeDiscoverSort };
+
+export function readDiscoverSort(value: string | null | undefined): DiscoverSort {
+  return normalizeDiscoverSort(value);
 }
 export type HydratedOverviewSlices = {
   discover: boolean;
@@ -120,6 +129,7 @@ export type UrlViewState = {
   genre?: string;
   discoverGenre?: string;
   savedGenre?: string;
+  discoverSort?: DiscoverSort;
   shortlistSort?: ShortlistSort;
   excludeGenres?: string[];
   discoverExcludedGenres?: string[];
@@ -717,6 +727,7 @@ export function buildDiscoverFilterKey(params: {
   seriesKey?: string | null;
   authorFamiliarityKey?: string | null;
   releaseStatusKey?: string | null;
+  sortKey?: string | null;
 }): string {
   const search = (params.search ?? "").trim().toLowerCase();
   const searchMode = readSearchMode(params.searchMode);
@@ -736,7 +747,8 @@ export function buildDiscoverFilterKey(params: {
   const seriesKey = params.seriesKey ?? "";
   const authorFamiliarityKey = params.authorFamiliarityKey ?? "";
   const releaseStatusKey = params.releaseStatusKey ?? "";
-  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}`;
+  const sortKey = params.sortKey ?? "";
+  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${sortKey}`;
   return search && searchMode === "semantic" ? `${baseKey}\u0000semantic` : baseKey;
 }
 
@@ -765,6 +777,7 @@ export function readUrlViewState(
   searchQuery?: string;
   searchMode?: SearchMode;
   genre?: string;
+  discoverSort?: DiscoverSort;
   shortlistSort?: ShortlistSort;
   excludeGenres?: string[];
   publishedAfter?: number | null;
@@ -813,6 +826,10 @@ export function readUrlViewState(
   const genre = supportsViewFilters
     ? (url.searchParams.get("genre")?.trim() ?? "").slice(0, MAX_EXCLUDE_GENRE_LENGTH)
     : "";
+  const discoverSort: DiscoverSort =
+    view === "discover" && !digestMode
+      ? normalizeDiscoverSort(url.searchParams.get("sort"))
+      : "score";
   const shortlistSort: ShortlistSort =
     view === "saved"
       ? normalizeShortlistSort(url.searchParams.get("sort"))
@@ -852,6 +869,7 @@ export function readUrlViewState(
     ...(searchQuery ? { searchQuery } : {}),
     ...(searchMode === "semantic" ? { searchMode } : {}),
     ...(genre ? { genre } : {}),
+    ...(discoverSort !== "score" ? { discoverSort } : {}),
     ...(shortlistSort !== "score" ? { shortlistSort } : {}),
     ...(excludeGenres.length > 0 ? { excludeGenres } : {}),
     ...(publishedAfter !== null ? { publishedAfter } : {}),
@@ -876,6 +894,7 @@ export function buildViewUrl(
     searchQuery?: string;
     searchMode?: SearchMode;
     genre?: string;
+    discoverSort?: DiscoverSort;
     shortlistSort?: ShortlistSort;
     excludeGenres?: readonly string[];
     publishedAfter?: number | null;
@@ -992,7 +1011,12 @@ export function buildViewUrl(
     if (normalizedGenre) {
       url.searchParams.set("genre", normalizedGenre);
     }
-    if (next.view === "saved") {
+    if (next.view === "discover" && !digestMode) {
+      const normalizedDiscoverSort = normalizeDiscoverSort(next.discoverSort);
+      if (normalizedDiscoverSort !== "score") {
+        url.searchParams.set("sort", normalizedDiscoverSort);
+      }
+    } else if (next.view === "saved") {
       const normalizedSort = normalizeShortlistSort(next.shortlistSort);
       if (normalizedSort !== "score") {
         url.searchParams.set("sort", normalizedSort);
@@ -1109,6 +1133,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
   similarToCandidate?: number | null;
   searchQuery?: string;
   genre?: string;
+  discoverSort?: DiscoverSort;
   shortlistSort?: ShortlistSort;
   excludeGenres?: readonly string[];
   publishedAfter?: number | null;
@@ -1129,6 +1154,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
     similarToCandidate: params.similarToCandidate,
     searchQuery: params.searchQuery,
     genre: params.genre,
+    discoverSort: params.discoverSort,
     shortlistSort: params.shortlistSort,
     excludeGenres: params.excludeGenres,
     publishedAfter: params.publishedAfter,
@@ -1220,6 +1246,7 @@ export function createUrlNavigationController(
       }
       const nextSearchQuery = nextUrlState.searchQuery ?? "";
       const nextGenre = nextUrlState.genre ?? "";
+      const nextDiscoverSort = normalizeDiscoverSort(nextUrlState.discoverSort);
       const nextShortlistSort = normalizeShortlistSort(nextUrlState.shortlistSort);
       const nextExcludedGenres = nextUrlState.excludeGenres ?? [];
       const nextPublishedAfter = nextUrlState.publishedAfter ?? null;
@@ -1246,6 +1273,10 @@ export function createUrlNavigationController(
             discoverGenre: nextGenre,
             genre: nextGenre,
           });
+        }
+        const previousDiscoverSort = normalizeDiscoverSort(previous.discoverSort);
+        if (previousDiscoverSort !== nextDiscoverSort) {
+          options.setState({ discoverSort: nextDiscoverSort });
         }
         const previousExcluded =
           previous.discoverExcludedGenres ?? previous.excludeGenres ?? [];
@@ -1457,6 +1488,10 @@ export function createUrlNavigationController(
               current.discoverReleaseStatus ?? current.releaseStatus,
             )
           : "all";
+      const preservedDiscoverSort: DiscoverSort =
+        !viewChanged && !exitingDigest
+          ? normalizeDiscoverSort(current.discoverSort)
+          : "score";
       const preservedSeriesMode: SeriesMode =
         !viewChanged && !exitingDigest
           ? readSeriesMode(current.discoverSeriesMode ?? current.seriesMode)
@@ -1503,6 +1538,7 @@ export function createUrlNavigationController(
           similarToCandidate: preservedSimilarToCandidate,
           searchQuery: preservedSearch,
           genre: preservedGenre,
+          discoverSort: preservedDiscoverSort,
           excludeGenres: preservedExcludedGenres,
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
@@ -1569,6 +1605,10 @@ export function createUrlNavigationController(
               current.discoverReleaseStatus ?? current.releaseStatus,
             )
           : "all";
+      const preservedDiscoverSort: DiscoverSort =
+        !viewChanged && !exitingDigest
+          ? normalizeDiscoverSort(current.discoverSort)
+          : "score";
       const preservedSeriesMode: SeriesMode =
         !viewChanged && !exitingDigest
           ? readSeriesMode(current.discoverSeriesMode ?? current.seriesMode)
@@ -1615,6 +1655,7 @@ export function createUrlNavigationController(
           similarToCandidate: nextSimilarToCandidate,
           searchQuery: preservedSearch,
           genre: preservedGenre,
+          discoverSort: preservedDiscoverSort,
           excludeGenres: preservedExcludedGenres,
           publishedAfter: preservedYears.publishedAfter,
           publishedBefore: preservedYears.publishedBefore,
@@ -1723,6 +1764,10 @@ export function createUrlNavigationController(
               : view === "saved"
                 ? (current.savedGenre ?? "")
                 : "",
+          discoverSort:
+            view === "discover" && !keepDigestMode
+              ? normalizeDiscoverSort(current.discoverSort)
+              : "score",
           shortlistSort:
             view === "saved"
               ? normalizeShortlistSort(current.shortlistSort)
@@ -1820,6 +1865,9 @@ export function createUrlNavigationController(
           : {}),
         ...(current.releaseStatus !== undefined
           ? { releaseStatus: "all" }
+          : {}),
+        ...(current.discoverSort !== undefined
+          ? { discoverSort: "score" }
           : {}),
         ...(current.discoverSeriesMode !== undefined
           ? { discoverSeriesMode: "all" }
@@ -1971,6 +2019,7 @@ export type PagedRecommendationsQuery = {
   publishedAfter?: number | null;
   publishedBefore?: number | null;
   releaseStatus?: ReleaseStatus;
+  sort?: DiscoverSort;
 };
 
 export type PagedRecommendationsResult<T> = {
@@ -2070,6 +2119,10 @@ export function buildRecommendationsSearchParams(
   const releaseStatus = readReleaseStatus(query.releaseStatus);
   if (releaseStatus !== "all") {
     params.set("release_status", releaseStatus);
+  }
+  const sort = normalizeDiscoverSort(query.sort);
+  if (sort !== "score") {
+    params.set("sort", sort);
   }
   return params;
 }
@@ -2876,6 +2929,7 @@ export type BookStatusDelta = {
   id: number;
   status: string;
   saved_at?: string | null;
+  shortlist_position?: number | null;
 };
 
 export type ReadHistoryDelta = {
@@ -3113,11 +3167,15 @@ export function applyBookStatusDeltas<
   const hasShortlistSlice = slices.serverShortlistBooks !== undefined;
   const statusById = new Map<number, string>();
   const savedAtById = new Map<number, string | null>();
+  const shortlistPosById = new Map<number, number | null>();
   for (const item of updates) {
     if (Number.isInteger(item.id) && item.id > 0 && item.status) {
       statusById.set(item.id, item.status);
       if (item.saved_at !== undefined) {
         savedAtById.set(item.id, item.saved_at);
+      }
+      if (item.shortlist_position !== undefined) {
+        shortlistPosById.set(item.id, item.shortlist_position);
       }
     }
   }
@@ -3163,6 +3221,26 @@ export function applyBookStatusDeltas<
     const hasSavedAtUpdate = savedAtById.has(book.id);
     const nextSavedAt = hasSavedAtUpdate ? savedAtById.get(book.id) : undefined;
     const savedAtPatch = hasSavedAtUpdate ? { saved_at: nextSavedAt } : {};
+    const hasShortlistPosField = "shortlist_position" in book;
+    const currentShortlistPos = hasShortlistPosField
+      ? ((book as { shortlist_position?: number | null }).shortlist_position ??
+        null)
+      : undefined;
+    const hasExplicitShortlistPos = shortlistPosById.has(book.id);
+    const nextShortlistPos = hasExplicitShortlistPos
+      ? shortlistPosById.get(book.id)
+      : !isShortlistBookStatus(nextStatus) &&
+          hasShortlistPosField &&
+          currentShortlistPos !== null
+        ? null
+        : undefined;
+    const hasShortlistPosUpdate =
+      nextShortlistPos !== undefined &&
+      (!hasShortlistPosField || currentShortlistPos !== nextShortlistPos);
+    const shortlistPosPatch =
+      nextShortlistPos !== undefined
+        ? { shortlist_position: nextShortlistPos }
+        : {};
     if (nextStatus !== "recommended") {
       const preserveShortlistRun =
         (nextStatus === "saved" || nextStatus === "imported") &&
@@ -3171,7 +3249,12 @@ export function applyBookStatusDeltas<
           book.status === "imported");
       const needsRunClear =
         !preserveShortlistRun && hasRunField && Boolean(currentRun);
-      if (nextStatus === book.status && !needsRunClear && !hasSavedAtUpdate) {
+      if (
+        nextStatus === book.status &&
+        !needsRunClear &&
+        !hasSavedAtUpdate &&
+        !hasShortlistPosUpdate
+      ) {
         return book;
       }
       return {
@@ -3179,12 +3262,18 @@ export function applyBookStatusDeltas<
         status: nextStatus,
         ...(needsRunClear ? { recommendation_run_id: "" } : {}),
         ...savedAtPatch,
+        ...shortlistPosPatch,
       } as T;
     }
 
     if (sliceKind === "other") {
       const needsRunClear = hasRunField && Boolean(currentRun);
-      if (nextStatus === book.status && !needsRunClear && !hasSavedAtUpdate) {
+      if (
+        nextStatus === book.status &&
+        !needsRunClear &&
+        !hasSavedAtUpdate &&
+        !hasShortlistPosUpdate
+      ) {
         return book;
       }
       return {
@@ -3192,12 +3281,22 @@ export function applyBookStatusDeltas<
         status: nextStatus,
         ...(hasRunField ? { recommendation_run_id: "" } : {}),
         ...savedAtPatch,
+        ...shortlistPosPatch,
       } as T;
     }
 
     const sliceEntry = options.sliceRunIds?.get(book.id);
     if (!hasRunField && !sliceEntry) {
-      return nextStatus === book.status ? book : ({ ...book, status: nextStatus } as T);
+      return nextStatus === book.status &&
+        !hasSavedAtUpdate &&
+        !hasShortlistPosUpdate
+        ? book
+        : ({
+            ...book,
+            status: nextStatus,
+            ...savedAtPatch,
+            ...shortlistPosPatch,
+          } as T);
     }
 
     const existingActiveRunId =
@@ -3231,15 +3330,31 @@ export function applyBookStatusDeltas<
       ? restoredSliceRunId
       : existingActiveRunId || restoredSliceRunId;
     if (!hasRunField && !targetRunId) {
-      return nextStatus === book.status ? book : ({ ...book, status: nextStatus } as T);
+      return nextStatus === book.status &&
+        !hasSavedAtUpdate &&
+        !hasShortlistPosUpdate
+        ? book
+        : ({
+            ...book,
+            status: nextStatus,
+            ...savedAtPatch,
+            ...shortlistPosPatch,
+          } as T);
     }
-    if (nextStatus === book.status && currentRun === targetRunId) {
+    if (
+      nextStatus === book.status &&
+      currentRun === targetRunId &&
+      !hasSavedAtUpdate &&
+      !hasShortlistPosUpdate
+    ) {
       return book;
     }
     return {
       ...book,
       status: nextStatus,
       recommendation_run_id: targetRunId,
+      ...savedAtPatch,
+      ...shortlistPosPatch,
     } as T;
   };
 

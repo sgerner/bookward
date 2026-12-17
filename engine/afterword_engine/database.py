@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import unicodedata
 import weakref
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -62,6 +63,7 @@ from .scoring_batch_lineage import (
     SCORING_BATCH_LINEAGE_MIGRATION_MARKER,
     SCORING_BATCH_LINEAGE_MIGRATION_VERSION,
 )
+from .subjects import normalize_subjects
 from . import secrets as _secrets_module
 from .secrets import (
     auth_registry_key_path,
@@ -162,6 +164,7 @@ READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION = 52
 PERSONAL_TAGS_MIGRATION_VERSION = 53
 READ_COMPLETIONS_MIGRATION_VERSION = 54
 SHORTLIST_POSITION_MIGRATION_VERSION = 55
+FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION = 56
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2489,6 +2492,12 @@ MIGRATIONS = [
         CREATE INDEX IF NOT EXISTS idx_candidates_shortlist_position
             ON candidates(shortlist_position)
             WHERE status IN ('saved', 'imported');
+        """,
+    ),
+    (
+        FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION,
+        """
+        ALTER TABLE feedback ADD COLUMN previous_shortlist_position INTEGER;
         """,
     ),
 ]
@@ -6458,6 +6467,199 @@ def unmute_series(
         return _apply(con)
 
 
+MUTED_GENRES_SETTING_KEY = "muted_genres"
+
+
+def canonical_genre_key(value: object) -> str:
+    """Return an NFKC-normalized, whitespace-collapsed, casefolded genre key."""
+
+    raw = unicodedata.normalize("NFKC", str(value or ""))
+    cleaned = " ".join(raw.split()).strip(" \t\r\n,;|")
+    return cleaned.casefold()
+
+
+def normalize_muted_genre_entry(
+    name: object,
+    key: object = None,
+) -> dict[str, str] | None:
+    """Normalize a genre name/key into a canonical {key, name} entry."""
+
+    raw_name = " ".join(unicodedata.normalize("NFKC", str(name or "")).split()).strip(
+        " \t\r\n,;|\u200b"
+    )
+    raw_key = " ".join(unicodedata.normalize("NFKC", str(key or "")).split()).strip(
+        " \t\r\n,;|\u200b"
+    )
+    genre_key = canonical_genre_key(raw_key or raw_name)
+    if not genre_key:
+        genre_key = canonical_genre_key(raw_name)
+    if not genre_key:
+        return None
+    display_name = raw_name or raw_key or genre_key
+    return {"key": genre_key, "name": display_name}
+
+
+def parse_muted_genres(raw: object) -> list[dict[str, str]]:
+    """Parse stored muted_genres JSON into a deduplicated list of {key, name} dicts."""
+
+    if raw is None or raw == "":
+        return []
+    parsed: object = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return []
+    if not isinstance(parsed, list):
+        return []
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in parsed:
+        if isinstance(item, Mapping):
+            entry = normalize_muted_genre_entry(item.get("name"), item.get("key"))
+        elif isinstance(item, str):
+            entry = normalize_muted_genre_entry(item)
+        else:
+            entry = None
+        if not entry or entry["key"] in seen:
+            continue
+        seen.add(entry["key"])
+        result.append(entry)
+    return result
+
+
+def muted_genres_list(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> list[dict[str, str]]:
+    """Return the profile's muted genres list from the settings table."""
+
+    if private is not None:
+        raw = private.get(MUTED_GENRES_SETTING_KEY, "")
+    else:
+        try:
+            if connection is not None:
+                found = connection.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (MUTED_GENRES_SETTING_KEY,),
+                ).fetchone()
+                raw = (
+                    found["value"]
+                    if isinstance(found, Mapping)
+                    else (found[0] if found else "")
+                )
+            else:
+                found = row(
+                    "SELECT value FROM settings WHERE key=?",
+                    (MUTED_GENRES_SETTING_KEY,),
+                )
+                raw = found["value"] if found else ""
+        except sqlite3.OperationalError:
+            return []
+    return parse_muted_genres(raw)
+
+
+def muted_genre_keys(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> frozenset[str]:
+    """Return the set of canonical muted genre keys for fast read-time checks."""
+
+    return frozenset(
+        item["key"]
+        for item in muted_genres_list(connection=connection, private=private)
+    )
+
+
+def is_book_genre_muted(
+    item: Mapping[str, object],
+    muted_keys: Collection[str],
+) -> bool:
+    """Return True if any normalized subject on the book row matches a muted genre key."""
+
+    if not muted_keys:
+        return False
+    raw_subjects: object = item.get("_raw_genres")
+    if raw_subjects is None:
+        raw_subjects = item.get("genres")
+    if raw_subjects is None:
+        raw_subjects = item.get("subjects")
+    if raw_subjects is None or raw_subjects == "":
+        return False
+    all_subjects = normalize_subjects(raw_subjects, limit=None)
+    return any(canonical_genre_key(subject) in muted_keys for subject in all_subjects)
+
+
+def mute_genre(
+    name: str,
+    *,
+    key: str | None = None,
+    connection=None,
+) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+    """Append a normalized {key, name} entry to settings.muted_genres atomically."""
+
+    entry = normalize_muted_genre_entry(name, key=key)
+    if entry is None:
+        raise ValueError("Genre name is required.")
+
+    def _apply(con) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+        current = muted_genres_list(connection=con)
+        for existing in current:
+            if existing["key"] == entry["key"]:
+                return existing, current, False
+        updated = [*current, entry]
+        upsert_setting(
+            MUTED_GENRES_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def unmute_genre(
+    key: str,
+    *,
+    connection=None,
+) -> tuple[dict[str, str] | None, list[dict[str, str]], bool]:
+    """Remove a muted genre entry by key (or genre name) from settings.muted_genres."""
+
+    raw_key = str(key or "").strip()
+    if not raw_key:
+        raise ValueError("Muted genre key is required.")
+    target_keys = {raw_key.casefold()}
+    canonical = canonical_genre_key(raw_key)
+    if canonical:
+        target_keys.add(canonical)
+
+    def _apply(con) -> tuple[dict[str, str] | None, list[dict[str, str]], bool]:
+        current = muted_genres_list(connection=con)
+        removed_entry: dict[str, str] | None = None
+        updated: list[dict[str, str]] = []
+        for item in current:
+            if removed_entry is None and item["key"] in target_keys:
+                removed_entry = item
+                continue
+            updated.append(item)
+        if removed_entry is None:
+            return None, current, False
+        upsert_setting(
+            MUTED_GENRES_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return removed_entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
 EXTERNAL_LINK_TEMPLATES_SETTING_KEY = "external_link_templates"
 MAX_EXTERNAL_LINK_TEMPLATES = 8
 MAX_EXTERNAL_LINK_LABEL_LENGTH = 60
@@ -6811,8 +7013,11 @@ VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = (
     "followed_authors",
 )
 VALID_FILTER_PRESET_RELEASE_STATUSES = ("all", "published", "upcoming")
+VALID_FILTER_PRESET_DISCOVER_SORTS = ("score", "release_asc")
 VALID_FILTER_PRESET_SHORTLIST_SORTS = (
     "score",
+    "custom",
+    "release_asc",
     "oldest_saved",
     "newest_saved",
     "published_newest",
@@ -7003,6 +7208,11 @@ def validate_saved_filter_preset(
     sort: str | None = None
     if view == "discover":
         source_id = _parse_filter_preset_source_id(filters_map.get("source_id"))
+        sort_raw = filters_map.get("sort")
+        if isinstance(sort_raw, str):
+            sort_clean = sort_raw.strip().lower()
+            if sort_clean == "release_asc":
+                sort = "release_asc"
     else:
         sort_raw = filters_map.get("sort")
         if sort_raw is None or (isinstance(sort_raw, str) and not sort_raw.strip()):
@@ -7241,6 +7451,224 @@ def mutate_saved_filter_presets(
             connection=con,
         )
         return removed, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+READING_GOALS_SETTING_KEY = "reading_goals"
+READING_GOAL_MIN_YEAR = 1000
+READING_GOAL_MAX_YEAR = 9999
+READING_GOAL_MIN_BOOKS = 1
+READING_GOAL_MAX_BOOKS = 5000
+READING_GOAL_MIN_PAGES = 1
+READING_GOAL_MAX_PAGES = 1_000_000
+MAX_READING_GOAL_YEARS = 100
+
+_READING_GOAL_YEAR_RE = re.compile(r"^[1-9][0-9]{3}$")
+_READING_GOAL_ASCII_INT_RE = re.compile(r"^[0-9]+$")
+
+
+def validate_reading_goal_year(raw: object) -> str:
+    """Validate and normalize a 4-digit ASCII calendar year string."""
+
+    if isinstance(raw, bool):
+        raise ValueError("Reading goal year must be a four-digit year (e.g. 2026).")
+    if isinstance(raw, int):
+        year_text = str(raw)
+    elif isinstance(raw, str):
+        year_text = raw.strip()
+    else:
+        raise ValueError("Reading goal year must be a four-digit year (e.g. 2026).")
+    if not _READING_GOAL_YEAR_RE.fullmatch(year_text):
+        raise ValueError("Reading goal year must be a four-digit year (e.g. 2026).")
+    year_int = int(year_text)
+    if year_int < READING_GOAL_MIN_YEAR or year_int > READING_GOAL_MAX_YEAR:
+        raise ValueError("Reading goal year must be a four-digit year (e.g. 2026).")
+    return year_text
+
+
+def validate_reading_goal_target(
+    raw: object,
+    *,
+    label: str,
+    min_value: int,
+    max_value: int,
+) -> int | None:
+    """Validate an optional positive integer reading goal target."""
+
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"{label} must be a whole number between {min_value:,} and {max_value:,}."
+        )
+    if isinstance(raw, int):
+        parsed = raw
+    elif isinstance(raw, str):
+        trimmed = raw.strip()
+        if not trimmed:
+            return None
+        if not _READING_GOAL_ASCII_INT_RE.fullmatch(trimmed):
+            raise ValueError(
+                f"{label} must be a whole number between {min_value:,} and {max_value:,}."
+            )
+        parsed = int(trimmed)
+    else:
+        raise ValueError(
+            f"{label} must be a whole number between {min_value:,} and {max_value:,}."
+        )
+    if parsed < min_value or parsed > max_value:
+        raise ValueError(
+            f"{label} must be a whole number between {min_value:,} and {max_value:,}."
+        )
+    return parsed
+
+
+def parse_reading_goals(raw: object) -> dict[str, dict[str, int | None]]:
+    """Parse stored reading_goals JSON into a validated year -> goal mapping."""
+
+    if raw is None or raw == "":
+        return {}
+    parsed: object = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return {}
+    if not isinstance(parsed, Mapping):
+        return {}
+    result: dict[str, dict[str, int | None]] = {}
+    for raw_year, raw_entry in parsed.items():
+        if len(result) >= MAX_READING_GOAL_YEARS:
+            break
+        if not isinstance(raw_entry, Mapping):
+            continue
+        try:
+            year_key = validate_reading_goal_year(raw_year)
+            books_target = validate_reading_goal_target(
+                raw_entry.get("books_target"),
+                label="Books target",
+                min_value=READING_GOAL_MIN_BOOKS,
+                max_value=READING_GOAL_MAX_BOOKS,
+            )
+            pages_target = validate_reading_goal_target(
+                raw_entry.get("pages_target"),
+                label="Pages target",
+                min_value=READING_GOAL_MIN_PAGES,
+                max_value=READING_GOAL_MAX_PAGES,
+            )
+        except ValueError:
+            continue
+        if books_target is None and pages_target is None:
+            continue
+        result[year_key] = {
+            "books_target": books_target,
+            "pages_target": pages_target,
+        }
+    return dict(sorted(result.items(), key=lambda item: item[0], reverse=True))
+
+
+def reading_goals_map(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> dict[str, dict[str, int | None]]:
+    """Return the profile's per-year reading goals from the settings table."""
+
+    if private is not None:
+        raw = private.get(READING_GOALS_SETTING_KEY, "")
+    else:
+        try:
+            if connection is not None:
+                found = connection.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (READING_GOALS_SETTING_KEY,),
+                ).fetchone()
+                raw = (
+                    found["value"]
+                    if isinstance(found, Mapping)
+                    else (found[0] if found else "")
+                )
+            else:
+                found = row(
+                    "SELECT value FROM settings WHERE key=?",
+                    (READING_GOALS_SETTING_KEY,),
+                )
+                raw = found["value"] if found else ""
+        except sqlite3.OperationalError:
+            return {}
+    return parse_reading_goals(raw)
+
+
+def mutate_reading_goal(
+    year: object,
+    *,
+    books_target: object = None,
+    pages_target: object = None,
+    clear: bool = False,
+    connection=None,
+) -> tuple[dict[str, int | None] | None, dict[str, dict[str, int | None]], bool]:
+    """Atomically set, update, or clear a single year's reading goal."""
+
+    year_key = validate_reading_goal_year(year)
+    if clear:
+        next_goal: dict[str, int | None] | None = None
+    else:
+        parsed_books = validate_reading_goal_target(
+            books_target,
+            label="Books target",
+            min_value=READING_GOAL_MIN_BOOKS,
+            max_value=READING_GOAL_MAX_BOOKS,
+        )
+        parsed_pages = validate_reading_goal_target(
+            pages_target,
+            label="Pages target",
+            min_value=READING_GOAL_MIN_PAGES,
+            max_value=READING_GOAL_MAX_PAGES,
+        )
+        if parsed_books is None and parsed_pages is None:
+            raise ValueError("Enter a books target, a pages target, or both.")
+        next_goal = {
+            "books_target": parsed_books,
+            "pages_target": parsed_pages,
+        }
+
+    def _apply(
+        con,
+    ) -> tuple[dict[str, int | None] | None, dict[str, dict[str, int | None]], bool]:
+        current = reading_goals_map(connection=con)
+        if next_goal is None:
+            if year_key not in current:
+                return None, current, False
+            updated = {k: v for k, v in current.items() if k != year_key}
+            upsert_setting(
+                READING_GOALS_SETTING_KEY,
+                json.dumps(updated, separators=(",", ":")),
+                connection=con,
+            )
+            return None, updated, True
+
+        if year_key not in current and len(current) >= MAX_READING_GOAL_YEARS:
+            raise ValueError(
+                f"You can save reading goals for at most {MAX_READING_GOAL_YEARS} years."
+            )
+        if current.get(year_key) == next_goal:
+            return next_goal, current, False
+        updated = dict(
+            sorted(
+                {**current, year_key: next_goal}.items(),
+                key=lambda item: item[0],
+                reverse=True,
+            )
+        )
+        upsert_setting(
+            READING_GOALS_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return next_goal, updated, True
 
     if connection is not None:
         return _apply(connection)
@@ -7946,9 +8374,10 @@ def fetch_read_completions_map(
 
 def earliest_completion_read_at_map(
     completion_rows: Iterable[Mapping[str, Any]],
-) -> dict[int, str]:
-    """Return the earliest dated ``read_at`` string per ``read_id``."""
+) -> dict[int, str | None]:
+    """Return the earliest ``read_at`` string per ``read_id``, or ``None`` if any completion is undated."""
     best_by_read_id: dict[int, tuple[tuple[datetime, str, str, int], str]] = {}
+    undated_read_ids: set[int] = set()
     for row in completion_rows:
         try:
             read_id = int(row["read_id"])
@@ -7956,9 +8385,13 @@ def earliest_completion_read_at_map(
             continue
         if read_id <= 0:
             continue
+        if read_id in undated_read_ids:
+            continue
         raw_read_at = row.get("read_at")
         read_at_str = str(raw_read_at).strip() if raw_read_at is not None else ""
         if not read_at_str:
+            undated_read_ids.add(read_id)
+            best_by_read_id.pop(read_id, None)
             continue
         parsed_dt = _parse_read_datetime(read_at_str)
         if parsed_dt is None:
@@ -7972,14 +8405,19 @@ def earliest_completion_read_at_map(
         existing = best_by_read_id.get(read_id)
         if existing is None or key < existing[0]:
             best_by_read_id[read_id] = (key, read_at_str)
-    return {read_id: value for read_id, (_, value) in best_by_read_id.items()}
+    result: dict[int, str | None] = {
+        read_id: value for read_id, (_, value) in best_by_read_id.items()
+    }
+    for read_id in undated_read_ids:
+        result[read_id] = None
+    return result
 
 
 def fetch_earliest_read_at_map(
     con: sqlite3.Connection,
     read_ids: Collection[int] | None = None,
-) -> dict[int, str]:
-    """Batch-load the earliest dated ``read_at`` per ``read_id`` from ``read_completions``."""
+) -> dict[int, str | None]:
+    """Batch-load the earliest ``read_at`` (or ``None`` if undated) per ``read_id`` from ``read_completions``."""
     if not _table_exists(con, "read_completions"):
         return {}
     fetched: list[dict[str, Any]] = []
@@ -8013,18 +8451,16 @@ def fetch_earliest_read_at_map(
 
 def resolve_earliest_read_at(
     read_row: Mapping[str, Any],
-    earliest_by_read_id: Mapping[int, str] | None = None,
+    earliest_by_read_id: Mapping[int, str | None] | None = None,
 ) -> Any:
-    """Return the earliest dated completion ``read_at``, falling back to ``reads.read_at``."""
-    if earliest_by_read_id:
+    """Return the earliest completion ``read_at`` (or ``None`` if undated), falling back to ``reads.read_at``."""
+    if earliest_by_read_id is not None:
         try:
             read_id = int(read_row["id"])
         except (KeyError, TypeError, ValueError, OverflowError):
             read_id = 0
-        if read_id > 0:
-            earliest = earliest_by_read_id.get(read_id)
-            if earliest:
-                return earliest
+        if read_id > 0 and read_id in earliest_by_read_id:
+            return earliest_by_read_id[read_id]
     return read_row.get("read_at")
 
 

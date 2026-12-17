@@ -109,6 +109,17 @@ const querySchema = z
         })
         .optional(),
     ),
+    sort: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.trim().toLowerCase() || undefined
+          : value,
+      z
+        .enum(["score", "release_asc"], {
+          message: "Invalid sort order. Choose score or release_asc.",
+        })
+        .optional(),
+    ),
   })
   .refine(
     (data) =>
@@ -157,7 +168,8 @@ export const GET: RequestHandler = async ({ url }) => {
       (issue) =>
         issue.path[0] === "published_after" ||
         issue.path[0] === "published_before" ||
-        issue.path[0] === "release_status",
+        issue.path[0] === "release_status" ||
+        issue.path[0] === "sort",
     );
     return Response.json(
       { message: specificIssue?.message ?? "Choose a valid recommendation page." },
@@ -208,6 +220,9 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.release_status && parsed.data.release_status !== "all") {
     params.set("release_status", parsed.data.release_status);
+  }
+  if (parsed.data.sort && parsed.data.sort !== "score") {
+    params.set("sort", parsed.data.sort);
   }
   try {
     const { data, headers } = await engineWithHeaders<UpstreamRecommendationsPage>(

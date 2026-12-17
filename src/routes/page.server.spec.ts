@@ -843,6 +843,81 @@ describe("page actions", () => {
     });
   });
 
+  it("forwards shortlist_position and compacted shortlistPositions from decide and undoDecision", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 9,
+            status: "rejected",
+            shortlist_position: null,
+            positions: [{ id: 10, shortlist_position: 1 }],
+            decision_id: 81,
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 9,
+            status: "saved",
+            shortlist_position: 1,
+            positions: [
+              { id: 9, shortlist_position: 1 },
+              { id: 10, shortlist_position: 2 },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const rejectBody = new FormData();
+    rejectBody.set("id", "9");
+    rejectBody.set("status", "rejected");
+    const rejectResult = await actions.decide!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: rejectBody,
+      }),
+    } as never);
+    expect(rejectResult).toMatchObject({
+      delta: {
+        books: [{ id: 9, status: "rejected", shortlist_position: null }],
+        shortlistPositions: [{ id: 10, shortlist_position: 1 }],
+      },
+    });
+
+    const undoBody = new FormData();
+    undoBody.set("id", "9");
+    undoBody.set("decision_id", "81");
+    const undoResult = await actions.undoDecision!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: undoBody,
+      }),
+    } as never);
+    expect(undoResult).toEqual({
+      message: "Decision undone.",
+      delta: {
+        books: [{ id: 9, status: "saved", shortlist_position: 1 }],
+        shortlistPositions: [
+          { id: 9, shortlist_position: 1 },
+          { id: 10, shortlist_position: 2 },
+        ],
+      },
+      undone_items: [{ id: 9, status: "saved" }],
+    });
+  });
+
   it("exposes a restore Undo token when returning a book to Discover", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ id: 9, status: "recommended", decision_id: 61 }), {
@@ -12881,6 +12956,114 @@ describe("page actions", () => {
     };
     expect(deleteRes.message).toBe('Removed saved view "Quick sci-fi".');
     expect(deleteRes.delta?.profile?.saved_filter_presets).toEqual([]);
+    expect(engineCalls).toHaveLength(2);
+  });
+
+  it("handles saveReadingGoal form action for save, clear, and 400 validation errors", async () => {
+    const engineCalls: Array<{ url: string; method?: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/api/settings/reading-goals") && init?.method === "PUT") {
+          const body = JSON.parse(String(init.body ?? "{}")) as {
+            year?: string;
+            books_target?: number | null;
+            pages_target?: number | null;
+            clear?: boolean;
+          };
+          engineCalls.push({ url, method: init.method, body });
+          if (body.clear) {
+            return new Response(
+              JSON.stringify({
+                changed: true,
+                year: body.year,
+                goal: null,
+                reading_goals: {},
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              changed: true,
+              year: body.year,
+              goal: {
+                books_target: body.books_target ?? null,
+                pages_target: body.pages_target ?? null,
+              },
+              reading_goals: {
+                [String(body.year)]: {
+                  books_target: body.books_target ?? null,
+                  pages_target: body.pages_target ?? null,
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const invalidForm = new FormData();
+    invalidForm.set("year", "2026");
+    invalidForm.set("books_target", "0");
+    const invalidRes = (await actions.saveReadingGoal!({
+      request: new Request("http://localhost/?/saveReadingGoal", {
+        method: "POST",
+        body: invalidForm,
+      }),
+    } as never)) as { status: number; data: { message: string; readingGoalFormError?: string } };
+    expect(invalidRes.status).toBe(400);
+    expect(invalidRes.data.readingGoalFormError).toContain("Books target");
+    expect(engineCalls).toHaveLength(0);
+
+    const saveForm = new FormData();
+    saveForm.set("year", "2026");
+    saveForm.set("books_target", "24");
+    saveForm.set("pages_target", "8000");
+    const saveRes = (await actions.saveReadingGoal!({
+      request: new Request("http://localhost/?/saveReadingGoal", {
+        method: "POST",
+        body: saveForm,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: {
+        profile?: {
+          reading_goals?: Record<string, { books_target: number | null; pages_target: number | null }>;
+        };
+      };
+    };
+    expect(saveRes.message).toBe("Saved 2026 reading goal.");
+    expect(saveRes.delta?.profile?.reading_goals).toEqual({
+      "2026": { books_target: 24, pages_target: 8000 },
+    });
+
+    const clearForm = new FormData();
+    clearForm.set("year", "2026");
+    clearForm.set("clear", "1");
+    const clearRes = (await actions.saveReadingGoal!({
+      request: new Request("http://localhost/?/saveReadingGoal", {
+        method: "POST",
+        body: clearForm,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: {
+        profile?: {
+          reading_goals?: Record<string, unknown>;
+        };
+      };
+    };
+    expect(clearRes.message).toBe("Cleared 2026 reading goal.");
+    expect(clearRes.delta?.profile?.reading_goals).toEqual({});
     expect(engineCalls).toHaveLength(2);
   });
 

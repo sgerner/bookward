@@ -7,14 +7,21 @@ import {
 describe("Discover author muting reconciles offsets, refills drained slices, and matches co-author primary keys", () => {
   let session: CdpBrowserSession;
   const recommendationsRequests: string[] = [];
+  const overviewRequests: string[] = [];
   const muteRequests: Array<{ author: string }> = [];
+  const followRequests: Array<{ author: string }> = [];
   let mutedAuthorsState: Array<{ key: string; name: string }> = [];
+  let followedAuthorsState: Array<{ key: string; name: string }> = [];
+  let historyState: Array<Record<string, unknown>> = [];
   let failNextMute = false;
   let scenario:
     | "partial-load-more"
     | "drained-unfiltered"
     | "drained-filtered"
-    | "coauthor-optimistic" = "partial-load-more";
+    | "coauthor-optimistic"
+    | "follow-unmute-discover"
+    | "follow-non-muted"
+    | "follow-unmute-filtered" = "partial-load-more";
 
   async function waitForCondition(expression: string, label: string) {
     const ok = await session.evaluate<boolean>(`(async () => {
@@ -25,7 +32,14 @@ describe("Discover author muting reconciles offsets, refills drained slices, and
       }
       return Boolean(${expression});
     })()`);
-    expect(ok, `Timed out waiting for: ${label}`).toBe(true);
+    if (!ok) {
+      const debugText = await session.evaluate<string>(
+        `JSON.stringify({ href: location.href, text: document.body.innerText.slice(0, 500) })`,
+      );
+      expect(ok, `Timed out waiting for: ${label}\nPage: ${debugText}`).toBe(
+        true,
+      );
+    }
   }
 
   const makeBook = (
@@ -64,6 +78,25 @@ describe("Discover author muting reconciles offsets, refills drained slices, and
         : "",
   });
 
+  const makeHistoryItem = (id: number, title: string, author: string) => ({
+    id,
+    title,
+    author,
+    additional_authors: "",
+    rating: 5,
+    read_at: "2026-01-15",
+    source: "manual",
+    created_at: "2026-01-15T12:00:00Z",
+    series_label: null,
+    series_name: null,
+    series_volume: null,
+    series_key: null,
+    rank_score: null,
+    algorithm_score: 96,
+    algorithm_explanation: [],
+    metadata_confidence: 1,
+  });
+
   async function clickMuteAuthorOnCard(bookTitle: string) {
     const opened = await session.evaluate<boolean>(`(() => {
       const cards = Array.from(document.querySelectorAll('[data-book-card]'));
@@ -90,12 +123,31 @@ describe("Discover author muting reconciles offsets, refills drained slices, and
     expect(clicked, `Expected to click mute-author for ${bookTitle}`).toBe(true);
   }
 
+  async function clickFollowAuthorInHistory(authorKey: string) {
+    await waitForCondition(
+      `Boolean(document.querySelector('button[data-taste-follow-author=${JSON.stringify(authorKey)}]'))`,
+      `Follow author button visible in Reading History for ${authorKey}`,
+    );
+
+    const clicked = await session.evaluate<boolean>(`(() => {
+      const btn = document.querySelector('button[data-taste-follow-author=${JSON.stringify(authorKey)}]');
+      if (!(btn instanceof HTMLElement)) return false;
+      btn.click();
+      return true;
+    })()`);
+    expect(
+      clicked,
+      `Expected to click follow author button in Reading History for ${authorKey}`,
+    ).toBe(true);
+  }
+
   beforeAll(async () => {
     const bundle = await compileSvelteClientBundle({
       entryFile: "src/routes/__virtual_discover_mute_reconcile_entry.svelte.ts",
       files: {
         "src/routes/__virtual_discover_mute_reconcile_entry.svelte.ts": `
           import { flushSync, mount, unmount } from "svelte";
+          import { goto } from "$app/navigation";
           import { page, setHarnessPage } from "$app/state";
           import ReaderPage from "./+page.svelte";
 
@@ -178,6 +230,7 @@ describe("Discover author muting reconciles offsets, refills drained slices, and
               librarr_api_key_set: false,
               librarr_media_type: "ebook",
               source_sync_interval_hours: 24,
+              followed_authors: [],
               muted_authors: [],
               digest: {
                 enabled: false,
@@ -224,6 +277,7 @@ describe("Discover author muting reconciles offsets, refills drained slices, and
             window.history.replaceState({}, "", mountUrl);
             setHarnessPage({
               url: new URL(mountUrl),
+              shallow: null,
               status: 200,
               error: null,
               form: null,
@@ -245,6 +299,10 @@ describe("Discover author muting reconciles offsets, refills drained slices, and
           Object.assign(window, {
             __flush: flushSync,
             __mountReader: mountReader,
+            __navigateTo: async (urlStr: string) => {
+              await goto(urlStr, { shallow: true, replaceState: true });
+              flushSync();
+            },
           });
         `,
       },
@@ -304,6 +362,147 @@ describe("Discover author muting reconciles offsets, refills drained slices, and
                     },
                   },
                 },
+              }),
+            };
+          }
+
+          if (
+            req.method === "POST" &&
+            req.url.search.includes("/followAuthor")
+          ) {
+            const authorMatch = req.postData?.match(
+              /name="author"\r?\n\r?\n([^\r\n]+)/,
+            );
+            const author = authorMatch?.[1]?.trim() ?? "";
+            followRequests.push({ author });
+
+            const primaryName =
+              author.split(/\s*(?:;|\/|\band\b|&|\+)\s*/i)[0]?.trim() || author;
+            const primaryKey = primaryName
+              .normalize("NFKD")
+              .replace(/[\u0300-\u036f]/g, "")
+              .toLowerCase()
+              .replace(/[^a-z0-9\s]/g, " ")
+              .replace(/\s+/g, " ")
+              .trim();
+
+            if (
+              !followedAuthorsState.some((entry) => entry.key === primaryKey)
+            ) {
+              followedAuthorsState = [
+                ...followedAuthorsState,
+                { key: primaryKey, name: primaryName },
+              ];
+            }
+            mutedAuthorsState = mutedAuthorsState.filter(
+              (entry) => entry.key !== primaryKey,
+            );
+
+            return {
+              status: 200,
+              body: JSON.stringify({
+                type: "success",
+                status: 200,
+                data: {
+                  message: `Following ${primaryName}.`,
+                  undo_followed_author: {
+                    key: primaryKey,
+                    name: primaryName,
+                    action: "follow",
+                  },
+                  undo_label: `following ${primaryName}`,
+                  delta: {
+                    profile: {
+                      followed_authors: followedAuthorsState,
+                      muted_authors: mutedAuthorsState,
+                    },
+                  },
+                },
+              }),
+            };
+          }
+
+          if (req.url.pathname === "/api/reading-history/scores") {
+            return {
+              status: 200,
+              body: JSON.stringify({ scores: [] }),
+            };
+          }
+
+          if (req.url.pathname === "/api/reading-history/started-series") {
+            return {
+              status: 200,
+              body: JSON.stringify({ items: [] }),
+            };
+          }
+
+          if (req.url.pathname === "/api/reading-history") {
+            return {
+              status: 200,
+              body: JSON.stringify({ items: historyState }),
+            };
+          }
+
+          if (req.url.pathname === "/api/overview") {
+            const urlKey = `${req.url.pathname}${req.url.search}`;
+            overviewRequests.push(urlKey);
+            const view = req.url.searchParams.get("view") ?? "";
+
+            if (view === "discover") {
+              if (scenario === "follow-unmute-discover") {
+                const isMuted = mutedAuthorsState.some(
+                  (entry) => entry.key === "tamsyn muir",
+                );
+                const books = isMuted
+                  ? [
+                      makeBook(502, "Still Visible Book", "Becky Chambers", {
+                        runId: "run-refreshed-1",
+                      }),
+                    ]
+                  : [
+                      makeBook(501, "Unmuted Author Return", "Tamsyn Muir", {
+                        runId: "run-refreshed-1",
+                      }),
+                      makeBook(502, "Still Visible Book", "Becky Chambers", {
+                        runId: "run-refreshed-1",
+                      }),
+                    ];
+                return {
+                  status: 200,
+                  body: JSON.stringify({
+                    books,
+                    recommendations_has_more: false,
+                    recommendation_run_id: "run-refreshed-1",
+                    recommendation_genres: ["Fantasy", "Science Fiction"],
+                  }),
+                };
+              }
+
+              if (scenario === "follow-unmute-filtered") {
+                return {
+                  status: 200,
+                  body: JSON.stringify({
+                    books: [
+                      makeBook(700, "Fantasy Unfiltered", "Ursula K. Le Guin", {
+                        genres: ["Fantasy"],
+                        runId: "run-filtered-refresh-1",
+                      }),
+                    ],
+                    recommendations_has_more: false,
+                    recommendation_run_id: "run-filtered-refresh-1",
+                    recommendation_genres: ["Fantasy", "Science Fiction"],
+                  }),
+                };
+              }
+            }
+
+            return {
+              status: 200,
+              body: JSON.stringify({
+                books: [],
+                recommendations_has_more: false,
+                recommendation_run_id: "run-ssr-1",
+                recommendation_genres: ["Fantasy", "Science Fiction"],
               }),
             };
           }
@@ -387,6 +586,43 @@ describe("Discover author muting reconciles offsets, refills drained slices, and
                     items: slice,
                     has_more: hasMore,
                     recommendation_run_id: "run-filtered-1",
+                  }),
+                };
+              }
+            }
+
+            if (scenario === "follow-unmute-filtered") {
+              if (genre === "Science Fiction") {
+                const isMuted = mutedAuthorsState.some(
+                  (entry) => entry.key === "tamsyn muir",
+                );
+                const pool = isMuted
+                  ? [
+                      makeBook(702, "Other SciFi Book", "Becky Chambers", {
+                        genres: ["Science Fiction"],
+                        runId: "run-filtered-refresh-1",
+                      }),
+                    ]
+                  : [
+                      makeBook(701, "Restored SciFi Book", "Tamsyn Muir", {
+                        genres: ["Science Fiction"],
+                        runId: "run-filtered-refresh-1",
+                      }),
+                      makeBook(702, "Other SciFi Book", "Becky Chambers", {
+                        genres: ["Science Fiction"],
+                        runId: "run-filtered-refresh-1",
+                      }),
+                    ];
+                return {
+                  status: 200,
+                  headers: {
+                    "x-bookward-has-more": "false",
+                    "x-bookward-recommendation-run": "run-filtered-refresh-1",
+                  },
+                  body: JSON.stringify({
+                    items: pool.slice(offset, offset + 10),
+                    has_more: false,
+                    recommendation_run_id: "run-filtered-refresh-1",
                   }),
                 };
               }
@@ -594,5 +830,249 @@ describe("Discover author muting reconciles offsets, refills drained slices, and
       `!document.body.innerText.includes("Co-Authored Novel") && !document.body.innerText.includes("Primary Author Solo") && document.body.innerText.includes("Guest Editor Solo") && document.body.innerText.includes("Muted Tamsyn Muir")`,
       "Co-authored mute hid primary contributor books and kept unrelated co-author solo book",
     );
+  });
+
+  it("invalidates cached Discover when following a muted author from another view and re-hydrates on return", async () => {
+    scenario = "follow-unmute-discover";
+    recommendationsRequests.length = 0;
+    overviewRequests.length = 0;
+    muteRequests.length = 0;
+    followRequests.length = 0;
+    mutedAuthorsState = [];
+    followedAuthorsState = [];
+    historyState = [makeHistoryItem(511, "Gideon the Ninth", "Tamsyn Muir")];
+
+    const initialBooks = [
+      makeBook(501, "Unmuted Author Return", "Tamsyn Muir"),
+      makeBook(502, "Still Visible Book", "Becky Chambers"),
+    ];
+
+    await session.evaluate(`window.__mountReader(${JSON.stringify({
+      books: initialBooks,
+      history: historyState,
+      readCount: 1,
+      recommendations_has_more: false,
+    })})`);
+
+    await waitForCondition(
+      `document.body.innerText.includes("Unmuted Author Return") && document.body.innerText.includes("Still Visible Book")`,
+      "Initial Discover books rendered",
+    );
+
+    // Mute Tamsyn Muir on Discover so her book is pruned from cached Discover.
+    await clickMuteAuthorOnCard("Unmuted Author Return");
+
+    await waitForCondition(
+      `!document.body.innerText.includes("Unmuted Author Return") && document.body.innerText.includes("Still Visible Book")`,
+      "Muted author pruned from Discover",
+    );
+
+    // Navigate to Reading History while Discover stays cached/hydrated.
+    await session.evaluate(`window.__navigateTo("/?view=decisions&filter=read")`);
+    await waitForCondition(
+      `Boolean(document.querySelector('button[data-taste-follow-author="tamsyn muir"]'))`,
+      "Reading History Top Authors rendered with muted author",
+    );
+
+    overviewRequests.length = 0;
+    recommendationsRequests.length = 0;
+
+    // Follow Tamsyn Muir from Reading History Top Authors -> backend auto-unmutes her.
+    await clickFollowAuthorInHistory("tamsyn muir");
+
+    await waitForCondition(
+      `document.body.innerText.includes("Following Tamsyn Muir")`,
+      "Follow toast shown after following muted author",
+    );
+
+    // While still on Reading History, Discover should NOT fetch eagerly.
+    expect(overviewRequests).toEqual([]);
+    expect(recommendationsRequests).toEqual([]);
+
+    // Switch back to Discover -> invalidated Discover slice re-hydrates and shows Tamsyn Muir's book again.
+    await session.evaluate(`window.__navigateTo("/?view=discover")`);
+
+    await waitForCondition(
+      `document.body.innerText.includes("Unmuted Author Return") && document.body.innerText.includes("Still Visible Book")`,
+      "Discover re-hydrated and restored unmuted author's book",
+    );
+
+    expect(overviewRequests).toEqual(["/api/overview?view=discover"]);
+  });
+
+  it("keeps cached Discover without extra fetches when following a non-muted author from another view", async () => {
+    scenario = "follow-non-muted";
+    recommendationsRequests.length = 0;
+    overviewRequests.length = 0;
+    muteRequests.length = 0;
+    followRequests.length = 0;
+    mutedAuthorsState = [];
+    followedAuthorsState = [];
+    historyState = [makeHistoryItem(611, "Kindred", "Octavia Butler")];
+
+    const initialBooks = [
+      makeBook(601, "Cached Discover Book", "Becky Chambers"),
+    ];
+
+    await session.evaluate(`window.__mountReader(${JSON.stringify({
+      books: initialBooks,
+      history: historyState,
+      readCount: 1,
+      recommendations_has_more: false,
+    })})`);
+
+    await waitForCondition(
+      `document.body.innerText.includes("Cached Discover Book")`,
+      "Initial Discover book rendered",
+    );
+
+    await session.evaluate(`window.__navigateTo("/?view=decisions&filter=read")`);
+    await waitForCondition(
+      `Boolean(document.querySelector('button[data-taste-follow-author="octavia butler"]'))`,
+      "Reading History Top Authors rendered with non-muted author",
+    );
+
+    overviewRequests.length = 0;
+    recommendationsRequests.length = 0;
+
+    await clickFollowAuthorInHistory("octavia butler");
+
+    await waitForCondition(
+      `document.body.innerText.includes("Following Octavia Butler")`,
+      "Follow toast shown for non-muted author",
+    );
+
+    await session.evaluate(`window.__navigateTo("/?view=discover")`);
+    await waitForCondition(
+      `document.body.innerText.includes("Cached Discover Book")`,
+      "Returned to cached Discover book",
+    );
+
+    // Give effects a tick to ensure no background overview or recommendations fetch fires.
+    await session.evaluate(
+      `new Promise((resolve) => setTimeout(resolve, 100))`,
+    );
+
+    expect(overviewRequests).toEqual([]);
+    expect(recommendationsRequests).toEqual([]);
+  });
+
+  it("invalidates filtered Discover when following a muted author from another view and reloads the active filter on return", async () => {
+    scenario = "follow-unmute-filtered";
+    recommendationsRequests.length = 0;
+    overviewRequests.length = 0;
+    muteRequests.length = 0;
+    followRequests.length = 0;
+    mutedAuthorsState = [{ key: "tamsyn muir", name: "Tamsyn Muir" }];
+    followedAuthorsState = [];
+    historyState = [makeHistoryItem(711, "Harrow the Ninth", "Tamsyn Muir")];
+
+    await session.evaluate(`window.__mountReader(${JSON.stringify({
+      books: [
+        makeBook(700, "Fantasy Unfiltered", "Ursula K. Le Guin", {
+          genres: ["Fantasy"],
+        }),
+      ],
+      history: historyState,
+      readCount: 1,
+      recommendations_has_more: false,
+      profile: {
+        goodreads_url: "",
+        goodreads_rss_last_sync_at: "",
+        goodreads_rss_last_status: "",
+        goodreads_rss_last_attempt_at: "",
+        goodreads_rss_last_error: "",
+        default_source_enabled: 1,
+        librar_url: "",
+        librar_connected: 0,
+        embedding_backend: "local",
+        embedding_model: "local-hash-v1",
+        embedding_url: "",
+        embedding_api_key_set: false,
+        librarr_url: "",
+        librarr_api_key_set: false,
+        librarr_media_type: "ebook",
+        source_sync_interval_hours: 24,
+        followed_authors: [],
+        muted_authors: [{ key: "tamsyn muir", name: "Tamsyn Muir" }],
+        digest: {
+          enabled: false,
+          channels: [],
+          day: 1,
+          time: "08:00",
+          timezone: "UTC",
+          minimum_score: 90,
+          maximum_books: 5,
+          only_new: true,
+          app_url: "http://bookward.test",
+          discord_webhook_set: false,
+          email_to: "",
+          email_from: "",
+          smtp_host: "",
+          smtp_port: 587,
+          smtp_security: "starttls",
+          smtp_username_set: false,
+          smtp_password_set: false,
+          last_period: "",
+          last_delivery: null,
+        },
+        api_tokens: [],
+      },
+    })})`);
+
+    // Select Science Fiction genre filter while Tamsyn Muir is muted.
+    const selectedGenre = await session.evaluate<boolean>(`(() => {
+      const selects = Array.from(document.querySelectorAll('select'));
+      const genreSelect = selects.find((el) =>
+        Array.from(el.options).some((opt) => opt.value === 'Science Fiction'),
+      );
+      if (!genreSelect) return false;
+      genreSelect.value = 'Science Fiction';
+      genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    expect(selectedGenre).toBe(true);
+
+    await waitForCondition(
+      `document.body.innerText.includes("Other SciFi Book") && !document.body.innerText.includes("Restored SciFi Book")`,
+      "Filtered Science Fiction view loaded without muted author's book",
+    );
+
+    // Navigate to Reading History and follow Tamsyn Muir.
+    await session.evaluate(`window.__navigateTo("/?view=decisions&filter=read")`);
+    await waitForCondition(
+      `Boolean(document.querySelector('button[data-taste-follow-author="tamsyn muir"]'))`,
+      "Reading History Top Authors rendered with muted author",
+    );
+
+    overviewRequests.length = 0;
+    recommendationsRequests.length = 0;
+
+    await clickFollowAuthorInHistory("tamsyn muir");
+    await waitForCondition(
+      `document.body.innerText.includes("Following Tamsyn Muir")`,
+      "Follow toast shown after auto-unmute",
+    );
+
+    expect(overviewRequests).toEqual([]);
+    expect(recommendationsRequests).toEqual([]);
+
+    // Return to filtered Discover -> re-hydrates Discover and reloads Science Fiction filter.
+    await session.evaluate(
+      `window.__navigateTo("/?view=discover&genre=Science+Fiction")`,
+    );
+
+    await waitForCondition(
+      `document.body.innerText.includes("Restored SciFi Book") && document.body.innerText.includes("Other SciFi Book")`,
+      "Filtered Discover reloaded and restored unmuted author's Science Fiction book",
+    );
+
+    expect(overviewRequests).toEqual(["/api/overview?view=discover"]);
+    expect(recommendationsRequests.length).toBeGreaterThanOrEqual(1);
+    const filteredUrl = new URL(
+      recommendationsRequests[recommendationsRequests.length - 1],
+      "http://bookward.test",
+    );
+    expect(filteredUrl.searchParams.get("genre")).toBe("Science Fiction");
   });
 });

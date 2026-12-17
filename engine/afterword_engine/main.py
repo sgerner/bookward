@@ -34,6 +34,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from .config import settings
+from .library_export import (
+    export_library_csv,
+    export_library_json,
+    library_export_filename,
+)
 from .personal_tags import (
     MAX_PERSONAL_TAG_LENGTH,
     MAX_PERSONAL_TAGS,
@@ -68,14 +73,18 @@ from .database import (
     scheduler_fenced,
     transaction,
     is_book_author_muted,
+    is_book_genre_muted,
     follow_author,
     followed_author_keys,
     followed_authors_list,
     is_book_series_muted,
     mute_author,
+    mute_genre,
     mute_series,
     muted_author_keys,
     muted_authors_list,
+    muted_genre_keys,
+    muted_genres_list,
     earliest_completion_read_at_map,
     unfollow_author,
     muted_series_list,
@@ -87,14 +96,18 @@ from .database import (
     save_external_link_templates,
     MAX_FILTER_PRESET_ID_LENGTH,
     delete_personal_tag,
+    mutate_reading_goal,
     mutate_saved_filter_presets,
+    reading_goals_map,
     rename_personal_tag,
     saved_filter_presets_list,
+    validate_reading_goal_year,
     summarize_personal_tags,
     serialize_read_completion,
     sync_latest_completion_from_read,
     sync_read_from_completions,
     unmute_author,
+    unmute_genre,
     unmute_series,
     upsert_read_completion,
     upsert_setting,
@@ -337,6 +350,9 @@ from .recommendation_filters import (
     _normalize_series_mode,
     _parse_json_list,
     _parse_publication_year as _parse_publication_year,
+    hydrate_recommendation_series_labels as _shared_hydrate_recommendation_series_labels,
+    load_candidate_provenance_series_tags as _load_candidate_provenance_series_tags,
+    release_date_sort_key,
 )
 from .interaction_personalization import (
     load_interaction_events,
@@ -4982,47 +4998,6 @@ def api_token_list():
     return identity_store.list_profile_api_tokens(current_profile_id() or "legacy")
 
 
-def _load_candidate_provenance_series_tags(
-    candidate_ids: Sequence[int], connection=None
-) -> dict[int, list[str]]:
-    ids = sorted({int(cid) for cid in candidate_ids if cid is not None})
-    if not ids:
-        return {}
-    fetch = (
-        (lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()])
-        if connection is not None
-        else rows
-    )
-    out: dict[int, list[str]] = {}
-    for start in range(0, len(ids), 500):
-        batch = ids[start : start + 500]
-        placeholders = ",".join("?" for _ in batch)
-        try:
-            prov_rows = fetch(
-                "SELECT entity_id,source_payload FROM metadata_field_provenance "
-                f"WHERE entity_type='candidate' AND field='genres' AND entity_id IN ({placeholders}) "
-                "AND instr(source_payload, '\"series_tags\"') > 0 "
-                "ORDER BY id",
-                batch,
-            )
-        except sqlite3.OperationalError:
-            return out
-        for prov in prov_rows:
-            try:
-                decoded = json.loads(prov.get("source_payload") or "{}")
-            except (TypeError, ValueError):
-                continue
-            payload = decoded.get("payload") if isinstance(decoded, dict) else None
-            tags = payload.get("series_tags") if isinstance(payload, dict) else None
-            if isinstance(tags, list) and tags:
-                bucket = out.setdefault(int(prov["entity_id"]), [])
-                for tag in tags:
-                    tag_str = str(tag).strip()
-                    if tag_str and tag_str not in bucket:
-                        bucket.append(tag_str)
-    return out
-
-
 def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
     seen: dict[str, str] = {}
     for item in items:
@@ -5190,6 +5165,23 @@ def _validate_release_status_query(release_status: str | None) -> str | None:
     return normalized
 
 
+_VALID_RECOMMENDATION_SORTS = frozenset({"score", "release_asc"})
+
+
+def _validate_sort_query(sort: str | None) -> str:
+    if sort is None:
+        return "score"
+    normalized = sort.strip().lower()
+    if not normalized:
+        return "score"
+    if normalized not in _VALID_RECOMMENDATION_SORTS:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid sort order. Choose score or release_asc.",
+        )
+    return normalized
+
+
 def _format_recommendation_item(
     item: dict[str, Any],
     *,
@@ -5269,8 +5261,11 @@ def _slice_discovery_pool(
     limit: int | None,
     offset: int,
     recommended_limit: int | None,
+    sort: str = "score",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, int, int | None]:
     ranked = recommended if status == "recommended" else recommended + non_recommended
+    if sort == "release_asc" and status != "recommended":
+        ranked = sorted(ranked, key=release_date_sort_key)
     if recommended_limit is not None and status is None and offset == 0:
         cap = max(0, int(recommended_limit))
         discovery_slice = recommended[:cap]
@@ -6003,6 +5998,7 @@ def _prepare_tracked_recommendations(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -6064,6 +6060,7 @@ def _prepare_tracked_recommendations(
         published_after, published_before
     )
     clean_release_status = _validate_release_status_query(release_status)
+    clean_sort = _validate_sort_query(sort)
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
@@ -6079,6 +6076,7 @@ def _prepare_tracked_recommendations(
         or clean_published_after is not None
         or clean_published_before is not None
         or clean_release_status is not None
+        or clean_sort != "score"
     )
     base_pool = personalized_pool = None
     ranked = None
@@ -6482,6 +6480,7 @@ def _prepare_tracked_recommendations(
             published_after=clean_published_after,
             published_before=clean_published_before,
             release_status=clean_release_status,
+            sort=clean_sort,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -6529,6 +6528,7 @@ def _prepare_tracked_recommendations(
         "published_after": clean_published_after,
         "published_before": clean_published_before,
         "release_status": clean_release_status,
+        "sort": clean_sort,
         "length": clean_length,
         "series_mode": clean_series_mode,
         "author_familiarity": clean_author_familiarity,
@@ -6611,6 +6611,7 @@ def _complete_tracked_recommendations(
     published_after = prepared.get("published_after")
     published_before = prepared.get("published_before")
     release_status = prepared.get("release_status")
+    sort = str(prepared.get("sort") or "score")
     length = prepared.get("length")
     series_mode = prepared.get("series_mode")
     author_familiarity = prepared.get("author_familiarity")
@@ -6792,7 +6793,10 @@ def _complete_tracked_recommendations(
                     for item in fallback_other
                     if _matches_recommendation_filter(item, search=search)
                 ]
-        if (
+        if sort == "release_asc":
+            fallback_recommended.sort(key=release_date_sort_key)
+            fallback_other.sort(key=release_date_sort_key)
+        elif (
             settings.exploration_enabled
             and fallback_recommended
             and surface != "digest_review"
@@ -6816,6 +6820,7 @@ def _complete_tracked_recommendations(
             limit=limit,
             offset=offset,
             recommended_limit=recommended_limit,
+            sort=sort,
         )
         _hydrate_recommendation_series_labels(
             fb_recommendations,
@@ -7083,6 +7088,12 @@ def _complete_tracked_recommendations(
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "digest_review" if recommended else "no_recommended_candidates"
                 )
+            elif sort == "release_asc":
+                recommended.sort(key=release_date_sort_key)
+                non_recommended.sort(key=release_date_sort_key)
+                discovery_metadata = empty_discovery_slate_diagnostics(
+                    "explicit_sort" if recommended else "no_recommended_candidates"
+                )
             elif recommended:
                 if recommended_limit is not None and status is None and offset == 0:
                     active_slate_size: int | None = min(
@@ -7175,6 +7186,7 @@ def _complete_tracked_recommendations(
                 limit=limit,
                 offset=offset,
                 recommended_limit=recommended_limit,
+                sort=sort,
             )
             _hydrate_recommendation_series_labels(
                 recommendations,
@@ -7509,6 +7521,7 @@ def tracked_recommendations_page(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -7543,6 +7556,7 @@ def tracked_recommendations_page(
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,
+        sort=sort,
         connection=connection,
         recommended_limit=recommended_limit,
         identity_context=identity_context,
@@ -7582,6 +7596,7 @@ def tracked_recommendations(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -7619,6 +7634,7 @@ def tracked_recommendations(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            sort=sort,
             connection=connection,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -7662,6 +7678,7 @@ def tracked_recommendations(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            sort=sort,
             connection=read_con,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -8819,6 +8836,9 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         ).fetchone()
         if not existing:
             raise HTTPException(404, "Read entry not found")
+        old_earliest_read_at = resolve_earliest_read_at(
+            dict(existing), fetch_earliest_read_at_map(con, [read_id])
+        )
         new_rating = payload.rating if rating_updated else existing["rating"]
         new_read_at = normalized_read_at if read_at_updated else existing["read_at"]
         new_review = (payload.review or "") if review_updated else str(existing["review"] or "")
@@ -8863,12 +8883,21 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             ).fetchone()
         )
         completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
-        if rating_updated or read_at_updated:
+        new_earliest_read_at = resolve_earliest_read_at(
+            updated, earliest_completion_read_at_map(completions)
+        )
+        earliest_read_at_changed = new_earliest_read_at != old_earliest_read_at
+        reconcile_read_at_updated = earliest_read_at_changed or (
+            read_at_updated
+            and new_earliest_read_at == updated.get("read_at")
+            and old_earliest_read_at == existing["read_at"]
+        )
+        if rating_updated or reconcile_read_at_updated:
             try:
                 reconcile_read_outcomes_in_connection(
                     con,
                     updated,
-                    read_at_updated=read_at_updated,
+                    read_at_updated=reconcile_read_at_updated,
                     rating_updated=rating_updated,
                     read_timezone=validated_iana_timezone(payload.timezone),
                 )
@@ -12055,6 +12084,7 @@ def _recommendation_rows(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
     suppressed_shelf_index: WorkIdentityIndex | None = None,
@@ -12219,11 +12249,17 @@ def _recommendation_rows(
         if is_decision_archive or is_shortlist_only
         else muted_series_list(connection=connection)
     )
+    muted_genres = (
+        frozenset()
+        if is_decision_archive or is_shortlist_only
+        else muted_genre_keys(connection=connection)
+    )
     clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
     )
     clean_release_status = _validate_release_status_query(release_status)
+    clean_sort = _validate_sort_query(sort)
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
@@ -12256,6 +12292,20 @@ def _recommendation_rows(
         or clean_series_mode is not None
         or clean_author_familiarity is not None
     )
+    if muted_series and not is_decision_archive and not is_shortlist_only:
+        mute_candidates = [
+            item
+            for item in result
+            if item.get("status") in {"recommended", "new"}
+            and item.get("id") is not None
+            and int(item["id"]) in eligible_sources
+        ]
+        if mute_candidates:
+            _hydrate_recommendation_series_labels(
+                mute_candidates,
+                connection=connection,
+                started_series=started_series,
+            )
     visible = []
     seen_recommendations = WorkIdentityIndex()
     for item in result:
@@ -12288,6 +12338,7 @@ def _recommendation_rows(
             if item.get("status") in {"recommended", "new"} and (
                 (muted_keys and is_book_author_muted(item, muted_keys))
                 or (muted_series and is_book_series_muted(item, muted_series))
+                or (muted_genres and is_book_genre_muted(item, muted_genres))
             ):
                 continue
             eligible_source = eligible_sources.get(int(item["id"]))
@@ -12342,11 +12393,17 @@ def _recommendation_rows(
                 attach_publication_years(pub_con, [], visible)
     if has_filters:
         if clean_series_mode is not None or (search and search.strip()):
-            _hydrate_recommendation_series_labels(
-                visible,
-                connection=connection,
-                started_series=started_series,
-            )
+            unhydrated_visible = [
+                item
+                for item in visible
+                if "series_label" not in item or item["series_label"] == ""
+            ]
+            if unhydrated_visible:
+                _hydrate_recommendation_series_labels(
+                    unhydrated_visible,
+                    connection=connection,
+                    started_series=started_series,
+                )
         visible = [
             item
             for item in visible
@@ -12399,6 +12456,8 @@ def _recommendation_rows(
             query_unit=semantic_query_vector,
             target_fence=semantic_target_fence,
         )
+    if clean_sort == "release_asc":
+        visible.sort(key=release_date_sort_key)
     end = None if limit is None else offset + limit
     if page_summary is not None:
         page_summary["has_more"] = bool(end is not None and len(visible) > end)
@@ -12517,80 +12576,14 @@ def _hydrate_recommendation_series_labels(
     *,
     started_series: StartedSeriesIndex | None = None,
 ):
-    pending: list[tuple[dict[str, Any], list[Any]]] = []
-    missing_ids: list[int] = []
-    for item in items:
-        popped_raw = item.pop("_raw_genres", None)
-        if "series_label" in item and item["series_label"] != "":
-            existing_label = item["series_label"]
-            if (
-                "series_name" not in item
-                or "series_volume" not in item
-                or "is_standalone" not in item
-            ):
-                meta = derive_series_metadata_from_label(existing_label)
-                item.setdefault("series_name", meta.series_name)
-                item.setdefault("series_volume", meta.series_volume)
-                item.setdefault("is_standalone", meta.is_standalone)
-            if started_series is not None:
-                is_cont, context = started_series.match_candidate(
-                    item,
-                    series_name=item.get("series_name"),
-                    series_label=existing_label,
-                )
-                item["series_continuation"] = is_cont
-                item["series_context"] = context
-            else:
-                item.setdefault("series_continuation", False)
-                item.setdefault("series_context", None)
-            continue
-        raw_genres = (
-            popped_raw
-            if isinstance(popped_raw, list)
-            else _parse_json_list(item.get("genres"))
-        )
-        pending.append((item, raw_genres))
-        if item.get("id") is not None:
-            missing_ids.append(int(item["id"]))
-    if not pending:
-        return items
-    provenance_series_map = (
-        _load_candidate_provenance_series_tags(missing_ids, connection)
-        if missing_ids
-        else {}
+    return _shared_hydrate_recommendation_series_labels(
+        items,
+        connection=connection,
+        started_series=started_series,
+        provenance_loader=_load_candidate_provenance_series_tags,
+        parse_json_list=_parse_json_list,
+        derive_label=derive_series_label,
     )
-    for item, raw_genres in pending:
-        prov_tags = (
-            provenance_series_map.get(int(item["id"]), [])
-            if item.get("id") is not None
-            else []
-        )
-        if prov_tags or any(
-            isinstance(entry, dict)
-            or (isinstance(entry, str) and "series" in entry.lower())
-            for entry in raw_genres
-        ):
-            raw_subjects: list[Any] | None = [*raw_genres, *prov_tags]
-        else:
-            raw_subjects = None
-        series_label = derive_series_label(item.get("title"), raw_subjects)
-        meta = derive_series_metadata_from_label(series_label)
-        item["series_label"] = series_label
-        item["series_name"] = meta.series_name
-        item["series_volume"] = meta.series_volume
-        item["is_standalone"] = meta.is_standalone
-        if started_series is not None:
-            is_cont, context = started_series.match_candidate(
-                item,
-                series_name=meta.series_name,
-                series_label=series_label,
-            )
-            item["series_continuation"] = is_cont
-            item["series_context"] = context
-        else:
-            item["series_continuation"] = False
-            item["series_context"] = None
-    return items
 
 
 def recommendation_list(
@@ -12614,6 +12607,7 @@ def recommendation_list(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
@@ -12656,6 +12650,7 @@ def recommendation_list(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
             suppressed_shelf_index=suppressed_shelf_index,
@@ -12675,6 +12670,7 @@ def recommendation_list(
                 published_after=published_after,
                 published_before=published_before,
                 release_status=release_status,
+                sort=sort,
                 length=length,
                 series_mode=series_mode,
                 author_familiarity=author_familiarity,
@@ -12714,6 +12710,7 @@ def recommendation_list(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
             suppressed_shelf_index=suppressed_shelf_index,
@@ -12771,6 +12768,7 @@ def recommendations(
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
+    sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
         Query(
@@ -12797,6 +12795,7 @@ def recommendations(
         published_after, published_before
     )
     clean_release_status = _validate_release_status_query(release_status)
+    clean_sort = _validate_sort_query(sort)
     clean_length = _validate_length_query(length)
     page_summary: dict[str, Any] = {}
     effective_search_mode: Literal["literal", "semantic"] = "literal"
@@ -12828,6 +12827,7 @@ def recommendations(
         published_after=clean_published_after,
         published_before=clean_published_before,
         release_status=clean_release_status,
+        sort=clean_sort,
         include_imported=status in {"saved", "imported", "all"},
         page_summary=page_summary,
         seed_run_id=seed_run_id,
@@ -13112,7 +13112,11 @@ def _mark_candidate_read_in_connection(
         return read, already_present
 
     saved_rating = _normalized_read_rating(read["rating"])
-    read_time, day_precision = _read_time(read["read_at"])
+    read_dict = dict(read)
+    effective_read_at = resolve_earliest_read_at(
+        read_dict, fetch_earliest_read_at_map(con, [read_id_int])
+    )
+    read_time, day_precision = _read_time(effective_read_at)
     effective_read_tz = validated_read_tz if day_precision else None
     skip_attribution = bool(historical) or was_historical_triage
     target_candidate_id = clicked_candidate_id
@@ -13129,7 +13133,7 @@ def _mark_candidate_read_in_connection(
         if impression is None:
             best_cand, best_imp = select_best_candidate_for_read_in_connection(
                 con,
-                dict(read),
+                read_dict,
                 read_time=read_time,
                 day_precision=day_precision,
                 read_timezone=effective_read_tz,
@@ -13166,7 +13170,7 @@ def _mark_candidate_read_in_connection(
         if matched_existing_key is not None
         else target_manual_key
     )
-    occurred_at = read["read_at"] or now_iso
+    occurred_at = effective_read_at or now_iso
     try:
         for existing_event in existing_read_events:
             if str(existing_event["event_key"]) != event_key:
@@ -13430,6 +13434,7 @@ def _apply_feedback(
     with transaction() as con:
         candidate = con.execute(
             "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, "
+            "c.shortlist_position, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(q.flags_json, '[]') AS flags_json "
@@ -13442,6 +13447,9 @@ def _apply_feedback(
         if not candidate:
             raise HTTPException(404, "Recommendation not found")
         previous_status = str(candidate["status"])
+        previous_shortlist_position = _normalize_shortlist_position(
+            candidate["shortlist_position"]
+        )
         if payload.action == "restore":
             status = _resolve_restore_target_status(
                 candidate,
@@ -13457,20 +13465,28 @@ def _apply_feedback(
             "saved",
             "imported",
         }
+        compacted_positions: list[dict[str, int]] | None = None
         if leaving_shortlist:
             con.execute(
                 "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (status, candidate_id),
             )
-            _compact_shortlist_positions_in_connection(con)
+            compacted_positions = _compact_shortlist_positions_in_connection(con)
+            recorded_previous_shortlist_position = previous_shortlist_position
         else:
             con.execute(
                 "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (status, candidate_id),
             )
+            recorded_previous_shortlist_position = None
         feedback_id = con.execute(
-            "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
-            (candidate_id, payload.action, previous_status),
+            "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) VALUES(?,?,?,?)",
+            (
+                candidate_id,
+                payload.action,
+                previous_status,
+                recorded_previous_shortlist_position,
+            ),
         ).lastrowid
         if payload.action in {"maybe_later", "restore"}:
             _clear_explicit_feedback_outcomes(
@@ -13557,10 +13573,13 @@ def _apply_feedback(
     clear_llm_rerank_cache(current_profile_id() or "legacy")
     if needs_rescore:
         schedule_eager_rescore_if_needed()
-    result = {
+    result: dict[str, Any] = {
         "id": candidate_id,
         "status": status,
     }
+    if leaving_shortlist and previous_shortlist_position is not None:
+        result["shortlist_position"] = None
+        result["positions"] = compacted_positions or []
     if (
         payload.action in {"save", "reject", "maybe_later", "dnf", "restore"}
         and previous_status
@@ -13646,6 +13665,62 @@ def _compact_shortlist_positions_in_connection(con) -> list[dict[str, int]]:
     return positions
 
 
+def _set_shortlist_position_in_connection(
+    con,
+    candidate_id: int,
+    target_position: int | None,
+) -> tuple[int | None, list[dict[str, int]]]:
+    shortlisted_rows = con.execute(
+        "SELECT id, shortlist_position FROM candidates "
+        "WHERE status IN ('saved','imported') "
+        "ORDER BY CASE WHEN shortlist_position IS NULL THEN 1 ELSE 0 END, "
+        "shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
+    ).fetchall()
+    current_positions: dict[int, int | None] = {
+        int(item["id"]): _normalize_shortlist_position(item["shortlist_position"])
+        for item in shortlisted_rows
+    }
+    if target_position is None:
+        if current_positions.get(candidate_id) is not None:
+            con.execute(
+                "UPDATE candidates SET shortlist_position=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (candidate_id,),
+            )
+        positions = _compact_shortlist_positions_in_connection(con)
+        return None, positions
+    total_count = len(shortlisted_rows)
+    if total_count == 0 or candidate_id not in current_positions:
+        positions = _compact_shortlist_positions_in_connection(con)
+        return None, positions
+    clamped_target = max(1, min(target_position, total_count))
+    ranked_ids = [
+        int(item["id"])
+        for item in shortlisted_rows
+        if current_positions[int(item["id"])] is not None
+        and int(item["id"]) != candidate_id
+    ]
+    unranked_ids = [
+        int(item["id"])
+        for item in shortlisted_rows
+        if current_positions[int(item["id"])] is None
+        and int(item["id"]) != candidate_id
+    ]
+    needed_before = clamped_target - 1
+    if len(ranked_ids) < needed_before:
+        promote_count = needed_before - len(ranked_ids)
+        ranked_ids.extend(unranked_ids[:promote_count])
+    ranked_ids.insert(needed_before, candidate_id)
+    positions = []
+    for pos, row_id in enumerate(ranked_ids, start=1):
+        if current_positions.get(row_id) != pos:
+            con.execute(
+                "UPDATE candidates SET shortlist_position=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (pos, row_id),
+            )
+        positions.append({"id": row_id, "shortlist_position": pos})
+    return clamped_target, positions
+
+
 @app.put("/api/recommendations/{candidate_id}/shortlist-position")
 def update_candidate_shortlist_position(
     candidate_id: int, payload: CandidateShortlistPositionIn
@@ -13667,53 +13742,9 @@ def update_candidate_shortlist_position(
                 400,
                 "Only shortlisted books can be reordered.",
             )
-        shortlisted_rows = con.execute(
-            "SELECT id, shortlist_position FROM candidates "
-            "WHERE status IN ('saved','imported') "
-            "ORDER BY CASE WHEN shortlist_position IS NULL THEN 1 ELSE 0 END, "
-            "shortlist_position ASC, score DESC, title COLLATE NOCASE ASC, id ASC"
-        ).fetchall()
-        current_positions: dict[int, int | None] = {
-            int(item["id"]): _normalize_shortlist_position(item["shortlist_position"])
-            for item in shortlisted_rows
-        }
-        if target_position is None:
-            if current_positions.get(candidate_id) is not None:
-                con.execute(
-                    "UPDATE candidates SET shortlist_position=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                    (candidate_id,),
-                )
-            positions = _compact_shortlist_positions_in_connection(con)
-            final_position: int | None = None
-        else:
-            total_count = len(shortlisted_rows)
-            clamped_target = max(1, min(target_position, total_count))
-            ranked_ids = [
-                int(item["id"])
-                for item in shortlisted_rows
-                if current_positions[int(item["id"])] is not None
-                and int(item["id"]) != candidate_id
-            ]
-            unranked_ids = [
-                int(item["id"])
-                for item in shortlisted_rows
-                if current_positions[int(item["id"])] is None
-                and int(item["id"]) != candidate_id
-            ]
-            needed_before = clamped_target - 1
-            if len(ranked_ids) < needed_before:
-                promote_count = needed_before - len(ranked_ids)
-                ranked_ids.extend(unranked_ids[:promote_count])
-            ranked_ids.insert(needed_before, candidate_id)
-            positions = []
-            for pos, row_id in enumerate(ranked_ids, start=1):
-                if current_positions.get(row_id) != pos:
-                    con.execute(
-                        "UPDATE candidates SET shortlist_position=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (pos, row_id),
-                    )
-                positions.append({"id": row_id, "shortlist_position": pos})
-            final_position = clamped_target
+        final_position, positions = _set_shortlist_position_in_connection(
+            con, candidate_id, target_position
+        )
     return {
         "id": candidate_id,
         "shortlist_position": final_position,
@@ -13757,7 +13788,7 @@ def _undo_feedback_in_connection(
     _unhidden_ids_out: set[int] | None = None,
 ):
     decision = con.execute(
-        "SELECT id,action,previous_status,undone_at FROM feedback "
+        "SELECT id,action,previous_status,previous_shortlist_position,undone_at FROM feedback "
         "WHERE id=? AND candidate_id=?",
         (decision_id, candidate_id),
     ).fetchone()
@@ -13780,7 +13811,7 @@ def _undo_feedback_in_connection(
     if not latest or int(latest["id"]) != decision_id:
         raise HTTPException(409, "Only the latest decision can be undone")
     current = con.execute(
-        "SELECT c.status, c.title, c.author, c.source_url, c.isbn13, c.isbn10, c.genres, "
+        "SELECT c.status, c.shortlist_position, c.title, c.author, c.source_url, c.isbn13, c.isbn10, c.genres, "
         "COALESCE(q.quality_status, 'pending') AS quality_status, "
         "COALESCE(q.flags_json, '[]') AS flags_json "
         "FROM candidates c "
@@ -13790,6 +13821,13 @@ def _undo_feedback_in_connection(
     ).fetchone()
     if not current:
         raise HTTPException(404, "Recommendation not found")
+    current_status = str(current["status"])
+    current_shortlist_position = _normalize_shortlist_position(
+        current["shortlist_position"]
+    )
+    previous_shortlist_position = _normalize_shortlist_position(
+        decision["previous_shortlist_position"]
+    )
     raw_previous_status = str(decision["previous_status"])
     expected_status = {
         "save": "saved",
@@ -13805,10 +13843,10 @@ def _undo_feedback_in_connection(
     )
     is_hidden_duplicate_after_restore = (
         decision["action"] == "restore"
-        and str(current["status"]) == "hidden"
+        and current_status == "hidden"
         and "duplicate_identity" in _parse_quality_flags(current["flags_json"])
     )
-    if str(current["status"]) not in expected_statuses and not is_hidden_duplicate_after_restore:
+    if current_status not in expected_statuses and not is_hidden_duplicate_after_restore:
         raise HTTPException(409, "The recommendation changed after this decision")
     if raw_previous_status in {"new", "recommended", "hidden"} and is_intrinsically_rejected_candidate(
         current, check_local_defects=True
@@ -13835,10 +13873,45 @@ def _undo_feedback_in_connection(
                 "WHERE candidate_id=?",
                 (stripped_undo_flags, candidate_id),
             )
-    con.execute(
-        "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-        (previous_status, candidate_id),
-    )
+    leaving_shortlist = current_status in {"saved", "imported"} and previous_status not in {
+        "saved",
+        "imported",
+    }
+    returning_to_shortlist = current_status not in {
+        "saved",
+        "imported",
+    } and previous_status in {"saved", "imported"}
+    restored_shortlist_position: int | None = current_shortlist_position
+    compacted_positions: list[dict[str, int]] | None = None
+    shortlist_position_changed = False
+    if leaving_shortlist:
+        con.execute(
+            "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (previous_status, candidate_id),
+        )
+        compacted_positions = _compact_shortlist_positions_in_connection(con)
+        restored_shortlist_position = None
+        shortlist_position_changed = current_shortlist_position is not None
+    elif returning_to_shortlist:
+        con.execute(
+            "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (previous_status, candidate_id),
+        )
+        if previous_shortlist_position is not None:
+            (
+                restored_shortlist_position,
+                compacted_positions,
+            ) = _set_shortlist_position_in_connection(
+                con, candidate_id, previous_shortlist_position
+            )
+            shortlist_position_changed = True
+        else:
+            restored_shortlist_position = None
+    else:
+        con.execute(
+            "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (previous_status, candidate_id),
+        )
     con.execute(
         "UPDATE feedback SET undone_at=CURRENT_TIMESTAMP WHERE id=?",
         (decision_id,),
@@ -14006,11 +14079,18 @@ def _undo_feedback_in_connection(
             unhidden_ids_out=_unhidden_ids_out,
         )
         refreshed = con.execute(
-            "SELECT status FROM candidates WHERE id=?", (candidate_id,)
+            "SELECT status, shortlist_position FROM candidates WHERE id=?", (candidate_id,)
         ).fetchone()
         if refreshed is not None:
             final_status = str(refreshed["status"])
-    return {"id": candidate_id, "status": final_status}
+            restored_shortlist_position = _normalize_shortlist_position(
+                refreshed["shortlist_position"]
+            )
+    undo_result: dict[str, Any] = {"id": candidate_id, "status": final_status}
+    if shortlist_position_changed:
+        undo_result["shortlist_position"] = restored_shortlist_position
+        undo_result["positions"] = compacted_positions or []
+    return undo_result
 
 
 def _apply_undo_feedback(
@@ -14202,6 +14282,7 @@ def _apply_bulk_feedback(
         placeholders = ",".join("?" for _ in ids)
         rows_found = con.execute(
             "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, "
+            "c.shortlist_position, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(q.flags_json, '[]') AS flags_json "
@@ -14248,8 +14329,13 @@ def _apply_bulk_feedback(
             }
         applied_statuses: set[str] = set()
         restored_recommended_ids: list[int] = []
+        any_left_shortlist = False
+        any_ranked_left_shortlist = False
         for candidate_id in found:
             previous_status = candidate_rows[candidate_id]
+            previous_shortlist_position = _normalize_shortlist_position(
+                rows_found_by_id[candidate_id]["shortlist_position"]
+            )
             target_status = (
                 target_statuses[candidate_id]
                 if payload.action == "restore"
@@ -14258,13 +14344,33 @@ def _apply_bulk_feedback(
             applied_statuses.add(target_status)
             if target_status == "recommended":
                 restored_recommended_ids.append(candidate_id)
-            con.execute(
-                "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (target_status, candidate_id),
-            )
+            leaving_shortlist = previous_status in {
+                "saved",
+                "imported",
+            } and target_status not in {"saved", "imported"}
+            if leaving_shortlist:
+                any_left_shortlist = True
+                if previous_shortlist_position is not None:
+                    any_ranked_left_shortlist = True
+                con.execute(
+                    "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (target_status, candidate_id),
+                )
+                recorded_previous_shortlist_position = previous_shortlist_position
+            else:
+                con.execute(
+                    "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    (target_status, candidate_id),
+                )
+                recorded_previous_shortlist_position = None
             feedback_id = con.execute(
-                "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
-                (candidate_id, payload.action, previous_status),
+                "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) VALUES(?,?,?,?)",
+                (
+                    candidate_id,
+                    payload.action,
+                    previous_status,
+                    recorded_previous_shortlist_position,
+                ),
             ).lastrowid
             if payload.action == "restore":
                 _clear_explicit_feedback_outcomes(
@@ -14333,6 +14439,11 @@ def _apply_bulk_feedback(
                 and previous_status != "read"
             ):
                 decisions.append({"id": candidate_id, "decision_id": int(feedback_id)})
+        compacted_positions = (
+            _compact_shortlist_positions_in_connection(con)
+            if any_left_shortlist
+            else None
+        )
         reconcile_ids = [
             candidate_id
             for candidate_id in found
@@ -14357,13 +14468,16 @@ def _apply_bulk_feedback(
         if payload.action == "restore" and applied_statuses == {"new"}
         else status
     )
-    return {
+    bulk_result: dict[str, Any] = {
         "updated": len(found),
         "skipped": len(ids) - len(found),
         "status": effective_status,
         "ids": sorted(found),
         "decisions": decisions,
     }
+    if any_ranked_left_shortlist:
+        bulk_result["positions"] = compacted_positions or []
+    return bulk_result
 
 
 @app.post("/api/recommendations/bulk-feedback")
@@ -14382,23 +14496,55 @@ def _apply_bulk_undo_feedback(
         by_candidate.setdefault(candidate_id, []).append(decision_id)
     for candidate_decisions in by_candidate.values():
         candidate_decisions.sort(reverse=True)
-    ordered_items: list[tuple[int, int]] = []
+    ordered_candidates: list[int] = []
     seen_candidates: set[int] = set()
     for candidate_id, _decision_id in deduped:
         if candidate_id in seen_candidates:
             continue
         seen_candidates.add(candidate_id)
-        for sorted_decision_id in by_candidate[candidate_id]:
-            ordered_items.append((candidate_id, sorted_decision_id))
-    restored = []
+        ordered_candidates.append(candidate_id)
+    restored: list[dict[str, Any]] = []
+    any_shortlist_position_changed = False
+    final_positions: list[dict[str, int]] | None = None
     needs_rescore = False
     with transaction() as con:
-        for candidate_id, decision_id in ordered_items:
-            restored.append(
-                _undo_feedback_in_connection(
-                    con, candidate_id, decision_id, source=source, _reconcile=False
+        candidate_sort_meta: dict[int, tuple[int, int, int]] = {}
+        first_decision_ids = [by_candidate[cid][0] for cid in ordered_candidates]
+        if first_decision_ids:
+            decision_placeholders = ",".join("?" for _ in first_decision_ids)
+            feedback_meta = {
+                int(row["id"]): (
+                    str(row["previous_status"] or ""),
+                    _normalize_shortlist_position(row["previous_shortlist_position"]),
                 )
+                for row in con.execute(
+                    f"SELECT id, previous_status, previous_shortlist_position "
+                    f"FROM feedback WHERE id IN ({decision_placeholders})",
+                    first_decision_ids,
+                ).fetchall()
+            }
+            for idx, cid in enumerate(ordered_candidates):
+                prev_status, prev_pos = feedback_meta.get(by_candidate[cid][0], ("", None))
+                if prev_status in {"saved", "imported"}:
+                    if prev_pos is not None:
+                        candidate_sort_meta[cid] = (1, prev_pos, idx)
+                    else:
+                        candidate_sort_meta[cid] = (2, 0, idx)
+                else:
+                    candidate_sort_meta[cid] = (0, 0, idx)
+            ordered_candidates.sort(key=lambda cid: candidate_sort_meta[cid])
+        ordered_items: list[tuple[int, int]] = []
+        for candidate_id in ordered_candidates:
+            for sorted_decision_id in by_candidate[candidate_id]:
+                ordered_items.append((candidate_id, sorted_decision_id))
+        for candidate_id, decision_id in ordered_items:
+            item_result = _undo_feedback_in_connection(
+                con, candidate_id, decision_id, source=source, _reconcile=False
             )
+            if "positions" in item_result:
+                any_shortlist_position_changed = True
+                item_result.pop("positions", None)
+            restored.append(item_result)
         unhidden_ids: set[int] = set()
         if restored:
             restored_ids = [int(item["id"]) for item in restored]
@@ -14407,16 +14553,25 @@ def _apply_bulk_undo_feedback(
                 candidate_ids=restored_ids,
                 unhidden_ids_out=unhidden_ids,
             )
+            if any_shortlist_position_changed:
+                final_positions = _compact_shortlist_positions_in_connection(con)
             placeholders = ",".join("?" for _ in restored)
-            current_statuses = {
-                int(item["id"]): str(item["status"])
+            current_rows = {
+                int(item["id"]): (
+                    str(item["status"]),
+                    _normalize_shortlist_position(item["shortlist_position"]),
+                )
                 for item in con.execute(
-                    f"SELECT id, status FROM candidates WHERE id IN ({placeholders})",
+                    f"SELECT id, status, shortlist_position FROM candidates WHERE id IN ({placeholders})",
                     [int(item["id"]) for item in restored],
                 ).fetchall()
             }
             for item in restored:
-                item["status"] = current_statuses.get(int(item["id"]), item["status"])
+                cid = int(item["id"])
+                if cid in current_rows:
+                    item["status"] = current_rows[cid][0]
+                    if any_shortlist_position_changed:
+                        item["shortlist_position"] = current_rows[cid][1]
         check_ids = _collect_rescore_check_ids(
             con,
             [*(int(item["id"]) for item in restored), *sorted(unhidden_ids)],
@@ -14426,7 +14581,10 @@ def _apply_bulk_undo_feedback(
     clear_llm_rerank_cache(current_profile_id() or "legacy")
     if needs_rescore:
         schedule_eager_rescore_if_needed()
-    return {"undone": len(restored), "items": restored}
+    bulk_undo_result: dict[str, Any] = {"undone": len(restored), "items": restored}
+    if any_shortlist_position_changed:
+        bulk_undo_result["positions"] = final_positions or []
+    return bulk_undo_result
 
 
 @app.post("/api/recommendations/bulk-undo")
@@ -15205,6 +15363,31 @@ def _import_csv_and_enqueue_jobs(
         if diag_key in result:
             response[diag_key] = result[diag_key]
     return response
+
+
+@app.get("/api/export/library")
+def export_library(format: Annotated[str, Query()] = "csv") -> Response:
+    normalized = (format or "").strip().lower()
+    if normalized == "csv":
+        payload = export_library_csv()
+        media_type = "text/csv; charset=utf-8"
+        filename = library_export_filename("csv")
+    elif normalized == "json":
+        payload = export_library_json()
+        media_type = "application/json; charset=utf-8"
+        filename = library_export_filename("json")
+    else:
+        raise HTTPException(
+            400, "Unsupported export format. Use 'csv' or 'json'."
+        )
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @app.post("/api/import/csv/preview")
@@ -18410,10 +18593,14 @@ def safe_settings(
         "muted_authors": muted_authors_list(connection=connection, private=private),
         "followed_authors": followed_authors_list(connection=connection, private=private),
         "muted_series": muted_series_list(connection=connection, private=private),
+        "muted_genres": muted_genres_list(connection=connection, private=private),
         "external_link_templates": external_link_templates_list(
             connection=connection, private=private
         ),
         "saved_filter_presets": saved_filter_presets_list(
+            connection=connection, private=private
+        ),
+        "reading_goals": reading_goals_map(
             connection=connection, private=private
         ),
         "unreadable_secrets": list(unreadable_secrets),
@@ -18570,6 +18757,32 @@ def remove_muted_series(payload: MutedSeriesUnmuteIn):
     return {"removed": removed, "unmuted": removed_entry, "muted_series": updated}
 
 
+class MutedGenreIn(BaseModel):
+    genre: str = Field(min_length=1, max_length=256)
+
+
+class MutedGenreUnmuteIn(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+
+
+@app.post("/api/settings/muted-genres")
+def add_muted_genre(payload: MutedGenreIn):
+    try:
+        entry, updated, added = mute_genre(payload.genre)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"muted": entry, "added": added, "muted_genres": updated}
+
+
+@app.post("/api/settings/muted-genres/unmute")
+def remove_muted_genre(payload: MutedGenreUnmuteIn):
+    try:
+        removed_entry, updated, removed = unmute_genre(payload.key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"removed": removed, "unmuted": removed_entry, "muted_genres": updated}
+
+
 class ExternalLinkTemplateIn(BaseModel):
     id: str = Field(default="", max_length=64)
     label: str = Field(min_length=1, max_length=60)
@@ -18658,6 +18871,33 @@ def mutate_filter_presets(payload: SavedFilterPresetMutationIn):
         "changed": changed,
         "preset": affected,
         "saved_filter_presets": updated,
+    }
+
+
+class ReadingGoalMutationIn(BaseModel):
+    year: Any = None
+    books_target: Any = None
+    pages_target: Any = None
+    clear: bool = False
+
+
+@app.put("/api/settings/reading-goals")
+def update_reading_goals(payload: ReadingGoalMutationIn):
+    try:
+        normalized_year = validate_reading_goal_year(payload.year)
+        goal, updated, changed = mutate_reading_goal(
+            normalized_year,
+            books_target=payload.books_target,
+            pages_target=payload.pages_target,
+            clear=payload.clear,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "changed": changed,
+        "year": normalized_year,
+        "goal": goal,
+        "reading_goals": updated,
     }
 
 
@@ -19091,6 +19331,7 @@ def api_recommendations(
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
+    sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
         Query(
@@ -19118,6 +19359,7 @@ def api_recommendations(
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,
+        sort=sort,
         seed_run_id=seed_run_id,
     )
 
