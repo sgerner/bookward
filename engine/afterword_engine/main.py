@@ -33,6 +33,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from .config import settings
+from .book_format import VALID_BOOK_FORMATS, normalize_book_format
 from .personal_tags import (
     MAX_PERSONAL_TAG_LENGTH,
     MAX_PERSONAL_TAGS,
@@ -4288,6 +4289,62 @@ def _validate_shortlist_position(value: Any) -> int | None:
     return value
 
 
+def _validate_book_format_input(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise HTTPException(
+            400,
+            "Invalid book_format. Choose print, ebook, audiobook, or null.",
+        )
+    cleaned = value.strip().casefold()
+    if not cleaned:
+        return None
+    if cleaned not in VALID_BOOK_FORMATS:
+        raise HTTPException(
+            400,
+            "Invalid book_format. Choose print, ebook, audiobook, or null.",
+        )
+    return cleaned
+
+
+def _validate_book_format_query(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip().casefold()
+    if not cleaned or cleaned == "all":
+        return None
+    if cleaned not in VALID_BOOK_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid book_format filter. Choose all, print, ebook, or audiobook.",
+        )
+    return cleaned
+
+
+class CandidateMetadataIn(BaseModel):
+    owned: bool | None = None
+    book_format: str | None = None
+
+    @field_validator("owned", mode="before")
+    @classmethod
+    def validate_owned(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        raise HTTPException(400, "owned must be a boolean.")
+
+    @field_validator("book_format", mode="before")
+    @classmethod
+    def validate_book_format(cls, value: Any) -> str | None:
+        return _validate_book_format_input(value)
+
+    @model_validator(mode="after")
+    def require_metadata_field(self) -> "CandidateMetadataIn":
+        if not ({"owned", "book_format"} & self.model_fields_set):
+            raise HTTPException(400, "Provide owned or book_format to update")
+        return self
+
+
 class CandidateShortlistPositionIn(BaseModel):
     shortlist_position: int | None = None
 
@@ -4348,6 +4405,8 @@ class MarkReadIn(BaseModel):
     read_at: str | None = Field(default=None, max_length=64)
     timezone: str | None = Field(default=None, max_length=64)
     review: str | None = None
+    owned: bool | None = None
+    book_format: str | None = None
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
     session_id: str | None = Field(
         default=None,
@@ -4371,6 +4430,20 @@ class MarkReadIn(BaseModel):
     def validate_review(cls, value: Any) -> str | None:
         return _validate_read_review(value)
 
+    @field_validator("owned", mode="before")
+    @classmethod
+    def validate_owned(cls, value: Any) -> bool | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        raise HTTPException(400, "owned must be a boolean.")
+
+    @field_validator("book_format", mode="before")
+    @classmethod
+    def validate_book_format(cls, value: Any) -> str | None:
+        return _validate_book_format_input(value)
+
 
 class ReadingHistoryRatingIn(BaseModel):
     rating: int | float | None = None
@@ -4379,6 +4452,8 @@ class ReadingHistoryRatingIn(BaseModel):
     review: str | None = None
     exclude_from_recommendations: bool | None = None
     tags: list[str] | None = None
+    owned: bool | None = None
+    book_format: str | None = None
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -4416,11 +4491,34 @@ class ReadingHistoryRatingIn(BaseModel):
     def validate_tags(cls, value: Any) -> list[str]:
         return _validate_personal_tags(value)
 
+    @field_validator("owned", mode="before")
+    @classmethod
+    def validate_owned(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        raise ValueError("owned must be a boolean")
+
+    @field_validator("book_format", mode="before")
+    @classmethod
+    def validate_book_format(cls, value: Any) -> str | None:
+        return _validate_book_format_input(value)
+
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadingHistoryRatingIn":
-        if not ({"rating", "read_at", "review", "exclude_from_recommendations", "tags"} & self.model_fields_set):
+        if not (
+            {
+                "rating",
+                "read_at",
+                "review",
+                "exclude_from_recommendations",
+                "tags",
+                "owned",
+                "book_format",
+            }
+            & self.model_fields_set
+        ):
             raise ValueError(
-                "Provide rating, read_at, review, exclude_from_recommendations, or tags to update"
+                "Provide rating, read_at, review, exclude_from_recommendations, tags, owned, or book_format to update"
             )
         return self
 
@@ -5236,6 +5334,8 @@ def _format_recommendation_item(
     formatted["isbn10"] = str(formatted.get("isbn10") or "").strip() or None
     formatted["note"] = str(formatted.get("note") or "")
     formatted["tags"] = normalize_personal_tags(_parse_json_list(formatted.get("tags")))
+    formatted["owned"] = bool(formatted.get("owned"))
+    formatted["book_format"] = normalize_book_format(formatted.get("book_format"))
     formatted["first_publication_year"] = _normalize_first_publication_year(
         formatted.get("first_publication_year")
     )
@@ -5994,6 +6094,8 @@ def _prepare_tracked_recommendations(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    owned_only: bool = False,
+    book_format: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -6054,6 +6156,8 @@ def _prepare_tracked_recommendations(
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
+    clean_owned_only = bool(owned_only)
+    clean_book_format = _validate_book_format_query(book_format)
     is_filtered = bool(
         (search and search.strip())
         or (genre and genre.strip())
@@ -6066,6 +6170,8 @@ def _prepare_tracked_recommendations(
         or clean_published_after is not None
         or clean_published_before is not None
         or clean_release_status is not None
+        or clean_owned_only
+        or clean_book_format is not None
     )
     base_pool = personalized_pool = None
     ranked = None
@@ -6464,6 +6570,8 @@ def _prepare_tracked_recommendations(
             published_after=clean_published_after,
             published_before=clean_published_before,
             release_status=clean_release_status,
+            owned_only=clean_owned_only,
+            book_format=clean_book_format,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -6514,6 +6622,8 @@ def _prepare_tracked_recommendations(
         "length": clean_length,
         "series_mode": clean_series_mode,
         "author_familiarity": clean_author_familiarity,
+        "owned_only": clean_owned_only,
+        "book_format": clean_book_format,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
         "page_summary": page_summary,
@@ -6596,6 +6706,8 @@ def _complete_tracked_recommendations(
     length = prepared.get("length")
     series_mode = prepared.get("series_mode")
     author_familiarity = prepared.get("author_familiarity")
+    owned_only = bool(prepared.get("owned_only"))
+    book_format = prepared.get("book_format")
     is_filtered = prepared["is_filtered"]
     identity_context = prepared.get("identity_context")
     pool_summary = prepared["pool_summary"]
@@ -6698,6 +6810,8 @@ def _complete_tracked_recommendations(
                 or published_before is not None
                 or release_status is not None
                 or length
+                or owned_only
+                or book_format is not None
             ):
                 fallback_recommended = [
                     item
@@ -6708,6 +6822,8 @@ def _complete_tracked_recommendations(
                         published_before=published_before,
                         release_status=release_status,
                         length=length,
+                        owned_only=owned_only,
+                        book_format=book_format,
                     )
                 ]
                 fallback_other = [
@@ -6719,6 +6835,8 @@ def _complete_tracked_recommendations(
                         published_before=published_before,
                         release_status=release_status,
                         length=length,
+                        owned_only=owned_only,
+                        book_format=book_format,
                     )
                 ]
             if series_mode or (search and search.strip()):
@@ -6985,6 +7103,8 @@ def _complete_tracked_recommendations(
                     or published_before is not None
                     or release_status is not None
                     or length
+                    or owned_only
+                    or book_format is not None
                 ):
                     recommended = [
                         item
@@ -6995,6 +7115,8 @@ def _complete_tracked_recommendations(
                             published_before=published_before,
                             release_status=release_status,
                             length=length,
+                            owned_only=owned_only,
+                            book_format=book_format,
                         )
                     ]
                     non_recommended = [
@@ -7006,6 +7128,8 @@ def _complete_tracked_recommendations(
                             published_before=published_before,
                             release_status=release_status,
                             length=length,
+                            owned_only=owned_only,
+                            book_format=book_format,
                         )
                     ]
                 if series_mode or (search and search.strip()):
@@ -7488,6 +7612,8 @@ def tracked_recommendations_page(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    owned_only: bool = False,
+    book_format: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -7519,6 +7645,8 @@ def tracked_recommendations_page(
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,
+        owned_only=owned_only,
+        book_format=book_format,
         connection=connection,
         recommended_limit=recommended_limit,
         identity_context=identity_context,
@@ -7555,6 +7683,8 @@ def tracked_recommendations(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    owned_only: bool = False,
+    book_format: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -7589,6 +7719,8 @@ def tracked_recommendations(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            owned_only=owned_only,
+            book_format=book_format,
             connection=connection,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -7629,6 +7761,8 @@ def tracked_recommendations(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            owned_only=owned_only,
+            book_format=book_format,
             connection=read_con,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -8421,6 +8555,7 @@ def reading_history():
                     "r.source,r.created_at,r.openlibrary_work_id,"
                     "r.additional_authors,r.review,"
                     "r.exclude_from_recommendations,r.tags,r.page_count,"
+                    "r.owned,r.book_format,"
                     "m.read_id AS rm_read_id,"
                     "m.verified_work_id AS rm_verified_work_id,"
                     "m.identity_provider AS rm_identity_provider,"
@@ -8440,7 +8575,7 @@ def reading_history():
                 for item in connection.execute(
                     "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
                     "openlibrary_work_id,additional_authors,review,"
-                    "exclude_from_recommendations,tags,page_count FROM reads "
+                    "exclude_from_recommendations,tags,page_count,owned,book_format FROM reads "
                     f"ORDER BY {READS_RECENT_ORDER_SQL}"
                 ).fetchall()
             ]
@@ -8578,6 +8713,8 @@ def reading_history():
                         raw.get("exclude_from_recommendations")
                     ),
                     "tags": normalize_personal_tags(_parse_json_list(raw.get("tags"))),
+                    "owned": bool(raw.get("owned")),
+                    "book_format": normalize_book_format(raw.get("book_format")),
                     "page_count": parse_page_count(raw.get("page_count")),
                     "genres": verified_genres,
                     "series_label": series_meta.series_label,
@@ -8773,6 +8910,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     review_updated = "review" in payload.model_fields_set
     exclude_updated = "exclude_from_recommendations" in payload.model_fields_set
     tags_updated = "tags" in payload.model_fields_set
+    owned_updated = "owned" in payload.model_fields_set
+    book_format_updated = "book_format" in payload.model_fields_set
     affects_scoring = rating_updated or read_at_updated or exclude_updated
     normalized_read_at = (
         _normalize_read_at_input(payload.read_at, payload.timezone)
@@ -8800,6 +8939,16 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             else normalize_personal_tags(_parse_json_list(existing["tags"]))
         )
         new_tags_json = json.dumps(new_tags, ensure_ascii=False)
+        new_owned = (
+            int(bool(payload.owned))
+            if owned_updated
+            else int(bool(existing["owned"]))
+        )
+        new_book_format = (
+            payload.book_format
+            if book_format_updated
+            else normalize_book_format(existing["book_format"])
+        )
         new_source = str(existing["source"] or "manual")
         if new_source == "demo":
             new_source = "manual_history"
@@ -8807,8 +8956,18 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             new_source = "manual_history"
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, source=?, review=?, "
-            "exclude_from_recommendations=?, tags=? WHERE id=?",
-            (new_rating, new_read_at, new_source, new_review, new_exclude, new_tags_json, read_id),
+            "exclude_from_recommendations=?, tags=?, owned=?, book_format=? WHERE id=?",
+            (
+                new_rating,
+                new_read_at,
+                new_source,
+                new_review,
+                new_exclude,
+                new_tags_json,
+                new_owned,
+                new_book_format,
+                read_id,
+            ),
         )
         if rating_updated or read_at_updated or review_updated:
             sync_latest_completion_from_read(
@@ -8877,6 +9036,8 @@ def _serialize_reading_history_read_row(
             updated.get("exclude_from_recommendations")
         ),
         "tags": normalize_personal_tags(_parse_json_list(updated.get("tags"))),
+        "owned": bool(updated.get("owned")),
+        "book_format": normalize_book_format(updated.get("book_format")),
         "completions": completions,
     }
 
@@ -11715,6 +11876,8 @@ def _recommendation_rows(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    owned_only: bool = False,
+    book_format: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
     suppressed_shelf_index: WorkIdentityIndex | None = None,
@@ -11887,6 +12050,8 @@ def _recommendation_rows(
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
+    clean_owned_only = bool(owned_only)
+    clean_book_format = _validate_book_format_query(book_format)
     raw_started_series = (
         getattr(read_identity_index, "started_series", None)
         or StartedSeriesIndex.empty()
@@ -11915,6 +12080,8 @@ def _recommendation_rows(
         or clean_length is not None
         or clean_series_mode is not None
         or clean_author_familiarity is not None
+        or clean_owned_only
+        or clean_book_format is not None
     )
     visible = []
     seen_recommendations = WorkIdentityIndex()
@@ -12031,6 +12198,8 @@ def _recommendation_rows(
                 author_familiarity=clean_author_familiarity,
                 read_author_keys=read_author_keys,
                 followed_author_keys=followed_keys,
+                owned_only=clean_owned_only,
+                book_format=clean_book_format,
             )
         ]
     if similar_to_read is not None or similar_to_candidate is not None:
@@ -12255,6 +12424,8 @@ def recommendation_list(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    owned_only: bool = False,
+    book_format: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
@@ -12294,6 +12465,8 @@ def recommendation_list(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            owned_only=owned_only,
+            book_format=book_format,
             identity_context=identity_context,
             decision_index=decision_index,
             suppressed_shelf_index=suppressed_shelf_index,
@@ -12316,6 +12489,8 @@ def recommendation_list(
                 length=length,
                 series_mode=series_mode,
                 author_familiarity=author_familiarity,
+                owned_only=owned_only,
+                book_format=book_format,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 suppressed_shelf_index=suppressed_shelf_index,
@@ -12349,6 +12524,8 @@ def recommendation_list(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            owned_only=owned_only,
+            book_format=book_format,
             identity_context=identity_context,
             decision_index=decision_index,
             suppressed_shelf_index=suppressed_shelf_index,
@@ -12366,6 +12543,8 @@ def recommendation_list(
         item["_raw_genres"] = raw_genres
         item["genres"] = normalize_subjects(raw_genres, limit=8)
         item["tags"] = normalize_personal_tags(_parse_json_list(item.get("tags")))
+        item["owned"] = bool(item.get("owned"))
+        item["book_format"] = normalize_book_format(item.get("book_format"))
         item["explanation"] = normalize_explanation_items(
             _parse_json_list(item.get("explanation")),
             genres=item["genres"],
@@ -12405,6 +12584,8 @@ def recommendations(
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
+    owned_only: Annotated[bool, Query()] = False,
+    book_format: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
         Query(
@@ -12425,6 +12606,7 @@ def recommendations(
     )
     clean_release_status = _validate_release_status_query(release_status)
     clean_length = _validate_length_query(length)
+    clean_book_format = _validate_book_format_query(book_format)
     page_summary: dict[str, Any] = {}
     values, run_id, has_more = tracked_recommendations_page(
         status=status,
@@ -12442,6 +12624,8 @@ def recommendations(
         published_after=clean_published_after,
         published_before=clean_published_before,
         release_status=clean_release_status,
+        owned_only=owned_only,
+        book_format=clean_book_format,
         include_imported=status in {"saved", "imported", "all"},
         page_summary=page_summary,
         seed_run_id=seed_run_id,
@@ -12493,6 +12677,10 @@ def _mark_candidate_read_in_connection(
     read_at_provided: bool = False,
     review: str | None = None,
     review_provided: bool = False,
+    owned: bool | None = None,
+    owned_provided: bool = False,
+    book_format: str | None = None,
+    book_format_provided: bool = False,
     strip_unverified_read_isbn: str = "",
 ):
     demo_existing = con.execute(
@@ -12528,6 +12716,8 @@ def _mark_candidate_read_in_connection(
             for ev in existing_read_events
         )
     candidate_tags = normalize_personal_tags(_parse_json_list(candidate_dict.get("tags")))
+    candidate_owned = int(bool(candidate_dict.get("owned")))
+    candidate_format = normalize_book_format(candidate_dict.get("book_format"))
     if not existing_is_real:
         target_source = "manual_history" if historical else "manual"
         target_rating = rating
@@ -12536,11 +12726,21 @@ def _mark_candidate_read_in_connection(
             if (historical or read_at_provided or read_at is not None)
             else now_iso
         )
+        target_owned = (
+            int(bool(owned))
+            if owned_provided and owned is not None
+            else candidate_owned
+        )
+        target_book_format = (
+            normalize_book_format(book_format)
+            if book_format_provided
+            else candidate_format
+        )
         cursor = con.execute(
             "INSERT INTO reads(title,author,rating,read_at,isbn,source,"
-            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,tags) "
+            "openlibrary_work_id,openlibrary_lookup_attempted_at,review,tags,owned,book_format) "
             "VALUES(?,?,?,?,?,?,?,"
-            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?)",
+            "CASE WHEN ?!='' THEN CURRENT_TIMESTAMP ELSE NULL END,?,?,?,?)",
             (
                 candidate["title"],
                 candidate["author"],
@@ -12552,6 +12752,8 @@ def _mark_candidate_read_in_connection(
                 openlibrary_work_id,
                 review or "",
                 json.dumps(candidate_tags, ensure_ascii=False),
+                target_owned,
+                target_book_format,
             ),
         )
         read_row_id = int(cursor.lastrowid)
@@ -12596,8 +12798,20 @@ def _mark_candidate_read_in_connection(
         )
         existing_tags = normalize_personal_tags(_parse_json_list(existing.get("tags")))
         target_tags = normalize_personal_tags([*existing_tags, *candidate_tags])
+        existing_owned = int(bool(existing.get("owned")))
+        target_owned = (
+            int(bool(owned))
+            if owned_provided and owned is not None
+            else (1 if (existing_owned or candidate_owned) else 0)
+        )
+        existing_book_format = normalize_book_format(existing.get("book_format"))
+        target_book_format = (
+            normalize_book_format(book_format)
+            if book_format_provided
+            else (existing_book_format or candidate_format)
+        )
         con.execute(
-            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, tags=? WHERE id=?",
+            "UPDATE reads SET rating=?, read_at=?, isbn=?, source=?, review=?, tags=?, owned=?, book_format=? WHERE id=?",
             (
                 target_rating,
                 target_read_at,
@@ -12605,6 +12819,8 @@ def _mark_candidate_read_in_connection(
                 target_source,
                 target_review,
                 json.dumps(target_tags, ensure_ascii=False),
+                target_owned,
+                target_book_format,
                 read_row_id,
             ),
         )
@@ -12617,7 +12833,7 @@ def _mark_candidate_read_in_connection(
             source=target_source,
         )
     read = con.execute(
-        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags "
+        "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format "
         "FROM reads WHERE id=?",
         (read_row_id,),
     ).fetchone()
@@ -12629,7 +12845,7 @@ def _mark_candidate_read_in_connection(
             (openlibrary_work_id, read["id"]),
         )
         read = con.execute(
-            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags "
+            "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format "
             "FROM reads WHERE id=?",
             (read["id"],),
         ).fetchone()
@@ -13237,6 +13453,44 @@ def update_candidate_tags(candidate_id: int, payload: CandidateTagsIn):
     }
 
 
+@app.put("/api/recommendations/{candidate_id}/metadata")
+def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
+    """Update owned status and/or book format on a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    owned_updated = "owned" in payload.model_fields_set
+    book_format_updated = "book_format" in payload.model_fields_set
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status, owned, book_format FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        next_owned = (
+            int(bool(payload.owned))
+            if owned_updated
+            else int(bool(existing["owned"]))
+        )
+        next_book_format = (
+            payload.book_format
+            if book_format_updated
+            else normalize_book_format(existing["book_format"])
+        )
+        con.execute(
+            "UPDATE candidates SET owned=?, book_format=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (next_owned, next_book_format, candidate_id),
+        )
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "owned": bool(next_owned),
+        "book_format": next_book_format,
+        "status": status,
+        "job_id": None,
+    }
+
+
 def _compact_shortlist_positions_in_connection(con) -> list[dict[str, int]]:
     ranked_rows = con.execute(
         "SELECT id, shortlist_position FROM candidates "
@@ -13659,12 +13913,17 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         if "read_at" in payload.model_fields_set
         else None
     )
+    normalized_book_format = (
+        _validate_book_format_input(payload.book_format)
+        if "book_format" in payload.model_fields_set
+        else None
+    )
     with transaction() as con:
         quality_projection = _candidate_quality_identity_projection(
             con, exclude_quarantined=True
         )
         candidate = con.execute(
-            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,{quality_projection} "
+            f"SELECT c.id,c.title,c.author,c.source_url,c.isbn13,c.isbn10,c.tags,c.owned,c.book_format,{quality_projection} "
             "FROM candidates c LEFT JOIN candidate_quality q ON q.candidate_id=c.id "
             "WHERE c.id=?",
             (candidate_id,),
@@ -13703,6 +13962,10 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             read_at_provided="read_at" in payload.model_fields_set,
             review=payload.review,
             review_provided="review" in payload.model_fields_set,
+            owned=payload.owned,
+            owned_provided="owned" in payload.model_fields_set,
+            book_format=normalized_book_format,
+            book_format_provided="book_format" in payload.model_fields_set,
             strip_unverified_read_isbn=(
                 unverified_quality_isbn13
                 if unverified_quality_isbn13 and not prior_read_had_quality_isbn
@@ -13739,12 +14002,17 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             if cid != candidate_id
         ]
         if transitioned_shortlist_ids:
-            refreshed_tags_row = con.execute(
-                "SELECT tags FROM reads WHERE id=?",
+            refreshed_meta_row = con.execute(
+                "SELECT tags, owned, book_format FROM reads WHERE id=?",
                 (read_id,),
             ).fetchone()
-            if refreshed_tags_row is not None:
-                read = {**dict(read), "tags": refreshed_tags_row["tags"]}
+            if refreshed_meta_row is not None:
+                read = {
+                    **dict(read),
+                    "tags": refreshed_meta_row["tags"],
+                    "owned": refreshed_meta_row["owned"],
+                    "book_format": refreshed_meta_row["book_format"],
+                }
         _compact_shortlist_positions_in_connection(con)
         reconcile_hidden_candidates(
             con,
@@ -13780,6 +14048,8 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "created_at": read["created_at"],
         "review": str(read["review"] or ""),
         "tags": normalize_personal_tags(_parse_json_list(read["tags"])),
+        "owned": bool(read["owned"]),
+        "book_format": normalize_book_format(read["book_format"]),
         "job_id": job_id,
         "read_work_identities_job_id": read_work_identities_job_id,
         "read_metadata_job_id": read_metadata_job_id,
@@ -18699,6 +18969,8 @@ def api_recommendations(
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
+    owned_only: Annotated[bool, Query()] = False,
+    book_format: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
         Query(
@@ -18725,8 +18997,15 @@ def api_recommendations(
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,
+        owned_only=owned_only,
+        book_format=book_format,
         seed_run_id=seed_run_id,
     )
+
+
+@api_v1.put("/recommendations/{candidate_id}/metadata")
+def api_update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
+    return update_candidate_metadata(candidate_id, payload)
 
 
 @api_v1.post("/recommendations/bulk-feedback")

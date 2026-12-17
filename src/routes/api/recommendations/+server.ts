@@ -102,6 +102,34 @@ const querySchema = z
         })
         .optional(),
     ),
+    owned_only: z.preprocess(
+      (value) => {
+        if (value === undefined || value === null || value === "") return undefined;
+        if (typeof value === "boolean") return value;
+        if (typeof value === "string") {
+          const cleaned = value.trim().toLowerCase();
+          if (cleaned === "1" || cleaned === "true" || cleaned === "yes" || cleaned === "on") {
+            return true;
+          }
+          if (cleaned === "0" || cleaned === "false" || cleaned === "no" || cleaned === "off") {
+            return false;
+          }
+        }
+        return value;
+      },
+      z.boolean({ message: "owned_only must be a boolean." }).optional(),
+    ),
+    book_format: z.preprocess(
+      (value) =>
+        typeof value === "string"
+          ? value.trim().toLowerCase() || undefined
+          : value,
+      z
+        .enum(["print", "ebook", "audiobook"], {
+          message: "Invalid book_format filter. Choose print, ebook, or audiobook.",
+        })
+        .optional(),
+    ),
   })
   .refine(
     (data) =>
@@ -138,7 +166,9 @@ export const GET: RequestHandler = async ({ url }) => {
       (issue) =>
         issue.path[0] === "published_after" ||
         issue.path[0] === "published_before" ||
-        issue.path[0] === "release_status",
+        issue.path[0] === "release_status" ||
+        issue.path[0] === "owned_only" ||
+        issue.path[0] === "book_format",
     );
     return Response.json(
       { message: specificIssue?.message ?? "Choose a valid recommendation page." },
@@ -186,6 +216,12 @@ export const GET: RequestHandler = async ({ url }) => {
   }
   if (parsed.data.release_status && parsed.data.release_status !== "all") {
     params.set("release_status", parsed.data.release_status);
+  }
+  if (parsed.data.owned_only) {
+    params.set("owned_only", "true");
+  }
+  if (parsed.data.book_format) {
+    params.set("book_format", parsed.data.book_format);
   }
   try {
     const { data, headers } = await engineWithHeaders<UpstreamRecommendationsPage>(

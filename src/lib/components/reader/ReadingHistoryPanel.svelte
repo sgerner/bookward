@@ -173,6 +173,12 @@
     normalizeReadReview,
   } from "#lib/reading-history-reviews.js";
   import {
+    BOOK_FORMAT_OPTIONS,
+    normalizeBookFormat,
+    type BookFormat,
+    type BookFormatFilter,
+  } from "#lib/book-format.js";
+  import {
     MAX_PERSONAL_TAGS,
     MAX_PERSONAL_TAG_LENGTH,
     addPersonalTag,
@@ -217,6 +223,7 @@
     markCachedReadingHistoryDate,
     markCachedReadingHistoryItem,
     markCachedReadingHistoryScoreRefreshNeeded,
+    markCachedReadingHistoryMetadata,
     markCachedReadingHistoryTags,
     notifyCachedReadingHistoryItems,
     subscribeCachedReadingHistoryItems,
@@ -391,6 +398,10 @@
     "all",
   );
   let readingHistoryTagFilter = $state("all");
+  let readingHistoryOwnedOnly = $state(false);
+  let readingHistoryFormatFilter = $state<BookFormatFilter>("");
+  let pendingReadMetadataIds = $state<Set<number>>(new Set());
+  let readMetadataErrors = $state<Record<number, string>>({});
   let readingHistorySort = $state<ReadingHistorySort>("recent");
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
@@ -1271,6 +1282,93 @@
     }
   }
 
+  async function persistReadOwnedAndFormat(
+    item: ReadingHistoryItem,
+    patch: { owned?: boolean; book_format?: BookFormat | null },
+  ) {
+    if (pendingReadMetadataIds.has(item.id)) return;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const nextPending = new Set(pendingReadMetadataIds);
+    nextPending.add(item.id);
+    pendingReadMetadataIds = nextPending;
+    if (item.id in readMetadataErrors) {
+      const nextErrors = { ...readMetadataErrors };
+      delete nextErrors[item.id];
+      readMetadataErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify(patch),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        item?: { owned?: boolean; book_format?: BookFormat | null };
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Book ownership and format could not be saved.",
+          ),
+        );
+      }
+      const persistedOwned =
+        payload.item?.owned !== undefined
+          ? Boolean(payload.item.owned)
+          : patch.owned !== undefined
+            ? patch.owned
+            : Boolean(item.owned);
+      const persistedFormat =
+        payload.item && "book_format" in payload.item
+          ? normalizeBookFormat(payload.item.book_format)
+          : patch.book_format !== undefined
+            ? patch.book_format
+            : normalizeBookFormat(item.book_format);
+      markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
+        owned: persistedOwned,
+        book_format: persistedFormat,
+      });
+      if (patch.owned !== undefined) {
+        announceActionSuccess(
+          persistedOwned
+            ? `Marked ${item.title} as owned.`
+            : `Marked ${item.title} as not owned.`,
+        );
+      } else if (patch.book_format !== undefined) {
+        announceActionSuccess(
+          persistedFormat
+            ? `Updated format for ${item.title} to ${persistedFormat}.`
+            : `Cleared format for ${item.title}.`,
+        );
+      }
+    } catch (error) {
+      if (isStale()) return;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Book ownership and format could not be saved.",
+      );
+      readMetadataErrors = { ...readMetadataErrors, [item.id]: errorMessage };
+      announceActionError(errorMessage);
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingReadMetadataIds);
+        remaining.delete(item.id);
+        pendingReadMetadataIds = remaining;
+      }
+    }
+  }
+
   async function submitReadTagAdd(item: ReadingHistoryItem) {
     const generation = readingHistoryGeneration;
     const requestCacheKey = activeCacheKey;
@@ -1832,6 +1930,9 @@
         (readingHistorySeriesFilter === null ||
           item.series_key === readingHistorySeriesFilter) &&
         matchesExclusion &&
+        (!readingHistoryOwnedOnly || Boolean(item.owned)) &&
+        (!readingHistoryFormatFilter ||
+          normalizeBookFormat(item.book_format) === readingHistoryFormatFilter) &&
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter) &&
         (activeReadingHistoryTagFilter === "all" ||
@@ -1942,6 +2043,8 @@
         decisionsSearch.trim() ||
           hasActiveTasteFilters ||
           readingHistoryExclusionFilter !== "all" ||
+          readingHistoryOwnedOnly ||
+          Boolean(readingHistoryFormatFilter) ||
           activeReadingHistorySourceFilter !== "all" ||
           activeReadingHistoryTagFilter !== "all",
       ),
@@ -2420,6 +2523,10 @@
       readingHistorySeriesFilter = null;
       readingHistoryExclusionFilter = "all";
       readingHistoryTagFilter = "all";
+      readingHistoryOwnedOnly = false;
+      readingHistoryFormatFilter = "";
+      pendingReadMetadataIds = new Set();
+      readMetadataErrors = {};
       expandedReadingDetails = [];
       unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
         nextCacheKey,
@@ -3052,6 +3159,20 @@
         <option value="excluded">Excluded from recs</option>
       </LabeledSelect>
       <LabeledSelect
+        id="reading-history-format-filter"
+        class="block text-sm font-medium text-surface-800-200"
+        selectClass={`select mt-2 min-h-10 w-full ${readingHistoryFormatFilter ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+        label="Format"
+        srLabel="for read books"
+        bind:value={readingHistoryFormatFilter}
+        onchange={() => (immediate = false)}
+      >
+        <option value="">Any format</option>
+        {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
+          <option value={opt.value}>{opt.label}</option>
+        {/each}
+      </LabeledSelect>
+      <LabeledSelect
         class="block text-sm font-medium text-surface-800-200"
         selectClass="select mt-2 min-h-10 w-full preset-tonal-surface"
         label="Sort by"
@@ -3067,6 +3188,38 @@
         <option value="title">Title A–Z</option>
         <option value="author">Author A–Z</option>
       </LabeledSelect>
+    </div>
+    <div class="mb-5 flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        data-reading-history-owned-only
+        aria-pressed={readingHistoryOwnedOnly}
+        class={`btn btn-sm btn-reflow min-h-10 border ${
+          readingHistoryOwnedOnly
+            ? "border-primary-500/60 preset-tonal-primary"
+            : "border-surface-400-600/40 preset-tonal-surface"
+        }`}
+        onclick={() => {
+          readingHistoryOwnedOnly = !readingHistoryOwnedOnly;
+          immediate = false;
+        }}
+      >
+        Owned only
+      </button>
+      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter}
+        <button
+          type="button"
+          data-clear-reading-history-owned-format
+          class="focus-ring inline-flex min-h-9 items-center rounded-md px-2 text-xs font-medium text-primary-700-300 underline-offset-2 hover:underline"
+          onclick={() => {
+            readingHistoryOwnedOnly = false;
+            readingHistoryFormatFilter = "";
+            immediate = false;
+          }}
+        >
+          Clear owned/format filter
+        </button>
+      {/if}
     </div>
   {/if}
   {#if readingHistoryScoreState === "loading"}
@@ -3152,6 +3305,10 @@
         {@const newReadthroughDraft = newReadthroughDrafts[item.id] ?? { read_at: "", rating: null, review: "" }}
         {@const editingCompletion = editingCompletionByReadId[item.id]}
         {@const completionPending = pendingCompletionReadIds.has(item.id)}
+        {@const readOwned = Boolean(item.owned)}
+        {@const readFormat = normalizeBookFormat(item.book_format) ?? ""}
+        {@const readMetaPending = pendingReadMetadataIds.has(item.id)}
+        {@const readMetaError = readMetadataErrors[item.id] ?? ""}
         <article class="card min-w-0 preset-tonal-success p-4">
           <div class="flex flex-wrap items-start gap-3">
             <span class="grid size-9 shrink-0 place-items-center preset-tonal-primary"><BookOpen size={16} /></span>
@@ -3292,6 +3449,47 @@
               onchange={(nextRating, trigger, clearedViaButton) =>
                 void ratingSession.controller.update(item, nextRating, "history", trigger, clearedViaButton)}
             />
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-read-owned-toggle={item.id}
+                aria-pressed={readOwned}
+                aria-busy={readMetaPending}
+                disabled={readMetaPending}
+                aria-label={readOwned
+                  ? `Owned · Mark ${item.title} as not owned`
+                  : `Mark ${item.title} as owned`}
+                class={`btn btn-xs btn-reflow min-h-9 border ${
+                  readOwned
+                    ? "border-primary-500/60 preset-tonal-primary"
+                    : "border-surface-400-600/40 preset-tonal-surface"
+                }`}
+                onclick={() => void persistReadOwnedAndFormat(item, { owned: !readOwned })}
+              >
+                {readOwned ? "Owned" : "Not owned"}
+              </button>
+              <select
+                data-read-format-select={item.id}
+                aria-label={`Reading format for ${item.title}`}
+                disabled={readMetaPending}
+                value={readFormat}
+                onchange={(event) => {
+                  const nextVal = (event.currentTarget as HTMLSelectElement).value;
+                  void persistReadOwnedAndFormat(item, {
+                    book_format: normalizeBookFormat(nextVal),
+                  });
+                }}
+                class="select min-h-9 flex-1 basis-28 rounded-lg px-2 py-1 text-xs preset-tonal-surface"
+              >
+                <option value="">Format…</option>
+                {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
+                  <option value={opt.value}>{opt.label}</option>
+                {/each}
+              </select>
+            </div>
+            {#if readMetaError}
+              <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{readMetaError}</p>
+            {/if}
             <button
               type="button"
               data-exclude-recs-toggle={item.id}
@@ -3945,8 +4143,8 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || Boolean(readingHistoryFormatFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || Boolean(readingHistoryFormatFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, format, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
         {#if hasActiveTasteFilters}
           <button
             type="button"

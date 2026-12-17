@@ -1208,6 +1208,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         HARDCOVER_FABLE_SHELF_SOURCES_MIGRATION_VERSION,
         LIBRARR_IMPORTS_METADATA_MIGRATION_VERSION,
         MIGRATIONS,
+        OWNED_FORMAT_MIGRATION_VERSION,
         PAGE_COUNT_MIGRATION_VERSION,
         PERSONAL_TAGS_MIGRATION_VERSION,
         READ_COMPLETIONS_MIGRATION_VERSION,
@@ -1232,6 +1233,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         < PERSONAL_TAGS_MIGRATION_VERSION
         < READ_COMPLETIONS_MIGRATION_VERSION
         < SHORTLIST_POSITION_MIGRATION_VERSION
+        < OWNED_FORMAT_MIGRATION_VERSION
         == MIGRATIONS[-1][0]
         == len(MIGRATIONS)
     )

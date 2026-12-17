@@ -162,6 +162,7 @@ READS_EXCLUDE_FROM_RECOMMENDATIONS_MIGRATION_VERSION = 52
 PERSONAL_TAGS_MIGRATION_VERSION = 53
 READ_COMPLETIONS_MIGRATION_VERSION = 54
 SHORTLIST_POSITION_MIGRATION_VERSION = 55
+OWNED_FORMAT_MIGRATION_VERSION = 56
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2489,6 +2490,15 @@ MIGRATIONS = [
         CREATE INDEX IF NOT EXISTS idx_candidates_shortlist_position
             ON candidates(shortlist_position)
             WHERE status IN ('saved', 'imported');
+        """,
+    ),
+    (
+        OWNED_FORMAT_MIGRATION_VERSION,
+        """
+        ALTER TABLE reads ADD COLUMN owned INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE reads ADD COLUMN book_format TEXT;
+        ALTER TABLE candidates ADD COLUMN owned INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE candidates ADD COLUMN book_format TEXT;
         """,
     ),
 ]

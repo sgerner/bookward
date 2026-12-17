@@ -16,6 +16,7 @@ import {
   formatRatingConfirmation,
   type ReadingHistoryCommittedPatch,
 } from "#lib/reading-history-ratings.js";
+import type { BookFormat } from "#lib/book-format.js";
 import type { ReadingHistoryItem } from "./types.js";
 
 export type CommittedReadingHistoryPatch = Partial<
@@ -339,6 +340,43 @@ export function markCachedReadingHistoryTags(
       ...item,
       tags: [...tags],
       ...(source !== undefined ? { source } : {}),
+    };
+  }
+  if (!nextItems) return;
+  entry.items = nextItems;
+  notifyCachedReadingHistoryItems(cacheKey);
+}
+
+export function markCachedReadingHistoryMetadata(
+  cacheKey: object,
+  id: number,
+  patch: { owned?: boolean; book_format?: BookFormat | null },
+) {
+  const entry = readingHistoryCache.get(cacheKey);
+  if (!entry || entry.items.length === 0) return;
+  let nextItems: ReadingHistoryItem[] | null = null;
+  for (let i = 0; i < entry.items.length; i += 1) {
+    const item = entry.items[i];
+    if (item.id !== id) continue;
+    const nextOwned =
+      patch.owned !== undefined ? Boolean(patch.owned) : Boolean(item.owned);
+    const nextFormat =
+      patch.book_format !== undefined
+        ? patch.book_format
+        : (item.book_format ?? null);
+    if (
+      Boolean(item.owned) === nextOwned &&
+      (item.book_format ?? null) === nextFormat
+    ) {
+      continue;
+    }
+    if (!nextItems) {
+      nextItems = entry.items.slice();
+    }
+    nextItems[i] = {
+      ...item,
+      owned: nextOwned,
+      book_format: nextFormat,
     };
   }
   if (!nextItems) return;

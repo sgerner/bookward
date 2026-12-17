@@ -59,6 +59,13 @@
   import ToggleButtonGroup from "#lib/components/ToggleButtonGroup.svelte";
   import type { ApiTokenCopyStatus } from "#lib/api-token-clipboard.js";
   import {
+    BOOK_FORMAT_OPTIONS,
+    normalizeBookFormat,
+    normalizeBookFormatFilter,
+    type BookFormat,
+    type BookFormatFilter,
+  } from "#lib/book-format.js";
+  import {
     buildFollowedAuthorKeySet,
     buildMutedAuthorKeySet,
     extractPrimaryFollowedAuthor,
@@ -657,6 +664,22 @@
     untrack(() =>
       initialUrlState.view === "saved"
         ? (initialUrlState.tag ?? initialUrlState.savedTag ?? "")
+        : "",
+    ),
+  );
+  let savedOwnedOnly = $state(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? Boolean(initialUrlState.ownedOnly ?? initialUrlState.savedOwnedOnly)
+        : false,
+    ),
+  );
+  let savedBookFormat = $state<BookFormatFilter>(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? normalizeBookFormatFilter(
+            initialUrlState.bookFormat ?? initialUrlState.savedBookFormat,
+          )
         : "",
     ),
   );
@@ -1302,6 +1325,11 @@
   let bookTagsEpoch = 0;
   let bookSavedAtOverrides = $state<Record<number, string | null>>({});
   let bookShortlistPositionOverrides = $state<Record<number, number | null>>({});
+  let bookOwnedOverrides = $state<Record<number, boolean>>({});
+  let bookFormatOverrides = $state<Record<number, BookFormat | null>>({});
+  let pendingBookMetadataIds = $state<Set<number>>(new Set());
+  let bookMetadataErrors = $state<Record<number, string>>({});
+  let bookMetadataEpoch = 0;
   let shortlistPositionDrafts = $state<Record<number, string>>({});
   let shortlistPositionErrors = $state<Record<number, string>>({});
   let pendingShortlistPosition = $state(false);
@@ -1489,6 +1517,8 @@
       authorFamiliarity?: AuthorFamiliarity;
       length?: BookLengthBucket;
       tag?: string;
+      ownedOnly?: boolean;
+      bookFormat?: BookFormatFilter;
     },
   ) {
     if (typeof window === "undefined") return;
@@ -1563,6 +1593,18 @@
         : targetView === "saved"
           ? savedTag
           : "";
+    const nextOwnedOnly =
+      overrides && "ownedOnly" in overrides && overrides.ownedOnly !== undefined
+        ? Boolean(overrides.ownedOnly)
+        : targetView === "saved"
+          ? savedOwnedOnly
+          : false;
+    const nextBookFormat =
+      overrides && "bookFormat" in overrides && overrides.bookFormat !== undefined
+        ? normalizeBookFormatFilter(overrides.bookFormat)
+        : targetView === "saved"
+          ? savedBookFormat
+          : "";
     const currentLocation = new URL(window.location.href);
     const nextUrl = buildViewUrl(currentLocation, {
       view: targetView,
@@ -1582,6 +1624,8 @@
       authorFamiliarity: nextAuthorFamiliarity,
       length: nextLength,
       tag: targetView === "saved" ? nextTag : "",
+      ownedOnly: targetView === "saved" ? nextOwnedOnly : false,
+      bookFormat: targetView === "saved" ? nextBookFormat : "",
       clearDigestPeriod: !digestMode,
     });
     if (nextUrl.href !== currentLocation.href) {
@@ -1689,6 +1733,15 @@
   function setSavedTag(value: string) {
     savedTag = value;
     syncViewFilterUrl("saved", { tag: value });
+  }
+  function setSavedOwnedOnly(value: boolean) {
+    savedOwnedOnly = value;
+    syncViewFilterUrl("saved", { ownedOnly: value });
+  }
+  function setSavedBookFormat(value: string) {
+    const normalized = normalizeBookFormatFilter(value);
+    savedBookFormat = normalized;
+    syncViewFilterUrl("saved", { bookFormat: normalized });
   }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
@@ -1814,6 +1867,8 @@
     selectedAuthorFamiliarity: AuthorFamiliarity = "all",
     selectedReleaseStatus: ReleaseStatus = "all",
     selectedTag = "",
+    ownedOnly = false,
+    selectedBookFormat: BookFormatFilter = "",
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
@@ -1877,6 +1932,9 @@
       (!genre ||
         book.genres.some((item) => item.trim().toLowerCase() === genre)) &&
       (!selectedTag.trim() || hasPersonalTag(tags, selectedTag)) &&
+      (!ownedOnly || book.owned === true) &&
+      (!selectedBookFormat ||
+        normalizeBookFormat(book.book_format) === selectedBookFormat) &&
       (!excluded ||
         excluded.size === 0 ||
         !book.genres.some((item) => excluded.has(item.trim().toLowerCase()))) &&
@@ -1895,12 +1953,17 @@
     const tags = bookTagsOverrides[book.id];
     const savedAtOverride = bookSavedAtOverrides[book.id];
     const shortlistPosOverride = bookShortlistPositionOverrides[book.id];
+    const ownedOverride = bookOwnedOverrides[book.id];
+    const formatOverride =
+      book.id in bookFormatOverrides ? bookFormatOverrides[book.id] : undefined;
     const patched =
       status === undefined &&
       note === undefined &&
       tags === undefined &&
       savedAtOverride === undefined &&
-      shortlistPosOverride === undefined
+      shortlistPosOverride === undefined &&
+      ownedOverride === undefined &&
+      formatOverride === undefined
         ? book
         : {
             ...book,
@@ -1910,6 +1973,10 @@
             ...(savedAtOverride !== undefined ? { saved_at: savedAtOverride } : {}),
             ...(shortlistPosOverride !== undefined
               ? { shortlist_position: shortlistPosOverride }
+              : {}),
+            ...(ownedOverride !== undefined ? { owned: ownedOverride } : {}),
+            ...(formatOverride !== undefined
+              ? { book_format: formatOverride }
               : {}),
           };
     return normalizeBookProvenance(patched);
@@ -1925,12 +1992,17 @@
     const tags = bookTagsOverrides[book.id];
     const savedAtOverride = bookSavedAtOverrides[book.id];
     const shortlistPosOverride = bookShortlistPositionOverrides[book.id];
+    const ownedOverride = bookOwnedOverrides[book.id];
+    const formatOverride =
+      book.id in bookFormatOverrides ? bookFormatOverrides[book.id] : undefined;
     const nextBook =
       status === undefined &&
       note === undefined &&
       tags === undefined &&
       savedAtOverride === undefined &&
-      shortlistPosOverride === undefined
+      shortlistPosOverride === undefined &&
+      ownedOverride === undefined &&
+      formatOverride === undefined
         ? book
         : {
             ...book,
@@ -1940,6 +2012,10 @@
             ...(savedAtOverride !== undefined ? { saved_at: savedAtOverride } : {}),
             ...(shortlistPosOverride !== undefined
               ? { shortlist_position: shortlistPosOverride }
+              : {}),
+            ...(ownedOverride !== undefined ? { owned: ownedOverride } : {}),
+            ...(formatOverride !== undefined
+              ? { book_format: formatOverride }
               : {}),
           };
     if (nextBook.status !== "recommended") {
@@ -1992,6 +2068,11 @@
     shortlistPositionDrafts = {};
     shortlistPositionErrors = {};
     pendingShortlistPosition = false;
+    bookMetadataEpoch += 1;
+    bookOwnedOverrides = {};
+    bookFormatOverrides = {};
+    pendingBookMetadataIds = new Set();
+    bookMetadataErrors = {};
   }
   function clearBookTagError(bookId: number) {
     if (!(bookId in bookTagErrors)) return;
@@ -3058,6 +3139,8 @@
           savedAuthorFamiliarity,
           savedReleaseStatus,
           savedTag,
+          savedOwnedOnly,
+          savedBookFormat,
         ),
       ),
       shortlistSort,
@@ -3066,6 +3149,103 @@
   const shortlistFiltersHideItems = $derived(
     shortlistBooks.length < savedBooks.length,
   );
+
+  async function updateBookOwnedAndFormat(
+    book: PageBook,
+    patch: { owned?: boolean; book_format?: BookFormat | null },
+  ) {
+    if (pendingBookMetadataIds.has(book.id)) return;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const hadOwnedOverride = book.id in bookOwnedOverrides;
+    const prevOwnedOverride = bookOwnedOverrides[book.id];
+    const hadFormatOverride = book.id in bookFormatOverrides;
+    const prevFormatOverride = bookFormatOverrides[book.id];
+
+    const nextPending = new Set(pendingBookMetadataIds);
+    nextPending.add(book.id);
+    pendingBookMetadataIds = nextPending;
+    if (book.id in bookMetadataErrors) {
+      const nextErrors = { ...bookMetadataErrors };
+      delete nextErrors[book.id];
+      bookMetadataErrors = nextErrors;
+    }
+    if (patch.owned !== undefined) {
+      bookOwnedOverrides = { ...bookOwnedOverrides, [book.id]: patch.owned };
+    }
+    if (patch.book_format !== undefined) {
+      bookFormatOverrides = {
+        ...bookFormatOverrides,
+        [book.id]: patch.book_format,
+      };
+    }
+
+    try {
+      const response = await fetch(`/api/recommendations/${book.id}/metadata`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify(patch),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        owned?: boolean;
+        book_format?: BookFormat | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Book ownership and format could not be saved.",
+          ),
+        );
+      }
+      if (payload.owned !== undefined) {
+        bookOwnedOverrides = {
+          ...bookOwnedOverrides,
+          [book.id]: Boolean(payload.owned),
+        };
+      }
+      if ("book_format" in payload) {
+        bookFormatOverrides = {
+          ...bookFormatOverrides,
+          [book.id]: normalizeBookFormat(payload.book_format),
+        };
+      }
+    } catch (error) {
+      if (isStale()) return;
+      if (patch.owned !== undefined) {
+        const rolledBack = { ...bookOwnedOverrides };
+        if (hadOwnedOverride) rolledBack[book.id] = prevOwnedOverride;
+        else delete rolledBack[book.id];
+        bookOwnedOverrides = rolledBack;
+      }
+      if (patch.book_format !== undefined) {
+        const rolledBack = { ...bookFormatOverrides };
+        if (hadFormatOverride) rolledBack[book.id] = prevFormatOverride;
+        else delete rolledBack[book.id];
+        bookFormatOverrides = rolledBack;
+      }
+      const message = clientFetchErrorMessage(
+        error,
+        "Book ownership and format could not be saved.",
+      );
+      bookMetadataErrors = { ...bookMetadataErrors, [book.id]: message };
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookMetadataIds);
+        remaining.delete(book.id);
+        pendingBookMetadataIds = remaining;
+      }
+    }
+  }
 
   function clearShortlistPositionDraft(bookId: number) {
     if (!(bookId in shortlistPositionDrafts)) return;
@@ -3725,6 +3905,8 @@
         savedAuthorFamiliarity !== "all" ||
         savedReleaseStatus !== "all" ||
         Boolean(savedTag.trim()) ||
+        savedOwnedOnly ||
+        savedBookFormat !== "" ||
         savedLength !== "";
       savedSearch = "";
       savedGenre = "";
@@ -3736,6 +3918,8 @@
       savedAuthorFamiliarity = "all";
       savedReleaseStatus = "all";
       savedTag = "";
+      savedOwnedOnly = false;
+      savedBookFormat = "";
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -3748,6 +3932,8 @@
           authorFamiliarity: "all",
           length: "",
           tag: "",
+          ownedOnly: false,
+          bookFormat: "",
         });
       }
       return;
@@ -4156,6 +4342,8 @@
           : discoverAuthorFamiliarity,
       length: activeView === "saved" ? savedLength : discoverLength,
       tag: activeView === "saved" ? savedTag : "",
+      ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
+      bookFormat: activeView === "saved" ? savedBookFormat : "",
       preserveDigestPeriod,
     });
     if (
@@ -4545,6 +4733,10 @@
         savedLength,
         savedTag,
         tag: activeView === "saved" ? savedTag : "",
+        savedOwnedOnly,
+        ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
+        savedBookFormat,
+        bookFormat: activeView === "saved" ? savedBookFormat : "",
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -4583,6 +4775,16 @@
         savedTag = patch.savedTag;
       } else if (patch.tag !== undefined) {
         savedTag = patch.tag;
+      }
+      if (patch.savedOwnedOnly !== undefined) {
+        savedOwnedOnly = Boolean(patch.savedOwnedOnly);
+      } else if (patch.ownedOnly !== undefined) {
+        savedOwnedOnly = Boolean(patch.ownedOnly);
+      }
+      if (patch.savedBookFormat !== undefined) {
+        savedBookFormat = normalizeBookFormatFilter(patch.savedBookFormat);
+      } else if (patch.bookFormat !== undefined) {
+        savedBookFormat = normalizeBookFormatFilter(patch.bookFormat);
       }
       if (patch.shortlistSort !== undefined) {
         shortlistSort = normalizeShortlistSort(patch.shortlistSort);
@@ -10138,7 +10340,8 @@
     const viewHasFilter = Boolean(
       viewSearch.trim() ||
         viewGenre.trim() ||
-        (view === "saved" && savedTag.trim()) ||
+        (view === "saved" &&
+          (savedTag.trim() || savedOwnedOnly || savedBookFormat !== "")) ||
         viewLength !== "" ||
         excludedGenresForView(view).length > 0 ||
         (view === "discover" && !digestVisible
@@ -10989,6 +11192,31 @@
               {#if view === "saved"}
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
+                  selectClass={`select mt-1 min-h-11 w-full ${savedBookFormat ? "preset-tonal-primary ring-1 ring-primary-500/60" : "preset-tonal-surface"}`}
+                  label="Format"
+                  srLabel="for shortlist"
+                  bind:value={() => savedBookFormat, (next) => setSavedBookFormat(next)}
+                >
+                  <option value="">Any format</option>
+                  {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
+                    <option value={opt.value}>{opt.label}</option>
+                  {/each}
+                </LabeledSelect>
+                <button
+                  type="button"
+                  data-shortlist-owned-only
+                  aria-pressed={savedOwnedOnly}
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                    savedOwnedOnly
+                      ? "border-primary-500/60 preset-tonal-primary"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => setSavedOwnedOnly(!savedOwnedOnly)}
+                >
+                  Owned only
+                </button>
+                <LabeledSelect
+                  class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
                   selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
                   label="Sort by"
                   srLabel="for shortlist"
@@ -11803,6 +12031,53 @@
                       <p role="alert" class="mt-1 text-[11px] font-medium leading-4 text-error-600-400">{tagError}</p>
                     {/if}
                   </div>
+                {/if}
+                {#if view === "saved"}
+                  {@const bookOwned = Boolean(book.owned)}
+                  {@const bookFormat = normalizeBookFormat(book.book_format) ?? ""}
+                  {@const bookMetaPending = pendingBookMetadataIds.has(book.id)}
+                  {@const bookMetaError = bookMetadataErrors[book.id] ?? ""}
+                  <div class="flex flex-wrap items-center gap-2 pt-1" data-book-owned-format-controls={book.id}>
+                    <button
+                      type="button"
+                      data-book-owned-toggle={book.id}
+                      aria-pressed={bookOwned}
+                      aria-busy={bookMetaPending}
+                      disabled={bookMetaPending}
+                      aria-label={bookOwned
+                        ? `Owned · Mark ${book.title} as not owned`
+                        : `Mark ${book.title} as owned`}
+                      class={`btn btn-xs btn-reflow min-h-9 border ${
+                        bookOwned
+                          ? "border-primary-500/60 preset-tonal-primary"
+                          : "border-surface-400-600/40 preset-tonal-surface"
+                      }`}
+                      onclick={() => void updateBookOwnedAndFormat(book, { owned: !bookOwned })}
+                    >
+                      {bookOwned ? "Owned" : "Not owned"}
+                    </button>
+                    <select
+                      data-book-format-select={book.id}
+                      aria-label={`Format for ${book.title}`}
+                      disabled={bookMetaPending}
+                      value={bookFormat}
+                      onchange={(event) => {
+                        const nextVal = (event.currentTarget as HTMLSelectElement).value;
+                        void updateBookOwnedAndFormat(book, {
+                          book_format: normalizeBookFormat(nextVal),
+                        });
+                      }}
+                      class="select min-h-9 max-w-36 rounded-lg px-2 py-1 text-xs preset-tonal-surface"
+                    >
+                      <option value="">Format…</option>
+                      {#each BOOK_FORMAT_OPTIONS as opt (opt.value)}
+                        <option value={opt.value}>{opt.label}</option>
+                      {/each}
+                    </select>
+                  </div>
+                  {#if bookMetaError}
+                    <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{bookMetaError}</p>
+                  {/if}
                 {/if}
                 {#if book.status === "saved" || book.status === "imported" || book.status === "maybe_later" || book.status === "rejected" || book.status === "dnf"}
                   {@const savedNote = book.note ?? ""}

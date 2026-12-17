@@ -13,6 +13,7 @@ from collections.abc import Collection, Sequence
 from datetime import date
 from typing import Any, Literal
 
+from .book_format import VALID_BOOK_FORMATS, normalize_book_format
 from .identity import (
     ReadIdentityIndex,
     StartedSeriesIndex,
@@ -195,6 +196,13 @@ def _normalize_series_mode(series_mode: str | None) -> str | None:
     return None
 
 
+def _normalize_book_format_filter(book_format: str | None) -> str | None:
+    cleaned = str(book_format or "").strip().casefold()
+    if cleaned in VALID_BOOK_FORMATS:
+        return cleaned
+    return None
+
+
 def _normalize_author_familiarity(author_familiarity: str | None) -> str | None:
     cleaned = str(author_familiarity or "").strip().casefold()
     if cleaned in {"read_authors", "new_authors", "followed_authors"}:
@@ -218,6 +226,8 @@ def _matches_recommendation_filter(
     author_familiarity: str | None = None,
     read_author_keys: Collection[str] | None = None,
     followed_author_keys: Collection[str] | None = None,
+    owned_only: bool = False,
+    book_format: str | None = None,
     today: date | None = None,
 ) -> bool:
     search_norm = (search or "").strip().casefold()
@@ -226,6 +236,7 @@ def _matches_recommendation_filter(
     clean_release_status = _normalize_release_status(release_status)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
+    clean_book_format = _normalize_book_format_filter(book_format)
     excluded_norms = {
         value.strip().casefold()
         for value in (exclude_genres or ())
@@ -242,8 +253,15 @@ def _matches_recommendation_filter(
         and not length_norm
         and clean_series_mode is None
         and clean_author_familiarity is None
+        and not owned_only
+        and clean_book_format is None
     ):
         return True
+    if owned_only and not bool(item.get("owned")):
+        return False
+    if clean_book_format is not None:
+        if normalize_book_format(item.get("book_format")) != clean_book_format:
+            return False
     if published_after is not None or published_before is not None:
         release_year = _parse_publication_year(
             item.get("release_date"),
