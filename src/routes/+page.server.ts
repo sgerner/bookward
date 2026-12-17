@@ -2174,7 +2174,12 @@ export const actions: Actions = {
       recommended: "restore",
     }[status.data];
     try {
-      const result = await engine<{ decision_id?: number; status?: string }>(
+      const result = await engine<{
+        decision_id?: number;
+        status?: string;
+        shortlist_position?: unknown;
+        positions?: unknown;
+      }>(
         `/api/recommendations/${id.data}/feedback`, {
         method: "POST",
         body: JSON.stringify({ action, ...(runId ? { run_id: runId } : {}) }),
@@ -2183,6 +2188,10 @@ export const actions: Actions = {
         typeof result?.status === "string" && result.status
           ? result.status
           : status.data;
+      const shortlistPosition = parseShortlistPosition(
+        result?.shortlist_position,
+      );
+      const shortlistPositions = parseShortlistPositions(result?.positions);
       const movedToDormantNew =
         status.data === "recommended" && effectiveStatus === "new";
       const messages = {
@@ -2213,7 +2222,16 @@ export const actions: Actions = {
             }
           : {}),
         delta: {
-          books: [{ id: id.data, status: effectiveStatus }],
+          books: [
+            {
+              id: id.data,
+              status: effectiveStatus,
+              ...(shortlistPosition !== undefined
+                ? { shortlist_position: shortlistPosition }
+                : {}),
+            },
+          ],
+          ...(shortlistPositions !== undefined ? { shortlistPositions } : {}),
         },
       };
     } catch (error) {
@@ -2240,7 +2258,12 @@ export const actions: Actions = {
     }
     try {
       if (decisions.length === 1) {
-        const result = await engine<{ id?: unknown; status?: unknown }>(
+        const result = await engine<{
+          id?: unknown;
+          status?: unknown;
+          shortlist_position?: unknown;
+          positions?: unknown;
+        }>(
           `/api/recommendations/${decisions[0].id}/undo`,
           {
             method: "POST",
@@ -2256,10 +2279,23 @@ export const actions: Actions = {
           typeof result?.status === "string" && result.status.trim()
             ? result.status.trim()
             : "recommended";
+        const shortlistPosition = parseShortlistPosition(
+          result?.shortlist_position,
+        );
+        const shortlistPositions = parseShortlistPositions(result?.positions);
         return {
           message: "Decision undone.",
           delta: {
-            books: [{ id: resolvedId, status: effectiveStatus }],
+            books: [
+              {
+                id: resolvedId,
+                status: effectiveStatus,
+                ...(shortlistPosition !== undefined
+                  ? { shortlist_position: shortlistPosition }
+                  : {}),
+              },
+            ],
+            ...(shortlistPositions !== undefined ? { shortlistPositions } : {}),
           },
           ...(effectiveStatus !== "recommended"
             ? { undone_items: [{ id: resolvedId, status: effectiveStatus }] }
@@ -2267,29 +2303,52 @@ export const actions: Actions = {
         };
       }
       const result = await engine<{
-        items?: Array<{ id?: unknown; status?: unknown }>;
+        items?: Array<{
+          id?: unknown;
+          status?: unknown;
+          shortlist_position?: unknown;
+        }>;
+        positions?: unknown;
       }>("/api/recommendations/bulk-undo", {
         method: "POST",
         body: JSON.stringify({ decisions }),
       });
-      const parsedItems = Array.isArray(result?.items)
+      const parsedEntries = Array.isArray(result?.items)
         ? result.items
-            .map((item) => ({
-              id: Number(item?.id),
-              status:
-                typeof item?.status === "string" ? item.status.trim() : "",
-            }))
+            .map((item) => {
+              const id = Number(item?.id);
+              const status =
+                typeof item?.status === "string" ? item.status.trim() : "";
+              const shortlistPosition = parseShortlistPosition(
+                item?.shortlist_position,
+              );
+              return { id, status, shortlistPosition };
+            })
             .filter(
               (item) => Number.isInteger(item.id) && item.id > 0 && item.status,
             )
         : [];
+      const parsedItems = parsedEntries.map(({ id, status }) => ({
+        id,
+        status,
+      }));
       const books =
-        parsedItems.length > 0
-          ? parsedItems
+        parsedEntries.length > 0
+          ? parsedEntries.map(({ id, status, shortlistPosition }) => ({
+              id,
+              status,
+              ...(shortlistPosition !== undefined
+                ? { shortlist_position: shortlistPosition }
+                : {}),
+            }))
           : decisions.map((item) => ({ id: item.id, status: "recommended" }));
+      const shortlistPositions = parseShortlistPositions(result?.positions);
       return {
         message: "Decisions undone.",
-        delta: { books },
+        delta: {
+          books,
+          ...(shortlistPositions !== undefined ? { shortlistPositions } : {}),
+        },
         ...(parsedItems.some((item) => item.status !== "recommended")
           ? { undone_items: parsedItems }
           : {}),
@@ -5551,6 +5610,7 @@ export const actions: Actions = {
       const result = await engine<{
         updated?: number;
         decisions?: Array<{ id: number; decision_id: number }>;
+        positions?: unknown;
       }>(
         "/api/recommendations/bulk-feedback",
         {
@@ -5569,6 +5629,7 @@ export const actions: Actions = {
           idSchema.safeParse(item?.id).success &&
           idSchema.safeParse(item?.decision_id).success,
       );
+      const shortlistPositions = parseShortlistPositions(result?.positions);
       return {
         message: `${count} book${count === 1 ? "" : "s"} added to your shortlist.`,
         ...(undoDecisions.length
@@ -5582,6 +5643,7 @@ export const actions: Actions = {
           : {}),
         delta: {
           books: uniqueIds.map((id) => ({ id, status: "saved" })),
+          ...(shortlistPositions !== undefined ? { shortlistPositions } : {}),
         },
       };
     } catch (error) {
@@ -5589,6 +5651,34 @@ export const actions: Actions = {
     }
   },
 };
+
+function parseShortlistPosition(value: unknown): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1) {
+    return value;
+  }
+  return undefined;
+}
+
+function parseShortlistPositions(
+  value: unknown,
+): Array<{ id: number; shortlist_position: number | null }> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value
+    .map((entry) => {
+      if (!entry || typeof entry !== "object") return null;
+      const raw = entry as { id?: unknown; shortlist_position?: unknown };
+      const id = Number(raw.id);
+      const pos = parseShortlistPosition(raw.shortlist_position);
+      if (!Number.isInteger(id) || id <= 0 || pos === undefined) return null;
+      return { id, shortlist_position: pos };
+    })
+    .filter(
+      (entry): entry is { id: number; shortlist_position: number | null } =>
+        entry !== null,
+    );
+}
 
 async function waitForJob(
   jobId: string,

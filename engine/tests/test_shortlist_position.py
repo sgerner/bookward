@@ -6,6 +6,7 @@ from afterword_engine import database as db_module
 from afterword_engine import main as main_module
 from afterword_engine.config import settings
 from afterword_engine.database import (
+    FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION,
     MIGRATIONS,
     SHORTLIST_POSITION_MIGRATION_VERSION,
     connect,
@@ -352,3 +353,347 @@ def test_promoting_unranked_books_preserves_deterministic_fallback_order(
                 (gamma_id,),
             ).fetchone()["shortlist_position"]
         assert gamma_pos is None
+
+
+def test_migration_56_adds_previous_shortlist_position_idempotently(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade56.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    full_migrations = list(MIGRATIONS)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [
+            entry
+            for entry in full_migrations
+            if entry[0] < FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION
+        ],
+    )
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        fb_cols_before = {
+            str(col[1])
+            for col in con.execute("PRAGMA table_info(feedback)").fetchall()
+        }
+        assert "previous_shortlist_position" not in fb_cols_before
+        cid = int(
+            con.execute(
+                "INSERT INTO candidates(title,author,description,source_url,status,normalized_key) "
+                "VALUES('Legacy Book','Author','Desc','https://example.test/legacy','rejected','legacy::author')"
+            ).lastrowid
+        )
+        fb_id = int(
+            con.execute(
+                "INSERT INTO feedback(candidate_id, action, previous_status) "
+                "VALUES(?, 'reject', 'saved')",
+                (cid,),
+            ).lastrowid
+        )
+        con.commit()
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    initialize(seed_demo=False)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        fb_cols_after = {
+            str(col[1])
+            for col in con.execute("PRAGMA table_info(feedback)").fetchall()
+        }
+        fb_row = con.execute(
+            "SELECT previous_status, previous_shortlist_position FROM feedback WHERE id=?",
+            (fb_id,),
+        ).fetchone()
+    assert "previous_shortlist_position" in fb_cols_after
+    assert fb_row is not None
+    assert fb_row["previous_status"] == "saved"
+    assert fb_row["previous_shortlist_position"] is None
+
+
+def test_removal_undo_restores_rank_and_clamps_when_shortlist_shrinks(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "shortlist_undo_rank.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            con.execute("DELETE FROM candidates")
+            ids = _seed_shortlist_candidates(
+                con,
+                [
+                    ("Book A", "Author A", 95.0, "saved", 1),
+                    ("Book B", "Author B", 90.0, "imported", 2),
+                    ("Book C", "Author C", 85.0, "saved", 3),
+                    ("Book D", "Author D", 80.0, "saved", None),
+                ],
+            )
+            a_id, b_id, c_id, d_id = ids
+
+        # Reject #1 -> clears A's rank, compacts B->#1, C->#2, returns positions
+        reject_a = client.post(
+            f"/api/recommendations/{a_id}/feedback",
+            json={"action": "reject"},
+            headers=headers,
+        )
+        assert reject_a.status_code == 200
+        reject_a_body = reject_a.json()
+        assert reject_a_body["status"] == "rejected"
+        assert reject_a_body["shortlist_position"] is None
+        assert reject_a_body["positions"] == [
+            {"id": b_id, "shortlist_position": 1},
+            {"id": c_id, "shortlist_position": 2},
+        ]
+        decision_a = reject_a_body["decision_id"]
+
+        with connect() as con:
+            fb_a = con.execute(
+                "SELECT previous_status, previous_shortlist_position FROM feedback WHERE id=?",
+                (decision_a,),
+            ).fetchone()
+        assert fb_a["previous_status"] == "saved"
+        assert fb_a["previous_shortlist_position"] == 1
+
+        # Undo reject on A -> restores A to #1 and shifts B->#2, C->#3
+        undo_a = client.post(
+            f"/api/recommendations/{a_id}/undo",
+            json={"decision_id": decision_a},
+            headers=headers,
+        )
+        assert undo_a.status_code == 200
+        undo_a_body = undo_a.json()
+        assert undo_a_body["status"] == "saved"
+        assert undo_a_body["shortlist_position"] == 1
+        assert undo_a_body["positions"] == [
+            {"id": a_id, "shortlist_position": 1},
+            {"id": b_id, "shortlist_position": 2},
+            {"id": c_id, "shortlist_position": 3},
+        ]
+
+        # Remove #3 (C), then remove #1 (A), #2 (B), and unranked (D) so shortlist is empty
+        remove_c = client.post(
+            f"/api/recommendations/{c_id}/feedback",
+            json={"action": "restore"},
+            headers=headers,
+        )
+        assert remove_c.status_code == 200
+        decision_c = remove_c.json()["decision_id"]
+        for other_id in (a_id, b_id, d_id):
+            assert (
+                client.post(
+                    f"/api/recommendations/{other_id}/feedback",
+                    json={"action": "reject"},
+                    headers=headers,
+                ).status_code
+                == 200
+            )
+
+        # Undo C's removal -> previous rank #3 clamps to current shortlist size 1 -> #1
+        undo_c = client.post(
+            f"/api/recommendations/{c_id}/undo",
+            json={"decision_id": decision_c},
+            headers=headers,
+        )
+        assert undo_c.status_code == 200
+        assert undo_c.json()["status"] == "saved"
+        assert undo_c.json()["shortlist_position"] == 1
+        assert undo_c.json()["positions"] == [{"id": c_id, "shortlist_position": 1}]
+
+
+def test_save_undo_clears_shortlist_position_and_compacts_remaining(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "shortlist_save_undo.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            con.execute("DELETE FROM candidates")
+            ids = _seed_shortlist_candidates(
+                con,
+                [
+                    ("Book A", "Author A", 95.0, "saved", 1),
+                    ("Book B", "Author B", 90.0, "saved", 2),
+                    ("Book C", "Author C", 88.0, "recommended", None),
+                ],
+            )
+            a_id, b_id, c_id = ids
+
+        # Save C and immediately rank it #1 -> [C#1, A#2, B#3]
+        save_c = client.post(
+            f"/api/recommendations/{c_id}/feedback",
+            json={"action": "save"},
+            headers=headers,
+        )
+        assert save_c.status_code == 200
+        decision_c = save_c.json()["decision_id"]
+
+        rank_c = client.put(
+            f"/api/recommendations/{c_id}/shortlist-position",
+            json={"shortlist_position": 1},
+            headers=headers,
+        )
+        assert rank_c.status_code == 200
+        assert rank_c.json()["positions"] == [
+            {"id": c_id, "shortlist_position": 1},
+            {"id": a_id, "shortlist_position": 2},
+            {"id": b_id, "shortlist_position": 3},
+        ]
+
+        # Undo C's save -> clears C's shortlist_position and compacts A->#1, B->#2
+        undo_save = client.post(
+            f"/api/recommendations/{c_id}/undo",
+            json={"decision_id": decision_c},
+            headers=headers,
+        )
+        assert undo_save.status_code == 200
+        undo_body = undo_save.json()
+        assert undo_body["status"] == "recommended"
+        assert undo_body["shortlist_position"] is None
+        assert undo_body["positions"] == [
+            {"id": a_id, "shortlist_position": 1},
+            {"id": b_id, "shortlist_position": 2},
+        ]
+
+        with connect() as con:
+            rows = {
+                int(r["id"]): (r["status"], r["shortlist_position"])
+                for r in con.execute(
+                    "SELECT id, status, shortlist_position FROM candidates"
+                ).fetchall()
+            }
+        assert rows[c_id] == ("recommended", None)
+        assert rows[a_id] == ("saved", 1)
+        assert rows[b_id] == ("saved", 2)
+
+
+def test_bulk_reject_compacts_and_bulk_undo_preserves_relative_ranks(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "shortlist_bulk_undo.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            con.execute("DELETE FROM candidates")
+            ids = _seed_shortlist_candidates(
+                con,
+                [
+                    ("Book A", "Author A", 95.0, "saved", 1),
+                    ("Book B", "Author B", 90.0, "saved", 2),
+                    ("Book C", "Author C", 85.0, "imported", 3),
+                    ("Book D", "Author D", 80.0, "saved", 4),
+                ],
+            )
+            a_id, b_id, c_id, d_id = ids
+
+        # Bulk reject A(#1) and B(#2) -> clears ranks and compacts C->#1, D->#2
+        bulk_reject = client.post(
+            "/api/recommendations/bulk-feedback",
+            json={"ids": [b_id, a_id], "action": "reject"},
+            headers=headers,
+        )
+        assert bulk_reject.status_code == 200
+        bulk_reject_body = bulk_reject.json()
+        assert bulk_reject_body["positions"] == [
+            {"id": c_id, "shortlist_position": 1},
+            {"id": d_id, "shortlist_position": 2},
+        ]
+        decision_by_id = {
+            item["id"]: item["decision_id"] for item in bulk_reject_body["decisions"]
+        }
+
+        with connect() as con:
+            rows = {
+                int(r["id"]): (r["status"], r["shortlist_position"])
+                for r in con.execute(
+                    "SELECT id, status, shortlist_position FROM candidates"
+                ).fetchall()
+            }
+        assert rows[a_id] == ("rejected", None)
+        assert rows[b_id] == ("rejected", None)
+        assert rows[c_id] == ("imported", 1)
+        assert rows[d_id] == ("saved", 2)
+
+        # Bulk undo in reverse rank order (B#2 before A#1) -> restores A#1, B#2, C#3, D#4
+        bulk_undo = client.post(
+            "/api/recommendations/bulk-undo",
+            json={
+                "decisions": [
+                    {"id": b_id, "decision_id": decision_by_id[b_id]},
+                    {"id": a_id, "decision_id": decision_by_id[a_id]},
+                ]
+            },
+            headers=headers,
+        )
+        assert bulk_undo.status_code == 200
+        bulk_undo_body = bulk_undo.json()
+        assert bulk_undo_body["undone"] == 2
+        assert bulk_undo_body["positions"] == [
+            {"id": a_id, "shortlist_position": 1},
+            {"id": b_id, "shortlist_position": 2},
+            {"id": c_id, "shortlist_position": 3},
+            {"id": d_id, "shortlist_position": 4},
+        ]
+        items_by_id = {item["id"]: item for item in bulk_undo_body["items"]}
+        assert items_by_id[a_id] == {
+            "id": a_id,
+            "status": "saved",
+            "shortlist_position": 1,
+        }
+        assert items_by_id[b_id] == {
+            "id": b_id,
+            "status": "saved",
+            "shortlist_position": 2,
+        }
+
+
+def test_undo_legacy_null_previous_shortlist_position_restores_unranked(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "shortlist_legacy_null.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            con.execute("DELETE FROM candidates")
+            ids = _seed_shortlist_candidates(
+                con,
+                [
+                    ("Book A", "Author A", 95.0, "saved", 1),
+                    ("Legacy Rejected", "Author B", 90.0, "rejected", None),
+                ],
+            )
+            a_id, legacy_id = ids
+            legacy_fb_id = int(
+                con.execute(
+                    "INSERT INTO feedback(candidate_id, action, previous_status, previous_shortlist_position) "
+                    "VALUES(?, 'reject', 'saved', NULL)",
+                    (legacy_id,),
+                ).lastrowid
+            )
+            con.commit()
+
+        undo_legacy = client.post(
+            f"/api/recommendations/{legacy_id}/undo",
+            json={"decision_id": legacy_fb_id},
+            headers=headers,
+        )
+        assert undo_legacy.status_code == 200
+        assert undo_legacy.json() == {"id": legacy_id, "status": "saved"}
+
+        with connect() as con:
+            rows = {
+                int(r["id"]): (r["status"], r["shortlist_position"])
+                for r in con.execute(
+                    "SELECT id, status, shortlist_position FROM candidates"
+                ).fetchall()
+            }
+        assert rows[a_id] == ("saved", 1)
+        assert rows[legacy_id] == ("saved", None)
