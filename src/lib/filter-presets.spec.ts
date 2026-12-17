@@ -278,4 +278,115 @@ describe("filter-presets helpers", () => {
       }),
     ).toBe(true);
   });
+
+  it('preserves and matches sort: "custom" for Shortlist presets', () => {
+    const validated = validateNewFilterPreset({
+      name: "Custom reading order",
+      view: "saved",
+      filters: {
+        genre: "Sci-Fi",
+        sort: "custom",
+      },
+    });
+    expect(validated.ok).toBe(true);
+    if (validated.ok) {
+      expect(validated.filters.sort).toBe("custom");
+    }
+
+    const normalizedSaved = normalizeFilterPresetFilters("saved", {
+      sort: " CUSTOM ",
+    });
+    expect(normalizedSaved.sort).toBe("custom");
+
+    const normalizedDiscover = normalizeFilterPresetFilters("discover", {
+      sort: "custom",
+    });
+    expect(normalizedDiscover.sort).toBeNull();
+
+    const parsed = normalizeSavedFilterPresets([
+      {
+        id: "custom-order",
+        name: "Custom reading order",
+        view: "saved",
+        filters: {
+          genre: "Sci-Fi",
+          sort: "custom",
+        },
+      },
+    ]);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]?.filters.sort).toBe("custom");
+
+    const customPreset = parsed[0]!;
+    expect(
+      doesPresetMatchCurrentFilters(customPreset, {
+        ...customPreset.filters,
+        sort: "custom",
+      }),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(customPreset, {
+        ...customPreset.filters,
+        sort: "score",
+      }),
+    ).toBe(false);
+  });
+
+  it("persists and matches sort=release_asc for Discover and Shortlist presets", () => {
+    const discoverUpcoming: SavedFilterPreset = {
+      id: "upcoming-soonest",
+      name: "Upcoming soonest",
+      view: "discover",
+      filters: normalizeFilterPresetFilters("discover", {
+        release_status: "upcoming",
+        sort: "release_asc",
+      }),
+    };
+    expect(discoverUpcoming.filters.sort).toBe("release_asc");
+    expect(
+      normalizeFilterPresetFilters("discover", { sort: "score" }).sort,
+    ).toBeNull();
+    expect(
+      normalizeFilterPresetFilters("discover", { sort: "oldest_saved" }).sort,
+    ).toBeNull();
+
+    expect(
+      doesPresetMatchCurrentFilters(
+        discoverUpcoming,
+        normalizeFilterPresetFilters("discover", {
+          release_status: "upcoming",
+          sort: "release_asc",
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(
+        discoverUpcoming,
+        normalizeFilterPresetFilters("discover", {
+          release_status: "upcoming",
+          sort: null,
+        }),
+      ),
+    ).toBe(false);
+
+    const shortlistUpcoming: SavedFilterPreset = {
+      id: "shortlist-soonest",
+      name: "Shortlist soonest",
+      view: "saved",
+      filters: normalizeFilterPresetFilters("saved", {
+        release_status: "upcoming",
+        sort: "release_asc",
+      }),
+    };
+    expect(shortlistUpcoming.filters.sort).toBe("release_asc");
+    expect(
+      doesPresetMatchCurrentFilters(
+        shortlistUpcoming,
+        normalizeFilterPresetFilters("saved", {
+          release_status: "upcoming",
+          sort: "release_asc",
+        }),
+      ),
+    ).toBe(true);
+  });
 });

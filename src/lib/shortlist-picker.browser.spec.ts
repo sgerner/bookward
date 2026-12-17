@@ -13,6 +13,8 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
       files: {
         "src/lib/components/__virtual_shortlist_picker_entry.ts": `
           import { flushSync, mount } from 'svelte';
+          import { applyAction } from '$app/forms';
+          import { page } from '$app/state';
           import '../../routes/layout.css';
           import ReaderPage from '../../routes/+page.svelte';
 
@@ -226,9 +228,17 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
 
           mount(ReaderPage, {
             target: document.getElementById('app')!,
-            props: { data, form: null },
+            props: {
+              data,
+              get form() {
+                return page.form;
+              },
+            },
           });
-          (window as unknown as { __flush: typeof flushSync }).__flush = flushSync;
+          Object.assign(window, {
+            __flush: flushSync,
+            __applyAction: applyAction,
+          });
         `,
       },
     });
@@ -567,5 +577,257 @@ describe("Shortlist saved_at sort and filtered next-read picker in +page.svelte"
     expect(result.filteredUpDisabled).toBe(true);
     expect(result.filteredDownDisabled).toBe(true);
     expect(result.filteredTopEnabled).toBe(true);
+  });
+
+  it("restores shortlist rank on undo and clears stale overrides so re-shortlisted books can be immediately reordered", async () => {
+    const result = await session.evaluate<{
+      afterRemoveTitles: string[];
+      afterRemoveInputs: string[];
+      afterUndoTitles: string[];
+      afterUndoInputs: string[];
+      afterResaveTitles: string[];
+      putCallsOnResavedTop: number;
+      afterImmediateReorderTitles: string[];
+    }>(`
+      (async () => {
+        const waitFor = async (predicate, label) => {
+          for (let i = 0; i < 120; i++) {
+            if (predicate()) return;
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          throw new Error('Timed out waiting for ' + label);
+        };
+        const readTitles = () =>
+          Array.from(document.querySelectorAll('article[data-book-card] h2')).map((el) =>
+            el.textContent?.trim() ?? '',
+          );
+        const readInputs = () =>
+          Array.from(document.querySelectorAll('[data-shortlist-position-input]')).map((el) =>
+            el.value,
+          );
+
+        // Clear genre filter from previous test so all 4 ranked books are visible in Custom order
+        const selects = Array.from(document.querySelectorAll('main select'));
+        const labelTextFor = (select) =>
+          document.querySelector('label[for="' + select.id + '"]')?.textContent?.trim() ?? '';
+        const genreSelect = selects.find((select) => labelTextFor(select).startsWith('Genre'));
+        genreSelect.value = '';
+        genreSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        window.__flush();
+
+        // Current order after previous test: 203 (#1), 202 (#2), 201 (#3), 204 (#4)
+        let rankedOrder = [203, 202, 201, 204];
+        let putCalls = 0;
+        const origFetch = window.fetch;
+        const origMockFormAction = window.__mockFormAction;
+
+        window.fetch = async (input, init) => {
+          const url = typeof input === 'string' ? input : input.url;
+          const match = /\\/api\\/recommendations\\/(\\d+)\\/shortlist-position/.exec(url);
+          if (match && init?.method === 'PUT') {
+            putCalls += 1;
+            const id = Number(match[1]);
+            const body = JSON.parse(String(init.body || '{}'));
+            const target = Math.max(1, Math.min(Number(body.shortlist_position), rankedOrder.length + (rankedOrder.includes(id) ? 0 : 1)));
+            rankedOrder = rankedOrder.filter((item) => item !== id);
+            rankedOrder.splice(target - 1, 0, id);
+            return new Response(
+              JSON.stringify({
+                id,
+                shortlist_position: target,
+                status: 'saved',
+                positions: rankedOrder.map((itemId, idx) => ({ id: itemId, shortlist_position: idx + 1 })),
+                job_id: null,
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return origFetch(input, init);
+        };
+
+        window.__mockFormAction = async ({ action, formData }) => {
+          const id = Number(formData.get('id'));
+          if (action.search.includes('/decide')) {
+            const status = String(formData.get('status') ?? '');
+            if (status === 'recommended') {
+              rankedOrder = rankedOrder.filter((item) => item !== id);
+              const result = {
+                type: 'success',
+                status: 200,
+                data: {
+                  message: 'Removed from your shortlist.',
+                  undo_id: 901,
+                  id,
+                  undo_label: 'removing this book from your shortlist',
+                  delta: {
+                    books: [{ id, status: 'recommended', shortlist_position: null }],
+                    shortlistPositions: rankedOrder.map((itemId, idx) => ({
+                      id: itemId,
+                      shortlist_position: idx + 1,
+                    })),
+                  },
+                },
+              };
+              return {
+                result,
+                apply: async () => {
+                  await window.__applyAction(result);
+                },
+              };
+            }
+            if (status === 'saved') {
+              const result = {
+                type: 'success',
+                status: 200,
+                data: {
+                  message: 'Saved to your shortlist.',
+                  undo_id: 902,
+                  id,
+                  undo_label: 'shortlisting this book',
+                  delta: {
+                    books: [{ id, status: 'saved', shortlist_position: null }],
+                  },
+                },
+              };
+              return {
+                result,
+                apply: async () => {
+                  await window.__applyAction(result);
+                },
+              };
+            }
+          }
+          if (action.search.includes('/undoDecision')) {
+            rankedOrder = [id, ...rankedOrder.filter((item) => item !== id)];
+            const result = {
+              type: 'success',
+              status: 200,
+              data: {
+                message: 'Decision undone.',
+                delta: {
+                  books: [{ id, status: 'saved', shortlist_position: 1 }],
+                  shortlistPositions: rankedOrder.map((itemId, idx) => ({
+                    id: itemId,
+                    shortlist_position: idx + 1,
+                  })),
+                },
+                undone_items: [{ id, status: 'saved' }],
+              },
+            };
+            return {
+              result,
+              apply: async () => {
+                await window.__applyAction(result);
+              },
+            };
+          }
+          return undefined;
+        };
+
+        try {
+          // 1. Remove Piranesi (203, #1) from shortlist
+          const removeBtn1 = document.querySelector('[data-book-card="203"] [data-card-action="restore"]');
+          if (!removeBtn1) throw new Error('Remove button missing on card 203');
+          removeBtn1.click();
+          const undoBtn = () =>
+            Array.from(document.querySelectorAll('button')).find(
+              (b) => b.textContent?.trim() === 'Undo',
+            ) ?? null;
+          await waitFor(
+            () => !document.querySelector('[data-book-card="203"]') && Boolean(undoBtn()),
+            'card 203 removed from shortlist and undo toast visible',
+          );
+          window.__flush();
+          const afterRemoveTitles = readTitles();
+          const afterRemoveInputs = readInputs();
+
+          // 2. Click Undo in toast -> Piranesi returns at #1 and remaining shift back to #2, #3, #4
+          undoBtn().click();
+          await waitFor(
+            () => Boolean(document.querySelector('[data-book-card="203"]')),
+            'card 203 restored by undo',
+          );
+          window.__flush();
+          const afterUndoTitles = readTitles();
+          const afterUndoInputs = readInputs();
+
+          // 3. Remove Piranesi (203) again, switch to Discover, re-shortlist it, and return to Shortlist
+          document.querySelector('[data-book-card="203"] [data-card-action="restore"]').click();
+          await waitFor(
+            () => !document.querySelector('[data-book-card="203"]'),
+            'card 203 removed second time',
+          );
+          const discoverNav = Array.from(document.querySelectorAll('nav button, nav a')).find(
+            (el) => el.textContent?.trim().startsWith('Discover'),
+          );
+          discoverNav.click();
+          await waitFor(
+            () => Boolean(document.querySelector('[data-book-card="203"] [data-card-action="save"]')),
+            'card 203 visible in Discover',
+          );
+          document.querySelector('[data-book-card="203"] [data-card-action="save"]').click();
+          await new Promise((r) => setTimeout(r, 40));
+          const shortlistNav = Array.from(document.querySelectorAll('nav button, nav a')).find(
+            (el) => el.textContent?.trim().startsWith('Shortlist'),
+          );
+          shortlistNav.click();
+          await waitFor(
+            () => Boolean(document.querySelector('[data-book-card="203"]')),
+            'card 203 back in Shortlist after re-save',
+          );
+          window.__flush();
+          const afterResaveTitles = readTitles();
+
+          // 4. Immediately reorder Piranesi back to #1 -> must hit PUT API (not early-return on stale override)
+          const putBefore = putCalls;
+          document.querySelector('[data-shortlist-move-top="203"]').click();
+          await new Promise((r) => setTimeout(r, 40));
+          window.__flush();
+          const putCallsOnResavedTop = putCalls - putBefore;
+          const afterImmediateReorderTitles = readTitles();
+
+          return {
+            afterRemoveTitles,
+            afterRemoveInputs,
+            afterUndoTitles,
+            afterUndoInputs,
+            afterResaveTitles,
+            putCallsOnResavedTop,
+            afterImmediateReorderTitles,
+          };
+        } finally {
+          window.fetch = origFetch;
+          window.__mockFormAction = origMockFormAction;
+        }
+      })()
+    `);
+
+    expect(result.afterRemoveTitles).toEqual([
+      "A Memory Called Empire",
+      "The Left Hand of Darkness",
+      "Station Eleven",
+    ]);
+    expect(result.afterRemoveInputs).toEqual(["#1", "#2", "#3"]);
+    expect(result.afterUndoTitles).toEqual([
+      "Piranesi",
+      "A Memory Called Empire",
+      "The Left Hand of Darkness",
+      "Station Eleven",
+    ]);
+    expect(result.afterUndoInputs).toEqual(["#1", "#2", "#3", "#4"]);
+    // Re-shortlisted Piranesi is unranked (falls after ranked #1..#3)
+    expect(result.afterResaveTitles).toEqual([
+      "A Memory Called Empire",
+      "The Left Hand of Darkness",
+      "Station Eleven",
+      "Piranesi",
+    ]);
+    expect(result.putCallsOnResavedTop).toBe(1);
+    expect(result.afterImmediateReorderTitles).toEqual([
+      "Piranesi",
+      "A Memory Called Empire",
+      "The Left Hand of Darkness",
+      "Station Eleven",
+    ]);
   });
 });
