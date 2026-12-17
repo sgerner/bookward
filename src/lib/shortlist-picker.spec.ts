@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   formatSavedWaitTime,
+  groupBooksByReleaseMonth,
+  normalizeDiscoverSort,
   normalizeShortlistPosition,
   normalizeShortlistSort,
   parsePublishedDateSortKey,
@@ -234,5 +236,70 @@ describe("pickRandomShortlistBook", () => {
     const result = pickRandomShortlistBook(books, new Set());
     expect(result.book).not.toBeNull();
     expect([10, 20, 30]).toContain(result.book!.id);
+  });
+});
+
+describe("release_asc sorting and month grouping", () => {
+  it("normalizes Discover and Shortlist sort options including release_asc", () => {
+    expect(normalizeDiscoverSort("release_asc")).toBe("release_asc");
+    expect(normalizeDiscoverSort("score")).toBe("score");
+    expect(normalizeDiscoverSort("oldest_saved")).toBe("score");
+    expect(normalizeDiscoverSort(null)).toBe("score");
+    expect(normalizeShortlistSort("release_asc")).toBe("release_asc");
+  });
+
+  it("orders day before month-only within the same month, year-only at year end, and source/undated last", () => {
+    const books = [
+      { id: 1, title: "Undated Book", author: "A", score: 99, published_on: null, published_kind: null },
+      { id: 2, title: "Source Dated", author: "B", score: 98, published_on: "2026-05-01", published_kind: "source" },
+      { id: 3, title: "Year Only 2026", author: "C", score: 97, published_on: "2026", published_kind: "year" },
+      { id: 4, title: "May Month Only", author: "D", score: 96, published_on: "2026-05", published_kind: "month" },
+      { id: 5, title: "May 12 Low Score", author: "E", score: 80, published_on: "2026-05-12", published_kind: "day" },
+      { id: 6, title: "May 12 Alpha Tie", author: "F", score: 90, published_on: "2026-05-12", published_kind: "day" },
+      { id: 7, title: "May 12 Beta Tie", author: "G", score: 90, published_on: "2026-05-12", published_kind: "day" },
+      { id: 8, title: "June 3 Exact", author: "H", score: 85, published_on: "2026-06-03", published_kind: "day" },
+      { id: 9, title: "Year Only 2027", author: "I", score: 92, published_on: "2027-01-01", published_kind: "year" },
+    ];
+
+    expect(
+      sortShortlistBooks(books, "release_asc").map((b) => b.title),
+    ).toEqual([
+      "May 12 Alpha Tie",
+      "May 12 Beta Tie",
+      "May 12 Low Score",
+      "May Month Only",
+      "June 3 Exact",
+      "Year Only 2026",
+      "Year Only 2027",
+      "Undated Book",
+      "Source Dated",
+    ]);
+  });
+
+  it("groups sorted books into chronological month and year headers without fabricating day numbers", () => {
+    const sorted = sortShortlistBooks(
+      [
+        { id: 1, title: "May Exact", author: "A", score: 90, published_on: "2026-05-12", published_kind: "day" },
+        { id: 2, title: "May Month", author: "B", score: 85, published_on: "2026-05", published_kind: "month" },
+        { id: 3, title: "June Exact", author: "C", score: 88, published_on: "2026-06-02", published_kind: "day" },
+        { id: 4, title: "Year 2026", author: "D", score: 82, published_on: "2026", published_kind: "year" },
+        { id: 5, title: "Source Only", author: "E", score: 95, published_on: "2026-05-01", published_kind: "source" },
+      ],
+      "release_asc",
+    );
+
+    const groups = groupBooksByReleaseMonth(sorted);
+    expect(
+      groups.map((g) => ({
+        key: g.key,
+        label: g.label,
+        titles: g.books.map((b) => b.title),
+      })),
+    ).toEqual([
+      { key: "2026-05", label: "May 2026", titles: ["May Exact", "May Month"] },
+      { key: "2026-06", label: "June 2026", titles: ["June Exact"] },
+      { key: "2026-year", label: "2026", titles: ["Year 2026"] },
+      { key: "undated", label: "Date TBD", titles: ["Source Only"] },
+    ]);
   });
 });
