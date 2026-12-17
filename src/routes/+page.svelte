@@ -5974,9 +5974,20 @@
       if (
         Array.isArray(delta.profile.followed_authors) &&
         discoverAuthorFamiliarity === "followed_authors" &&
-        filteredDiscoverLoadedKey === activeDiscoverFilterKey
+        (filteredDiscoverLoadedKey === activeDiscoverFilterKey ||
+          discoverSession.getInFlightFilterKey() === activeDiscoverFilterKey)
       ) {
         filteredDiscoverLoadedKey = "";
+        if (
+          activeView === "discover" &&
+          hasActiveDiscoverFilter &&
+          hydratedSlices.discover &&
+          !discoverSessionStarting &&
+          discoverRunRetryMode !== "initial" &&
+          discoverRunRetryMode !== "refresh"
+        ) {
+          reloadFilteredDiscover();
+        }
       }
       if (Array.isArray(delta.profile.muted_series)) {
         const nextMutedSeriesKeys = new Set(
