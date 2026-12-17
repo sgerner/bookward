@@ -86,9 +86,12 @@ from .database import (
     save_external_link_templates,
     MAX_FILTER_PRESET_ID_LENGTH,
     delete_personal_tag,
+    mutate_reading_goal,
     mutate_saved_filter_presets,
+    reading_goals_map,
     rename_personal_tag,
     saved_filter_presets_list,
+    validate_reading_goal_year,
     summarize_personal_tags,
     serialize_read_completion,
     sync_latest_completion_from_read,
@@ -18025,6 +18028,9 @@ def safe_settings(
         "saved_filter_presets": saved_filter_presets_list(
             connection=connection, private=private
         ),
+        "reading_goals": reading_goals_map(
+            connection=connection, private=private
+        ),
         "unreadable_secrets": list(unreadable_secrets),
     }
     if include_api_tokens:
@@ -18267,6 +18273,33 @@ def mutate_filter_presets(payload: SavedFilterPresetMutationIn):
         "changed": changed,
         "preset": affected,
         "saved_filter_presets": updated,
+    }
+
+
+class ReadingGoalMutationIn(BaseModel):
+    year: Any = None
+    books_target: Any = None
+    pages_target: Any = None
+    clear: bool = False
+
+
+@app.put("/api/settings/reading-goals")
+def update_reading_goals(payload: ReadingGoalMutationIn):
+    try:
+        normalized_year = validate_reading_goal_year(payload.year)
+        goal, updated, changed = mutate_reading_goal(
+            normalized_year,
+            books_target=payload.books_target,
+            pages_target=payload.pages_target,
+            clear=payload.clear,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "changed": changed,
+        "year": normalized_year,
+        "goal": goal,
+        "reading_goals": updated,
     }
 
 

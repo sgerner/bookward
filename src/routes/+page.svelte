@@ -12540,6 +12540,7 @@
               })}
             onOpenSeriesInView={openStartedSeriesInView}
             mutedSeries={workspaceProfile.muted_series ?? []}
+            readingGoals={workspaceProfile.reading_goals ?? {}}
             onOptimisticMuteSeries={optimisticMuteSeries}
             {externalLinkTemplates}
             onManageExternalLinks={goToExternalLinksSettings}

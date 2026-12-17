@@ -187,6 +187,7 @@
   } from "#lib/reading-history-metadata.js";
   import {
     computeReadingHistoryTasteSummary,
+    computeYearlyReadingGoalProgress,
     matchesAuthorFilter,
     matchesGenreFilter,
     matchesLengthFilter,
@@ -199,6 +200,16 @@
     type ReadingHistoryStarBandKey,
     type ReadingHistoryYearFilter,
   } from "#lib/reading-history-taste-summary.js";
+  import {
+    isValidReadingGoalYear,
+    normalizeReadingGoals,
+    READING_GOAL_MAX_BOOKS,
+    READING_GOAL_MAX_PAGES,
+    READING_GOAL_MIN_BOOKS,
+    READING_GOAL_MIN_PAGES,
+    validateReadingGoalInput,
+    type ReadingGoalsMap,
+  } from "#lib/reading-goals.js";
   import { formatReadingSourceLabel } from "#lib/reading-sources.js";
   import type { ExternalLinkTemplate } from "#lib/external-links.js";
   import {
@@ -257,6 +268,7 @@
     onFindSimilar,
     onOpenSeriesInView,
     mutedSeries = [],
+    readingGoals = {},
     onOptimisticMuteSeries,
     externalLinkTemplates = [],
     onManageExternalLinks,
@@ -297,6 +309,7 @@
     onFindSimilar?: (book: { id: number; title: string; author: string }) => void;
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
     mutedSeries?: readonly MutedSeries[];
+    readingGoals?: ReadingGoalsMap;
     profileId?: string | null;
     activeView?: string;
     setPending?: SetPendingFn;
@@ -1722,6 +1735,130 @@
         : readingHistoryYearFilter,
   );
 
+  const normalizedReadingGoals = $derived(normalizeReadingGoals(readingGoals));
+  const currentCalendarYear = $derived.by(() => {
+    const today = onRefreshToday?.() ?? formatLocalIsoDate();
+    const candidate = today.slice(0, 4);
+    return isValidReadingGoalYear(candidate)
+      ? candidate
+      : String(new Date().getFullYear());
+  });
+  const activeGoalYear = $derived(
+    isValidReadingGoalYear(readingHistoryYearFilter)
+      ? readingHistoryYearFilter
+      : currentCalendarYear,
+  );
+  const activeYearGoal = $derived(
+    normalizedReadingGoals[activeGoalYear] ?? null,
+  );
+  const goalProgress = $derived(
+    computeYearlyReadingGoalProgress(
+      synchronizedReadingHistory,
+      activeGoalYear,
+      activeYearGoal,
+    ),
+  );
+  const goalPending = $derived(isPending?.("reading-goal-save") ?? false);
+
+  let goalFormOpen = $state(false);
+  let goalBooksDraft = $state("");
+  let goalPagesDraft = $state("");
+  let goalFormError = $state("");
+  let goalToggleButtonEl = $state<HTMLButtonElement | null>(null);
+  let goalBooksInputEl = $state<HTMLInputElement | null>(null);
+  let lastGoalDraftYear = $state("");
+
+  function syncGoalDraftsFromActive() {
+    goalBooksDraft =
+      activeYearGoal?.books_target != null
+        ? String(activeYearGoal.books_target)
+        : "";
+    goalPagesDraft =
+      activeYearGoal?.pages_target != null
+        ? String(activeYearGoal.pages_target)
+        : "";
+    goalFormError = "";
+  }
+
+  $effect(() => {
+    const year = activeGoalYear;
+    if (lastGoalDraftYear !== year) {
+      lastGoalDraftYear = year;
+      syncGoalDraftsFromActive();
+    }
+  });
+
+  async function toggleGoalForm() {
+    if (goalFormOpen) {
+      goalFormOpen = false;
+      goalFormError = "";
+      return;
+    }
+    syncGoalDraftsFromActive();
+    goalFormOpen = true;
+    await tick();
+    goalBooksInputEl?.focus();
+  }
+
+  function closeGoalFormAndRestoreFocus() {
+    goalFormOpen = false;
+    goalFormError = "";
+    void tick().then(() => goalToggleButtonEl?.focus());
+  }
+
+  function handleGoalFormKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeGoalFormAndRestoreFocus();
+    }
+  }
+
+  const handleSaveGoalEnhance: SubmitFunction = (input) => {
+    goalFormError = "";
+    const submitter = input.submitter;
+    const isClear =
+      input.formData.get("clear") === "1" ||
+      (submitter instanceof HTMLButtonElement && submitter.name === "clear");
+    const check = validateReadingGoalInput({
+      year: activeGoalYear,
+      booksTarget: goalBooksDraft,
+      pagesTarget: goalPagesDraft,
+      clear: isClear,
+    });
+    if (!check.ok) {
+      input.cancel();
+      goalFormError = check.error;
+      void tick().then(() => goalBooksInputEl?.focus());
+      return;
+    }
+    const inner = setPending
+      ? setPending("reading-goal-save")(input)
+      : noopSubmit(input);
+    return async (result) => {
+      if (typeof inner === "function") {
+        await inner(result);
+      }
+      if (result.result.type === "success") {
+        goalFormError = "";
+        goalFormOpen = false;
+        if (isClear) {
+          goalBooksDraft = "";
+          goalPagesDraft = "";
+        }
+        void tick().then(() => goalToggleButtonEl?.focus());
+      } else if (result.result.type === "failure") {
+        const data = result.result.data as
+          | { readingGoalFormError?: string; message?: string }
+          | undefined;
+        goalFormError =
+          data?.readingGoalFormError ??
+          data?.message ??
+          "Could not save reading goal.";
+        void tick().then(() => goalBooksInputEl?.focus());
+      }
+    };
+  };
+
   const tasteSummaryStatsText = $derived.by(() => {
     const parts: string[] = [
       `${tasteSummary.totalBooks} ${tasteSummary.totalBooks === 1 ? "book" : "books"} read`,
@@ -2529,6 +2666,21 @@
               </button>
             {/if}
             <button
+              bind:this={goalToggleButtonEl}
+              type="button"
+              id="reading-history-goal-toggle"
+              data-reading-goal-toggle
+              class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface border border-surface-300-700/60"
+              aria-expanded={goalFormOpen}
+              aria-controls="reading-history-goal-form"
+              aria-label={activeYearGoal
+                ? `Edit ${activeGoalYear} reading goal`
+                : `Set ${activeGoalYear} reading goal`}
+              onclick={toggleGoalForm}
+            >
+              {activeYearGoal ? "Edit goal" : `Set ${activeGoalYear} goal`}
+            </button>
+            <button
               type="button"
               id="reading-history-taste-toggle"
               class="btn btn-sm btn-reflow min-h-10 shrink-0 preset-tonal-surface"
@@ -2547,6 +2699,177 @@
             </button>
           </div>
         </div>
+        {#if goalProgress.hasGoal || goalFormOpen}
+          <div
+            data-reading-goal-strip
+            data-reading-goal-year={activeGoalYear}
+            class="mt-4 border-t border-surface-300-700/40 pt-4"
+          >
+            <div class="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
+              {#if goalProgress.hasGoal}
+                <div
+                  class={`grid min-w-0 flex-1 grid-cols-1 gap-4 ${goalProgress.booksTarget !== null && goalProgress.pagesTarget !== null ? "md:grid-cols-2" : ""}`}
+                >
+                  {#if goalProgress.booksTarget !== null && goalProgress.booksPercent !== null}
+                    <div class="min-w-0 space-y-1.5" data-reading-goal-books>
+                      <div class="flex flex-wrap items-baseline justify-between gap-2">
+                        <span class="text-xs font-medium text-surface-950-50">
+                          {readingHistoryYearFilter === activeGoalYear
+                            ? "Books"
+                            : `${activeGoalYear} books`}
+                        </span>
+                        <span
+                          class="text-reflow text-xs text-surface-700-300 tabular-nums"
+                          data-reading-goal-books-label
+                        >
+                          {goalProgress.booksRead.toLocaleString("en-US")} / {goalProgress.booksTarget.toLocaleString("en-US")} books
+                        </span>
+                      </div>
+                      <div
+                        role="progressbar"
+                        aria-label={`${activeGoalYear} books reading goal`}
+                        aria-valuenow={goalProgress.booksRead}
+                        aria-valuemin={0}
+                        aria-valuemax={goalProgress.booksTarget}
+                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                      >
+                        <div
+                          class="h-full rounded-full bg-primary-500 transition-[width] motion-reduce:transition-none"
+                          style={`width: ${goalProgress.booksPercent.toFixed(1)}%`}
+                        ></div>
+                      </div>
+                    </div>
+                  {/if}
+                  {#if goalProgress.pagesTarget !== null && goalProgress.pagesPercent !== null}
+                    <div class="min-w-0 space-y-1.5" data-reading-goal-pages>
+                      <div class="flex flex-wrap items-baseline justify-between gap-2">
+                        <span class="text-xs font-medium text-surface-950-50">
+                          {readingHistoryYearFilter === activeGoalYear
+                            ? "Pages"
+                            : `${activeGoalYear} pages`}
+                        </span>
+                        <span
+                          class="text-reflow text-xs text-surface-700-300 tabular-nums"
+                          data-reading-goal-pages-label
+                        >
+                          {goalProgress.pagesRead.toLocaleString("en-US")} / {goalProgress.pagesTarget.toLocaleString("en-US")} pages{#if goalProgress.booksRead > 0 && goalProgress.booksWithPageCount < goalProgress.booksRead}{" "}({goalProgress.booksWithPageCount} of {goalProgress.booksRead} {goalProgress.booksRead === 1 ? "book" : "books"} with page count){/if}
+                        </span>
+                      </div>
+                      <div
+                        role="progressbar"
+                        aria-label={`${activeGoalYear} pages reading goal`}
+                        aria-valuenow={goalProgress.pagesRead}
+                        aria-valuemin={0}
+                        aria-valuemax={goalProgress.pagesTarget}
+                        class="h-1.5 w-full overflow-hidden rounded-full bg-surface-300-700/50"
+                      >
+                        <div
+                          class="h-full rounded-full bg-primary-500 transition-[width] motion-reduce:transition-none"
+                          style={`width: ${goalProgress.pagesPercent.toFixed(1)}%`}
+                        ></div>
+                      </div>
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+              {#if goalFormOpen}
+                <form
+                  id="reading-history-goal-form"
+                  method="POST"
+                  action="?/saveReadingGoal"
+                  novalidate
+                  use:enhance={handleSaveGoalEnhance}
+                  data-reading-goal-form
+                  class={`flex min-w-0 flex-col gap-2 ${goalProgress.hasGoal ? "xl:border-l xl:border-surface-300-700/40 xl:pl-5" : "w-full"}`}
+                >
+                  <ProfileField {profileId} view={activeView} />
+                  <input type="hidden" name="year" value={activeGoalYear} />
+                  <div class="flex flex-wrap items-end gap-2.5">
+                    <div class="flex flex-col gap-1">
+                      <label
+                        for="reading-goal-books-input"
+                        class="text-xs font-medium text-surface-700-300"
+                      >
+                        Books target
+                      </label>
+                      <input
+                        bind:this={goalBooksInputEl}
+                        id="reading-goal-books-input"
+                        name="books_target"
+                        type="number"
+                        inputmode="numeric"
+                        min={READING_GOAL_MIN_BOOKS}
+                        max={READING_GOAL_MAX_BOOKS}
+                        step={1}
+                        placeholder="e.g. 24"
+                        aria-invalid={goalFormError ? "true" : undefined}
+                        data-reading-goal-books-input
+                        bind:value={goalBooksDraft}
+                        onkeydown={handleGoalFormKeydown}
+                        oninput={() => {
+                          if (goalFormError) goalFormError = "";
+                        }}
+                        class="input focus-ring min-h-10 w-24 bg-surface-50-950 px-2.5 text-sm tabular-nums"
+                      />
+                    </div>
+                    <div class="flex flex-col gap-1">
+                      <label
+                        for="reading-goal-pages-input"
+                        class="text-xs font-medium text-surface-700-300"
+                      >
+                        Pages target
+                      </label>
+                      <input
+                        id="reading-goal-pages-input"
+                        name="pages_target"
+                        type="number"
+                        inputmode="numeric"
+                        min={READING_GOAL_MIN_PAGES}
+                        max={READING_GOAL_MAX_PAGES}
+                        step={1}
+                        placeholder="e.g. 8000"
+                        aria-invalid={goalFormError ? "true" : undefined}
+                        data-reading-goal-pages-input
+                        bind:value={goalPagesDraft}
+                        onkeydown={handleGoalFormKeydown}
+                        oninput={() => {
+                          if (goalFormError) goalFormError = "";
+                        }}
+                        class="input focus-ring min-h-10 w-28 bg-surface-50-950 px-2.5 text-sm tabular-nums"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      data-reading-goal-save
+                      aria-disabled={goalPending || undefined}
+                      aria-busy={goalPending}
+                      class="btn btn-sm btn-reflow focus-ring min-h-10 shrink-0 preset-filled-primary-500"
+                    >
+                      Save goal
+                    </button>
+                    {#if activeYearGoal}
+                      <button
+                        type="submit"
+                        name="clear"
+                        value="1"
+                        formnovalidate
+                        data-reading-goal-clear
+                        aria-disabled={goalPending || undefined}
+                        aria-busy={goalPending}
+                        class="btn btn-sm btn-reflow focus-ring min-h-10 shrink-0 preset-tonal-surface border border-surface-300-700/60"
+                      >
+                        Clear goal
+                      </button>
+                    {/if}
+                  </div>
+                  {#if goalFormError}
+                    <InlineAlert message={goalFormError} />
+                  {/if}
+                </form>
+              {/if}
+            </div>
+          </div>
+        {/if}
         {#if tasteSummaryOpen}
           <div
             id="reading-history-taste-summary-body"
