@@ -5393,4 +5393,55 @@ describe("genre exclusion URL state and query serialization", () => {
       [3, "saved", 3],
     ]);
   });
+
+  it("parses, serializes, and forwards Discover sort=release_asc while ignoring shortlist-only sorts", () => {
+    const parsedDiscover = readUrlViewState(
+      new URL("http://bookward.test/?release_status=upcoming&sort=release_asc"),
+    );
+    expect(parsedDiscover.view).toBe("discover");
+    expect(parsedDiscover.releaseStatus).toBe("upcoming");
+    expect(parsedDiscover.discoverSort).toBe("release_asc");
+
+    const parsedInvalidDiscoverSort = readUrlViewState(
+      new URL("http://bookward.test/?sort=oldest_saved"),
+    );
+    expect(parsedInvalidDiscoverSort.discoverSort).toBeUndefined();
+
+    const builtDiscover = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      releaseStatus: "upcoming",
+      discoverSort: "release_asc",
+    });
+    expect(builtDiscover.searchParams.get("release_status")).toBe("upcoming");
+    expect(builtDiscover.searchParams.get("sort")).toBe("release_asc");
+
+    const builtDefaultDiscover = buildViewUrl(builtDiscover, {
+      view: "discover",
+      decisionFilter: "all",
+      digestMode: false,
+      releaseStatus: "upcoming",
+      discoverSort: "score",
+    });
+    expect(builtDefaultDiscover.searchParams.has("sort")).toBe(false);
+
+    const apiParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      releaseStatus: "upcoming",
+      sort: "release_asc",
+    });
+    expect(apiParams.get("release_status")).toBe("upcoming");
+    expect(apiParams.get("sort")).toBe("release_asc");
+
+    const defaultApiParams = buildRecommendationsSearchParams({
+      status: "recommended",
+      limit: 24,
+      offset: 0,
+      sort: "score",
+    });
+    expect(defaultApiParams.has("sort")).toBe(false);
+  });
 });

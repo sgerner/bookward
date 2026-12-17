@@ -33,6 +33,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from .config import settings
+from .library_export import (
+    export_library_csv,
+    export_library_json,
+    library_export_filename,
+)
 from .personal_tags import (
     MAX_PERSONAL_TAG_LENGTH,
     MAX_PERSONAL_TAGS,
@@ -69,14 +74,18 @@ from .database import (
     scheduler_fenced,
     transaction,
     is_book_author_muted,
+    is_book_genre_muted,
     follow_author,
     followed_author_keys,
     followed_authors_list,
     is_book_series_muted,
     mute_author,
+    mute_genre,
     mute_series,
     muted_author_keys,
     muted_authors_list,
+    muted_genre_keys,
+    muted_genres_list,
     earliest_completion_read_at_map,
     unfollow_author,
     muted_series_list,
@@ -99,6 +108,7 @@ from .database import (
     sync_latest_completion_from_read,
     sync_read_from_completions,
     unmute_author,
+    unmute_genre,
     unmute_series,
     upsert_read_completion,
     upsert_setting,
@@ -336,6 +346,9 @@ from .recommendation_filters import (
     _normalize_series_mode,
     _parse_json_list,
     _parse_publication_year as _parse_publication_year,
+    hydrate_recommendation_series_labels as _shared_hydrate_recommendation_series_labels,
+    load_candidate_provenance_series_tags as _load_candidate_provenance_series_tags,
+    release_date_sort_key,
 )
 from .interaction_personalization import (
     load_interaction_events,
@@ -5106,47 +5119,6 @@ def api_token_list():
     return identity_store.list_profile_api_tokens(current_profile_id() or "legacy")
 
 
-def _load_candidate_provenance_series_tags(
-    candidate_ids: Sequence[int], connection=None
-) -> dict[int, list[str]]:
-    ids = sorted({int(cid) for cid in candidate_ids if cid is not None})
-    if not ids:
-        return {}
-    fetch = (
-        (lambda sql, values=(): [dict(item) for item in connection.execute(sql, values).fetchall()])
-        if connection is not None
-        else rows
-    )
-    out: dict[int, list[str]] = {}
-    for start in range(0, len(ids), 500):
-        batch = ids[start : start + 500]
-        placeholders = ",".join("?" for _ in batch)
-        try:
-            prov_rows = fetch(
-                "SELECT entity_id,source_payload FROM metadata_field_provenance "
-                f"WHERE entity_type='candidate' AND field='genres' AND entity_id IN ({placeholders}) "
-                "AND instr(source_payload, '\"series_tags\"') > 0 "
-                "ORDER BY id",
-                batch,
-            )
-        except sqlite3.OperationalError:
-            return out
-        for prov in prov_rows:
-            try:
-                decoded = json.loads(prov.get("source_payload") or "{}")
-            except (TypeError, ValueError):
-                continue
-            payload = decoded.get("payload") if isinstance(decoded, dict) else None
-            tags = payload.get("series_tags") if isinstance(payload, dict) else None
-            if isinstance(tags, list) and tags:
-                bucket = out.setdefault(int(prov["entity_id"]), [])
-                for tag in tags:
-                    tag_str = str(tag).strip()
-                    if tag_str and tag_str not in bucket:
-                        bucket.append(tag_str)
-    return out
-
-
 def _distinct_genres(items: list[dict[str, Any]]) -> list[str]:
     seen: dict[str, str] = {}
     for item in items:
@@ -5314,6 +5286,23 @@ def _validate_release_status_query(release_status: str | None) -> str | None:
     return normalized
 
 
+_VALID_RECOMMENDATION_SORTS = frozenset({"score", "release_asc"})
+
+
+def _validate_sort_query(sort: str | None) -> str:
+    if sort is None:
+        return "score"
+    normalized = sort.strip().lower()
+    if not normalized:
+        return "score"
+    if normalized not in _VALID_RECOMMENDATION_SORTS:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid sort order. Choose score or release_asc.",
+        )
+    return normalized
+
+
 def _format_recommendation_item(
     item: dict[str, Any],
     *,
@@ -5393,8 +5382,11 @@ def _slice_discovery_pool(
     limit: int | None,
     offset: int,
     recommended_limit: int | None,
+    sort: str = "score",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, int, int | None]:
     ranked = recommended if status == "recommended" else recommended + non_recommended
+    if sort == "release_asc" and status != "recommended":
+        ranked = sorted(ranked, key=release_date_sort_key)
     if recommended_limit is not None and status is None and offset == 0:
         cap = max(0, int(recommended_limit))
         discovery_slice = recommended[:cap]
@@ -6124,6 +6116,7 @@ def _prepare_tracked_recommendations(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -6181,6 +6174,7 @@ def _prepare_tracked_recommendations(
         published_after, published_before
     )
     clean_release_status = _validate_release_status_query(release_status)
+    clean_sort = _validate_sort_query(sort)
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
@@ -6196,6 +6190,7 @@ def _prepare_tracked_recommendations(
         or clean_published_after is not None
         or clean_published_before is not None
         or clean_release_status is not None
+        or clean_sort != "score"
     )
     base_pool = personalized_pool = None
     ranked = None
@@ -6594,6 +6589,7 @@ def _prepare_tracked_recommendations(
             published_after=clean_published_after,
             published_before=clean_published_before,
             release_status=clean_release_status,
+            sort=clean_sort,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -6641,6 +6637,7 @@ def _prepare_tracked_recommendations(
         "published_after": clean_published_after,
         "published_before": clean_published_before,
         "release_status": clean_release_status,
+        "sort": clean_sort,
         "length": clean_length,
         "series_mode": clean_series_mode,
         "author_familiarity": clean_author_familiarity,
@@ -6723,6 +6720,7 @@ def _complete_tracked_recommendations(
     published_after = prepared.get("published_after")
     published_before = prepared.get("published_before")
     release_status = prepared.get("release_status")
+    sort = str(prepared.get("sort") or "score")
     length = prepared.get("length")
     series_mode = prepared.get("series_mode")
     author_familiarity = prepared.get("author_familiarity")
@@ -6904,7 +6902,10 @@ def _complete_tracked_recommendations(
                     for item in fallback_other
                     if _matches_recommendation_filter(item, search=search)
                 ]
-        if (
+        if sort == "release_asc":
+            fallback_recommended.sort(key=release_date_sort_key)
+            fallback_other.sort(key=release_date_sort_key)
+        elif (
             settings.exploration_enabled
             and fallback_recommended
             and surface != "digest_review"
@@ -6928,6 +6929,7 @@ def _complete_tracked_recommendations(
             limit=limit,
             offset=offset,
             recommended_limit=recommended_limit,
+            sort=sort,
         )
         _hydrate_recommendation_series_labels(
             fb_recommendations,
@@ -7195,6 +7197,12 @@ def _complete_tracked_recommendations(
                 discovery_metadata = empty_discovery_slate_diagnostics(
                     "digest_review" if recommended else "no_recommended_candidates"
                 )
+            elif sort == "release_asc":
+                recommended.sort(key=release_date_sort_key)
+                non_recommended.sort(key=release_date_sort_key)
+                discovery_metadata = empty_discovery_slate_diagnostics(
+                    "explicit_sort" if recommended else "no_recommended_candidates"
+                )
             elif recommended:
                 if recommended_limit is not None and status is None and offset == 0:
                     active_slate_size: int | None = min(
@@ -7287,6 +7295,7 @@ def _complete_tracked_recommendations(
                 limit=limit,
                 offset=offset,
                 recommended_limit=recommended_limit,
+                sort=sort,
             )
             _hydrate_recommendation_series_labels(
                 recommendations,
@@ -7618,6 +7627,7 @@ def tracked_recommendations_page(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -7649,6 +7659,7 @@ def tracked_recommendations_page(
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,
+        sort=sort,
         connection=connection,
         recommended_limit=recommended_limit,
         identity_context=identity_context,
@@ -7685,6 +7696,7 @@ def tracked_recommendations(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -7719,6 +7731,7 @@ def tracked_recommendations(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            sort=sort,
             connection=connection,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -7759,6 +7772,7 @@ def tracked_recommendations(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            sort=sort,
             connection=read_con,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -8916,6 +8930,9 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         ).fetchone()
         if not existing:
             raise HTTPException(404, "Read entry not found")
+        old_earliest_read_at = resolve_earliest_read_at(
+            dict(existing), fetch_earliest_read_at_map(con, [read_id])
+        )
         new_rating = payload.rating if rating_updated else existing["rating"]
         new_read_at = normalized_read_at if read_at_updated else existing["read_at"]
         new_review = (payload.review or "") if review_updated else str(existing["review"] or "")
@@ -8960,12 +8977,21 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             ).fetchone()
         )
         completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
-        if rating_updated or read_at_updated:
+        new_earliest_read_at = resolve_earliest_read_at(
+            updated, earliest_completion_read_at_map(completions)
+        )
+        earliest_read_at_changed = new_earliest_read_at != old_earliest_read_at
+        reconcile_read_at_updated = earliest_read_at_changed or (
+            read_at_updated
+            and new_earliest_read_at == updated.get("read_at")
+            and old_earliest_read_at == existing["read_at"]
+        )
+        if rating_updated or reconcile_read_at_updated:
             try:
                 reconcile_read_outcomes_in_connection(
                     con,
                     updated,
-                    read_at_updated=read_at_updated,
+                    read_at_updated=reconcile_read_at_updated,
                     rating_updated=rating_updated,
                     read_timezone=validated_iana_timezone(payload.timezone),
                 )
@@ -11983,6 +12009,7 @@ def _recommendation_rows(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
     suppressed_shelf_index: WorkIdentityIndex | None = None,
@@ -12147,11 +12174,17 @@ def _recommendation_rows(
         if is_decision_archive or is_shortlist_only
         else muted_series_list(connection=connection)
     )
+    muted_genres = (
+        frozenset()
+        if is_decision_archive or is_shortlist_only
+        else muted_genre_keys(connection=connection)
+    )
     clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
     )
     clean_release_status = _validate_release_status_query(release_status)
+    clean_sort = _validate_sort_query(sort)
     clean_length = _validate_length_query(length)
     clean_series_mode = _normalize_series_mode(series_mode)
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
@@ -12184,6 +12217,20 @@ def _recommendation_rows(
         or clean_series_mode is not None
         or clean_author_familiarity is not None
     )
+    if muted_series and not is_decision_archive and not is_shortlist_only:
+        mute_candidates = [
+            item
+            for item in result
+            if item.get("status") in {"recommended", "new"}
+            and item.get("id") is not None
+            and int(item["id"]) in eligible_sources
+        ]
+        if mute_candidates:
+            _hydrate_recommendation_series_labels(
+                mute_candidates,
+                connection=connection,
+                started_series=started_series,
+            )
     visible = []
     seen_recommendations = WorkIdentityIndex()
     for item in result:
@@ -12216,6 +12263,7 @@ def _recommendation_rows(
             if item.get("status") in {"recommended", "new"} and (
                 (muted_keys and is_book_author_muted(item, muted_keys))
                 or (muted_series and is_book_series_muted(item, muted_series))
+                or (muted_genres and is_book_genre_muted(item, muted_genres))
             ):
                 continue
             eligible_source = eligible_sources.get(int(item["id"]))
@@ -12270,11 +12318,17 @@ def _recommendation_rows(
                 attach_publication_years(pub_con, [], visible)
     if has_filters:
         if clean_series_mode is not None or (search and search.strip()):
-            _hydrate_recommendation_series_labels(
-                visible,
-                connection=connection,
-                started_series=started_series,
-            )
+            unhydrated_visible = [
+                item
+                for item in visible
+                if "series_label" not in item or item["series_label"] == ""
+            ]
+            if unhydrated_visible:
+                _hydrate_recommendation_series_labels(
+                    unhydrated_visible,
+                    connection=connection,
+                    started_series=started_series,
+                )
         visible = [
             item
             for item in visible
@@ -12311,6 +12365,8 @@ def _recommendation_rows(
         )
         if page_summary is not None:
             page_summary["similar_anchor"] = anchor_meta
+    if clean_sort == "release_asc":
+        visible.sort(key=release_date_sort_key)
     end = None if limit is None else offset + limit
     if page_summary is not None:
         page_summary["has_more"] = bool(end is not None and len(visible) > end)
@@ -12429,80 +12485,14 @@ def _hydrate_recommendation_series_labels(
     *,
     started_series: StartedSeriesIndex | None = None,
 ):
-    pending: list[tuple[dict[str, Any], list[Any]]] = []
-    missing_ids: list[int] = []
-    for item in items:
-        popped_raw = item.pop("_raw_genres", None)
-        if "series_label" in item and item["series_label"] != "":
-            existing_label = item["series_label"]
-            if (
-                "series_name" not in item
-                or "series_volume" not in item
-                or "is_standalone" not in item
-            ):
-                meta = derive_series_metadata_from_label(existing_label)
-                item.setdefault("series_name", meta.series_name)
-                item.setdefault("series_volume", meta.series_volume)
-                item.setdefault("is_standalone", meta.is_standalone)
-            if started_series is not None:
-                is_cont, context = started_series.match_candidate(
-                    item,
-                    series_name=item.get("series_name"),
-                    series_label=existing_label,
-                )
-                item["series_continuation"] = is_cont
-                item["series_context"] = context
-            else:
-                item.setdefault("series_continuation", False)
-                item.setdefault("series_context", None)
-            continue
-        raw_genres = (
-            popped_raw
-            if isinstance(popped_raw, list)
-            else _parse_json_list(item.get("genres"))
-        )
-        pending.append((item, raw_genres))
-        if item.get("id") is not None:
-            missing_ids.append(int(item["id"]))
-    if not pending:
-        return items
-    provenance_series_map = (
-        _load_candidate_provenance_series_tags(missing_ids, connection)
-        if missing_ids
-        else {}
+    return _shared_hydrate_recommendation_series_labels(
+        items,
+        connection=connection,
+        started_series=started_series,
+        provenance_loader=_load_candidate_provenance_series_tags,
+        parse_json_list=_parse_json_list,
+        derive_label=derive_series_label,
     )
-    for item, raw_genres in pending:
-        prov_tags = (
-            provenance_series_map.get(int(item["id"]), [])
-            if item.get("id") is not None
-            else []
-        )
-        if prov_tags or any(
-            isinstance(entry, dict)
-            or (isinstance(entry, str) and "series" in entry.lower())
-            for entry in raw_genres
-        ):
-            raw_subjects: list[Any] | None = [*raw_genres, *prov_tags]
-        else:
-            raw_subjects = None
-        series_label = derive_series_label(item.get("title"), raw_subjects)
-        meta = derive_series_metadata_from_label(series_label)
-        item["series_label"] = series_label
-        item["series_name"] = meta.series_name
-        item["series_volume"] = meta.series_volume
-        item["is_standalone"] = meta.is_standalone
-        if started_series is not None:
-            is_cont, context = started_series.match_candidate(
-                item,
-                series_name=meta.series_name,
-                series_label=series_label,
-            )
-            item["series_continuation"] = is_cont
-            item["series_context"] = context
-        else:
-            item["series_continuation"] = False
-            item["series_context"] = None
-    return items
 
 
 def recommendation_list(
@@ -12523,6 +12513,7 @@ def recommendation_list(
     published_after: int | None = None,
     published_before: int | None = None,
     release_status: str | None = None,
+    sort: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
@@ -12562,6 +12553,7 @@ def recommendation_list(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
             suppressed_shelf_index=suppressed_shelf_index,
@@ -12581,6 +12573,7 @@ def recommendation_list(
                 published_after=published_after,
                 published_before=published_before,
                 release_status=release_status,
+                sort=sort,
                 length=length,
                 series_mode=series_mode,
                 author_familiarity=author_familiarity,
@@ -12617,6 +12610,7 @@ def recommendation_list(
             published_after=published_after,
             published_before=published_before,
             release_status=release_status,
+            sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
             suppressed_shelf_index=suppressed_shelf_index,
@@ -12673,6 +12667,7 @@ def recommendations(
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
+    sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
         Query(
@@ -12692,6 +12687,7 @@ def recommendations(
         published_after, published_before
     )
     clean_release_status = _validate_release_status_query(release_status)
+    clean_sort = _validate_sort_query(sort)
     clean_length = _validate_length_query(length)
     page_summary: dict[str, Any] = {}
     values, run_id, has_more = tracked_recommendations_page(
@@ -12710,6 +12706,7 @@ def recommendations(
         published_after=clean_published_after,
         published_before=clean_published_before,
         release_status=clean_release_status,
+        sort=clean_sort,
         include_imported=status in {"saved", "imported", "all"},
         page_summary=page_summary,
         seed_run_id=seed_run_id,
@@ -12989,7 +12986,11 @@ def _mark_candidate_read_in_connection(
         return read, already_present
 
     saved_rating = _normalized_read_rating(read["rating"])
-    read_time, day_precision = _read_time(read["read_at"])
+    read_dict = dict(read)
+    effective_read_at = resolve_earliest_read_at(
+        read_dict, fetch_earliest_read_at_map(con, [read_id_int])
+    )
+    read_time, day_precision = _read_time(effective_read_at)
     effective_read_tz = validated_read_tz if day_precision else None
     skip_attribution = bool(historical) or was_historical_triage
     target_candidate_id = clicked_candidate_id
@@ -13006,7 +13007,7 @@ def _mark_candidate_read_in_connection(
         if impression is None:
             best_cand, best_imp = select_best_candidate_for_read_in_connection(
                 con,
-                dict(read),
+                read_dict,
                 read_time=read_time,
                 day_precision=day_precision,
                 read_timezone=effective_read_tz,
@@ -13043,7 +13044,7 @@ def _mark_candidate_read_in_connection(
         if matched_existing_key is not None
         else target_manual_key
     )
-    occurred_at = read["read_at"] or now_iso
+    occurred_at = effective_read_at or now_iso
     try:
         for existing_event in existing_read_events:
             if str(existing_event["event_key"]) != event_key:
@@ -15398,6 +15399,31 @@ def _import_csv_and_enqueue_jobs(
         if diag_key in result:
             response[diag_key] = result[diag_key]
     return response
+
+
+@app.get("/api/export/library")
+def export_library(format: Annotated[str, Query()] = "csv") -> Response:
+    normalized = (format or "").strip().lower()
+    if normalized == "csv":
+        payload = export_library_csv()
+        media_type = "text/csv; charset=utf-8"
+        filename = library_export_filename("csv")
+    elif normalized == "json":
+        payload = export_library_json()
+        media_type = "application/json; charset=utf-8"
+        filename = library_export_filename("json")
+    else:
+        raise HTTPException(
+            400, "Unsupported export format. Use 'csv' or 'json'."
+        )
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @app.post("/api/import/csv/preview")
@@ -18603,6 +18629,7 @@ def safe_settings(
         "muted_authors": muted_authors_list(connection=connection, private=private),
         "followed_authors": followed_authors_list(connection=connection, private=private),
         "muted_series": muted_series_list(connection=connection, private=private),
+        "muted_genres": muted_genres_list(connection=connection, private=private),
         "external_link_templates": external_link_templates_list(
             connection=connection, private=private
         ),
@@ -18764,6 +18791,32 @@ def remove_muted_series(payload: MutedSeriesUnmuteIn):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"removed": removed, "unmuted": removed_entry, "muted_series": updated}
+
+
+class MutedGenreIn(BaseModel):
+    genre: str = Field(min_length=1, max_length=256)
+
+
+class MutedGenreUnmuteIn(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+
+
+@app.post("/api/settings/muted-genres")
+def add_muted_genre(payload: MutedGenreIn):
+    try:
+        entry, updated, added = mute_genre(payload.genre)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"muted": entry, "added": added, "muted_genres": updated}
+
+
+@app.post("/api/settings/muted-genres/unmute")
+def remove_muted_genre(payload: MutedGenreUnmuteIn):
+    try:
+        removed_entry, updated, removed = unmute_genre(payload.key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"removed": removed, "unmuted": removed_entry, "muted_genres": updated}
 
 
 class ExternalLinkTemplateIn(BaseModel):
@@ -19313,6 +19366,7 @@ def api_recommendations(
     published_after: Annotated[str | None, Query()] = None,
     published_before: Annotated[str | None, Query()] = None,
     release_status: Annotated[str | None, Query()] = None,
+    sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
         Query(
@@ -19339,6 +19393,7 @@ def api_recommendations(
         published_after=published_after,
         published_before=published_before,
         release_status=release_status,
+        sort=sort,
         seed_run_id=seed_run_id,
     )
 
