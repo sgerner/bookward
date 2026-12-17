@@ -2827,6 +2827,7 @@ export type BookStatusDelta = {
   id: number;
   status: string;
   saved_at?: string | null;
+  shortlist_position?: number | null;
 };
 
 export type ReadHistoryDelta = {
@@ -3064,11 +3065,15 @@ export function applyBookStatusDeltas<
   const hasShortlistSlice = slices.serverShortlistBooks !== undefined;
   const statusById = new Map<number, string>();
   const savedAtById = new Map<number, string | null>();
+  const shortlistPosById = new Map<number, number | null>();
   for (const item of updates) {
     if (Number.isInteger(item.id) && item.id > 0 && item.status) {
       statusById.set(item.id, item.status);
       if (item.saved_at !== undefined) {
         savedAtById.set(item.id, item.saved_at);
+      }
+      if (item.shortlist_position !== undefined) {
+        shortlistPosById.set(item.id, item.shortlist_position);
       }
     }
   }
@@ -3114,6 +3119,26 @@ export function applyBookStatusDeltas<
     const hasSavedAtUpdate = savedAtById.has(book.id);
     const nextSavedAt = hasSavedAtUpdate ? savedAtById.get(book.id) : undefined;
     const savedAtPatch = hasSavedAtUpdate ? { saved_at: nextSavedAt } : {};
+    const hasShortlistPosField = "shortlist_position" in book;
+    const currentShortlistPos = hasShortlistPosField
+      ? ((book as { shortlist_position?: number | null }).shortlist_position ??
+        null)
+      : undefined;
+    const hasExplicitShortlistPos = shortlistPosById.has(book.id);
+    const nextShortlistPos = hasExplicitShortlistPos
+      ? shortlistPosById.get(book.id)
+      : !isShortlistBookStatus(nextStatus) &&
+          hasShortlistPosField &&
+          currentShortlistPos !== null
+        ? null
+        : undefined;
+    const hasShortlistPosUpdate =
+      nextShortlistPos !== undefined &&
+      (!hasShortlistPosField || currentShortlistPos !== nextShortlistPos);
+    const shortlistPosPatch =
+      nextShortlistPos !== undefined
+        ? { shortlist_position: nextShortlistPos }
+        : {};
     if (nextStatus !== "recommended") {
       const preserveShortlistRun =
         (nextStatus === "saved" || nextStatus === "imported") &&
@@ -3122,7 +3147,12 @@ export function applyBookStatusDeltas<
           book.status === "imported");
       const needsRunClear =
         !preserveShortlistRun && hasRunField && Boolean(currentRun);
-      if (nextStatus === book.status && !needsRunClear && !hasSavedAtUpdate) {
+      if (
+        nextStatus === book.status &&
+        !needsRunClear &&
+        !hasSavedAtUpdate &&
+        !hasShortlistPosUpdate
+      ) {
         return book;
       }
       return {
@@ -3130,12 +3160,18 @@ export function applyBookStatusDeltas<
         status: nextStatus,
         ...(needsRunClear ? { recommendation_run_id: "" } : {}),
         ...savedAtPatch,
+        ...shortlistPosPatch,
       } as T;
     }
 
     if (sliceKind === "other") {
       const needsRunClear = hasRunField && Boolean(currentRun);
-      if (nextStatus === book.status && !needsRunClear && !hasSavedAtUpdate) {
+      if (
+        nextStatus === book.status &&
+        !needsRunClear &&
+        !hasSavedAtUpdate &&
+        !hasShortlistPosUpdate
+      ) {
         return book;
       }
       return {
@@ -3143,12 +3179,22 @@ export function applyBookStatusDeltas<
         status: nextStatus,
         ...(hasRunField ? { recommendation_run_id: "" } : {}),
         ...savedAtPatch,
+        ...shortlistPosPatch,
       } as T;
     }
 
     const sliceEntry = options.sliceRunIds?.get(book.id);
     if (!hasRunField && !sliceEntry) {
-      return nextStatus === book.status ? book : ({ ...book, status: nextStatus } as T);
+      return nextStatus === book.status &&
+        !hasSavedAtUpdate &&
+        !hasShortlistPosUpdate
+        ? book
+        : ({
+            ...book,
+            status: nextStatus,
+            ...savedAtPatch,
+            ...shortlistPosPatch,
+          } as T);
     }
 
     const existingActiveRunId =
@@ -3182,15 +3228,31 @@ export function applyBookStatusDeltas<
       ? restoredSliceRunId
       : existingActiveRunId || restoredSliceRunId;
     if (!hasRunField && !targetRunId) {
-      return nextStatus === book.status ? book : ({ ...book, status: nextStatus } as T);
+      return nextStatus === book.status &&
+        !hasSavedAtUpdate &&
+        !hasShortlistPosUpdate
+        ? book
+        : ({
+            ...book,
+            status: nextStatus,
+            ...savedAtPatch,
+            ...shortlistPosPatch,
+          } as T);
     }
-    if (nextStatus === book.status && currentRun === targetRunId) {
+    if (
+      nextStatus === book.status &&
+      currentRun === targetRunId &&
+      !hasSavedAtUpdate &&
+      !hasShortlistPosUpdate
+    ) {
       return book;
     }
     return {
       ...book,
       status: nextStatus,
       recommendation_run_id: targetRunId,
+      ...savedAtPatch,
+      ...shortlistPosPatch,
     } as T;
   };
 

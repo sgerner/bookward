@@ -100,11 +100,19 @@
     createDiscoverSessionController,
     overlayDigestRunIds,
     reconcileDiscoverMutedAuthors,
+    reconcileDiscoverMutedGenres,
     reconcileDiscoverMutedSeries,
     reconcileDiscoverWorkspaceReload,
     resolveLibrarrDownloadReconciliation,
     type DiscoverRunRetryMode,
   } from "#lib/discover-reconciliation.js";
+  import {
+    buildMutedGenreKeySet,
+    canonicalGenreKey,
+    extractMutedGenreEntry,
+    isBookGenreMuted,
+    isGenreMuted,
+  } from "#lib/muted-genres.js";
   import {
     buildMutedSeriesMap,
     extractMutedSeriesEntry,
@@ -365,6 +373,9 @@
   );
   let committedMutedSeriesKeys = new Set<string>(
     (untrack(() => data.profile.muted_series) ?? []).map((entry) => entry.key),
+  );
+  let committedMutedGenreKeys = new Set<string>(
+    (untrack(() => data.profile.muted_genres) ?? []).map((entry) => entry.key),
   );
   let workspaceBackupStatus = $state<PageBackupStatus | null>(
     untrack(() => data.backupStatus),
@@ -2687,6 +2698,7 @@
   function undoBannerBookTitle(banner: UndoBanner): string {
     if (banner.mutedAuthor) return banner.mutedAuthor.name;
     if (banner.mutedSeries) return banner.mutedSeries.name;
+    if (banner.mutedGenre) return banner.mutedGenre.name;
     if (!banner.decisions.length) return "";
     const first = resolveUndoBook(banner.decisions[0].id);
     if (banner.decisions.length === 1) return first?.title?.trim() ?? "";
@@ -2725,6 +2737,9 @@
   const mutedSeriesMap = $derived(
     buildMutedSeriesMap(workspaceProfile.muted_series),
   );
+  const mutedGenreKeys = $derived(
+    buildMutedGenreKeySet(workspaceProfile.muted_genres),
+  );
   const activeDigestReviewBooks = $derived.by(() => {
     if (Array.isArray(workspaceDigestBooks)) {
       return overlayDigestRunIds(workspaceDigestBooks, [
@@ -2736,7 +2751,8 @@
           (book) =>
             book.status === "recommended" &&
             !isAuthorMuted(book.author, mutedAuthorKeys) &&
-            !isBookSeriesMuted(book, mutedSeriesMap),
+            !isBookSeriesMuted(book, mutedSeriesMap) &&
+            !isBookGenreMuted(book, mutedGenreKeys),
         );
     }
     const fallbackIds = data.digestReview.requested
@@ -2747,7 +2763,8 @@
         book.status === "recommended" &&
         fallbackIds.includes(book.id) &&
         !isAuthorMuted(book.author, mutedAuthorKeys) &&
-        !isBookSeriesMuted(book, mutedSeriesMap),
+        !isBookSeriesMuted(book, mutedSeriesMap) &&
+        !isBookGenreMuted(book, mutedGenreKeys),
     );
   });
   const unfilteredDiscoverBooks = $derived.by(() => {
@@ -2760,7 +2777,8 @@
       if (
         book.status === "recommended" &&
         !isAuthorMuted(book.author, mutedAuthorKeys) &&
-        !isBookSeriesMuted(book, mutedSeriesMap)
+        !isBookSeriesMuted(book, mutedSeriesMap) &&
+        !isBookGenreMuted(book, mutedGenreKeys)
       ) {
         items.push(book);
       }
@@ -2772,7 +2790,8 @@
           bookStatusOverrides[book.id] === "recommended" &&
           book.status === "recommended" &&
           !isAuthorMuted(book.author, mutedAuthorKeys) &&
-          !isBookSeriesMuted(book, mutedSeriesMap),
+          !isBookSeriesMuted(book, mutedSeriesMap) &&
+          !isBookGenreMuted(book, mutedGenreKeys),
       )
       .sort(
         (left, right) =>
@@ -2913,7 +2932,8 @@
         if (
           book.status === "recommended" &&
           !isAuthorMuted(book.author, mutedAuthorKeys) &&
-          !isBookSeriesMuted(book, mutedSeriesMap)
+          !isBookSeriesMuted(book, mutedSeriesMap) &&
+          !isBookGenreMuted(book, mutedGenreKeys)
         ) {
           items.push(book);
         }
@@ -2926,6 +2946,7 @@
             book.status === "recommended" &&
             !isAuthorMuted(book.author, mutedAuthorKeys) &&
             !isBookSeriesMuted(book, mutedSeriesMap) &&
+            !isBookGenreMuted(book, mutedGenreKeys) &&
             matchesBookFilter(
               book,
               discoverSearch,
@@ -3003,6 +3024,7 @@
             book.status === "recommended" &&
             !isAuthorMuted(book.author, mutedAuthorKeys) &&
             !isBookSeriesMuted(book, mutedSeriesMap) &&
+            !isBookGenreMuted(book, mutedGenreKeys) &&
             ((discoverExcludedGenres.length === 0 &&
               discoverPublishedAfter === null &&
               discoverPublishedBefore === null &&
@@ -5504,6 +5526,7 @@
           book.status === "recommended" &&
           !isAuthorMuted(book.author, mutedAuthorKeys) &&
           !isBookSeriesMuted(book, mutedSeriesMap) &&
+          !isBookGenreMuted(book, mutedGenreKeys) &&
           matchesBookFilter(
             book,
             discoverSearch,
@@ -5527,7 +5550,8 @@
         if (
           book.status === "recommended" &&
           !isAuthorMuted(book.author, mutedAuthorKeys) &&
-          !isBookSeriesMuted(book, mutedSeriesMap)
+          !isBookSeriesMuted(book, mutedSeriesMap) &&
+          !isBookGenreMuted(book, mutedGenreKeys)
         ) {
           items.push(book);
         }
@@ -5788,12 +5812,85 @@
     if (overridesChanged) {
       bookStatusOverrides = cleanedOverrides;
     }
+    pruneShortlistPositionOverrides(updates.map((item) => item.id));
     if (!commitOptions?.skipRefill) {
       refillDrainedActiveSlice(
         commitOptions?.focusSnapshot ?? lastCardActionFocusSnapshot,
       );
     }
     return applied.unknownBookIds;
+  }
+
+  function pruneShortlistPositionOverrides(ids: Iterable<number>) {
+    let changed = false;
+    let draftsChanged = false;
+    const next = { ...bookShortlistPositionOverrides };
+    const nextDrafts = { ...shortlistPositionDrafts };
+    for (const id of ids) {
+      if (id in next) {
+        delete next[id];
+        changed = true;
+      }
+      if (id in nextDrafts) {
+        delete nextDrafts[id];
+        draftsChanged = true;
+      }
+    }
+    if (changed) {
+      bookShortlistPositionOverrides = next;
+    }
+    if (draftsChanged) {
+      shortlistPositionDrafts = nextDrafts;
+    }
+  }
+
+  function applyShortlistPositions(
+    positions: ReadonlyArray<{ id: number; shortlist_position: number | null }>,
+  ) {
+    if (!positions.length) return;
+    const posById = new Map<number, number | null>();
+    for (const entry of positions) {
+      if (Number.isInteger(entry.id) && entry.id > 0) {
+        posById.set(entry.id, normalizeShortlistPosition(entry.shortlist_position));
+      }
+    }
+    if (!posById.size) return;
+    const patchSlice = (list: PageBook[]): PageBook[] => {
+      let changed = false;
+      const next = list.map((book) => {
+        if (!posById.has(book.id)) return book;
+        const nextPos = posById.get(book.id) ?? null;
+        if ((book.shortlist_position ?? null) === nextPos) return book;
+        changed = true;
+        return { ...book, shortlist_position: nextPos };
+      });
+      return changed ? next : list;
+    };
+    workspaceDiscoverBooks = patchSlice(workspaceDiscoverBooks);
+    workspaceShortlistBooks = patchSlice(workspaceShortlistBooks);
+    workspaceDecisions = patchSlice(workspaceDecisions);
+    if (Array.isArray(workspaceDigestBooks)) {
+      workspaceDigestBooks = patchSlice(workspaceDigestBooks);
+    }
+    additionalDiscoverBooks = patchSlice(additionalDiscoverBooks);
+    additionalDecisionBooks = patchSlice(additionalDecisionBooks);
+    filteredDiscoverBooks = patchSlice(filteredDiscoverBooks);
+    queriedDecisionBooks = patchSlice(queriedDecisionBooks);
+    if (detachedBooks.size > 0) {
+      let detachedChanged = false;
+      const nextDetached = new Map(detachedBooks);
+      for (const [bookId, book] of nextDetached.entries()) {
+        if (!posById.has(bookId)) continue;
+        const nextPos = posById.get(bookId) ?? null;
+        if ((book.shortlist_position ?? null) === nextPos) continue;
+        nextDetached.set(bookId, { ...book, shortlist_position: nextPos });
+        detachedChanged = true;
+      }
+      if (detachedChanged) {
+        detachedBooks = nextDetached;
+      }
+    }
+    pruneShortlistPositionOverrides(posById.keys());
   }
 
   function applyActionDelta(
@@ -5836,6 +5933,9 @@
         ...commitOptions,
         skipRefill: true,
       });
+    }
+    if (delta.shortlistPositions?.length) {
+      applyShortlistPositions(delta.shortlistPositions);
     }
     if (delta.sourceUpsert && !delta.sourceUpsert.is_default) {
       const upserted = delta.sourceUpsert;
@@ -5957,6 +6057,7 @@
     let prunedMutedDiscover = false;
     let addedMutedAuthor = false;
     let addedMutedSeries = false;
+    let addedMutedGenre = false;
     if (delta.profile) {
       const previousMutedKeys = new Set<string>([
         ...committedMutedAuthorKeys,
@@ -5968,6 +6069,11 @@
         ...(workspaceProfile.muted_series ?? []).map((entry) => entry.key),
       ]);
       const previousCommittedMutedSeriesKeys = new Set(committedMutedSeriesKeys);
+      const previousMutedGenreKeys = new Set<string>([
+        ...committedMutedGenreKeys,
+        ...(workspaceProfile.muted_genres ?? []).map((entry) => entry.key),
+      ]);
+      const previousCommittedMutedGenreKeys = new Set(committedMutedGenreKeys);
       workspaceProfile = {
         ...workspaceProfile,
         ...delta.profile,
@@ -5986,9 +6092,11 @@
         const nextMutedKeys = new Set(
           delta.profile.muted_authors.map((entry) => entry.key),
         );
+        let removedMutedAuthor = false;
         for (const removedKey of previousMutedKeys) {
           if (!nextMutedKeys.has(removedKey)) {
             notifications.clearUndoKey(`undo-mute-${removedKey}`);
+            removedMutedAuthor = true;
           }
         }
         committedMutedAuthorKeys = nextMutedKeys;
@@ -6030,13 +6138,36 @@
             reconciledMutedDiscover.filteredDiscoverOffset;
           prunedMutedDiscover = true;
         }
+        if (removedMutedAuthor) {
+          filteredDiscoverLoadedKey = "";
+          if (sliceHydrationErrors.discover) {
+            sliceHydrationErrors = {
+              ...sliceHydrationErrors,
+              discover: "",
+            };
+          }
+          if (hydratedSlices.discover) {
+            hydratedSlices = { ...hydratedSlices, discover: false };
+          }
+        }
       }
       if (
         Array.isArray(delta.profile.followed_authors) &&
         discoverAuthorFamiliarity === "followed_authors" &&
-        filteredDiscoverLoadedKey === activeDiscoverFilterKey
+        (filteredDiscoverLoadedKey === activeDiscoverFilterKey ||
+          discoverSession.getInFlightFilterKey() === activeDiscoverFilterKey)
       ) {
         filteredDiscoverLoadedKey = "";
+        if (
+          activeView === "discover" &&
+          hasActiveDiscoverFilter &&
+          hydratedSlices.discover &&
+          !discoverSessionStarting &&
+          discoverRunRetryMode !== "initial" &&
+          discoverRunRetryMode !== "refresh"
+        ) {
+          reloadFilteredDiscover();
+        }
       }
       if (Array.isArray(delta.profile.muted_series)) {
         const nextMutedSeriesKeys = new Set(
@@ -6084,6 +6215,55 @@
             reconciledMutedSeriesDiscover.unfilteredDiscoverOffset;
           filteredDiscoverOffset =
             reconciledMutedSeriesDiscover.filteredDiscoverOffset;
+          prunedMutedDiscover = true;
+        }
+      }
+      if (Array.isArray(delta.profile.muted_genres)) {
+        const nextMutedGenreKeys = new Set(
+          delta.profile.muted_genres.map((entry) => entry.key),
+        );
+        for (const removedKey of previousMutedGenreKeys) {
+          if (!nextMutedGenreKeys.has(removedKey)) {
+            notifications.clearUndoKey(`undo-mute-genre-${removedKey}`);
+          }
+        }
+        committedMutedGenreKeys = nextMutedGenreKeys;
+        for (const nextKey of nextMutedGenreKeys) {
+          if (!previousCommittedMutedGenreKeys.has(nextKey)) {
+            addedMutedGenre = true;
+            break;
+          }
+        }
+        const reconciledMutedGenresDiscover = reconcileDiscoverMutedGenres({
+          workspaceDiscoverBooks,
+          additionalDiscoverBooks,
+          filteredDiscoverBooks,
+          ...(Array.isArray(workspaceDigestBooks)
+            ? { workspaceDigestBooks }
+            : {}),
+          unfilteredDiscoverOffset,
+          filteredDiscoverOffset,
+          filteredDiscoverLoadedKey,
+          mutedGenreKeys: buildMutedGenreKeySet(delta.profile.muted_genres),
+        });
+        if (reconciledMutedGenresDiscover.didPrune) {
+          workspaceDiscoverBooks =
+            reconciledMutedGenresDiscover.workspaceDiscoverBooks;
+          additionalDiscoverBooks =
+            reconciledMutedGenresDiscover.additionalDiscoverBooks;
+          filteredDiscoverBooks =
+            reconciledMutedGenresDiscover.filteredDiscoverBooks;
+          if (
+            Array.isArray(workspaceDigestBooks) &&
+            reconciledMutedGenresDiscover.workspaceDigestBooks
+          ) {
+            workspaceDigestBooks =
+              reconciledMutedGenresDiscover.workspaceDigestBooks;
+          }
+          unfilteredDiscoverOffset =
+            reconciledMutedGenresDiscover.unfilteredDiscoverOffset;
+          filteredDiscoverOffset =
+            reconciledMutedGenresDiscover.filteredDiscoverOffset;
           prunedMutedDiscover = true;
         }
       }
@@ -6135,7 +6315,8 @@
         delta.sourceToggles?.length ||
         prunedMutedDiscover ||
         addedMutedAuthor ||
-        addedMutedSeries)
+        addedMutedSeries ||
+        addedMutedGenre)
     ) {
       refillDrainedActiveSlice(
         commitOptions?.focusSnapshot ?? lastCardActionFocusSnapshot,
@@ -7267,9 +7448,17 @@
     const snapshot = { ...book };
     const previous = bookStatusOverrides[id];
     const previousSavedAt = bookSavedAtOverrides[id];
+    const previousShortlistPos = bookShortlistPositionOverrides[id];
+    const leavingShortlist = status !== "saved" && status !== "imported";
     bookStatusOverrides = { ...bookStatusOverrides, [id]: status };
     if (optimisticSavedAt !== undefined) {
       bookSavedAtOverrides = { ...bookSavedAtOverrides, [id]: optimisticSavedAt };
+    }
+    if (leavingShortlist) {
+      bookShortlistPositionOverrides = {
+        ...bookShortlistPositionOverrides,
+        [id]: null,
+      };
     }
     return {
       commit: (result?: ActionResultLike) => {
@@ -7288,6 +7477,7 @@
             else nextSavedAt[id] = previousSavedAt;
             bookSavedAtOverrides = nextSavedAt;
           }
+          pruneShortlistPositionOverrides([id]);
           return;
         }
         commitBookStatusDeltas(
@@ -7296,6 +7486,7 @@
               id,
               status,
               ...(optimisticSavedAt !== undefined ? { saved_at: optimisticSavedAt } : {}),
+              ...(leavingShortlist ? { shortlist_position: null } : {}),
             },
           ],
           new Map([[id, snapshot]]),
@@ -7326,6 +7517,12 @@
           if (previousSavedAt === undefined) delete nextSavedAt[id];
           else nextSavedAt[id] = previousSavedAt;
           bookSavedAtOverrides = nextSavedAt;
+        }
+        if (leavingShortlist && bookShortlistPositionOverrides[id] === null) {
+          const nextShortlistPos = { ...bookShortlistPositionOverrides };
+          if (previousShortlistPos === undefined) delete nextShortlistPos[id];
+          else nextShortlistPos[id] = previousShortlistPos;
+          bookShortlistPositionOverrides = nextShortlistPos;
         }
       },
     };
@@ -7544,6 +7741,53 @@
     };
   }
 
+  function optimisticMuteGenre(genreName: string, onApplied?: () => void) {
+    return () => {
+      onApplied?.();
+      const entry = extractMutedGenreEntry(genreName);
+      if (!entry) return undefined;
+      const previous = [...(workspaceProfile.muted_genres ?? [])];
+      if (!previous.some((item) => item.key === entry.key)) {
+        workspaceProfile = {
+          ...workspaceProfile,
+          muted_genres: [...previous, entry],
+        };
+      }
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            muted_genres: previous,
+          };
+        },
+      };
+    };
+  }
+
+  function optimisticUnmuteGenre(key: string, bannerKey?: string) {
+    return () => {
+      const previous = [...(workspaceProfile.muted_genres ?? [])];
+      const next = previous.filter((entry) => entry.key !== key);
+      if (next.length !== previous.length) {
+        workspaceProfile = {
+          ...workspaceProfile,
+          muted_genres: next,
+        };
+      }
+      if (bannerKey) {
+        notifications.clearUndoKey(bannerKey);
+      }
+      return {
+        rollback() {
+          workspaceProfile = {
+            ...workspaceProfile,
+            muted_genres: previous,
+          };
+        },
+      };
+    };
+  }
+
   function optimisticDecision(formData: FormData) {
     const id = Number(formData.get("id"));
     const status = String(formData.get("status") ?? "");
@@ -7613,6 +7857,7 @@
             undoBookSnapshots.delete(entry.id);
           }
           if (changed) bookStatusOverrides = next;
+          pruneShortlistPositionOverrides(entries.map((entry) => entry.id));
           // The server delta was already applied via applyActionDelta before
           // this commit, using any stale saved_at override still present at
           // that point. For a book undo returns to the shortlist, explicitly
@@ -7677,7 +7922,12 @@
             pendingCommits.push({
               id: entry.id,
               status: entry.restoredStatus,
-              ...(keepsSavedAt ? { saved_at: entry.snapshot?.saved_at ?? null } : {}),
+              ...(keepsSavedAt
+                ? {
+                    saved_at: entry.snapshot?.saved_at ?? null,
+                    shortlist_position: entry.snapshot?.shortlist_position ?? null,
+                  }
+                : { shortlist_position: null }),
             });
             if (keepsSavedAt && bookSavedAtOverrides[entry.id] !== undefined) {
               const nextSavedAt = { ...bookSavedAtOverrides };
@@ -9419,6 +9669,9 @@
     }
 
     workspaceShortlistBooks = nextHydrated.saved ? split.shortlistBooks : [];
+    if (serverDataChanged && !untrack(() => pendingShortlistPosition)) {
+      bookShortlistPositionOverrides = {};
+    }
     workspaceDecisions = nextHydrated.decisions ? nextDecisions : [];
     if (!nextHydrated.discover) {
       workspaceRecommendationGenres = [];
@@ -9562,6 +9815,9 @@
     );
     committedMutedSeriesKeys = new Set(
       (nextProfile.muted_series ?? []).map((entry) => entry.key),
+    );
+    committedMutedGenreKeys = new Set(
+      (nextProfile.muted_genres ?? []).map((entry) => entry.key),
     );
   });
 
@@ -10630,6 +10886,32 @@
                           Undo
                         </button>
                       </form>
+                    {:else if banner.mutedGenre}
+                      {@const mutedGenre = banner.mutedGenre}
+                      <form
+                        method="POST"
+                        action="?/unmuteGenre"
+                        class="mt-3"
+                        use:enhance={setPending(
+                          banner.key,
+                          optimisticUnmuteGenre(mutedGenre.key, banner.key),
+                        )}
+                      >
+                        <ProfileField profileId={banner.profileId ?? data.user?.profile_id} view={activeView} />
+                        <input type="hidden" name="key" value={mutedGenre.key} />
+                        <input type="hidden" name="name" value={mutedGenre.name} />
+                        <button
+                          type="submit"
+                          class="btn btn-sm min-h-9 preset-tonal-primary"
+                          data-undo-button={banner.key}
+                          disabled={isPending(banner.key)}
+                          aria-busy={isPending(banner.key)}
+                          aria-label={`Undo muting ${mutedGenre.name}`}
+                        >
+                          {#if isPending(banner.key)}<RefreshCw size={14} class="animate-spin" />{:else}<RotateCcwClock size={14} />{/if}
+                          Undo
+                        </button>
+                      </form>
                     {:else}
                       <form
                         method="POST"
@@ -11208,6 +11490,53 @@
               Clear years
             </button>
           </div>
+        {/if}
+        {#if view === "discover" && !digestVisible && discoverGenre && isGenreMuted(discoverGenre, mutedGenreKeys)}
+          {@const activeMutedGenreKey = canonicalGenreKey(discoverGenre)}
+          {@const activeMutedGenreEntry = (workspaceProfile.muted_genres ?? []).find((entry) => entry.key === activeMutedGenreKey)}
+          <InlineAlert
+            tone="warning"
+            class="mb-6 flex flex-wrap items-center justify-between gap-3"
+          >
+            <p class="min-w-0 flex-1 leading-6" data-muted-genre-filter-notice>
+              <strong>{activeMutedGenreEntry?.name ?? discoverGenre}</strong> is currently muted in Settings, so matching Discover books are hidden.
+            </p>
+            <div class="flex shrink-0 flex-wrap items-center gap-2">
+              <form
+                method="POST"
+                action="?/unmuteGenre"
+                use:enhance={setPending(
+                  `unmute-genre-notice-${activeMutedGenreKey}`,
+                  optimisticUnmuteGenre(activeMutedGenreKey),
+                )}
+              >
+                <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                <input type="hidden" name="key" value={activeMutedGenreKey} />
+                <input type="hidden" name="name" value={activeMutedGenreEntry?.name ?? discoverGenre} />
+                <button
+                  type="submit"
+                  data-unmute-genre-notice
+                  class="btn btn-sm btn-reflow min-h-9 preset-tonal-primary"
+                  aria-busy={isPending(`unmute-genre-notice-${activeMutedGenreKey}`)}
+                  disabled={isPending(`unmute-genre-notice-${activeMutedGenreKey}`)}
+                >
+                  {#if isPending(`unmute-genre-notice-${activeMutedGenreKey}`)}
+                    <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                  {:else}
+                    <RotateCcwClock size={14} aria-hidden="true" />
+                  {/if}
+                  Unmute genre
+                </button>
+              </form>
+              <button
+                type="button"
+                class="btn btn-sm btn-reflow min-h-9 preset-tonal-surface"
+                onclick={() => go("settings")}
+              >
+                Manage in Settings
+              </button>
+            </div>
+          </InlineAlert>
         {/if}
         {#if view === "discover" && !digestVisible && discoverSourceNotice}
           <InlineAlert
@@ -12182,6 +12511,28 @@
                                   >{#if isPending(`mute-series-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute series</button>
                                 </form>
                               {/if}
+                              {#each book.genres.slice(0, 2) as genre (genre)}
+                                {@const genreKey = canonicalGenreKey(genre)}
+                                <form
+                                  method="POST"
+                                  action="?/muteGenre"
+                                  use:enhance={setPending(
+                                    `mute-genre-${book.id}-${genreKey}`,
+                                    optimisticMuteGenre(genre, () => close(true)),
+                                  )}
+                                >
+                                  <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                                  <input type="hidden" name="genre" value={genre} />
+                                  <button
+                                    type="submit"
+                                    data-card-action="mute-genre"
+                                    data-mute-genre={genre}
+                                    class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-error"
+                                    aria-label={`Mute genre ${genre}`}
+                                    aria-busy={isPending(`mute-genre-${book.id}-${genreKey}`)}
+                                  >{#if isPending(`mute-genre-${book.id}-${genreKey}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<VolumeX size={14} aria-hidden="true" />{/if} Mute {genre}</button>
+                                </form>
+                              {/each}
                           {#if book.author.trim()}
                             {@const primaryBookAuthor = extractPrimaryFollowedAuthor(book.author)}
                             {@const cardAuthorFollowed = isAuthorFollowed(book.author, followedAuthorKeys)}
@@ -12671,6 +13022,7 @@
             bind:visibleCount={readingHistoryVisibleCount}
             bind:statusMessage={readingHistoryStatusMessage}
             bind:immediate={readingHistoryImmediate}
+            {todayIsoDate}
             {browserTimeZone}
             onRefreshToday={refreshLocalToday}
             {profileHeaders}
@@ -12689,6 +13041,7 @@
               })}
             onOpenSeriesInView={openStartedSeriesInView}
             mutedSeries={workspaceProfile.muted_series ?? []}
+            readingGoals={workspaceProfile.reading_goals ?? {}}
             onOptimisticMuteSeries={optimisticMuteSeries}
             {externalLinkTemplates}
             onManageExternalLinks={goToExternalLinksSettings}
@@ -12896,6 +13249,8 @@
                 {setPending}
                 {isPending}
                 onOptimisticUnmuteSeries={optimisticUnmuteSeries}
+                onOptimisticMuteGenre={optimisticMuteGenre}
+                onOptimisticUnmuteGenre={optimisticUnmuteGenre}
                 {go}
                 {announceActionSuccess}
                 {announceActionError}

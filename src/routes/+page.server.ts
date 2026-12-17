@@ -15,7 +15,17 @@ import {
   validateNewFilterPreset,
   type SavedFilterPreset,
 } from "#lib/filter-presets.js";
+import {
+  normalizeReadingGoals,
+  validateReadingGoalInput,
+  type ReadingGoal,
+  type ReadingGoalsMap,
+} from "#lib/reading-goals.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
+import {
+  canonicalGenreKey,
+  type MutedGenre,
+} from "#lib/muted-genres.js";
 import {
   canonicalSeriesKey,
   type MutedSeries,
@@ -232,8 +242,10 @@ type Overview = {
     muted_authors?: MutedAuthor[];
     followed_authors?: FollowedAuthor[];
     muted_series?: MutedSeries[];
+    muted_genres?: MutedGenre[];
     external_link_templates?: ExternalLinkTemplate[];
     saved_filter_presets?: SavedFilterPreset[];
+    reading_goals?: ReadingGoalsMap;
     unreadable_secrets?: string[];
   };
 };
@@ -731,8 +743,10 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           muted_authors: [] as MutedAuthor[],
           followed_authors: [] as FollowedAuthor[],
           muted_series: [] as MutedSeries[],
+          muted_genres: [] as MutedGenre[],
           external_link_templates: [] as ExternalLinkTemplate[],
           saved_filter_presets: [] as SavedFilterPreset[],
+          reading_goals: {} as ReadingGoalsMap,
           unreadable_secrets: [] as string[],
         },
       };
@@ -1130,12 +1144,19 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
               Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
           )
         : [],
+      muted_genres: Array.isArray(overview.settings.muted_genres)
+        ? overview.settings.muted_genres.filter(
+            (entry): entry is MutedGenre =>
+              Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
+          )
+        : [],
       external_link_templates: normalizeExternalLinkTemplates(
         overview.settings.external_link_templates,
       ),
       saved_filter_presets: normalizeSavedFilterPresets(
         overview.settings.saved_filter_presets,
       ),
+      reading_goals: normalizeReadingGoals(overview.settings.reading_goals),
       unreadable_secrets: Array.isArray(overview.settings.unreadable_secrets)
         ? overview.settings.unreadable_secrets
         : [],
@@ -2182,7 +2203,12 @@ export const actions: Actions = {
       recommended: "restore",
     }[status.data];
     try {
-      const result = await engine<{ decision_id?: number; status?: string }>(
+      const result = await engine<{
+        decision_id?: number;
+        status?: string;
+        shortlist_position?: unknown;
+        positions?: unknown;
+      }>(
         `/api/recommendations/${id.data}/feedback`, {
         method: "POST",
         body: JSON.stringify({ action, ...(runId ? { run_id: runId } : {}) }),
@@ -2191,6 +2217,10 @@ export const actions: Actions = {
         typeof result?.status === "string" && result.status
           ? result.status
           : status.data;
+      const shortlistPosition = parseShortlistPosition(
+        result?.shortlist_position,
+      );
+      const shortlistPositions = parseShortlistPositions(result?.positions);
       const movedToDormantNew =
         status.data === "recommended" && effectiveStatus === "new";
       const messages = {
@@ -2221,7 +2251,16 @@ export const actions: Actions = {
             }
           : {}),
         delta: {
-          books: [{ id: id.data, status: effectiveStatus }],
+          books: [
+            {
+              id: id.data,
+              status: effectiveStatus,
+              ...(shortlistPosition !== undefined
+                ? { shortlist_position: shortlistPosition }
+                : {}),
+            },
+          ],
+          ...(shortlistPositions !== undefined ? { shortlistPositions } : {}),
         },
       };
     } catch (error) {
@@ -2248,7 +2287,12 @@ export const actions: Actions = {
     }
     try {
       if (decisions.length === 1) {
-        const result = await engine<{ id?: unknown; status?: unknown }>(
+        const result = await engine<{
+          id?: unknown;
+          status?: unknown;
+          shortlist_position?: unknown;
+          positions?: unknown;
+        }>(
           `/api/recommendations/${decisions[0].id}/undo`,
           {
             method: "POST",
@@ -2264,10 +2308,23 @@ export const actions: Actions = {
           typeof result?.status === "string" && result.status.trim()
             ? result.status.trim()
             : "recommended";
+        const shortlistPosition = parseShortlistPosition(
+          result?.shortlist_position,
+        );
+        const shortlistPositions = parseShortlistPositions(result?.positions);
         return {
           message: "Decision undone.",
           delta: {
-            books: [{ id: resolvedId, status: effectiveStatus }],
+            books: [
+              {
+                id: resolvedId,
+                status: effectiveStatus,
+                ...(shortlistPosition !== undefined
+                  ? { shortlist_position: shortlistPosition }
+                  : {}),
+              },
+            ],
+            ...(shortlistPositions !== undefined ? { shortlistPositions } : {}),
           },
           ...(effectiveStatus !== "recommended"
             ? { undone_items: [{ id: resolvedId, status: effectiveStatus }] }
@@ -2275,29 +2332,52 @@ export const actions: Actions = {
         };
       }
       const result = await engine<{
-        items?: Array<{ id?: unknown; status?: unknown }>;
+        items?: Array<{
+          id?: unknown;
+          status?: unknown;
+          shortlist_position?: unknown;
+        }>;
+        positions?: unknown;
       }>("/api/recommendations/bulk-undo", {
         method: "POST",
         body: JSON.stringify({ decisions }),
       });
-      const parsedItems = Array.isArray(result?.items)
+      const parsedEntries = Array.isArray(result?.items)
         ? result.items
-            .map((item) => ({
-              id: Number(item?.id),
-              status:
-                typeof item?.status === "string" ? item.status.trim() : "",
-            }))
+            .map((item) => {
+              const id = Number(item?.id);
+              const status =
+                typeof item?.status === "string" ? item.status.trim() : "";
+              const shortlistPosition = parseShortlistPosition(
+                item?.shortlist_position,
+              );
+              return { id, status, shortlistPosition };
+            })
             .filter(
               (item) => Number.isInteger(item.id) && item.id > 0 && item.status,
             )
         : [];
+      const parsedItems = parsedEntries.map(({ id, status }) => ({
+        id,
+        status,
+      }));
       const books =
-        parsedItems.length > 0
-          ? parsedItems
+        parsedEntries.length > 0
+          ? parsedEntries.map(({ id, status, shortlistPosition }) => ({
+              id,
+              status,
+              ...(shortlistPosition !== undefined
+                ? { shortlist_position: shortlistPosition }
+                : {}),
+            }))
           : decisions.map((item) => ({ id: item.id, status: "recommended" }));
+      const shortlistPositions = parseShortlistPositions(result?.positions);
       return {
         message: "Decisions undone.",
-        delta: { books },
+        delta: {
+          books,
+          ...(shortlistPositions !== undefined ? { shortlistPositions } : {}),
+        },
         ...(parsedItems.some((item) => item.status !== "recommended")
           ? { undone_items: parsedItems }
           : {}),
@@ -2595,6 +2675,92 @@ export const actions: Actions = {
         delta: {
           profile: {
             muted_series: mutedSeries,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  muteGenre: async ({ request }) => {
+    const data = await request.formData();
+    const genre = z
+      .string()
+      .trim()
+      .min(1, "Genre name is required.")
+      .max(256, "Genre name is too long.")
+      .safeParse(data.get("genre"));
+    if (!genre.success) {
+      return fail(400, { message: "Genre name is required." });
+    }
+    try {
+      const result = await engine<{
+        muted?: MutedGenre;
+        added?: boolean;
+        muted_genres?: MutedGenre[];
+      }>("/api/settings/muted-genres", {
+        method: "POST",
+        body: JSON.stringify({ genre: genre.data }),
+      });
+      const mutedGenres = Array.isArray(result?.muted_genres)
+        ? result.muted_genres
+        : [];
+      const muted = result?.muted ?? {
+        key: canonicalGenreKey(genre.data) || genre.data.toLowerCase(),
+        name: genre.data,
+      };
+      return {
+        message: `Muted ${muted.name}. Hidden from Discover and weekly digests.`,
+        undo_muted_genre: muted,
+        undo_label: `muting ${muted.name}`,
+        delta: {
+          profile: {
+            muted_genres: mutedGenres,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  unmuteGenre: async ({ request }) => {
+    const data = await request.formData();
+    const key = z
+      .string()
+      .trim()
+      .min(1, "Muted genre key is required.")
+      .max(256, "Muted genre key is too long.")
+      .safeParse(data.get("key"));
+    const fallbackName = z
+      .string()
+      .trim()
+      .max(256)
+      .catch("")
+      .parse(data.get("name"));
+    if (!key.success) {
+      return fail(400, { message: "Muted genre key is required." });
+    }
+    try {
+      const result = await engine<{
+        removed?: boolean;
+        unmuted?: MutedGenre | null;
+        muted_genres?: MutedGenre[];
+      }>("/api/settings/muted-genres/unmute", {
+        method: "POST",
+        body: JSON.stringify({ key: key.data }),
+      });
+      const mutedGenres = Array.isArray(result?.muted_genres)
+        ? result.muted_genres
+        : [];
+      const unmutedName = result?.unmuted?.name?.trim() || fallbackName;
+      return {
+        message: unmutedName
+          ? `Unmuted ${unmutedName}.`
+          : "Genre unmuted.",
+        reloadWorkspace: true,
+        delta: {
+          profile: {
+            muted_genres: mutedGenres,
           },
         },
       };
@@ -4561,6 +4727,59 @@ export const actions: Actions = {
       return fail(engineStatus(error), { message: message(error) });
     }
   },
+  saveReadingGoal: async ({ request }) => {
+    const data = await request.formData();
+    const rawYear = String(data.get("year") ?? "").trim();
+    const rawBooks = String(data.get("books_target") ?? "").trim();
+    const rawPages = String(data.get("pages_target") ?? "").trim();
+    const clearValue = String(data.get("clear") ?? "").trim().toLowerCase();
+    const clear = clearValue === "1" || clearValue === "true";
+
+    const check = validateReadingGoalInput({
+      year: rawYear,
+      booksTarget: rawBooks,
+      pagesTarget: rawPages,
+      clear,
+    });
+    if (!check.ok) {
+      return fail(400, {
+        message: check.error,
+        readingGoalFormError: check.error,
+      });
+    }
+    try {
+      const saved = await engine<{
+        year?: string;
+        goal?: ReadingGoal | null;
+        reading_goals?: ReadingGoalsMap;
+      }>("/api/settings/reading-goals", {
+        method: "PUT",
+        body: JSON.stringify({
+          year: check.year,
+          books_target: check.books_target,
+          pages_target: check.pages_target,
+          clear: check.clear,
+        }),
+      });
+      const readingGoals = normalizeReadingGoals(saved?.reading_goals ?? {});
+      return {
+        message: check.clear
+          ? `Cleared ${check.year} reading goal.`
+          : `Saved ${check.year} reading goal.`,
+        delta: {
+          profile: {
+            reading_goals: readingGoals,
+          },
+        },
+      };
+    } catch (error) {
+      const errMessage = message(error);
+      return fail(engineStatus(error), {
+        message: errMessage,
+        readingGoalFormError: errMessage,
+      });
+    }
+  },
   testLibrar: async ({ request }) => {
     const data = await request.formData();
     const url = urlSchema.safeParse(data.get("url"));
@@ -5506,6 +5725,7 @@ export const actions: Actions = {
       const result = await engine<{
         updated?: number;
         decisions?: Array<{ id: number; decision_id: number }>;
+        positions?: unknown;
       }>(
         "/api/recommendations/bulk-feedback",
         {
@@ -5524,6 +5744,7 @@ export const actions: Actions = {
           idSchema.safeParse(item?.id).success &&
           idSchema.safeParse(item?.decision_id).success,
       );
+      const shortlistPositions = parseShortlistPositions(result?.positions);
       return {
         message: `${count} book${count === 1 ? "" : "s"} added to your shortlist.`,
         ...(undoDecisions.length
@@ -5537,6 +5758,7 @@ export const actions: Actions = {
           : {}),
         delta: {
           books: uniqueIds.map((id) => ({ id, status: "saved" })),
+          ...(shortlistPositions !== undefined ? { shortlistPositions } : {}),
         },
       };
     } catch (error) {
@@ -5544,6 +5766,34 @@ export const actions: Actions = {
     }
   },
 };
+
+function parseShortlistPosition(value: unknown): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1) {
+    return value;
+  }
+  return undefined;
+}
+
+function parseShortlistPositions(
+  value: unknown,
+): Array<{ id: number; shortlist_position: number | null }> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value
+    .map((entry) => {
+      if (!entry || typeof entry !== "object") return null;
+      const raw = entry as { id?: unknown; shortlist_position?: unknown };
+      const id = Number(raw.id);
+      const pos = parseShortlistPosition(raw.shortlist_position);
+      if (!Number.isInteger(id) || id <= 0 || pos === undefined) return null;
+      return { id, shortlist_position: pos };
+    })
+    .filter(
+      (entry): entry is { id: number; shortlist_position: number | null } =>
+        entry !== null,
+    );
+}
 
 async function waitForJob(
   jobId: string,

@@ -184,6 +184,8 @@
     setPending,
     isPending,
     onOptimisticUnmuteSeries,
+    onOptimisticMuteGenre,
+    onOptimisticUnmuteGenre,
     go,
     announceActionSuccess,
     announceActionError,
@@ -225,6 +227,8 @@
     setPending: SetPendingFn;
     isPending: (key: string) => boolean;
     onOptimisticUnmuteSeries?: (key: string, bannerKey?: string) => OptimisticFactory;
+    onOptimisticMuteGenre?: (genre: string, onApplied?: () => void) => OptimisticFactory;
+    onOptimisticUnmuteGenre?: (key: string, bannerKey?: string) => OptimisticFactory;
     go: (view: View, nextDecisionFilter?: DecisionFilter) => void;
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
@@ -362,6 +366,60 @@
     if (parts.length === 1) return parts[0];
     if (parts.length === 2) return `${parts[0]} and ${parts[1]}`;
     return `${parts[0]}, ${parts[1]}, and ${parts[2]}`;
+  }
+
+  let libraryExportFormat = $state<"csv" | "json" | null>(null);
+  let libraryExportError = $state("");
+
+  async function downloadLibraryExport(format: "csv" | "json") {
+    if (typeof window === "undefined" || libraryExportFormat !== null) return;
+    libraryExportFormat = format;
+    libraryExportError = "";
+    try {
+      const response = await fetch(`/api/export/library?format=${format}`, {
+        headers: { ...profileHeaders },
+      });
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as {
+          message?: unknown;
+          detail?: unknown;
+        };
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`,
+          ),
+        );
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("content-disposition") ?? "";
+      const filenameMatch = /filename="?([^";]+)"?/i.exec(disposition);
+      const fallbackDate = new Date().toISOString().slice(0, 10);
+      const filename =
+        filenameMatch?.[1]?.trim() ||
+        `bookward-library-${fallbackDate}.${format}`;
+      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = filename;
+        link.style.display = "none";
+        document.body.appendChild(link);
+        try {
+          link.click();
+        } finally {
+          link.remove();
+          URL.revokeObjectURL(objectUrl);
+        }
+      }
+    } catch (error) {
+      libraryExportError = clientFetchErrorMessage(
+        error,
+        `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`,
+      );
+    } finally {
+      libraryExportFormat = null;
+    }
   }
 
   async function loadPersonalTags(options: { force?: boolean } = {}) {
@@ -2335,6 +2393,8 @@
   const mutedAuthors = $derived(profile.muted_authors ?? []);
   const followedAuthors = $derived(profile.followed_authors ?? []);
   const mutedSeries = $derived(profile.muted_series ?? []);
+  const mutedGenres = $derived(profile.muted_genres ?? []);
+  let muteGenreInput = $state("");
 </script>
 
 <section class="mb-6 min-w-0 max-w-2xl">
@@ -2713,6 +2773,81 @@
     aria-disabled={restoreFenced ? "true" : undefined}
     data-recovery-locked={restoreFenced ? "true" : undefined}
   >
+  <section
+    id="library-export"
+    aria-labelledby="settings-library-export-heading"
+    tabindex="-1"
+    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+  >
+    <StatusRegion
+      message={libraryExportFormat ? `Preparing ${libraryExportFormat.toUpperCase()} library export…` : ""}
+      immediate
+      paused={activeView !== "settings"}
+    />
+    <StatusRegion
+      role="alert"
+      message={libraryExportError}
+      immediate
+      paused={activeView !== "settings"}
+    />
+    <div class="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+      <div class="flex min-w-0 items-start gap-3">
+        <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"
+          ><Download size={19} /></span
+        >
+        <div class="min-w-0 flex-1">
+          <div class="flex flex-wrap items-center gap-3">
+            <h2
+              id="settings-library-export-heading"
+              class="text-reflow text-lg font-semibold text-surface-950-50"
+            >
+              Export your library
+            </h2>
+            <span class="badge preset-tonal-surface">CSV &amp; JSON</span>
+          </div>
+          <p class="mt-1 text-sm leading-6 text-surface-700-300">
+            Download your active profile&rsquo;s reading history, shortlist, and past decisions in open formats. CSV opens in spreadsheets. Bookward can re-import reading history from CSV, but skips shortlist and decision rows. JSON preserves full reread history, shortlist positions, tags, and notes.
+          </p>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center gap-2.5 sm:shrink-0">
+        <button
+          class="btn btn-reflow min-h-11 preset-filled-primary-500"
+          type="button"
+          onclick={() => downloadLibraryExport("csv")}
+          disabled={libraryExportFormat !== null}
+          aria-busy={libraryExportFormat === "csv"}
+        >
+          {#if libraryExportFormat === "csv"}
+            <RefreshCw size={16} class="animate-spin" /> Exporting CSV…
+          {:else}
+            <Download size={16} /> Download CSV
+          {/if}
+        </button>
+        <button
+          class="btn btn-reflow min-h-11 border border-surface-300-700 preset-tonal-surface"
+          type="button"
+          onclick={() => downloadLibraryExport("json")}
+          disabled={libraryExportFormat !== null}
+          aria-busy={libraryExportFormat === "json"}
+        >
+          {#if libraryExportFormat === "json"}
+            <RefreshCw size={16} class="animate-spin" /> Exporting JSON…
+          {:else}
+            <Download size={16} /> Download JSON
+          {/if}
+        </button>
+      </div>
+    </div>
+    {#if libraryExportError}
+      <p
+        class="mt-4 border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6"
+        role="alert"
+      >
+        {libraryExportError}
+      </p>
+    {/if}
+  </section>
   <form
     aria-labelledby="settings-goodreads-heading"
     in:fly={{
@@ -5639,6 +5774,117 @@
     {:else}
       <p class="text-sm text-surface-700-300" data-muted-series-empty>
         No series muted yet. Mute an abandoned series from <strong>Started series</strong> in Reading History or <strong>More options</strong> on a Discover book card.
+      </p>
+    {/if}
+  </section>
+  <section
+    id="muted-genres-settings"
+    aria-labelledby="settings-muted-genres-heading"
+    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+  >
+    <div class="mb-4 flex items-start gap-3">
+      <span class="grid size-10 shrink-0 place-items-center preset-tonal-error" aria-hidden="true">
+        <VolumeX size={19} />
+      </span>
+      <div class="min-w-0 flex-1">
+        <div class="flex flex-wrap items-center gap-3">
+          <h2 id="settings-muted-genres-heading" class="text-lg font-semibold text-surface-950-50">
+            Muted genres
+          </h2>
+          <span class={`badge ${mutedGenres.length > 0 ? "preset-tonal-warning" : "preset-tonal-surface"}`}>
+            {mutedGenres.length > 0 ? `${mutedGenres.length} muted` : "None muted"}
+          </span>
+        </div>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">
+          Books tagged with muted genres or subjects are hidden from Discover and weekly digests. Your shortlist and history are unaffected.
+        </p>
+      </div>
+    </div>
+    <form
+      method="POST"
+      action="?/muteGenre"
+      aria-label="Mute a genre or subject"
+      class="mb-4 flex flex-wrap items-end gap-2"
+      use:enhance={setPending(
+        "mute-genre-settings",
+        onOptimisticMuteGenre?.(muteGenreInput, () => {
+          muteGenreInput = "";
+        }),
+      )}
+    >
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+      <div class="min-w-0 flex-1 sm:max-w-sm">
+        <label
+          for="settings-mute-genre-input"
+          class="mb-1 block text-xs font-medium text-surface-700-300"
+        >
+          Mute a genre or subject
+        </label>
+        <input
+          id="settings-mute-genre-input"
+          name="genre"
+          type="text"
+          maxlength="256"
+          bind:value={muteGenreInput}
+          placeholder="e.g. Horror, Romance, True Crime"
+          disabled={restoreFenced || isPending("mute-genre-settings")}
+          class="input min-h-10 w-full preset-tonal-surface"
+        />
+      </div>
+      <button
+        type="submit"
+        data-mute-genre-submit
+        class="btn btn-sm btn-reflow min-h-10 preset-tonal-error"
+        aria-busy={isPending("mute-genre-settings")}
+        disabled={restoreFenced || isPending("mute-genre-settings") || !muteGenreInput.trim()}
+      >
+        {#if isPending("mute-genre-settings")}
+          <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+        {:else}
+          <VolumeX size={14} aria-hidden="true" />
+        {/if}
+        Mute genre
+      </button>
+    </form>
+    {#if mutedGenres.length > 0}
+      <ul class="flex flex-wrap gap-2" aria-label="Muted genres" data-muted-genres-list>
+        {#each mutedGenres as genre (genre.key)}
+          <li class="inline-flex max-w-full items-center gap-1 rounded-full border border-surface-300-700 preset-tonal-surface pl-3 pr-1 py-1 text-sm text-surface-950-50">
+            <span class="text-reflow">{genre.name}</span>
+            <form
+              method="POST"
+              action="?/unmuteGenre"
+              aria-label={`Unmute ${genre.name}`}
+              class="inline-flex"
+              use:enhance={setPending(
+                `unmute-genre-${genre.key}`,
+                onOptimisticUnmuteGenre?.(genre.key),
+              )}
+            >
+              <ProfileField profileId={data.user?.profile_id} view={activeView} />
+              <input type="hidden" name="key" value={genre.key} />
+              <input type="hidden" name="name" value={genre.name} />
+              <button
+                type="submit"
+                data-unmute-genre={genre.key}
+                class="btn-icon btn-icon-sm focus-ring min-h-8 min-w-8 rounded-full preset-tonal-surface hover:preset-tonal-error"
+                aria-label={`Unmute ${genre.name}`}
+                aria-busy={isPending(`unmute-genre-${genre.key}`)}
+                disabled={restoreFenced || isPending(`unmute-genre-${genre.key}`)}
+              >
+                {#if isPending(`unmute-genre-${genre.key}`)}
+                  <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                {:else}
+                  <X size={14} aria-hidden="true" />
+                {/if}
+              </button>
+            </form>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="text-sm text-surface-700-300" data-muted-genres-empty>
+        No genres muted yet. Open <strong>More options</strong> on any Discover book card to mute a genre, or add one above.
       </p>
     {/if}
   </section>
