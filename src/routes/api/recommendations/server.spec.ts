@@ -277,4 +277,25 @@ describe("GET /api/recommendations proxy", () => {
     expect(body.message).toContain("release_asc");
     expect(mockedEngineWithHeaders).not.toHaveBeenCalled();
   });
+
+  it("forwards owned_only, book_format, and sort=release_asc together cleanly", async () => {
+    mockedEngineWithHeaders.mockReset();
+    mockedEngineWithHeaders.mockResolvedValueOnce({
+      data: [],
+      headers: new Headers({ "X-Bookward-Has-More": "false" }),
+    });
+
+    const response = await GET(
+      makeEvent(
+        "http://bookward.test/api/recommendations?status=saved&owned_only=1&book_format=PRINT&sort=release_asc",
+      ),
+    );
+    expect(response.status).toBe(200);
+    expect(mockedEngineWithHeaders).toHaveBeenCalledTimes(1);
+    const [path] = mockedEngineWithHeaders.mock.calls[0];
+    const forwarded = new URL(`http://engine.local${path}`);
+    expect(forwarded.searchParams.get("owned_only")).toBe("true");
+    expect(forwarded.searchParams.get("book_format")).toBe("print");
+    expect(forwarded.searchParams.get("sort")).toBe("release_asc");
+  });
 });

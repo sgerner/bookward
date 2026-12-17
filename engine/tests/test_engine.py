@@ -10363,7 +10363,7 @@ def test_parse_source_title_formats_bounds_and_surfaces_in_recommendation_explan
     assert rec["source_name"] == "Translated Fiction Dispatch"
     assert any("From Translated Fiction Dispatch" in line for line in rec["explanation"])
 
-def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_all_38_endpoints(
+def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_all_39_endpoints(
     database,
 ):
     from fastapi.routing import APIRoute
@@ -10383,7 +10383,7 @@ def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_a
                 mutating_routes.append((method, route.path))
 
     assert len(get_routes) == 15
-    assert len(mutating_routes) == 23
+    assert len(mutating_routes) == 24
 
     # Seed a candidate, a reading-history entry, a custom source, and a completed job so real IDs exist.
     with transaction() as con:
@@ -10452,7 +10452,7 @@ def test_api_v1_read_only_and_read_write_scopes_enforce_least_privilege_across_a
             if not route_path.startswith("/api/v1/librarr/"):
                 assert res.status_code == 200, f"GET {url} expected 200, got {res.status_code}"
 
-        # 2) All 23 mutating (POST, PUT, DELETE) /api/v1 endpoints return 403 Forbidden for a read token.
+        # 2) All 24 mutating (POST, PUT, DELETE) /api/v1 endpoints return 403 Forbidden for a read token.
         for method, route_path in mutating_routes:
             url = materialize_path(route_path)
             res = client.request(method, url, json={}, headers=read_headers)

@@ -85,7 +85,11 @@ def test_migration_55_adds_shortlist_position_column_and_index_without_modifying
         )
         con.commit()
 
-    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [entry for entry in full_migrations if entry[0] <= SHORTLIST_POSITION_MIGRATION_VERSION],
+    )
     initialize(seed_demo=False)
     initialize(seed_demo=False)
 

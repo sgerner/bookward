@@ -1,3 +1,4 @@
+import { normalizeBookFormat, type BookFormat } from "#lib/book-format.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
 import { normalizeShortlistPosition } from "#lib/shortlist-picker.js";
 
@@ -35,6 +36,8 @@ export type Recommendation = {
   isbn10?: string | null;
   note?: string;
   tags?: string[];
+  owned?: boolean;
+  book_format?: BookFormat | null;
   shortlist_position?: number | null;
 };
 
@@ -72,6 +75,8 @@ export type PageBook = {
   isbn10?: string | null;
   note: string;
   tags: string[];
+  owned: boolean;
+  book_format: BookFormat | null;
   saved_at?: string | null;
   shortlist_position?: number | null;
 };
@@ -505,6 +510,8 @@ export function toPageBook(book: Recommendation): PageBook {
         : {}),
     note: typeof book.note === "string" ? book.note : "",
     tags: normalizePersonalTags(book.tags),
+    owned: book.owned === true,
+    book_format: normalizeBookFormat(book.book_format),
     ...(book.shortlist_position !== undefined
       ? { shortlist_position: normalizeShortlistPosition(book.shortlist_position) }
       : {}),

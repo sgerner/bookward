@@ -1,5 +1,6 @@
 import type { SubmitFunction } from "$app/forms";
 import type { BackupStatus } from "#lib/backup-status.js";
+import type { BookFormat } from "#lib/book-format.js";
 import type { ExternalLinkTemplate } from "#lib/external-links.js";
 import type { SavedFilterPreset } from "#lib/filter-presets.js";
 import type { ReadingGoalsMap } from "#lib/reading-goals.js";
@@ -357,6 +358,8 @@ export type ReadingHistoryItem = {
   review?: string;
   exclude_from_recommendations?: boolean;
   tags?: string[];
+  owned?: boolean;
+  book_format?: BookFormat | null;
   page_count: number | null;
   genres: string[];
   series_label?: string | null;

@@ -31,6 +31,7 @@ afterEach(() => vi.clearAllMocks());
 
 const PAGE_BOOK_KEYS = [
   "author",
+  "book_format",
   "cover_url",
   "explanation",
   "first_publication_year",
@@ -40,6 +41,7 @@ const PAGE_BOOK_KEYS = [
   "known_author",
   "metadata_confidence",
   "note",
+  "owned",
   "page_count",
   "published_kind",
   "published_on",
@@ -151,6 +153,8 @@ describe("recommendations endpoint", () => {
           isbn10: "0000000007",
           note: "",
           tags: [],
+          owned: false,
+          book_format: null,
         },
       ],
       has_more: false,
@@ -223,6 +227,8 @@ describe("recommendations endpoint", () => {
       status: "recommended",
       note: "",
       tags: [],
+      owned: false,
+      book_format: null,
     });
   });
 
