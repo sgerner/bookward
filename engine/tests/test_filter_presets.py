@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 
-from afterword_engine import main, profiles
+from afterword_engine import database, main, profiles
 from auth_helpers import authenticated_headers
 
 
@@ -254,3 +254,122 @@ def test_filter_presets_are_isolated_per_profile():
         settings_b = client.get("/api/settings", headers=headers_b)
         assert settings_b.status_code == 200
         assert settings_b.json()["saved_filter_presets"] == []
+
+
+def test_filter_presets_allow_custom_shortlist_sort_and_preserve_stored_presets():
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+
+        added_custom = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "My custom shelf",
+                "view": "saved",
+                "filters": {
+                    "genre": "Sci-Fi",
+                    "sort": "custom",
+                },
+            },
+        )
+        assert added_custom.status_code == 200
+        custom_preset = added_custom.json()["preset"]
+        assert custom_preset["view"] == "saved"
+        assert custom_preset["filters"]["sort"] == "custom"
+
+        # Case-insensitive and whitespace-trimmed normalization
+        added_trimmed = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Trimmed custom shelf",
+                "view": "saved",
+                "filters": {
+                    "sort": " CUSTOM ",
+                },
+            },
+        )
+        assert added_trimmed.status_code == 200
+        assert added_trimmed.json()["preset"]["filters"]["sort"] == "custom"
+
+        # Discover presets still clear sort to None even when sort="custom" is sent
+        added_discover = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Discover custom ignored",
+                "view": "discover",
+                "filters": {
+                    "genre": "Sci-Fi",
+                    "sort": "custom",
+                },
+            },
+        )
+        assert added_discover.status_code == 200
+        assert added_discover.json()["preset"]["filters"]["sort"] is None
+
+        # Unknown sort values still return HTTP 400
+        bad_sort = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Unsupported sort",
+                "view": "saved",
+                "filters": {
+                    "sort": "unsupported_sort",
+                },
+            },
+        )
+        assert bad_sort.status_code == 400
+        assert "sort" in bad_sort.json()["detail"].lower()
+
+        # Reloading through GET /api/settings preserves saved custom presets
+        reloaded = client.get("/api/settings", headers=headers)
+        assert reloaded.status_code == 200
+        reloaded_presets = reloaded.json()["saved_filter_presets"]
+        by_name = {preset["name"]: preset for preset in reloaded_presets}
+        assert by_name["My custom shelf"]["filters"]["sort"] == "custom"
+        assert by_name["Trimmed custom shelf"]["filters"]["sort"] == "custom"
+        assert by_name["Discover custom ignored"]["filters"]["sort"] is None
+
+    # parse_saved_filter_presets preserves stored sort="custom" presets
+    parsed = database.parse_saved_filter_presets(
+        [
+            {
+                "id": "custom-order",
+                "name": "Custom order",
+                "view": "saved",
+                "filters": {"sort": "custom"},
+            },
+            {
+                "id": "custom-order-trimmed",
+                "name": "Custom order trimmed",
+                "view": "saved",
+                "filters": {"sort": " CUSTOM "},
+            },
+            {
+                "id": "discover-custom",
+                "name": "Discover custom",
+                "view": "discover",
+                "filters": {"sort": "custom"},
+            },
+            {
+                "id": "invalid-sort",
+                "name": "Invalid sort",
+                "view": "saved",
+                "filters": {"sort": "not_a_sort"},
+            },
+        ]
+    )
+    assert [preset["id"] for preset in parsed] == [
+        "custom-order",
+        "custom-order-trimmed",
+        "discover-custom",
+    ]
+    assert parsed[0]["filters"]["sort"] == "custom"
+    assert parsed[1]["filters"]["sort"] == "custom"
+    assert parsed[2]["filters"]["sort"] is None

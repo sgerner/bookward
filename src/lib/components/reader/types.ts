@@ -2,6 +2,7 @@ import type { SubmitFunction } from "$app/forms";
 import type { BackupStatus } from "#lib/backup-status.js";
 import type { ExternalLinkTemplate } from "#lib/external-links.js";
 import type { SavedFilterPreset } from "#lib/filter-presets.js";
+import type { ReadingGoalsMap } from "#lib/reading-goals.js";
 import type { FollowedAuthor, MutedAuthor } from "#lib/muted-authors.js";
 import type { MutedGenre } from "#lib/muted-genres.js";
 import type { UndoFollowedAuthor } from "#lib/notification-channels.js";
@@ -37,6 +38,7 @@ export type PageProfile = Omit<
   | "muted_genres"
   | "external_link_templates"
   | "saved_filter_presets"
+  | "reading_goals"
 > & {
   default_source_id?: number | null;
   muted_authors?: MutedAuthor[];
@@ -45,12 +47,14 @@ export type PageProfile = Omit<
   muted_genres?: MutedGenre[];
   external_link_templates?: ExternalLinkTemplate[];
   saved_filter_presets?: SavedFilterPreset[];
+  reading_goals?: ReadingGoalsMap;
 };
 export type PageBackupStatus = BackupStatus;
 export type ApiTokenEntry = PageProfile["api_tokens"][number];
 
 export type ActionDeltaPayload = {
   books?: BookStatusDelta[];
+  shortlistPositions?: Array<{ id: number; shortlist_position: number | null }>;
   read?: ReadHistoryDelta;
   sourceUpsert?: PageSource;
   sourceUpserts?: PageSource[];

@@ -13,6 +13,7 @@ import {
   type SeriesMode,
 } from "./page-state.js";
 import {
+  normalizeDiscoverSort,
   normalizeShortlistSort,
   type ShortlistSort,
 } from "./shortlist-picker.js";
@@ -120,8 +121,12 @@ export function normalizeFilterPresetFilters(
   );
   const source_id =
     view === "discover" ? normalizeSourceId(input.source_id) : null;
-  const sort =
-    view === "saved" ? normalizeShortlistSort(input.sort) : null;
+  const sort: ShortlistSort | null =
+    view === "saved"
+      ? normalizeShortlistSort(input.sort)
+      : normalizeDiscoverSort(input.sort) === "release_asc"
+        ? "release_asc"
+        : null;
   const tag =
     view === "saved"
       ? cleanString(input.tag).slice(0, MAX_PERSONAL_TAG_LENGTH)
@@ -275,6 +280,9 @@ export function doesPresetMatchCurrentFilters(
     );
     const effectiveCurrentSourceId = b.source_id ?? fallbackSourceId;
     if ((a.source_id ?? null) !== effectiveCurrentSourceId) return false;
+    if (normalizeDiscoverSort(a.sort) !== normalizeDiscoverSort(b.sort)) {
+      return false;
+    }
   } else {
     if (normalizeShortlistSort(a.sort) !== normalizeShortlistSort(b.sort)) {
       return false;

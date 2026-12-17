@@ -368,6 +368,60 @@
     return `${parts[0]}, ${parts[1]}, and ${parts[2]}`;
   }
 
+  let libraryExportFormat = $state<"csv" | "json" | null>(null);
+  let libraryExportError = $state("");
+
+  async function downloadLibraryExport(format: "csv" | "json") {
+    if (typeof window === "undefined" || libraryExportFormat !== null) return;
+    libraryExportFormat = format;
+    libraryExportError = "";
+    try {
+      const response = await fetch(`/api/export/library?format=${format}`, {
+        headers: { ...profileHeaders },
+      });
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => ({}))) as {
+          message?: unknown;
+          detail?: unknown;
+        };
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`,
+          ),
+        );
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("content-disposition") ?? "";
+      const filenameMatch = /filename="?([^";]+)"?/i.exec(disposition);
+      const fallbackDate = new Date().toISOString().slice(0, 10);
+      const filename =
+        filenameMatch?.[1]?.trim() ||
+        `bookward-library-${fallbackDate}.${format}`;
+      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = filename;
+        link.style.display = "none";
+        document.body.appendChild(link);
+        try {
+          link.click();
+        } finally {
+          link.remove();
+          URL.revokeObjectURL(objectUrl);
+        }
+      }
+    } catch (error) {
+      libraryExportError = clientFetchErrorMessage(
+        error,
+        `Could not export your library as ${format.toUpperCase()}. Please try again in a moment.`,
+      );
+    } finally {
+      libraryExportFormat = null;
+    }
+  }
+
   async function loadPersonalTags(options: { force?: boolean } = {}) {
     if (typeof window === "undefined") return;
     if (
@@ -2719,6 +2773,81 @@
     aria-disabled={restoreFenced ? "true" : undefined}
     data-recovery-locked={restoreFenced ? "true" : undefined}
   >
+  <section
+    id="library-export"
+    aria-labelledby="settings-library-export-heading"
+    tabindex="-1"
+    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+  >
+    <StatusRegion
+      message={libraryExportFormat ? `Preparing ${libraryExportFormat.toUpperCase()} library export…` : ""}
+      immediate
+      paused={activeView !== "settings"}
+    />
+    <StatusRegion
+      role="alert"
+      message={libraryExportError}
+      immediate
+      paused={activeView !== "settings"}
+    />
+    <div class="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+      <div class="flex min-w-0 items-start gap-3">
+        <span class="grid size-10 shrink-0 place-items-center preset-tonal-primary"
+          ><Download size={19} /></span
+        >
+        <div class="min-w-0 flex-1">
+          <div class="flex flex-wrap items-center gap-3">
+            <h2
+              id="settings-library-export-heading"
+              class="text-reflow text-lg font-semibold text-surface-950-50"
+            >
+              Export your library
+            </h2>
+            <span class="badge preset-tonal-surface">CSV &amp; JSON</span>
+          </div>
+          <p class="mt-1 text-sm leading-6 text-surface-700-300">
+            Download your active profile&rsquo;s reading history, shortlist, and past decisions in open formats. CSV opens in spreadsheets. Bookward can re-import reading history from CSV, but skips shortlist and decision rows. JSON preserves full reread history, shortlist positions, tags, and notes.
+          </p>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center gap-2.5 sm:shrink-0">
+        <button
+          class="btn btn-reflow min-h-11 preset-filled-primary-500"
+          type="button"
+          onclick={() => downloadLibraryExport("csv")}
+          disabled={libraryExportFormat !== null}
+          aria-busy={libraryExportFormat === "csv"}
+        >
+          {#if libraryExportFormat === "csv"}
+            <RefreshCw size={16} class="animate-spin" /> Exporting CSV…
+          {:else}
+            <Download size={16} /> Download CSV
+          {/if}
+        </button>
+        <button
+          class="btn btn-reflow min-h-11 border border-surface-300-700 preset-tonal-surface"
+          type="button"
+          onclick={() => downloadLibraryExport("json")}
+          disabled={libraryExportFormat !== null}
+          aria-busy={libraryExportFormat === "json"}
+        >
+          {#if libraryExportFormat === "json"}
+            <RefreshCw size={16} class="animate-spin" /> Exporting JSON…
+          {:else}
+            <Download size={16} /> Download JSON
+          {/if}
+        </button>
+      </div>
+    </div>
+    {#if libraryExportError}
+      <p
+        class="mt-4 border-l-2 border-error-500 preset-tonal-error p-3 text-sm leading-6"
+        role="alert"
+      >
+        {libraryExportError}
+      </p>
+    {/if}
+  </section>
   <form
     aria-labelledby="settings-goodreads-heading"
     in:fly={{

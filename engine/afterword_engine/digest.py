@@ -62,7 +62,11 @@ from .quality import (
     active_decision_identity_index,
     suppressed_shelf_identity_index,
 )
-from .recommendation_filters import _matches_recommendation_filter
+from .recommendation_filters import (
+    _matches_recommendation_filter,
+    _normalize_series_mode,
+    hydrate_recommendation_series_labels,
+)
 from .security import (
     BLOCKED_HOSTS,
     PINNED_MAX_CONNECT_ATTEMPTS,
@@ -760,12 +764,25 @@ def _candidate_rows(
     raw_preset_filters = preset.get("filters") if isinstance(preset, dict) else None
     preset_filters = raw_preset_filters if isinstance(raw_preset_filters, dict) else None
     muted_series = muted_series_list()
+    preset_series_mode = (
+        _normalize_series_mode(str(preset_filters.get("series_mode") or ""))
+        if preset_filters is not None
+        else None
+    )
+    preset_search = (
+        str(preset_filters.get("q") or "").strip()
+        if preset_filters is not None
+        else ""
+    )
     started_series: StartedSeriesIndex | None = None
-    if preset_filters is not None and str(
-        preset_filters.get("series_mode") or "all"
-    ).strip().lower() in {"standalone", "started_series"}:
+    if preset_series_mode in {"standalone", "started_series"}:
         started_series = StartedSeriesIndex.from_reads(
             projected_reads, muted_series=muted_series
+        )
+    if result and (muted_series or preset_series_mode is not None or preset_search):
+        hydrate_recommendation_series_labels(
+            result,
+            started_series=started_series,
         )
     read_author_keys = read_index.read_author_keys
     if (

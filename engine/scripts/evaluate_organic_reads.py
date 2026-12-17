@@ -20,7 +20,10 @@ import sys
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from afterword_engine.database import fetch_earliest_read_at_map
+from afterword_engine.database import (
+    fetch_earliest_read_at_map,
+    resolve_earliest_read_at,
+)
 from afterword_engine.identity import (
     AsymmetricIdentityLookup,
     book_openlibrary_work_id,
@@ -94,15 +97,18 @@ def _parse_utc_timestamp(value: Any) -> tuple[datetime | None, bool]:
     return parsed, False
 
 
+_UNSET: object = object()
+
+
 def _read_completion_day(
     read: dict[str, Any] | sqlite3.Row,
     *,
-    earliest_read_at: str | None = None,
+    earliest_read_at: Any = _UNSET,
 ) -> date | None:
-    raw_read_at = str(
-        (earliest_read_at if str(earliest_read_at or "").strip() else read["read_at"])
-        or ""
-    ).strip()
+    effective_read_at = (
+        read["read_at"] if earliest_read_at is _UNSET else earliest_read_at
+    )
+    raw_read_at = str(effective_read_at or "").strip()
     if raw_read_at:
         return read_day(raw_read_at)
     return read_day(read["created_at"])
@@ -111,13 +117,13 @@ def _read_completion_day(
 def _read_cutoff(
     read: dict[str, Any] | sqlite3.Row,
     *,
-    earliest_read_at: str | None = None,
+    earliest_read_at: Any = _UNSET,
 ) -> datetime | None:
     """Return the UTC pre-read cutoff timestamp for an organic read row."""
-    raw_read_at = str(
-        (earliest_read_at if str(earliest_read_at or "").strip() else read["read_at"])
-        or ""
-    ).strip()
+    effective_read_at = (
+        read["read_at"] if earliest_read_at is _UNSET else earliest_read_at
+    )
+    raw_read_at = str(effective_read_at or "").strip()
     created_ts, _ = _parse_utc_timestamp(read["created_at"])
     if not raw_read_at:
         return created_ts
@@ -244,7 +250,9 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
             source = str(read["source"] or "").strip().casefold()
             if source in EXCLUDED_READ_SOURCES:
                 continue
-            earliest_read_at = earliest_read_at_by_id.get(int(read["id"]))
+            earliest_read_at = resolve_earliest_read_at(
+                dict(read), earliest_read_at_by_id
+            )
             completion_day = _read_completion_day(
                 read, earliest_read_at=earliest_read_at
             )
@@ -326,7 +334,7 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
         disliked_ranks: list[int] = []
 
         for read in reads:
-            earliest_read_at = earliest_read_at_by_id.get(int(read["id"]))
+            earliest_read_at = resolve_earliest_read_at(read, earliest_read_at_by_id)
             read_cutoff = _read_cutoff(read, earliest_read_at=earliest_read_at)
             assert read_cutoff is not None
 
@@ -385,7 +393,7 @@ def evaluate_organic_reads(db_path: Path, *, since: str = DEFAULT_SINCE) -> dict
                     "title": read["title"],
                     "author": read["author"],
                     "rating": rating,
-                    "read_at": earliest_read_at or read["read_at"],
+                    "read_at": earliest_read_at,
                     "created_at": read["created_at"],
                     "in_pool": pool_hit,
                     "pre_read_rank": best_rank,
