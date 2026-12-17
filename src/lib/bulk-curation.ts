@@ -17,6 +17,8 @@ export type BulkRecommendationItemResult = {
   previous_tags: string[];
   status: string;
   previous_status: string;
+  shortlist_position?: number | null;
+  previous_shortlist_position?: number | null;
   decision_id: number | null;
   changed: boolean;
   capped_tags: string[];

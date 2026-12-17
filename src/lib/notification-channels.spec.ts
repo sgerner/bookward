@@ -735,4 +735,51 @@ describe('split notification channels', () => {
 
 		channels.destroy();
 	});
+
+	it('narrows bulkEditUndo banners when overlapping decisions are superseded without dropping tag snapshots', () => {
+		const channels = createNotificationChannels();
+
+		channels.applyForm({
+			message: 'Saved to your shortlist.',
+			id: 41,
+			undo_id: 401,
+			undo_label: 'shortlisting this book'
+		});
+		channels.applyForm({
+			message: 'Updated 2 books.',
+			undo_bulk_edit: {
+				key: 'shortlist-bulk-undo-1',
+				tagSnapshots: [{ id: 41, tags: ['old'] }],
+				decisions: [
+					{ id: 41, decision_id: 402 },
+					{ id: 42, decision_id: 403 }
+				]
+			},
+			undo_label: 'updating 2 books'
+		});
+
+		// Previous decision banner for book 41 was pruned by the newer bulkEditUndo decision.
+		expect(channels.getState().undoBanners).toHaveLength(1);
+		expect(channels.getState().undoBanner?.key).toBe('shortlist-bulk-undo-1');
+
+		// Clearing decision 402 narrows both banner.decisions and bulkEditUndo.decisions while keeping tagSnapshots.
+		channels.clearUndoDecision(402);
+		expect(channels.getState().undoBanner?.decisions).toEqual([{ id: 42, decision_id: 403 }]);
+		expect(channels.getState().undoBanner?.bulkEditUndo?.decisions).toEqual([
+			{ id: 42, decision_id: 403 }
+		]);
+		expect(channels.getState().undoBanner?.bulkEditUndo?.tagSnapshots).toEqual([
+			{ id: 41, tags: ['old'] }
+		]);
+
+		// Clearing remaining decision 403 keeps the banner alive because tagSnapshots still exist.
+		channels.clearUndoDecision(403);
+		expect(channels.getState().undoBanner?.decisions).toEqual([]);
+		expect(channels.getState().undoBanner?.bulkEditUndo?.decisions).toBeUndefined();
+		expect(channels.getState().undoBanner?.bulkEditUndo?.tagSnapshots).toEqual([
+			{ id: 41, tags: ['old'] }
+		]);
+
+		channels.destroy();
+	});
 });

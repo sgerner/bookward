@@ -14381,6 +14381,7 @@ def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
         placeholders = ",".join("?" for _ in ids)
         rows_found = con.execute(
             "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, c.tags, "
+            "c.shortlist_position, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(q.flags_json, '[]') AS flags_json "
@@ -14391,12 +14392,17 @@ def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
             ids,
         ).fetchall()
         rows_by_id = {int(row["id"]): row for row in rows_found}
+        original_shortlist_positions: dict[int, int | None] = {
+            int(row["id"]): _normalize_shortlist_position(row["shortlist_position"])
+            for row in rows_found
+        }
         found_ids = [candidate_id for candidate_id in ids if candidate_id in rows_by_id]
 
         for candidate_id in found_ids:
             row = rows_by_id[candidate_id]
             previous_tags = parse_stored_personal_tags(row["tags"])
             previous_status = str(row["status"] or "")
+            previous_shortlist_position = original_shortlist_positions[candidate_id]
             capped_tags: list[str] = []
 
             if restore_map:
@@ -14431,8 +14437,8 @@ def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
                     ),
                 )
                 raw_feedback_id = con.execute(
-                    "INSERT INTO feedback(candidate_id,action,previous_status) VALUES(?,?,?)",
-                    (candidate_id, "restore", previous_status),
+                    "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) VALUES(?,?,?,?)",
+                    (candidate_id, "restore", previous_status, previous_shortlist_position),
                 ).lastrowid
                 if raw_feedback_id is not None:
                     decision_id = int(raw_feedback_id)
@@ -14479,6 +14485,8 @@ def bulk_edit_recommendations(payload: BulkRecommendationsEditIn):
                     "previous_tags": previous_tags,
                     "status": target_status,
                     "previous_status": previous_status,
+                    "shortlist_position": None if remove_this else previous_shortlist_position,
+                    "previous_shortlist_position": previous_shortlist_position,
                     "decision_id": decision_id,
                     "changed": tags_changed or remove_this,
                     "capped_tags": capped_tags,

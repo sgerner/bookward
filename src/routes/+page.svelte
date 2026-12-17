@@ -8688,21 +8688,63 @@
           (item) => item.status !== item.previous_status,
         );
         if (removedItems.length > 0) {
-          const nextStatusOverrides: Record<number, string> = {
-            ...bookStatusOverrides,
-          };
-          const nextPosOverrides: Record<number, number | null> = {
-            ...bookShortlistPositionOverrides,
-          };
+          const fallbackSnapshots = new Map<number, PageBook>();
           for (const item of removedItems) {
-            nextStatusOverrides[item.id] = item.status;
-            nextPosOverrides[item.id] = null;
+            const book = allBooks.find((entry) => entry.id === item.id);
+            if (!book) continue;
+            const snapshotBook: PageBook = { ...book };
+            fallbackSnapshots.set(item.id, snapshotBook);
+            if (book.status !== "read") {
+              const discoverIndex = additionalDiscoverBooks.findIndex(
+                (entry) => entry.id === item.id,
+              );
+              const discoverViewIndex = unfilteredDiscoverBooks.findIndex(
+                (entry) => entry.id === item.id,
+              );
+              const filteredDiscoverIndex =
+                filteredDiscoverLoadedKey !== "" &&
+                filteredDiscoverLoadedKey === activeDiscoverFilterKey
+                  ? discoverBooks.findIndex((entry) => entry.id === item.id)
+                  : -1;
+              const filteredDiscoverKey =
+                filteredDiscoverIndex >= 0 ? filteredDiscoverLoadedKey : "";
+              const decisionIndex = additionalDecisionBooks.findIndex(
+                (entry) => entry.id === item.id,
+              );
+              const decisionViewIndex = unfilteredDecisionBooks.findIndex(
+                (entry) => entry.id === item.id,
+              );
+              const queriedDecisionIndex = queriedDecisionBooks.findIndex(
+                (entry) => entry.id === item.id,
+              );
+              const queriedDecisionKey = queriedDecisionLoadedKey;
+              undoBookSnapshots.set(item.id, {
+                book: { ...snapshotBook, recommendation_run_id: "" },
+                previousStatus: book.status,
+                sliceRunIds: captureSliceRunIds(item.id),
+                discoverIndex,
+                discoverViewIndex,
+                filteredDiscoverIndex,
+                filteredDiscoverKey,
+                decisionIndex,
+                decisionViewIndex,
+                queriedDecisionIndex,
+                queriedDecisionKey,
+              });
+            }
           }
-          for (const pos of positions) {
-            nextPosOverrides[pos.id] = pos.shortlist_position;
+          commitBookStatusDeltas(
+            removedItems.map((item) => ({
+              id: item.id,
+              status: item.status,
+              shortlist_position: null,
+            })),
+            fallbackSnapshots,
+            { skipRefill: true },
+          );
+          if (positions.length > 0) {
+            applyShortlistPositions(positions);
           }
-          bookStatusOverrides = nextStatusOverrides;
-          bookShortlistPositionOverrides = nextPosOverrides;
 
           const removedSet = new Set(removedItems.map((item) => item.id));
           const remainingSelected = new Set(

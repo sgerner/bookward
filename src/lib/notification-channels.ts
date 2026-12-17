@@ -103,6 +103,23 @@ function formatNarrowedBulkBannerCopy(
 }
 
 function buildNarrowedBanner(banner: UndoBanner, remaining: UndoDecisionItem[]): UndoBanner | null {
+	if (banner.bulkEditUndo) {
+		const nextBulkEdit: UndoBulkEdit = {
+			...banner.bulkEditUndo,
+			...(remaining.length ? { decisions: remaining } : {})
+		};
+		if (!remaining.length) {
+			delete nextBulkEdit.decisions;
+		}
+		if (!remaining.length && !nextBulkEdit.tagSnapshots.length) {
+			return null;
+		}
+		return {
+			...banner,
+			decisions: remaining,
+			bulkEditUndo: nextBulkEdit
+		};
+	}
 	if (!remaining.length) return null;
 	const single = remaining.length === 1 ? remaining[0] : undefined;
 	const copy = formatNarrowedBulkBannerCopy(banner, remaining.length);
@@ -395,7 +412,15 @@ export function createNotificationChannels(
 						undo_label: form.undo_label,
 						...(resolvedProfileId ? { profileId: resolvedProfileId } : {})
 					};
-					const pruned = undoBanners.filter((banner) => banner.key !== bannerKey);
+					const touchedBookIds = new Set(
+						(bulkEditUndo.decisions ?? []).map((item) => item.id)
+					);
+					const pruned = undoBanners
+						.filter((banner) => banner.key !== bannerKey)
+						.map((banner) =>
+							touchedBookIds.size ? narrowBannerExcludingBooks(banner, touchedBookIds) : banner
+						)
+						.filter((banner): banner is UndoBanner => banner !== null);
 					undoBanners = [nextBanner, ...pruned].slice(0, maxUndoBanners);
 					announcedUndo = nextBanner;
 					emit();

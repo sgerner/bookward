@@ -219,7 +219,7 @@ def test_recommendations_bulk_remove_from_shortlist_compacts_positions_and_undo(
                 ).fetchall()
             }
             fb_rows = con.execute(
-                "SELECT candidate_id, action, previous_status FROM feedback WHERE candidate_id IN (?,?)",
+                "SELECT candidate_id, action, previous_status, previous_shortlist_position FROM feedback WHERE candidate_id IN (?,?)",
                 (c1, c3),
             ).fetchall()
 
@@ -229,27 +229,195 @@ def test_recommendations_bulk_remove_from_shortlist_compacts_positions_and_undo(
         assert rows[c3][1] is None
         assert rows[c2] == ("imported", 1)
         assert rows[c4] == ("saved", 2)
-        assert {(int(r["candidate_id"]), r["action"], r["previous_status"]) for r in fb_rows} == {
-            (c1, "restore", "saved"),
-            (c3, "restore", "saved"),
+        assert {
+            (
+                int(r["candidate_id"]),
+                r["action"],
+                r["previous_status"],
+                r["previous_shortlist_position"],
+            )
+            for r in fb_rows
+        } == {
+            (c1, "restore", "saved", 1),
+            (c3, "restore", "saved", 3),
         }
 
-        # Undo via existing /api/recommendations/bulk-undo restores shortlist status
+        # Undo via existing /api/recommendations/bulk-undo restores shortlist status and original custom ranks
         undo_res = client.post(
             "/api/recommendations/bulk-undo",
             json={"decisions": data["decisions"]},
             headers=headers,
         )
         assert undo_res.status_code == 200, undo_res.text
+        undo_body = undo_res.json()
+        assert undo_body["positions"] == [
+            {"id": c1, "shortlist_position": 1},
+            {"id": c2, "shortlist_position": 2},
+            {"id": c3, "shortlist_position": 3},
+            {"id": c4, "shortlist_position": 4},
+        ]
         with connect() as con:
             restored = {
-                int(r["id"]): r["status"]
+                int(r["id"]): (r["status"], r["shortlist_position"])
                 for r in con.execute(
-                    "SELECT id, status FROM candidates WHERE id IN (?,?)",
-                    (c1, c3),
+                    "SELECT id, status, shortlist_position FROM candidates WHERE id IN (?,?,?,?)",
+                    (c1, c2, c3, c4),
                 ).fetchall()
             }
-        assert restored == {c1: "saved", c3: "saved"}
+        assert restored == {
+            c1: ("saved", 1),
+            c2: ("imported", 2),
+            c3: ("saved", 3),
+            c4: ("saved", 4),
+        }
+
+
+def test_recommendations_bulk_remove_and_undo_nonadjacent_ranked_books_in_reverse_order(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "bulk_rec_reverse_rank_undo.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+        with connect() as con:
+            source_id = int(con.execute("SELECT id FROM sources LIMIT 1").fetchone()["id"])
+            c1 = _insert_candidate(
+                con,
+                source_id=source_id,
+                title="Rank One",
+                author="Author One",
+                status="saved",
+                shortlist_position=1,
+            )
+            c2 = _insert_candidate(
+                con,
+                source_id=source_id,
+                title="Rank Two",
+                author="Author Two",
+                status="imported",
+                shortlist_position=2,
+            )
+            c3 = _insert_candidate(
+                con,
+                source_id=source_id,
+                title="Rank Three",
+                author="Author Three",
+                status="saved",
+                shortlist_position=3,
+            )
+            c4 = _insert_candidate(
+                con,
+                source_id=source_id,
+                title="Rank Four",
+                author="Author Four",
+                status="saved",
+                shortlist_position=4,
+            )
+            c5 = _insert_candidate(
+                con,
+                source_id=source_id,
+                title="Rank Five",
+                author="Author Five",
+                status="saved",
+                shortlist_position=5,
+            )
+            con.commit()
+
+        # Remove nonadjacent ranked books (#4 and #2) in reverse selection order
+        res = client.post(
+            "/api/recommendations/bulk-edit",
+            json={"ids": [c4, c2], "remove_from_shortlist": True},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["updated"] == 2
+        assert [d["id"] for d in data["decisions"]] == [c4, c2]
+        assert data["positions"] == [
+            {"id": c1, "shortlist_position": 1},
+            {"id": c3, "shortlist_position": 2},
+            {"id": c5, "shortlist_position": 3},
+        ]
+        items_by_id = {item["id"]: item for item in data["items"]}
+        assert items_by_id[c4]["shortlist_position"] is None
+        assert items_by_id[c4]["previous_shortlist_position"] == 4
+        assert items_by_id[c2]["shortlist_position"] is None
+        assert items_by_id[c2]["previous_shortlist_position"] == 2
+
+        with connect() as con:
+            fb_rows = {
+                int(r["candidate_id"]): (
+                    r["action"],
+                    r["previous_status"],
+                    r["previous_shortlist_position"],
+                )
+                for r in con.execute(
+                    "SELECT candidate_id, action, previous_status, previous_shortlist_position "
+                    "FROM feedback WHERE candidate_id IN (?,?)",
+                    (c4, c2),
+                ).fetchall()
+            }
+            compacted = {
+                int(r["id"]): (r["status"], r["shortlist_position"])
+                for r in con.execute(
+                    "SELECT id, status, shortlist_position FROM candidates WHERE id IN (?,?,?,?,?)",
+                    (c1, c2, c3, c4, c5),
+                ).fetchall()
+            }
+        assert fb_rows == {
+            c4: ("restore", "saved", 4),
+            c2: ("restore", "imported", 2),
+        }
+        assert compacted[c1] == ("saved", 1)
+        assert compacted[c2][1] is None
+        assert compacted[c3] == ("saved", 2)
+        assert compacted[c4][1] is None
+        assert compacted[c5] == ("saved", 3)
+
+        # Undo in reverse selection order (#4 decision before #2 decision)
+        undo_res = client.post(
+            "/api/recommendations/bulk-undo",
+            json={"decisions": data["decisions"]},
+            headers=headers,
+        )
+        assert undo_res.status_code == 200, undo_res.text
+        undo_body = undo_res.json()
+        assert undo_body["undone"] == 2
+        assert undo_body["positions"] == [
+            {"id": c1, "shortlist_position": 1},
+            {"id": c2, "shortlist_position": 2},
+            {"id": c3, "shortlist_position": 3},
+            {"id": c4, "shortlist_position": 4},
+            {"id": c5, "shortlist_position": 5},
+        ]
+        undo_items_by_id = {item["id"]: item for item in undo_body["items"]}
+        assert undo_items_by_id[c2] == {
+            "id": c2,
+            "status": "imported",
+            "shortlist_position": 2,
+        }
+        assert undo_items_by_id[c4] == {
+            "id": c4,
+            "status": "saved",
+            "shortlist_position": 4,
+        }
+
+        with connect() as con:
+            restored = {
+                int(r["id"]): (r["status"], r["shortlist_position"])
+                for r in con.execute(
+                    "SELECT id, status, shortlist_position FROM candidates WHERE id IN (?,?,?,?,?)",
+                    (c1, c2, c3, c4, c5),
+                ).fetchall()
+            }
+        assert restored == {
+            c1: ("saved", 1),
+            c2: ("imported", 2),
+            c3: ("saved", 3),
+            c4: ("saved", 4),
+            c5: ("saved", 5),
+        }
 
 
 def test_reading_history_bulk_edit_tags_exclusion_single_score_job_and_undo(
