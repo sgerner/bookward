@@ -278,4 +278,57 @@ describe("filter-presets helpers", () => {
       }),
     ).toBe(true);
   });
+
+  it('preserves and matches sort: "custom" for Shortlist presets', () => {
+    const validated = validateNewFilterPreset({
+      name: "Custom reading order",
+      view: "saved",
+      filters: {
+        genre: "Sci-Fi",
+        sort: "custom",
+      },
+    });
+    expect(validated.ok).toBe(true);
+    if (validated.ok) {
+      expect(validated.filters.sort).toBe("custom");
+    }
+
+    const normalizedSaved = normalizeFilterPresetFilters("saved", {
+      sort: " CUSTOM ",
+    });
+    expect(normalizedSaved.sort).toBe("custom");
+
+    const normalizedDiscover = normalizeFilterPresetFilters("discover", {
+      sort: "custom",
+    });
+    expect(normalizedDiscover.sort).toBeNull();
+
+    const parsed = normalizeSavedFilterPresets([
+      {
+        id: "custom-order",
+        name: "Custom reading order",
+        view: "saved",
+        filters: {
+          genre: "Sci-Fi",
+          sort: "custom",
+        },
+      },
+    ]);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]?.filters.sort).toBe("custom");
+
+    const customPreset = parsed[0]!;
+    expect(
+      doesPresetMatchCurrentFilters(customPreset, {
+        ...customPreset.filters,
+        sort: "custom",
+      }),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(customPreset, {
+        ...customPreset.filters,
+        sort: "score",
+      }),
+    ).toBe(false);
+  });
 });

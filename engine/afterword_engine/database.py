@@ -6813,6 +6813,7 @@ VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = (
 VALID_FILTER_PRESET_RELEASE_STATUSES = ("all", "published", "upcoming")
 VALID_FILTER_PRESET_SHORTLIST_SORTS = (
     "score",
+    "custom",
     "oldest_saved",
     "newest_saved",
     "published_newest",
