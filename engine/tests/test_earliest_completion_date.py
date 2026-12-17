@@ -22,7 +22,7 @@ from afterword_engine.database import (
     resolve_earliest_read_at,
 )
 from afterword_engine.embeddings import content_hash
-from afterword_engine.main import app
+from afterword_engine.main import _mark_candidate_read_in_connection, app
 from afterword_engine.scoring import document
 from auth_helpers import authenticated_headers
 
@@ -90,17 +90,29 @@ def test_earliest_completion_helpers_fallback_and_missing_table():
                 (2, ""),
                 (3, "2026-03-14T18:00:00+00:00"),
                 (3, "2026-03-14T09:00:00+00:00"),
+                (4, "2026-03-14"),
+                (4, "2020/05/01"),
+                (5, "   "),
+                (5, "2024-06-01"),
             ],
         )
         earliest_map = fetch_earliest_read_at_map(con)
         assert earliest_map == {
-            1: "2020/05/01",
+            1: None,
+            2: None,
             3: "2026-03-14T09:00:00+00:00",
+            4: "2020/05/01",
+            5: None,
         }
-        assert resolve_earliest_read_at({"id": 1, "read_at": "2026-03-14"}, earliest_map) == "2020/05/01"
-        # Book 2 has only undated completions -> falls back to reads.read_at
-        assert resolve_earliest_read_at({"id": 2, "read_at": "2021-07-04"}, earliest_map) == "2021-07-04"
+        # Any undated completion row preserves unknown earliest timing (None)
+        assert resolve_earliest_read_at({"id": 1, "read_at": "2026-03-14"}, earliest_map) is None
+        assert resolve_earliest_read_at({"id": 2, "read_at": "2021-07-04"}, earliest_map) is None
+        assert resolve_earliest_read_at({"id": 5, "read_at": "2024-06-01"}, earliest_map) is None
+        # All-dated completions resolve to the earliest date
+        assert resolve_earliest_read_at({"id": 4, "read_at": "2026-03-14"}, earliest_map) == "2020/05/01"
+        # Missing read_id or None map falls back to reads.read_at
         assert resolve_earliest_read_at({"id": 99, "read_at": "2019-01-01"}, earliest_map) == "2019-01-01"
+        assert resolve_earliest_read_at({"id": 1, "read_at": "2026-03-14"}, None) == "2026-03-14"
         assert earliest_completion_read_at_map([]) == {}
     finally:
         con.close()
@@ -543,3 +555,614 @@ def test_evaluate_organic_reads_uses_earliest_completion_and_handles_missing_tab
         con.commit()
     report_no_table = organic_eval.evaluate_organic_reads(db_path, since="2026-09-21")
     assert report_no_table["total_organic_reads"] == 2
+
+
+def test_post_reread_on_undated_historical_read_creates_no_outcome_and_reconciles_when_fixed(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "undated_historical_reread.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    with TestClient(app) as client:
+        client.headers.update(authenticated_headers())
+        with connect() as con:
+            cand_id = _seed_discover_candidate_and_impression(
+                con,
+                title="Dune",
+                author="Frank Herbert",
+                isbn13="9780441172719",
+                presented_at="2025-11-01T12:00:00+00:00",
+            )
+            cur = con.execute(
+                "INSERT INTO reads(title, author, isbn, rating, read_at, source, review, created_at) "
+                "VALUES(?, ?, ?, ?, NULL, ?, ?, ?)",
+                (
+                    "Dune",
+                    "Frank Herbert",
+                    "9780441172719",
+                    4.0,
+                    "goodreads_csv",
+                    "Imported without date.",
+                    "2025-10-01T00:00:00+00:00",
+                ),
+            )
+            read_id = int(cur.lastrowid or 0)
+            comp_cur = con.execute(
+                "INSERT INTO read_completions(read_id, read_at, rating, review, source) "
+                "VALUES(?, NULL, ?, ?, ?)",
+                (read_id, 4.0, "Imported without date.", "goodreads_csv"),
+            )
+            undated_comp_id = int(comp_cur.lastrowid or 0)
+            con.commit()
+
+        # 1. Logging a dated reread updates reads.read_at for UI display,
+        # but creates zero recommendation_outcomes and leaves online evaluation unlabeled.
+        reread_resp = client.post(
+            f"/api/reading-history/{read_id}/completions",
+            json={
+                "read_at": "2026-05-01",
+                "rating": 5.0,
+                "review": "Reread in 2026.",
+                "timezone": "UTC",
+            },
+        )
+        assert reread_resp.status_code == 201
+        reread_body = reread_resp.json()
+        assert reread_body["item"]["read_at"] == "2026-05-01"
+        assert reread_body["item"]["rating"] == 5
+
+        with connect() as con:
+            assert (
+                con.execute(
+                    "SELECT * FROM recommendation_outcomes WHERE read_id=?",
+                    (read_id,),
+                ).fetchall()
+                == []
+            )
+            # Batch attribution also creates zero outcomes.
+            batch_result = learning._attribute_read_outcomes_in_connection(con)
+            assert batch_result["outcomes_created"] == 0
+            assert (
+                con.execute(
+                    "SELECT * FROM recommendation_outcomes WHERE read_id=?",
+                    (read_id,),
+                ).fetchall()
+                == []
+            )
+
+        eval_rows = evaluation.load_rows(db_path)
+        assert len(eval_rows) == 1
+        assert eval_rows[0]["label"] is None
+
+        # 2. Editing the undated completion row to add a post-impression date
+        # resolves the earliest dated completion and reconciles outcomes normally.
+        date_undated_resp = client.put(
+            f"/api/reading-history/{read_id}/completions/{undated_comp_id}",
+            json={"read_at": "2026-01-10", "timezone": "UTC"},
+        )
+        assert date_undated_resp.status_code == 200
+        with connect() as con:
+            outcomes = con.execute(
+                "SELECT o.label_kind, i.candidate_id "
+                "FROM recommendation_outcomes o "
+                "JOIN recommendation_impressions i ON i.id = o.impression_id "
+                "WHERE o.read_id=?",
+                (read_id,),
+            ).fetchall()
+            assert len(outcomes) == 1
+            assert outcomes[0]["label_kind"] == "rating_positive"
+            assert int(outcomes[0]["candidate_id"]) == cand_id
+
+        eval_rows_dated = evaluation.load_rows(db_path)
+        assert len(eval_rows_dated) == 1
+        assert eval_rows_dated[0]["label"] == 1.0
+
+        # 3. Clearing the date back to None removes the attributed outcome again.
+        clear_date_resp = client.put(
+            f"/api/reading-history/{read_id}/completions/{undated_comp_id}",
+            json={"read_at": None, "timezone": "UTC"},
+        )
+        assert clear_date_resp.status_code == 200
+        with connect() as con:
+            assert (
+                con.execute(
+                    "SELECT * FROM recommendation_outcomes WHERE read_id=?",
+                    (read_id,),
+                ).fetchall()
+                == []
+            )
+        eval_rows_cleared = evaluation.load_rows(db_path)
+        assert len(eval_rows_cleared) == 1
+        assert eval_rows_cleared[0]["label"] is None
+
+        # 4. Deleting the undated completion row promotes the 2026-05-01 completion
+        # as the earliest dated completion and reconciles outcomes normally.
+        delete_undated_resp = client.delete(
+            f"/api/reading-history/{read_id}/completions/{undated_comp_id}"
+        )
+        assert delete_undated_resp.status_code == 200
+        with connect() as con:
+            outcomes = con.execute(
+                "SELECT o.label_kind, i.candidate_id "
+                "FROM recommendation_outcomes o "
+                "JOIN recommendation_impressions i ON i.id = o.impression_id "
+                "WHERE o.read_id=?",
+                (read_id,),
+            ).fetchall()
+            assert len(outcomes) == 1
+            assert outcomes[0]["label_kind"] == "rating_positive"
+            assert int(outcomes[0]["candidate_id"]) == cand_id
+
+        eval_rows_after_delete = evaluation.load_rows(db_path)
+        assert len(eval_rows_after_delete) == 1
+        assert eval_rows_after_delete[0]["label"] == 1.0
+
+
+def test_effective_read_timing_distinguishes_explicit_none_from_unset():
+    read_row = {
+        "id": 5,
+        "read_at": "2026-05-01",
+        "source": "goodreads_csv",
+        "created_at": "2026-05-02T00:00:00+00:00",
+    }
+    # Omitting earliest_read_at falls back to read_row["read_at"]
+    read_time, day_precision, completion_raw, _ = evaluation._effective_read_timing(
+        read_row=read_row,
+        event=None,
+    )
+    assert read_time == datetime(2026, 5, 1, tzinfo=UTC)
+    assert day_precision is True
+    assert completion_raw == "2026-05-01"
+
+    # Explicit None does not fall back to read_row["read_at"]
+    read_time_none, day_precision_none, completion_raw_none, _ = (
+        evaluation._effective_read_timing(
+            read_row=read_row,
+            event=None,
+            earliest_read_at=None,
+        )
+    )
+    assert read_time_none is None
+    assert day_precision_none is False
+    assert completion_raw_none is None
+
+
+def test_offline_ranking_excludes_undated_historical_read_with_dated_reread(tmp_path):
+    db_path = tmp_path / "ranking_undated_reread.db"
+    con = sqlite3.connect(db_path)
+    try:
+        con.executescript(
+            """
+            CREATE TABLE reads (
+                id INTEGER PRIMARY KEY, title TEXT, author TEXT, rating REAL,
+                read_at TEXT, genres TEXT, description TEXT, isbn TEXT
+            );
+            CREATE TABLE read_completions (
+                id INTEGER PRIMARY KEY, read_id INTEGER, read_at TEXT, created_at TEXT
+            );
+            CREATE TABLE embeddings (
+                entity_type TEXT, entity_id INTEGER, backend TEXT, model TEXT,
+                content_hash TEXT, vector BLOB, dimensions INTEGER
+            );
+            """
+        )
+        vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        books = [
+            # Book 1 was originally undated, reread on 2026-05-01 -> reads.read_at is 2026-05-01
+            (1, "Dune", "Frank Herbert", 5.0, "2026-05-01"),
+            (2, "Book 2021", "Author 2", 4.0, "2021-01-10"),
+            (3, "Book 2022", "Author 3", 3.0, "2022-01-10"),
+            (4, "Book 2023", "Author 4", 5.0, "2023-01-10"),
+            (5, "Book 2024", "Author 5", 2.0, "2024-01-10"),
+            (6, "Book 2025", "Author 6", 4.0, "2025-01-10"),
+        ]
+        for rid, title, author, rating, read_at in books:
+            con.execute(
+                "INSERT INTO reads VALUES(?, ?, ?, ?, ?, '[]', '', '')",
+                (rid, title, author, rating, read_at),
+            )
+            item = {"title": title, "author": author, "rating": rating, "genres": "[]", "description": ""}
+            con.execute(
+                "INSERT INTO embeddings VALUES('read', ?, 'local', 'hashing-768', ?, ?, 4)",
+                (rid, content_hash(document(item)), vec.tobytes()),
+            )
+        con.execute(
+            "INSERT INTO read_completions VALUES(1, 1, NULL, '2025-10-01T00:00:00Z')"
+        )
+        con.execute(
+            "INSERT INTO read_completions VALUES(2, 1, '2026-05-01', '2026-05-01T00:00:00Z')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    corpus = evaluate_ranking.load_corpus(db_path)
+    records, _, excluded = evaluate_ranking.prepare(
+        corpus, "local", "hashing-768", min_history=1
+    )
+    assert excluded["undated"] == 1
+    assert [record[1]["id"] for record in records] == [2, 3, 4, 5, 6]
+    dates, cuts = evaluate_historical_ratings.whole_day_cuts(records, min_history=1)
+    assert [d.isoformat() for d in dates] == [
+        "2021-01-10",
+        "2022-01-10",
+        "2023-01-10",
+        "2024-01-10",
+        "2025-01-10",
+    ]
+    assert len(cuts) == 2
+
+
+def test_evaluate_organic_reads_excludes_undated_pre_cutoff_read_with_dated_reread(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "organic_undated_reread.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    initialize(seed_demo=False)
+    with connect() as con:
+        _seed_discover_candidate_and_impression(
+            con,
+            title="Dune",
+            author="Frank Herbert",
+            isbn13="9780441172719",
+            presented_at="2026-09-25T00:00:00Z",
+        )
+        _seed_discover_candidate_and_impression(
+            con,
+            title="Piranesi",
+            author="Susanna Clarke",
+            isbn13="9781635575637",
+            presented_at="2026-09-25T00:00:00Z",
+            run_id="run-discover-2",
+        )
+        # Book 1: undated manual read created BEFORE since=2026-09-21, reread on 2026-10-05 -> excluded!
+        cur1 = con.execute(
+            "INSERT INTO reads(title, author, isbn, rating, read_at, source, created_at) "
+            "VALUES('Dune', 'Frank Herbert', '9780441172719', 5.0, '2026-10-05', 'manual', '2026-08-01T12:00:00Z')"
+        )
+        rid1 = int(cur1.lastrowid or 0)
+        con.executemany(
+            "INSERT INTO read_completions(read_id, read_at, rating, review, source) VALUES(?, ?, 5.0, '', 'manual')",
+            [(rid1, None), (rid1, "2026-10-05")],
+        )
+        # Book 2: undated manual read created AFTER since=2026-09-21, reread on 2026-10-10 ->
+        # included via created_at fallback, with read_at=None and pre-read cutoff at created_at.
+        cur2 = con.execute(
+            "INSERT INTO reads(title, author, isbn, rating, read_at, source, created_at) "
+            "VALUES('Piranesi', 'Susanna Clarke', '9781635575637', 5.0, '2026-10-10', 'manual', '2026-09-28T12:00:00Z')"
+        )
+        rid2 = int(cur2.lastrowid or 0)
+        con.executemany(
+            "INSERT INTO read_completions(read_id, read_at, rating, review, source) VALUES(?, ?, 5.0, '', 'manual')",
+            [(rid2, None), (rid2, "2026-10-10")],
+        )
+        con.commit()
+
+    report = organic_eval.evaluate_organic_reads(db_path, since="2026-09-21")
+    assert report["total_organic_reads"] == 1
+    assert len(report["reads"]) == 1
+    assert report["reads"][0]["title"] == "Piranesi"
+    assert report["reads"][0]["read_at"] is None
+    assert report["reads"][0]["in_pool"] is True
+    assert report["reads"][0]["pre_read_rank"] == 1
+
+
+def test_unlinked_goodreads_reread_post_completion_creates_no_outcome(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "unlinked_post_reread.db"))
+    with TestClient(app) as client:
+        client.headers.update(authenticated_headers())
+        with connect() as con:
+            _seed_discover_candidate_and_impression(
+                con,
+                title="The Dispossessed",
+                author="Ursula K. Le Guin",
+                isbn13="9780061054884",
+                presented_at="2025-11-01T12:00:00+00:00",
+            )
+            cur = con.execute(
+                "INSERT INTO reads(title, author, isbn, rating, read_at, source, review) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "The Dispossessed",
+                    "Ursula K. Le Guin",
+                    "9780061054884",
+                    4.0,
+                    "2020-04-15",
+                    "goodreads_csv",
+                    "First read.",
+                ),
+            )
+            read_id = int(cur.lastrowid or 0)
+            con.execute(
+                "INSERT INTO read_completions(read_id, read_at, rating, review, source) "
+                "VALUES(?, ?, ?, ?, ?)",
+                (read_id, "2020-04-15", 4.0, "First read.", "goodreads_csv"),
+            )
+            con.commit()
+
+        resp = client.post(
+            f"/api/reading-history/{read_id}/completions",
+            json={
+                "read_at": "2026-05-01",
+                "rating": 5.0,
+                "review": "Reread five stars.",
+                "timezone": "UTC",
+            },
+        )
+        assert resp.status_code == 201
+        body = resp.json()
+        assert body["item"]["read_at"] == "2026-05-01"
+        assert body["item"]["rating"] == 5
+
+        with connect() as con:
+            outcomes = con.execute(
+                "SELECT * FROM recommendation_outcomes WHERE read_id=?",
+                (read_id,),
+            ).fetchall()
+            assert outcomes == []
+            events = con.execute(
+                "SELECT run_id, occurred_at FROM recommendation_events WHERE event_key=?",
+                (f"read:{read_id:08d}",),
+            ).fetchall()
+            assert len(events) == 1
+            assert events[0]["run_id"] is None
+            assert events[0]["occurred_at"] == "2020-04-15"
+
+
+def test_put_reading_history_rating_and_reread_date_anchors_to_earliest_completion(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "unlinked_put_reread.db"))
+    with TestClient(app) as client:
+        client.headers.update(authenticated_headers())
+        with connect() as con:
+            _seed_discover_candidate_and_impression(
+                con,
+                title="A Wizard of Earthsea",
+                author="Ursula K. Le Guin",
+                isbn13="9780547773742",
+                presented_at="2025-11-01T12:00:00+00:00",
+            )
+            cur = con.execute(
+                "INSERT INTO reads(title, author, isbn, rating, read_at, source, review) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "A Wizard of Earthsea",
+                    "Ursula K. Le Guin",
+                    "9780547773742",
+                    4.0,
+                    "2026-03-14",
+                    "goodreads_csv",
+                    "Reread.",
+                ),
+            )
+            read_id = int(cur.lastrowid or 0)
+            con.executemany(
+                "INSERT INTO read_completions(read_id, read_at, rating, review, source) "
+                "VALUES(?, ?, ?, ?, ?)",
+                [
+                    (read_id, "2020-04-15", 4.0, "First read.", "goodreads_csv"),
+                    (read_id, "2026-03-14", 4.0, "Reread.", "manual"),
+                ],
+            )
+            con.commit()
+
+        # 1. Inline rating edit on a reread book must anchor to 2020 and create zero outcomes.
+        rate_resp = client.put(
+            f"/api/reading-history/{read_id}",
+            json={"rating": 5.0},
+        )
+        assert rate_resp.status_code == 200
+        rate_body = rate_resp.json()
+        assert rate_body["read_at"] == "2026-03-14"
+        assert rate_body["rating"] == 5
+
+        with connect() as con:
+            outcomes = con.execute(
+                "SELECT * FROM recommendation_outcomes WHERE read_id=?",
+                (read_id,),
+            ).fetchall()
+            assert outcomes == []
+            ev = con.execute(
+                "SELECT run_id, occurred_at FROM recommendation_events WHERE event_key=?",
+                (f"read:{read_id:08d}",),
+            ).fetchone()
+            assert ev is not None
+            assert ev["run_id"] is None
+            assert ev["occurred_at"] == "2020-04-15"
+
+        # 2. Inline edit of the latest reread date keeps reads.read_at updated,
+        # creates zero outcomes, and keeps occurred_at anchored to 2020.
+        date_resp = client.put(
+            f"/api/reading-history/{read_id}",
+            json={"read_at": "2026-06-10", "timezone": "UTC"},
+        )
+        assert date_resp.status_code == 200
+        assert date_resp.json()["read_at"] == "2026-06-10"
+
+        with connect() as con:
+            outcomes = con.execute(
+                "SELECT * FROM recommendation_outcomes WHERE read_id=?",
+                (read_id,),
+            ).fetchall()
+            assert outcomes == []
+            ev = con.execute(
+                "SELECT run_id, occurred_at FROM recommendation_events WHERE event_key=?",
+                (f"read:{read_id:08d}",),
+            ).fetchone()
+            assert ev is not None
+            assert ev["run_id"] is None
+            assert ev["occurred_at"] == "2020-04-15"
+
+
+def test_mark_candidate_read_on_existing_historical_read_anchors_to_earliest_completion(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "manual_candidate_reread.db"))
+    initialize(seed_demo=False)
+    with connect() as con:
+        cand_id = _seed_discover_candidate_and_impression(
+            con,
+            title="The Lathe of Heaven",
+            author="Ursula K. Le Guin",
+            isbn13="9781416556961",
+            presented_at="2025-11-01T12:00:00+00:00",
+        )
+        cur = con.execute(
+            "INSERT INTO reads(title, author, isbn, rating, read_at, source, review) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (
+                "The Lathe of Heaven",
+                "Ursula K. Le Guin",
+                "9781416556961",
+                4.0,
+                "2020-04-15",
+                "goodreads_csv",
+                "First read.",
+            ),
+        )
+        read_id = int(cur.lastrowid or 0)
+        con.execute(
+            "INSERT INTO read_completions(read_id, read_at, rating, review, source) "
+            "VALUES(?, ?, ?, ?, ?)",
+            (read_id, "2020-04-15", 4.0, "First read.", "goodreads_csv"),
+        )
+        candidate = con.execute(
+            "SELECT * FROM candidates WHERE id=?",
+            (cand_id,),
+        ).fetchone()
+        assert candidate is not None
+
+        read_row, already_present = _mark_candidate_read_in_connection(
+            con,
+            candidate,
+            rating=5.0,
+            read_timezone="UTC",
+            read_at="2026-05-01",
+            rating_provided=True,
+            read_at_provided=True,
+        )
+        con.commit()
+
+        assert already_present is True
+        assert read_row["read_at"] == "2026-05-01"
+
+        outcomes = con.execute(
+            "SELECT * FROM recommendation_outcomes WHERE read_id=?",
+            (read_id,),
+        ).fetchall()
+        assert outcomes == []
+
+        ev = con.execute(
+            "SELECT run_id, occurred_at FROM recommendation_events WHERE event_key=?",
+            (f"manual-read:{cand_id}:{read_id:08d}",),
+        ).fetchone()
+        assert ev is not None
+        assert ev["run_id"] is None
+        assert ev["occurred_at"] == "2020-04-15"
+
+
+def test_direct_sync_read_rating_in_connection_anchors_to_earliest_and_preserves_fallbacks(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "direct_sync_reread.db"))
+    initialize(seed_demo=False)
+    with connect() as con:
+        _seed_discover_candidate_and_impression(
+            con,
+            title="The Tombs of Atuan",
+            author="Ursula K. Le Guin",
+            isbn13="9780689845369",
+            presented_at="2025-11-01T12:00:00+00:00",
+            run_id="run-discover-sync-1",
+        )
+        cur = con.execute(
+            "INSERT INTO reads(title, author, isbn, rating, read_at, source) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            (
+                "The Tombs of Atuan",
+                "Ursula K. Le Guin",
+                "9780689845369",
+                5.0,
+                "2026-05-01",
+                "goodreads_csv",
+            ),
+        )
+        reread_id = int(cur.lastrowid or 0)
+        con.executemany(
+            "INSERT INTO read_completions(read_id, read_at, rating, review, source) "
+            "VALUES(?, ?, ?, '', ?)",
+            [
+                (reread_id, "2020-04-15", 4.0, "goodreads_csv"),
+                (reread_id, "2026-05-01", 5.0, "manual"),
+            ],
+        )
+        reread_row = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (reread_id,)).fetchone()
+        )
+        sync_result = learning.sync_read_rating_in_connection(con, reread_row)
+        assert sync_result["outcomes_created"] == 0
+        assert sync_result["outcomes_updated"] == 0
+        assert (
+            con.execute(
+                "SELECT * FROM recommendation_outcomes WHERE read_id=?",
+                (reread_id,),
+            ).fetchall()
+            == []
+        )
+        ev = con.execute(
+            "SELECT run_id, occurred_at FROM recommendation_events WHERE event_key=?",
+            (f"read:{reread_id:08d}",),
+        ).fetchone()
+        assert ev is not None
+        assert ev["run_id"] is None
+        assert ev["occurred_at"] == "2020-04-15"
+
+        # Fallback when read_completions has no dated rows: non-historical read
+        # falls back to reads.read_at and then reads.created_at.
+        _seed_discover_candidate_and_impression(
+            con,
+            title="The Farthest Shore",
+            author="Ursula K. Le Guin",
+            isbn13="9780689845345",
+            presented_at="2025-11-01T12:00:00+00:00",
+            run_id="run-discover-sync-2",
+        )
+        cur2 = con.execute(
+            "INSERT INTO reads(title, author, isbn, rating, read_at, source, created_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (
+                "The Farthest Shore",
+                "Ursula K. Le Guin",
+                "9780689845345",
+                5.0,
+                None,
+                "manual",
+                "2026-01-10T12:00:00+00:00",
+            ),
+        )
+        undated_id = int(cur2.lastrowid or 0)
+        con.execute(
+            "INSERT INTO read_completions(read_id, read_at, rating, review, source) "
+            "VALUES(?, NULL, 5.0, '', 'manual')",
+            (undated_id,),
+        )
+        undated_row = dict(
+            con.execute("SELECT * FROM reads WHERE id=?", (undated_id,)).fetchone()
+        )
+        fallback_result = learning.sync_read_rating_in_connection(con, undated_row)
+        assert fallback_result["outcomes_created"] == 1
+        fallback_outcomes = con.execute(
+            "SELECT label_kind FROM recommendation_outcomes WHERE read_id=?",
+            (undated_id,),
+        ).fetchall()
+        assert len(fallback_outcomes) == 1
+        assert fallback_outcomes[0]["label_kind"] == "rating_positive"
+        fallback_ev = con.execute(
+            "SELECT run_id, occurred_at FROM recommendation_events WHERE event_key=?",
+            (f"read:{undated_id:08d}",),
+        ).fetchone()
+        assert fallback_ev is not None
+        assert fallback_ev["run_id"] == "run-discover-sync-2"
+        assert fallback_ev["occurred_at"] == "2026-01-10T12:00:00+00:00"

@@ -1,4 +1,5 @@
 import { matchesBookLength } from "./page-state.js";
+import type { ReadingGoal } from "./reading-goals.js";
 import {
   parseCalendarDateParts,
   parsePartialCalendarDate,
@@ -482,5 +483,67 @@ export function computeReadingHistoryTasteSummary(
     years,
     undatedCount,
     undatedPercentage,
+  };
+}
+
+export type YearlyReadingGoalProgress = {
+  year: string;
+  booksRead: number;
+  pagesRead: number;
+  booksWithPageCount: number;
+  booksTarget: number | null;
+  pagesTarget: number | null;
+  booksPercent: number | null;
+  pagesPercent: number | null;
+  hasGoal: boolean;
+};
+
+export function computeYearlyReadingGoalProgress(
+  items: readonly TasteSummarySourceItem[],
+  year: string,
+  goal: ReadingGoal | null | undefined,
+): YearlyReadingGoalProgress {
+  let booksRead = 0;
+  let pagesRead = 0;
+  let booksWithPageCount = 0;
+
+  for (const item of items) {
+    const completionsInYear = extractItemCompletionYears(item).filter(
+      (entryYear) => entryYear === year,
+    ).length;
+    if (completionsInYear <= 0) continue;
+    booksRead += completionsInYear;
+    const validPages = parseValidPageCount(item.page_count);
+    if (validPages !== null) {
+      pagesRead += validPages * completionsInYear;
+      booksWithPageCount += completionsInYear;
+    }
+  }
+
+  const booksTarget =
+    typeof goal?.books_target === "number" && goal.books_target > 0
+      ? goal.books_target
+      : null;
+  const pagesTarget =
+    typeof goal?.pages_target === "number" && goal.pages_target > 0
+      ? goal.pages_target
+      : null;
+
+  return {
+    year,
+    booksRead,
+    pagesRead,
+    booksWithPageCount,
+    booksTarget,
+    pagesTarget,
+    booksPercent:
+      booksTarget !== null
+        ? Math.min(100, (booksRead / booksTarget) * 100)
+        : null,
+    pagesPercent:
+      pagesTarget !== null
+        ? Math.min(100, (pagesRead / pagesTarget) * 100)
+        : null,
+    hasGoal: booksTarget !== null || pagesTarget !== null,
   };
 }
