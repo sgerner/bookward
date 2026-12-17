@@ -8786,6 +8786,9 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
         ).fetchone()
         if not existing:
             raise HTTPException(404, "Read entry not found")
+        old_earliest_read_at = resolve_earliest_read_at(
+            dict(existing), fetch_earliest_read_at_map(con, [read_id])
+        )
         new_rating = payload.rating if rating_updated else existing["rating"]
         new_read_at = normalized_read_at if read_at_updated else existing["read_at"]
         new_review = (payload.review or "") if review_updated else str(existing["review"] or "")
@@ -8830,12 +8833,21 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             ).fetchone()
         )
         completions = fetch_read_completions_map(con, [read_id]).get(read_id, [])
-        if rating_updated or read_at_updated:
+        new_earliest_read_at = resolve_earliest_read_at(
+            updated, earliest_completion_read_at_map(completions)
+        )
+        earliest_read_at_changed = new_earliest_read_at != old_earliest_read_at
+        reconcile_read_at_updated = earliest_read_at_changed or (
+            read_at_updated
+            and new_earliest_read_at == updated.get("read_at")
+            and old_earliest_read_at == existing["read_at"]
+        )
+        if rating_updated or reconcile_read_at_updated:
             try:
                 reconcile_read_outcomes_in_connection(
                     con,
                     updated,
-                    read_at_updated=read_at_updated,
+                    read_at_updated=reconcile_read_at_updated,
                     rating_updated=rating_updated,
                     read_timezone=validated_iana_timezone(payload.timezone),
                 )
@@ -12721,7 +12733,11 @@ def _mark_candidate_read_in_connection(
         return read, already_present
 
     saved_rating = _normalized_read_rating(read["rating"])
-    read_time, day_precision = _read_time(read["read_at"])
+    read_dict = dict(read)
+    effective_read_at = resolve_earliest_read_at(
+        read_dict, fetch_earliest_read_at_map(con, [read_id_int])
+    )
+    read_time, day_precision = _read_time(effective_read_at)
     effective_read_tz = validated_read_tz if day_precision else None
     skip_attribution = bool(historical) or was_historical_triage
     target_candidate_id = clicked_candidate_id
@@ -12738,7 +12754,7 @@ def _mark_candidate_read_in_connection(
         if impression is None:
             best_cand, best_imp = select_best_candidate_for_read_in_connection(
                 con,
-                dict(read),
+                read_dict,
                 read_time=read_time,
                 day_precision=day_precision,
                 read_timezone=effective_read_tz,
@@ -12775,7 +12791,7 @@ def _mark_candidate_read_in_connection(
         if matched_existing_key is not None
         else target_manual_key
     )
-    occurred_at = read["read_at"] or now_iso
+    occurred_at = effective_read_at or now_iso
     try:
         for existing_event in existing_read_events:
             if str(existing_event["event_key"]) != event_key:
