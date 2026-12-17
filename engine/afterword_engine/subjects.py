@@ -261,10 +261,10 @@ def _split_subject_segments(subject: str) -> list[str]:
     return segments
 
 
-def _normalize_subjects_uncached(value: object, limit: int = 8) -> list[str]:
+def _normalize_subjects_uncached(value: object, limit: int | None = 8) -> list[str]:
     """Return concise topical labels, dropping catalog codes and list metadata."""
 
-    if limit <= 0:
+    if limit is not None and limit <= 0:
         return []
 
     subjects: list[str] = []
@@ -283,7 +283,7 @@ def _normalize_subjects_uncached(value: object, limit: int = 8) -> list[str]:
                 continue
             seen.add(key)
             subjects.append(subject)
-            if len(subjects) >= max(0, limit):
+            if limit is not None and len(subjects) >= max(0, limit):
                 return subjects
     return subjects
 
@@ -318,7 +318,7 @@ def _cached_normalize_subjects(
     return tuple(_normalize_subjects_uncached(value, limit))
 
 
-def normalize_subjects(value: object, limit: int = 8) -> list[str]:
+def normalize_subjects(value: object, limit: int | None = 8) -> list[str]:
     """Return concise topical labels, dropping catalog codes and list metadata."""
 
     if type(limit) is int and 0 < limit <= 64:

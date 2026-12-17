@@ -1,5 +1,23 @@
+export type DiscoverSort = "score" | "release_asc";
+
+export const VALID_DISCOVER_SORTS: readonly DiscoverSort[] = [
+  "score",
+  "release_asc",
+] as const;
+
+const VALID_DISCOVER_SORT_SET = new Set<string>(VALID_DISCOVER_SORTS);
+
+export function normalizeDiscoverSort(value: unknown): DiscoverSort {
+  if (typeof value !== "string") return "score";
+  const normalized = value.trim().toLowerCase();
+  return VALID_DISCOVER_SORT_SET.has(normalized)
+    ? (normalized as DiscoverSort)
+    : "score";
+}
+
 export type ShortlistSort =
   | "score"
+  | "release_asc"
   | "custom"
   | "oldest_saved"
   | "newest_saved"
@@ -12,6 +30,7 @@ export type ShortlistSort =
 
 export const VALID_SHORTLIST_SORTS: readonly ShortlistSort[] = [
   "score",
+  "release_asc",
   "custom",
   "oldest_saved",
   "newest_saved",
@@ -39,6 +58,7 @@ export type ShortlistSortableBook = {
   score: number;
   saved_at?: string | null;
   published_on?: string | null;
+  published_kind?: string | null;
   page_count?: number | null;
   shortlist_position?: number | null;
 };
@@ -111,11 +131,161 @@ export function parsePublishedDateSortKey(
   );
 }
 
+const RELEASE_DATE_DAY_RE = /^(\d{4})-(\d{2})-(\d{2})(?:$|[T\s])/;
+const RELEASE_DATE_MONTH_RE = /^(\d{4})-(\d{2})$/;
+const RELEASE_DATE_YEAR_RE = /^(\d{4})$/;
+const RELEASE_MONTH_NAMES = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+] as const;
+
+export type ReleaseDateSortParts = {
+  year: number;
+  month: number | null;
+  day: number | null;
+};
+
+export function parseReleaseDateParts(
+  publishedOn: string | null | undefined,
+  publishedKind: string | null | undefined = null,
+): ReleaseDateSortParts | null {
+  const kind =
+    typeof publishedKind === "string" ? publishedKind.trim().toLowerCase() : "";
+  if (kind === "source" || typeof publishedOn !== "string") return null;
+  const raw = publishedOn.trim();
+  if (!raw) return null;
+
+  const dayMatch = RELEASE_DATE_DAY_RE.exec(raw);
+  if (dayMatch) {
+    const year = Number(dayMatch[1]);
+    const month = Number(dayMatch[2]);
+    const day = Number(dayMatch[3]);
+    if (year < 1000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+      return null;
+    }
+    const check = new Date(Date.UTC(year, month - 1, day));
+    if (
+      check.getUTCFullYear() !== year ||
+      check.getUTCMonth() !== month - 1 ||
+      check.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    if (kind === "year") return { year, month: null, day: null };
+    if (kind === "month") return { year, month, day: null };
+    return { year, month, day };
+  }
+
+  const monthMatch = RELEASE_DATE_MONTH_RE.exec(raw);
+  if (monthMatch) {
+    const year = Number(monthMatch[1]);
+    const month = Number(monthMatch[2]);
+    if (year < 1000 || year > 2100 || month < 1 || month > 12) return null;
+    if (kind === "year") return { year, month: null, day: null };
+    return { year, month, day: null };
+  }
+
+  const yearMatch = RELEASE_DATE_YEAR_RE.exec(raw);
+  if (yearMatch) {
+    const year = Number(yearMatch[1]);
+    if (year < 1000 || year > 2100) return null;
+    return { year, month: null, day: null };
+  }
+
+  return null;
+}
+
+function releaseAscTuple(book: {
+  published_on?: string | null;
+  published_kind?: string | null;
+}): readonly [number, number, number, number, number] {
+  const parts = parseReleaseDateParts(book.published_on, book.published_kind);
+  if (parts === null) {
+    return [1, 9999, 99, 3, 99];
+  }
+  if (parts.month !== null && parts.day !== null) {
+    return [0, parts.year, parts.month, 0, parts.day];
+  }
+  if (parts.month !== null) {
+    return [0, parts.year, parts.month, 1, 0];
+  }
+  return [0, parts.year, 13, 2, 0];
+}
+
+export function compareBooksByReleaseAsc(
+  left: Pick<ShortlistSortableBook, "published_on" | "published_kind" | "score" | "title">,
+  right: Pick<ShortlistSortableBook, "published_on" | "published_kind" | "score" | "title">,
+): number {
+  const leftKey = releaseAscTuple(left);
+  const rightKey = releaseAscTuple(right);
+  for (let idx = 0; idx < leftKey.length; idx += 1) {
+    if (leftKey[idx] !== rightKey[idx]) {
+      return leftKey[idx] - rightKey[idx];
+    }
+  }
+  return right.score - left.score || left.title.localeCompare(right.title);
+}
+
+export type ReleaseMonthGroup<T> = {
+  key: string;
+  label: string;
+  kind: "month" | "year" | "undated";
+  books: T[];
+};
+
+export function groupBooksByReleaseMonth<
+  T extends {
+    published_on?: string | null;
+    published_kind?: string | null;
+  },
+>(books: readonly T[]): ReleaseMonthGroup<T>[] {
+  const groups = new Map<string, ReleaseMonthGroup<T>>();
+  for (const book of books) {
+    const parts = parseReleaseDateParts(book.published_on, book.published_kind);
+    let key: string;
+    let label: string;
+    let kind: "month" | "year" | "undated";
+    if (parts === null) {
+      key = "undated";
+      label = "Date TBD";
+      kind = "undated";
+    } else if (parts.month !== null) {
+      key = `${parts.year}-${String(parts.month).padStart(2, "0")}`;
+      label = `${RELEASE_MONTH_NAMES[parts.month - 1]} ${parts.year}`;
+      kind = "month";
+    } else {
+      key = `${parts.year}-year`;
+      label = String(parts.year);
+      kind = "year";
+    }
+    const existing = groups.get(key);
+    if (existing) {
+      existing.books.push(book);
+    } else {
+      groups.set(key, { key, label, kind, books: [book] });
+    }
+  }
+  return [...groups.values()];
+}
+
 export function sortShortlistBooks<T extends ShortlistSortableBook>(
   books: readonly T[],
   sort: ShortlistSort,
 ): T[] {
   return [...books].sort((left, right) => {
+    if (sort === "release_asc") {
+      return compareBooksByReleaseAsc(left, right);
+    }
     if (sort === "custom") {
       const leftPos = normalizeShortlistPosition(left.shortlist_position);
       const rightPos = normalizeShortlistPosition(right.shortlist_position);

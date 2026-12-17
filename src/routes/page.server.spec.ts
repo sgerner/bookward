@@ -12959,6 +12959,114 @@ describe("page actions", () => {
     expect(engineCalls).toHaveLength(2);
   });
 
+  it("handles saveReadingGoal form action for save, clear, and 400 validation errors", async () => {
+    const engineCalls: Array<{ url: string; method?: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith("/api/settings/reading-goals") && init?.method === "PUT") {
+          const body = JSON.parse(String(init.body ?? "{}")) as {
+            year?: string;
+            books_target?: number | null;
+            pages_target?: number | null;
+            clear?: boolean;
+          };
+          engineCalls.push({ url, method: init.method, body });
+          if (body.clear) {
+            return new Response(
+              JSON.stringify({
+                changed: true,
+                year: body.year,
+                goal: null,
+                reading_goals: {},
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              changed: true,
+              year: body.year,
+              goal: {
+                books_target: body.books_target ?? null,
+                pages_target: body.pages_target ?? null,
+              },
+              reading_goals: {
+                [String(body.year)]: {
+                  books_target: body.books_target ?? null,
+                  pages_target: body.pages_target ?? null,
+                },
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const invalidForm = new FormData();
+    invalidForm.set("year", "2026");
+    invalidForm.set("books_target", "0");
+    const invalidRes = (await actions.saveReadingGoal!({
+      request: new Request("http://localhost/?/saveReadingGoal", {
+        method: "POST",
+        body: invalidForm,
+      }),
+    } as never)) as { status: number; data: { message: string; readingGoalFormError?: string } };
+    expect(invalidRes.status).toBe(400);
+    expect(invalidRes.data.readingGoalFormError).toContain("Books target");
+    expect(engineCalls).toHaveLength(0);
+
+    const saveForm = new FormData();
+    saveForm.set("year", "2026");
+    saveForm.set("books_target", "24");
+    saveForm.set("pages_target", "8000");
+    const saveRes = (await actions.saveReadingGoal!({
+      request: new Request("http://localhost/?/saveReadingGoal", {
+        method: "POST",
+        body: saveForm,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: {
+        profile?: {
+          reading_goals?: Record<string, { books_target: number | null; pages_target: number | null }>;
+        };
+      };
+    };
+    expect(saveRes.message).toBe("Saved 2026 reading goal.");
+    expect(saveRes.delta?.profile?.reading_goals).toEqual({
+      "2026": { books_target: 24, pages_target: 8000 },
+    });
+
+    const clearForm = new FormData();
+    clearForm.set("year", "2026");
+    clearForm.set("clear", "1");
+    const clearRes = (await actions.saveReadingGoal!({
+      request: new Request("http://localhost/?/saveReadingGoal", {
+        method: "POST",
+        body: clearForm,
+      }),
+    } as never)) as {
+      message: string;
+      delta?: {
+        profile?: {
+          reading_goals?: Record<string, unknown>;
+        };
+      };
+    };
+    expect(clearRes.message).toBe("Cleared 2026 reading goal.");
+    expect(clearRes.delta?.profile?.reading_goals).toEqual({});
+    expect(engineCalls).toHaveLength(2);
+  });
+
   it("handles followAuthor and unfollowAuthor form actions with undo payload and mutual exclusivity", async () => {
     const engineCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
     const fetchMock = vi.fn(

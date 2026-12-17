@@ -15,7 +15,17 @@ import {
   validateNewFilterPreset,
   type SavedFilterPreset,
 } from "#lib/filter-presets.js";
+import {
+  normalizeReadingGoals,
+  validateReadingGoalInput,
+  type ReadingGoal,
+  type ReadingGoalsMap,
+} from "#lib/reading-goals.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
+import {
+  canonicalGenreKey,
+  type MutedGenre,
+} from "#lib/muted-genres.js";
 import {
   canonicalSeriesKey,
   type MutedSeries,
@@ -54,6 +64,7 @@ import {
   normalizePublicationYearBounds,
   readAuthorFamiliarity,
   readDecisionFilter,
+  readDiscoverSort,
   readDiscoverSourceId,
   readExcludeGenres,
   readReleaseStatus,
@@ -62,6 +73,7 @@ import {
   type AuthorFamiliarity,
   type BookLengthBucket,
   type CandidateEligibilityPatch,
+  type DiscoverSort,
   type HydratedOverviewSlices,
   type ReleaseStatus,
   type SeriesMode,
@@ -230,8 +242,10 @@ type Overview = {
     muted_authors?: MutedAuthor[];
     followed_authors?: FollowedAuthor[];
     muted_series?: MutedSeries[];
+    muted_genres?: MutedGenre[];
     external_link_templates?: ExternalLinkTemplate[];
     saved_filter_presets?: SavedFilterPreset[];
+    reading_goals?: ReadingGoalsMap;
     unreadable_secrets?: string[];
   };
 };
@@ -494,6 +508,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   const requestedDiscoverReleaseStatus: ReleaseStatus = isDiscoverFilterEligible
     ? readReleaseStatus(url.searchParams.get("release_status"))
     : "all";
+  const requestedDiscoverSort: DiscoverSort = isDiscoverFilterEligible
+    ? readDiscoverSort(url.searchParams.get("sort"))
+    : "score";
   const hasRequestedDiscoverUrlFilter =
     requestedDiscoverSearch !== "" ||
     requestedDiscoverGenre !== "" ||
@@ -505,7 +522,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     requestedDiscoverPublishedBefore !== null ||
     requestedDiscoverSeriesMode !== "all" ||
     requestedDiscoverAuthorFamiliarity !== "all" ||
-    requestedDiscoverReleaseStatus !== "all";
+    requestedDiscoverReleaseStatus !== "all" ||
+    requestedDiscoverSort !== "score";
   const discoverFilteredSliceRequest = hasRequestedDiscoverUrlFilter
     ? (() => {
         const params =
@@ -558,6 +576,9 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         }
         if (requestedDiscoverReleaseStatus !== "all") {
           params.set("release_status", requestedDiscoverReleaseStatus);
+        }
+        if (requestedDiscoverSort !== "score") {
+          params.set("sort", requestedDiscoverSort);
         }
         return engineWithHeaders<UpstreamRecommendationsPage>(
           `/api/recommendations?${params.toString()}`,
@@ -722,8 +743,10 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           muted_authors: [] as MutedAuthor[],
           followed_authors: [] as FollowedAuthor[],
           muted_series: [] as MutedSeries[],
+          muted_genres: [] as MutedGenre[],
           external_link_templates: [] as ExternalLinkTemplate[],
           saved_filter_presets: [] as SavedFilterPreset[],
+          reading_goals: {} as ReadingGoalsMap,
           unreadable_secrets: [] as string[],
         },
       };
@@ -794,6 +817,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     series_mode: SeriesMode;
     author_familiarity: AuthorFamiliarity;
     release_status: ReleaseStatus;
+    sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
     recommendation_run_id: string;
@@ -826,6 +850,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             series_mode: requestedDiscoverSeriesMode,
             author_familiarity: requestedDiscoverAuthorFamiliarity,
             release_status: requestedDiscoverReleaseStatus,
+            sort: requestedDiscoverSort,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
             recommendation_run_id: mappedSourceSlice.recommendation_run_id,
@@ -857,6 +882,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
             series_mode: requestedDiscoverSeriesMode,
             author_familiarity: requestedDiscoverAuthorFamiliarity,
             release_status: requestedDiscoverReleaseStatus,
+            sort: requestedDiscoverSort,
             items: mappedSourceSlice.items,
             has_more: mappedSourceSlice.has_more,
             recommendation_run_id: mappedSourceSlice.recommendation_run_id,
@@ -890,6 +916,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     series_mode: SeriesMode;
     author_familiarity: AuthorFamiliarity;
     release_status: ReleaseStatus;
+    sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
     similar_anchor: SimilarAnchor | null;
@@ -913,6 +940,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       series_mode: requestedDiscoverSeriesMode,
       author_familiarity: requestedDiscoverAuthorFamiliarity,
       release_status: requestedDiscoverReleaseStatus,
+      sort: requestedDiscoverSort,
       items: mappedSimilarSlice.items,
       has_more: mappedSimilarSlice.has_more,
       similar_anchor: mappedSimilarSlice.similar_anchor ?? null,
@@ -928,6 +956,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     series_mode: SeriesMode;
     author_familiarity: AuthorFamiliarity;
     release_status: ReleaseStatus;
+    sort: DiscoverSort;
     items: typeof books;
     has_more: boolean;
     recommendation_run_id: string;
@@ -953,6 +982,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       series_mode: requestedDiscoverSeriesMode,
       author_familiarity: requestedDiscoverAuthorFamiliarity,
       release_status: requestedDiscoverReleaseStatus,
+      sort: requestedDiscoverSort,
       items: mappedFilteredSlice.items,
       has_more: mappedFilteredSlice.has_more,
       recommendation_run_id: mappedFilteredSlice.recommendation_run_id,
@@ -968,6 +998,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     series_mode?: SeriesMode;
     author_familiarity?: AuthorFamiliarity;
     release_status?: ReleaseStatus;
+    sort?: DiscoverSort;
     items: typeof books;
     has_more: boolean;
     recommendation_run_id: string;
@@ -1113,12 +1144,19 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
               Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
           )
         : [],
+      muted_genres: Array.isArray(overview.settings.muted_genres)
+        ? overview.settings.muted_genres.filter(
+            (entry): entry is MutedGenre =>
+              Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
+          )
+        : [],
       external_link_templates: normalizeExternalLinkTemplates(
         overview.settings.external_link_templates,
       ),
       saved_filter_presets: normalizeSavedFilterPresets(
         overview.settings.saved_filter_presets,
       ),
+      reading_goals: normalizeReadingGoals(overview.settings.reading_goals),
       unreadable_secrets: Array.isArray(overview.settings.unreadable_secrets)
         ? overview.settings.unreadable_secrets
         : [],
@@ -2637,6 +2675,92 @@ export const actions: Actions = {
         delta: {
           profile: {
             muted_series: mutedSeries,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  muteGenre: async ({ request }) => {
+    const data = await request.formData();
+    const genre = z
+      .string()
+      .trim()
+      .min(1, "Genre name is required.")
+      .max(256, "Genre name is too long.")
+      .safeParse(data.get("genre"));
+    if (!genre.success) {
+      return fail(400, { message: "Genre name is required." });
+    }
+    try {
+      const result = await engine<{
+        muted?: MutedGenre;
+        added?: boolean;
+        muted_genres?: MutedGenre[];
+      }>("/api/settings/muted-genres", {
+        method: "POST",
+        body: JSON.stringify({ genre: genre.data }),
+      });
+      const mutedGenres = Array.isArray(result?.muted_genres)
+        ? result.muted_genres
+        : [];
+      const muted = result?.muted ?? {
+        key: canonicalGenreKey(genre.data) || genre.data.toLowerCase(),
+        name: genre.data,
+      };
+      return {
+        message: `Muted ${muted.name}. Hidden from Discover and weekly digests.`,
+        undo_muted_genre: muted,
+        undo_label: `muting ${muted.name}`,
+        delta: {
+          profile: {
+            muted_genres: mutedGenres,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  unmuteGenre: async ({ request }) => {
+    const data = await request.formData();
+    const key = z
+      .string()
+      .trim()
+      .min(1, "Muted genre key is required.")
+      .max(256, "Muted genre key is too long.")
+      .safeParse(data.get("key"));
+    const fallbackName = z
+      .string()
+      .trim()
+      .max(256)
+      .catch("")
+      .parse(data.get("name"));
+    if (!key.success) {
+      return fail(400, { message: "Muted genre key is required." });
+    }
+    try {
+      const result = await engine<{
+        removed?: boolean;
+        unmuted?: MutedGenre | null;
+        muted_genres?: MutedGenre[];
+      }>("/api/settings/muted-genres/unmute", {
+        method: "POST",
+        body: JSON.stringify({ key: key.data }),
+      });
+      const mutedGenres = Array.isArray(result?.muted_genres)
+        ? result.muted_genres
+        : [];
+      const unmutedName = result?.unmuted?.name?.trim() || fallbackName;
+      return {
+        message: unmutedName
+          ? `Unmuted ${unmutedName}.`
+          : "Genre unmuted.",
+        reloadWorkspace: true,
+        delta: {
+          profile: {
+            muted_genres: mutedGenres,
           },
         },
       };
@@ -4601,6 +4725,59 @@ export const actions: Actions = {
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  saveReadingGoal: async ({ request }) => {
+    const data = await request.formData();
+    const rawYear = String(data.get("year") ?? "").trim();
+    const rawBooks = String(data.get("books_target") ?? "").trim();
+    const rawPages = String(data.get("pages_target") ?? "").trim();
+    const clearValue = String(data.get("clear") ?? "").trim().toLowerCase();
+    const clear = clearValue === "1" || clearValue === "true";
+
+    const check = validateReadingGoalInput({
+      year: rawYear,
+      booksTarget: rawBooks,
+      pagesTarget: rawPages,
+      clear,
+    });
+    if (!check.ok) {
+      return fail(400, {
+        message: check.error,
+        readingGoalFormError: check.error,
+      });
+    }
+    try {
+      const saved = await engine<{
+        year?: string;
+        goal?: ReadingGoal | null;
+        reading_goals?: ReadingGoalsMap;
+      }>("/api/settings/reading-goals", {
+        method: "PUT",
+        body: JSON.stringify({
+          year: check.year,
+          books_target: check.books_target,
+          pages_target: check.pages_target,
+          clear: check.clear,
+        }),
+      });
+      const readingGoals = normalizeReadingGoals(saved?.reading_goals ?? {});
+      return {
+        message: check.clear
+          ? `Cleared ${check.year} reading goal.`
+          : `Saved ${check.year} reading goal.`,
+        delta: {
+          profile: {
+            reading_goals: readingGoals,
+          },
+        },
+      };
+    } catch (error) {
+      const errMessage = message(error);
+      return fail(engineStatus(error), {
+        message: errMessage,
+        readingGoalFormError: errMessage,
+      });
     }
   },
   testLibrar: async ({ request }) => {

@@ -4,6 +4,7 @@ import {
   classifyBookLength,
   classifyRatingBand,
   computeReadingHistoryTasteSummary,
+  computeYearlyReadingGoalProgress,
   extractCompletionYear,
   matchesAuthorFilter,
   matchesGenreFilter,
@@ -467,5 +468,74 @@ describe("reading-history-taste-summary", () => {
     expect(matchesYearFilter(rereadBook, "2023")).toBe(false);
     expect(matchesYearFilter(rereadBook, "undated")).toBe(false);
     expect(matchesYearFilter(undatedOnlyBook, "undated")).toBe(true);
+  });
+
+  it("computes yearly books and pages goal progress across rereads and missing page counts", () => {
+    const items: TasteSummarySourceItem[] = [
+      {
+        author: "W.G. Sebald",
+        rating: 5,
+        read_at: "2026-03-14",
+        page_count: 300,
+      },
+      {
+        author: "Ursula K. Le Guin",
+        rating: 4.5,
+        read_at: "2026-02-28",
+        page_count: 400,
+        completions: [
+          { read_at: "2026-02-28" },
+          { read_at: "2026-08-01" },
+          { read_at: "2025-11-10" },
+        ],
+      },
+      {
+        author: "Susanna Clarke",
+        rating: 4,
+        read_at: "2026-01-10",
+        page_count: null,
+      },
+      {
+        author: "Ted Chiang",
+        rating: 5,
+        read_at: "2025-05-01",
+        page_count: 350,
+      },
+    ];
+
+    const progress2026 = computeYearlyReadingGoalProgress(items, "2026", {
+      books_target: 8,
+      pages_target: 2000,
+    });
+    expect(progress2026.year).toBe("2026");
+    expect(progress2026.booksRead).toBe(4);
+    expect(progress2026.pagesRead).toBe(1100);
+    expect(progress2026.booksWithPageCount).toBe(3);
+    expect(progress2026.booksTarget).toBe(8);
+    expect(progress2026.pagesTarget).toBe(2000);
+    expect(progress2026.booksPercent).toBeCloseTo(50, 5);
+    expect(progress2026.pagesPercent).toBeCloseTo(55, 5);
+    expect(progress2026.hasGoal).toBe(true);
+
+    const capped = computeYearlyReadingGoalProgress(items, "2026", {
+      books_target: 2,
+      pages_target: null,
+    });
+    expect(capped.booksPercent).toBe(100);
+    expect(capped.pagesPercent).toBeNull();
+    expect(capped.hasGoal).toBe(true);
+
+    const noGoal = computeYearlyReadingGoalProgress(items, "2025", null);
+    expect(noGoal).toEqual({
+      year: "2025",
+      booksRead: 2,
+      pagesRead: 750,
+      booksWithPageCount: 2,
+      booksTarget: null,
+      pagesTarget: null,
+      booksPercent: null,
+      pagesPercent: null,
+      hasGoal: false,
+    });
   });
 });
