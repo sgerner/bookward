@@ -15,6 +15,12 @@ import {
   validateNewFilterPreset,
   type SavedFilterPreset,
 } from "#lib/filter-presets.js";
+import {
+  normalizeReadingGoals,
+  validateReadingGoalInput,
+  type ReadingGoal,
+  type ReadingGoalsMap,
+} from "#lib/reading-goals.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
 import {
   canonicalSeriesKey,
@@ -232,6 +238,7 @@ type Overview = {
     muted_series?: MutedSeries[];
     external_link_templates?: ExternalLinkTemplate[];
     saved_filter_presets?: SavedFilterPreset[];
+    reading_goals?: ReadingGoalsMap;
     unreadable_secrets?: string[];
   };
 };
@@ -724,6 +731,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           muted_series: [] as MutedSeries[],
           external_link_templates: [] as ExternalLinkTemplate[],
           saved_filter_presets: [] as SavedFilterPreset[],
+          reading_goals: {} as ReadingGoalsMap,
           unreadable_secrets: [] as string[],
         },
       };
@@ -1119,6 +1127,7 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
       saved_filter_presets: normalizeSavedFilterPresets(
         overview.settings.saved_filter_presets,
       ),
+      reading_goals: normalizeReadingGoals(overview.settings.reading_goals),
       unreadable_secrets: Array.isArray(overview.settings.unreadable_secrets)
         ? overview.settings.unreadable_secrets
         : [],
@@ -4542,6 +4551,59 @@ export const actions: Actions = {
       };
     } catch (error) {
       return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  saveReadingGoal: async ({ request }) => {
+    const data = await request.formData();
+    const rawYear = String(data.get("year") ?? "").trim();
+    const rawBooks = String(data.get("books_target") ?? "").trim();
+    const rawPages = String(data.get("pages_target") ?? "").trim();
+    const clearValue = String(data.get("clear") ?? "").trim().toLowerCase();
+    const clear = clearValue === "1" || clearValue === "true";
+
+    const check = validateReadingGoalInput({
+      year: rawYear,
+      booksTarget: rawBooks,
+      pagesTarget: rawPages,
+      clear,
+    });
+    if (!check.ok) {
+      return fail(400, {
+        message: check.error,
+        readingGoalFormError: check.error,
+      });
+    }
+    try {
+      const saved = await engine<{
+        year?: string;
+        goal?: ReadingGoal | null;
+        reading_goals?: ReadingGoalsMap;
+      }>("/api/settings/reading-goals", {
+        method: "PUT",
+        body: JSON.stringify({
+          year: check.year,
+          books_target: check.books_target,
+          pages_target: check.pages_target,
+          clear: check.clear,
+        }),
+      });
+      const readingGoals = normalizeReadingGoals(saved?.reading_goals ?? {});
+      return {
+        message: check.clear
+          ? `Cleared ${check.year} reading goal.`
+          : `Saved ${check.year} reading goal.`,
+        delta: {
+          profile: {
+            reading_goals: readingGoals,
+          },
+        },
+      };
+    } catch (error) {
+      const errMessage = message(error);
+      return fail(engineStatus(error), {
+        message: errMessage,
+        readingGoalFormError: errMessage,
+      });
     }
   },
   testLibrar: async ({ request }) => {
