@@ -922,5 +922,66 @@ def cosine(left, right):
     a_norm, b_norm = np.linalg.norm(a), np.linalg.norm(b)
     return float(np.dot(a, b) / (a_norm * b_norm))
 
+SEMANTIC_QUERY_CACHE_MAX_SIZE = 128
+SEMANTIC_QUERY_TIMEOUT_SECONDS = 15.0
+SEMANTIC_SEARCH_MIN_SIMILARITY = 0.15
+
+_SEMANTIC_QUERY_VECTOR_CACHE: OrderedDict[
+    tuple[str, str, str, int, str], np.ndarray
+] = OrderedDict()
+_SEMANTIC_QUERY_VECTOR_CACHE_LOCK = threading.Lock()
+
+
+def normalize_semantic_query_text(query: str) -> str:
+    return " ".join(str(query or "").strip().split())
+
+
+def clear_semantic_query_vector_cache() -> None:
+    """Clear cached semantic search query vectors."""
+    with _SEMANTIC_QUERY_VECTOR_CACHE_LOCK:
+        _SEMANTIC_QUERY_VECTOR_CACHE.clear()
+
+
+def _semantic_query_cache_key(
+    fence: EmbeddingTargetFence, normalized_query: str
+) -> tuple[str, str, str, int, str]:
+    return (
+        fence.backend,
+        fence.model,
+        fence.url,
+        int(fence.generation),
+        normalized_query.casefold(),
+    )
+
+
+def get_cached_semantic_query_vector(
+    fence: EmbeddingTargetFence, normalized_query: str
+) -> np.ndarray | None:
+    key = _semantic_query_cache_key(fence, normalized_query)
+    with _SEMANTIC_QUERY_VECTOR_CACHE_LOCK:
+        cached = _SEMANTIC_QUERY_VECTOR_CACHE.get(key)
+        if cached is None:
+            return None
+        _SEMANTIC_QUERY_VECTOR_CACHE.move_to_end(key)
+        return cached.copy()
+
+
+def put_cached_semantic_query_vector(
+    fence: EmbeddingTargetFence,
+    normalized_query: str,
+    vector: np.ndarray,
+    *,
+    max_size: int = SEMANTIC_QUERY_CACHE_MAX_SIZE,
+) -> None:
+    bounded_max = max(1, int(max_size))
+    key = _semantic_query_cache_key(fence, normalized_query)
+    stored = np.asarray(vector, dtype=np.float32).copy()
+    with _SEMANTIC_QUERY_VECTOR_CACHE_LOCK:
+        _SEMANTIC_QUERY_VECTOR_CACHE[key] = stored
+        _SEMANTIC_QUERY_VECTOR_CACHE.move_to_end(key)
+        while len(_SEMANTIC_QUERY_VECTOR_CACHE) > bounded_max:
+            _SEMANTIC_QUERY_VECTOR_CACHE.popitem(last=False)
+
+
 def vector_blob(vector): return np.asarray(vector, dtype=np.float32).tobytes()
 def content_hash(text): return hashlib.sha256(text.encode()).hexdigest()

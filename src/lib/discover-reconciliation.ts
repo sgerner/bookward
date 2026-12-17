@@ -12,6 +12,8 @@ import {
   type PagedRecommendationsOutcome,
   type AuthorFamiliarity,
   type ReleaseStatus,
+  type SearchMode,
+  type SemanticSearchMeta,
   type SeriesMode,
   type SimilarAnchor,
   type SliceRecommendationRunIds,
@@ -688,6 +690,7 @@ export type DiscoverSessionContext = {
   hasActiveFilter: boolean;
   activeFilterKey: string;
   search: string;
+  searchMode?: SearchMode;
   genre: string;
   length?: BookLengthBucket;
   excludeGenres?: readonly string[];
@@ -754,6 +757,7 @@ export type DiscoverSessionStatePatch<T extends ReconcilableBook> = {
   filteredDiscoverLoadedKey: string;
   filteredDiscoverPending: boolean;
   discoverSimilarAnchor: SimilarAnchor | null;
+  discoverSemanticSearch: SemanticSearchMeta | null;
   unfilteredDecisionOffset: number;
   queriedDecisionOffset: number;
   discoverVisibleCount: number;
@@ -806,6 +810,7 @@ export type DiscoverSessionController<T extends ReconcilableBook> = {
     selectedSeriesMode?: SeriesMode,
     selectedAuthorFamiliarity?: AuthorFamiliarity,
     selectedReleaseStatus?: ReleaseStatus,
+    selectedSearchMode?: SearchMode,
   ) => Promise<PagedRecommendationsOutcome<T>>;
   reloadFiltered: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
   loadMore: () => Promise<PagedRecommendationsOutcome<T> | undefined>;
@@ -1414,6 +1419,7 @@ export function createDiscoverSessionController<
     selectedSeriesMode: SeriesMode = "all",
     selectedAuthorFamiliarity: AuthorFamiliarity = "all",
     selectedReleaseStatus: ReleaseStatus = "all",
+    selectedSearchMode: SearchMode = "literal",
   ): Promise<PagedRecommendationsOutcome<T>> {
     const ctx = options.getContext();
     const slices = options.getSlices();
@@ -1441,12 +1447,16 @@ export function createDiscoverSessionController<
         : null;
     const hasSimilarityFilter =
       normalizedSimilarToRead !== null || normalizedSimilarToCandidate !== null;
+    const isSemanticSearch =
+      selectedSearchMode === "semantic" &&
+      Boolean(searchQuery.trim()) &&
+      !hasSimilarityFilter;
     // Reset continuation seed whenever starting a new filtered slate, and do
-    // not inherit the unfiltered Discover run seed when scoping to a source or
-    // similarity anchor so paginated offsets never mix slates.
+    // not inherit the unfiltered Discover run seed when scoping to a source,
+    // similarity anchor, or semantic query so paginated offsets never mix slates.
     filteredContinuationSeed = "";
     const seedRunId =
-      normalizedSourceId !== null || hasSimilarityFilter
+      normalizedSourceId !== null || hasSimilarityFilter || isSemanticSearch
         ? ""
         : getActiveRunId(slices, ctx);
     inFlightFilterKey = key;
@@ -1459,6 +1469,7 @@ export function createDiscoverSessionController<
           offset: 0,
           ...(seedRunId ? { seedRunId } : {}),
           search: searchQuery,
+          ...(isSemanticSearch ? { searchMode: "semantic" as const } : {}),
           genre: selectedGenre,
           ...(normalizeBookLength(selectedLength)
             ? { length: normalizeBookLength(selectedLength) }
@@ -1595,6 +1606,9 @@ export function createDiscoverSessionController<
             ...(hasSimilarityFilter
               ? { discoverSimilarAnchor: result.similarAnchor ?? null }
               : {}),
+            discoverSemanticSearch: isSemanticSearch
+              ? (result.semanticSearch ?? null)
+              : null,
             discoverRunRetryMode: "none",
             discoverVisibleCount: pageSize,
             ...(latestCtx.activeView === "discover"
@@ -1647,6 +1661,7 @@ export function createDiscoverSessionController<
       ctx.seriesMode ?? "all",
       ctx.authorFamiliarity ?? "all",
       ctx.releaseStatus ?? "all",
+      ctx.searchMode ?? "literal",
     );
   }
 
@@ -1717,9 +1732,15 @@ export function createDiscoverSessionController<
         : null;
     const hasSimilarityFilter =
       normalizedSimilarToRead !== null || normalizedSimilarToCandidate !== null;
+    const isSemanticSearch =
+      ctx.searchMode === "semantic" &&
+      Boolean(ctx.search.trim()) &&
+      !hasSimilarityFilter;
     const seedRunId = filteredMode
       ? filteredContinuationSeed ||
-        (normalizedSourceId !== null || hasSimilarityFilter ? "" : expectedRunId)
+        (normalizedSourceId !== null || hasSimilarityFilter || isSemanticSearch
+          ? ""
+          : expectedRunId)
       : expectedRunId;
     const requestSeq = ++sessionClock;
     const offset = filteredMode
@@ -1735,6 +1756,7 @@ export function createDiscoverSessionController<
         ...(filteredMode
           ? {
               search: ctx.search.trim(),
+              ...(isSemanticSearch ? { searchMode: "semantic" as const } : {}),
               genre: ctx.genre.trim(),
               ...(normalizeBookLength(ctx.length)
                 ? { length: normalizeBookLength(ctx.length) }

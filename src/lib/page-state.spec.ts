@@ -5319,4 +5319,103 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(state.discoverSearch).toBe("");
     expect(state.discoverGenre).toBe("");
   });
+
+  it("round-trips search_mode=semantic in URL state and recommendation query params and parses semantic_search metadata", async () => {
+    const discoverSemanticUrl = new URL(
+      "http://bookward.test/?q=atmospheric+gothic&search_mode=semantic",
+    );
+    expect(readUrlViewState(discoverSemanticUrl)).toMatchObject({
+      view: "discover",
+      searchQuery: "atmospheric gothic",
+      searchMode: "semantic",
+    });
+
+    const shortlistSemanticUrl = new URL(
+      "http://bookward.test/?view=saved&q=cozy+mystery&search_mode=semantic",
+    );
+    expect(readUrlViewState(shortlistSemanticUrl)).toMatchObject({
+      view: "saved",
+      searchQuery: "cozy mystery",
+      searchMode: "semantic",
+    });
+
+    // Mutually exclusive with similar_to_read
+    const conflictingUrl = new URL(
+      "http://bookward.test/?q=space&search_mode=semantic&similar_to_read=42",
+    );
+    expect(readUrlViewState(conflictingUrl).searchMode).toBeUndefined();
+
+    const built = buildViewUrl(new URL("http://bookward.test/"), {
+      view: "discover",
+      searchQuery: "melancholy space opera",
+      searchMode: "semantic",
+    });
+    expect(built.searchParams.get("q")).toBe("melancholy space opera");
+    expect(built.searchParams.get("search_mode")).toBe("semantic");
+
+    const builtLiteral = buildViewUrl(built, {
+      view: "discover",
+      searchQuery: "melancholy space opera",
+      searchMode: "literal",
+    });
+    expect(builtLiteral.searchParams.has("search_mode")).toBe(false);
+
+    const semanticParams = buildRecommendationsSearchParams({
+      status: "saved",
+      limit: 50,
+      offset: 0,
+      search: "quiet coastal mystery",
+      searchMode: "semantic",
+    });
+    expect(semanticParams.get("status")).toBe("saved");
+    expect(semanticParams.get("search")).toBe("quiet coastal mystery");
+    expect(semanticParams.get("search_mode")).toBe("semantic");
+
+    const literalParams = buildRecommendationsSearchParams({
+      status: "saved",
+      limit: 50,
+      offset: 0,
+      search: "quiet coastal mystery",
+      searchMode: "literal",
+    });
+    expect(literalParams.has("search_mode")).toBe(false);
+
+    const fallbackMeta = {
+      requested_mode: "semantic" as const,
+      effective_mode: "literal" as const,
+      status: "fallback" as const,
+      reason: "unsupported_backend" as const,
+      backend: "local",
+      model: "local-hash-256",
+      cached: false,
+    };
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          items: [book(7, "saved")],
+          has_more: false,
+          semantic_search: fallbackMeta,
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Bookward-Semantic-Search": JSON.stringify(fallbackMeta),
+          },
+        },
+      ),
+    );
+    const result = await fetchRecommendationsPage<TestBook>({
+      query: {
+        status: "saved",
+        limit: 50,
+        offset: 0,
+        search: "quiet coastal mystery",
+        searchMode: "semantic",
+      },
+      fetchFn: fetchMock,
+    });
+    expect(result.items).toEqual([book(7, "saved")]);
+    expect(result.semanticSearch).toEqual(fallbackMeta);
+  });
 });

@@ -451,6 +451,11 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
         MAX_URL_SEARCH_QUERY_LENGTH,
       )
     : "";
+  const requestedDiscoverSearchMode: "literal" | "semantic" =
+    isDiscoverFilterEligible &&
+    url.searchParams.get("search_mode")?.trim().toLowerCase() === "semantic"
+      ? "semantic"
+      : "literal";
   const requestedDiscoverGenre = isDiscoverFilterEligible
     ? (url.searchParams.get("genre")?.trim() ?? "").slice(
         0,
@@ -523,6 +528,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
               });
         if (requestedDiscoverSearch) {
           params.set("search", requestedDiscoverSearch);
+          if (
+            requestedDiscoverSearchMode === "semantic" &&
+            !hasRequestedSimilarFilter
+          ) {
+            params.set("search_mode", "semantic");
+          }
         }
         if (requestedDiscoverGenre) {
           params.set("genre", requestedDiscoverGenre);
@@ -920,6 +931,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
   }
   let discoverFilteredSlice: {
     q: string;
+    search_mode?: "literal" | "semantic";
+    semantic_search?: import("#lib/server/recommendations.js").SemanticSearchMeta | null;
     genre: string;
     exclude_genres: string[];
     length: BookLengthBucket;
@@ -945,6 +958,12 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
     });
     discoverFilteredSlice = {
       q: requestedDiscoverSearch,
+      ...(requestedDiscoverSearchMode === "semantic" && requestedDiscoverSearch
+        ? { search_mode: "semantic" as const }
+        : {}),
+      ...(mappedFilteredSlice.semantic_search
+        ? { semantic_search: mappedFilteredSlice.semantic_search }
+        : {}),
       genre: requestedDiscoverGenre,
       exclude_genres: requestedDiscoverExcludeGenres,
       length: requestedDiscoverLength,
