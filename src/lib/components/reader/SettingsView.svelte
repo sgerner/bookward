@@ -5674,6 +5674,7 @@
     <form
       method="POST"
       action="?/muteGenre"
+      aria-label="Mute a genre or subject"
       class="mb-4 flex flex-wrap items-end gap-2"
       use:enhance={setPending(
         "mute-genre-settings",
@@ -5724,6 +5725,7 @@
             <form
               method="POST"
               action="?/unmuteGenre"
+              aria-label={`Unmute ${genre.name}`}
               class="inline-flex"
               use:enhance={setPending(
                 `unmute-genre-${genre.key}`,
