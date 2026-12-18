@@ -26,6 +26,7 @@
     KeyRound,
     Library,
     Link2,
+    ListOrdered,
     NotebookPen,
     Plus,
     RefreshCw,
@@ -52,7 +53,13 @@
   import LogoutMenuForm from "#lib/components/LogoutMenuForm.svelte";
   import PopoverDialog from "#lib/components/PopoverDialog.svelte";
   import ExternalLookupControl from "#lib/components/reader/ExternalLookupControl.svelte";
+  import CustomListPicker from "#lib/components/reader/CustomListPicker.svelte";
+  import CustomListsPanel from "#lib/components/reader/CustomListsPanel.svelte";
   import SavedViewsBar from "#lib/components/reader/SavedViewsBar.svelte";
+  import {
+    normalizeCustomLists,
+    type CustomListSummary,
+  } from "#lib/custom-lists.js";
   import ProfileField from "#lib/components/ProfileField.svelte";
   import StatusRegion from "#lib/components/StatusRegion.svelte";
   import ThemePicker from "#lib/components/ThemePicker.svelte";
@@ -1426,6 +1433,61 @@
   let shortlistPositionEpoch = 0;
   let shortlistPositionAnnouncement = $state("");
   let shortlistPositionAnnouncementSeq = $state(0);
+  let customLists = $state<CustomListSummary[]>([]);
+  let customListsLoaded = $state(false);
+  let customListsPanelOpen = $state(false);
+  let selectedCustomListId = $state<number | null>(null);
+  let customListsPanelRef = $state<{
+    reloadDetail: (id?: number | null) => Promise<void>;
+  } | null>(null);
+  let customListsFetchSeq = 0;
+
+  async function loadCustomLists(force = false) {
+    if (!force && customListsLoaded) return;
+    const seq = ++customListsFetchSeq;
+    try {
+      const response = await fetch("/api/lists", {
+        headers: { ...profileHeaders },
+      });
+      if (!response.ok) return;
+      const payload = (await response.json().catch(() => ({}))) as {
+        lists?: unknown;
+      };
+      if (seq !== customListsFetchSeq) return;
+      customLists = normalizeCustomLists(payload.lists);
+      customListsLoaded = true;
+      if (customListsPanelOpen && customListsPanelRef) {
+        await customListsPanelRef.reloadDetail(selectedCustomListId);
+      }
+    } catch {
+      // Non-fatal: custom list actions surface their own inline errors.
+    }
+  }
+
+  function openCustomListDetail(listId: number) {
+    selectedCustomListId = listId;
+    customListsPanelOpen = true;
+    void loadCustomLists(true);
+  }
+
+  $effect(() => {
+    const profileKey = data.user?.profile_id ?? "";
+    void profileKey;
+    customLists = [];
+    customListsLoaded = false;
+    customListsPanelOpen = false;
+    selectedCustomListId = null;
+  });
+
+  $effect(() => {
+    if (
+      activeView === "saved" ||
+      (activeView === "decisions" && decisionFilter === "read") ||
+      customListsPanelOpen
+    ) {
+      void loadCustomLists(false);
+    }
+  });
   const hasUncommittedBookStatusOverrides = $derived(
     Object.keys(bookStatusOverrides).length > 0,
   );
@@ -12294,6 +12356,25 @@
                 >
                   Owned only
                 </button>
+                <button
+                  type="button"
+                  data-shortlist-lists-toggle
+                  aria-pressed={customListsPanelOpen}
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 gap-1.5 border ${
+                    customListsPanelOpen
+                      ? "border-primary-500/60 preset-tonal-primary"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => {
+                    customListsPanelOpen = !customListsPanelOpen;
+                    if (customListsPanelOpen) {
+                      void loadCustomLists(true);
+                    }
+                  }}
+                >
+                  <ListOrdered size={15} aria-hidden="true" />
+                  <span>{customLists.length > 0 ? `Lists (${customLists.length})` : "Lists"}</span>
+                </button>
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
                   selectClass="select mt-1 min-h-11 w-full preset-tonal-surface"
@@ -12375,6 +12456,17 @@
               <option value={suggestion}></option>
             {/each}
           </datalist>
+          {#if customListsPanelOpen}
+            <CustomListsPanel
+              bind:this={customListsPanelRef}
+              lists={customLists}
+              selectedListId={selectedCustomListId}
+              {profileHeaders}
+              onSelectList={(id) => (selectedCustomListId = id)}
+              onListsChanged={() => loadCustomLists(true)}
+              onClose={() => (customListsPanelOpen = false)}
+            />
+          {/if}
         {/if}
         {#if viewSupportsGenreExclusion && viewExcludedGenres.length > 0}
           <section
@@ -13389,6 +13481,13 @@
                   </div>
                 {/if}
                 {#if view === "saved"}
+                  <CustomListPicker
+                    target={{ kind: "candidate", id: book.id, title: book.title }}
+                    lists={customLists}
+                    {profileHeaders}
+                    onListsChanged={() => loadCustomLists(true)}
+                    onOpenList={openCustomListDetail}
+                  />
                   {@const bookOwned = Boolean(book.owned)}
                   {@const bookFormat = normalizeBookFormat(book.book_format) ?? ""}
                   {@const bookMetaPending = pendingBookMetadataIds.has(book.id)}
@@ -14209,6 +14308,8 @@
             optimisticUnfollowAuthor={(key) => optimisticUnfollowAuthor(key)}
             beginScoreMutation={beginReaderScoreMutation}
             onScoreJobQueued={handleReaderScoreJobQueued}
+            {customLists}
+            onRefreshCustomLists={() => loadCustomLists(true)}
           />
         {:else}
           <section

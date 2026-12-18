@@ -1,0 +1,500 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+import sqlite3
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+import pytest
+
+from auth_helpers import authenticated_headers
+
+from afterword_engine import profiles
+from afterword_engine.config import settings
+from afterword_engine.custom_lists import (
+    MAX_CUSTOM_LIST_DESCRIPTION_LENGTH,
+    MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH,
+    MAX_CUSTOM_LIST_NAME_LENGTH,
+)
+from afterword_engine.database import (
+    CUSTOM_LISTS_MIGRATION_VERSION,
+    MIGRATIONS,
+    connect,
+    initialize,
+    transaction,
+)
+from afterword_engine.main import app
+from afterword_engine.tenancy import profile_scope
+
+
+@pytest.fixture()
+def database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "custom-lists.db"))
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    initialize(seed_demo=False)
+    profiles.initialize_auth()
+    return settings.db
+
+
+def _seed_books() -> dict[str, int]:
+    with transaction() as con:
+        r1 = con.execute(
+            "INSERT INTO reads (title, author, rating, read_at, source) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("The Left Hand of Darkness", "Ursula K. Le Guin", 5.0, "2026-01-10", "manual"),
+        ).lastrowid
+        r2 = con.execute(
+            "INSERT INTO reads (title, author, rating, read_at, source) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("Piranesi", "Susanna Clarke", 4.5, "2026-02-01", "manual"),
+        ).lastrowid
+        c1 = con.execute(
+            "INSERT INTO candidates (title, author, status, normalized_key) "
+            "VALUES (?, ?, ?, ?)",
+            ("The Dispossessed", "Ursula K. Le Guin", "saved", "the dispossessed::ursula k le guin"),
+        ).lastrowid
+        c2 = con.execute(
+            "INSERT INTO candidates (title, author, status, normalized_key) "
+            "VALUES (?, ?, ?, ?)",
+            ("A Memory Called Empire", "Arkady Martine", "imported", "a memory called empire::arkady martine"),
+        ).lastrowid
+        c_dup_read = con.execute(
+            "INSERT INTO candidates (title, author, status, normalized_key) "
+            "VALUES (?, ?, ?, ?)",
+            ("Piranesi", "Susanna Clarke", "saved", "piranesi::susanna clarke"),
+        ).lastrowid
+    return {
+        "read_1": int(r1),
+        "read_2": int(r2),
+        "cand_1": int(c1),
+        "cand_2": int(c2),
+        "cand_dup_read": int(c_dup_read),
+    }
+
+
+def test_custom_lists_migration_constraints_and_cascades(database) -> None:
+    assert MIGRATIONS[-1][0] == CUSTOM_LISTS_MIGRATION_VERSION
+    books = _seed_books()
+
+    with transaction() as con:
+        list_id = int(
+            con.execute(
+                "INSERT INTO custom_lists (name, description) VALUES (?, ?)",
+                ("Favorites", "My top picks"),
+            ).lastrowid
+        )
+        # CHECK constraint rejects both NULL
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, read_id, position) "
+                "VALUES (?, NULL, NULL, 1)",
+                (list_id,),
+            )
+        # CHECK constraint rejects both non-NULL
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, read_id, position) "
+                "VALUES (?, ?, ?, 1)",
+                (list_id, books["cand_1"], books["read_1"]),
+            )
+        # CHECK constraint rejects non-positive position
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, read_id, position) "
+                "VALUES (?, ?, NULL, 0)",
+                (list_id, books["cand_1"]),
+            )
+        # Insert valid candidate and read items
+        con.execute(
+            "INSERT INTO custom_list_items (list_id, candidate_id, read_id, position, note) "
+            "VALUES (?, ?, NULL, 1, 'Next up')",
+            (list_id, books["cand_1"]),
+        )
+        con.execute(
+            "INSERT INTO custom_list_items (list_id, candidate_id, read_id, position, note) "
+            "VALUES (?, NULL, ?, 2, 'Classic')",
+            (list_id, books["read_1"]),
+        )
+        # Unique partial index rejects duplicate candidate in same list
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, read_id, position) "
+                "VALUES (?, ?, NULL, 3)",
+                (list_id, books["cand_1"]),
+            )
+        # Unique partial index rejects duplicate read in same list
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO custom_list_items (list_id, candidate_id, read_id, position) "
+                "VALUES (?, NULL, ?, 3)",
+                (list_id, books["read_1"]),
+            )
+
+    # ON DELETE CASCADE for candidate and read
+    with transaction() as con:
+        con.execute("DELETE FROM candidates WHERE id=?", (books["cand_1"],))
+        remaining = con.execute(
+            "SELECT candidate_id, read_id FROM custom_list_items WHERE list_id=?",
+            (list_id,),
+        ).fetchall()
+        assert len(remaining) == 1
+        assert remaining[0]["read_id"] == books["read_1"]
+
+        con.execute("DELETE FROM reads WHERE id=?", (books["read_1"],))
+        remaining_after = con.execute(
+            "SELECT id FROM custom_list_items WHERE list_id=?",
+            (list_id,),
+        ).fetchall()
+        assert remaining_after == []
+
+    # ON DELETE CASCADE for list without affecting books
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO custom_list_items (list_id, candidate_id, read_id, position) "
+            "VALUES (?, ?, NULL, 1)",
+            (list_id, books["cand_2"]),
+        )
+        con.execute("DELETE FROM custom_lists WHERE id=?", (list_id,))
+        assert con.execute("SELECT COUNT(*) FROM custom_list_items").fetchone()[0] == 0
+        assert (
+            con.execute("SELECT id FROM candidates WHERE id=?", (books["cand_2"],)).fetchone()
+            is not None
+        )
+
+
+def test_custom_lists_crud_validation_reordering_and_notes(database) -> None:
+    headers = authenticated_headers()
+    books = _seed_books()
+
+    with TestClient(app) as client:
+        # Validation errors return HTTP 400
+        assert client.post("/api/lists", headers=headers, json={"name": "   "}).status_code == 400
+        assert (
+            client.post(
+                "/api/lists",
+                headers=headers,
+                json={"name": "A" * (MAX_CUSTOM_LIST_NAME_LENGTH + 1)},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/lists",
+                headers=headers,
+                json={
+                    "name": "Valid Name",
+                    "description": "D" * (MAX_CUSTOM_LIST_DESCRIPTION_LENGTH + 1),
+                },
+            ).status_code
+            == 400
+        )
+
+        # Create list
+        created = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "  2026 Favorite   Sci-Fi ", "description": "Best reads & TBR"},
+        )
+        assert created.status_code == 201, created.text
+        list_data = created.json()
+        list_id = list_data["id"]
+        assert list_data["name"] == "2026 Favorite Sci-Fi"
+        assert list_data["description"] == "Best reads & TBR"
+        assert list_data["items"] == []
+
+        # Duplicate name (case-insensitive) -> 400
+        dup = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "2026 favorite sci-fi"},
+        )
+        assert dup.status_code == 400
+
+        # Add both finished reads and shortlisted candidates to the same list
+        add_r1 = client.post(
+            f"/api/lists/{list_id}/items",
+            headers=headers,
+            json={"read_id": books["read_1"], "note": "Unforgettable worldbuilding"},
+        )
+        assert add_r1.status_code == 201, add_r1.text
+        item_r1 = add_r1.json()["item"]
+        assert item_r1["position"] == 1
+        assert item_r1["book_type"] == "read"
+        assert item_r1["note"] == "Unforgettable worldbuilding"
+
+        add_c1 = client.post(
+            f"/api/lists/{list_id}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_1"], "note": "Read next"},
+        )
+        assert add_c1.status_code == 201, add_c1.text
+        item_c1 = add_c1.json()["item"]
+        assert item_c1["position"] == 2
+        assert item_c1["book_type"] == "candidate"
+
+        add_c2 = client.post(
+            f"/api/lists/{list_id}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_2"], "note": ""},
+        )
+        assert add_c2.status_code == 201, add_c2.text
+        item_c2 = add_c2.json()["item"]
+        assert item_c2["position"] == 3
+
+        # Invalid item requests -> 400
+        assert (
+            client.post(
+                f"/api/lists/{list_id}/items",
+                headers=headers,
+                json={"candidate_id": books["cand_1"], "read_id": books["read_1"]},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                f"/api/lists/{list_id}/items",
+                headers=headers,
+                json={"candidate_id": books["cand_1"]},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                f"/api/lists/{list_id}/items",
+                headers=headers,
+                json={
+                    "read_id": books["read_2"],
+                    "note": "N" * (MAX_CUSTOM_LIST_ITEM_NOTE_LENGTH + 1),
+                },
+            ).status_code
+            == 400
+        )
+
+        # Reorder item 3 to position 1 (atomic compaction)
+        reordered = client.put(
+            f"/api/lists/{list_id}/items/{item_c2['id']}/position",
+            headers=headers,
+            json={"position": 1},
+        )
+        assert reordered.status_code == 200, reordered.text
+        assert reordered.json()["position"] == 1
+        assert reordered.json()["positions"] == [
+            {"id": item_c2["id"], "position": 1},
+            {"id": item_r1["id"], "position": 2},
+            {"id": item_c1["id"], "position": 3},
+        ]
+
+        # Reorder beyond list length clamps to end
+        clamped = client.put(
+            f"/api/lists/{list_id}/items/{item_c2['id']}/position",
+            headers=headers,
+            json={"position": 99},
+        )
+        assert clamped.status_code == 200
+        assert clamped.json()["position"] == 3
+
+        # Update note on item
+        patched = client.put(
+            f"/api/lists/{list_id}/items/{item_c2['id']}",
+            headers=headers,
+            json={"note": "Recommended by book club"},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["item"]["note"] == "Recommended by book club"
+
+        # Remove middle item and verify position compaction
+        removed = client.delete(
+            f"/api/lists/{list_id}/items/{item_c1['id']}",
+            headers=headers,
+        )
+        assert removed.status_code == 200
+        assert removed.json()["positions"] == [
+            {"id": item_r1["id"], "position": 1},
+            {"id": item_c2["id"], "position": 2},
+        ]
+
+        # Rename and update description
+        renamed = client.put(
+            f"/api/lists/{list_id}",
+            headers=headers,
+            json={"name": "Sci-Fi Essentials", "description": "Updated desc"},
+        )
+        assert renamed.status_code == 200
+        assert renamed.json()["name"] == "Sci-Fi Essentials"
+        assert renamed.json()["description"] == "Updated desc"
+
+        # List all lists includes member summaries
+        listed = client.get("/api/lists", headers=headers)
+        assert listed.status_code == 200
+        lists_body = listed.json()["lists"]
+        assert len(lists_body) == 1
+        assert lists_body[0]["item_count"] == 2
+        assert len(lists_body[0]["members"]) == 2
+
+        # Delete list does not delete books
+        deleted = client.delete(f"/api/lists/{list_id}", headers=headers)
+        assert deleted.status_code == 200
+        assert client.get(f"/api/lists/{list_id}", headers=headers).status_code == 404
+        with connect() as con:
+            assert con.execute("SELECT COUNT(*) FROM reads").fetchone()[0] == 2
+            assert con.execute("SELECT COUNT(*) FROM candidates").fetchone()[0] == 3
+
+
+def test_mark_candidate_read_migrates_and_merges_custom_list_items(database) -> None:
+    headers = authenticated_headers()
+    books = _seed_books()
+
+    with TestClient(app) as client:
+        # List 1: cand_1 (will become a brand-new read) at position 2 with a note
+        l1 = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Sci-Fi Queue"},
+        ).json()
+        client.post(
+            f"/api/lists/{l1['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_1"], "note": "First"},
+        )
+        client.post(
+            f"/api/lists/{l1['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_1"], "note": "Keep this note"},
+        )
+        client.post(
+            f"/api/lists/{l1['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_2"], "note": "Third"},
+        )
+
+        # Mark cand_1 as read via API
+        mark_res = client.post(
+            f"/api/recommendations/{books['cand_1']}/read",
+            headers=headers,
+            json={"rating": 5.0},
+        )
+        assert mark_res.status_code == 200, mark_res.text
+
+        detail = client.get(f"/api/lists/{l1['id']}", headers=headers).json()
+        assert len(detail["items"]) == 3
+        migrated = detail["items"][1]
+        assert migrated["position"] == 2
+        assert migrated["book_type"] == "read"
+        assert migrated["candidate_id"] is None
+        assert migrated["read_id"] is not None
+        assert migrated["title"] == "The Dispossessed"
+        assert migrated["note"] == "Keep this note"
+
+        # List 2: contains BOTH read_2 ("Piranesi", empty note) AND cand_dup_read ("Piranesi", with note)
+        l2 = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Merge Check"},
+        ).json()
+        client.post(
+            f"/api/lists/{l2['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_2"], "note": ""},
+        )
+        client.post(
+            f"/api/lists/{l2['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_dup_read"], "note": "Candidate note"},
+        )
+        client.post(
+            f"/api/lists/{l2['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_2"], "note": "After merge"},
+        )
+
+        merge_res = client.post(
+            f"/api/recommendations/{books['cand_dup_read']}/read",
+            headers=headers,
+            json={"rating": 5.0},
+        )
+        assert merge_res.status_code == 200, merge_res.text
+
+        detail2 = client.get(f"/api/lists/{l2['id']}", headers=headers).json()
+        assert len(detail2["items"]) == 2
+        assert detail2["items"][0]["read_id"] == books["read_2"]
+        assert detail2["items"][0]["position"] == 1
+        assert detail2["items"][0]["note"] == "Candidate note"
+        assert detail2["items"][1]["candidate_id"] == books["cand_2"]
+        assert detail2["items"][1]["position"] == 2
+
+
+def test_library_export_includes_custom_lists_with_formula_safe_csv(database) -> None:
+    headers = authenticated_headers()
+    books = _seed_books()
+
+    with TestClient(app) as client:
+        l1 = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "=Evil List", "description": "Formula test list"},
+        ).json()
+        client.post(
+            f"/api/lists/{l1['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_1"], "note": "+SUM(A1:A2)"},
+        )
+        client.post(
+            f"/api/lists/{l1['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_1"], "note": "Read in winter"},
+        )
+
+        json_res = client.get("/api/export/library?format=json", headers=headers)
+        assert json_res.status_code == 200
+        body = json.loads(json_res.text)
+        assert len(body["lists"]) == 1
+        exported_list = body["lists"][0]
+        assert exported_list["name"] == "=Evil List"
+        assert exported_list["description"] == "Formula test list"
+        assert [item["position"] for item in exported_list["items"]] == [1, 2]
+        assert exported_list["items"][0]["title"] == "The Left Hand of Darkness"
+        assert exported_list["items"][0]["note"] == "+SUM(A1:A2)"
+        assert exported_list["items"][1]["title"] == "The Dispossessed"
+        assert exported_list["items"][1]["note"] == "Read in winter"
+
+        csv_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert csv_res.status_code == 200
+        rows = list(csv.DictReader(io.StringIO(csv_res.text)))
+        by_title = {row["Title"]: row for row in rows}
+        lh_row = by_title["The Left Hand of Darkness"]
+        assert lh_row["Lists"].startswith("'=")
+        assert "(#1)" in lh_row["Lists"]
+        assert lh_row["List Notes"].startswith("'=")
+        assert "+SUM(A1:A2)" in lh_row["List Notes"]
+
+        disp_row = by_title["The Dispossessed"]
+        assert disp_row["Lists"].startswith("'=")
+        assert "(#2)" in disp_row["Lists"]
+        assert "Read in winter" in disp_row["List Notes"]
+
+
+def test_custom_lists_scoped_to_authenticated_profile(database) -> None:
+    admin_headers = authenticated_headers()
+    other_account = profiles.create_account("list-reader-b", "Another-Valid-Pass-99!")
+    profiles.update_password(other_account["id"], "Another-Valid-Pass-99!")
+    other_profile_id = other_account["profile_id"]
+    with profile_scope(other_profile_id):
+        initialize(seed_demo=False)
+    other_session_id, _ = profiles.create_session(other_account["id"])
+    other_headers = {"x-bookward-session": other_session_id}
+
+    with TestClient(app) as client:
+        res_a = client.post(
+            "/api/lists",
+            headers=admin_headers,
+            json={"name": "Profile A Private List"},
+        )
+        assert res_a.status_code == 201
+        list_a_id = res_a.json()["id"]
+
+        res_b = client.get("/api/lists", headers=other_headers)
+        assert res_b.status_code == 200
+        assert res_b.json()["lists"] == []
+        assert client.get(f"/api/lists/{list_a_id}", headers=other_headers).status_code == 404

@@ -31,6 +31,8 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Exclude From Recommendations",
     "Source",
     "Updated At",
+    "Lists",
+    "List Notes",
 )
 
 _FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
@@ -111,6 +113,98 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         read_ids = [int(item["id"]) for item in read_rows]
         completions_map = fetch_read_completions_map(con, read_ids) if read_ids else {}
 
+        lists_payload: list[dict[str, Any]] = []
+        read_list_memberships: dict[int, list[dict[str, Any]]] = {}
+        candidate_list_memberships: dict[int, list[dict[str, Any]]] = {}
+        has_custom_lists = (
+            con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='custom_lists'"
+            ).fetchone()
+            is not None
+        )
+        if has_custom_lists:
+            list_rows = con.execute(
+                "SELECT id, name, description, created_at, updated_at "
+                "FROM custom_lists ORDER BY LOWER(name) ASC, id ASC"
+            ).fetchall()
+            list_item_rows = con.execute(
+                "SELECT i.list_id, i.candidate_id, i.read_id, i.position, i.note, "
+                "i.created_at, i.updated_at, "
+                "c.title AS candidate_title, c.author AS candidate_author, "
+                "c.status AS candidate_status, c.isbn13 AS candidate_isbn13, "
+                "c.isbn10 AS candidate_isbn10, "
+                "r.title AS read_title, r.author AS read_author, r.isbn AS read_isbn "
+                "FROM custom_list_items i "
+                "LEFT JOIN candidates c ON c.id = i.candidate_id "
+                "LEFT JOIN reads r ON r.id = i.read_id "
+                "ORDER BY i.list_id ASC, i.position ASC, i.id ASC"
+            ).fetchall()
+            list_name_by_id = {
+                int(lrow["id"]): str(lrow["name"] or "") for lrow in list_rows
+            }
+            items_by_list: dict[int, list[dict[str, Any]]] = {}
+            for litem in list_item_rows:
+                lid = int(litem["list_id"])
+                list_name = list_name_by_id.get(lid, "")
+                pos = int(litem["position"])
+                note_text = str(litem["note"] or "")
+                is_read_item = litem["read_id"] is not None
+                entry_summary = {
+                    "list": list_name,
+                    "position": pos,
+                    "note": note_text,
+                }
+                if is_read_item:
+                    read_list_memberships.setdefault(
+                        int(litem["read_id"]), []
+                    ).append(entry_summary)
+                elif litem["candidate_id"] is not None:
+                    candidate_list_memberships.setdefault(
+                        int(litem["candidate_id"]), []
+                    ).append(entry_summary)
+                items_by_list.setdefault(lid, []).append(
+                    {
+                        "position": pos,
+                        "book_type": "read" if is_read_item else "candidate",
+                        "title": str(
+                            litem["read_title"]
+                            if is_read_item
+                            else litem["candidate_title"] or ""
+                        ),
+                        "author": str(
+                            litem["read_author"]
+                            if is_read_item
+                            else litem["candidate_author"] or ""
+                        ),
+                        "status": (
+                            "read"
+                            if is_read_item
+                            else str(litem["candidate_status"] or "")
+                        ),
+                        "isbn": (
+                            _clean_optional_str(litem["read_isbn"])
+                            if is_read_item
+                            else _preferred_isbn(
+                                litem["candidate_isbn13"], litem["candidate_isbn10"]
+                            )
+                        ),
+                        "note": note_text,
+                        "created_at": str(litem["created_at"] or ""),
+                        "updated_at": str(litem["updated_at"] or ""),
+                    }
+                )
+            for lrow in list_rows:
+                lid = int(lrow["id"])
+                lists_payload.append(
+                    {
+                        "name": str(lrow["name"] or ""),
+                        "description": str(lrow["description"] or ""),
+                        "created_at": str(lrow["created_at"] or ""),
+                        "updated_at": str(lrow["updated_at"] or ""),
+                        "items": items_by_list.get(lid, []),
+                    }
+                )
+
         reads_payload: list[dict[str, Any]] = []
         for item in read_rows:
             read_id = int(item["id"])
@@ -141,11 +235,12 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     ),
                     "created_at": str(item["created_at"] or ""),
                     "completions": completions,
+                    "lists": read_list_memberships.get(read_id, []),
                 }
             )
 
         shortlist_rows = con.execute(
-            "SELECT title, author, status, note, tags, page_count, release_date, "
+            "SELECT id, title, author, status, note, tags, page_count, release_date, "
             "source_url, shortlist_position, isbn10, isbn13, updated_at "
             "FROM candidates "
             "WHERE status IN ('saved', 'imported') "
@@ -171,12 +266,13 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 ),
                 "isbn": _preferred_isbn(item["isbn13"], item["isbn10"]),
                 "updated_at": str(item["updated_at"] or ""),
+                "lists": candidate_list_memberships.get(int(item["id"]), []),
             }
             for item in shortlist_rows
         ]
 
         decision_query = (
-            "SELECT c.title, c.author, c.status, c.note, c.tags, c.page_count, "
+            "SELECT c.id, c.title, c.author, c.status, c.note, c.tags, c.page_count, "
             "c.isbn10, c.isbn13, "
             "COALESCE("
             "  (SELECT f.created_at FROM feedback f "
@@ -217,6 +313,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 "page_count": _normalize_positive_int(item["page_count"]),
                 "isbn": _preferred_isbn(item["isbn13"], item["isbn10"]),
                 "decision_at": str(item["decision_at"] or ""),
+                "lists": candidate_list_memberships.get(int(item["id"]), []),
             }
             for item in decision_rows
         ]
@@ -227,7 +324,30 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         "reads": reads_payload,
         "shortlist": shortlist_payload,
         "decisions": decisions_payload,
+        "lists": lists_payload,
     }
+
+
+def _format_list_memberships(memberships: Any) -> tuple[str, str]:
+    if not isinstance(memberships, (list, tuple)) or not memberships:
+        return "", ""
+    list_parts: list[str] = []
+    note_parts: list[str] = []
+    for entry in memberships:
+        if not isinstance(entry, Mapping):
+            continue
+        name = str(entry.get("list") or "").strip()
+        if not name:
+            continue
+        pos = _normalize_positive_int(entry.get("position"))
+        list_parts.append(f"{name} (#{pos})" if pos is not None else name)
+        note = str(entry.get("note") or "").strip()
+        if note:
+            note_parts.append(f"{name}: {note}")
+    return (
+        neutralize_csv_cell("; ".join(list_parts)),
+        neutralize_csv_cell("; ".join(note_parts)),
+    )
 
 
 def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
@@ -240,6 +360,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
     for item in data.get("reads", ()):
         completions = item.get("completions") or ()
         read_count = len(completions) if completions else 1
+        lists_cell, list_notes_cell = _format_list_memberships(item.get("lists"))
         writer.writerow(
             (
                 neutralize_csv_cell(str(item.get("title") or "")),
@@ -257,10 +378,13 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "true" if item.get("exclude_from_recommendations") else "false",
                 neutralize_csv_cell(str(item.get("source") or "")),
                 neutralize_csv_cell(str(item.get("created_at") or "")),
+                lists_cell,
+                list_notes_cell,
             )
         )
 
     for item in data.get("shortlist", ()):
+        lists_cell, list_notes_cell = _format_list_memberships(item.get("lists"))
         writer.writerow(
             (
                 neutralize_csv_cell(str(item.get("title") or "")),
@@ -278,10 +402,13 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "",
                 neutralize_csv_cell(str(item.get("source_url") or "")),
                 neutralize_csv_cell(str(item.get("updated_at") or "")),
+                lists_cell,
+                list_notes_cell,
             )
         )
 
     for item in data.get("decisions", ()):
+        lists_cell, list_notes_cell = _format_list_memberships(item.get("lists"))
         writer.writerow(
             (
                 neutralize_csv_cell(str(item.get("title") or "")),
@@ -299,6 +426,8 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "",
                 "",
                 neutralize_csv_cell(str(item.get("decision_at") or "")),
+                lists_cell,
+                list_notes_cell,
             )
         )
 

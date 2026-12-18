@@ -35,6 +35,25 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from .config import settings
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
+from .custom_lists import (
+    CustomListNotFoundError,
+    LIST_ITEM_BOOK_TARGET_ERROR,
+    LIST_ITEM_POSITION_ERROR,
+    add_custom_list_item_in_connection,
+    create_custom_list_in_connection,
+    delete_custom_list_in_connection,
+    get_custom_list_detail_in_connection,
+    list_custom_lists_in_connection,
+    migrate_candidate_custom_lists_to_read_in_connection,
+    remove_custom_list_item_in_connection,
+    reorder_custom_list_item_in_connection,
+    update_custom_list_in_connection,
+    update_custom_list_item_in_connection,
+    validate_item_note,
+    validate_list_description,
+    validate_list_name,
+    validate_positive_int,
+)
 from .library_export import (
     export_library_csv,
     export_library_json,
@@ -4412,6 +4431,144 @@ class TagRenameIn(BaseModel):
         return _validate_single_personal_tag(
             value, empty_message="New tag name is required."
         )
+
+
+class CustomListCreateIn(BaseModel):
+    name: str
+    description: str = ""
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def check_name(cls, value: Any) -> str:
+        try:
+            return validate_list_name(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def check_description(cls, value: Any) -> str:
+        try:
+            return validate_list_description(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
+class CustomListUpdateIn(BaseModel):
+    name: str | None = None
+    description: str | None = None
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def check_name(cls, value: Any) -> str:
+        try:
+            return validate_list_name(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def check_description(cls, value: Any) -> str:
+        try:
+            return validate_list_description(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @model_validator(mode="after")
+    def require_update_field(self) -> "CustomListUpdateIn":
+        if not ({"name", "description"} & self.model_fields_set):
+            raise HTTPException(400, "Provide name or description to update.")
+        return self
+
+
+class CustomListItemCreateIn(BaseModel):
+    candidate_id: int | None = None
+    read_id: int | None = None
+    note: str = ""
+    position: int | None = None
+
+    @field_validator("candidate_id", mode="before")
+    @classmethod
+    def check_candidate_id(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        try:
+            return validate_positive_int(value, LIST_ITEM_BOOK_TARGET_ERROR)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("read_id", mode="before")
+    @classmethod
+    def check_read_id(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        try:
+            return validate_positive_int(value, LIST_ITEM_BOOK_TARGET_ERROR)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def check_note(cls, value: Any) -> str:
+        try:
+            return validate_item_note(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("position", mode="before")
+    @classmethod
+    def check_position(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        try:
+            return validate_positive_int(value, LIST_ITEM_POSITION_ERROR)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @model_validator(mode="after")
+    def require_single_book_target(self) -> "CustomListItemCreateIn":
+        if (self.candidate_id is None) == (self.read_id is None):
+            raise HTTPException(400, LIST_ITEM_BOOK_TARGET_ERROR)
+        return self
+
+
+class CustomListItemUpdateIn(BaseModel):
+    note: str | None = None
+    position: int | None = None
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def check_note(cls, value: Any) -> str:
+        try:
+            return validate_item_note(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("position", mode="before")
+    @classmethod
+    def check_position(cls, value: Any) -> int:
+        try:
+            return validate_positive_int(value, LIST_ITEM_POSITION_ERROR)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @model_validator(mode="after")
+    def require_update_field(self) -> "CustomListItemUpdateIn":
+        if not ({"note", "position"} & self.model_fields_set):
+            raise HTTPException(400, "Provide note or position to update.")
+        return self
+
+
+class CustomListItemPositionIn(BaseModel):
+    position: int
+
+    @field_validator("position", mode="before")
+    @classmethod
+    def check_position(cls, value: Any) -> int:
+        try:
+            return validate_positive_int(value, LIST_ITEM_POSITION_ERROR)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 class TagDeleteIn(BaseModel):
@@ -13493,6 +13650,9 @@ def _mark_candidate_read_in_connection(
         "FROM reads WHERE id=?",
         (read_row_id,),
     ).fetchone()
+    migrate_candidate_custom_lists_to_read_in_connection(
+        con, int(candidate["id"]), read_row_id
+    )
     if openlibrary_work_id:
         con.execute(
             "UPDATE reads SET openlibrary_work_id=?,"
@@ -14295,6 +14455,151 @@ def delete_personal_tag_endpoint(payload: TagDeleteIn):
         return delete_personal_tag(payload.tag)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/lists")
+def list_custom_lists_endpoint():
+    """Return all curated personal lists for the active profile."""
+    with connect() as con:
+        return {"lists": list_custom_lists_in_connection(con)}
+
+
+@app.post("/api/lists", status_code=201)
+def create_custom_list_endpoint(payload: CustomListCreateIn):
+    """Create a new curated personal list for the active profile."""
+    try:
+        with transaction() as con:
+            return create_custom_list_in_connection(
+                con, payload.name, payload.description
+            )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/lists/{list_id}")
+def get_custom_list_endpoint(list_id: int):
+    """Return a single curated personal list with its ordered items."""
+    if list_id <= 0:
+        raise HTTPException(404, "Custom list not found.")
+    try:
+        with connect() as con:
+            return get_custom_list_detail_in_connection(con, list_id)
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.put("/api/lists/{list_id}")
+def update_custom_list_endpoint(list_id: int, payload: CustomListUpdateIn):
+    """Rename or update the description of a curated personal list."""
+    if list_id <= 0:
+        raise HTTPException(404, "Custom list not found.")
+    try:
+        with transaction() as con:
+            return update_custom_list_in_connection(
+                con,
+                list_id,
+                name=payload.name,
+                name_provided="name" in payload.model_fields_set,
+                description=payload.description,
+                description_provided="description" in payload.model_fields_set,
+            )
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.delete("/api/lists/{list_id}")
+def delete_custom_list_endpoint(list_id: int):
+    """Delete a curated personal list without affecting any books."""
+    if list_id <= 0:
+        raise HTTPException(404, "Custom list not found.")
+    try:
+        with transaction() as con:
+            return delete_custom_list_in_connection(con, list_id)
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/api/lists/{list_id}/items", status_code=201)
+def add_custom_list_item_endpoint(list_id: int, payload: CustomListItemCreateIn):
+    """Add a shortlisted candidate or finished read to a curated personal list."""
+    if list_id <= 0:
+        raise HTTPException(404, "Custom list not found.")
+    try:
+        with transaction() as con:
+            return add_custom_list_item_in_connection(
+                con,
+                list_id,
+                candidate_id=payload.candidate_id,
+                read_id=payload.read_id,
+                note=payload.note,
+                position=payload.position,
+            )
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.put("/api/lists/{list_id}/items/{item_id}")
+def update_custom_list_item_endpoint(
+    list_id: int, item_id: int, payload: CustomListItemUpdateIn
+):
+    """Update a curated list item's personal note and/or position atomically."""
+    if list_id <= 0 or item_id <= 0:
+        raise HTTPException(404, "Custom list item not found.")
+    try:
+        with transaction() as con:
+            return update_custom_list_item_in_connection(
+                con,
+                list_id,
+                item_id,
+                note=payload.note,
+                note_provided="note" in payload.model_fields_set,
+                position=payload.position,
+                position_provided="position" in payload.model_fields_set,
+            )
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.put("/api/lists/{list_id}/items/{item_id}/position")
+def reorder_custom_list_item_endpoint(
+    list_id: int, item_id: int, payload: CustomListItemPositionIn
+):
+    """Atomically move a curated list item to a 1-based position and compact positions."""
+    if list_id <= 0 or item_id <= 0:
+        raise HTTPException(404, "Custom list item not found.")
+    try:
+        with transaction() as con:
+            final_position, positions = reorder_custom_list_item_in_connection(
+                con, list_id, item_id, payload.position
+            )
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "id": item_id,
+        "list_id": list_id,
+        "position": final_position,
+        "positions": positions,
+    }
+
+
+@app.delete("/api/lists/{list_id}/items/{item_id}")
+def remove_custom_list_item_endpoint(list_id: int, item_id: int):
+    """Remove a book from a curated personal list and compact remaining positions."""
+    if list_id <= 0 or item_id <= 0:
+        raise HTTPException(404, "Custom list item not found.")
+    try:
+        with transaction() as con:
+            return remove_custom_list_item_in_connection(con, list_id, item_id)
+    except CustomListNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 def _undo_feedback_in_connection(
