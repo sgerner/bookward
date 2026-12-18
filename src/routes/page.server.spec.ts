@@ -13183,4 +13183,58 @@ describe("page actions", () => {
     expect(unfollowRes.delta?.profile?.followed_authors).toEqual([]);
     expect(engineCalls).toHaveLength(2);
   });
+
+  it("omits undo payload and reconciles followed_authors when unfollowAuthor is a server no-op", async () => {
+    const fetchMock = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (
+          url.endsWith("/api/settings/followed-authors/unfollow") &&
+          init?.method === "POST"
+        ) {
+          return new Response(
+            JSON.stringify({
+              removed: false,
+              unfollowed: null,
+              followed_authors: [{ key: "bob jones", name: "Bob Jones" }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const form = new FormData();
+    form.set("key", "alice smith");
+    form.set("name", "Alice Smith");
+    const res = (await actions.unfollowAuthor!({
+      request: new Request("http://localhost/?/unfollowAuthor", {
+        method: "POST",
+        body: form,
+      }),
+    } as never)) as {
+      message: string;
+      undo_followed_author?: { key: string; name: string; action: string };
+      undo_label?: string;
+      delta?: {
+        profile?: {
+          followed_authors?: Array<{ key: string; name: string }>;
+        };
+      };
+    };
+
+    expect(res.message).toBe("Alice Smith was not followed.");
+    expect(res.undo_followed_author).toBeUndefined();
+    expect(res.undo_label).toBeUndefined();
+    expect(res.delta?.profile?.followed_authors).toEqual([
+      { key: "bob jones", name: "Bob Jones" },
+    ]);
+  });
 });

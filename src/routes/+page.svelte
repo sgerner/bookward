@@ -70,6 +70,7 @@
     buildMutedAuthorKeySet,
     extractPrimaryFollowedAuthor,
     extractPrimaryMutedAuthor,
+    findMatchedFollowedAuthor,
     isAuthorFollowed,
     isAuthorMuted,
   } from "#lib/muted-authors.js";
@@ -13690,7 +13691,9 @@
                           {#if book.author.trim()}
                             {@const primaryBookAuthor = extractPrimaryFollowedAuthor(book.author)}
                             {@const cardAuthorFollowed = isAuthorFollowed(book.author, followedAuthorKeys)}
-                            {@const matchedCardFollowed = primaryBookAuthor ? followedAuthors.find((entry) => entry.key === primaryBookAuthor.key) : undefined}
+                            {@const matchedCardFollowed = findMatchedFollowedAuthor(book.author, followedAuthors)}
+                            {@const unfollowTargetKey = matchedCardFollowed?.key ?? primaryBookAuthor?.key ?? book.author}
+                            {@const unfollowTargetName = matchedCardFollowed?.name ?? primaryBookAuthor?.name ?? book.author}
                             <div class="mt-3 space-y-2 border-t border-surface-200-800 pt-3">
                               {#if cardAuthorFollowed}
                                 <form
@@ -13699,19 +13702,19 @@
                                   use:enhance={setPending(
                                     `unfollow-author-${book.id}`,
                                     optimisticUnfollowAuthor(
-                                      matchedCardFollowed?.key ?? primaryBookAuthor?.key ?? book.author,
+                                      unfollowTargetKey,
                                       () => close(true),
                                     ),
                                   )}
                                 >
                                   <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                                  <input type="hidden" name="key" value={matchedCardFollowed?.key ?? primaryBookAuthor?.key ?? book.author} />
-                                  <input type="hidden" name="name" value={matchedCardFollowed?.name ?? primaryBookAuthor?.name ?? book.author} />
+                                  <input type="hidden" name="key" value={unfollowTargetKey} />
+                                  <input type="hidden" name="name" value={unfollowTargetName} />
                                   <button
                                     type="submit"
                                     data-card-action="unfollow-author"
                                     class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-primary"
-                                    aria-label={`Unfollow author ${book.author}`}
+                                    aria-label={`Unfollow author ${unfollowTargetName}`}
                                     aria-busy={isPending(`unfollow-author-${book.id}`)}
                                   >{#if isPending(`unfollow-author-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<UserMinus size={14} aria-hidden="true" />{/if} Unfollow author</button>
                                 </form>

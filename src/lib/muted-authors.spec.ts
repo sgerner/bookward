@@ -5,6 +5,7 @@ import {
 	extractAuthorMatchKeys,
 	extractPrimaryFollowedAuthor,
 	extractPrimaryMutedAuthor,
+	findMatchedFollowedAuthor,
 	isAuthorFollowed,
 	isAuthorMuted,
 	normalizeMutedAuthorKey
@@ -207,6 +208,50 @@ describe('muted-authors utilities', () => {
 		expect(extractAuthorMatchKeys('Martin, George R. R. (Editor)')).toEqual([
 			'george r r martin'
 		]);
+	});
+
+	it('matches followed secondary co-authors and preserves credit order with exact primary preference', () => {
+		const bobOnly = [{ key: 'bob jones', name: 'Bob Jones' }];
+		expect(findMatchedFollowedAuthor('Alice Smith & Bob Jones', bobOnly)).toEqual({
+			key: 'bob jones',
+			name: 'Bob Jones'
+		});
+		expect(findMatchedFollowedAuthor('Alice Smith, Bob Jones', bobOnly)).toEqual({
+			key: 'bob jones',
+			name: 'Bob Jones'
+		});
+		expect(findMatchedFollowedAuthor('Alice Smith & Carol Reed', bobOnly)).toBeUndefined();
+
+		// When multiple co-authors are followed, match in credit order regardless of followedAuthors list order.
+		const secondaryListedFirst = [
+			{ key: 'bob jones', name: 'Bob Jones' },
+			{ key: 'alice smith', name: 'Alice Smith' }
+		];
+		expect(findMatchedFollowedAuthor('Alice Smith & Bob Jones', secondaryListedFirst)).toEqual({
+			key: 'alice smith',
+			name: 'Alice Smith'
+		});
+
+		// Prefer an exact primary key match over a co-authored entry that only matches via entry.name.
+		const coAuthoredEntryFirst = [
+			{ key: 'carol reed', name: 'Carol Reed & Alice Smith' },
+			{ key: 'alice smith', name: 'Alice Smith' }
+		];
+		expect(findMatchedFollowedAuthor('Alice Smith & Bob Jones', coAuthoredEntryFirst)).toEqual({
+			key: 'alice smith',
+			name: 'Alice Smith'
+		});
+
+		// Falls back to normalized entry name key sets (e.g. inverted or accented entries).
+		const invertedEntry = [{ key: 'legacy-atkinson', name: 'Atkinson, Kate' }];
+		expect(findMatchedFollowedAuthor('Alice Smith & Kate Atkinson', invertedEntry)).toEqual({
+			key: 'legacy-atkinson',
+			name: 'Atkinson, Kate'
+		});
+
+		expect(findMatchedFollowedAuthor('Alice Smith & Bob Jones', [])).toBeUndefined();
+		expect(findMatchedFollowedAuthor('', bobOnly)).toBeUndefined();
+		expect(findMatchedFollowedAuthor(null, bobOnly)).toBeUndefined();
 	});
 });
 
