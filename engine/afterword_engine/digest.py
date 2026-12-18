@@ -66,6 +66,7 @@ from .recommendation_filters import (
     _matches_recommendation_filter,
     _normalize_series_mode,
     hydrate_recommendation_series_labels,
+    release_date_sort_key,
 )
 from .security import (
     BLOCKED_HOSTS,
@@ -791,6 +792,11 @@ def _candidate_rows(
         if preset_filters is not None
         else ""
     )
+    preset_sort = (
+        str(preset_filters.get("sort") or "").strip().lower()
+        if preset_filters is not None
+        else ""
+    )
     started_series: StartedSeriesIndex | None = None
     if preset_series_mode in {"standalone", "started_series"}:
         started_series = StartedSeriesIndex.from_reads(
@@ -895,8 +901,11 @@ def _candidate_rows(
                 continue
         selected.append(item)
         seen_candidates.add_keys(exact_keys, prefix_keys)
-        if len(selected) >= config["maximum_books"]:
+        if preset_sort != "release_asc" and len(selected) >= config["maximum_books"]:
             break
+    if preset_sort == "release_asc":
+        selected.sort(key=release_date_sort_key)
+        selected = selected[: config["maximum_books"]]
     result = selected
     for item in result:
         try:
@@ -1392,7 +1401,7 @@ async def send_digest(
                         f"SELECT c.*, s.name AS source_name, COALESCE(s.enabled, 0) AS source_enabled "
                         f"FROM candidates c LEFT JOIN sources s ON s.id=c.source_id "
                         f"JOIN candidate_quality q ON q.candidate_id=c.id "
-                        f"WHERE c.id IN ({placeholders}) ORDER BY c.score DESC, c.id DESC",
+                        f"WHERE c.id IN ({placeholders})",
                         existing_ids,
                     )
                     eligible_sources = resolve_eligible_candidate_sources(
@@ -1407,6 +1416,12 @@ async def send_digest(
                         if int(item["id"]) in eligible_sources
                         else dict(item)
                         for item in raw_items
+                    ]
+                    rows_by_id = {int(item["id"]): item for item in items}
+                    items = [
+                        rows_by_id[candidate_id]
+                        for candidate_id in dict.fromkeys(existing_ids)
+                        if candidate_id in rows_by_id
                     ]
                     for item in items:
                         try:
