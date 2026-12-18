@@ -350,7 +350,11 @@ export function markCachedReadingHistoryTags(
 export function markCachedReadingHistoryMetadata(
   cacheKey: object,
   id: number,
-  patch: { owned?: boolean; book_format?: BookFormat | null },
+  patch: {
+    owned?: boolean;
+    book_format?: BookFormat | null;
+    content_warnings?: string | null;
+  },
 ) {
   const entry = readingHistoryCache.get(cacheKey);
   if (!entry || entry.items.length === 0) return;
@@ -364,9 +368,14 @@ export function markCachedReadingHistoryMetadata(
       patch.book_format !== undefined
         ? patch.book_format
         : (item.book_format ?? null);
+    const nextContentWarnings =
+      patch.content_warnings !== undefined
+        ? patch.content_warnings
+        : (item.content_warnings ?? null);
     if (
       Boolean(item.owned) === nextOwned &&
-      (item.book_format ?? null) === nextFormat
+      (item.book_format ?? null) === nextFormat &&
+      (item.content_warnings ?? null) === nextContentWarnings
     ) {
       continue;
     }
@@ -377,6 +386,7 @@ export function markCachedReadingHistoryMetadata(
       ...item,
       owned: nextOwned,
       book_format: nextFormat,
+      content_warnings: nextContentWarnings,
     };
   }
   if (!nextItems) return;

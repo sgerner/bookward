@@ -25,6 +25,7 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Tags",
     "Review",
     "Note",
+    "Content Warnings",
     "Page Count",
     "Read Count",
     "Shortlist Position",
@@ -101,7 +102,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
     with connect() as con:
         read_rows = con.execute(
             "SELECT id, title, author, rating, read_at, isbn, review, tags, "
-            "page_count, source, exclude_from_recommendations, created_at "
+            "content_warnings, page_count, source, exclude_from_recommendations, created_at "
             "FROM reads "
             "ORDER BY "
             "CASE WHEN read_at IS NULL OR TRIM(read_at) = '' THEN 1 ELSE 0 END ASC, "
@@ -133,6 +134,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "read_at": _clean_optional_str(item["read_at"]),
                     "isbn": _clean_optional_str(item["isbn"]),
                     "review": str(item["review"] or ""),
+                    "content_warnings": _clean_optional_str(item["content_warnings"]),
                     "tags": parse_stored_personal_tags(item["tags"]),
                     "page_count": _normalize_positive_int(item["page_count"]),
                     "source": str(item["source"] or ""),
@@ -145,7 +147,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             )
 
         shortlist_rows = con.execute(
-            "SELECT title, author, status, note, tags, page_count, release_date, "
+            "SELECT title, author, status, note, content_warnings, tags, page_count, release_date, "
             "source_url, shortlist_position, isbn10, isbn13, updated_at "
             "FROM candidates "
             "WHERE status IN ('saved', 'imported') "
@@ -162,6 +164,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 "author": str(item["author"] or ""),
                 "status": str(item["status"] or ""),
                 "note": str(item["note"] or ""),
+                "content_warnings": _clean_optional_str(item["content_warnings"]),
                 "tags": parse_stored_personal_tags(item["tags"]),
                 "page_count": _normalize_positive_int(item["page_count"]),
                 "release_date": _clean_optional_str(item["release_date"]),
@@ -176,7 +179,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         ]
 
         decision_query = (
-            "SELECT c.title, c.author, c.status, c.note, c.tags, c.page_count, "
+            "SELECT c.title, c.author, c.status, c.note, c.content_warnings, c.tags, c.page_count, "
             "c.isbn10, c.isbn13, "
             "COALESCE("
             "  (SELECT f.created_at FROM feedback f "
@@ -213,6 +216,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 "author": str(item["author"] or ""),
                 "status": str(item["status"] or ""),
                 "note": str(item["note"] or ""),
+                "content_warnings": _clean_optional_str(item["content_warnings"]),
                 "tags": parse_stored_personal_tags(item["tags"]),
                 "page_count": _normalize_positive_int(item["page_count"]),
                 "isbn": _preferred_isbn(item["isbn13"], item["isbn10"]),
@@ -251,6 +255,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(", ".join(item.get("tags") or ())),
                 neutralize_csv_cell(str(item.get("review") or "")),
                 "",
+                neutralize_csv_cell(str(item.get("content_warnings") or "")),
                 _format_number(item.get("page_count")),
                 str(read_count),
                 "",
@@ -272,6 +277,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(", ".join(item.get("tags") or ())),
                 "",
                 neutralize_csv_cell(str(item.get("note") or "")),
+                neutralize_csv_cell(str(item.get("content_warnings") or "")),
                 _format_number(item.get("page_count")),
                 "",
                 _format_number(item.get("shortlist_position")),
@@ -293,6 +299,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 neutralize_csv_cell(", ".join(item.get("tags") or ())),
                 "",
                 neutralize_csv_cell(str(item.get("note") or "")),
+                neutralize_csv_cell(str(item.get("content_warnings") or "")),
                 _format_number(item.get("page_count")),
                 "",
                 "",

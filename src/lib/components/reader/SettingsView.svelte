@@ -186,6 +186,9 @@
     onOptimisticUnmuteSeries,
     onOptimisticMuteGenre,
     onOptimisticUnmuteGenre,
+    onOptimisticAddContentWarning,
+    onOptimisticRemoveContentWarning,
+    onOptimisticSetContentWarningMode,
     go,
     announceActionSuccess,
     announceActionError,
@@ -229,6 +232,9 @@
     onOptimisticUnmuteSeries?: (key: string, bannerKey?: string) => OptimisticFactory;
     onOptimisticMuteGenre?: (genre: string, onApplied?: () => void) => OptimisticFactory;
     onOptimisticUnmuteGenre?: (key: string, bannerKey?: string) => OptimisticFactory;
+    onOptimisticAddContentWarning?: (term: string, onApplied?: () => void) => OptimisticFactory;
+    onOptimisticRemoveContentWarning?: (key: string) => OptimisticFactory;
+    onOptimisticSetContentWarningMode?: (mode: "flag" | "hide") => OptimisticFactory;
     go: (view: View, nextDecisionFilter?: DecisionFilter) => void;
     announceActionSuccess: (message: string) => void;
     announceActionError: (message: string) => void;
@@ -2395,6 +2401,11 @@
   const mutedSeries = $derived(profile.muted_series ?? []);
   const mutedGenres = $derived(profile.muted_genres ?? []);
   let muteGenreInput = $state("");
+  const contentWarningTerms = $derived(profile.content_warning_terms ?? []);
+  const contentWarningMode = $derived(
+    profile.content_warning_mode === "hide" ? "hide" : "flag",
+  );
+  let contentWarningInput = $state("");
 </script>
 
 <section class="mb-6 min-w-0 max-w-2xl">
@@ -5885,6 +5896,188 @@
     {:else}
       <p class="text-sm text-surface-700-300" data-muted-genres-empty>
         No genres muted yet. Open <strong>More options</strong> on any Discover book card to mute a genre, or add one above.
+      </p>
+    {/if}
+  </section>
+  <section
+    id="content-warnings-settings"
+    aria-labelledby="settings-content-warnings-heading"
+    class="card preset-tonal-surface p-5 sm:p-6 lg:col-span-2"
+  >
+    <div class="mb-4 flex items-start gap-3">
+      <span class="grid size-10 shrink-0 place-items-center preset-tonal-warning" aria-hidden="true">
+        <TriangleAlert size={19} />
+      </span>
+      <div class="min-w-0 flex-1">
+        <div class="flex flex-wrap items-center gap-3">
+          <h2 id="settings-content-warnings-heading" class="text-lg font-semibold text-surface-950-50">
+            Content warnings
+          </h2>
+          <span class={`badge ${contentWarningTerms.length > 0 ? "preset-tonal-warning" : "preset-tonal-surface"}`}>
+            {contentWarningTerms.length > 0
+              ? `${contentWarningTerms.length} ${contentWarningTerms.length === 1 ? "term" : "terms"}`
+              : "None configured"}
+          </span>
+          <span class="badge preset-tonal-surface" data-content-warning-mode-badge>
+            {contentWarningMode === "hide" ? "Hide mode" : "Flag mode"}
+          </span>
+        </div>
+        <p class="mt-1 text-sm leading-6 text-surface-700-300">
+          Add personal themes or terms to screen locally against book descriptions, subjects, and your own warning notes. Shortlist and read books are never hidden.
+        </p>
+      </div>
+    </div>
+    <div
+      class="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-surface-300-700/60 bg-surface-100-900/40 p-3"
+      role="group"
+      aria-label="Content warning display mode"
+      data-content-warning-mode-group
+    >
+      <span class="mr-1 text-xs font-semibold text-surface-800-200">When a book matches:</span>
+      <form
+        method="POST"
+        action="?/setContentWarningMode"
+        class="inline-flex"
+        use:enhance={setPending(
+          "content-warning-mode-flag",
+          onOptimisticSetContentWarningMode?.("flag"),
+        )}
+      >
+        <ProfileField profileId={data.user?.profile_id} view={activeView} />
+        <input type="hidden" name="mode" value="flag" />
+        <button
+          type="submit"
+          data-content-warning-mode="flag"
+          aria-pressed={contentWarningMode === "flag"}
+          aria-busy={isPending("content-warning-mode-flag")}
+          disabled={restoreFenced || isPending("content-warning-mode-flag") || isPending("content-warning-mode-hide")}
+          class={`btn btn-sm btn-reflow min-h-9 ${
+            contentWarningMode === "flag"
+              ? "preset-filled-primary-500"
+              : "preset-tonal-surface"
+          }`}
+        >
+          {#if isPending("content-warning-mode-flag")}
+            <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+          {/if}
+          Flag with collapsed badge
+        </button>
+      </form>
+      <form
+        method="POST"
+        action="?/setContentWarningMode"
+        class="inline-flex"
+        use:enhance={setPending(
+          "content-warning-mode-hide",
+          onOptimisticSetContentWarningMode?.("hide"),
+        )}
+      >
+        <ProfileField profileId={data.user?.profile_id} view={activeView} />
+        <input type="hidden" name="mode" value="hide" />
+        <button
+          type="submit"
+          data-content-warning-mode="hide"
+          aria-pressed={contentWarningMode === "hide"}
+          aria-busy={isPending("content-warning-mode-hide")}
+          disabled={restoreFenced || isPending("content-warning-mode-flag") || isPending("content-warning-mode-hide")}
+          class={`btn btn-sm btn-reflow min-h-9 ${
+            contentWarningMode === "hide"
+              ? "preset-filled-warning-500"
+              : "preset-tonal-surface"
+          }`}
+        >
+          {#if isPending("content-warning-mode-hide")}
+            <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+          {/if}
+          Hide from Discover &amp; digests
+        </button>
+      </form>
+    </div>
+    <form
+      method="POST"
+      action="?/addContentWarning"
+      aria-label="Add a personal content warning term"
+      class="mb-4 flex flex-wrap items-end gap-2"
+      use:enhance={setPending(
+        "add-content-warning-settings",
+        onOptimisticAddContentWarning?.(contentWarningInput, () => {
+          contentWarningInput = "";
+        }),
+      )}
+    >
+      <ProfileField profileId={data.user?.profile_id} view={activeView} />
+      <div class="min-w-0 flex-1 sm:max-w-sm">
+        <label
+          for="settings-content-warning-input"
+          class="mb-1 block text-xs font-medium text-surface-700-300"
+        >
+          Add a personal warning term
+        </label>
+        <input
+          id="settings-content-warning-input"
+          name="term"
+          type="text"
+          maxlength="256"
+          bind:value={contentWarningInput}
+          placeholder="e.g. animal harm, medical trauma, war"
+          disabled={restoreFenced || isPending("add-content-warning-settings")}
+          class="input min-h-10 w-full preset-tonal-surface"
+        />
+      </div>
+      <button
+        type="submit"
+        data-add-content-warning-submit
+        class="btn btn-sm btn-reflow min-h-10 preset-tonal-warning"
+        aria-busy={isPending("add-content-warning-settings")}
+        disabled={restoreFenced || isPending("add-content-warning-settings") || !contentWarningInput.trim()}
+      >
+        {#if isPending("add-content-warning-settings")}
+          <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+        {:else}
+          <TriangleAlert size={14} aria-hidden="true" />
+        {/if}
+        Add warning term
+      </button>
+    </form>
+    {#if contentWarningTerms.length > 0}
+      <ul class="flex flex-wrap gap-2" aria-label="Personal content warning terms" data-content-warning-terms-list>
+        {#each contentWarningTerms as term (term.key)}
+          <li class="inline-flex max-w-full items-center gap-1 rounded-full border border-surface-300-700 preset-tonal-surface pl-3 pr-1 py-1 text-sm text-surface-950-50">
+            <span class="text-reflow">{term.name}</span>
+            <form
+              method="POST"
+              action="?/removeContentWarning"
+              aria-label={`Remove ${term.name}`}
+              class="inline-flex"
+              use:enhance={setPending(
+                `remove-content-warning-${term.key}`,
+                onOptimisticRemoveContentWarning?.(term.key),
+              )}
+            >
+              <ProfileField profileId={data.user?.profile_id} view={activeView} />
+              <input type="hidden" name="key" value={term.key} />
+              <input type="hidden" name="name" value={term.name} />
+              <button
+                type="submit"
+                data-remove-content-warning={term.key}
+                class="btn-icon btn-icon-sm focus-ring min-h-8 min-w-8 rounded-full preset-tonal-surface hover:preset-tonal-error"
+                aria-label={`Remove ${term.name}`}
+                aria-busy={isPending(`remove-content-warning-${term.key}`)}
+                disabled={restoreFenced || isPending(`remove-content-warning-${term.key}`)}
+              >
+                {#if isPending(`remove-content-warning-${term.key}`)}
+                  <RefreshCw size={14} class="animate-spin" aria-hidden="true" />
+                {:else}
+                  <X size={14} aria-hidden="true" />
+                {/if}
+              </button>
+            </form>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="text-sm text-surface-700-300" data-content-warning-terms-empty>
+        No personal content warning terms yet. Add a term above to flag or hide matching books without muting whole genres.
       </p>
     {/if}
   </section>

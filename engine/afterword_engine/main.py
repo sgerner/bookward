@@ -81,6 +81,10 @@ from .database import (
     followed_author_keys,
     followed_authors_list,
     is_book_series_muted,
+    add_content_warning_term,
+    content_warning_mode,
+    content_warning_terms_list,
+    matched_content_warnings,
     mute_author,
     mute_genre,
     mute_series,
@@ -88,6 +92,8 @@ from .database import (
     muted_authors_list,
     muted_genre_keys,
     muted_genres_list,
+    remove_content_warning_term,
+    set_content_warning_mode,
     earliest_completion_read_at_map,
     unfollow_author,
     muted_series_list,
@@ -4210,6 +4216,29 @@ READ_REVIEW_MAX_LENGTH_ERROR = "Personal review must be 10,000 characters or few
 MAX_CANDIDATE_NOTE_LENGTH = MAX_READ_REVIEW_LENGTH
 CANDIDATE_NOTE_TYPE_ERROR = "Personal note must be a string or null"
 CANDIDATE_NOTE_MAX_LENGTH_ERROR = "Personal note must be 10,000 characters or fewer"
+MAX_CONTENT_WARNINGS_NOTE_LENGTH = 1000
+CONTENT_WARNINGS_NOTE_TYPE_ERROR = "Content warnings note must be a string or null"
+CONTENT_WARNINGS_NOTE_MAX_LENGTH_ERROR = (
+    "Content warnings note must be 1,000 characters or fewer"
+)
+
+
+def _normalize_content_warnings_note(value: Any) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).replace("\r\n", "\n").replace("\r", "\n").strip()
+    return cleaned or None
+
+
+def _validate_content_warnings_note(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(400, CONTENT_WARNINGS_NOTE_TYPE_ERROR)
+    cleaned = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if len(cleaned) > MAX_CONTENT_WARNINGS_NOTE_LENGTH:
+        raise HTTPException(400, CONTENT_WARNINGS_NOTE_MAX_LENGTH_ERROR)
+    return cleaned or None
 
 
 def _validate_read_review(value: Any) -> str | None:
@@ -4269,6 +4298,21 @@ class CandidateNoteIn(BaseModel):
     def require_note_field(self) -> "CandidateNoteIn":
         if "note" not in self.model_fields_set:
             raise HTTPException(400, "Provide note to update")
+        return self
+
+
+class ContentWarningsNoteIn(BaseModel):
+    content_warnings: str | None = None
+
+    @field_validator("content_warnings", mode="before")
+    @classmethod
+    def validate_content_warnings(cls, value: Any) -> str | None:
+        return _validate_content_warnings_note(value)
+
+    @model_validator(mode="after")
+    def require_content_warnings_field(self) -> "ContentWarningsNoteIn":
+        if "content_warnings" not in self.model_fields_set:
+            raise HTTPException(400, "Provide content_warnings to update")
         return self
 
 
@@ -4478,6 +4522,7 @@ class ReadingHistoryRatingIn(BaseModel):
     tags: list[str] | None = None
     owned: bool | None = None
     book_format: str | None = None
+    content_warnings: str | None = None
 
     @field_validator("rating", mode="before")
     @classmethod
@@ -4527,6 +4572,11 @@ class ReadingHistoryRatingIn(BaseModel):
     def validate_book_format(cls, value: Any) -> str | None:
         return _validate_book_format_input(value)
 
+    @field_validator("content_warnings", mode="before")
+    @classmethod
+    def validate_content_warnings(cls, value: Any) -> str | None:
+        return _validate_content_warnings_note(value)
+
     @model_validator(mode="after")
     def require_at_least_one_field(self) -> "ReadingHistoryRatingIn":
         if not (
@@ -4538,11 +4588,12 @@ class ReadingHistoryRatingIn(BaseModel):
                 "tags",
                 "owned",
                 "book_format",
+                "content_warnings",
             }
             & self.model_fields_set
         ):
             raise ValueError(
-                "Provide rating, read_at, review, exclude_from_recommendations, tags, owned, or book_format to update"
+                "Provide rating, read_at, review, exclude_from_recommendations, tags, owned, book_format, or content_warnings to update"
             )
         return self
 
@@ -5458,6 +5509,12 @@ def _format_recommendation_item(
     formatted["isbn13"] = str(formatted.get("isbn13") or "").strip() or None
     formatted["isbn10"] = str(formatted.get("isbn10") or "").strip() or None
     formatted["note"] = str(formatted.get("note") or "")
+    formatted["content_warnings"] = _normalize_content_warnings_note(
+        formatted.get("content_warnings")
+    )
+    formatted["matched_content_warnings"] = list(
+        formatted.get("matched_content_warnings") or []
+    )
     formatted["tags"] = normalize_personal_tags(_parse_json_list(formatted.get("tags")))
     formatted["owned"] = bool(formatted.get("owned"))
     formatted["book_format"] = normalize_book_format(formatted.get("book_format"))
@@ -8732,7 +8789,7 @@ def reading_history():
                     "r.source,r.created_at,r.openlibrary_work_id,"
                     "r.additional_authors,r.review,"
                     "r.exclude_from_recommendations,r.tags,r.page_count,"
-                    "r.owned,r.book_format,"
+                    "r.owned,r.book_format,r.content_warnings,"
                     "m.read_id AS rm_read_id,"
                     "m.verified_work_id AS rm_verified_work_id,"
                     "m.identity_provider AS rm_identity_provider,"
@@ -8752,7 +8809,7 @@ def reading_history():
                 for item in connection.execute(
                     "SELECT id,title,author,rating,read_at,isbn,source,created_at,"
                     "openlibrary_work_id,additional_authors,review,"
-                    "exclude_from_recommendations,tags,page_count,owned,book_format FROM reads "
+                    "exclude_from_recommendations,tags,page_count,owned,book_format,content_warnings FROM reads "
                     f"ORDER BY {READS_RECENT_ORDER_SQL}"
                 ).fetchall()
             ]
@@ -8892,6 +8949,9 @@ def reading_history():
                     "tags": normalize_personal_tags(_parse_json_list(raw.get("tags"))),
                     "owned": bool(raw.get("owned")),
                     "book_format": normalize_book_format(raw.get("book_format")),
+                    "content_warnings": _normalize_content_warnings_note(
+                        raw.get("content_warnings")
+                    ),
                     "page_count": parse_page_count(raw.get("page_count")),
                     "genres": verified_genres,
                     "series_label": series_meta.series_label,
@@ -9089,6 +9149,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
     tags_updated = "tags" in payload.model_fields_set
     owned_updated = "owned" in payload.model_fields_set
     book_format_updated = "book_format" in payload.model_fields_set
+    content_warnings_updated = "content_warnings" in payload.model_fields_set
     affects_scoring = rating_updated or read_at_updated or exclude_updated
     normalized_read_at = (
         _normalize_read_at_input(payload.read_at, payload.timezone)
@@ -9129,6 +9190,11 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             if book_format_updated
             else normalize_book_format(existing["book_format"])
         )
+        new_content_warnings = (
+            payload.content_warnings
+            if content_warnings_updated
+            else _normalize_content_warnings_note(existing["content_warnings"])
+        )
         new_source = str(existing["source"] or "manual")
         if new_source == "demo":
             new_source = "manual_history"
@@ -9136,7 +9202,8 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
             new_source = "manual_history"
         con.execute(
             "UPDATE reads SET rating=?, read_at=?, source=?, review=?, "
-            "exclude_from_recommendations=?, tags=?, owned=?, book_format=? WHERE id=?",
+            "exclude_from_recommendations=?, tags=?, owned=?, book_format=?, "
+            "content_warnings=? WHERE id=?",
             (
                 new_rating,
                 new_read_at,
@@ -9146,6 +9213,7 @@ def update_reading_history_rating(read_id: int, payload: ReadingHistoryRatingIn)
                 new_tags_json,
                 new_owned,
                 new_book_format,
+                new_content_warnings,
                 read_id,
             ),
         )
@@ -9365,7 +9433,36 @@ def _serialize_reading_history_read_row(
         "tags": normalize_personal_tags(_parse_json_list(updated.get("tags"))),
         "owned": bool(updated.get("owned")),
         "book_format": normalize_book_format(updated.get("book_format")),
+        "content_warnings": _normalize_content_warnings_note(
+            updated.get("content_warnings")
+        ),
         "completions": completions,
+    }
+
+
+@app.put("/api/reading-history/{read_id}/content-warnings")
+def update_reading_history_content_warnings(
+    read_id: int, payload: ContentWarningsNoteIn
+):
+    """Save or clear a private personal content warning note on an existing read entry."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    normalized_note = payload.content_warnings
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        con.execute(
+            "UPDATE reads SET content_warnings=? WHERE id=?",
+            (normalized_note, read_id),
+        )
+    return {
+        "id": read_id,
+        "content_warnings": normalized_note,
+        "job_id": None,
     }
 
 
@@ -12682,6 +12779,16 @@ def _recommendation_rows(
         if is_decision_archive or is_shortlist_only
         else muted_genre_keys(connection=connection)
     )
+    cw_terms = (
+        ()
+        if is_decision_archive
+        else content_warning_terms_list(connection=connection)
+    )
+    cw_mode = (
+        "flag"
+        if is_decision_archive or is_shortlist_only
+        else content_warning_mode(connection=connection)
+    )
     clean_exclude_genres = _normalize_exclude_genres(exclude_genres)
     clean_published_after, clean_published_before = _validate_publication_year_bounds(
         published_after, published_before
@@ -12754,6 +12861,9 @@ def _recommendation_rows(
                 else not read_identity_index.matches(item)
             )
             if is_visible_shortlist:
+                item["matched_content_warnings"] = (
+                    matched_content_warnings(item, cw_terms) if cw_terms else []
+                )
                 visible.append(item)
             continue
         if item["status"] == "imported":
@@ -12764,15 +12874,23 @@ def _recommendation_rows(
                     else not read_identity_index.matches(item)
                 )
                 if is_visible_shortlist:
+                    item["matched_content_warnings"] = (
+                        matched_content_warnings(item, cw_terms) if cw_terms else []
+                    )
                     visible.append(item)
             continue
         if not is_decision_archive:
+            cw_matches = (
+                matched_content_warnings(item, cw_terms) if cw_terms else []
+            )
             if item.get("status") in {"recommended", "new"} and (
                 (muted_keys and is_book_author_muted(item, muted_keys))
                 or (muted_series and is_book_series_muted(item, muted_series))
                 or (muted_genres and is_book_genre_muted(item, muted_genres))
+                or (cw_mode == "hide" and cw_matches)
             ):
                 continue
+            item["matched_content_warnings"] = cw_matches
             eligible_source = eligible_sources.get(int(item["id"]))
             if eligible_source is None:
                 continue
@@ -14096,6 +14214,34 @@ def update_candidate_note(candidate_id: int, payload: CandidateNoteIn):
     return {
         "id": candidate_id,
         "note": normalized_note,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.put("/api/recommendations/{candidate_id}/content-warnings")
+def update_candidate_content_warnings(
+    candidate_id: int, payload: ContentWarningsNoteIn
+):
+    """Save or clear a private personal content warning note on an existing candidate."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    normalized_note = payload.content_warnings
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        con.execute(
+            "UPDATE candidates SET content_warnings=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (normalized_note, candidate_id),
+        )
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "content_warnings": normalized_note,
         "status": status,
         "job_id": None,
     }
@@ -19291,6 +19437,12 @@ def safe_settings(
         "followed_authors": followed_authors_list(connection=connection, private=private),
         "muted_series": muted_series_list(connection=connection, private=private),
         "muted_genres": muted_genres_list(connection=connection, private=private),
+        "content_warning_terms": content_warning_terms_list(
+            connection=connection, private=private
+        ),
+        "content_warning_mode": content_warning_mode(
+            connection=connection, private=private
+        ),
         "external_link_templates": external_link_templates_list(
             connection=connection, private=private
         ),
@@ -19478,6 +19630,58 @@ def remove_muted_genre(payload: MutedGenreUnmuteIn):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {"removed": removed, "unmuted": removed_entry, "muted_genres": updated}
+
+
+class ContentWarningTermIn(BaseModel):
+    term: str = Field(min_length=1, max_length=256)
+
+
+class ContentWarningRemoveIn(BaseModel):
+    key: str = Field(min_length=1, max_length=256)
+
+
+class ContentWarningModeIn(BaseModel):
+    mode: Literal["flag", "hide"]
+
+
+@app.post("/api/settings/content-warnings")
+def add_content_warning(payload: ContentWarningTermIn):
+    try:
+        entry, updated, added = add_content_warning_term(payload.term)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "term": entry,
+        "added": added,
+        "content_warning_terms": updated,
+        "content_warning_mode": content_warning_mode(),
+    }
+
+
+@app.post("/api/settings/content-warnings/remove")
+def delete_content_warning(payload: ContentWarningRemoveIn):
+    try:
+        removed_entry, updated, removed = remove_content_warning_term(payload.key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "removed": removed,
+        "removed_term": removed_entry,
+        "content_warning_terms": updated,
+        "content_warning_mode": content_warning_mode(),
+    }
+
+
+@app.put("/api/settings/content-warnings/mode")
+def update_content_warning_mode(payload: ContentWarningModeIn):
+    try:
+        updated_mode = set_content_warning_mode(payload.mode)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "mode": updated_mode,
+        "content_warning_mode": updated_mode,
+    }
 
 
 class ExternalLinkTemplateIn(BaseModel):

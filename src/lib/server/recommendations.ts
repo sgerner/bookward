@@ -35,6 +35,8 @@ export type Recommendation = {
   isbn13?: string | null;
   isbn10?: string | null;
   note?: string;
+  content_warnings?: string | null;
+  matched_content_warnings?: string[];
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;
@@ -74,6 +76,8 @@ export type PageBook = {
   isbn13?: string | null;
   isbn10?: string | null;
   note: string;
+  content_warnings: string | null;
+  matched_content_warnings: string[];
   tags: string[];
   owned: boolean;
   book_format: BookFormat | null;
@@ -509,6 +513,15 @@ export function toPageBook(book: Recommendation): PageBook {
         ? { isbn10: null }
         : {}),
     note: typeof book.note === "string" ? book.note : "",
+    content_warnings:
+      typeof book.content_warnings === "string" && book.content_warnings.trim()
+        ? book.content_warnings.trim()
+        : null,
+    matched_content_warnings: Array.isArray(book.matched_content_warnings)
+      ? book.matched_content_warnings.filter(
+          (entry): entry is string => typeof entry === "string" && entry.trim().length > 0,
+        )
+      : [],
     tags: normalizePersonalTags(book.tags),
     owned: book.owned === true,
     book_format: normalizeBookFormat(book.book_format),

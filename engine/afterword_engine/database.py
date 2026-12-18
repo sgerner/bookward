@@ -166,6 +166,7 @@ READ_COMPLETIONS_MIGRATION_VERSION = 54
 SHORTLIST_POSITION_MIGRATION_VERSION = 55
 FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION = 56
 OWNED_FORMAT_MIGRATION_VERSION = 57
+CONTENT_WARNINGS_MIGRATION_VERSION = 58
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2508,6 +2509,13 @@ MIGRATIONS = [
         ALTER TABLE reads ADD COLUMN book_format TEXT;
         ALTER TABLE candidates ADD COLUMN owned INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE candidates ADD COLUMN book_format TEXT;
+        """,
+    ),
+    (
+        CONTENT_WARNINGS_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidates ADD COLUMN content_warnings TEXT;
+        ALTER TABLE reads ADD COLUMN content_warnings TEXT;
         """,
     ),
 ]
@@ -6668,6 +6676,314 @@ def unmute_genre(
         return _apply(connection)
     with transaction() as con:
         return _apply(con)
+
+
+CONTENT_WARNING_TERMS_SETTING_KEY = "content_warning_terms"
+CONTENT_WARNING_MODE_SETTING_KEY = "content_warning_mode"
+CONTENT_WARNING_MODES = frozenset({"flag", "hide"})
+DEFAULT_CONTENT_WARNING_MODE = "flag"
+_CONTENT_WARNING_WORD_CHAR_RE = re.compile(r"\w", re.UNICODE)
+
+
+def canonical_content_warning_key(value: object) -> str:
+    """Return an NFKC-normalized, whitespace-collapsed, casefolded content warning key."""
+
+    raw = unicodedata.normalize("NFKC", str(value or ""))
+    cleaned = " ".join(raw.split()).strip(" \t\r\n,;|\u200b")
+    return cleaned.casefold()
+
+
+def normalize_content_warning_entry(
+    name: object,
+    key: object = None,
+) -> dict[str, str] | None:
+    """Normalize a personal content warning term into a canonical {key, name} entry."""
+
+    raw_name = " ".join(unicodedata.normalize("NFKC", str(name or "")).split()).strip(
+        " \t\r\n,;|\u200b"
+    )
+    raw_key = " ".join(unicodedata.normalize("NFKC", str(key or "")).split()).strip(
+        " \t\r\n,;|\u200b"
+    )
+    term_key = canonical_content_warning_key(raw_key or raw_name)
+    if not term_key:
+        term_key = canonical_content_warning_key(raw_name)
+    if not term_key:
+        return None
+    display_name = raw_name or raw_key or term_key
+    return {"key": term_key, "name": display_name}
+
+
+def parse_content_warning_terms(raw: object) -> list[dict[str, str]]:
+    """Parse stored content_warning_terms JSON into a deduplicated list of {key, name} dicts."""
+
+    if raw is None or raw == "":
+        return []
+    parsed: object = raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return []
+    if not isinstance(parsed, list):
+        return []
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in parsed:
+        if isinstance(item, Mapping):
+            entry = normalize_content_warning_entry(item.get("name"), item.get("key"))
+        elif isinstance(item, str):
+            entry = normalize_content_warning_entry(item)
+        else:
+            entry = None
+        if not entry or entry["key"] in seen:
+            continue
+        seen.add(entry["key"])
+        result.append(entry)
+    return result
+
+
+def content_warning_terms_list(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> list[dict[str, str]]:
+    """Return the profile's personal content warning terms from the settings table."""
+
+    if private is not None:
+        raw = private.get(CONTENT_WARNING_TERMS_SETTING_KEY, "")
+    else:
+        try:
+            if connection is not None:
+                found = connection.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (CONTENT_WARNING_TERMS_SETTING_KEY,),
+                ).fetchone()
+                raw = (
+                    found["value"]
+                    if isinstance(found, Mapping)
+                    else (found[0] if found else "")
+                )
+            else:
+                found = row(
+                    "SELECT value FROM settings WHERE key=?",
+                    (CONTENT_WARNING_TERMS_SETTING_KEY,),
+                )
+                raw = found["value"] if found else ""
+        except sqlite3.OperationalError:
+            return []
+    return parse_content_warning_terms(raw)
+
+
+def normalize_content_warning_mode(raw: object) -> str:
+    """Return a valid content warning mode ('flag' or 'hide'), defaulting to 'flag'."""
+
+    cleaned = str(raw or "").strip().casefold()
+    if cleaned in CONTENT_WARNING_MODES:
+        return cleaned
+    return DEFAULT_CONTENT_WARNING_MODE
+
+
+def content_warning_mode(
+    connection=None,
+    private: Mapping[str, str] | None = None,
+) -> str:
+    """Return the profile's content warning mode ('flag' or 'hide')."""
+
+    if private is not None:
+        raw = private.get(CONTENT_WARNING_MODE_SETTING_KEY, "")
+    else:
+        try:
+            if connection is not None:
+                found = connection.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    (CONTENT_WARNING_MODE_SETTING_KEY,),
+                ).fetchone()
+                raw = (
+                    found["value"]
+                    if isinstance(found, Mapping)
+                    else (found[0] if found else "")
+                )
+            else:
+                found = row(
+                    "SELECT value FROM settings WHERE key=?",
+                    (CONTENT_WARNING_MODE_SETTING_KEY,),
+                )
+                raw = found["value"] if found else ""
+        except sqlite3.OperationalError:
+            return DEFAULT_CONTENT_WARNING_MODE
+    return normalize_content_warning_mode(raw)
+
+
+def add_content_warning_term(
+    term: str,
+    *,
+    key: str | None = None,
+    connection=None,
+) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+    """Append a normalized {key, name} entry to settings.content_warning_terms atomically."""
+
+    entry = normalize_content_warning_entry(term, key=key)
+    if entry is None:
+        raise ValueError("Content warning term is required.")
+
+    def _apply(con) -> tuple[dict[str, str], list[dict[str, str]], bool]:
+        current = content_warning_terms_list(connection=con)
+        for existing in current:
+            if existing["key"] == entry["key"]:
+                return existing, current, False
+        updated = [*current, entry]
+        upsert_setting(
+            CONTENT_WARNING_TERMS_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def remove_content_warning_term(
+    key: str,
+    *,
+    connection=None,
+) -> tuple[dict[str, str] | None, list[dict[str, str]], bool]:
+    """Remove a content warning term by key (or term text) from settings.content_warning_terms."""
+
+    raw_key = str(key or "").strip()
+    if not raw_key:
+        raise ValueError("Content warning key is required.")
+    target_keys = {raw_key.casefold()}
+    canonical = canonical_content_warning_key(raw_key)
+    if canonical:
+        target_keys.add(canonical)
+
+    def _apply(con) -> tuple[dict[str, str] | None, list[dict[str, str]], bool]:
+        current = content_warning_terms_list(connection=con)
+        removed_entry: dict[str, str] | None = None
+        updated: list[dict[str, str]] = []
+        for item in current:
+            if removed_entry is None and item["key"] in target_keys:
+                removed_entry = item
+                continue
+            updated.append(item)
+        if removed_entry is None:
+            return None, current, False
+        upsert_setting(
+            CONTENT_WARNING_TERMS_SETTING_KEY,
+            json.dumps(updated, separators=(",", ":")),
+            connection=con,
+        )
+        return removed_entry, updated, True
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+def set_content_warning_mode(
+    mode: str,
+    *,
+    connection=None,
+) -> str:
+    """Persist the profile's content warning mode ('flag' or 'hide')."""
+
+    cleaned = str(mode or "").strip().casefold()
+    if cleaned not in CONTENT_WARNING_MODES:
+        raise ValueError("Content warning mode must be 'flag' or 'hide'.")
+
+    def _apply(con) -> str:
+        upsert_setting(
+            CONTENT_WARNING_MODE_SETTING_KEY,
+            cleaned,
+            connection=con,
+        )
+        return cleaned
+
+    if connection is not None:
+        return _apply(connection)
+    with transaction() as con:
+        return _apply(con)
+
+
+@functools.lru_cache(maxsize=512)
+def _compile_content_warning_pattern(canonical_term: str) -> re.Pattern[str] | None:
+    """Compile a case-insensitive word-boundary regex for a canonical warning term."""
+
+    tokens = [part for part in canonical_term.split() if part]
+    if not tokens:
+        return None
+    body = r"\s+".join(re.escape(part) for part in tokens)
+    prefix = r"(?<!\w)" if _CONTENT_WARNING_WORD_CHAR_RE.match(tokens[0][0]) else ""
+    suffix = r"(?!\w)" if _CONTENT_WARNING_WORD_CHAR_RE.match(tokens[-1][-1]) else ""
+    return re.compile(f"{prefix}{body}{suffix}", re.IGNORECASE | re.UNICODE)
+
+
+def _normalize_content_warning_haystack(text: object) -> str:
+    raw = unicodedata.normalize("NFKC", str(text or ""))
+    return " ".join(raw.split()).casefold()
+
+
+def matched_content_warnings(
+    item: Mapping[str, object],
+    terms: Collection[Mapping[str, str] | str],
+) -> list[str]:
+    """Return display names of personal content warning terms matching the book."""
+
+    if not terms:
+        return []
+    normalized_terms: list[tuple[str, str]] = []
+    seen_keys: set[str] = set()
+    for term in terms:
+        if isinstance(term, Mapping):
+            entry = normalize_content_warning_entry(term.get("name"), term.get("key"))
+        else:
+            entry = normalize_content_warning_entry(term)
+        if not entry or entry["key"] in seen_keys:
+            continue
+        seen_keys.add(entry["key"])
+        normalized_terms.append((entry["key"], entry["name"]))
+    if not normalized_terms:
+        return []
+
+    haystack_parts: list[str] = []
+    description = item.get("description")
+    if description:
+        normalized_desc = _normalize_content_warning_haystack(description)
+        if normalized_desc:
+            haystack_parts.append(normalized_desc)
+
+    raw_subjects: object = item.get("_raw_genres")
+    if raw_subjects is None:
+        raw_subjects = item.get("genres")
+    if raw_subjects is None:
+        raw_subjects = item.get("subjects")
+    if raw_subjects is not None and raw_subjects != "":
+        for subject in normalize_subjects(raw_subjects, limit=None):
+            normalized_subject = _normalize_content_warning_haystack(subject)
+            if normalized_subject:
+                haystack_parts.append(normalized_subject)
+
+    note = item.get("content_warnings")
+    if note:
+        normalized_note = _normalize_content_warning_haystack(note)
+        if normalized_note:
+            haystack_parts.append(normalized_note)
+
+    if not haystack_parts:
+        return []
+
+    matches: list[str] = []
+    for term_key, display_name in normalized_terms:
+        pattern = _compile_content_warning_pattern(term_key)
+        if pattern is None:
+            continue
+        if any(pattern.search(part) for part in haystack_parts):
+            matches.append(display_name)
+    return matches
 
 
 EXTERNAL_LINK_TEMPLATES_SETTING_KEY = "external_link_templates"

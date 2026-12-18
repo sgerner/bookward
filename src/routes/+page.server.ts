@@ -27,6 +27,12 @@ import {
   type MutedGenre,
 } from "#lib/muted-genres.js";
 import {
+  canonicalContentWarningKey,
+  normalizeContentWarningMode,
+  type ContentWarningMode,
+  type ContentWarningTerm,
+} from "#lib/content-warnings.js";
+import {
   canonicalSeriesKey,
   type MutedSeries,
 } from "#lib/muted-series.js";
@@ -243,6 +249,8 @@ type Overview = {
     followed_authors?: FollowedAuthor[];
     muted_series?: MutedSeries[];
     muted_genres?: MutedGenre[];
+    content_warning_terms?: ContentWarningTerm[];
+    content_warning_mode?: ContentWarningMode;
     external_link_templates?: ExternalLinkTemplate[];
     saved_filter_presets?: SavedFilterPreset[];
     reading_goals?: ReadingGoalsMap;
@@ -755,6 +763,8 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
           followed_authors: [] as FollowedAuthor[],
           muted_series: [] as MutedSeries[],
           muted_genres: [] as MutedGenre[],
+          content_warning_terms: [] as ContentWarningTerm[],
+          content_warning_mode: "flag" as ContentWarningMode,
           external_link_templates: [] as ExternalLinkTemplate[],
           saved_filter_presets: [] as SavedFilterPreset[],
           reading_goals: {} as ReadingGoalsMap,
@@ -1169,6 +1179,15 @@ export const load: PageServerLoad = async ({ url, request, isDataRequest, locals
               Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
           )
         : [],
+      content_warning_terms: Array.isArray(overview.settings.content_warning_terms)
+        ? overview.settings.content_warning_terms.filter(
+            (entry): entry is ContentWarningTerm =>
+              Boolean(entry && typeof entry.key === "string" && typeof entry.name === "string"),
+          )
+        : [],
+      content_warning_mode: normalizeContentWarningMode(
+        overview.settings.content_warning_mode,
+      ),
       external_link_templates: normalizeExternalLinkTemplates(
         overview.settings.external_link_templates,
       ),
@@ -2780,6 +2799,135 @@ export const actions: Actions = {
         delta: {
           profile: {
             muted_genres: mutedGenres,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  addContentWarning: async ({ request }) => {
+    const data = await request.formData();
+    const term = z
+      .string()
+      .trim()
+      .min(1, "Content warning term is required.")
+      .max(256, "Content warning term is too long.")
+      .safeParse(data.get("term"));
+    if (!term.success) {
+      return fail(400, { message: "Content warning term is required." });
+    }
+    try {
+      const result = await engine<{
+        term?: ContentWarningTerm;
+        added?: boolean;
+        content_warning_terms?: ContentWarningTerm[];
+        content_warning_mode?: ContentWarningMode;
+      }>("/api/settings/content-warnings", {
+        method: "POST",
+        body: JSON.stringify({ term: term.data }),
+      });
+      const terms = Array.isArray(result?.content_warning_terms)
+        ? result.content_warning_terms
+        : [];
+      const mode = normalizeContentWarningMode(result?.content_warning_mode);
+      const entry = result?.term ?? {
+        key: canonicalContentWarningKey(term.data) || term.data.toLowerCase(),
+        name: term.data,
+      };
+      return {
+        message:
+          mode === "hide"
+            ? `Added "${entry.name}". Matching Discover books and digests will be hidden.`
+            : `Added "${entry.name}". Matching books will show a collapsed content note.`,
+        reloadWorkspace: true,
+        delta: {
+          profile: {
+            content_warning_terms: terms,
+            content_warning_mode: mode,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  removeContentWarning: async ({ request }) => {
+    const data = await request.formData();
+    const key = z
+      .string()
+      .trim()
+      .min(1, "Content warning key is required.")
+      .max(256, "Content warning key is too long.")
+      .safeParse(data.get("key"));
+    const fallbackName = z
+      .string()
+      .trim()
+      .max(256)
+      .catch("")
+      .parse(data.get("name"));
+    if (!key.success) {
+      return fail(400, { message: "Content warning key is required." });
+    }
+    try {
+      const result = await engine<{
+        removed?: boolean;
+        removed_term?: ContentWarningTerm | null;
+        content_warning_terms?: ContentWarningTerm[];
+        content_warning_mode?: ContentWarningMode;
+      }>("/api/settings/content-warnings/remove", {
+        method: "POST",
+        body: JSON.stringify({ key: key.data }),
+      });
+      const terms = Array.isArray(result?.content_warning_terms)
+        ? result.content_warning_terms
+        : [];
+      const mode = normalizeContentWarningMode(result?.content_warning_mode);
+      const removedName = result?.removed_term?.name?.trim() || fallbackName;
+      return {
+        message: removedName
+          ? `Removed "${removedName}" from content warnings.`
+          : "Content warning removed.",
+        reloadWorkspace: true,
+        delta: {
+          profile: {
+            content_warning_terms: terms,
+            content_warning_mode: mode,
+          },
+        },
+      };
+    } catch (error) {
+      return fail(engineStatus(error), { message: message(error) });
+    }
+  },
+  setContentWarningMode: async ({ request }) => {
+    const data = await request.formData();
+    const modeParsed = z
+      .enum(["flag", "hide"])
+      .safeParse(String(data.get("mode") ?? "").trim().toLowerCase());
+    if (!modeParsed.success) {
+      return fail(400, { message: "Choose flag or hide mode." });
+    }
+    try {
+      const result = await engine<{
+        mode?: ContentWarningMode;
+        content_warning_mode?: ContentWarningMode;
+      }>("/api/settings/content-warnings/mode", {
+        method: "PUT",
+        body: JSON.stringify({ mode: modeParsed.data }),
+      });
+      const mode = normalizeContentWarningMode(
+        result?.content_warning_mode ?? result?.mode ?? modeParsed.data,
+      );
+      return {
+        message:
+          mode === "hide"
+            ? "Content warnings set to hide matching Discover books and digests."
+            : "Content warnings set to flag matching books with a collapsed badge.",
+        reloadWorkspace: true,
+        delta: {
+          profile: {
+            content_warning_mode: mode,
           },
         },
       };
