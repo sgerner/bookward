@@ -539,3 +539,317 @@ def test_preset_scoped_digest_excludes_suppressed_shelf_items(tmp_path, monkeypa
     assert "The Mercy of Gods" in sent_discord[0]["content"]
     assert "Caliban's War" not in sent_discord[0]["content"]
     assert "Translation State" not in sent_discord[0]["content"]
+
+
+def test_digest_release_asc_sorts_before_maximum_books_truncation(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "digest-release-asc.db"))
+    ids = _seed_test_catalog()
+
+    # Add an imminent release with a lower score (85) and a far-future release with the
+    # highest score (99), plus an undated high-scoring book (98) and a duplicate of the
+    # imminent release with a higher score (88) so deduplication keeps the highest-scored
+    # duplicate before sorting by release date.
+    with transaction() as con:
+        extra_candidates = [
+            (
+                ids["scifi_source_id"],
+                "Far Future Flagship",
+                "Zara Future",
+                "far-future-flagship::zara-future",
+                99.0,
+                json.dumps(["Science Fiction"]),
+                "2031-11-15",
+                "day",
+                410,
+                "High-scoring far-future release.",
+            ),
+            (
+                ids["lit_source_id"],
+                "Undated High Score",
+                "Noel Undated",
+                "undated-high-score::noel-undated",
+                98.0,
+                json.dumps(["Fantasy"]),
+                "",
+                "source",
+                320,
+                "High-scoring undated book.",
+            ),
+            (
+                ids["scifi_source_id"],
+                "Soonest Arrival",
+                "Avery Early",
+                "soonest-arrival-1::avery-early",
+                85.0,
+                json.dumps(["Science Fiction"]),
+                "2027-02-10",
+                "day",
+                300,
+                "Lower-scoring duplicate of imminent release.",
+            ),
+            (
+                ids["lit_source_id"],
+                "Soonest Arrival",
+                "Avery Early",
+                "soonest-arrival-2::avery-early",
+                88.0,
+                json.dumps(["Science Fiction"]),
+                "2027-02-10",
+                "day",
+                300,
+                "Higher-scoring duplicate of imminent release.",
+            ),
+            (
+                ids["lit_source_id"],
+                "Spring Release",
+                "Morgan Spring",
+                "spring-release::morgan-spring",
+                86.0,
+                json.dumps(["Fantasy"]),
+                "2027-04",
+                "month",
+                290,
+                "Month-only upcoming release.",
+            ),
+        ]
+        for (
+            source_id,
+            title,
+            author,
+            norm_key,
+            score,
+            genres_json,
+            release_date,
+            date_kind,
+            page_count,
+            description,
+        ) in extra_candidates:
+            cur = con.execute(
+                "INSERT INTO candidates("
+                "source_id, title, author, normalized_key, score, status, genres, "
+                "explanation, release_date, date_kind, page_count, description"
+                ") VALUES(?, ?, ?, ?, ?, 'recommended', ?, '[]', ?, ?, ?, ?)",
+                (
+                    source_id,
+                    title,
+                    author,
+                    norm_key,
+                    score,
+                    genres_json,
+                    release_date,
+                    date_kind,
+                    page_count,
+                    description,
+                ),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status) VALUES(?, 'accepted')",
+                (int(cur.lastrowid),),
+            )
+
+    preset, _, _ = mutate_saved_filter_presets(
+        "add",
+        name="Soonest upcoming",
+        view="discover",
+        filters={
+            "release_status": "upcoming",
+            "sort": "release_asc",
+        },
+    )
+    assert preset is not None
+
+    values = {
+        **private_settings(),
+        "digest_minimum_score": "80",
+        "digest_maximum_books": "3",
+        "digest_only_new": "1",
+        "digest_filter_preset_id": str(preset["id"]),
+        "digest_channels": "discord,email,webhook",
+        "digest_webhook_format": "json",
+        "digest_email_to": "reader@example.com",
+        "digest_app_url": "https://books.example.com",
+    }
+
+    expected_titles = [
+        "Soonest Arrival",
+        "Spring Release",
+        "Caliban's War (The Expanse, #2)",
+    ]
+
+    preview = digest.digest_preview(values)
+    assert [item["title"] for item in preview["items"]] == expected_titles
+    # Highest-scored duplicate won deduplication before release_asc sorting.
+    assert preview["items"][0]["score"] == 88.0
+
+    sent_discord: list[dict] = []
+    sent_emails: list[tuple[str, str]] = []
+    sent_webhooks: list[dict] = []
+
+    async def fake_discord(_config, payload):
+        sent_discord.append(payload)
+
+    async def fake_email(_config, subject, body):
+        sent_emails.append((subject, body))
+
+    async def fake_webhook(_config, payload):
+        sent_webhooks.append(payload)
+
+    monkeypatch.setattr(digest, "_send_discord", fake_discord)
+    monkeypatch.setattr(digest, "_send_email", fake_email)
+    monkeypatch.setattr(digest, "_send_webhook", fake_webhook)
+
+    result = asyncio.run(digest.send_digest(values))
+    assert result["status"] == "sent"
+    assert result["items"] == 3
+
+    assert [b["title"] for b in sent_webhooks[0]["body"]["books"]] == expected_titles
+    discord_content = sent_discord[0]["content"]
+    assert (
+        discord_content.index(expected_titles[0])
+        < discord_content.index(expected_titles[1])
+        < discord_content.index(expected_titles[2])
+    )
+    email_body = sent_emails[0][1]
+    assert (
+        email_body.index(expected_titles[0])
+        < email_body.index(expected_titles[1])
+        < email_body.index(expected_titles[2])
+    )
+    assert "Far Future Flagship" not in discord_content
+    assert "Undated High Score" not in discord_content
+
+
+def test_digest_multi_channel_retry_preserves_release_asc_candidate_order(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "digest-retry-order.db"))
+    _seed_test_catalog()
+
+    # Upcoming candidates in _seed_test_catalog():
+    # - Caliban's War: 2028-05-01, score 95
+    # - Lantern of Ash: 2028-06-20, score 96
+    # - The Mercy of Gods: 2028-08-15, score 92
+    # In release_asc order: Caliban's War (95), Lantern of Ash (96), The Mercy of Gods (92).
+    # In score DESC order, Lantern of Ash (96) would come first instead.
+    preset, _, _ = mutate_saved_filter_presets(
+        "add",
+        name="Upcoming by release date",
+        view="discover",
+        filters={
+            "release_status": "upcoming",
+            "sort": "release_asc",
+        },
+    )
+    assert preset is not None
+
+    values = {
+        **private_settings(),
+        "digest_minimum_score": "80",
+        "digest_maximum_books": "3",
+        "digest_only_new": "1",
+        "digest_filter_preset_id": str(preset["id"]),
+        "digest_channels": "discord,webhook",
+        "digest_webhook_format": "json",
+        "digest_app_url": "https://books.example.com",
+    }
+
+    expected_titles = [
+        "Caliban's War (The Expanse, #2)",
+        "Lantern of Ash",
+        "The Mercy of Gods",
+    ]
+
+    sent_discord: list[dict] = []
+    sent_webhooks: list[dict] = []
+    webhook_should_fail = True
+
+    async def fake_discord(_config, payload):
+        sent_discord.append(payload)
+
+    async def fake_webhook(_config, payload):
+        if webhook_should_fail:
+            raise RuntimeError("temporary webhook outage")
+        sent_webhooks.append(payload)
+
+    monkeypatch.setattr(digest, "_send_discord", fake_discord)
+    monkeypatch.setattr(digest, "_send_webhook", fake_webhook)
+
+    first_attempt = asyncio.run(digest.send_digest(values))
+    assert first_attempt["status"] == "failed"
+    assert len(sent_discord) == 1
+    assert len(sent_webhooks) == 0
+
+    discord_delivery = row(
+        "SELECT candidate_ids FROM notification_deliveries WHERE channel='discord'"
+    )
+    assert discord_delivery is not None
+    stored_ids = json.loads(discord_delivery["candidate_ids"])
+    assert len(stored_ids) == 3
+
+    # Retry now that the webhook channel is healthy; only webhook should be sent and
+    # it must receive the exact candidate_ids order recorded on the initial attempt.
+    webhook_should_fail = False
+    retry_attempt = asyncio.run(digest.send_digest(values))
+    assert retry_attempt["status"] == "sent"
+    assert len(sent_discord) == 1
+    assert len(sent_webhooks) == 1
+
+    retried_books = sent_webhooks[0]["body"]["books"]
+    assert [b["title"] for b in retried_books] == expected_titles
+    assert [int(b["id"]) for b in retried_books] == stored_ids
+
+
+def test_digest_retry_skips_missing_candidate_ids_without_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "digest-retry-missing.db"))
+    ids = _seed_test_catalog()
+
+    preset, _, _ = mutate_saved_filter_presets(
+        "add",
+        name="Upcoming by release date",
+        view="discover",
+        filters={
+            "release_status": "upcoming",
+            "sort": "release_asc",
+        },
+    )
+    assert preset is not None
+
+    values = {
+        **private_settings(),
+        "digest_minimum_score": "80",
+        "digest_maximum_books": "3",
+        "digest_only_new": "1",
+        "digest_filter_preset_id": str(preset["id"]),
+        "digest_channels": "discord,webhook",
+        "digest_webhook_format": "json",
+        "digest_app_url": "https://books.example.com",
+    }
+
+    sent_webhooks: list[dict] = []
+    webhook_should_fail = True
+
+    async def fake_discord(_config, _payload):
+        return None
+
+    async def fake_webhook(_config, payload):
+        if webhook_should_fail:
+            raise RuntimeError("temporary webhook outage")
+        sent_webhooks.append(payload)
+
+    monkeypatch.setattr(digest, "_send_discord", fake_discord)
+    monkeypatch.setattr(digest, "_send_webhook", fake_webhook)
+
+    first_attempt = asyncio.run(digest.send_digest(values))
+    assert first_attempt["status"] == "failed"
+
+    # Delete the middle candidate ("Lantern of Ash") before retrying.
+    with transaction() as con:
+        con.execute("DELETE FROM candidates WHERE id=?", (ids["Lantern of Ash"],))
+
+    webhook_should_fail = False
+    retry_attempt = asyncio.run(digest.send_digest(values))
+    assert retry_attempt["status"] == "sent"
+    assert [b["title"] for b in sent_webhooks[0]["body"]["books"]] == [
+        "Caliban's War (The Expanse, #2)",
+        "The Mercy of Gods",
+    ]
