@@ -18,6 +18,7 @@ import {
   parseOwnedFlagQuery,
   type BookFormatFilter,
 } from "./book-format.js";
+import { type DnfReason } from "./dnf-reasons.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "dnf" | "read";
@@ -2991,6 +2992,8 @@ export type BookStatusDelta = {
   status: string;
   saved_at?: string | null;
   shortlist_position?: number | null;
+  dnf_reason?: DnfReason | null;
+  affects_taste?: boolean | null;
 };
 
 export type ReadHistoryDelta = {
@@ -3229,6 +3232,8 @@ export function applyBookStatusDeltas<
   const statusById = new Map<number, string>();
   const savedAtById = new Map<number, string | null>();
   const shortlistPosById = new Map<number, number | null>();
+  const dnfReasonById = new Map<number, DnfReason | null>();
+  const affectsTasteById = new Map<number, boolean | null>();
   for (const item of updates) {
     if (Number.isInteger(item.id) && item.id > 0 && item.status) {
       statusById.set(item.id, item.status);
@@ -3237,6 +3242,12 @@ export function applyBookStatusDeltas<
       }
       if (item.shortlist_position !== undefined) {
         shortlistPosById.set(item.id, item.shortlist_position);
+      }
+      if (item.dnf_reason !== undefined) {
+        dnfReasonById.set(item.id, item.dnf_reason);
+      }
+      if (item.affects_taste !== undefined) {
+        affectsTasteById.set(item.id, item.affects_taste);
       }
     }
   }
@@ -3302,6 +3313,41 @@ export function applyBookStatusDeltas<
       nextShortlistPos !== undefined
         ? { shortlist_position: nextShortlistPos }
         : {};
+    const hasDnfReasonField = "dnf_reason" in book;
+    const currentDnfReason = hasDnfReasonField
+      ? ((book as { dnf_reason?: DnfReason | null }).dnf_reason ?? null)
+      : undefined;
+    const hasExplicitDnfReason = dnfReasonById.has(book.id);
+    const nextDnfReason = hasExplicitDnfReason
+      ? dnfReasonById.get(book.id)
+      : nextStatus !== "dnf" && hasDnfReasonField && currentDnfReason !== null
+        ? null
+        : undefined;
+    const hasDnfReasonUpdate =
+      nextDnfReason !== undefined &&
+      (!hasDnfReasonField || currentDnfReason !== nextDnfReason);
+    const dnfReasonPatch =
+      nextDnfReason !== undefined ? { dnf_reason: nextDnfReason } : {};
+    const hasAffectsTasteField = "affects_taste" in book;
+    const currentAffectsTaste = hasAffectsTasteField
+      ? ((book as { affects_taste?: boolean | null }).affects_taste ?? null)
+      : undefined;
+    const hasExplicitAffectsTaste = affectsTasteById.has(book.id);
+    const nextAffectsTaste = hasExplicitAffectsTaste
+      ? affectsTasteById.get(book.id)
+      : nextStatus !== "dnf" &&
+          hasAffectsTasteField &&
+          currentAffectsTaste !== null
+        ? null
+        : undefined;
+    const hasAffectsTasteUpdate =
+      nextAffectsTaste !== undefined &&
+      (!hasAffectsTasteField || currentAffectsTaste !== nextAffectsTaste);
+    const affectsTastePatch =
+      nextAffectsTaste !== undefined
+        ? { affects_taste: nextAffectsTaste }
+        : {};
+    const hasDnfMetaUpdate = hasDnfReasonUpdate || hasAffectsTasteUpdate;
     if (nextStatus !== "recommended") {
       const preserveShortlistRun =
         (nextStatus === "saved" || nextStatus === "imported") &&
@@ -3314,7 +3360,8 @@ export function applyBookStatusDeltas<
         nextStatus === book.status &&
         !needsRunClear &&
         !hasSavedAtUpdate &&
-        !hasShortlistPosUpdate
+        !hasShortlistPosUpdate &&
+        !hasDnfMetaUpdate
       ) {
         return book;
       }
@@ -3324,6 +3371,8 @@ export function applyBookStatusDeltas<
         ...(needsRunClear ? { recommendation_run_id: "" } : {}),
         ...savedAtPatch,
         ...shortlistPosPatch,
+        ...dnfReasonPatch,
+        ...affectsTastePatch,
       } as T;
     }
 
@@ -3333,7 +3382,8 @@ export function applyBookStatusDeltas<
         nextStatus === book.status &&
         !needsRunClear &&
         !hasSavedAtUpdate &&
-        !hasShortlistPosUpdate
+        !hasShortlistPosUpdate &&
+        !hasDnfMetaUpdate
       ) {
         return book;
       }
@@ -3343,6 +3393,8 @@ export function applyBookStatusDeltas<
         ...(hasRunField ? { recommendation_run_id: "" } : {}),
         ...savedAtPatch,
         ...shortlistPosPatch,
+        ...dnfReasonPatch,
+        ...affectsTastePatch,
       } as T;
     }
 
@@ -3350,13 +3402,16 @@ export function applyBookStatusDeltas<
     if (!hasRunField && !sliceEntry) {
       return nextStatus === book.status &&
         !hasSavedAtUpdate &&
-        !hasShortlistPosUpdate
+        !hasShortlistPosUpdate &&
+        !hasDnfMetaUpdate
         ? book
         : ({
             ...book,
             status: nextStatus,
             ...savedAtPatch,
             ...shortlistPosPatch,
+            ...dnfReasonPatch,
+            ...affectsTastePatch,
           } as T);
     }
 

@@ -35,6 +35,14 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, HttpUrl, TypeAdapter, ValidationError, field_validator, model_validator
 from .config import settings
 from .book_format import VALID_BOOK_FORMATS, normalize_book_format
+from .dnf_reasons import (
+    default_dnf_affects_taste,
+    normalize_dnf_reason,
+    normalize_stored_affects_taste,
+    resolve_dnf_affects_taste,
+    validate_affects_taste,
+    validate_dnf_reason,
+)
 from .library_export import (
     export_library_csv,
     export_library_json,
@@ -4160,11 +4168,23 @@ def _normalize_optional_run_id(value: Any) -> Any:
 class FeedbackIn(BaseModel):
     action: Literal["save", "reject", "maybe_later", "dnf", "restore"]
     run_id: str | None = Field(default=None, min_length=8, max_length=128)
+    dnf_reason: str | None = None
+    affects_taste: bool | None = None
 
     @field_validator("run_id", mode="before")
     @classmethod
     def normalize_run_id(cls, value: Any) -> Any:
         return _normalize_optional_run_id(value)
+
+    @field_validator("dnf_reason", mode="before")
+    @classmethod
+    def validate_dnf_reason_field(cls, value: Any) -> str | None:
+        return validate_dnf_reason(value)
+
+    @field_validator("affects_taste", mode="before")
+    @classmethod
+    def validate_affects_taste_field(cls, value: Any) -> bool | None:
+        return validate_affects_taste(value)
 
 
 class UndoFeedbackIn(BaseModel):
@@ -5461,6 +5481,16 @@ def _format_recommendation_item(
     formatted["tags"] = normalize_personal_tags(_parse_json_list(formatted.get("tags")))
     formatted["owned"] = bool(formatted.get("owned"))
     formatted["book_format"] = normalize_book_format(formatted.get("book_format"))
+    formatted["dnf_reason"] = (
+        normalize_dnf_reason(formatted.get("dnf_reason"))
+        if formatted.get("status") == "dnf"
+        else None
+    )
+    formatted["affects_taste"] = (
+        normalize_stored_affects_taste(formatted.get("affects_taste"))
+        if formatted.get("status") == "dnf"
+        else None
+    )
     formatted["first_publication_year"] = _normalize_first_publication_year(
         formatted.get("first_publication_year")
     )
@@ -13915,7 +13945,7 @@ def _apply_feedback(
     with transaction() as con:
         candidate = con.execute(
             "SELECT c.id, c.title, c.author, c.source_url, c.genres, c.source_id, c.status, c.score, "
-            "c.shortlist_position, "
+            "c.shortlist_position, c.dnf_reason, c.affects_taste, "
             "COALESCE(s.enabled, 0) AS source_enabled, s.name AS source_name, "
             "COALESCE(q.quality_status, 'pending') AS quality_status, "
             "COALESCE(q.flags_json, '[]') AS flags_json "
@@ -13938,10 +13968,29 @@ def _apply_feedback(
                 con=con,
             )
         if status == previous_status and payload.action != "restore":
-            return {
+            unchanged_result: dict[str, Any] = {
                 "id": candidate_id,
                 "status": status,
             }
+            if status == "dnf":
+                unchanged_result["dnf_reason"] = normalize_dnf_reason(
+                    candidate["dnf_reason"]
+                )
+                unchanged_result["affects_taste"] = normalize_stored_affects_taste(
+                    candidate["affects_taste"]
+                )
+            return unchanged_result
+        resolved_dnf_reason = (
+            payload.dnf_reason if payload.action == "dnf" else None
+        )
+        resolved_affects_taste: bool | None = (
+            resolve_dnf_affects_taste(resolved_dnf_reason, payload.affects_taste)
+            if payload.action == "dnf"
+            else None
+        )
+        stored_affects_taste = (
+            int(resolved_affects_taste) if resolved_affects_taste is not None else None
+        )
         leaving_shortlist = previous_status in {"saved", "imported"} and status not in {
             "saved",
             "imported",
@@ -13949,24 +13998,26 @@ def _apply_feedback(
         compacted_positions: list[dict[str, int]] | None = None
         if leaving_shortlist:
             con.execute(
-                "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (status, candidate_id),
+                "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (status, resolved_dnf_reason, stored_affects_taste, candidate_id),
             )
             compacted_positions = _compact_shortlist_positions_in_connection(con)
             recorded_previous_shortlist_position = previous_shortlist_position
         else:
             con.execute(
-                "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (status, candidate_id),
+                "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (status, resolved_dnf_reason, stored_affects_taste, candidate_id),
             )
             recorded_previous_shortlist_position = None
         feedback_id = con.execute(
-            "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position) VALUES(?,?,?,?)",
+            "INSERT INTO feedback(candidate_id,action,previous_status,previous_shortlist_position,dnf_reason,affects_taste) VALUES(?,?,?,?,?,?)",
             (
                 candidate_id,
                 payload.action,
                 previous_status,
                 recorded_previous_shortlist_position,
+                resolved_dnf_reason,
+                stored_affects_taste,
             ),
         ).lastrowid
         if payload.action in {"maybe_later", "restore"}:
@@ -14011,18 +14062,35 @@ def _apply_feedback(
                 label_kinds=("dnf",),
                 delete_live=True,
             )
+        elif payload.action == "dnf" and not resolved_affects_taste:
+            _clear_explicit_feedback_outcomes(
+                con,
+                candidate_id,
+                event_type="dnf",
+                source=source,
+                label_kinds=("dnf",),
+                delete_live=True,
+            )
         if payload.action == "save":
             label: float | None = 1.0
             label_kind: str | None = "explicit_feedback"
         elif payload.action == "reject":
             label = 0.0
             label_kind = "explicit_feedback"
-        elif payload.action == "dnf":
+        elif payload.action == "dnf" and resolved_affects_taste:
             label = 0.0
             label_kind = "dnf"
         else:
             label = None
             label_kind = None
+        event_metadata: dict[str, Any] | None = (
+            {
+                "dnf_reason": resolved_dnf_reason,
+                "affects_taste": bool(resolved_affects_taste),
+            }
+            if payload.action == "dnf"
+            else None
+        )
         try:
             record_event_in_connection(
                 con,
@@ -14031,6 +14099,7 @@ def _apply_feedback(
                 event_type=payload.action,
                 run_id=payload.run_id,
                 source=source,
+                metadata=event_metadata,
                 label=label,
                 label_kind=label_kind,
                 confidence=0.8 if payload.run_id and label is not None else 0.5,
@@ -14058,6 +14127,12 @@ def _apply_feedback(
         "id": candidate_id,
         "status": status,
     }
+    if payload.action == "dnf":
+        result["dnf_reason"] = resolved_dnf_reason
+        result["affects_taste"] = resolved_affects_taste
+    elif previous_status == "dnf":
+        result["dnf_reason"] = None
+        result["affects_taste"] = None
     if leaving_shortlist and previous_shortlist_position is not None:
         result["shortlist_position"] = None
         result["positions"] = compacted_positions or []
@@ -14392,6 +14467,23 @@ def _undo_feedback_in_connection(
                 "WHERE candidate_id=?",
                 (stripped_undo_flags, candidate_id),
             )
+    restored_dnf_reason: str | None = None
+    restored_affects_taste: bool | None = None
+    if previous_status == "dnf":
+        prior_dnf_row = con.execute(
+            f"SELECT dnf_reason, affects_taste FROM feedback f "
+            f"WHERE f.candidate_id=? AND f.action='dnf' AND f.id != ? AND {feedback_active_sql('f')} "
+            "ORDER BY f.id DESC LIMIT 1",
+            (candidate_id, decision_id),
+        ).fetchone()
+        if prior_dnf_row is not None:
+            restored_dnf_reason = normalize_dnf_reason(prior_dnf_row["dnf_reason"])
+            restored_affects_taste = normalize_stored_affects_taste(
+                prior_dnf_row["affects_taste"]
+            )
+    stored_restored_affects_taste = (
+        int(restored_affects_taste) if restored_affects_taste is not None else None
+    )
     leaving_shortlist = current_status in {"saved", "imported"} and previous_status not in {
         "saved",
         "imported",
@@ -14405,15 +14497,20 @@ def _undo_feedback_in_connection(
     shortlist_position_changed = False
     if leaving_shortlist:
         con.execute(
-            "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            (previous_status, candidate_id),
+            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (
+                previous_status,
+                restored_dnf_reason,
+                stored_restored_affects_taste,
+                candidate_id,
+            ),
         )
         compacted_positions = _compact_shortlist_positions_in_connection(con)
         restored_shortlist_position = None
         shortlist_position_changed = current_shortlist_position is not None
     elif returning_to_shortlist:
         con.execute(
-            "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (previous_status, candidate_id),
         )
         if previous_shortlist_position is not None:
@@ -14428,8 +14525,13 @@ def _undo_feedback_in_connection(
             restored_shortlist_position = None
     else:
         con.execute(
-            "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            (previous_status, candidate_id),
+            "UPDATE candidates SET status=?,dnf_reason=?,affects_taste=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (
+                previous_status,
+                restored_dnf_reason,
+                stored_restored_affects_taste,
+                candidate_id,
+            ),
         )
     con.execute(
         "UPDATE feedback SET undone_at=CURRENT_TIMESTAMP WHERE id=?",
@@ -14473,6 +14575,17 @@ def _undo_feedback_in_connection(
     undo_label: float | None = None
     undo_label_kind: str | None = None
     undo_confidence: float | None = None
+    undo_metadata: dict[str, Any] | None = None
+    prior_dnf_affects_taste = (
+        restored_affects_taste
+        if restored_affects_taste is not None
+        else default_dnf_affects_taste(restored_dnf_reason)
+    )
+    if compensation == "dnf":
+        undo_metadata = {
+            "dnf_reason": restored_dnf_reason,
+            "affects_taste": bool(prior_dnf_affects_taste),
+        }
 
     if decision["action"] != "dnf" and compensation in {"save", "reject", "maybe_later", "dnf"}:
         prior_event = con.execute(
@@ -14491,7 +14604,9 @@ def _undo_feedback_in_connection(
             )
             if prior_run_id and _run_impression(con, prior_run_id, candidate_id) is None:
                 prior_run_id = None
-            if compensation in {"save", "reject", "dnf"}:
+            if compensation in {"save", "reject"} or (
+                compensation == "dnf" and prior_dnf_affects_taste
+            ):
                 expected_label_kind = "dnf" if compensation == "dnf" else "explicit_feedback"
                 archived_prior = con.execute(
                     "SELECT run_id,confidence "
@@ -14520,7 +14635,10 @@ def _undo_feedback_in_connection(
                     undo_confidence = 0.8 if prior_run_id else 0.5
             else:
                 undo_run_id = undone_run_id or prior_run_id
-        elif prior_event is None and compensation in {"save", "reject", "dnf"}:
+        elif prior_event is None and (
+            compensation in {"save", "reject"}
+            or (compensation == "dnf" and prior_dnf_affects_taste)
+        ):
             legacy_prior = con.execute(
                 f"SELECT id,action FROM feedback f "
                 f"WHERE f.candidate_id=? AND {feedback_active_sql('f')} "
@@ -14584,6 +14702,7 @@ def _undo_feedback_in_connection(
             event_type=compensation,
             run_id=undo_run_id,
             source=source,
+            metadata=undo_metadata,
             label=undo_label,
             label_kind=undo_label_kind,
             confidence=undo_confidence,
@@ -14598,17 +14717,31 @@ def _undo_feedback_in_connection(
             unhidden_ids_out=_unhidden_ids_out,
         )
         refreshed = con.execute(
-            "SELECT status, shortlist_position FROM candidates WHERE id=?", (candidate_id,)
+            "SELECT status, shortlist_position, dnf_reason, affects_taste FROM candidates WHERE id=?",
+            (candidate_id,),
         ).fetchone()
         if refreshed is not None:
             final_status = str(refreshed["status"])
             restored_shortlist_position = _normalize_shortlist_position(
                 refreshed["shortlist_position"]
             )
+            if final_status == "dnf":
+                restored_dnf_reason = normalize_dnf_reason(refreshed["dnf_reason"])
+                restored_affects_taste = normalize_stored_affects_taste(
+                    refreshed["affects_taste"]
+                )
+            else:
+                restored_dnf_reason = None
+                restored_affects_taste = None
     undo_result: dict[str, Any] = {"id": candidate_id, "status": final_status}
     if shortlist_position_changed:
         undo_result["shortlist_position"] = restored_shortlist_position
         undo_result["positions"] = compacted_positions or []
+    if final_status == "dnf" or current_status == "dnf":
+        undo_result["dnf_reason"] = restored_dnf_reason if final_status == "dnf" else None
+        undo_result["affects_taste"] = (
+            restored_affects_taste if final_status == "dnf" else None
+        )
     return undo_result
 
 
@@ -14709,7 +14842,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
             ),
         )
         con.execute(
-            "UPDATE candidates SET status='read',shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            "UPDATE candidates SET status='read',shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (candidate_id,),
         )
         projected_read = read_identity_rows_with_current_verified_work_ids(
@@ -14888,13 +15021,13 @@ def _apply_bulk_feedback(
                 if previous_shortlist_position is not None:
                     any_ranked_left_shortlist = True
                 con.execute(
-                    "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    "UPDATE candidates SET status=?,shortlist_position=NULL,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (target_status, candidate_id),
                 )
                 recorded_previous_shortlist_position = previous_shortlist_position
             else:
                 con.execute(
-                    "UPDATE candidates SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                    "UPDATE candidates SET status=?,dnf_reason=NULL,affects_taste=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (target_status, candidate_id),
                 )
                 recorded_previous_shortlist_position = None

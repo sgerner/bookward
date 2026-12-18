@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .database import connect, fetch_read_completions_map
+from .dnf_reasons import normalize_dnf_reason, normalize_stored_affects_taste
 from .event_reversals import active_rejected_candidate_sql, feedback_active_sql
 from .personal_tags import parse_stored_personal_tags
 
@@ -31,6 +32,8 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Exclude From Recommendations",
     "Source",
     "Updated At",
+    "DNF Reason",
+    "DNF Affects Taste",
 )
 
 _FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
@@ -177,7 +180,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
 
         decision_query = (
             "SELECT c.title, c.author, c.status, c.note, c.tags, c.page_count, "
-            "c.isbn10, c.isbn13, "
+            "c.isbn10, c.isbn13, c.dnf_reason, c.affects_taste, "
             "COALESCE("
             "  (SELECT f.created_at FROM feedback f "
             f"  WHERE f.candidate_id = c.id AND {feedback_active_sql('f')} "
@@ -207,19 +210,30 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
         )
         decision_rows = con.execute(decision_query).fetchall()
 
-        decisions_payload: list[dict[str, Any]] = [
-            {
-                "title": str(item["title"] or ""),
-                "author": str(item["author"] or ""),
-                "status": str(item["status"] or ""),
-                "note": str(item["note"] or ""),
-                "tags": parse_stored_personal_tags(item["tags"]),
-                "page_count": _normalize_positive_int(item["page_count"]),
-                "isbn": _preferred_isbn(item["isbn13"], item["isbn10"]),
-                "decision_at": str(item["decision_at"] or ""),
-            }
-            for item in decision_rows
-        ]
+        decisions_payload: list[dict[str, Any]] = []
+        for item in decision_rows:
+            decision_status = str(item["status"] or "")
+            is_dnf = decision_status == "dnf"
+            decisions_payload.append(
+                {
+                    "title": str(item["title"] or ""),
+                    "author": str(item["author"] or ""),
+                    "status": decision_status,
+                    "note": str(item["note"] or ""),
+                    "tags": parse_stored_personal_tags(item["tags"]),
+                    "page_count": _normalize_positive_int(item["page_count"]),
+                    "isbn": _preferred_isbn(item["isbn13"], item["isbn10"]),
+                    "decision_at": str(item["decision_at"] or ""),
+                    "dnf_reason": (
+                        normalize_dnf_reason(item["dnf_reason"]) if is_dnf else None
+                    ),
+                    "affects_taste": (
+                        normalize_stored_affects_taste(item["affects_taste"])
+                        if is_dnf
+                        else None
+                    ),
+                }
+            )
 
     return {
         "schema_version": LIBRARY_EXPORT_SCHEMA_VERSION,
@@ -257,6 +271,8 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "true" if item.get("exclude_from_recommendations") else "false",
                 neutralize_csv_cell(str(item.get("source") or "")),
                 neutralize_csv_cell(str(item.get("created_at") or "")),
+                "",
+                "",
             )
         )
 
@@ -278,10 +294,15 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "",
                 neutralize_csv_cell(str(item.get("source_url") or "")),
                 neutralize_csv_cell(str(item.get("updated_at") or "")),
+                "",
+                "",
             )
         )
 
     for item in data.get("decisions", ()):
+        is_dnf = str(item.get("status") or "") == "dnf"
+        raw_dnf_reason = item.get("dnf_reason") if is_dnf else None
+        raw_affects_taste = item.get("affects_taste") if is_dnf else None
         writer.writerow(
             (
                 neutralize_csv_cell(str(item.get("title") or "")),
@@ -299,6 +320,10 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "",
                 "",
                 neutralize_csv_cell(str(item.get("decision_at") or "")),
+                neutralize_csv_cell(str(raw_dnf_reason or "")),
+                ""
+                if raw_affects_taste is None
+                else ("true" if raw_affects_taste else "false"),
             )
         )
 

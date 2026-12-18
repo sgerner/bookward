@@ -73,7 +73,7 @@ def test_migration_57_upgrades_rank_enabled_v56_schema_preserving_reads_candidat
 ):
     assert FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION == 56
     assert OWNED_FORMAT_MIGRATION_VERSION == 57
-    assert OWNED_FORMAT_MIGRATION_VERSION == MIGRATIONS[-1][0]
+    assert OWNED_FORMAT_MIGRATION_VERSION <= MIGRATIONS[-1][0]
 
     monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade56_to_57.db"))
     monkeypatch.setattr(settings, "backup_dir", "")

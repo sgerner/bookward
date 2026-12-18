@@ -26,6 +26,7 @@ from .database import (
     earliest_completion_read_at_map,
     resolve_earliest_read_at,
 )
+from .dnf_reasons import default_dnf_affects_taste, normalize_dnf_reason
 from .identity import (
     _isbn_match_keys,
     book_identity,
@@ -1239,6 +1240,19 @@ def _resolve_candidate_impression_id(
     return chosen.get("id")
 
 
+def _dnf_event_affects_taste(ev: Mapping[str, Any]) -> bool:
+    """Return True when a DNF event should count as a negative 0.0 outcome."""
+    meta = _parse_event_metadata(ev.get("metadata"))
+    raw_affects = meta.get("affects_taste")
+    if isinstance(raw_affects, bool):
+        return raw_affects
+    if isinstance(raw_affects, int) and raw_affects in (0, 1):
+        return bool(raw_affects)
+    if "dnf_reason" in meta:
+        return default_dnf_affects_taste(normalize_dnf_reason(meta.get("dnf_reason")))
+    return True
+
+
 def _reconstruct_impression_outcomes(
     context: Mapping[str, Any],
     cutoff: datetime | None,
@@ -1444,7 +1458,12 @@ def _reconstruct_impression_outcomes(
                 if ev_type in {"restore", "save", "reject", "maybe_later"}:
                     active_non_completion = None
                     continue
-                if ev_type != "dnf" or active_non_completion is not None:
+                if ev_type != "dnf":
+                    continue
+                if not _dnf_event_affects_taste(ev):
+                    active_non_completion = None
+                    continue
+                if active_non_completion is not None:
                     continue
                 stored = item.get("outcome")
                 archived = item.get("archived_outcome")
@@ -1489,6 +1508,9 @@ def _reconstruct_impression_outcomes(
                 active_non_completion = None
                 continue
             if ev_type != "dnf":
+                continue
+            if not _dnf_event_affects_taste(ev):
+                active_non_completion = None
                 continue
 
             stored = item.get("outcome")

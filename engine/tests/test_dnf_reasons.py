@@ -1,0 +1,397 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+import pytest
+
+from auth_helpers import authenticated_headers
+
+from afterword_engine import database as db_module
+from afterword_engine.config import settings
+from afterword_engine.database import (
+    DNF_REASON_MIGRATION_VERSION,
+    MIGRATIONS,
+    OWNED_FORMAT_MIGRATION_VERSION,
+    connect,
+    initialize,
+    transaction,
+)
+from afterword_engine.evaluation import load_rows
+from afterword_engine.learning import create_recommendation_run
+from afterword_engine.library_export import (
+    LIBRARY_CSV_HEADERS,
+    build_library_export_payload,
+    export_library_csv,
+)
+from afterword_engine.main import app
+
+
+def _insert_candidate_with_impression(
+    *,
+    title: str,
+    author: str,
+    status: str = "recommended",
+    normalized_key: str | None = None,
+) -> tuple[int, str]:
+    key = normalized_key or f"{title.lower()}::{author.lower()}"
+    with transaction() as con:
+        src = con.execute("SELECT id FROM sources LIMIT 1").fetchone()
+        if src is None:
+            src_id = int(
+                con.execute(
+                    "INSERT INTO sources(name, url, kind, enabled) VALUES(?, ?, 'web', 1)",
+                    ("Test Feed", "https://books.example/feed"),
+                ).lastrowid
+            )
+        else:
+            src_id = int(src["id"])
+        cid = int(
+            con.execute(
+                "INSERT INTO candidates(title, author, description, source_id, status, score, normalized_key) "
+                "VALUES(?, ?, 'A compelling book.', ?, ?, 84.0, ?)",
+                (title, author, src_id, status, key),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO candidate_quality(candidate_id, quality_status, quality_score, flags_json) "
+            "VALUES(?, 'accepted', 1.0, '[]')",
+            (cid,),
+        )
+    run_id = create_recommendation_run([{"id": cid, "score": 84.0}])
+    assert run_id is not None
+    return cid, run_id
+
+
+def test_migration_58_upgrades_v57_schema_preserving_legacy_dnf_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    assert OWNED_FORMAT_MIGRATION_VERSION == 57
+    assert DNF_REASON_MIGRATION_VERSION == 58
+    assert DNF_REASON_MIGRATION_VERSION == MIGRATIONS[-1][0]
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "upgrade57_to_58.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    full_migrations = list(MIGRATIONS)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [entry for entry in full_migrations if entry[0] <= OWNED_FORMAT_MIGRATION_VERSION],
+    )
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        cand_cols_before = {
+            str(col[1]) for col in con.execute("PRAGMA table_info(candidates)").fetchall()
+        }
+        fb_cols_before = {
+            str(col[1]) for col in con.execute("PRAGMA table_info(feedback)").fetchall()
+        }
+        assert "dnf_reason" not in cand_cols_before
+        assert "affects_taste" not in cand_cols_before
+        assert "dnf_reason" not in fb_cols_before
+        assert "affects_taste" not in fb_cols_before
+
+        cid = int(
+            con.execute(
+                "INSERT INTO candidates(title, author, status, normalized_key) "
+                "VALUES('Legacy DNF Book', 'Old Author', 'dnf', 'legacy dnf book::old author')"
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status) VALUES(?, 'dnf', 'saved')",
+            (cid,),
+        )
+        con.commit()
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    initialize(seed_demo=False)
+
+    with connect() as con:
+        cand_cols_after = {
+            str(col[1]) for col in con.execute("PRAGMA table_info(candidates)").fetchall()
+        }
+        fb_cols_after = {
+            str(col[1]) for col in con.execute("PRAGMA table_info(feedback)").fetchall()
+        }
+        assert {"dnf_reason", "affects_taste"}.issubset(cand_cols_after)
+        assert {"dnf_reason", "affects_taste"}.issubset(fb_cols_after)
+        row = con.execute(
+            "SELECT status, dnf_reason, affects_taste FROM candidates WHERE id=?",
+            (cid,),
+        ).fetchone()
+        assert row["status"] == "dnf"
+        assert row["dnf_reason"] is None
+        assert row["affects_taste"] is None
+
+
+def test_dnf_feedback_situational_vs_taste_and_legacy_outcomes():
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        # 1. Situational preset: loan_expired defaults affects_taste=False and writes NO 0.0 outcome
+        loan_cid, loan_run = _insert_candidate_with_impression(
+            title="Library Loan Novel", author="Author One", status="saved"
+        )
+        resp_loan = client.post(
+            f"/api/recommendations/{loan_cid}/feedback",
+            json={"action": "dnf", "run_id": loan_run, "dnf_reason": "loan_expired"},
+            headers=headers,
+        )
+        assert resp_loan.status_code == 200
+        body_loan = resp_loan.json()
+        assert body_loan["status"] == "dnf"
+        assert body_loan["dnf_reason"] == "loan_expired"
+        assert body_loan["affects_taste"] is False
+
+        with connect() as con:
+            outcomes_loan = con.execute(
+                "SELECT o.label, o.label_kind FROM recommendation_outcomes o "
+                "JOIN recommendation_impressions i ON i.id = o.impression_id "
+                "WHERE i.candidate_id=?",
+                (loan_cid,),
+            ).fetchall()
+            assert outcomes_loan == []
+
+            ev_loan = con.execute(
+                "SELECT metadata FROM recommendation_events WHERE candidate_id=? AND event_type='dnf'",
+                (loan_cid,),
+            ).fetchone()
+            assert json.loads(ev_loan["metadata"]) == {
+                "dnf_reason": "loan_expired",
+                "affects_taste": False,
+            }
+
+        # 2. Taste preset: pacing defaults affects_taste=True and writes 0.0 outcome with label_kind='dnf'
+        pacing_cid, pacing_run = _insert_candidate_with_impression(
+            title="Slow Paced Epic", author="Author Two", status="saved"
+        )
+        resp_pacing = client.post(
+            f"/api/recommendations/{pacing_cid}/feedback",
+            json={"action": "dnf", "run_id": pacing_run, "dnf_reason": "pacing"},
+            headers=headers,
+        )
+        assert resp_pacing.status_code == 200
+        body_pacing = resp_pacing.json()
+        assert body_pacing["status"] == "dnf"
+        assert body_pacing["dnf_reason"] == "pacing"
+        assert body_pacing["affects_taste"] is True
+
+        with connect() as con:
+            outcomes_pacing = con.execute(
+                "SELECT o.label, o.label_kind FROM recommendation_outcomes o "
+                "JOIN recommendation_impressions i ON i.id = o.impression_id "
+                "WHERE i.candidate_id=?",
+                (pacing_cid,),
+            ).fetchall()
+            assert len(outcomes_pacing) == 1
+            assert outcomes_pacing[0]["label"] == 0.0
+            assert outcomes_pacing[0]["label_kind"] == "dnf"
+
+        # 3. Backwards-compatible reasonless DNF defaults affects_taste=True and writes 0.0 outcome
+        flat_cid, flat_run = _insert_candidate_with_impression(
+            title="Flat DNF Book", author="Author Three", status="recommended"
+        )
+        resp_flat = client.post(
+            f"/api/recommendations/{flat_cid}/feedback",
+            json={"action": "dnf", "run_id": flat_run},
+            headers=headers,
+        )
+        assert resp_flat.status_code == 200
+        body_flat = resp_flat.json()
+        assert body_flat["status"] == "dnf"
+        assert body_flat["dnf_reason"] is None
+        assert body_flat["affects_taste"] is True
+
+        with connect() as con:
+            outcomes_flat = con.execute(
+                "SELECT o.label, o.label_kind FROM recommendation_outcomes o "
+                "JOIN recommendation_impressions i ON i.id = o.impression_id "
+                "WHERE i.candidate_id=?",
+                (flat_cid,),
+            ).fetchall()
+            assert len(outcomes_flat) == 1
+            assert outcomes_flat[0]["label"] == 0.0
+            assert outcomes_flat[0]["label_kind"] == "dnf"
+
+        # 4. Explicit override: loan_expired with affects_taste=True writes 0.0 outcome
+        override_cid, override_run = _insert_candidate_with_impression(
+            title="Override DNF Book", author="Author Four", status="saved"
+        )
+        resp_override = client.post(
+            f"/api/recommendations/{override_cid}/feedback",
+            json={
+                "action": "dnf",
+                "run_id": override_run,
+                "dnf_reason": "loan_expired",
+                "affects_taste": True,
+            },
+            headers=headers,
+        )
+        assert resp_override.status_code == 200
+        assert resp_override.json()["affects_taste"] is True
+        with connect() as con:
+            outcomes_override = con.execute(
+                "SELECT o.label, o.label_kind FROM recommendation_outcomes o "
+                "JOIN recommendation_impressions i ON i.id = o.impression_id "
+                "WHERE i.candidate_id=?",
+                (override_cid,),
+            ).fetchall()
+            assert len(outcomes_override) == 1
+            assert outcomes_override[0]["label"] == 0.0
+            assert outcomes_override[0]["label_kind"] == "dnf"
+
+        # 5. Invalid dnf_reason rejected cleanly
+        bad_resp = client.post(
+            f"/api/recommendations/{loan_cid}/feedback",
+            json={"action": "dnf", "dnf_reason": "not_a_real_reason"},
+            headers=headers,
+        )
+        assert bad_resp.status_code == 422
+
+        # 6. Offline evaluation replay treats situational DNF as unlabeled (neutral) and taste/flat DNF as 0.0
+        replayed = load_rows(settings.db)
+        by_cid = {int(item["candidate_id"]): item for item in replayed}
+        assert by_cid[loan_cid]["label"] is None
+        assert by_cid[loan_cid]["label_kind"] is None
+        assert by_cid[pacing_cid]["label"] == 0.0
+        assert by_cid[pacing_cid]["label_kind"] == "dnf"
+        assert by_cid[flat_cid]["label"] == 0.0
+        assert by_cid[flat_cid]["label_kind"] == "dnf"
+        assert by_cid[override_cid]["label"] == 0.0
+        assert by_cid[override_cid]["label_kind"] == "dnf"
+
+
+def test_dnf_metadata_clears_on_shortlist_restore_read_and_restores_on_undo():
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        cid, run_id = _insert_candidate_with_impression(
+            title="Paused To Revisit", author="Calm Reader", status="saved"
+        )
+        dnf_resp = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "dnf", "run_id": run_id, "dnf_reason": "wrong_mood"},
+            headers=headers,
+        )
+        assert dnf_resp.status_code == 200
+        assert dnf_resp.json()["dnf_reason"] == "wrong_mood"
+        assert dnf_resp.json()["affects_taste"] is False
+
+        # Shortlist clears dnf_reason and affects_taste
+        save_resp = client.post(
+            f"/api/recommendations/{cid}/feedback",
+            json={"action": "save"},
+            headers=headers,
+        )
+        assert save_resp.status_code == 200
+        save_body = save_resp.json()
+        assert save_body["status"] == "saved"
+        assert save_body["dnf_reason"] is None
+        assert save_body["affects_taste"] is None
+
+        with connect() as con:
+            row = con.execute(
+                "SELECT status, dnf_reason, affects_taste FROM candidates WHERE id=?",
+                (cid,),
+            ).fetchone()
+            assert row["status"] == "saved"
+            assert row["dnf_reason"] is None
+            assert row["affects_taste"] is None
+
+        # Undoing the shortlist restores dnf_reason='wrong_mood', affects_taste=False, and writes NO 0.0 outcome
+        undo_resp = client.post(
+            f"/api/recommendations/{cid}/undo",
+            json={"decision_id": save_body["decision_id"]},
+            headers=headers,
+        )
+        assert undo_resp.status_code == 200
+        undo_body = undo_resp.json()
+        assert undo_body["status"] == "dnf"
+        assert undo_body["dnf_reason"] == "wrong_mood"
+        assert undo_body["affects_taste"] is False
+
+        with connect() as con:
+            row = con.execute(
+                "SELECT status, dnf_reason, affects_taste FROM candidates WHERE id=?",
+                (cid,),
+            ).fetchone()
+            assert row["status"] == "dnf"
+            assert row["dnf_reason"] == "wrong_mood"
+            assert row["affects_taste"] == 0
+            dnf_outcomes = con.execute(
+                "SELECT o.label, o.label_kind FROM recommendation_outcomes o "
+                "JOIN recommendation_impressions i ON i.id = o.impression_id "
+                "WHERE i.candidate_id=? AND o.label_kind='dnf'",
+                (cid,),
+            ).fetchall()
+            assert dnf_outcomes == []
+
+        # Mark read clears dnf_reason and affects_taste
+        read_resp = client.post(
+            f"/api/recommendations/{cid}/read",
+            json={"rating": 4.5},
+            headers=headers,
+        )
+        assert read_resp.status_code == 200
+        with connect() as con:
+            row = con.execute(
+                "SELECT status, dnf_reason, affects_taste FROM candidates WHERE id=?",
+                (cid,),
+            ).fetchone()
+            assert row["status"] == "read"
+            assert row["dnf_reason"] is None
+            assert row["affects_taste"] is None
+
+
+def test_library_export_includes_structured_dnf_reason_and_affects_taste():
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        loan_cid, _ = _insert_candidate_with_impression(
+            title="Exported Paused Book", author="Author A", status="saved"
+        )
+        pacing_cid, _ = _insert_candidate_with_impression(
+            title="Exported Pacing Book", author="Author B", status="saved"
+        )
+        legacy_cid, _ = _insert_candidate_with_impression(
+            title="Exported Legacy DNF", author="Author C", status="dnf"
+        )
+        client.post(
+            f"/api/recommendations/{loan_cid}/feedback",
+            json={"action": "dnf", "dnf_reason": "loan_expired"},
+            headers=headers,
+        )
+        client.post(
+            f"/api/recommendations/{pacing_cid}/feedback",
+            json={"action": "dnf", "dnf_reason": "pacing"},
+            headers=headers,
+        )
+
+        payload = build_library_export_payload()
+        decisions_by_title = {item["title"]: item for item in payload["decisions"]}
+        assert decisions_by_title["Exported Paused Book"]["dnf_reason"] == "loan_expired"
+        assert decisions_by_title["Exported Paused Book"]["affects_taste"] is False
+        assert decisions_by_title["Exported Pacing Book"]["dnf_reason"] == "pacing"
+        assert decisions_by_title["Exported Pacing Book"]["affects_taste"] is True
+        assert decisions_by_title["Exported Legacy DNF"]["dnf_reason"] is None
+        assert decisions_by_title["Exported Legacy DNF"]["affects_taste"] is None
+
+        csv_text = export_library_csv(payload)
+        rows = list(csv.reader(io.StringIO(csv_text)))
+        assert tuple(rows[0]) == LIBRARY_CSV_HEADERS
+        assert "DNF Reason" in LIBRARY_CSV_HEADERS
+        assert "DNF Affects Taste" in LIBRARY_CSV_HEADERS
+        reason_idx = LIBRARY_CSV_HEADERS.index("DNF Reason")
+        affects_idx = LIBRARY_CSV_HEADERS.index("DNF Affects Taste")
+        csv_by_title = {r[0]: r for r in rows[1:]}
+        assert csv_by_title["Exported Paused Book"][reason_idx] == "loan_expired"
+        assert csv_by_title["Exported Paused Book"][affects_idx] == "false"
+        assert csv_by_title["Exported Pacing Book"][reason_idx] == "pacing"
+        assert csv_by_title["Exported Pacing Book"][affects_idx] == "true"
+        assert csv_by_title["Exported Legacy DNF"][reason_idx] == ""
+        assert csv_by_title["Exported Legacy DNF"][affects_idx] == ""
+        assert legacy_cid > 0

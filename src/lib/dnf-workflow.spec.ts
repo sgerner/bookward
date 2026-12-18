@@ -5,6 +5,12 @@ import {
   buildViewUrl,
   readUrlViewState,
 } from "./page-state";
+import {
+  DNF_REASON_PRESETS,
+  defaultDnfAffectsTaste,
+  formatDnfReasonLabel,
+  isRevisitLaterDnfBook,
+} from "./dnf-reasons";
 import { formatRecommendationStatus } from "./live-status";
 import { actions } from "../routes/+page.server";
 
@@ -256,5 +262,141 @@ describe("Did not finish (dnf) frontend state & action workflow", () => {
         books: [{ id: 42, status: "dnf" }],
       },
     });
+  });
+
+  it("defaults affects_taste off for situational presets and on for taste presets", () => {
+    expect(DNF_REASON_PRESETS).toEqual([
+      "wrong_mood",
+      "loan_expired",
+      "pacing",
+      "writing_style",
+      "content",
+      "lost_interest",
+      "other",
+    ]);
+    expect(defaultDnfAffectsTaste("loan_expired")).toBe(false);
+    expect(defaultDnfAffectsTaste("wrong_mood")).toBe(false);
+    expect(defaultDnfAffectsTaste("pacing")).toBe(true);
+    expect(defaultDnfAffectsTaste("writing_style")).toBe(true);
+    expect(defaultDnfAffectsTaste("content")).toBe(true);
+    expect(defaultDnfAffectsTaste("lost_interest")).toBe(true);
+    expect(defaultDnfAffectsTaste("other")).toBe(true);
+    expect(defaultDnfAffectsTaste(null)).toBe(true);
+    expect(formatDnfReasonLabel("loan_expired")).toBe("Loan expired");
+    expect(formatDnfReasonLabel("writing_style")).toBe("Writing style");
+    expect(formatDnfReasonLabel("unknown")).toBeNull();
+  });
+
+  it("identifies Revisit later DNF books from neutral signal or situational preset", () => {
+    expect(
+      isRevisitLaterDnfBook({
+        status: "dnf",
+        dnf_reason: "loan_expired",
+        affects_taste: false,
+      }),
+    ).toBe(true);
+    expect(
+      isRevisitLaterDnfBook({
+        status: "dnf",
+        dnf_reason: "pacing",
+        affects_taste: false,
+      }),
+    ).toBe(true);
+    expect(
+      isRevisitLaterDnfBook({
+        status: "dnf",
+        dnf_reason: "loan_expired",
+        affects_taste: true,
+      }),
+    ).toBe(false);
+    expect(
+      isRevisitLaterDnfBook({
+        status: "dnf",
+        dnf_reason: "pacing",
+        affects_taste: true,
+      }),
+    ).toBe(false);
+    expect(
+      isRevisitLaterDnfBook({
+        status: "dnf",
+        dnf_reason: null,
+        affects_taste: null,
+      }),
+    ).toBe(false);
+  });
+
+  it("forwards dnf_reason and affects_taste through ?/decide and propagates DNF delta", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          id: 42,
+          status: "dnf",
+          decision_id: 902,
+          dnf_reason: "loan_expired",
+          affects_taste: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const formData = new FormData();
+    formData.set("id", "42");
+    formData.set("status", "dnf");
+    formData.set("dnf_reason", "loan_expired");
+    formData.set("affects_taste", "false");
+
+    const result = (await actions.decide({
+      request: new Request("http://bookward.test/?/decide", {
+        method: "POST",
+        body: formData,
+      }),
+      locals: { user: null },
+    } as never)) as Record<string, unknown>;
+
+    const [, calledInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(String(calledInit.body))).toEqual({
+      action: "dnf",
+      dnf_reason: "loan_expired",
+      affects_taste: false,
+    });
+    expect(result).toEqual({
+      message: "Marked as Did not finish.",
+      undo_id: 902,
+      id: 42,
+      undo_label: "marking this book as did not finish",
+      delta: {
+        books: [
+          {
+            id: 42,
+            status: "dnf",
+            dnf_reason: "loan_expired",
+            affects_taste: false,
+          },
+        ],
+      },
+    });
+  });
+
+  it("rejects invalid dnf_reason values in ?/decide", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const formData = new FormData();
+    formData.set("id", "42");
+    formData.set("status", "dnf");
+    formData.set("dnf_reason", "bogus_reason");
+
+    const result = (await actions.decide({
+      request: new Request("http://bookward.test/?/decide", {
+        method: "POST",
+        body: formData,
+      }),
+      locals: { user: null },
+    } as never)) as { status?: number; data?: { message?: string } };
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.status).toBe(400);
+    expect(result.data?.message).toBe("Invalid Did not finish reason.");
   });
 });

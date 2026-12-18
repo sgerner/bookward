@@ -166,6 +166,7 @@ READ_COMPLETIONS_MIGRATION_VERSION = 54
 SHORTLIST_POSITION_MIGRATION_VERSION = 55
 FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION = 56
 OWNED_FORMAT_MIGRATION_VERSION = 57
+DNF_REASON_MIGRATION_VERSION = 58
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2508,6 +2509,15 @@ MIGRATIONS = [
         ALTER TABLE reads ADD COLUMN book_format TEXT;
         ALTER TABLE candidates ADD COLUMN owned INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE candidates ADD COLUMN book_format TEXT;
+        """,
+    ),
+    (
+        DNF_REASON_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidates ADD COLUMN dnf_reason TEXT;
+        ALTER TABLE candidates ADD COLUMN affects_taste INTEGER;
+        ALTER TABLE feedback ADD COLUMN dnf_reason TEXT;
+        ALTER TABLE feedback ADD COLUMN affects_taste INTEGER;
         """,
     ),
 ]

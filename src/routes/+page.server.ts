@@ -93,6 +93,11 @@ import {
   mapOverviewSlicePayload,
 } from "#lib/server/overview.js";
 import {
+  DNF_REASON_PRESETS,
+  normalizeDnfAffectsTaste,
+  normalizeDnfReason,
+} from "#lib/dnf-reasons.js";
+import {
   toPageBook,
   toRecommendationsPage,
   type SimilarAnchor,
@@ -2214,6 +2219,30 @@ export const actions: Actions = {
       .safeParse(data.get("status"));
     if (!id.success || !status.success)
       return fail(400, { message: "Invalid recommendation." });
+    const rawDnfReason = data.get("dnf_reason");
+    const trimmedDnfReason =
+      typeof rawDnfReason === "string" ? rawDnfReason.trim().toLowerCase() : "";
+    let dnfReason: (typeof DNF_REASON_PRESETS)[number] | undefined;
+    if (status.data === "dnf" && trimmedDnfReason) {
+      const parsedReason = normalizeDnfReason(trimmedDnfReason);
+      if (!parsedReason) {
+        return fail(400, { message: "Invalid Did not finish reason." });
+      }
+      dnfReason = parsedReason;
+    }
+    const rawAffectsTaste = data.get("affects_taste");
+    let affectsTaste: boolean | undefined;
+    if (
+      status.data === "dnf" &&
+      typeof rawAffectsTaste === "string" &&
+      rawAffectsTaste.trim() !== ""
+    ) {
+      const parsedAffects = normalizeDnfAffectsTaste(rawAffectsTaste.trim().toLowerCase());
+      if (parsedAffects === null) {
+        return fail(400, { message: "Invalid taste signal preference." });
+      }
+      affectsTaste = parsedAffects;
+    }
     const action = {
       saved: "save",
       rejected: "reject",
@@ -2227,10 +2256,17 @@ export const actions: Actions = {
         status?: string;
         shortlist_position?: unknown;
         positions?: unknown;
+        dnf_reason?: unknown;
+        affects_taste?: unknown;
       }>(
         `/api/recommendations/${id.data}/feedback`, {
         method: "POST",
-        body: JSON.stringify({ action, ...(runId ? { run_id: runId } : {}) }),
+        body: JSON.stringify({
+          action,
+          ...(runId ? { run_id: runId } : {}),
+          ...(dnfReason !== undefined ? { dnf_reason: dnfReason } : {}),
+          ...(affectsTaste !== undefined ? { affects_taste: affectsTaste } : {}),
+        }),
       });
       const effectiveStatus =
         typeof result?.status === "string" && result.status
@@ -2240,6 +2276,20 @@ export const actions: Actions = {
         result?.shortlist_position,
       );
       const shortlistPositions = parseShortlistPositions(result?.positions);
+      const hasDnfReasonResult =
+        result !== null &&
+        typeof result === "object" &&
+        "dnf_reason" in result;
+      const hasAffectsTasteResult =
+        result !== null &&
+        typeof result === "object" &&
+        "affects_taste" in result;
+      const effectiveDnfReason = hasDnfReasonResult
+        ? normalizeDnfReason(result.dnf_reason)
+        : undefined;
+      const effectiveAffectsTaste = hasAffectsTasteResult
+        ? normalizeDnfAffectsTaste(result.affects_taste)
+        : undefined;
       const movedToDormantNew =
         status.data === "recommended" && effectiveStatus === "new";
       const messages = {
@@ -2277,6 +2327,10 @@ export const actions: Actions = {
               ...(shortlistPosition !== undefined
                 ? { shortlist_position: shortlistPosition }
                 : {}),
+              ...(hasDnfReasonResult ? { dnf_reason: effectiveDnfReason ?? null } : {}),
+              ...(hasAffectsTasteResult
+                ? { affects_taste: effectiveAffectsTaste ?? null }
+                : {}),
             },
           ],
           ...(shortlistPositions !== undefined ? { shortlistPositions } : {}),
@@ -2311,6 +2365,8 @@ export const actions: Actions = {
           status?: unknown;
           shortlist_position?: unknown;
           positions?: unknown;
+          dnf_reason?: unknown;
+          affects_taste?: unknown;
         }>(
           `/api/recommendations/${decisions[0].id}/undo`,
           {
@@ -2331,6 +2387,10 @@ export const actions: Actions = {
           result?.shortlist_position,
         );
         const shortlistPositions = parseShortlistPositions(result?.positions);
+        const hasUndoDnfReason =
+          result !== null && typeof result === "object" && "dnf_reason" in result;
+        const hasUndoAffectsTaste =
+          result !== null && typeof result === "object" && "affects_taste" in result;
         return {
           message: "Decision undone.",
           delta: {
@@ -2340,6 +2400,12 @@ export const actions: Actions = {
                 status: effectiveStatus,
                 ...(shortlistPosition !== undefined
                   ? { shortlist_position: shortlistPosition }
+                  : {}),
+                ...(hasUndoDnfReason
+                  ? { dnf_reason: normalizeDnfReason(result.dnf_reason) }
+                  : {}),
+                ...(hasUndoAffectsTaste
+                  ? { affects_taste: normalizeDnfAffectsTaste(result.affects_taste) }
                   : {}),
               },
             ],
