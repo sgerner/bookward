@@ -116,6 +116,9 @@ describe("filter-presets helpers", () => {
       source_id: null,
       sort: "oldest_saved",
       tag: "staff-picks",
+      owned_only: false,
+      book_format: "",
+      search_mode: "literal",
     });
 
     expect(
@@ -132,6 +135,9 @@ describe("filter-presets helpers", () => {
         source_id: null,
         sort: "oldest_saved",
         tag: "STAFF-PICKS",
+        owned_only: false,
+        book_format: "",
+        search_mode: "literal",
       }),
     ).toBe(true);
 
@@ -388,5 +394,112 @@ describe("filter-presets helpers", () => {
         }),
       ),
     ).toBe(true);
+  });
+
+  it("normalizes and matches owned_only, book_format, and search_mode per view with legacy defaults", () => {
+    const savedPreset: SavedFilterPreset = {
+      id: "owned-ebooks-semantic",
+      name: "Owned ebooks",
+      view: "saved",
+      filters: normalizeFilterPresetFilters("saved", {
+        q: "cozy mystery",
+        owned_only: true,
+        book_format: " EBOOK ",
+        search_mode: " SEMANTIC ",
+      }),
+    };
+    expect(savedPreset.filters.owned_only).toBe(true);
+    expect(savedPreset.filters.book_format).toBe("ebook");
+    expect(savedPreset.filters.search_mode).toBe("semantic");
+
+    expect(
+      doesPresetMatchCurrentFilters(savedPreset, { ...savedPreset.filters }),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(savedPreset, {
+        ...savedPreset.filters,
+        owned_only: false,
+      }),
+    ).toBe(false);
+    expect(
+      doesPresetMatchCurrentFilters(savedPreset, {
+        ...savedPreset.filters,
+        book_format: "print",
+      }),
+    ).toBe(false);
+    expect(
+      doesPresetMatchCurrentFilters(savedPreset, {
+        ...savedPreset.filters,
+        search_mode: "literal",
+      }),
+    ).toBe(false);
+
+    // Discover preserves search_mode and normalizes owned_only and book_format
+    const discoverSemantic: SavedFilterPreset = {
+      id: "semantic-discover",
+      name: "Semantic discover",
+      view: "discover",
+      filters: normalizeFilterPresetFilters("discover", {
+        q: "found family",
+        owned_only: true,
+        book_format: "audiobook",
+        search_mode: "semantic",
+      }),
+    };
+    expect(discoverSemantic.filters.owned_only).toBe(false);
+    expect(discoverSemantic.filters.book_format).toBe("");
+    expect(discoverSemantic.filters.search_mode).toBe("semantic");
+
+    expect(
+      doesPresetMatchCurrentFilters(
+        discoverSemantic,
+        normalizeFilterPresetFilters("discover", {
+          q: "found family",
+          search_mode: "semantic",
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      doesPresetMatchCurrentFilters(
+        discoverSemantic,
+        normalizeFilterPresetFilters("discover", {
+          q: "found family",
+          search_mode: "literal",
+        }),
+      ),
+    ).toBe(false);
+
+    // Legacy 12-field presets default to owned_only: false, book_format: "", search_mode: "literal"
+    const legacy = normalizeSavedFilterPresets([
+      {
+        id: "legacy-saved",
+        name: "Legacy saved",
+        view: "saved",
+        filters: {
+          q: "chambers",
+          genre: "Sci-Fi",
+          exclude_genres: [],
+          published_after: null,
+          published_before: null,
+          length: "short",
+          series_mode: "all",
+          author_familiarity: "all",
+          release_status: "all",
+          source_id: null,
+          sort: "score",
+          tag: "",
+        },
+      },
+    ]);
+    expect(legacy).toHaveLength(1);
+    expect(legacy[0]?.filters.owned_only).toBe(false);
+    expect(legacy[0]?.filters.book_format).toBe("");
+    expect(legacy[0]?.filters.search_mode).toBe("literal");
+    expect(
+      doesPresetMatchCurrentFilters(legacy[0]!, {
+        ...legacy[0]!.filters,
+        owned_only: true,
+      }),
+    ).toBe(false);
   });
 });
