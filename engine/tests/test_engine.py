@@ -3349,25 +3349,32 @@ def test_settings_clear_flags_wipe_keys_and_preserve_on_failed_health_check(
         assert main_module.private_settings()["embedding_api_key"] == "k-emb1"
         assert main_module.private_settings()["librarr_api_key"] == "k-lib1"
 
-        # Failed keyless health check on authenticated host returns 400 without wiping stored key.
+        # Changing a target field while clearing the key still probes the provider and preserves the stored key on failure.
         reject_keyless = True
-        failed_clear = client.put(
+        calls_before = len(health_calls)
+        failed_target_change = client.put(
             "/api/settings",
             json={
                 "embedding_backend": "openai-compatible",
-                "embedding_model": "bge-m3",
+                "embedding_model": "bge-large",
                 "embedding_url": "https://embed.example.org/v1",
                 "embedding_api_key": "",
                 "clear_embedding_api_key": True,
             },
         )
-        assert failed_clear.status_code == 400
-        assert "401 Unauthorized" in failed_clear.json()["detail"]
-        assert health_calls[-1][-1] == ""
+        assert failed_target_change.status_code == 400
+        assert "401 Unauthorized" in failed_target_change.json()["detail"]
+        assert len(health_calls) == calls_before + 1
+        assert health_calls[-1] == (
+            "openai-compatible",
+            "bge-large",
+            "https://embed.example.org/v1",
+            "",
+        )
         assert main_module.private_settings()["embedding_api_key"] == "k-emb1"
 
-        # Successful clear wipes embedding_api_key and triggers health check with empty key.
-        reject_keyless = False
+        # Key-clear-only request skips live health checks and wipes embedding_api_key even when keyless probes fail.
+        calls_before_clear = len(health_calls)
         cleared_emb = client.put(
             "/api/settings",
             json={
@@ -3380,6 +3387,8 @@ def test_settings_clear_flags_wipe_keys_and_preserve_on_failed_health_check(
         )
         assert cleared_emb.status_code == 200
         assert cleared_emb.json()["embedding"]["ok"] is True
+        assert cleared_emb.json()["embedding"]["checked"] is False
+        assert len(health_calls) == calls_before_clear
         assert main_module.private_settings()["embedding_api_key"] == ""
         assert main_module.safe_settings()["embedding_api_key_set"] is False
 
@@ -3410,6 +3419,61 @@ def test_settings_clear_flags_wipe_keys_and_preserve_on_failed_health_check(
         stale_import = client.post(f"/api/recommendations/{candidate_id}/import", json={})
         assert stale_import.status_code == 409
         assert stale_import.json()["detail"] == "Connect Librarr first"
+
+
+def test_settings_clear_embedding_api_key_skips_host_check_on_unallowlisted_host(
+    database, monkeypatch
+):
+    import afterword_engine.main as main_module
+
+    # Save a remote embedding provider and API key, then disallow its host.
+    main_module.upsert_settings(
+        {
+            "embedding_backend": "ollama",
+            "embedding_model": "nomic-embed-text",
+            "embedding_url": "http://unallowlisted-embed.internal:11434",
+            "embedding_api_key": "k-emb-unallowlisted",
+        }
+    )
+    monkeypatch.setattr(main_module.settings, "embedding_allowed_hosts", "")
+
+    def _fail_get_embedder(*_args, **_kwargs):
+        raise AssertionError("embedder.health() should not run when clearing only the key")
+
+    monkeypatch.setattr(main_module, "get_embedder", _fail_get_embedder)
+
+    with TestClient(app, headers=authenticated_headers()) as client:
+        cleared = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "ollama",
+                "embedding_model": "nomic-embed-text",
+                "embedding_url": "http://unallowlisted-embed.internal:11434",
+                "embedding_api_key": "",
+                "clear_embedding_api_key": True,
+            },
+        )
+        assert cleared.status_code == 200
+        body = cleared.json()
+        assert body["saved"] is True
+        assert body["embedding"]["ok"] is True
+        assert body["embedding"]["checked"] is False
+        assert body["settings"]["embedding_api_key_set"] is False
+        assert main_module.private_settings()["embedding_api_key"] == ""
+        assert main_module.safe_settings()["embedding_api_key_set"] is False
+
+        # Setting a new key on the same unallowlisted host must still fail host validation.
+        rejected = client.put(
+            "/api/settings",
+            json={
+                "embedding_backend": "ollama",
+                "embedding_model": "nomic-embed-text",
+                "embedding_url": "http://unallowlisted-embed.internal:11434",
+                "embedding_api_key": "k-emb-new",
+                "clear_embedding_api_key": False,
+            },
+        )
+        assert rejected.status_code == 400
 
 
 def test_toggle_default_source_is_atomic_and_returns_404_when_absent(database):

@@ -19705,6 +19705,14 @@ async def update_settings(payload: EngineSettings, request: Request):
 
     current, _ = await asyncio.to_thread(_load_private_settings)
     current_values, values, _same_initial_target = _merge_settings(current)
+    clearing_embedding_key_only = (
+        payload.clear_embedding_api_key
+        and _same_initial_target
+        and all(
+            values[key] == current_values[key]
+            for key in ("embedding_backend", "embedding_model", "embedding_url")
+        )
+    )
     try:
         await asyncio.to_thread(
             lambda: EngineSettings(**values).validate_values(
@@ -19712,6 +19720,7 @@ async def update_settings(payload: EngineSettings, request: Request):
                 validate_librarr=has_librarr_fields or not effective_fields_set,
                 check_embedding_host=(
                     values["embedding_backend"] in {"ollama", "openai-compatible"}
+                    and not clearing_embedding_key_only
                 ),
                 check_librarr_host="librarr_url" in effective_fields_set,
             )
@@ -19738,11 +19747,15 @@ async def update_settings(payload: EngineSettings, request: Request):
         has_embedding_fields
         and should_schedule_embedding_rebuild(current_values, values)
     )
-    embedding_changed = has_embedding_fields and (
-        target_changed_initial
-        or any(
-            key in effective_fields_set and values[key] != current_values[key]
-            for key in embedding_fields
+    embedding_changed = (
+        has_embedding_fields
+        and not clearing_embedding_key_only
+        and (
+            target_changed_initial
+            or any(
+                key in effective_fields_set and values[key] != current_values[key]
+                for key in embedding_fields
+            )
         )
     )
     if embedding_changed:
