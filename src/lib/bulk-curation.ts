@@ -235,6 +235,20 @@ export function normalizeBulkRecommendationResponse(
   };
 }
 
+export function pruneBulkSelectionToVisible(
+  selectedIds: ReadonlySet<number>,
+  visibleItems: ReadonlyArray<{ id: number }>,
+): Set<number> | null {
+  if (selectedIds.size === 0) return null;
+  const next = new Set<number>();
+  for (const item of visibleItems) {
+    if (selectedIds.has(item.id)) {
+      next.add(item.id);
+    }
+  }
+  return next.size === selectedIds.size ? null : next;
+}
+
 export function normalizeBulkReadingHistoryResponse(
   raw: BulkReadingHistoryEditResponse,
 ): BulkReadingHistoryEditResponse {

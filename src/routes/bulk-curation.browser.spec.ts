@@ -14,7 +14,11 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
         "src/routes/__virtual_ReadingHistoryBulkHost.svelte": `
           <script lang="ts">
             import ReadingHistoryPanel from "../lib/components/reader/ReadingHistoryPanel.svelte";
-            import { subscribeCachedReadingHistoryItems } from "../lib/components/reader/shared-rating-session.js";
+            import {
+              getSharedRatingSession,
+              removeCachedReadingHistoryItem,
+              subscribeCachedReadingHistoryItems,
+            } from "../lib/components/reader/shared-rating-session.js";
 
             const cacheKey = {};
             const sessionKey = {};
@@ -26,6 +30,11 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
             (window as unknown as Record<string, unknown>).__resetHistoryCacheNotifyCount = () => {
               cacheNotifyCount = 0;
             };
+            function handleRequestRemoveRead(request: { item: { id: number } }) {
+              const id = request.item.id;
+              removeCachedReadingHistoryItem(cacheKey, id);
+              getSharedRatingSession(sessionKey).notifyItemRemoved(id);
+            }
           </script>
 
           <main>
@@ -40,6 +49,7 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
               profileHeaders={{}}
               announceActionSuccess={() => {}}
               announceActionError={() => {}}
+              onRequestRemoveRead={handleRequestRemoveRead}
             />
           </main>
         `,
@@ -186,13 +196,16 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
             initialSettingsView: SettingsView,
           };
 
-          const shortlistState = new Map<number, { tags: string[]; status: string }>([
-            [301, { tags: ["owned"], status: "saved" }],
-            [302, { tags: ["sci-fi"], status: "saved" }],
-            [303, { tags: [], status: "saved" }],
-          ]);
+          const createInitialShortlistState = () =>
+            new Map<number, { tags: string[]; status: string }>([
+              [301, { tags: ["owned"], status: "saved" }],
+              [302, { tags: ["sci-fi"], status: "saved" }],
+              [303, { tags: [], status: "saved" }],
+            ]);
 
-          const historyState = [
+          let shortlistState = createInitialShortlistState();
+
+          const createInitialHistoryState = () => [
             {
               id: 501,
               title: "Designing Data-Intensive Applications",
@@ -225,9 +238,11 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
               algorithm_score: 80.0,
               algorithm_explanation: [],
               metadata_confidence: 1,
-              tags: ["systems"],
+              tags: ["systems", "os"],
             },
           ];
+
+          let historyState = createInitialHistoryState();
 
           const requests: Array<{ url: string; body: unknown }> = [];
 
@@ -408,6 +423,15 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
               );
             }
 
+            if (url.includes("?/decide")) {
+              return new Response(
+                JSON.stringify({ type: "success", status: 200 }),
+                {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                },
+              );
+            }
             if (url.includes("/api/reading-history/scores")) {
               return new Response(JSON.stringify({ scores: [] }), {
                 status: 200,
@@ -430,6 +454,7 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
           let activeApp: Record<string, unknown> | null = null;
 
           const mountShortlist = async () => {
+            shortlistState = createInitialShortlistState();
             if (activeApp) {
               unmount(activeApp);
               activeApp = null;
@@ -450,6 +475,7 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
           };
 
           const mountReadingHistory = () => {
+            historyState = createInitialHistoryState();
             if (activeApp) {
               unmount(activeApp);
               activeApp = null;
@@ -610,5 +636,272 @@ describe("bulk curation multi-select in Shortlist and Reading History (Chromium)
     expect(result.excludedBadgesAfterUndo).toBe(0);
     expect(result.notifyCountAfterUndo).toBe(1);
     expect(result.checkboxesAfterDone).toBe(0);
+  });
+
+  it("prunes Shortlist selection when search filters hide selected books and aligns badge, tag menu, and payload", async () => {
+    const result = await session.evaluate<{
+      countBeforeFilter: string;
+      tagsBeforeFilter: string[];
+      countAfterFilter: string;
+      tagsAfterFilter: string[];
+      submittedIds: number[];
+    }>(`(async () => {
+      const h = window.__bulkCurationHarness;
+      h.clearRequests();
+      await h.mountShortlist();
+      await new Promise((r) => setTimeout(r, 40));
+
+      document.querySelector('[data-shortlist-select-toggle]').click();
+      await new Promise((r) => setTimeout(r, 40));
+
+      document.querySelector('[data-shortlist-select-checkbox="301"]').click();
+      document.querySelector('[data-shortlist-select-checkbox="302"]').click();
+      await new Promise((r) => setTimeout(r, 40));
+
+      const readRemoveTagOptions = () =>
+        Array.from(
+          document.querySelectorAll('[data-shortlist-bulk-remove-select] option'),
+        )
+          .map((opt) => opt.value)
+          .filter(Boolean);
+
+      const countBeforeFilter =
+        document.querySelector('[data-shortlist-selected-count]')?.textContent?.trim() ?? '';
+      const tagsBeforeFilter = readRemoveTagOptions();
+
+      const searchInput = document.querySelector('input[aria-label="Search shortlist"]');
+      searchInput.value = 'Piranesi';
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 60));
+
+      const countAfterFilter =
+        document.querySelector('[data-shortlist-selected-count]')?.textContent?.trim() ?? '';
+      const tagsAfterFilter = readRemoveTagOptions();
+
+      document.querySelector('[data-shortlist-bulk-remove-books-btn]').click();
+      await new Promise((r) => setTimeout(r, 80));
+
+      const bulkReq = h.getRequests().find((r) => r.url.includes('/api/recommendations/bulk-edit'));
+      const submittedIds = bulkReq?.body?.ids ?? [];
+
+      return {
+        countBeforeFilter,
+        tagsBeforeFilter,
+        countAfterFilter,
+        tagsAfterFilter,
+        submittedIds,
+      };
+    })()`);
+
+    expect(result.countBeforeFilter).toBe("2 selected");
+    expect(result.tagsBeforeFilter).toEqual(["owned", "sci-fi"]);
+    expect(result.countAfterFilter).toBe("1 selected");
+    expect(result.tagsAfterFilter).toEqual(["owned"]);
+    expect(result.submittedIds).toEqual([301]);
+  });
+
+  it("prunes Reading History selection when Rating filter hides selected reads and submits only visible IDs", async () => {
+    const result = await session.evaluate<{
+      countBeforeFilter: string;
+      tagsBeforeFilter: string[];
+      countAfterFilter: string;
+      tagsAfterFilter: string[];
+      submittedIds: number[];
+    }>(`(async () => {
+      const h = window.__bulkCurationHarness;
+      h.clearRequests();
+      h.mountReadingHistory();
+      await new Promise((r) => setTimeout(r, 80));
+
+      document.querySelector('[data-history-select-toggle]').click();
+      await new Promise((r) => setTimeout(r, 40));
+
+      document.querySelector('[data-history-select-checkbox="501"]').click();
+      document.querySelector('[data-history-select-checkbox="502"]').click();
+      await new Promise((r) => setTimeout(r, 40));
+
+      const readRemoveTagOptions = () =>
+        Array.from(
+          document.querySelectorAll('[data-history-bulk-remove-select] option'),
+        )
+          .map((opt) => opt.value)
+          .filter(Boolean);
+
+      const countBeforeFilter =
+        document.querySelector('[data-history-selected-count]')?.textContent?.trim() ?? '';
+      const tagsBeforeFilter = readRemoveTagOptions();
+
+      const ratingSelect = document.querySelector('#reading-history-rating-filter');
+      ratingSelect.value = '5';
+      ratingSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 60));
+
+      const countAfterFilter =
+        document.querySelector('[data-history-selected-count]')?.textContent?.trim() ?? '';
+      const tagsAfterFilter = readRemoveTagOptions();
+
+      document.querySelector('[data-history-bulk-exclude-btn]').click();
+      await new Promise((r) => setTimeout(r, 80));
+
+      const bulkReq = h.getRequests().find((r) => r.url.includes('/api/reading-history/bulk-edit'));
+      const submittedIds = bulkReq?.body?.ids ?? [];
+
+      return {
+        countBeforeFilter,
+        tagsBeforeFilter,
+        countAfterFilter,
+        tagsAfterFilter,
+        submittedIds,
+      };
+    })()`);
+
+    expect(result.countBeforeFilter).toBe("2 selected");
+    expect(result.tagsBeforeFilter).toEqual(["os", "systems"]);
+    expect(result.countAfterFilter).toBe("1 selected");
+    expect(result.tagsAfterFilter).toEqual(["systems"]);
+    expect(result.submittedIds).toEqual([501]);
+  });
+
+  it("prunes Shortlist and Reading History selections when an individual card is removed during select mode", async () => {
+    const result = await session.evaluate<{
+      shortlistCountAfterRemove: string;
+      shortlistSubmittedIds: number[];
+      historyCountAfterDelete: string;
+      historySubmittedIds: number[];
+    }>(`(async () => {
+      const h = window.__bulkCurationHarness;
+      h.clearRequests();
+      await h.mountShortlist();
+      await new Promise((r) => setTimeout(r, 40));
+
+      document.querySelector('[data-shortlist-select-toggle]').click();
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelector('[data-shortlist-select-checkbox="301"]').click();
+      document.querySelector('[data-shortlist-select-checkbox="302"]').click();
+      await new Promise((r) => setTimeout(r, 40));
+
+      document.querySelector('button[aria-label="Remove Solaris from your shortlist"]').click();
+      await new Promise((r) => setTimeout(r, 80));
+
+      const shortlistCountAfterRemove =
+        document.querySelector('[data-shortlist-selected-count]')?.textContent?.trim() ?? '';
+      const tagInput = document.querySelector('[data-shortlist-bulk-add-input]');
+      tagInput.value = 'priority';
+      tagInput.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-shortlist-bulk-add-btn]').click();
+      await new Promise((r) => setTimeout(r, 80));
+
+      const shortlistBulkReq = h.getRequests().find((r) => r.url.includes('/api/recommendations/bulk-edit'));
+      const shortlistSubmittedIds = shortlistBulkReq?.body?.ids ?? [];
+
+      h.clearRequests();
+      h.mountReadingHistory();
+      await new Promise((r) => setTimeout(r, 80));
+
+      document.querySelector('[data-history-select-toggle]').click();
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelector('[data-history-select-checkbox="501"]').click();
+      document.querySelector('[data-history-select-checkbox="502"]').click();
+      await new Promise((r) => setTimeout(r, 40));
+
+      document.querySelector('[data-remove-read-trigger="history-502"]').click();
+      await new Promise((r) => setTimeout(r, 60));
+
+      const historyCountAfterDelete =
+        document.querySelector('[data-history-selected-count]')?.textContent?.trim() ?? '';
+      document.querySelector('[data-history-bulk-exclude-btn]').click();
+      await new Promise((r) => setTimeout(r, 80));
+
+      const historyBulkReq = h.getRequests().find((r) => r.url.includes('/api/reading-history/bulk-edit'));
+      const historySubmittedIds = historyBulkReq?.body?.ids ?? [];
+
+      return {
+        shortlistCountAfterRemove,
+        shortlistSubmittedIds,
+        historyCountAfterDelete,
+        historySubmittedIds,
+      };
+    })()`);
+
+    expect(result.shortlistCountAfterRemove).toBe("1 selected");
+    expect(result.shortlistSubmittedIds).toEqual([301]);
+    expect(result.historyCountAfterDelete).toBe("1 selected");
+    expect(result.historySubmittedIds).toEqual([501]);
+  });
+
+  it("moves focus to a visible toolbar control instead of document.body when pruning clears the last selected book while Clear selection is focused", async () => {
+    const result = await session.evaluate<{
+      shortlistFocusWithRemainingVisible: string | null;
+      shortlistFocusWhenAllHidden: string | null;
+      historyFocusWithRemainingVisible: string | null;
+    }>(`(async () => {
+      const h = window.__bulkCurationHarness;
+      await h.mountShortlist();
+      await new Promise((r) => setTimeout(r, 40));
+
+      document.querySelector('[data-shortlist-select-toggle]').click();
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelector('[data-shortlist-select-checkbox="302"]').click();
+      await new Promise((r) => setTimeout(r, 40));
+
+      const shortlistClear = document.querySelector('[data-shortlist-clear-selection]');
+      shortlistClear.focus();
+      const searchInput = document.querySelector('input[aria-label="Search shortlist"]');
+      searchInput.value = 'Piranesi';
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 60));
+
+      const shortlistFocusWithRemainingVisible =
+        document.activeElement?.hasAttribute('data-shortlist-select-all')
+          ? 'select-all'
+          : document.activeElement?.hasAttribute('data-shortlist-select-done')
+            ? 'done'
+            : document.activeElement?.tagName ?? null;
+
+      // Also verify when filtering hides ALL visible books (so Select all visible is disabled)
+      document.querySelector('[data-shortlist-select-checkbox="301"]').click();
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelector('[data-shortlist-clear-selection]').focus();
+      searchInput.value = 'NoBookMatchesThisQuery';
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 60));
+
+      const shortlistFocusWhenAllHidden =
+        document.activeElement?.hasAttribute('data-shortlist-select-done')
+          ? 'done'
+          : document.activeElement?.tagName ?? null;
+
+      // Reading History focus preservation when pruning clears selection
+      h.mountReadingHistory();
+      await new Promise((r) => setTimeout(r, 80));
+
+      document.querySelector('[data-history-select-toggle]').click();
+      await new Promise((r) => setTimeout(r, 40));
+      document.querySelector('[data-history-select-checkbox="502"]').click();
+      await new Promise((r) => setTimeout(r, 40));
+
+      document.querySelector('[data-history-clear-selection]').focus();
+      const ratingSelect = document.querySelector('#reading-history-rating-filter');
+      ratingSelect.value = '5';
+      ratingSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 60));
+
+      const historyFocusWithRemainingVisible =
+        document.activeElement?.hasAttribute('data-history-select-all')
+          ? 'select-all'
+          : document.activeElement?.hasAttribute('data-history-select-done')
+            ? 'done'
+            : document.activeElement?.tagName ?? null;
+
+      return {
+        shortlistFocusWithRemainingVisible,
+        shortlistFocusWhenAllHidden,
+        historyFocusWithRemainingVisible,
+      };
+    })()`);
+
+    expect(result.shortlistFocusWithRemainingVisible).toBe("select-all");
+    expect(result.shortlistFocusWhenAllHidden).toBe("done");
+    expect(result.historyFocusWithRemainingVisible).toBe("select-all");
   });
 });

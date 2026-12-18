@@ -79,6 +79,7 @@
     MAX_BULK_CURATION_IDS,
     type BulkRecommendationsEditResponse,
     parseBulkTagInput,
+    pruneBulkSelectionToVisible,
   } from "#lib/bulk-curation.js";
   import {
     compareBooksByReleaseAsc,
@@ -9086,6 +9087,43 @@
     }
   });
 
+  function focusShortlistBulkToolbarFallback() {
+    const selectAllFocusable =
+      shortlistBooks.length > 0 &&
+      shortlistBulkSelectAllButtonEl !== null &&
+      !shortlistBulkSelectAllButtonEl.disabled
+        ? shortlistBulkSelectAllButtonEl
+        : null;
+    (
+      selectAllFocusable ??
+      shortlistBulkDoneButtonEl ??
+      shortlistSelectToggleButtonEl
+    )?.focus({ preventScroll: true });
+  }
+
+  function reconcileShortlistSelection(): Set<number> {
+    const pruned = pruneBulkSelectionToVisible(
+      selectedShortlistIds,
+      shortlistBooks,
+    );
+    if (pruned === null) return selectedShortlistIds;
+    const shouldRestoreFocus =
+      pruned.size === 0 &&
+      typeof document !== "undefined" &&
+      shortlistBulkClearButtonEl !== null &&
+      document.activeElement === shortlistBulkClearButtonEl;
+    selectedShortlistIds = pruned;
+    if (shouldRestoreFocus) {
+      focusShortlistBulkToolbarFallback();
+    }
+    return pruned;
+  }
+
+  $effect(() => {
+    if (!shortlistSelectMode || selectedShortlistIds.size === 0) return;
+    reconcileShortlistSelection();
+  });
+
   $effect(() => {
     if (
       shortlistBulkRemoveTag &&
@@ -9168,7 +9206,7 @@
     shortlistBulkRemoveTag = "";
     shortlistBulkError = "";
     if (shouldRestoreFocus) {
-      (shortlistBulkSelectAllButtonEl ?? shortlistBulkDoneButtonEl)?.focus();
+      focusShortlistBulkToolbarFallback();
     }
   }
 
@@ -9178,7 +9216,7 @@
     removeFromShortlist?: boolean;
   }) {
     if (shortlistBulkPending) return;
-    const ids = [...selectedShortlistIds];
+    const ids = [...reconcileShortlistSelection()];
     if (!ids.length) {
       shortlistBulkError = "Select at least one book first.";
       return;
