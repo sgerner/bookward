@@ -5418,6 +5418,44 @@ describe("genre exclusion URL state and query serialization", () => {
     });
     expect(result.items).toEqual([book(7, "saved")]);
     expect(result.semanticSearch).toEqual(fallbackMeta);
+
+    const missingEmbeddingsMeta = {
+      requested_mode: "semantic" as const,
+      effective_mode: "literal" as const,
+      status: "fallback" as const,
+      reason: "missing_embeddings" as const,
+      backend: "fastembed",
+      model: "BAAI/bge-small-en-v1.5",
+      cached: false,
+    };
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          items: [book(8, "recommended")],
+          has_more: false,
+          semantic_search: missingEmbeddingsMeta,
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Bookward-Semantic-Search": JSON.stringify(missingEmbeddingsMeta),
+          },
+        },
+      ),
+    );
+    const missingEmbeddingsResult = await fetchRecommendationsPage<TestBook>({
+      query: {
+        status: "recommended",
+        limit: 50,
+        offset: 0,
+        search: "cozy space",
+        searchMode: "semantic",
+      },
+      fetchFn: fetchMock,
+    });
+    expect(missingEmbeddingsResult.items).toEqual([book(8, "recommended")]);
+    expect(missingEmbeddingsResult.semanticSearch).toEqual(missingEmbeddingsMeta);
   });
 
   it("applies shortlist_position on restore/compaction and clears it when leaving the shortlist", () => {

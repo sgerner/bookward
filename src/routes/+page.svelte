@@ -12626,6 +12626,8 @@
             <span>
               {#if activeSemanticFallback?.reason === "unsupported_backend"}
                 Semantic search requires a dense embedding provider (such as FastEmbed, Ollama, or an OpenAI-compatible endpoint). Showing literal text matches instead.
+              {:else if activeSemanticFallback?.reason === "missing_embeddings"}
+                Semantic search embeddings for the active model are not ready yet. Showing literal text matches instead.
               {:else}
                 Semantic search is temporarily unavailable from your embedding provider. Showing literal text matches instead.
               {/if}

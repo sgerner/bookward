@@ -12379,19 +12379,19 @@ def _apply_semantic_search_in_connection(
     query_unit: np.ndarray,
     target_fence: EmbeddingTargetFence | None = None,
     min_similarity: float = SEMANTIC_SEARCH_MIN_SIMILARITY,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
     if not items:
-        return []
+        return [], False
     fence = (
         target_fence if target_fence is not None else read_embedding_target_fence(con)
     )
     query_dims = int(query_unit.shape[0])
     if query_dims <= 0:
-        return []
+        return [], False
 
     eligible_items = [item for item in items if item.get("id") is not None]
     if not eligible_items:
-        return []
+        return [], False
 
     eligible_ids = [int(item["id"]) for item in eligible_items]
     candidate_vectors_by_id: dict[int, Any] = {}
@@ -12417,7 +12417,7 @@ def _apply_semantic_search_in_connection(
             scored_vectors.append(vec)
 
     if not scored_items:
-        return []
+        return [], True
 
     candidate_matrix = normalized_vector_matrix(scored_vectors, dimensions=query_dims)
     similarities = candidate_matrix @ query_unit
@@ -12427,7 +12427,7 @@ def _apply_semantic_search_in_connection(
         if float(similarities[idx]) >= float(min_similarity)
     ]
     if not qualifying:
-        return []
+        return [], False
     order = sorted(
         qualifying,
         key=lambda idx: (
@@ -12437,7 +12437,7 @@ def _apply_semantic_search_in_connection(
         ),
         reverse=True,
     )
-    return [scored_items[idx] for idx in order]
+    return [scored_items[idx] for idx in order], False
 
 
 def _apply_semantic_search(
@@ -12447,7 +12447,7 @@ def _apply_semantic_search(
     query_unit: np.ndarray,
     target_fence: EmbeddingTargetFence | None = None,
     min_similarity: float = SEMANTIC_SEARCH_MIN_SIMILARITY,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
     if connection is not None:
         return _apply_semantic_search_in_connection(
             connection,
@@ -12928,12 +12928,51 @@ def _recommendation_rows(
         semantic_query_vector is not None
         and str(search_mode or "literal").strip().casefold() == "semantic"
     ):
-        visible = _apply_semantic_search(
+        semantic_visible, missing_embeddings = _apply_semantic_search(
             connection,
             visible,
             query_unit=semantic_query_vector,
             target_fence=semantic_target_fence,
         )
+        if missing_embeddings:
+            visible = [
+                item
+                for item in visible
+                if _matches_recommendation_filter(
+                    item,
+                    search=search,
+                    search_mode="literal",
+                )
+            ]
+            if page_summary is not None:
+                prior_meta = page_summary.get("semantic_search")
+                fallback_backend = (
+                    semantic_target_fence.backend
+                    if semantic_target_fence is not None
+                    else (
+                        str(prior_meta.get("backend") or "")
+                        if isinstance(prior_meta, dict)
+                        else ""
+                    )
+                )
+                fallback_model = (
+                    semantic_target_fence.model
+                    if semantic_target_fence is not None
+                    else (
+                        str(prior_meta.get("model") or "")
+                        if isinstance(prior_meta, dict)
+                        else ""
+                    )
+                )
+                page_summary["semantic_search"] = _semantic_search_meta(
+                    effective_mode="literal",
+                    status="fallback",
+                    reason="missing_embeddings",
+                    backend=fallback_backend,
+                    model=fallback_model,
+                )
+        else:
+            visible = semantic_visible
     if clean_sort == "release_asc":
         visible.sort(key=release_date_sort_key)
     end = None if limit is None else offset + limit
