@@ -9,6 +9,10 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from .book_loans import (
+    fetch_active_loans_by_candidate_ids,
+    fetch_active_loans_by_read_ids,
+)
 from .database import connect, fetch_read_completions_map
 from .event_reversals import active_rejected_candidate_sql, feedback_active_sql
 from .personal_tags import parse_stored_personal_tags
@@ -31,6 +35,11 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Exclude From Recommendations",
     "Source",
     "Updated At",
+    "Loan Direction",
+    "Loan Counterparty",
+    "Loaned At",
+    "Loan Due At",
+    "Loan Note",
 )
 
 _FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
@@ -88,6 +97,30 @@ def _format_number(value: int | float | None) -> str:
     return str(value)
 
 
+def _format_export_active_loan(loan: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not loan:
+        return None
+    return {
+        "direction": str(loan.get("direction") or ""),
+        "counterparty": str(loan.get("counterparty") or ""),
+        "loaned_at": str(loan.get("loaned_at") or ""),
+        "due_at": _clean_optional_str(loan.get("due_at")),
+        "note": str(loan.get("note") or ""),
+    }
+
+
+def _csv_loan_cells(loan: Mapping[str, Any] | None) -> tuple[str, str, str, str, str]:
+    if not loan:
+        return ("", "", "", "", "")
+    return (
+        neutralize_csv_cell(str(loan.get("direction") or "")),
+        neutralize_csv_cell(str(loan.get("counterparty") or "")),
+        neutralize_csv_cell(str(loan.get("loaned_at") or "")),
+        neutralize_csv_cell(str(loan.get("due_at") or "")),
+        neutralize_csv_cell(str(loan.get("note") or "")),
+    )
+
+
 def build_library_export_payload(*, now: datetime | None = None) -> dict[str, Any]:
     """Serialize reading history, shortlist, and past decisions for the active profile."""
     exported_at = (
@@ -110,6 +143,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
 
         read_ids = [int(item["id"]) for item in read_rows]
         completions_map = fetch_read_completions_map(con, read_ids) if read_ids else {}
+        read_loans_map = (
+            fetch_active_loans_by_read_ids(con, read_ids) if read_ids else {}
+        )
 
         reads_payload: list[dict[str, Any]] = []
         for item in read_rows:
@@ -141,11 +177,14 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     ),
                     "created_at": str(item["created_at"] or ""),
                     "completions": completions,
+                    "active_loan": _format_export_active_loan(
+                        read_loans_map.get(read_id)
+                    ),
                 }
             )
 
         shortlist_rows = con.execute(
-            "SELECT title, author, status, note, tags, page_count, release_date, "
+            "SELECT id, title, author, status, note, tags, page_count, release_date, "
             "source_url, shortlist_position, isbn10, isbn13, updated_at "
             "FROM candidates "
             "WHERE status IN ('saved', 'imported') "
@@ -155,6 +194,13 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
             "COALESCE(unixepoch(updated_at, 'subsec'), 0) DESC, "
             "updated_at DESC, id DESC"
         ).fetchall()
+
+        shortlist_ids = [int(item["id"]) for item in shortlist_rows]
+        shortlist_loans_map = (
+            fetch_active_loans_by_candidate_ids(con, shortlist_ids)
+            if shortlist_ids
+            else {}
+        )
 
         shortlist_payload: list[dict[str, Any]] = [
             {
@@ -171,6 +217,9 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 ),
                 "isbn": _preferred_isbn(item["isbn13"], item["isbn10"]),
                 "updated_at": str(item["updated_at"] or ""),
+                "active_loan": _format_export_active_loan(
+                    shortlist_loans_map.get(int(item["id"]))
+                ),
             }
             for item in shortlist_rows
         ]
@@ -257,6 +306,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "true" if item.get("exclude_from_recommendations") else "false",
                 neutralize_csv_cell(str(item.get("source") or "")),
                 neutralize_csv_cell(str(item.get("created_at") or "")),
+                *_csv_loan_cells(item.get("active_loan")),
             )
         )
 
@@ -278,6 +328,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "",
                 neutralize_csv_cell(str(item.get("source_url") or "")),
                 neutralize_csv_cell(str(item.get("updated_at") or "")),
+                *_csv_loan_cells(item.get("active_loan")),
             )
         )
 
@@ -299,6 +350,11 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "",
                 "",
                 neutralize_csv_cell(str(item.get("decision_at") or "")),
+                "",
+                "",
+                "",
+                "",
+                "",
             )
         )
 

@@ -51,6 +51,18 @@ from .personal_tags import (
     parse_stored_personal_tags,
     remove_personal_tag,
 )
+from .book_loans import (
+    fetch_active_loans_by_candidate_ids,
+    fetch_active_loans_by_read_ids,
+    mark_active_loan_returned,
+    normalize_loan_counterparty,
+    normalize_loan_date,
+    normalize_loan_direction,
+    normalize_loan_note,
+    promote_candidate_active_loan_to_read,
+    today_utc_iso_date,
+    upsert_active_loan,
+)
 from .database import (
     DEFAULT_DIGEST_APP_URLS,
     DEFAULT_SOURCE_URLS,
@@ -4369,6 +4381,60 @@ class CandidateMetadataIn(BaseModel):
         return self
 
 
+class BookLoanIn(BaseModel):
+    direction: str
+    counterparty: str
+    loaned_at: str | None = None
+    due_at: str | None = None
+    note: str | None = ""
+
+    @field_validator("direction", mode="before")
+    @classmethod
+    def validate_direction(cls, value: Any) -> str:
+        try:
+            return normalize_loan_direction(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("counterparty", mode="before")
+    @classmethod
+    def validate_counterparty(cls, value: Any) -> str:
+        try:
+            return normalize_loan_counterparty(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("loaned_at", mode="before")
+    @classmethod
+    def validate_loaned_at(cls, value: Any) -> str:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return today_utc_iso_date()
+        try:
+            normalized = normalize_loan_date(
+                value, field_name="loaned_at", required=True
+            )
+            assert normalized is not None
+            return normalized
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("due_at", mode="before")
+    @classmethod
+    def validate_due_at(cls, value: Any) -> str | None:
+        try:
+            return normalize_loan_date(value, field_name="due_at", required=False)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @field_validator("note", mode="before")
+    @classmethod
+    def validate_note(cls, value: Any) -> str:
+        try:
+            return normalize_loan_note(value)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+
 class CandidateShortlistPositionIn(BaseModel):
     shortlist_position: int | None = None
 
@@ -5461,6 +5527,7 @@ def _format_recommendation_item(
     formatted["tags"] = normalize_personal_tags(_parse_json_list(formatted.get("tags")))
     formatted["owned"] = bool(formatted.get("owned"))
     formatted["book_format"] = normalize_book_format(formatted.get("book_format"))
+    formatted.setdefault("active_loan", None)
     formatted["first_publication_year"] = _normalize_first_publication_year(
         formatted.get("first_publication_year")
     )
@@ -6227,6 +6294,7 @@ def _prepare_tracked_recommendations(
     release_status: str | None = None,
     owned_only: bool = False,
     book_format: str | None = None,
+    on_loan_only: bool = False,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -6295,6 +6363,7 @@ def _prepare_tracked_recommendations(
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
     clean_owned_only = bool(owned_only)
     clean_book_format = _validate_book_format_query(book_format)
+    clean_on_loan_only = bool(on_loan_only)
     is_filtered = bool(
         (search and search.strip())
         or (genre and genre.strip())
@@ -6309,6 +6378,7 @@ def _prepare_tracked_recommendations(
         or clean_release_status is not None
         or clean_owned_only
         or clean_book_format is not None
+        or clean_on_loan_only
         or clean_sort != "score"
     )
     base_pool = personalized_pool = None
@@ -6715,6 +6785,7 @@ def _prepare_tracked_recommendations(
             release_status=clean_release_status,
             owned_only=clean_owned_only,
             book_format=clean_book_format,
+            on_loan_only=clean_on_loan_only,
             sort=clean_sort,
             recommended_limit=recommended_limit,
             identity_context=identity_context,
@@ -6769,6 +6840,7 @@ def _prepare_tracked_recommendations(
         "author_familiarity": clean_author_familiarity,
         "owned_only": clean_owned_only,
         "book_format": clean_book_format,
+        "on_loan_only": clean_on_loan_only,
         "is_filtered": is_filtered,
         "pool_summary": pool_summary,
         "page_summary": page_summary,
@@ -6854,6 +6926,7 @@ def _complete_tracked_recommendations(
     author_familiarity = prepared.get("author_familiarity")
     owned_only = bool(prepared.get("owned_only"))
     book_format = prepared.get("book_format")
+    on_loan_only = bool(prepared.get("on_loan_only"))
     is_filtered = prepared["is_filtered"]
     identity_context = prepared.get("identity_context")
     pool_summary = prepared["pool_summary"]
@@ -6958,6 +7031,7 @@ def _complete_tracked_recommendations(
                 or length
                 or owned_only
                 or book_format is not None
+                or on_loan_only
             ):
                 fallback_recommended = [
                     item
@@ -6970,6 +7044,7 @@ def _complete_tracked_recommendations(
                         length=length,
                         owned_only=owned_only,
                         book_format=book_format,
+                        on_loan_only=on_loan_only,
                     )
                 ]
                 fallback_other = [
@@ -6983,6 +7058,7 @@ def _complete_tracked_recommendations(
                         length=length,
                         owned_only=owned_only,
                         book_format=book_format,
+                        on_loan_only=on_loan_only,
                     )
                 ]
             if series_mode or (search and search.strip()):
@@ -7255,6 +7331,7 @@ def _complete_tracked_recommendations(
                     or length
                     or owned_only
                     or book_format is not None
+                    or on_loan_only
                 ):
                     recommended = [
                         item
@@ -7267,6 +7344,7 @@ def _complete_tracked_recommendations(
                             length=length,
                             owned_only=owned_only,
                             book_format=book_format,
+                            on_loan_only=on_loan_only,
                         )
                     ]
                     non_recommended = [
@@ -7280,6 +7358,7 @@ def _complete_tracked_recommendations(
                             length=length,
                             owned_only=owned_only,
                             book_format=book_format,
+                            on_loan_only=on_loan_only,
                         )
                     ]
                 if series_mode or (search and search.strip()):
@@ -7774,6 +7853,7 @@ def tracked_recommendations_page(
     release_status: str | None = None,
     owned_only: bool = False,
     book_format: str | None = None,
+    on_loan_only: bool = False,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -7811,6 +7891,7 @@ def tracked_recommendations_page(
         release_status=release_status,
         owned_only=owned_only,
         book_format=book_format,
+        on_loan_only=on_loan_only,
         sort=sort,
         connection=connection,
         recommended_limit=recommended_limit,
@@ -7853,6 +7934,7 @@ def tracked_recommendations(
     release_status: str | None = None,
     owned_only: bool = False,
     book_format: str | None = None,
+    on_loan_only: bool = False,
     sort: str | None = None,
     connection=None,
     recommended_limit: int | None = None,
@@ -7893,6 +7975,7 @@ def tracked_recommendations(
             release_status=release_status,
             owned_only=owned_only,
             book_format=book_format,
+            on_loan_only=on_loan_only,
             sort=sort,
             connection=connection,
             recommended_limit=recommended_limit,
@@ -7939,6 +8022,7 @@ def tracked_recommendations(
             release_status=release_status,
             owned_only=owned_only,
             book_format=book_format,
+            on_loan_only=on_loan_only,
             sort=sort,
             connection=read_con,
             recommended_limit=recommended_limit,
@@ -8821,6 +8905,10 @@ def reading_history():
             connection,
             [int(raw["id"]) for raw in raw_reads],
         )
+        active_loans_by_read_id = fetch_active_loans_by_read_ids(
+            connection,
+            [int(raw["id"]) for raw in raw_reads],
+        )
         preceding_impression_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
         items = []
         for raw in raw_reads:
@@ -8892,6 +8980,7 @@ def reading_history():
                     "tags": normalize_personal_tags(_parse_json_list(raw.get("tags"))),
                     "owned": bool(raw.get("owned")),
                     "book_format": normalize_book_format(raw.get("book_format")),
+                    "active_loan": active_loans_by_read_id.get(read_id),
                     "page_count": parse_page_count(raw.get("page_count")),
                     "genres": verified_genres,
                     "series_label": series_meta.series_label,
@@ -9075,6 +9164,57 @@ def reading_history_started_series():
                 }
             )
     return results
+
+
+@app.put("/api/reading-history/{read_id}/loan")
+def upsert_reading_history_loan(read_id: int, payload: BookLoanIn):
+    """Create or update the active loan on a read entry without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        loan = upsert_active_loan(
+            con,
+            read_id=read_id,
+            direction=payload.direction,
+            counterparty=payload.counterparty,
+            loaned_at=payload.loaned_at,
+            due_at=payload.due_at,
+            note=payload.note or "",
+        )
+    return {
+        "id": read_id,
+        "active_loan": loan,
+        "job_id": None,
+    }
+
+
+@app.post("/api/reading-history/{read_id}/loan/return")
+def return_reading_history_loan(read_id: int):
+    """Mark the active loan on a read entry as returned without rescoring."""
+    if read_id <= 0:
+        raise HTTPException(404, "Read entry not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id FROM reads WHERE id=?",
+            (read_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Read entry not found")
+        returned_loan = mark_active_loan_returned(con, read_id=read_id)
+        if returned_loan is None:
+            raise HTTPException(404, "No active loan found for this read entry")
+    return {
+        "id": read_id,
+        "active_loan": None,
+        "returned_loan": returned_loan,
+        "job_id": None,
+    }
 
 
 @app.put("/api/reading-history/{read_id}")
@@ -12512,6 +12652,7 @@ def _recommendation_rows(
     release_status: str | None = None,
     owned_only: bool = False,
     book_format: str | None = None,
+    on_loan_only: bool = False,
     sort: str | None = None,
     identity_context=None,
     decision_index: WorkIdentityIndex | None = None,
@@ -12693,6 +12834,7 @@ def _recommendation_rows(
     clean_author_familiarity = _normalize_author_familiarity(author_familiarity)
     clean_owned_only = bool(owned_only)
     clean_book_format = _validate_book_format_query(book_format)
+    clean_on_loan_only = bool(on_loan_only)
     raw_started_series = (
         getattr(read_identity_index, "started_series", None)
         or StartedSeriesIndex.empty()
@@ -12723,6 +12865,7 @@ def _recommendation_rows(
         or clean_author_familiarity is not None
         or clean_owned_only
         or clean_book_format is not None
+        or clean_on_loan_only
     )
     if muted_series and not is_decision_archive and not is_shortlist_only:
         mute_candidates = [
@@ -12818,11 +12961,25 @@ def _recommendation_rows(
             else False
         )
     if visible:
+        visible_ids = [
+            int(item["id"]) for item in visible if item.get("id") is not None
+        ]
         if connection is not None:
             attach_publication_years(connection, [], visible)
+            active_loans_by_cid = fetch_active_loans_by_candidate_ids(
+                connection, visible_ids
+            )
         else:
             with connect() as pub_con:
                 attach_publication_years(pub_con, [], visible)
+                active_loans_by_cid = fetch_active_loans_by_candidate_ids(
+                    pub_con, visible_ids
+                )
+        for item in visible:
+            cid = int(item["id"]) if item.get("id") is not None else None
+            item["active_loan"] = (
+                active_loans_by_cid.get(cid) if cid is not None else None
+            )
     if has_filters:
         if clean_series_mode is not None or (search and search.strip()):
             unhydrated_visible = [
@@ -12868,6 +13025,7 @@ def _recommendation_rows(
                 followed_author_keys=followed_keys,
                 owned_only=clean_owned_only,
                 book_format=clean_book_format,
+                on_loan_only=clean_on_loan_only,
             )
         ]
     if similar_to_read is not None or similar_to_candidate is not None:
@@ -13043,6 +13201,7 @@ def recommendation_list(
     release_status: str | None = None,
     owned_only: bool = False,
     book_format: str | None = None,
+    on_loan_only: bool = False,
     sort: str | None = None,
     recommended_limit: int | None = None,
     identity_context=None,
@@ -13088,6 +13247,7 @@ def recommendation_list(
             release_status=release_status,
             owned_only=owned_only,
             book_format=book_format,
+            on_loan_only=on_loan_only,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -13114,6 +13274,7 @@ def recommendation_list(
                 author_familiarity=author_familiarity,
                 owned_only=owned_only,
                 book_format=book_format,
+                on_loan_only=on_loan_only,
                 identity_context=identity_context,
                 decision_index=decision_index,
                 suppressed_shelf_index=suppressed_shelf_index,
@@ -13152,6 +13313,7 @@ def recommendation_list(
             release_status=release_status,
             owned_only=owned_only,
             book_format=book_format,
+            on_loan_only=on_loan_only,
             sort=sort,
             identity_context=identity_context,
             decision_index=decision_index,
@@ -13172,6 +13334,7 @@ def recommendation_list(
         item["tags"] = normalize_personal_tags(_parse_json_list(item.get("tags")))
         item["owned"] = bool(item.get("owned"))
         item["book_format"] = normalize_book_format(item.get("book_format"))
+        item.setdefault("active_loan", None)
         item["explanation"] = normalize_explanation_items(
             _parse_json_list(item.get("explanation")),
             genres=item["genres"],
@@ -13214,6 +13377,7 @@ def recommendations(
     release_status: Annotated[str | None, Query()] = None,
     owned_only: Annotated[bool, Query()] = False,
     book_format: Annotated[str | None, Query()] = None,
+    on_loan_only: Annotated[bool, Query()] = False,
     sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
@@ -13276,6 +13440,7 @@ def recommendations(
         release_status=clean_release_status,
         owned_only=owned_only,
         book_format=clean_book_format,
+        on_loan_only=on_loan_only,
         sort=clean_sort,
         include_imported=status in {"saved", "imported", "all"},
         page_summary=page_summary,
@@ -13488,6 +13653,11 @@ def _mark_candidate_read_in_connection(
             review=target_review,
             source=target_source,
         )
+    promote_candidate_active_loan_to_read(
+        con,
+        candidate_id=int(candidate["id"]),
+        read_id=read_row_id,
+    )
     read = con.execute(
         "SELECT id,title,author,additional_authors,rating,read_at,source,isbn,openlibrary_work_id,created_at,review,tags,owned,book_format "
         "FROM reads WHERE id=?",
@@ -14161,6 +14331,61 @@ def update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
         "id": candidate_id,
         "owned": bool(next_owned),
         "book_format": next_book_format,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.put("/api/recommendations/{candidate_id}/loan")
+def upsert_candidate_loan(candidate_id: int, payload: BookLoanIn):
+    """Create or update the active loan on a candidate without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        loan = upsert_active_loan(
+            con,
+            candidate_id=candidate_id,
+            direction=payload.direction,
+            counterparty=payload.counterparty,
+            loaned_at=payload.loaned_at,
+            due_at=payload.due_at,
+            note=payload.note or "",
+        )
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "active_loan": loan,
+        "status": status,
+        "job_id": None,
+    }
+
+
+@app.post("/api/recommendations/{candidate_id}/loan/return")
+def return_candidate_loan(candidate_id: int):
+    """Mark the active loan on a candidate as returned without rescoring."""
+    if candidate_id <= 0:
+        raise HTTPException(404, "Candidate not found")
+    with transaction() as con:
+        existing = con.execute(
+            "SELECT id, status FROM candidates WHERE id=?",
+            (candidate_id,),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(404, "Candidate not found")
+        returned_loan = mark_active_loan_returned(con, candidate_id=candidate_id)
+        if returned_loan is None:
+            raise HTTPException(404, "No active loan found for this book")
+        status = str(existing["status"] or "")
+    return {
+        "id": candidate_id,
+        "active_loan": None,
+        "returned_loan": returned_loan,
         "status": status,
         "job_id": None,
     }
@@ -20030,6 +20255,7 @@ def api_recommendations(
     release_status: Annotated[str | None, Query()] = None,
     owned_only: Annotated[bool, Query()] = False,
     book_format: Annotated[str | None, Query()] = None,
+    on_loan_only: Annotated[bool, Query()] = False,
     sort: Annotated[str | None, Query()] = None,
     seed_run_id: Annotated[
         str | None,
@@ -20060,6 +20286,7 @@ def api_recommendations(
         release_status=release_status,
         owned_only=owned_only,
         book_format=book_format,
+        on_loan_only=on_loan_only,
         sort=sort,
         seed_run_id=seed_run_id,
     )
@@ -20068,6 +20295,26 @@ def api_recommendations(
 @api_v1.put("/recommendations/{candidate_id}/metadata")
 def api_update_candidate_metadata(candidate_id: int, payload: CandidateMetadataIn):
     return update_candidate_metadata(candidate_id, payload)
+
+
+@api_v1.put("/recommendations/{candidate_id}/loan")
+def api_upsert_candidate_loan(candidate_id: int, payload: BookLoanIn):
+    return upsert_candidate_loan(candidate_id, payload)
+
+
+@api_v1.post("/recommendations/{candidate_id}/loan/return")
+def api_return_candidate_loan(candidate_id: int):
+    return return_candidate_loan(candidate_id)
+
+
+@api_v1.put("/reading-history/{read_id}/loan")
+def api_upsert_reading_history_loan(read_id: int, payload: BookLoanIn):
+    return upsert_reading_history_loan(read_id, payload)
+
+
+@api_v1.post("/reading-history/{read_id}/loan/return")
+def api_return_reading_history_loan(read_id: int):
+    return return_reading_history_loan(read_id)
 
 
 @api_v1.post("/recommendations/bulk-feedback")

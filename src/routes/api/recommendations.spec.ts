@@ -30,6 +30,7 @@ import { GET } from "./recommendations/+server";
 afterEach(() => vi.clearAllMocks());
 
 const PAGE_BOOK_KEYS = [
+  "active_loan",
   "author",
   "book_format",
   "cover_url",
@@ -155,6 +156,7 @@ describe("recommendations endpoint", () => {
           tags: [],
           owned: false,
           book_format: null,
+          active_loan: null,
         },
       ],
       has_more: false,
@@ -229,6 +231,7 @@ describe("recommendations endpoint", () => {
       tags: [],
       owned: false,
       book_format: null,
+      active_loan: null,
     });
   });
 

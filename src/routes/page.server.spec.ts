@@ -187,6 +187,7 @@ describe("page actions", () => {
 
   it("loads recommendations without creating or forwarding a device cookie", async () => {
     const pageBookKeys = [
+      "active_loan",
       "author",
       "book_format",
       "cover_url",
@@ -348,6 +349,7 @@ describe("page actions", () => {
         tags: [],
         owned: false,
         book_format: null,
+        active_loan: null,
       },
     ]);
     expect(Object.keys(result.decisions[0]).sort()).toEqual(pageBookKeys);
@@ -387,6 +389,7 @@ describe("page actions", () => {
         tags: [],
         owned: false,
         book_format: null,
+        active_loan: null,
       },
     ]);
     expect(fetchMock.mock.calls[0][0]).toContain("/api/overview?recommendation_limit=24");

@@ -17,6 +17,7 @@ import {
   type ReadingHistoryCommittedPatch,
 } from "#lib/reading-history-ratings.js";
 import type { BookFormat } from "#lib/book-format.js";
+import type { BookLoan } from "#lib/book-loans.js";
 import type { ReadingHistoryItem } from "./types.js";
 
 export type CommittedReadingHistoryPatch = Partial<
@@ -350,7 +351,11 @@ export function markCachedReadingHistoryTags(
 export function markCachedReadingHistoryMetadata(
   cacheKey: object,
   id: number,
-  patch: { owned?: boolean; book_format?: BookFormat | null },
+  patch: {
+    owned?: boolean;
+    book_format?: BookFormat | null;
+    active_loan?: BookLoan | null;
+  },
 ) {
   const entry = readingHistoryCache.get(cacheKey);
   if (!entry || entry.items.length === 0) return;
@@ -364,9 +369,14 @@ export function markCachedReadingHistoryMetadata(
       patch.book_format !== undefined
         ? patch.book_format
         : (item.book_format ?? null);
+    const nextActiveLoan =
+      patch.active_loan !== undefined
+        ? patch.active_loan
+        : (item.active_loan ?? null);
     if (
       Boolean(item.owned) === nextOwned &&
-      (item.book_format ?? null) === nextFormat
+      (item.book_format ?? null) === nextFormat &&
+      (item.active_loan ?? null) === nextActiveLoan
     ) {
       continue;
     }
@@ -377,6 +387,7 @@ export function markCachedReadingHistoryMetadata(
       ...item,
       owned: nextOwned,
       book_format: nextFormat,
+      active_loan: nextActiveLoan,
     };
   }
   if (!nextItems) return;

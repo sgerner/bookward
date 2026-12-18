@@ -1,0 +1,470 @@
+from __future__ import annotations
+
+import csv
+import io
+import sqlite3
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+import pytest
+
+from auth_helpers import authenticated_headers
+
+from afterword_engine import database as db_module, profiles
+from afterword_engine.config import settings
+from afterword_engine.database import (
+    BOOK_LOANS_MIGRATION_VERSION,
+    MIGRATIONS,
+    OWNED_FORMAT_MIGRATION_VERSION,
+    connect,
+    initialize,
+    transaction,
+)
+from afterword_engine.library_export import (
+    LIBRARY_CSV_HEADERS,
+    build_library_export_payload,
+    export_library_csv,
+)
+from afterword_engine.main import app
+
+
+@pytest.fixture()
+def database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "book-loans.db"))
+    monkeypatch.setattr(settings, "backup_dir", str(tmp_path / "backups"))
+    initialize(seed_demo=False)
+    profiles.initialize_auth()
+    return settings.db
+
+
+def _insert_candidate(
+    *,
+    title: str,
+    author: str,
+    status: str = "saved",
+    owned: int = 0,
+    book_format: str | None = None,
+) -> int:
+    with transaction() as con:
+        cur = con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, normalized_key, owned, book_format) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                title,
+                author,
+                status,
+                f"{title.lower()}::{author.lower()}",
+                owned,
+                book_format,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def _insert_read(
+    *,
+    title: str,
+    author: str,
+    rating: float | None = 5.0,
+    owned: int = 1,
+    book_format: str | None = "print",
+) -> int:
+    with transaction() as con:
+        cur = con.execute(
+            "INSERT INTO reads "
+            "(title, author, rating, read_at, source, owned, book_format) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (title, author, rating, "2026-01-10", "manual", owned, book_format),
+        )
+        return int(cur.lastrowid)
+
+
+def test_migration_from_version_57_creates_book_loans_and_indexes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert BOOK_LOANS_MIGRATION_VERSION == 58
+    assert BOOK_LOANS_MIGRATION_VERSION == MIGRATIONS[-1][0]
+
+    db_path = tmp_path / "upgrade-57.db"
+    monkeypatch.setattr(settings, "db", str(db_path))
+    monkeypatch.setattr(settings, "backup_dir", "")
+
+    full_migrations = list(MIGRATIONS)
+    monkeypatch.setattr(
+        db_module,
+        "MIGRATIONS",
+        [entry for entry in full_migrations if entry[0] <= OWNED_FORMAT_MIGRATION_VERSION],
+    )
+    initialize(seed_demo=False)
+
+    with connect() as before_con:
+        tables_before = {
+            row["name"]
+            for row in before_con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "book_loans" not in tables_before
+
+    monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
+    initialize(seed_demo=False)
+
+    with connect() as check_con:
+        tables = {
+            row["name"]
+            for row in check_con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "book_loans" in tables
+
+        columns = {
+            row["name"]
+            for row in check_con.execute("PRAGMA table_info(book_loans)").fetchall()
+        }
+        assert columns == {
+            "id",
+            "candidate_id",
+            "read_id",
+            "direction",
+            "counterparty",
+            "loaned_at",
+            "due_at",
+            "returned_at",
+            "note",
+            "created_at",
+            "updated_at",
+        }
+
+        indexes = {
+            row["name"]
+            for row in check_con.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='book_loans'"
+            ).fetchall()
+        }
+        assert {
+            "idx_book_loans_candidate_id",
+            "idx_book_loans_read_id",
+            "idx_book_loans_returned_at",
+            "idx_book_loans_active_candidate",
+            "idx_book_loans_active_read",
+        }.issubset(indexes)
+
+        applied = {
+            int(row["version"])
+            for row in check_con.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+        assert BOOK_LOANS_MIGRATION_VERSION in applied
+
+
+def test_active_loan_uniqueness_and_historical_loans(database: str) -> None:
+    candidate_id = _insert_candidate(title="Piranesi", author="Susanna Clarke")
+    read_id = _insert_read(title="Dune", author="Frank Herbert")
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO book_loans (candidate_id, direction, counterparty, loaned_at) "
+            "VALUES (?, 'borrowed', 'Public Library', '2026-12-01')",
+            (candidate_id,),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO book_loans (candidate_id, direction, counterparty, loaned_at) "
+                "VALUES (?, 'lent', 'Alex', '2026-12-02')",
+                (candidate_id,),
+            )
+        # Returned loans do not block creating a new active loan.
+        con.execute(
+            "UPDATE book_loans SET returned_at='2026-12-10' WHERE candidate_id=?",
+            (candidate_id,),
+        )
+        con.execute(
+            "INSERT INTO book_loans (candidate_id, direction, counterparty, loaned_at) "
+            "VALUES (?, 'lent', 'Sam', '2026-12-11')",
+            (candidate_id,),
+        )
+
+        con.execute(
+            "INSERT INTO book_loans (read_id, direction, counterparty, loaned_at) "
+            "VALUES (?, 'lent', 'Jamie', '2026-12-01')",
+            (read_id,),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO book_loans (read_id, direction, counterparty, loaned_at) "
+                "VALUES (?, 'lent', 'Taylor', '2026-12-03')",
+                (read_id,),
+            )
+
+
+def test_candidate_and_read_loan_endpoints_and_no_rescoring(database: str) -> None:
+    candidate_id = _insert_candidate(title="The Dispossessed", author="Ursula K. Le Guin")
+    other_candidate_id = _insert_candidate(title="Lathe of Heaven", author="Ursula K. Le Guin")
+    read_id = _insert_read(title="The Left Hand of Darkness", author="Ursula K. Le Guin")
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        # Validation failures
+        bad_dir = client.put(
+            f"/api/recommendations/{candidate_id}/loan",
+            json={"direction": "stolen", "counterparty": "Library"},
+            headers=headers,
+        )
+        assert bad_dir.status_code == 400
+
+        empty_cp = client.put(
+            f"/api/recommendations/{candidate_id}/loan",
+            json={"direction": "borrowed", "counterparty": "   "},
+            headers=headers,
+        )
+        assert empty_cp.status_code == 400
+
+        bad_date = client.put(
+            f"/api/recommendations/{candidate_id}/loan",
+            json={
+                "direction": "borrowed",
+                "counterparty": "Libby",
+                "loaned_at": "12/18/2026",
+            },
+            headers=headers,
+        )
+        assert bad_date.status_code == 400
+
+        bad_due = client.put(
+            f"/api/recommendations/{candidate_id}/loan",
+            json={
+                "direction": "borrowed",
+                "counterparty": "Libby",
+                "loaned_at": "2026-12-01",
+                "due_at": "2026-02-30",
+            },
+            headers=headers,
+        )
+        assert bad_due.status_code == 400
+
+        # Create active loan on shortlist candidate
+        created = client.put(
+            f"/api/recommendations/{candidate_id}/loan",
+            json={
+                "direction": "borrowed",
+                "counterparty": "  Seattle Public Library  ",
+                "loaned_at": "2026-12-10",
+                "due_at": "2026-12-22",
+                "note": "  Libby 14-day checkout  ",
+            },
+            headers=headers,
+        )
+        assert created.status_code == 200
+        body = created.json()
+        assert body["job_id"] is None
+        assert body["active_loan"]["direction"] == "borrowed"
+        assert body["active_loan"]["counterparty"] == "Seattle Public Library"
+        assert body["active_loan"]["loaned_at"] == "2026-12-10"
+        assert body["active_loan"]["due_at"] == "2026-12-22"
+        assert body["active_loan"]["note"] == "Libby 14-day checkout"
+        assert body["active_loan"]["returned_at"] is None
+
+        # Update existing active loan in place
+        updated = client.put(
+            f"/api/recommendations/{candidate_id}/loan",
+            json={
+                "direction": "borrowed",
+                "counterparty": "Seattle Public Library",
+                "loaned_at": "2026-12-10",
+                "due_at": "2026-12-24",
+                "note": "Renewed",
+            },
+            headers=headers,
+        )
+        assert updated.status_code == 200
+        assert updated.json()["active_loan"]["id"] == body["active_loan"]["id"]
+        assert updated.json()["active_loan"]["due_at"] == "2026-12-24"
+
+        # Filter shortlist by on_loan_only=true
+        filtered = client.get(
+            "/api/recommendations?status=saved&on_loan_only=true",
+            headers=headers,
+        )
+        assert filtered.status_code == 200
+        items = filtered.json()
+        assert [item["id"] for item in items] == [candidate_id]
+        assert items[0]["active_loan"]["counterparty"] == "Seattle Public Library"
+
+        # Without filter, both appear and the other has active_loan=None
+        unfiltered = client.get("/api/recommendations?status=saved", headers=headers)
+        assert unfiltered.status_code == 200
+        by_id = {item["id"]: item for item in unfiltered.json()}
+        assert by_id[candidate_id]["active_loan"]["due_at"] == "2026-12-24"
+        assert by_id[other_candidate_id]["active_loan"] is None
+
+        # Create active loan on reading history item
+        read_loan = client.put(
+            f"/api/reading-history/{read_id}/loan",
+            json={
+                "direction": "lent",
+                "counterparty": "Maya",
+                "loaned_at": "2026-12-12",
+                "due_at": "2026-12-21",
+                "note": "Paperback copy",
+            },
+            headers=headers,
+        )
+        assert read_loan.status_code == 200
+        assert read_loan.json()["job_id"] is None
+        assert read_loan.json()["active_loan"]["direction"] == "lent"
+        assert read_loan.json()["active_loan"]["counterparty"] == "Maya"
+
+        history_resp = client.get("/api/reading-history", headers=headers)
+        assert history_resp.status_code == 200
+        history_by_id = {item["id"]: item for item in history_resp.json()}
+        assert history_by_id[read_id]["active_loan"]["counterparty"] == "Maya"
+
+        # Mark read loan returned
+        ret_resp = client.post(
+            f"/api/reading-history/{read_id}/loan/return",
+            headers=headers,
+        )
+        assert ret_resp.status_code == 200
+        assert ret_resp.json()["active_loan"] is None
+        assert ret_resp.json()["returned_loan"]["returned_at"] is not None
+        assert ret_resp.json()["job_id"] is None
+
+        history_after = client.get("/api/reading-history", headers=headers)
+        assert history_after.status_code == 200
+        assert {i["id"]: i for i in history_after.json()}[read_id]["active_loan"] is None
+
+        # Marking returned again returns 404
+        ret_again = client.post(
+            f"/api/reading-history/{read_id}/loan/return",
+            headers=headers,
+        )
+        assert ret_again.status_code == 404
+
+        # Verify no background rescoring jobs were enqueued
+        with connect() as con:
+            job_count = con.execute("SELECT COUNT(*) AS c FROM jobs").fetchone()["c"]
+            assert job_count == 0
+
+
+def test_shortlist_to_read_promotion_preserves_active_loan(database: str) -> None:
+    candidate_id = _insert_candidate(
+        title="A Memory Called Empire",
+        author="Arkady Martine",
+        status="saved",
+        owned=0,
+        book_format="ebook",
+    )
+
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        loan_resp = client.put(
+            f"/api/recommendations/{candidate_id}/loan",
+            json={
+                "direction": "borrowed",
+                "counterparty": "Brooklyn Public Library",
+                "loaned_at": "2026-12-05",
+                "due_at": "2026-12-26",
+                "note": "Libby hold",
+            },
+            headers=headers,
+        )
+        assert loan_resp.status_code == 200
+        original_loan_id = loan_resp.json()["active_loan"]["id"]
+
+        # Promote shortlist candidate to Reading History via mark-read
+        mark_read = client.post(
+            f"/api/recommendations/{candidate_id}/read",
+            json={"rating": 5.0},
+            headers=headers,
+        )
+        assert mark_read.status_code == 200
+
+        history = client.get("/api/reading-history", headers=headers).json()
+        promoted = next(item for item in history if item["title"] == "A Memory Called Empire")
+        assert promoted["active_loan"] is not None
+        assert promoted["active_loan"]["id"] == original_loan_id
+        assert promoted["active_loan"]["candidate_id"] == candidate_id
+        assert promoted["active_loan"]["read_id"] == promoted["id"]
+        assert promoted["active_loan"]["direction"] == "borrowed"
+        assert promoted["active_loan"]["counterparty"] == "Brooklyn Public Library"
+        assert promoted["active_loan"]["loaned_at"] == "2026-12-05"
+        assert promoted["active_loan"]["due_at"] == "2026-12-26"
+
+        # Reader can mark it returned from Reading History
+        returned = client.post(
+            f"/api/reading-history/{promoted['id']}/loan/return",
+            headers=headers,
+        )
+        assert returned.status_code == 200
+        assert returned.json()["active_loan"] is None
+
+
+def test_library_exports_include_active_loans_and_neutralize_csv_formulas(
+    database: str,
+) -> None:
+    read_id = _insert_read(title="Hyperion", author="Dan Simmons")
+    cand_id = _insert_candidate(title="Babel", author="R. F. Kuang")
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO book_loans "
+            "(read_id, direction, counterparty, loaned_at, due_at, note) "
+            "VALUES (?, 'lent', '=CMD|\"/C calc\"!A0', '2026-12-01', '2026-12-20', '+SUM(1,2) note')",
+            (read_id,),
+        )
+        con.execute(
+            "INSERT INTO book_loans "
+            "(candidate_id, direction, counterparty, loaned_at, due_at, note) "
+            "VALUES (?, 'borrowed', '@Libby', '2026-12-10', '2026-12-24', '-check due date')",
+            (cand_id,),
+        )
+
+    payload = build_library_export_payload()
+    read_export = next(r for r in payload["reads"] if r["title"] == "Hyperion")
+    assert read_export["active_loan"] == {
+        "direction": "lent",
+        "counterparty": '=CMD|"/C calc"!A0',
+        "loaned_at": "2026-12-01",
+        "due_at": "2026-12-20",
+        "note": "+SUM(1,2) note",
+    }
+    shortlist_export = next(s for s in payload["shortlist"] if s["title"] == "Babel")
+    assert shortlist_export["active_loan"] == {
+        "direction": "borrowed",
+        "counterparty": "@Libby",
+        "loaned_at": "2026-12-10",
+        "due_at": "2026-12-24",
+        "note": "-check due date",
+    }
+
+    csv_text = export_library_csv(payload)
+    rows = list(csv.reader(io.StringIO(csv_text)))
+    assert tuple(rows[0]) == LIBRARY_CSV_HEADERS
+    assert LIBRARY_CSV_HEADERS[-5:] == (
+        "Loan Direction",
+        "Loan Counterparty",
+        "Loaned At",
+        "Loan Due At",
+        "Loan Note",
+    )
+
+    by_title = {row[0]: row for row in rows[1:]}
+    hyperion_row = by_title["Hyperion"]
+    assert hyperion_row[-5:] == [
+        "lent",
+        "'=CMD|\"/C calc\"!A0",
+        "2026-12-01",
+        "2026-12-20",
+        "'+SUM(1,2) note",
+    ]
+    babel_row = by_title["Babel"]
+    assert babel_row[-5:] == [
+        "borrowed",
+        "'@Libby",
+        "2026-12-10",
+        "2026-12-24",
+        "'-check due date",
+    ]

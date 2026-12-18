@@ -166,6 +166,7 @@ READ_COMPLETIONS_MIGRATION_VERSION = 54
 SHORTLIST_POSITION_MIGRATION_VERSION = 55
 FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION = 56
 OWNED_FORMAT_MIGRATION_VERSION = 57
+BOOK_LOANS_MIGRATION_VERSION = 58
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2508,6 +2509,36 @@ MIGRATIONS = [
         ALTER TABLE reads ADD COLUMN book_format TEXT;
         ALTER TABLE candidates ADD COLUMN owned INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE candidates ADD COLUMN book_format TEXT;
+        """,
+    ),
+    (
+        BOOK_LOANS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS book_loans (
+            id INTEGER PRIMARY KEY,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            direction TEXT NOT NULL CHECK(direction IN ('lent', 'borrowed')),
+            counterparty TEXT NOT NULL,
+            loaned_at TEXT NOT NULL,
+            due_at TEXT,
+            returned_at TEXT,
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_book_loans_candidate_id
+            ON book_loans(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_book_loans_read_id
+            ON book_loans(read_id);
+        CREATE INDEX IF NOT EXISTS idx_book_loans_returned_at
+            ON book_loans(returned_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_loans_active_candidate
+            ON book_loans(candidate_id)
+            WHERE returned_at IS NULL AND candidate_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_loans_active_read
+            ON book_loans(read_id)
+            WHERE returned_at IS NULL AND read_id IS NOT NULL;
         """,
     ),
 ]
