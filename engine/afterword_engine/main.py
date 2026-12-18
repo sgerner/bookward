@@ -4004,7 +4004,7 @@ def make_backup(payload: Annotated[BackupCreateIn | None, Body()] = None):
     except RecoveryHoldError as exc:
         raise HTTPException(409, str(exc)) from exc
     except BackupError as exc:
-        raise HTTPException(500, str(exc)) from exc
+        raise HTTPException(400, safe_error_message(exc, limit=240)) from exc
     return {"backup": created, "status": backup_status()}
 
 

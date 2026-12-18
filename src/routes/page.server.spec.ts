@@ -4742,6 +4742,37 @@ describe("page actions", () => {
     );
   });
 
+  it("preserves HTTP 400 BackupError guidance from createBackup instead of engine unavailable", async () => {
+    const backupGuidance =
+      "Could not write to the private Bookward backup directory. Check container write permissions on the mounted backup path.";
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: backupGuidance }), {
+        status: 400,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await actions.createBackup!({
+      request: new Request("http://afterword.test", {
+        method: "POST",
+        body: new FormData(),
+      }),
+    } as never);
+
+    expect(result).toMatchObject({
+      status: 400,
+      data: { message: backupGuidance },
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://127.0.0.1:8000/api/backups/create",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({}),
+      }),
+    );
+  });
+
   it("propagates HTTP 409 when restoring a candidate from a disabled source", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
