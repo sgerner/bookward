@@ -81,6 +81,9 @@ def test_filter_presets_add_get_and_delete_round_trip():
             "source_id": 7,
             "sort": None,
             "tag": "",
+            "owned_only": False,
+            "book_format": "",
+            "search_mode": "literal",
         }
 
         added_saved = client.post(
@@ -105,6 +108,9 @@ def test_filter_presets_add_get_and_delete_round_trip():
             "source_id": None,
             "sort": "oldest_saved",
             "tag": "staff-picks",
+            "owned_only": False,
+            "book_format": "",
+            "search_mode": "literal",
         }
 
         reloaded = client.get("/api/settings", headers=headers)
@@ -373,3 +379,133 @@ def test_filter_presets_allow_custom_shortlist_sort_and_preserve_stored_presets(
     assert parsed[0]["filters"]["sort"] == "custom"
     assert parsed[1]["filters"]["sort"] == "custom"
     assert parsed[2]["filters"]["sort"] is None
+
+
+def test_filter_presets_persist_owned_format_and_search_mode_with_validation():
+    with TestClient(main.app) as client:
+        headers = authenticated_headers()
+
+        # Shortlist persists owned_only, book_format, and search_mode
+        added_saved = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Owned ebooks semantic",
+                "view": "saved",
+                "filters": {
+                    "q": "cozy space station",
+                    "owned_only": True,
+                    "book_format": " EBOOK ",
+                    "search_mode": " SEMANTIC ",
+                },
+            },
+        )
+        assert added_saved.status_code == 200
+        saved_filters = added_saved.json()["preset"]["filters"]
+        assert saved_filters["owned_only"] is True
+        assert saved_filters["book_format"] == "ebook"
+        assert saved_filters["search_mode"] == "semantic"
+
+        # Discover persists search_mode and normalizes owned_only and book_format
+        added_discover = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Semantic discover",
+                "view": "discover",
+                "filters": {
+                    "q": "found family",
+                    "owned_only": True,
+                    "book_format": "ebook",
+                    "search_mode": "semantic",
+                },
+            },
+        )
+        assert added_discover.status_code == 200
+        discover_filters = added_discover.json()["preset"]["filters"]
+        assert discover_filters["owned_only"] is False
+        assert discover_filters["book_format"] == ""
+        assert discover_filters["search_mode"] == "semantic"
+
+        # Invalid book_format on saved returns HTTP 400
+        bad_format = client.post(
+            "/api/settings/filter-presets",
+            headers=headers,
+            json={
+                "operation": "add",
+                "name": "Invalid format",
+                "view": "saved",
+                "filters": {"book_format": "hardcover"},
+            },
+        )
+        assert bad_format.status_code == 400
+        assert "format" in bad_format.json()["detail"].lower()
+
+        # Invalid search_mode on both views returns HTTP 400
+        for view_name in ("saved", "discover"):
+            bad_mode = client.post(
+                "/api/settings/filter-presets",
+                headers=headers,
+                json={
+                    "operation": "add",
+                    "name": f"Invalid mode {view_name}",
+                    "view": view_name,
+                    "filters": {"search_mode": "fuzzy"},
+                },
+            )
+            assert bad_mode.status_code == 400
+            assert "search mode" in bad_mode.json()["detail"].lower()
+
+        # Round-trip reload via GET /api/settings preserves all three fields
+        reloaded = client.get("/api/settings", headers=headers)
+        assert reloaded.status_code == 200
+        by_name = {p["name"]: p for p in reloaded.json()["saved_filter_presets"]}
+        assert by_name["Owned ebooks semantic"]["filters"]["owned_only"] is True
+        assert by_name["Owned ebooks semantic"]["filters"]["book_format"] == "ebook"
+        assert by_name["Owned ebooks semantic"]["filters"]["search_mode"] == "semantic"
+        assert by_name["Semantic discover"]["filters"]["owned_only"] is False
+        assert by_name["Semantic discover"]["filters"]["book_format"] == ""
+        assert by_name["Semantic discover"]["filters"]["search_mode"] == "semantic"
+
+    # Legacy 12-field presets parse cleanly with backward-compatible defaults
+    legacy_parsed = database.parse_saved_filter_presets(
+        [
+            {
+                "id": "legacy-saved",
+                "name": "Legacy saved",
+                "view": "saved",
+                "filters": {
+                    "q": "chambers",
+                    "genre": "Sci-Fi",
+                    "exclude_genres": [],
+                    "published_after": None,
+                    "published_before": None,
+                    "length": "short",
+                    "series_mode": "all",
+                    "author_familiarity": "all",
+                    "release_status": "all",
+                    "source_id": None,
+                    "sort": "score",
+                    "tag": "",
+                },
+            },
+            {
+                "id": "invalid-format-stored",
+                "name": "Invalid format stored",
+                "view": "saved",
+                "filters": {"book_format": "papyrus"},
+            },
+            {
+                "id": "invalid-mode-stored",
+                "name": "Invalid mode stored",
+                "view": "discover",
+                "filters": {"search_mode": "vector"},
+            },
+        ]
+    )
+    assert [preset["id"] for preset in legacy_parsed] == ["legacy-saved"]
+    assert legacy_parsed[0]["filters"]["owned_only"] is False
+    assert legacy_parsed[0]["filters"]["book_format"] == ""
+    assert legacy_parsed[0]["filters"]["search_mode"] == "literal"

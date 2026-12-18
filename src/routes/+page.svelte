@@ -3944,6 +3944,9 @@
         source_id: null,
         sort: shortlistSort,
         tag: savedTag.trim(),
+        owned_only: savedOwnedOnly,
+        book_format: savedBookFormat,
+        search_mode: savedSearchMode,
       };
     }
     return {
@@ -3959,13 +3962,22 @@
       source_id: effectiveDiscoverSourceId,
       sort: discoverSort !== "score" ? discoverSort : null,
       tag: "",
+      owned_only: false,
+      book_format: "",
+      search_mode: discoverSearchMode,
     };
   }
   function applySavedFilterPreset(preset: SavedFilterPreset) {
     recommendationsImmediate = false;
     const f = preset.filters;
+    const nextSearchMode = readSearchMode(f.search_mode);
     if (preset.view === "saved") {
       savedSearch = f.q;
+      savedSearchMode = nextSearchMode;
+      if (nextSearchMode === "literal") {
+        savedSemanticMeta = null;
+        savedSemanticError = "";
+      }
       savedGenre = f.genre;
       savedExcludedGenres = [...f.exclude_genres];
       savedPublishedAfterInput =
@@ -3977,9 +3989,12 @@
       savedAuthorFamiliarity = readAuthorFamiliarity(f.author_familiarity);
       savedReleaseStatus = readReleaseStatus(f.release_status);
       savedTag = f.tag ?? "";
+      savedOwnedOnly = Boolean(f.owned_only);
+      savedBookFormat = normalizeBookFormatFilter(f.book_format);
       shortlistSort = normalizeShortlistSort(f.sort);
       syncViewFilterUrl("saved", {
         searchQuery: f.q,
+        searchMode: nextSearchMode,
         genre: f.genre,
         excludeGenres: f.exclude_genres,
         publishedAfter: f.published_after,
@@ -3989,6 +4004,8 @@
         authorFamiliarity: savedAuthorFamiliarity,
         releaseStatus: savedReleaseStatus,
         tag: savedTag,
+        ownedOnly: savedOwnedOnly,
+        bookFormat: savedBookFormat,
         shortlistSort: normalizeShortlistSort(f.sort),
       });
       notifications.announceSuccess(`Applied "${preset.name}" view.`);
@@ -4002,6 +4019,10 @@
     similarToCandidate = null;
     discoverSimilarAnchor = null;
     discoverSearch = f.q;
+    discoverSearchMode = nextSearchMode;
+    if (nextSearchMode === "literal") {
+      discoverSemanticSearch = null;
+    }
     discoverGenre = f.genre;
     discoverExcludedGenres = [...f.exclude_genres];
     discoverPublishedAfterInput =
@@ -4029,6 +4050,7 @@
     }
     syncViewFilterUrl("discover", {
       searchQuery: f.q,
+      searchMode: nextSearchMode,
       genre: f.genre,
       excludeGenres: f.exclude_genres,
       publishedAfter: f.published_after,

@@ -19542,6 +19542,9 @@ class SavedFilterPresetFiltersIn(BaseModel):
     source_id: int | None = None
     sort: str | None = None
     tag: str = Field(default="", max_length=40)
+    owned_only: bool = False
+    book_format: str = Field(default="", max_length=32)
+    search_mode: str = Field(default="literal", max_length=32)
 
 
 class SavedFilterPresetMutationIn(BaseModel):

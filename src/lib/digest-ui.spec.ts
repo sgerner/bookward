@@ -411,6 +411,9 @@ describe("digest settings dirty guard and action controls", () => {
           source_id: null,
           sort: null,
           tag: "",
+          owned_only: false,
+          book_format: "",
+          search_mode: "literal",
         },
       }),
     ).toBe("Upcoming · Read authors · Matches your Discover saved view");
@@ -433,8 +436,63 @@ describe("digest settings dirty guard and action controls", () => {
           source_id: null,
           sort: null,
           tag: "",
+          owned_only: false,
+          book_format: "",
+          search_mode: "literal",
         },
       }),
     ).toBe("Upcoming · Followed authors · Matches your Discover saved view");
+
+    expect(
+      formatDigestPresetSummary({
+        id: "semantic-cozy-sci-fi",
+        name: "Semantic cozy sci-fi",
+        view: "discover",
+        filters: {
+          q: "found family on a spaceship",
+          genre: "Sci-Fi",
+          exclude_genres: [],
+          published_after: null,
+          published_before: null,
+          length: "",
+          series_mode: "all",
+          author_familiarity: "all",
+          release_status: "all",
+          source_id: null,
+          sort: null,
+          tag: "",
+          owned_only: false,
+          book_format: "",
+          search_mode: "semantic",
+        },
+      }),
+    ).toBe(
+      "Sci-Fi · Semantic search “found family on a spaceship” · Matches your Discover saved view",
+    );
+
+    expect(
+      formatDigestPresetSummary({
+        id: "semantic-empty-query",
+        name: "Semantic empty query",
+        view: "discover",
+        filters: {
+          q: "",
+          genre: "Sci-Fi",
+          exclude_genres: [],
+          published_after: null,
+          published_before: null,
+          length: "",
+          series_mode: "all",
+          author_familiarity: "all",
+          release_status: "all",
+          source_id: null,
+          sort: null,
+          tag: "",
+          owned_only: false,
+          book_format: "",
+          search_mode: "semantic",
+        },
+      }),
+    ).toBe("Sci-Fi · Matches your Discover saved view");
   });
 });
