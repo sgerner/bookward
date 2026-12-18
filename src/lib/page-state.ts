@@ -738,6 +738,8 @@ export function buildDiscoverFilterKey(params: {
   authorFamiliarityKey?: string | null;
   releaseStatusKey?: string | null;
   sortKey?: string | null;
+  ownedOnly?: boolean | null;
+  bookFormat?: BookFormatFilter | string | null;
 }): string {
   const search = (params.search ?? "").trim().toLowerCase();
   const searchMode = readSearchMode(params.searchMode);
@@ -758,7 +760,9 @@ export function buildDiscoverFilterKey(params: {
   const authorFamiliarityKey = params.authorFamiliarityKey ?? "";
   const releaseStatusKey = params.releaseStatusKey ?? "";
   const sortKey = params.sortKey ?? "";
-  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${sortKey}`;
+  const ownedKey = params.ownedOnly ? "1" : "";
+  const formatKey = normalizeBookFormatFilter(params.bookFormat);
+  const baseKey = `${search}\u0000${genre}\u0000${sourceId}\u0000${similar}\u0000${excludeKey}\u0000${yearKey}\u0000${lengthKey}\u0000${seriesKey}\u0000${authorFamiliarityKey}\u0000${releaseStatusKey}\u0000${sortKey}\u0000${ownedKey}\u0000${formatKey}`;
   return search && searchMode === "semantic" ? `${baseKey}\u0000semantic` : baseKey;
 }
 
@@ -2081,6 +2085,8 @@ export type PagedRecommendationsQuery = {
   publishedAfter?: number | null;
   publishedBefore?: number | null;
   releaseStatus?: ReleaseStatus;
+  ownedOnly?: boolean;
+  bookFormat?: BookFormatFilter | string | null;
   sort?: DiscoverSort;
 };
 
@@ -2181,6 +2187,13 @@ export function buildRecommendationsSearchParams(
   const releaseStatus = readReleaseStatus(query.releaseStatus);
   if (releaseStatus !== "all") {
     params.set("release_status", releaseStatus);
+  }
+  if (query.ownedOnly === true) {
+    params.set("owned_only", "true");
+  }
+  const bookFormat = normalizeBookFormatFilter(query.bookFormat);
+  if (bookFormat) {
+    params.set("book_format", bookFormat);
   }
   const sort = normalizeDiscoverSort(query.sort);
   if (sort !== "score") {

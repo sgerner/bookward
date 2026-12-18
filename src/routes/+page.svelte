@@ -259,6 +259,7 @@
     type DecisionFilter,
     type HydratedOverviewSlices,
     type HydrationTarget,
+    type PagedRecommendationsQuery,
     type ReadHistoryDelta,
     type RecommendationsStatus,
     type ReleaseStatus,
@@ -1019,9 +1020,13 @@
   let discoverSemanticSearch = $state<SemanticSearchMeta | null>(
     initialHydratedDiscoverFilteredSliceCandidate?.semantic_search ?? null,
   );
+  const SAVED_SEMANTIC_PAGE_SIZE = 24;
   let savedSemanticBooks = $state<PageBook[]>([]);
   let savedSemanticMeta = $state<SemanticSearchMeta | null>(null);
   let savedSemanticLoadedKey = $state("");
+  let savedSemanticOffset = $state(0);
+  let savedSemanticHasMore = $state(false);
+  let savedSemanticPending = $state(false);
   let savedSemanticLoading = $state(false);
   let savedSemanticError = $state("");
   let savedSemanticAbortController: AbortController | null = null;
@@ -1478,6 +1483,9 @@
       savedSearchMode = nextMode;
       if (nextMode === "literal") {
         savedSemanticMeta = null;
+        savedSemanticHasMore = false;
+        savedSemanticOffset = 0;
+        savedSemanticPending = false;
         savedSemanticError = "";
       }
       syncViewFilterUrl("saved", { searchMode: nextMode });
@@ -3317,19 +3325,26 @@
         savedAuthorFamiliarity !== "all" ? savedAuthorFamiliarity : "",
       releaseStatusKey:
         savedReleaseStatus !== "all" ? savedReleaseStatus : "",
+      ownedOnly: savedOwnedOnly,
+      bookFormat: savedBookFormat,
     });
   });
   const shortlistBooks = $derived.by(() => {
-    if (
-      activeSavedSemanticKey !== "" &&
-      savedSemanticLoadedKey === activeSavedSemanticKey &&
-      !savedSemanticError
-    ) {
+    if (activeSavedSemanticKey !== "") {
+      if (savedSemanticLoadedKey !== activeSavedSemanticKey) {
+        return [];
+      }
       const reconciled = savedSemanticBooks
         .map(withStatusOverride)
         .filter((book) => book.status === "saved" || book.status === "imported")
         .filter((book) =>
           !savedTag.trim() ? true : hasPersonalTag(book.tags ?? [], savedTag),
+        )
+        .filter((book) => (!savedOwnedOnly ? true : Boolean(book.owned)))
+        .filter((book) =>
+          !savedBookFormat
+            ? true
+            : normalizeBookFormat(book.book_format) === savedBookFormat,
         );
       if (savedSemanticMeta?.effective_mode === "semantic") {
         return reconciled;
@@ -4607,6 +4622,12 @@
     discoverSession.abortFiltered();
     decisionQueryAbortController?.abort();
     decisionQueryAbortController = null;
+    if (savedSemanticDebounceTimer) {
+      clearTimeout(savedSemanticDebounceTimer);
+      savedSemanticDebounceTimer = null;
+    }
+    savedSemanticAbortController?.abort();
+    savedSemanticAbortController = null;
     const activeUndoIds = collectActiveUndoBookIds();
     const prevUndoCandidateSlices =
       activeUndoIds.size > 0
@@ -4659,6 +4680,14 @@
     decisionsHasMoreOverride = null;
     decisionsLoading = false;
     decisionsLoadError = "";
+    savedSemanticBooks = [];
+    savedSemanticMeta = null;
+    savedSemanticLoadedKey = "";
+    savedSemanticOffset = 0;
+    savedSemanticHasMore = false;
+    savedSemanticPending = false;
+    savedSemanticLoading = false;
+    savedSemanticError = "";
     detachedBooks = retainActiveUndoDetachedBooks({
       activeUndoBookIds: activeUndoIds,
       previousBooks: prevUndoCandidateSlices,
@@ -9039,6 +9068,199 @@
     }
   }
 
+  type SavedSemanticSnapshot = {
+    key: string;
+    searchQuery: string;
+    genre: string;
+    excludeGenres: string[];
+    publishedAfter: number | null;
+    publishedBefore: number | null;
+    length: BookLengthBucket;
+    seriesMode: SeriesMode;
+    authorFamiliarity: AuthorFamiliarity;
+    releaseStatus: ReleaseStatus;
+    ownedOnly: boolean;
+    bookFormat: BookFormatFilter;
+  };
+
+  function buildSavedSemanticSnapshot(key = activeSavedSemanticKey): SavedSemanticSnapshot {
+    return {
+      key,
+      searchQuery: savedSearch.trim(),
+      genre: savedGenre.trim(),
+      excludeGenres: [...savedExcludedGenres],
+      publishedAfter: savedPublishedAfter,
+      publishedBefore: savedPublishedBefore,
+      length: savedLength,
+      seriesMode: savedSeriesMode,
+      authorFamiliarity: savedAuthorFamiliarity,
+      releaseStatus: savedReleaseStatus,
+      ownedOnly: savedOwnedOnly,
+      bookFormat: savedBookFormat,
+    };
+  }
+
+  function buildSavedSemanticQuery(
+    snapshot: SavedSemanticSnapshot,
+    offset: number,
+  ): PagedRecommendationsQuery {
+    const normalizedLength = normalizeBookLength(snapshot.length);
+    return {
+      status: "saved",
+      limit: SAVED_SEMANTIC_PAGE_SIZE,
+      offset,
+      search: snapshot.searchQuery,
+      searchMode: "semantic",
+      genre: snapshot.genre,
+      ...(normalizedLength ? { length: normalizedLength } : {}),
+      ...(snapshot.excludeGenres.length > 0
+        ? { excludeGenres: snapshot.excludeGenres }
+        : {}),
+      ...(snapshot.seriesMode !== "all"
+        ? { seriesMode: snapshot.seriesMode }
+        : {}),
+      ...(snapshot.authorFamiliarity !== "all"
+        ? { authorFamiliarity: snapshot.authorFamiliarity }
+        : {}),
+      ...(snapshot.publishedAfter !== null
+        ? { publishedAfter: snapshot.publishedAfter }
+        : {}),
+      ...(snapshot.publishedBefore !== null
+        ? { publishedBefore: snapshot.publishedBefore }
+        : {}),
+      ...(snapshot.releaseStatus !== "all"
+        ? { releaseStatus: snapshot.releaseStatus }
+        : {}),
+      ...(snapshot.ownedOnly ? { ownedOnly: true } : {}),
+      ...(snapshot.bookFormat ? { bookFormat: snapshot.bookFormat } : {}),
+    };
+  }
+
+  function fetchInitialSavedSemantic(snapshot: SavedSemanticSnapshot) {
+    const capturedProfileId = data.user?.profile_id ?? "";
+    return runPagedRecommendationsRequest<PageBook>({
+      query: buildSavedSemanticQuery(snapshot, 0),
+      headers: profileHeaders,
+      fallbackError: "Shortlist search could not be loaded.",
+      getController: () => savedSemanticAbortController,
+      setController: (controller) => {
+        savedSemanticAbortController = controller;
+      },
+      setLoading: (loading) => {
+        savedSemanticLoading = loading;
+      },
+      setError: (message) => {
+        savedSemanticError = message;
+      },
+      isCurrent: () =>
+        activeView === "saved" &&
+        activeSavedSemanticKey === snapshot.key &&
+        (data.user?.profile_id ?? "") === capturedProfileId,
+      onSuccess: (result) => {
+        savedSemanticBooks = result.items;
+        savedSemanticMeta = result.semanticSearch ?? null;
+        savedSemanticOffset = result.items.length;
+        savedSemanticHasMore = result.items.length > 0 && result.hasMore;
+        savedSemanticLoadedKey = snapshot.key;
+        savedSemanticPending = false;
+        savedSemanticError = "";
+        recommendationsImmediate = true;
+      },
+      onError: () => {
+        savedSemanticBooks = [];
+        savedSemanticMeta = null;
+        savedSemanticOffset = 0;
+        savedSemanticHasMore = false;
+        savedSemanticLoadedKey = "";
+        savedSemanticPending = false;
+      },
+    });
+  }
+
+  function retrySavedSemantic() {
+    const key = activeSavedSemanticKey;
+    if (!key || !hydratedSlices.saved || savedSemanticLoading) return;
+    if (savedSemanticDebounceTimer) {
+      clearTimeout(savedSemanticDebounceTimer);
+      savedSemanticDebounceTimer = null;
+    }
+    const retryFocusContext = captureRetryFocusContext();
+    recommendationsImmediate = true;
+    savedSemanticError = "";
+    savedSemanticPending = true;
+    const snapshot = buildSavedSemanticSnapshot(key);
+    void fetchInitialSavedSemantic(snapshot).then(async (outcome) => {
+      if (outcome.status !== "ready" && outcome.status !== "error") return;
+      await tick();
+      const restored = reconcileRetryFocusAfterUpdate({
+        context: retryFocusContext,
+        outcome: outcome.status,
+        retryTargets: '[data-empty-view-retry="saved"]',
+        recoveryTargets: [
+          ...resolveCardHandoffTargets(null, { preferPrimaryAction: true }),
+          '[data-view="recommendations"] button:not(:disabled)',
+          "[data-view-heading]",
+        ],
+      });
+      if (restored) {
+        ensurePaginationFocusVisible(restored);
+      }
+    });
+  }
+
+  async function loadMoreSavedSemantic(options?: PagedLoadOptions) {
+    const key = activeSavedSemanticKey;
+    if (
+      !hydratedSlices.saved ||
+      !key ||
+      savedSemanticLoading ||
+      savedSemanticPending ||
+      savedSemanticLoadedKey !== key ||
+      !savedSemanticHasMore
+    ) {
+      return;
+    }
+    const capturedProfileId = data.user?.profile_id ?? "";
+    const offset = savedSemanticOffset;
+    const snapshot = buildSavedSemanticSnapshot(key);
+    const focusContext = capturePostPaginationFocusContext(options);
+    const outcome = await runPagedRecommendationsRequest<PageBook>({
+      query: buildSavedSemanticQuery(snapshot, offset),
+      headers: profileHeaders,
+      fallbackError: "Shortlist search could not be loaded.",
+      getController: () => savedSemanticAbortController,
+      setController: (controller) => {
+        savedSemanticAbortController = controller;
+      },
+      setLoading: (loading) => {
+        savedSemanticLoading = loading;
+      },
+      setError: (message) => {
+        savedSemanticError = message;
+      },
+      isCurrent: () =>
+        activeView === "saved" &&
+        activeSavedSemanticKey === key &&
+        (data.user?.profile_id ?? "") === capturedProfileId,
+      onSuccess: (result) => {
+        const appended = appendPagedBooks({
+          current: savedSemanticBooks,
+          incoming: result.items,
+          offset,
+        });
+        savedSemanticBooks = appended.items;
+        savedSemanticOffset = appended.nextOffset;
+        savedSemanticHasMore = result.items.length > 0 && result.hasMore;
+        savedSemanticMeta = result.semanticSearch ?? savedSemanticMeta;
+        savedSemanticError = "";
+        recommendationsImmediate = true;
+      },
+    });
+    if (outcome.status === "ready" || outcome.status === "error") {
+      await reconcilePostPaginationFocus(focusContext);
+    }
+  }
+
   function retryEmptyViewLoad(view: "discover" | "decisions") {
     if (view === "decisions") {
       if (
@@ -10873,95 +11095,41 @@
     }
     const inSaved = activeView === "saved";
     const key = activeSavedSemanticKey;
-    const searchQuery = savedSearch.trim();
-    const selectedGenre = savedGenre.trim();
-    const selectedExcludeGenres = [...savedExcludedGenres];
-    const selectedPublishedAfter = savedPublishedAfter;
-    const selectedPublishedBefore = savedPublishedBefore;
-    const selectedLength = savedLength;
-    const selectedSeriesMode = savedSeriesMode;
-    const selectedAuthorFamiliarity = savedAuthorFamiliarity;
-    const selectedReleaseStatus = savedReleaseStatus;
+    const snapshot = buildSavedSemanticSnapshot(key);
     if (!key) {
       savedSemanticAbortController?.abort();
       savedSemanticAbortController = null;
       savedSemanticBooks = [];
       savedSemanticMeta = null;
       savedSemanticLoadedKey = "";
+      savedSemanticOffset = 0;
+      savedSemanticHasMore = false;
+      savedSemanticPending = false;
       savedSemanticLoading = false;
       savedSemanticError = "";
       return;
     }
     if (!inSaved || !hydratedSlices.saved) {
+      savedSemanticAbortController?.abort();
+      savedSemanticAbortController = null;
+      savedSemanticPending = false;
+      savedSemanticLoading = false;
       return;
     }
     if (untrack(() => savedSemanticLoadedKey) === key) {
+      savedSemanticPending = false;
       return;
     }
-    const capturedProfileId = data.user?.profile_id ?? "";
-    const runFetch = () => {
-      void runPagedRecommendationsRequest<PageBook>({
-        query: {
-          status: "saved",
-          limit: 24,
-          offset: 0,
-          search: searchQuery,
-          searchMode: "semantic",
-          genre: selectedGenre,
-          ...(normalizeBookLength(selectedLength)
-            ? { length: normalizeBookLength(selectedLength) }
-            : {}),
-          ...(selectedExcludeGenres.length > 0
-            ? { excludeGenres: selectedExcludeGenres }
-            : {}),
-          ...(selectedSeriesMode !== "all"
-            ? { seriesMode: selectedSeriesMode }
-            : {}),
-          ...(selectedAuthorFamiliarity !== "all"
-            ? { authorFamiliarity: selectedAuthorFamiliarity }
-            : {}),
-          ...(selectedPublishedAfter !== null
-            ? { publishedAfter: selectedPublishedAfter }
-            : {}),
-          ...(selectedPublishedBefore !== null
-            ? { publishedBefore: selectedPublishedBefore }
-            : {}),
-          ...(selectedReleaseStatus !== "all"
-            ? { releaseStatus: selectedReleaseStatus }
-            : {}),
-        },
-        headers: profileHeaders,
-        fallbackError: "Shortlist search could not be loaded.",
-        getController: () => savedSemanticAbortController,
-        setController: (controller) => {
-          savedSemanticAbortController = controller;
-        },
-        setLoading: (loading) => {
-          savedSemanticLoading = loading;
-        },
-        setError: (message) => {
-          savedSemanticError = message;
-        },
-        isCurrent: () =>
-          activeView === "saved" &&
-          activeSavedSemanticKey === key &&
-          (data.user?.profile_id ?? "") === capturedProfileId,
-        onSuccess: (result) => {
-          savedSemanticBooks = result.items;
-          savedSemanticMeta = result.semanticSearch ?? null;
-          savedSemanticLoadedKey = key;
-          savedSemanticError = "";
-        },
-        onError: () => {
-          savedSemanticBooks = [];
-          savedSemanticMeta = null;
-          savedSemanticLoadedKey = "";
-        },
-      });
-    };
+    savedSemanticAbortController?.abort();
+    savedSemanticAbortController = null;
+    savedSemanticLoading = false;
+    savedSemanticPending = true;
+    savedSemanticError = "";
+    savedSemanticOffset = 0;
+    savedSemanticHasMore = false;
     savedSemanticDebounceTimer = setTimeout(() => {
       savedSemanticDebounceTimer = null;
-      runFetch();
+      void fetchInitialSavedSemantic(snapshot);
     }, FILTER_DEBOUNCE_MS);
     return () => {
       if (savedSemanticDebounceTimer) {
@@ -11486,7 +11654,19 @@
           (queriedDecisionPending ||
             (decisionsLoading &&
               queriedDecisionLoadedKey !== activeDecisionQueryKey))) ||
+        (view === "saved" &&
+          activeSavedSemanticKey !== "" &&
+          (savedSemanticPending ||
+            (savedSemanticLoading &&
+              savedSemanticLoadedKey !== activeSavedSemanticKey) ||
+            (savedSemanticLoadedKey !== activeSavedSemanticKey &&
+              !savedSemanticError))) ||
         viewEmptyRefillLoading);
+    const viewHasSavedSemanticError =
+      viewSliceHydrated &&
+      view === "saved" &&
+      activeSavedSemanticKey !== "" &&
+      Boolean(savedSemanticError);
     const loading =
       viewUnhydratedLoading ||
       viewInitialLoading ||
@@ -11509,7 +11689,9 @@
         decisionsHasMore,
         hydrating: viewUnhydratedLoading,
         loading: viewInitialLoading,
-        hasError: Boolean(viewHydrationError || viewPaginationError),
+        hasError: Boolean(
+          viewHydrationError || viewPaginationError || viewHasSavedSemanticError,
+        ),
         emptyDiscoverState,
         importedDnfCount: filteredImportedDnfItems.length,
         importedDnfLoading,
@@ -12071,7 +12253,16 @@
           decisionFilter !== "read" &&
           viewSliceHydrated &&
           decisionsHasMore}
-        {@const viewHasMoreBooks = viewHasMoreDiscoverBooks || viewHasMoreDecisions}
+        {@const viewHasMoreSavedSemantic =
+          view === "saved" &&
+          viewSliceHydrated &&
+          activeSavedSemanticKey !== "" &&
+          savedSemanticLoadedKey === activeSavedSemanticKey &&
+          savedSemanticHasMore}
+        {@const viewHasMoreBooks =
+          viewHasMoreDiscoverBooks ||
+          viewHasMoreDecisions ||
+          viewHasMoreSavedSemantic}
         {@const viewPaginationError =
           !viewSliceHydrated
             ? ""
@@ -12079,7 +12270,9 @@
               ? discoverLoadError
               : view === "decisions" && decisionFilter !== "read"
                 ? decisionsLoadError
-                : ""}
+                : view === "saved" && activeSavedSemanticKey !== ""
+                  ? savedSemanticError
+                  : ""}
         {@const viewEmptyRefillLoading =
           viewSliceHydrated &&
           viewVisibleBooks.length === 0 &&
@@ -12110,6 +12303,13 @@
               (queriedDecisionPending ||
                 (decisionsLoading &&
                   queriedDecisionLoadedKey !== activeDecisionQueryKey))) ||
+            (view === "saved" &&
+              activeSavedSemanticKey !== "" &&
+              (savedSemanticPending ||
+                (savedSemanticLoading &&
+                  savedSemanticLoadedKey !== activeSavedSemanticKey) ||
+                (savedSemanticLoadedKey !== activeSavedSemanticKey &&
+                  !savedSemanticError))) ||
             viewEmptyRefillLoading)}
         {@const viewEmptyError =
           !viewSliceHydrated
@@ -12118,11 +12318,15 @@
               ? discoverLoadError
               : view === "decisions" && isQueriedDecisionMode
                 ? decisionsLoadError
-                : ""}
+                : view === "saved" && activeSavedSemanticKey !== ""
+                  ? savedSemanticError
+                  : ""}
         {@const viewShowDiscoverFooter =
           !digestVisible && viewHasMoreDiscoverBooks && !viewEmptyRefillLoading}
         {@const viewShowDecisionFooter =
           viewHasMoreDecisions && !viewEmptyRefillLoading}
+        {@const viewShowSavedSemanticFooter =
+          viewHasMoreSavedSemantic && !viewEmptyRefillLoading}
         {@const totalDecisionBooks = unfilteredDecisionBooks.length}
         {@const recommendationStatusMessage = formatRecommendationStatus({
           view,
@@ -14010,12 +14214,12 @@
                 <button type="button" data-slice-retry={viewHydrationTarget} class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500" onclick={() => retrySliceHydration(viewHydrationTarget)}><RefreshCw size={14} /> Try again</button>
               </div>
             {:else if viewInitialLoading}<div class="card col-span-full flex min-h-48 items-center justify-center gap-3 preset-tonal-surface p-8 text-sm text-surface-700-300" aria-busy="true">
-                <RefreshCw size={17} class="animate-spin" />{view === "decisions" ? "Loading past decisions…" : viewHasFilter ? "Searching recommendations…" : "Loading recommendations…"}
+                <RefreshCw size={17} class="animate-spin" />{view === "decisions" ? "Loading past decisions…" : view === "saved" ? "Searching your shortlist…" : viewHasFilter ? "Searching recommendations…" : "Loading recommendations…"}
               </div>
             {:else if viewHasMoreBooks}
               {#if !viewPaginationError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-2 preset-tonal-surface p-8 text-center">
-                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "decisions" ? (decisionFilter === "maybe_later" ? "More deferred books available" : decisionFilter === "rejected" ? "More passed books available" : decisionFilter === "dnf" ? "More did not finish books available" : "More past decisions available") : viewHasFilter ? "More matching recommendations available" : "More recommendations available"}</h2>
-                  <p class="max-w-md text-sm leading-6 text-surface-700-300">{view === "decisions" ? "You cleared this loaded page. Load the next page of decisions below to keep browsing." : "You cleared this loaded page. Load the next page of recommendations below to keep browsing."}</p>
+                  <h2 class="text-reflow text-lg font-semibold text-surface-950-50">{view === "decisions" ? (decisionFilter === "maybe_later" ? "More deferred books available" : decisionFilter === "rejected" ? "More passed books available" : decisionFilter === "dnf" ? "More did not finish books available" : "More past decisions available") : view === "saved" ? "More matching shortlist books available" : viewHasFilter ? "More matching recommendations available" : "More recommendations available"}</h2>
+                  <p class="max-w-md text-sm leading-6 text-surface-700-300">{view === "decisions" ? "You cleared this loaded page. Load the next page of decisions below to keep browsing." : view === "saved" ? "You cleared this loaded page. Load the next page of shortlist results below to keep browsing." : "You cleared this loaded page. Load the next page of recommendations below to keep browsing."}</p>
                 </div>{/if}
             {:else if viewEmptyError}<div class="card col-span-full flex min-h-48 flex-col items-center justify-center gap-3 preset-tonal-surface p-8 text-center">
                 <InlineAlert message={viewEmptyError} />
@@ -14026,17 +14230,19 @@
                   onclick={(event) => {
                     if (
                       (view === "discover" && (discoverSessionStarting || discoverLoading)) ||
-                      (view === "decisions" && decisionsLoading)
+                      (view === "decisions" && decisionsLoading) ||
+                      (view === "saved" && (savedSemanticLoading || savedSemanticPending))
                     ) {
                       event.preventDefault();
                       return;
                     }
                     if (view === "decisions") reloadQueriedDecisions();
+                    else if (view === "saved") retrySavedSemantic();
                     else void retryDiscover();
                   }}
-                  aria-disabled={view === "discover" ? discoverSessionStarting || discoverLoading : view === "decisions" ? decisionsLoading : false}
-                  aria-busy={view === "discover" ? discoverSessionStarting || discoverLoading : view === "decisions" ? decisionsLoading : false}
-                ><RefreshCw size={14} class={(view === "discover" && (discoverSessionStarting || discoverLoading)) || (view === "decisions" && decisionsLoading) ? "animate-spin" : ""} aria-hidden="true" /> Try again</button>
+                  aria-disabled={view === "discover" ? discoverSessionStarting || discoverLoading : view === "decisions" ? decisionsLoading : view === "saved" ? savedSemanticLoading || savedSemanticPending : false}
+                  aria-busy={view === "discover" ? discoverSessionStarting || discoverLoading : view === "decisions" ? decisionsLoading : view === "saved" ? savedSemanticLoading || savedSemanticPending : false}
+                ><RefreshCw size={14} class={(view === "discover" && (discoverSessionStarting || discoverLoading)) || (view === "decisions" && decisionsLoading) || (view === "saved" && (savedSemanticLoading || savedSemanticPending)) ? "animate-spin" : ""} aria-hidden="true" /> Try again</button>
               </div>
             {:else if !(view === "decisions" && decisionFilter === "dnf" && (importedDnfLoading || Boolean(importedDnfError) || filteredImportedDnfItems.length > 0))}<div in:scale={{ duration: motionDuration(260) }} class="card col-span-full flex min-h-72 flex-col items-center justify-center gap-4 border-dashed preset-tonal-surface p-8 text-center">
                 <span class="grid size-14 place-items-center rounded-full preset-tonal-primary">
@@ -14164,6 +14370,24 @@
               <InlineAlert message={decisionsLoadError} />
               <button type="button" class="btn btn-sm btn-reflow preset-tonal-secondary" onclick={() => loadMoreDecisions()} aria-disabled={decisionsLoading} aria-busy={decisionsLoading}>
                 {#if decisionsLoading}<RefreshCw size={14} class="animate-spin" />{:else if decisionsLoadError}<RefreshCw size={14} />{:else}<ArrowRight size={14} />{/if} {decisionsLoadError ? "Try again" : "Load more decisions"}
+              </button>
+            </div>{/if}
+          {#if viewShowSavedSemanticFooter}<div data-pagination-footer class="col-span-full flex flex-col items-center gap-2 pt-1">
+              <InlineAlert message={savedSemanticError} />
+              <button
+                type="button"
+                class="btn btn-sm btn-reflow preset-tonal-secondary"
+                onclick={(event) => {
+                  if (savedSemanticLoading || savedSemanticPending) {
+                    event.preventDefault();
+                    return;
+                  }
+                  void loadMoreSavedSemantic();
+                }}
+                aria-disabled={savedSemanticLoading || savedSemanticPending}
+                aria-busy={savedSemanticLoading || savedSemanticPending}
+              >
+                {#if savedSemanticLoading}<RefreshCw size={14} class="animate-spin" />{:else if savedSemanticError}<RefreshCw size={14} />{:else}<ArrowRight size={14} />{/if} {savedSemanticError ? "Try again" : "Load more shortlist results"}
               </button>
             </div>{/if}
         </section>
