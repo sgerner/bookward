@@ -398,6 +398,8 @@
     untrack(() => Boolean(data.readingChallengesLoaded)),
   );
   let readingChallengesLoading = false;
+  let readingChallengesGeneration = 0;
+  let readingChallengesAbortController: AbortController | null = null;
   let previousDataReadingChallenges = untrack(() => data.readingChallenges);
   let previousDataChallengeShortlistBooks = untrack(
     () => data.challengeShortlistBooks,
@@ -417,15 +419,21 @@
   async function hydrateReadingChallengesIfNeeded() {
     if (readingChallengesHydrated || readingChallengesLoading) return;
     readingChallengesLoading = true;
+    const generation = readingChallengesGeneration;
+    const controller = new AbortController();
+    readingChallengesAbortController = controller;
     try {
       const response = await fetch("/api/challenges", {
         headers: profileHeaders,
+        signal: controller.signal,
       });
+      if (generation !== readingChallengesGeneration) return;
       if (!response.ok) return;
       const payload = (await response.json().catch(() => null)) as {
         challenges?: ReadingChallenge[];
         shortlist_books?: ChallengeShortlistOption[];
       } | null;
+      if (generation !== readingChallengesGeneration) return;
       if (payload && Array.isArray(payload.challenges)) {
         workspaceReadingChallenges = payload.challenges;
         if (Array.isArray(payload.shortlist_books)) {
@@ -436,7 +444,10 @@
     } catch {
       // Non-fatal: challenges will retry on next view switch or action.
     } finally {
-      readingChallengesLoading = false;
+      if (readingChallengesAbortController === controller) {
+        readingChallengesAbortController = null;
+        readingChallengesLoading = false;
+      }
     }
   }
   let committedMutedAuthorKeys = new Set<string>(
@@ -10074,6 +10085,15 @@
     sliceHydrationGeneration += 1;
     sliceHydrationAbortController?.abort();
     sliceHydrationAbortController = null;
+    readingChallengesGeneration += 1;
+    readingChallengesAbortController?.abort();
+    readingChallengesAbortController = null;
+    readingChallengesLoading = false;
+    previousDataReadingChallenges = data.readingChallenges;
+    previousDataChallengeShortlistBooks = data.challengeShortlistBooks;
+    workspaceReadingChallenges = data.readingChallenges ?? [];
+    workspaceChallengeShortlistBooks = data.challengeShortlistBooks ?? [];
+    readingChallengesHydrated = Boolean(data.readingChallengesLoaded);
     sliceHydrationErrors = {
       discover: "",
       saved: "",
@@ -10641,10 +10661,10 @@
   });
 
   $effect(() => {
-    if (
-      (activeView === "saved" || activeView === "decisions") &&
-      !readingChallengesHydrated
-    ) {
+    const viewSliceHydrated =
+      (activeView === "saved" && hydratedSlices.saved) ||
+      (activeView === "decisions" && hydratedSlices.decisions);
+    if (viewSliceHydrated && !readingChallengesHydrated) {
       untrack(() => {
         void hydrateReadingChallengesIfNeeded();
       });
