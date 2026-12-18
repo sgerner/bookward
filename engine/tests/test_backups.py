@@ -5743,8 +5743,9 @@ def test_backup_directory_rejects_symlinks_and_inaccessible_paths_without_path_l
         client = TestClient(app, headers=headers)
         try:
             resp = client.post("/api/backups/create")
-            assert resp.status_code == 500
+            assert resp.status_code == 400
             detail = resp.json()["detail"]
+            assert detail == backups.BACKUP_DIRECTORY_WRITE_ERROR
             assert str(readonly_dir) not in detail
             assert "Errno" not in detail
         finally:
