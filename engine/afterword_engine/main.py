@@ -13968,18 +13968,10 @@ def _apply_feedback(
                 con=con,
             )
         if status == previous_status and payload.action != "restore":
-            unchanged_result: dict[str, Any] = {
+            return {
                 "id": candidate_id,
                 "status": status,
             }
-            if status == "dnf":
-                unchanged_result["dnf_reason"] = normalize_dnf_reason(
-                    candidate["dnf_reason"]
-                )
-                unchanged_result["affects_taste"] = normalize_stored_affects_taste(
-                    candidate["affects_taste"]
-                )
-            return unchanged_result
         resolved_dnf_reason = (
             payload.dnf_reason if payload.action == "dnf" else None
         )
