@@ -296,6 +296,11 @@
   import type LibrarrModalType from "#lib/components/reader/LibrarrModal.svelte";
   import type MarkReadModalType from "#lib/components/reader/MarkReadModal.svelte";
   import type ReadingHistoryPanelType from "#lib/components/reader/ReadingHistoryPanel.svelte";
+  import AssignToPromptControl from "#lib/components/reader/AssignToPromptControl.svelte";
+  import type {
+    ChallengeShortlistOption,
+    ReadingChallenge,
+  } from "#lib/reading-challenges.js";
   import type RemoveReadModalType from "#lib/components/reader/RemoveReadModal.svelte";
   import type SettingsViewType from "#lib/components/reader/SettingsView.svelte";
   import type SourcesViewType from "#lib/components/reader/SourcesView.svelte";
@@ -383,6 +388,57 @@
   let workspaceReadCount = $state<number>(untrack(() => data.readCount));
   let workspaceSources = $state<PageSource[]>(untrack(() => data.sources));
   let workspaceProfile = $state<PageProfile>(untrack(() => data.profile));
+  let workspaceReadingChallenges = $state<ReadingChallenge[]>(
+    untrack(() => data.readingChallenges ?? []),
+  );
+  let workspaceChallengeShortlistBooks = $state<ChallengeShortlistOption[]>(
+    untrack(() => data.challengeShortlistBooks ?? []),
+  );
+  let readingChallengesHydrated = $state<boolean>(
+    untrack(() => Boolean(data.readingChallengesLoaded)),
+  );
+  let readingChallengesLoading = false;
+  let previousDataReadingChallenges = untrack(() => data.readingChallenges);
+  let previousDataChallengeShortlistBooks = untrack(
+    () => data.challengeShortlistBooks,
+  );
+
+  function handleReadingChallengesUpdated(payload: {
+    challenges: ReadingChallenge[];
+    shortlistBooks?: ChallengeShortlistOption[];
+  }) {
+    workspaceReadingChallenges = payload.challenges;
+    readingChallengesHydrated = true;
+    if (Array.isArray(payload.shortlistBooks)) {
+      workspaceChallengeShortlistBooks = payload.shortlistBooks;
+    }
+  }
+
+  async function hydrateReadingChallengesIfNeeded() {
+    if (readingChallengesHydrated || readingChallengesLoading) return;
+    readingChallengesLoading = true;
+    try {
+      const response = await fetch("/api/challenges", {
+        headers: profileHeaders,
+      });
+      if (!response.ok) return;
+      const payload = (await response.json().catch(() => null)) as {
+        challenges?: ReadingChallenge[];
+        shortlist_books?: ChallengeShortlistOption[];
+      } | null;
+      if (payload && Array.isArray(payload.challenges)) {
+        workspaceReadingChallenges = payload.challenges;
+        if (Array.isArray(payload.shortlist_books)) {
+          workspaceChallengeShortlistBooks = payload.shortlist_books;
+        }
+        readingChallengesHydrated = true;
+      }
+    } catch {
+      // Non-fatal: challenges will retry on next view switch or action.
+    } finally {
+      readingChallengesLoading = false;
+    }
+  }
   let committedMutedAuthorKeys = new Set<string>(
     (untrack(() => data.profile.muted_authors) ?? []).map((entry) => entry.key),
   );
@@ -6282,6 +6338,12 @@
     if (delta.shortlistPositions?.length) {
       applyShortlistPositions(delta.shortlistPositions);
     }
+    if (Array.isArray(delta.readingChallenges)) {
+      workspaceReadingChallenges = delta.readingChallenges;
+    }
+    if (Array.isArray(delta.challengeShortlistBooks)) {
+      workspaceChallengeShortlistBooks = delta.challengeShortlistBooks;
+    }
     if (delta.sourceUpsert && !delta.sourceUpsert.is_default) {
       const upserted = delta.sourceUpsert;
       const exists = workspaceSources.some((source) => source.id === upserted.id);
@@ -10560,6 +10622,36 @@
   });
 
   $effect(() => {
+    const nextChallenges = data.readingChallenges;
+    if (previousDataReadingChallenges !== nextChallenges && Array.isArray(nextChallenges)) {
+      previousDataReadingChallenges = nextChallenges;
+      workspaceReadingChallenges = nextChallenges;
+    }
+    const nextShortlist = data.challengeShortlistBooks;
+    if (
+      previousDataChallengeShortlistBooks !== nextShortlist &&
+      Array.isArray(nextShortlist)
+    ) {
+      previousDataChallengeShortlistBooks = nextShortlist;
+      workspaceChallengeShortlistBooks = nextShortlist;
+    }
+    if (data.readingChallengesLoaded) {
+      readingChallengesHydrated = true;
+    }
+  });
+
+  $effect(() => {
+    if (
+      (activeView === "saved" || activeView === "decisions") &&
+      !readingChallengesHydrated
+    ) {
+      untrack(() => {
+        void hydrateReadingChallengesIfNeeded();
+      });
+    }
+  });
+
+  $effect(() => {
     const nextProfile = data.profile;
     if (previousDataProfile === nextProfile) return;
     previousDataProfile = nextProfile;
@@ -13801,6 +13893,17 @@
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
                     </form>
+                    <AssignToPromptControl
+                      mode="shortlist"
+                      bookId={book.id}
+                      bookTitle={book.title}
+                      challenges={workspaceReadingChallenges}
+                      profileId={data.user?.profile_id}
+                      {activeView}
+                      onChallengesUpdated={handleReadingChallengesUpdated}
+                      onSuccess={announceActionSuccess}
+                      onError={announceActionError}
+                    />
                     <ExternalLookupControl
                       book={book}
                       templates={externalLinkTemplates}
@@ -14196,6 +14299,9 @@
             onOpenSeriesInView={openStartedSeriesInView}
             mutedSeries={workspaceProfile.muted_series ?? []}
             readingGoals={workspaceProfile.reading_goals ?? {}}
+            readingChallenges={workspaceReadingChallenges}
+            challengeShortlistBooks={workspaceChallengeShortlistBooks}
+            onReadingChallengesUpdated={handleReadingChallengesUpdated}
             onOptimisticMuteSeries={optimisticMuteSeries}
             {externalLinkTemplates}
             onManageExternalLinks={goToExternalLinksSettings}

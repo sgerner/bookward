@@ -138,6 +138,21 @@ from .decision_evidence import (
     EVIDENCE_SCHEMA_VERSION,
     set_evidence_rotation_enabled,
 )
+from .reading_challenges import (
+    ChallengeNotFoundError,
+    ChallengePromptNotFoundError,
+    clear_unshortlisted_candidate_prompts,
+    create_challenge_prompt,
+    create_reading_challenge,
+    delete_challenge_prompt,
+    delete_reading_challenge,
+    list_reading_challenges,
+    list_shortlist_book_options,
+    promote_shortlist_prompts_to_read,
+    reorder_challenge_prompts,
+    update_challenge_prompt,
+    update_reading_challenge,
+)
 from .scoring_batch_lineage import candidates_need_scoring_lineage_refresh
 from .rebuild_scheduling import (
     enqueue_followup_job,
@@ -13952,6 +13967,7 @@ def _apply_feedback(
                 "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (status, candidate_id),
             )
+            clear_unshortlisted_candidate_prompts(con, candidate_id)
             compacted_positions = _compact_shortlist_positions_in_connection(con)
             recorded_previous_shortlist_position = previous_shortlist_position
         else:
@@ -14408,6 +14424,7 @@ def _undo_feedback_in_connection(
             "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             (previous_status, candidate_id),
         )
+        clear_unshortlisted_candidate_prompts(con, candidate_id)
         compacted_positions = _compact_shortlist_positions_in_connection(con)
         restored_shortlist_position = None
         shortlist_position_changed = current_shortlist_position is not None
@@ -14750,6 +14767,11 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
                     "book_format": refreshed_meta_row["book_format"],
                 }
         _compact_shortlist_positions_in_connection(con)
+        promoted_prompt_count = promote_shortlist_prompts_to_read(
+            con,
+            [candidate_id, *transitioned_shortlist_ids],
+            read_id,
+        )
         reconcile_hidden_candidates(
             con,
             candidate_ids=[candidate_id, *transitioned_shortlist_ids],
@@ -14791,6 +14813,7 @@ def mark_recommendation_read(candidate_id: int, payload: MarkReadIn):
         "read_metadata_job_id": read_metadata_job_id,
         "already_present": already_present,
         "transitioned_shortlist_ids": transitioned_shortlist_ids,
+        "promoted_prompt_count": promoted_prompt_count,
     }
 
 
@@ -14891,6 +14914,7 @@ def _apply_bulk_feedback(
                     "UPDATE candidates SET status=?,shortlist_position=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?",
                     (target_status, candidate_id),
                 )
+                clear_unshortlisted_candidate_prompts(con, candidate_id)
                 recorded_previous_shortlist_position = previous_shortlist_position
             else:
                 con.execute(
@@ -19595,6 +19619,187 @@ def update_reading_goals(payload: ReadingGoalMutationIn):
         "year": normalized_year,
         "goal": goal,
         "reading_goals": updated,
+    }
+
+
+class ReadingChallengeCreateIn(BaseModel):
+    title: Any = None
+    year: Any = None
+    description: Any = ""
+    prompts: list[Any] | None = None
+
+
+class ReadingChallengeUpdateIn(BaseModel):
+    title: Any = None
+    year: Any = None
+    description: Any = None
+    archived: Any = None
+
+
+class ChallengePromptCreateIn(BaseModel):
+    title: Any = None
+    candidate_id: Any = None
+    read_id: Any = None
+
+
+class ChallengePromptUpdateIn(BaseModel):
+    title: Any = None
+    candidate_id: Any = None
+    read_id: Any = None
+
+
+class ChallengePromptReorderIn(BaseModel):
+    prompt_ids: list[Any]
+
+
+@app.get("/api/challenges")
+def get_reading_challenges(include_archived: bool = True):
+    return {
+        "challenges": list_reading_challenges(include_archived=include_archived),
+        "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.post("/api/challenges", status_code=201)
+def create_challenge_endpoint(payload: ReadingChallengeCreateIn):
+    try:
+        challenge, challenges = create_reading_challenge(
+            title=payload.title,
+            year=payload.year,
+            description=payload.description,
+            prompts=payload.prompts,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "challenge": challenge,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.patch("/api/challenges/{challenge_id}")
+def update_challenge_endpoint(challenge_id: int, payload: ReadingChallengeUpdateIn):
+    try:
+        challenge, challenges = update_reading_challenge(
+            challenge_id,
+            title=payload.title,
+            title_provided="title" in payload.model_fields_set,
+            year=payload.year,
+            year_provided="year" in payload.model_fields_set,
+            description=payload.description,
+            description_provided="description" in payload.model_fields_set,
+            archived=payload.archived,
+            archived_provided="archived" in payload.model_fields_set,
+        )
+    except ChallengeNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "challenge": challenge,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.delete("/api/challenges/{challenge_id}")
+def delete_challenge_endpoint(challenge_id: int):
+    try:
+        challenges = delete_reading_challenge(challenge_id)
+    except ChallengeNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {
+        "deleted": True,
+        "challenge_id": challenge_id,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.post("/api/challenges/{challenge_id}/prompts", status_code=201)
+def create_challenge_prompt_endpoint(
+    challenge_id: int,
+    payload: ChallengePromptCreateIn,
+):
+    try:
+        prompt, challenges = create_challenge_prompt(
+            challenge_id,
+            title=payload.title,
+            candidate_id=payload.candidate_id,
+            read_id=payload.read_id,
+        )
+    except ChallengeNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "prompt": prompt,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.put("/api/challenges/{challenge_id}/prompts/reorder")
+def reorder_challenge_prompts_endpoint(
+    challenge_id: int,
+    payload: ChallengePromptReorderIn,
+):
+    try:
+        challenge, challenges = reorder_challenge_prompts(
+            challenge_id,
+            payload.prompt_ids,
+        )
+    except ChallengeNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "challenge": challenge,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.patch("/api/challenges/{challenge_id}/prompts/{prompt_id}")
+def update_challenge_prompt_endpoint(
+    challenge_id: int,
+    prompt_id: int,
+    payload: ChallengePromptUpdateIn,
+):
+    try:
+        prompt, challenges = update_challenge_prompt(
+            challenge_id,
+            prompt_id,
+            title=payload.title,
+            title_provided="title" in payload.model_fields_set,
+            candidate_id=payload.candidate_id,
+            candidate_id_provided="candidate_id" in payload.model_fields_set,
+            read_id=payload.read_id,
+            read_id_provided="read_id" in payload.model_fields_set,
+        )
+    except ChallengePromptNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "prompt": prompt,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
+    }
+
+
+@app.delete("/api/challenges/{challenge_id}/prompts/{prompt_id}")
+def delete_challenge_prompt_endpoint(challenge_id: int, prompt_id: int):
+    try:
+        challenges = delete_challenge_prompt(challenge_id, prompt_id)
+    except ChallengePromptNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {
+        "deleted": True,
+        "prompt_id": prompt_id,
+        "challenges": challenges,
+        "shortlist_books": list_shortlist_book_options(),
     }
 
 
