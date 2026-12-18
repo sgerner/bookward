@@ -2,6 +2,7 @@ import hashlib
 import inspect
 import json
 import asyncio
+import contextvars
 import logging
 import math
 import base64
@@ -151,9 +152,11 @@ from .embeddings import (
     EmbeddingTargetFence,
     EmbeddingTargetSupersededError,
     FASTEMBED_MODEL_PRESETS,
+    FastEmbedder,
     IN_PROCESS_EMBEDDING_BACKENDS,
     SEMANTIC_QUERY_TIMEOUT_SECONDS,
     SEMANTIC_SEARCH_MIN_SIMILARITY,
+    SentenceTransformerEmbedder,
     canonical_embedding_endpoint_key,
     discover_embedding_models,
     embedding_allowed_hosts,
@@ -12118,25 +12121,66 @@ def _apply_similarity_filter(
         )
 
 
+_SEMANTIC_QUERY_EXECUTOR_MAX_WORKERS = 4
+_SEMANTIC_QUERY_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_SEMANTIC_QUERY_EXECUTOR_MAX_WORKERS,
+    thread_name_prefix="bookward-semantic-query",
+)
+_DEFAULT_FASTEMBED_EMBED = FastEmbedder.embed
+_DEFAULT_FASTEMBED_EMBED_SYNC = FastEmbedder._embed_sync
+_DEFAULT_SENTENCE_TRANSFORMER_EMBED = SentenceTransformerEmbedder.embed
+_DEFAULT_SENTENCE_TRANSFORMER_EMBED_SYNC = SentenceTransformerEmbedder._embed_sync
+
+
+def _uses_unpatched_local_embed_sync(embedder: Any) -> bool:
+    if isinstance(embedder, FastEmbedder):
+        return (
+            "embed" not in embedder.__dict__
+            and "_embed_sync" not in embedder.__dict__
+            and type(embedder).embed is _DEFAULT_FASTEMBED_EMBED
+            and type(embedder)._embed_sync is _DEFAULT_FASTEMBED_EMBED_SYNC
+        )
+    if isinstance(embedder, SentenceTransformerEmbedder):
+        return (
+            "embed" not in embedder.__dict__
+            and "_embed_sync" not in embedder.__dict__
+            and type(embedder).embed is _DEFAULT_SENTENCE_TRANSFORMER_EMBED
+            and type(embedder)._embed_sync is _DEFAULT_SENTENCE_TRANSFORMER_EMBED_SYNC
+        )
+    return False
+
+
 def _run_semantic_embed_sync(
-    embedder,
+    embedder: Any,
     normalized_query: str,
     *,
     timeout: float = SEMANTIC_QUERY_TIMEOUT_SECONDS,
 ) -> list[list[float]]:
-    async def _run() -> list[list[float]]:
-        return await asyncio.wait_for(
-            embedder.embed([normalized_query]),
-            timeout=timeout,
-        )
+    bounded_timeout = max(0.0, float(timeout))
+    deadline = time.monotonic() + bounded_timeout
 
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
+    def _run_on_worker() -> list[list[float]]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError("Semantic query embedding timed out before starting")
+        if _uses_unpatched_local_embed_sync(embedder):
+            return embedder._embed_sync([normalized_query], timeout=remaining)
+
+        async def _run() -> list[list[float]]:
+            return await asyncio.wait_for(
+                embedder.embed([normalized_query]),
+                timeout=remaining,
+            )
+
         return asyncio.run(_run())
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(asyncio.run, _run())
-        return future.result(timeout=timeout + 1.0)
+
+    ctx = contextvars.copy_context()
+    future = _SEMANTIC_QUERY_EXECUTOR.submit(ctx.run, _run_on_worker)
+    try:
+        return future.result(timeout=bounded_timeout)
+    except TimeoutError:
+        future.cancel()
+        raise
 
 
 def _semantic_search_meta(
