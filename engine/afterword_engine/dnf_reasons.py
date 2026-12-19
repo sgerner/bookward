@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+import json
 from typing import Any
 
 DNF_REASON_PRESETS: tuple[str, ...] = (
@@ -100,3 +102,49 @@ def resolve_dnf_affects_taste(
     if affects_taste is not None:
         return bool(affects_taste)
     return default_dnf_affects_taste(dnf_reason)
+
+
+def parse_dnf_metadata(raw_metadata: Any) -> dict[str, Any]:
+    """Parse DNF metadata from a Mapping or JSON string; returns {} on invalid input."""
+    if isinstance(raw_metadata, Mapping):
+        return dict(raw_metadata)
+    if not isinstance(raw_metadata, str) or not raw_metadata.strip():
+        return {}
+    try:
+        parsed = json.loads(raw_metadata)
+    except (TypeError, ValueError):
+        return {}
+    return dict(parsed) if isinstance(parsed, Mapping) else {}
+
+
+def dnf_event_affects_taste(event: Mapping[str, Any] | None) -> bool:
+    """Resolve whether a DNF event counts against taste from its metadata.
+
+    Honors explicit ``affects_taste`` overrides first, then falls back to
+    ``default_dnf_affects_taste(dnf_reason)``, defaulting legacy reasonless DNFs
+    to ``True``.
+    """
+    if not isinstance(event, Mapping):
+        return True
+    meta = parse_dnf_metadata(event.get("metadata"))
+    explicit = normalize_stored_affects_taste(meta.get("affects_taste"))
+    reason = normalize_dnf_reason(meta.get("dnf_reason"))
+    return resolve_dnf_affects_taste(reason, explicit)
+
+
+def serialize_dnf_feedback_metadata(
+    dnf_reason: Any,
+    affects_taste: Any,
+) -> str | None:
+    """Serialize stored feedback DNF columns into event metadata JSON."""
+    normalized_reason = normalize_dnf_reason(dnf_reason)
+    normalized_affects = normalize_stored_affects_taste(affects_taste)
+    if normalized_reason is None and normalized_affects is None:
+        return None
+    return json.dumps(
+        {
+            "dnf_reason": normalized_reason,
+            "affects_taste": normalized_affects,
+        },
+        separators=(",", ":"),
+    )

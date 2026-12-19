@@ -26,6 +26,7 @@ from urllib.parse import quote, unquote, urljoin, urlparse, urlsplit, urlunsplit
 import httpx
 
 from .config import settings
+from .dnf_reasons import dnf_event_affects_taste
 from .event_reversals import (
     effective_event_datetime,
     filter_active_interaction_events,
@@ -1173,6 +1174,10 @@ def _resolve_active_discovery_decisions(
         event_type = str(raw.get("event_type") or raw.get("action") or "").strip().casefold()
         if event_type not in _DECISION_EVENT_TYPES:
             continue
+        if event_type == "dnf" and not dnf_event_affects_taste(raw):
+            # Situational DNFs act as a neutral pause and must not overwrite
+            # earlier save or librarr_import decisions for the same work.
+            continue
         indexed_events.append(
             (_event_chronological_key(seq_idx, raw, event_type=event_type), event_type, raw)
         )
@@ -1431,7 +1436,9 @@ def _build_rerank_prompt_data(
         ):
             break
         event_type = decision["event_type"]
-        if event_type in {"restore", "maybe_later", "dnf", "undo"}:
+        if event_type in {"restore", "maybe_later", "undo"}:
+            continue
+        if event_type == "dnf" and not dnf_event_affects_taste(decision.get("raw_event")):
             continue
         if event_type == "read":
             if len(liked) == cap_items and len(disliked) == disliked_cap:
@@ -1442,7 +1449,7 @@ def _build_rerank_prompt_data(
         elif event_type == "librarr_import":
             if len(acquired_discovery) >= cap_items:
                 continue
-        elif event_type == "reject":
+        elif event_type in {"reject", "dnf"}:
             if len(rejected_discovery) >= cap_items:
                 continue
         else:
@@ -1478,7 +1485,7 @@ def _build_rerank_prompt_data(
             saved_discovery.append(item_info)
         elif event_type == "librarr_import":
             acquired_discovery.append(item_info)
-        elif event_type == "reject":
+        elif event_type in {"reject", "dnf"}:
             rejected_discovery.append(item_info)
 
     user_payload: dict[str, Any] = {

@@ -21,6 +21,7 @@ import numpy as np
 
 from .config import settings
 from .database import rows
+from .dnf_reasons import dnf_event_affects_taste
 from .embeddings import content_hash, resolve_embedding_target
 from .event_reversals import (
     effective_event_datetime,
@@ -256,7 +257,8 @@ def load_interaction_events(
     values: tuple[Any, ...] = (max(1, min(MAX_INTERACTION_EVENTS, int(limit))),)
     from .read_dates import normalized_date_sql
 
-    query = f"""
+    def _build_query(feedback_metadata_sql: str) -> str:
+        return f"""
         SELECT id,event_key,candidate_id,event_type,value,occurred_at,title,author,genres,description,release_date,metadata
         FROM (
             SELECT e.id,e.event_key,e.candidate_id,e.event_type,e.value,e.occurred_at,
@@ -268,7 +270,7 @@ def load_interaction_events(
             UNION ALL
             SELECT 1000000000+f.id AS id,NULL AS event_key,f.candidate_id,f.action AS event_type,
                    NULL AS value,f.created_at AS occurred_at,
-                   c.title,c.author,c.genres,c.description,c.release_date,NULL AS metadata
+                   c.title,c.author,c.genres,c.description,c.release_date,{feedback_metadata_sql} AS metadata
             FROM feedback f
             JOIN candidates c ON c.id=f.candidate_id
             WHERE f.action IN ('save','reject','maybe_later','dnf','restore')
@@ -287,12 +289,33 @@ def load_interaction_events(
         ) DESC,id DESC
         LIMIT ?
     """
+
+    dnf_feedback_metadata_sql = """CASE
+                WHEN f.action = 'dnf' AND (f.dnf_reason IS NOT NULL OR f.affects_taste IS NOT NULL)
+                THEN json_object(
+                    'dnf_reason', f.dnf_reason,
+                    'affects_taste', CASE
+                        WHEN f.affects_taste IS NULL THEN NULL
+                        WHEN f.affects_taste != 0 THEN json('true')
+                        ELSE json('false')
+                    END
+                )
+            END"""
     fetch = (
         (lambda sql, params=(): [dict(item) for item in connection.execute(sql, params).fetchall()])
         if connection is not None
         else rows
     )
-    loaded = fetch(query, values)
+    try:
+        loaded = fetch(_build_query(dnf_feedback_metadata_sql), values)
+    except sqlite3.OperationalError as exc:
+        err_msg = str(exc).lower()
+        if "no such column" in err_msg and (
+            "dnf_reason" in err_msg or "affects_taste" in err_msg
+        ):
+            loaded = fetch(_build_query("NULL"), values)
+        else:
+            raise
     return _annotate_read_event_exclusions(loaded, fetch)
 
 
@@ -515,16 +538,24 @@ def _event_order(
     return timestamp, event_id, input_index
 
 
-def _event_label(event: dict[str, Any]) -> tuple[float | None, float]:
+def _event_label(
+    event: dict[str, Any],
+    *,
+    legacy_dnf_neutral: bool = False,
+) -> tuple[float | None, float]:
     event_type = str(event.get("event_type") or "").casefold()
     if event_type == "save":
         return 1.0, 1.0
     if event_type == "reject":
         return 0.0, 1.0
-    if event_type in {"maybe_later", "dnf"}:
+    if event_type == "maybe_later":
         # Neutral events still replace an earlier save or rejection for
-        # the same book so a deferral or DNF cannot keep training the learner.
+        # the same book so a deferral cannot keep training the learner.
         return None, 0.0
+    if event_type == "dnf":
+        if legacy_dnf_neutral or not dnf_event_affects_taste(event):
+            return None, 0.0
+        return 0.0, 0.7
     if event_type == "restore":
         # Restoring a rejected item is an explicit correction of that signal.
         return None, 0.0
@@ -705,6 +736,10 @@ def _latest_observations(
             event_type = str(event.get("event_type") or "").casefold()
             if event_type not in _ELIGIBLE_EVENT_TYPES:
                 continue
+            if event_type == "dnf" and not dnf_event_affects_taste(event):
+                # Situational DNFs act as a neutral pause and must not supersede
+                # earlier save or librarr_import intent for the same work.
+                continue
             raw_title = event.get("title", "")
             raw_author = event.get("author", "")
             raw_additional = event.get("additional_authors", "")
@@ -822,8 +857,9 @@ def _latest_observations(
 
     vectors = interaction_vectors or {}
     observations: list[dict[str, Any]] = []
+    legacy_dnf_neutral = legacy_author_keys or legacy_v3_policy
     for precomputed_identity, event, occurred in ordered_entries:
-        label, reliability = _event_label(event)
+        label, reliability = _event_label(event, legacy_dnf_neutral=legacy_dnf_neutral)
         if label is None:
             continue
         age_days = max(0.0, (now - occurred).total_seconds() / 86_400) if occurred else 0.0

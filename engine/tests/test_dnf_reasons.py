@@ -476,3 +476,515 @@ def test_library_export_includes_structured_dnf_reason_and_affects_taste():
         assert csv_by_title["Exported Legacy DNF"][reason_idx] == ""
         assert csv_by_title["Exported Legacy DNF"][affects_idx] == ""
         assert legacy_cid > 0
+
+
+def test_dnf_event_affects_taste_and_feedback_metadata_helpers():
+    from afterword_engine.dnf_reasons import (
+        dnf_event_affects_taste,
+        serialize_dnf_feedback_metadata,
+    )
+
+    # Legacy reasonless DNFs default to True
+    assert dnf_event_affects_taste({"event_type": "dnf"}) is True
+    assert dnf_event_affects_taste({"event_type": "dnf", "metadata": None}) is True
+    assert dnf_event_affects_taste({"event_type": "dnf", "metadata": ""}) is True
+    assert dnf_event_affects_taste({"event_type": "dnf", "metadata": "not-json"}) is True
+    assert dnf_event_affects_taste(None) is True
+
+    # Situational vs taste presets (JSON string and Mapping metadata)
+    assert dnf_event_affects_taste(
+        {"event_type": "dnf", "metadata": json.dumps({"dnf_reason": "loan_expired"})}
+    ) is False
+    assert dnf_event_affects_taste(
+        {"event_type": "dnf", "metadata": {"dnf_reason": "wrong_mood"}}
+    ) is False
+    assert dnf_event_affects_taste(
+        {"event_type": "dnf", "metadata": json.dumps({"dnf_reason": "pacing"})}
+    ) is True
+    assert dnf_event_affects_taste(
+        {"event_type": "dnf", "metadata": {"dnf_reason": "writing_style"}}
+    ) is True
+
+    # Explicit overrides take precedence over preset defaults
+    assert dnf_event_affects_taste(
+        {
+            "event_type": "dnf",
+            "metadata": json.dumps({"dnf_reason": "loan_expired", "affects_taste": True}),
+        }
+    ) is True
+    assert dnf_event_affects_taste(
+        {
+            "event_type": "dnf",
+            "metadata": json.dumps({"dnf_reason": "pacing", "affects_taste": False}),
+        }
+    ) is False
+    assert dnf_event_affects_taste(
+        {"event_type": "dnf", "metadata": {"affects_taste": 0}}
+    ) is False
+    assert dnf_event_affects_taste(
+        {"event_type": "dnf", "metadata": {"affects_taste": 1}}
+    ) is True
+
+    # Feedback metadata serializer
+    assert serialize_dnf_feedback_metadata(None, None) is None
+    assert json.loads(serialize_dnf_feedback_metadata("loan_expired", 0) or "{}") == {
+        "dnf_reason": "loan_expired",
+        "affects_taste": False,
+    }
+    assert json.loads(serialize_dnf_feedback_metadata("wrong_mood", None) or "{}") == {
+        "dnf_reason": "wrong_mood",
+        "affects_taste": None,
+    }
+    assert json.loads(serialize_dnf_feedback_metadata("pacing", 1) or "{}") == {
+        "dnf_reason": "pacing",
+        "affects_taste": True,
+    }
+
+
+def test_load_interaction_events_preserves_dnf_metadata_on_feedback_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from afterword_engine.dnf_reasons import dnf_event_affects_taste
+    from afterword_engine.interaction_personalization import load_interaction_events
+
+    monkeypatch.setattr(settings, "db", str(tmp_path / "dnf_fallback.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    initialize(seed_demo=False)
+
+    with transaction() as con:
+        src_id = int(
+            con.execute(
+                "INSERT INTO sources(name, url, kind, enabled) VALUES('Feed', 'https://books.example/f', 'web', 1)"
+            ).lastrowid
+        )
+        cids: dict[str, int] = {}
+        for key, title in (
+            ("situational", "Situational Fallback Book"),
+            ("reason_only", "Reason Only Fallback Book"),
+            ("taste", "Taste Fallback Book"),
+            ("legacy", "Legacy Fallback Book"),
+            ("save", "Save Fallback Book"),
+        ):
+            cids[key] = int(
+                con.execute(
+                    "INSERT INTO candidates(title, author, genres, source_id, status, normalized_key) "
+                    "VALUES(?, 'Fallback Author', '[\"Fantasy\"]', ?, 'dnf', ?)",
+                    (title, src_id, f"{title.lower()}::fallback author"),
+                ).lastrowid
+            )
+        # Feedback-only rows with NO matching recommendation_events entries
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, dnf_reason, affects_taste, created_at) "
+            "VALUES(?, 'dnf', 'saved', 'loan_expired', 0, '2026-10-01T10:00:00Z')",
+            (cids["situational"],),
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, dnf_reason, affects_taste, created_at) "
+            "VALUES(?, 'dnf', 'saved', 'wrong_mood', NULL, '2026-10-02T10:00:00Z')",
+            (cids["reason_only"],),
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, dnf_reason, affects_taste, created_at) "
+            "VALUES(?, 'dnf', 'saved', 'pacing', 1, '2026-10-03T10:00:00Z')",
+            (cids["taste"],),
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, dnf_reason, affects_taste, created_at) "
+            "VALUES(?, 'dnf', 'saved', NULL, NULL, '2026-10-04T10:00:00Z')",
+            (cids["legacy"],),
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, created_at) "
+            "VALUES(?, 'save', 'recommended', '2026-10-05T10:00:00Z')",
+            (cids["save"],),
+        )
+
+    events = load_interaction_events()
+    by_cid = {int(ev["candidate_id"]): ev for ev in events}
+    assert set(by_cid) == set(cids.values())
+
+    assert json.loads(by_cid[cids["situational"]]["metadata"]) == {
+        "dnf_reason": "loan_expired",
+        "affects_taste": False,
+    }
+    assert dnf_event_affects_taste(by_cid[cids["situational"]]) is False
+
+    assert json.loads(by_cid[cids["reason_only"]]["metadata"]) == {
+        "dnf_reason": "wrong_mood",
+        "affects_taste": None,
+    }
+    assert dnf_event_affects_taste(by_cid[cids["reason_only"]]) is False
+
+    assert json.loads(by_cid[cids["taste"]]["metadata"]) == {
+        "dnf_reason": "pacing",
+        "affects_taste": True,
+    }
+    assert dnf_event_affects_taste(by_cid[cids["taste"]]) is True
+
+    assert by_cid[cids["legacy"]]["metadata"] is None
+    assert dnf_event_affects_taste(by_cid[cids["legacy"]]) is True
+
+    assert by_cid[cids["save"]]["metadata"] is None
+
+
+def test_personalizer_honors_dnf_taste_flags_and_preserves_legacy_v3_policy():
+    from datetime import UTC, datetime
+
+    from afterword_engine.interaction_personalization import (
+        _event_label,
+        _latest_observations,
+    )
+
+    now = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+
+    # _event_label unit checks
+    assert _event_label(
+        {
+            "event_type": "dnf",
+            "metadata": json.dumps({"dnf_reason": "loan_expired", "affects_taste": False}),
+        }
+    ) == (None, 0.0)
+    assert _event_label(
+        {
+            "event_type": "dnf",
+            "metadata": json.dumps({"dnf_reason": "wrong_mood"}),
+        }
+    ) == (None, 0.0)
+    assert _event_label(
+        {
+            "event_type": "dnf",
+            "metadata": json.dumps({"dnf_reason": "pacing", "affects_taste": True}),
+        }
+    ) == (0.0, 0.7)
+    assert _event_label(
+        {
+            "event_type": "dnf",
+            "metadata": json.dumps({"dnf_reason": "loan_expired", "affects_taste": True}),
+        }
+    ) == (0.0, 0.7)
+    assert _event_label({"event_type": "dnf"}) == (0.0, 0.7)
+
+    events = [
+        # 1. Save followed by situational DNF -> save stays active
+        {
+            "id": 1,
+            "candidate_id": 101,
+            "event_type": "save",
+            "occurred_at": "2026-10-01T10:00:00Z",
+            "title": "Paused Shortlist Book",
+            "author": "Author Alpha",
+            "genres": '["Fantasy"]',
+        },
+        {
+            "id": 2,
+            "candidate_id": 101,
+            "event_type": "dnf",
+            "occurred_at": "2026-10-05T10:00:00Z",
+            "title": "Paused Shortlist Book",
+            "author": "Author Alpha",
+            "genres": '["Fantasy"]',
+            "metadata": json.dumps({"dnf_reason": "loan_expired", "affects_taste": False}),
+        },
+        # 2. librarr_import followed by situational DNF -> import stays active
+        {
+            "id": 3,
+            "candidate_id": 102,
+            "event_type": "librarr_import",
+            "occurred_at": "2026-10-01T10:00:00Z",
+            "title": "Paused Imported Book",
+            "author": "Author Beta",
+            "genres": '["Sci-Fi"]',
+        },
+        {
+            "id": 4,
+            "candidate_id": 102,
+            "event_type": "dnf",
+            "occurred_at": "2026-10-06T10:00:00Z",
+            "title": "Paused Imported Book",
+            "author": "Author Beta",
+            "genres": '["Sci-Fi"]',
+            "metadata": json.dumps({"dnf_reason": "wrong_mood"}),
+        },
+        # 3. Save followed by taste DNF -> negative (0.0, 0.7)
+        {
+            "id": 5,
+            "candidate_id": 103,
+            "event_type": "save",
+            "occurred_at": "2026-10-01T10:00:00Z",
+            "title": "Taste DNF Book",
+            "author": "Author Gamma",
+            "genres": '["Mystery"]',
+        },
+        {
+            "id": 6,
+            "candidate_id": 103,
+            "event_type": "dnf",
+            "occurred_at": "2026-10-07T10:00:00Z",
+            "title": "Taste DNF Book",
+            "author": "Author Gamma",
+            "genres": '["Mystery"]',
+            "metadata": json.dumps({"dnf_reason": "pacing", "affects_taste": True}),
+        },
+        # 4. Save followed by legacy reasonless DNF -> negative (0.0, 0.7)
+        {
+            "id": 7,
+            "candidate_id": 104,
+            "event_type": "save",
+            "occurred_at": "2026-10-01T10:00:00Z",
+            "title": "Legacy Reasonless DNF",
+            "author": "Author Delta",
+            "genres": '["Thriller"]',
+        },
+        {
+            "id": 8,
+            "candidate_id": 104,
+            "event_type": "dnf",
+            "occurred_at": "2026-10-08T10:00:00Z",
+            "title": "Legacy Reasonless DNF",
+            "author": "Author Delta",
+            "genres": '["Thriller"]',
+            "metadata": None,
+        },
+    ]
+
+    # Verify identical results for both ASC and DESC (load_interaction_events) input order
+    for ordered_input in (events, list(reversed(events))):
+        obs = _latest_observations(ordered_input, now=now)
+        by_cid = {int(item["candidate_id"]): item for item in obs}
+        assert set(by_cid) == {101, 102, 103, 104}
+        assert by_cid[101]["label"] == 1.0
+        assert by_cid[101]["weight"] == pytest.approx(
+            1.0 * (0.5 ** ((now - datetime(2026, 10, 1, 10, 0, tzinfo=UTC)).total_seconds() / 86_400 / 730.0))
+        )
+        assert by_cid[102]["label"] == 1.0
+        assert by_cid[102]["weight"] == pytest.approx(
+            0.7 * (0.5 ** ((now - datetime(2026, 10, 1, 10, 0, tzinfo=UTC)).total_seconds() / 86_400 / 730.0))
+        )
+        assert by_cid[103]["label"] == 0.0
+        assert by_cid[103]["weight"] == pytest.approx(
+            0.7 * (0.5 ** ((now - datetime(2026, 10, 7, 10, 0, tzinfo=UTC)).total_seconds() / 86_400 / 730.0))
+        )
+        assert by_cid[104]["label"] == 0.0
+        assert by_cid[104]["weight"] == pytest.approx(
+            0.7 * (0.5 ** ((now - datetime(2026, 10, 8, 10, 0, tzinfo=UTC)).total_seconds() / 86_400 / 730.0))
+        )
+
+    # legacy_v3_policy=True keeps old behavior: all DNFs supersede prior saves and remain neutral
+    legacy_obs = _latest_observations(events, now=now, legacy_v3_policy=True)
+    assert legacy_obs == []
+
+
+def test_llm_reranker_honors_dnf_taste_flags_and_prompt_cap():
+    from afterword_engine.llm_reranker import (
+        _build_rerank_prompt_data,
+        _resolve_active_discovery_decisions,
+    )
+
+    events = [
+        # Situational DNF after save -> save remains active
+        {
+            "id": 1,
+            "candidate_id": 201,
+            "event_type": "save",
+            "occurred_at": "2026-10-01T10:00:00Z",
+            "title": "Paused Saved Novel",
+            "author": "Author One",
+            "genres": '["Fantasy"]',
+        },
+        {
+            "id": 2,
+            "candidate_id": 201,
+            "event_type": "dnf",
+            "occurred_at": "2026-10-02T10:00:00Z",
+            "title": "Paused Saved Novel",
+            "author": "Author One",
+            "genres": '["Fantasy"]',
+            "metadata": json.dumps({"dnf_reason": "loan_expired", "affects_taste": False}),
+        },
+        # Situational DNF after librarr_import -> import remains active
+        {
+            "id": 3,
+            "candidate_id": 202,
+            "event_type": "librarr_import",
+            "occurred_at": "2026-10-01T10:00:00Z",
+            "title": "Paused Acquired Novel",
+            "author": "Author Two",
+            "genres": '["Sci-Fi"]',
+        },
+        {
+            "id": 4,
+            "candidate_id": 202,
+            "event_type": "dnf",
+            "occurred_at": "2026-10-02T10:00:00Z",
+            "title": "Paused Acquired Novel",
+            "author": "Author Two",
+            "genres": '["Sci-Fi"]',
+            "metadata": json.dumps({"dnf_reason": "wrong_mood"}),
+        },
+        # Standalone situational DNF -> excluded from rejected list
+        {
+            "id": 5,
+            "candidate_id": 203,
+            "event_type": "dnf",
+            "occurred_at": "2026-10-03T10:00:00Z",
+            "title": "Standalone Situational DNF",
+            "author": "Author Three",
+            "genres": '["History"]',
+            "metadata": json.dumps({"dnf_reason": "loan_expired", "affects_taste": False}),
+        },
+        # Taste DNF after save -> enters recent_discovery_rejected_books
+        {
+            "id": 6,
+            "candidate_id": 204,
+            "event_type": "save",
+            "occurred_at": "2026-10-01T10:00:00Z",
+            "title": "Taste Rejected DNF",
+            "author": "Author Four",
+            "genres": '["Mystery"]',
+        },
+        {
+            "id": 7,
+            "candidate_id": 204,
+            "event_type": "dnf",
+            "occurred_at": "2026-10-04T10:00:00Z",
+            "title": "Taste Rejected DNF",
+            "author": "Author Four",
+            "genres": '["Mystery"]',
+            "metadata": json.dumps({"dnf_reason": "pacing", "affects_taste": True}),
+        },
+        # Legacy reasonless DNF -> enters recent_discovery_rejected_books
+        {
+            "id": 8,
+            "candidate_id": 205,
+            "event_type": "dnf",
+            "occurred_at": "2026-10-05T10:00:00Z",
+            "title": "Legacy Rejected DNF",
+            "author": "Author Five",
+            "genres": '["Thriller"]',
+            "metadata": None,
+        },
+        # Explicit reject -> enters recent_discovery_rejected_books
+        {
+            "id": 9,
+            "candidate_id": 206,
+            "event_type": "reject",
+            "occurred_at": "2026-10-06T10:00:00Z",
+            "title": "Explicitly Passed Book",
+            "author": "Author Six",
+            "genres": '["Horror"]',
+        },
+    ]
+
+    active = _resolve_active_discovery_decisions(events)
+    active_by_cid = {int(d["cid"]): d["event_type"] for d in active}
+    assert active_by_cid == {
+        201: "save",
+        202: "librarr_import",
+        204: "dnf",
+        205: "dnf",
+        206: "reject",
+    }
+
+    candidates = [
+        {"id": 999, "title": "Candidate Book", "author": "Candidate Author", "score": 80.0}
+    ]
+    _, payload, _ = _build_rerank_prompt_data(
+        reads=[],
+        candidates=candidates,
+        interaction_events=events,
+        max_history_items=10,
+    )
+    assert [b["title"] for b in payload["recent_discovery_saved_books"]] == [
+        "Paused Saved Novel"
+    ]
+    assert [b["title"] for b in payload["recent_discovery_acquired_books"]] == [
+        "Paused Acquired Novel"
+    ]
+    assert [b["title"] for b in payload["recent_discovery_rejected_books"]] == [
+        "Explicitly Passed Book",
+        "Legacy Rejected DNF",
+        "Taste Rejected DNF",
+    ]
+
+    # Respects existing prompt cap on recent_discovery_rejected_books
+    _, capped_payload, _ = _build_rerank_prompt_data(
+        reads=[],
+        candidates=candidates,
+        interaction_events=events,
+        max_history_items=2,
+    )
+    assert [b["title"] for b in capped_payload["recent_discovery_rejected_books"]] == [
+        "Explicitly Passed Book",
+        "Legacy Rejected DNF",
+    ]
+
+
+def test_evaluation_load_rows_preserves_dnf_metadata_on_feedback_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(settings, "db", str(tmp_path / "eval_fallback.db"))
+    monkeypatch.setattr(settings, "backup_dir", "")
+    initialize(seed_demo=False)
+
+    situational_cid, _ = _insert_candidate_with_impression(
+        title="Eval Fallback Situational", author="Author One", status="dnf"
+    )
+    reason_only_cid, _ = _insert_candidate_with_impression(
+        title="Eval Fallback Wrong Mood", author="Author Two", status="dnf"
+    )
+    override_taste_cid, _ = _insert_candidate_with_impression(
+        title="Eval Fallback Override Taste", author="Author Three", status="dnf"
+    )
+    override_neutral_cid, _ = _insert_candidate_with_impression(
+        title="Eval Fallback Override Neutral", author="Author Four", status="dnf"
+    )
+    legacy_cid, _ = _insert_candidate_with_impression(
+        title="Eval Fallback Legacy", author="Author Five", status="dnf"
+    )
+
+    # Insert feedback-only rows with NO matching recommendation_events entries
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, dnf_reason, affects_taste, created_at) "
+            "VALUES(?, 'dnf', 'saved', 'loan_expired', 0, '2099-01-01T00:00:00+00:00')",
+            (situational_cid,),
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, dnf_reason, affects_taste, created_at) "
+            "VALUES(?, 'dnf', 'saved', 'wrong_mood', NULL, '2099-01-01T00:00:00+00:00')",
+            (reason_only_cid,),
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, dnf_reason, affects_taste, created_at) "
+            "VALUES(?, 'dnf', 'saved', 'loan_expired', 1, '2099-01-01T00:00:00+00:00')",
+            (override_taste_cid,),
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, dnf_reason, affects_taste, created_at) "
+            "VALUES(?, 'dnf', 'saved', 'pacing', 0, '2099-01-01T00:00:00+00:00')",
+            (override_neutral_cid,),
+        )
+        con.execute(
+            "INSERT INTO feedback(candidate_id, action, previous_status, dnf_reason, affects_taste, created_at) "
+            "VALUES(?, 'dnf', 'saved', NULL, NULL, '2099-01-01T00:00:00+00:00')",
+            (legacy_cid,),
+        )
+
+    replayed = load_rows(settings.db)
+    by_cid = {int(item["candidate_id"]): item for item in replayed}
+
+    assert by_cid[situational_cid]["label"] is None
+    assert by_cid[situational_cid]["label_kind"] is None
+
+    assert by_cid[reason_only_cid]["label"] is None
+    assert by_cid[reason_only_cid]["label_kind"] is None
+
+    assert by_cid[override_taste_cid]["label"] == 0.0
+    assert by_cid[override_taste_cid]["label_kind"] == "dnf"
+
+    assert by_cid[override_neutral_cid]["label"] is None
+    assert by_cid[override_neutral_cid]["label_kind"] is None
+
+    assert by_cid[legacy_cid]["label"] == 0.0
+    assert by_cid[legacy_cid]["label_kind"] == "dnf"
+
