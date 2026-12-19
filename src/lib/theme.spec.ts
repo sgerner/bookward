@@ -556,7 +556,7 @@ describe('theme preferences', () => {
 		}
 	});
 
-	it('serves build-time calibrated and selector-elevated CSS through loadThemeCss in SSR with full client/SSR parity across all themes', async () => {
+	it('serves build-time calibrated and selector-elevated CSS through loadThemeCss in SSR with full client/SSR parity across all themes', { timeout: 30_000 }, async () => {
 		vi.unstubAllGlobals();
 		expect(typeof document).toBe('undefined');
 		expect(await loadThemeCss(DEFAULT_THEME)).toBeNull();

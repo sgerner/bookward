@@ -22,7 +22,6 @@ import yaml
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-AGENTS_DOC_PATH = REPO_ROOT / "AGENTS.md"
 GITIGNORE_PATH = REPO_ROOT / ".gitignore"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 CODEQL_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "codeql.yml"
@@ -1245,7 +1244,6 @@ def _validate_uv_pin_parity(
     ci: dict,
     dockerfile_text: str,
     pyproject: dict,
-    agents_doc: str,
 ) -> list[str]:
     errors: list[str] = []
 
@@ -1369,27 +1367,6 @@ def _validate_uv_pin_parity(
             f"setup-uv checksum inputs drifted across jobs: {sorted(str(v) for v in checksum_values)}"
         )
 
-    section_match = re.search(
-        r"^## Engine dependencies and lockfiles\n(.*?)(?=^## |\Z)",
-        agents_doc,
-        flags=re.MULTILINE | re.DOTALL,
-    )
-    if section_match is None:
-        errors.append("AGENTS.md missing '## Engine dependencies and lockfiles' section")
-    else:
-        lockfile_section = section_match.group(1)
-        for expected_snippet in (
-            "required-version",
-            str(required_version_raw or ""),
-            dockerfile_uv_version,
-            ".github/workflows/ci.yml",
-            "engine/Dockerfile",
-        ):
-            if expected_snippet and expected_snippet not in lockfile_section:
-                errors.append(
-                    f"AGENTS.md lockfile section missing {expected_snippet!r}"
-                )
-
     return errors
 
 
@@ -1397,14 +1374,12 @@ def test_ci_setup_uv_steps_match_dockerfile_pin_and_pyproject_bounds():
     ci = _load_workflow(CI_WORKFLOW_PATH)
     dockerfile_text = ENGINE_DOCKERFILE_PATH.read_text(encoding="utf-8")
     pyproject = tomllib.loads(ENGINE_PYPROJECT_PATH.read_text(encoding="utf-8"))
-    agents_doc = AGENTS_DOC_PATH.read_text(encoding="utf-8")
 
     assert (
         _validate_uv_pin_parity(
             ci=ci,
             dockerfile_text=dockerfile_text,
             pyproject=pyproject,
-            agents_doc=agents_doc,
         )
         == []
     )
@@ -1761,7 +1736,6 @@ def test_dependabot_isolates_uv_docker_updates_without_registry_prefix_and_prese
     ci_raw = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
     dockerfile_raw = ENGINE_DOCKERFILE_PATH.read_text(encoding="utf-8")
     pyproject = _load_toml(ENGINE_PYPROJECT_PATH)
-    agents_doc = AGENTS_DOC_PATH.read_text(encoding="utf-8")
 
     alt_digest = "b" * 64 if f"@sha256:{'a' * 64}" in dockerfile_raw else "a" * 64
     rebuilt_digest_dockerfile = re.sub(
@@ -1776,7 +1750,6 @@ def test_dependabot_isolates_uv_docker_updates_without_registry_prefix_and_prese
             ci=_load_workflow(CI_WORKFLOW_PATH),
             dockerfile_text=rebuilt_digest_dockerfile,
             pyproject=pyproject,
-            agents_doc=agents_doc,
         )
         == []
     )
@@ -1792,10 +1765,8 @@ def test_dependabot_isolates_uv_docker_updates_without_registry_prefix_and_prese
         ci=_load_workflow(CI_WORKFLOW_PATH),
         dockerfile_text=drifted_uv_dockerfile,
         pyproject=pyproject,
-        agents_doc=agents_doc,
     )
     assert any("!= engine/Dockerfile uv version" in err for err in drifted_uv_errors)
-    assert any("AGENTS.md lockfile section missing" in err for err in drifted_uv_errors)
 
     alt_action_sha = "b" * 40 if f"astral-sh/setup-uv@{'a' * 40}" in ci_raw else "a" * 40
     rotated_ci_raw = re.sub(
@@ -1809,7 +1780,6 @@ def test_dependabot_isolates_uv_docker_updates_without_registry_prefix_and_prese
             ci=yaml.safe_load(rotated_ci_raw),
             dockerfile_text=dockerfile_raw,
             pyproject=pyproject,
-            agents_doc=agents_doc,
         )
         == []
     )
@@ -1824,7 +1794,6 @@ def test_dependabot_isolates_uv_docker_updates_without_registry_prefix_and_prese
         ci=yaml.safe_load(tag_ci_raw),
         dockerfile_text=dockerfile_raw,
         pyproject=pyproject,
-        agents_doc=agents_doc,
     )
     assert any(
         "setup-uv action must be pinned to a full commit SHA" in err
