@@ -9,7 +9,9 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from .database import connect, fetch_read_completions_map
+from .book_format import normalize_book_format
+from .book_quotes import format_quotes_for_csv
+from .database import connect, fetch_book_quotes_map, fetch_read_completions_map
 from .event_reversals import active_rejected_candidate_sql, feedback_active_sql
 from .personal_tags import parse_stored_personal_tags
 
@@ -31,6 +33,10 @@ LIBRARY_CSV_HEADERS: tuple[str, ...] = (
     "Exclude From Recommendations",
     "Source",
     "Updated At",
+    "Owned",
+    "Format",
+    "Quote Count",
+    "Quotes",
 )
 
 _FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
@@ -101,7 +107,8 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
     with connect() as con:
         read_rows = con.execute(
             "SELECT id, title, author, rating, read_at, isbn, review, tags, "
-            "page_count, source, exclude_from_recommendations, created_at "
+            "page_count, source, exclude_from_recommendations, created_at, "
+            "owned, book_format "
             "FROM reads "
             "ORDER BY "
             "CASE WHEN read_at IS NULL OR TRIM(read_at) = '' THEN 1 ELSE 0 END ASC, "
@@ -110,6 +117,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
 
         read_ids = [int(item["id"]) for item in read_rows]
         completions_map = fetch_read_completions_map(con, read_ids) if read_ids else {}
+        quotes_map = fetch_book_quotes_map(con, read_ids) if read_ids else {}
 
         reads_payload: list[dict[str, Any]] = []
         for item in read_rows:
@@ -125,6 +133,18 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 }
                 for comp in raw_completions
             ]
+            raw_quotes = quotes_map.get(read_id, [])
+            quotes = [
+                {
+                    "quote_text": quote["quote_text"],
+                    "location_type": quote["location_type"],
+                    "location_value": quote["location_value"],
+                    "note": quote["note"],
+                    "created_at": quote["created_at"],
+                    "updated_at": quote["updated_at"],
+                }
+                for quote in raw_quotes
+            ]
             reads_payload.append(
                 {
                     "title": str(item["title"] or ""),
@@ -139,14 +159,18 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     "exclude_from_recommendations": bool(
                         item["exclude_from_recommendations"]
                     ),
+                    "owned": bool(item["owned"]),
+                    "book_format": normalize_book_format(item["book_format"]),
                     "created_at": str(item["created_at"] or ""),
                     "completions": completions,
+                    "quotes": quotes,
                 }
             )
 
         shortlist_rows = con.execute(
             "SELECT title, author, status, note, tags, page_count, release_date, "
-            "source_url, shortlist_position, isbn10, isbn13, updated_at "
+            "source_url, shortlist_position, isbn10, isbn13, updated_at, "
+            "owned, book_format "
             "FROM candidates "
             "WHERE status IN ('saved', 'imported') "
             "ORDER BY "
@@ -170,6 +194,8 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                     item["shortlist_position"]
                 ),
                 "isbn": _preferred_isbn(item["isbn13"], item["isbn10"]),
+                "owned": bool(item["owned"]),
+                "book_format": normalize_book_format(item["book_format"]),
                 "updated_at": str(item["updated_at"] or ""),
             }
             for item in shortlist_rows
@@ -177,7 +203,7 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
 
         decision_query = (
             "SELECT c.title, c.author, c.status, c.note, c.tags, c.page_count, "
-            "c.isbn10, c.isbn13, "
+            "c.isbn10, c.isbn13, c.owned, c.book_format, "
             "COALESCE("
             "  (SELECT f.created_at FROM feedback f "
             f"  WHERE f.candidate_id = c.id AND {feedback_active_sql('f')} "
@@ -216,6 +242,8 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 "tags": parse_stored_personal_tags(item["tags"]),
                 "page_count": _normalize_positive_int(item["page_count"]),
                 "isbn": _preferred_isbn(item["isbn13"], item["isbn10"]),
+                "owned": bool(item["owned"]),
+                "book_format": normalize_book_format(item["book_format"]),
                 "decision_at": str(item["decision_at"] or ""),
             }
             for item in decision_rows
@@ -240,6 +268,7 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
     for item in data.get("reads", ()):
         completions = item.get("completions") or ()
         read_count = len(completions) if completions else 1
+        quotes = item.get("quotes") or ()
         writer.writerow(
             (
                 neutralize_csv_cell(str(item.get("title") or "")),
@@ -257,6 +286,10 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "true" if item.get("exclude_from_recommendations") else "false",
                 neutralize_csv_cell(str(item.get("source") or "")),
                 neutralize_csv_cell(str(item.get("created_at") or "")),
+                "true" if item.get("owned") else "false",
+                neutralize_csv_cell(str(item.get("book_format") or "")),
+                str(len(quotes)),
+                neutralize_csv_cell(format_quotes_for_csv(quotes)),
             )
         )
 
@@ -278,6 +311,10 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "",
                 neutralize_csv_cell(str(item.get("source_url") or "")),
                 neutralize_csv_cell(str(item.get("updated_at") or "")),
+                "true" if item.get("owned") else "false",
+                neutralize_csv_cell(str(item.get("book_format") or "")),
+                "",
+                "",
             )
         )
 
@@ -299,6 +336,10 @@ def export_library_csv(payload: Mapping[str, Any] | None = None) -> str:
                 "",
                 "",
                 neutralize_csv_cell(str(item.get("decision_at") or "")),
+                "true" if item.get("owned") else "false",
+                neutralize_csv_cell(str(item.get("book_format") or "")),
+                "",
+                "",
             )
         )
 

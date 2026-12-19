@@ -1,0 +1,195 @@
+import type { BookQuoteLocationType } from "#lib/components/reader/types.js";
+
+export const MAX_BOOK_QUOTE_TEXT_LENGTH = 5_000;
+export const MAX_BOOK_QUOTE_NOTE_LENGTH = 2_000;
+export const MAX_BOOK_QUOTE_LOCATION_LENGTH = 64;
+
+export const BOOK_QUOTE_LOCATION_TYPES: readonly BookQuoteLocationType[] = [
+  "page",
+  "chapter",
+  "percent",
+];
+
+export const BOOK_QUOTE_LOCATION_OPTIONS: readonly {
+  value: BookQuoteLocationType;
+  label: string;
+  placeholder: string;
+}[] = [
+  { value: "page", label: "Page", placeholder: "e.g. 42 or 42-45" },
+  { value: "chapter", label: "Chapter", placeholder: "e.g. 3 or Prologue" },
+  { value: "percent", label: "Percent", placeholder: "e.g. 45" },
+];
+
+export const QUOTE_TEXT_REQUIRED_MESSAGE = "Enter a quote before saving.";
+export const QUOTE_TEXT_TYPE_MESSAGE = "Quote text must be a string.";
+export const QUOTE_TEXT_LENGTH_MESSAGE =
+  "Quote text must be 5,000 characters or fewer.";
+
+export const QUOTE_NOTE_TYPE_MESSAGE = "Quote note must be a string or null.";
+export const QUOTE_NOTE_LENGTH_MESSAGE =
+  "Quote note must be 2,000 characters or fewer.";
+
+export const QUOTE_LOCATION_TYPE_MESSAGE =
+  "Location type must be one of: page, chapter, or percent.";
+export const QUOTE_LOCATION_VALUE_TYPE_MESSAGE =
+  "Location value must be a string or null.";
+export const QUOTE_LOCATION_VALUE_REQUIRED_MESSAGE =
+  "Enter a location value when a location type is selected.";
+export const QUOTE_LOCATION_TYPE_REQUIRED_MESSAGE =
+  "Choose a location type (page, chapter, or percent) when entering a location.";
+export const QUOTE_LOCATION_LENGTH_MESSAGE =
+  "Location value must be 64 characters or fewer.";
+export const QUOTE_PAGE_INVALID_MESSAGE =
+  "Page location must be a positive page number or range (for example, 42 or 42-45).";
+export const QUOTE_PERCENT_INVALID_MESSAGE =
+  "Percent location must be a number between 0 and 100.";
+
+const PAGE_RANGE_RE = /^([1-9]\d*)(?:\s*[-–]\s*([1-9]\d*))?$/;
+const PERCENT_RE = /^(\d+(?:\.\d+)?)\s*%?$/;
+
+export function normalizeBookQuoteText(value: string): string {
+  return value.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+}
+
+export const normalizeBookQuoteNote = normalizeBookQuoteText;
+
+export function parseBookQuoteText(
+  value: unknown,
+): { ok: true; value: string } | { ok: false; message: string } {
+  if (typeof value !== "string") {
+    return { ok: false, message: QUOTE_TEXT_TYPE_MESSAGE };
+  }
+  const normalized = normalizeBookQuoteText(value);
+  if (!normalized) {
+    return { ok: false, message: QUOTE_TEXT_REQUIRED_MESSAGE };
+  }
+  if (normalized.length > MAX_BOOK_QUOTE_TEXT_LENGTH) {
+    return { ok: false, message: QUOTE_TEXT_LENGTH_MESSAGE };
+  }
+  return { ok: true, value: normalized };
+}
+
+export function parseBookQuoteNote(
+  value: unknown,
+): { ok: true; value: string } | { ok: false; message: string } {
+  if (value === null || value === undefined) {
+    return { ok: true, value: "" };
+  }
+  if (typeof value !== "string") {
+    return { ok: false, message: QUOTE_NOTE_TYPE_MESSAGE };
+  }
+  const normalized = normalizeBookQuoteNote(value);
+  if (normalized.length > MAX_BOOK_QUOTE_NOTE_LENGTH) {
+    return { ok: false, message: QUOTE_NOTE_LENGTH_MESSAGE };
+  }
+  return { ok: true, value: normalized };
+}
+
+export function parseBookQuoteLocation(
+  rawType: unknown,
+  rawValue: unknown,
+):
+  | {
+      ok: true;
+      location_type: BookQuoteLocationType | null;
+      location_value: string | null;
+    }
+  | { ok: false; message: string } {
+  let locType: BookQuoteLocationType | null = null;
+  if (rawType === null || rawType === undefined) {
+    locType = null;
+  } else if (typeof rawType === "string") {
+    const cleaned = rawType.trim().toLowerCase();
+    if (!cleaned) {
+      locType = null;
+    } else if (
+      cleaned === "page" ||
+      cleaned === "chapter" ||
+      cleaned === "percent"
+    ) {
+      locType = cleaned;
+    } else {
+      return { ok: false, message: QUOTE_LOCATION_TYPE_MESSAGE };
+    }
+  } else {
+    return { ok: false, message: QUOTE_LOCATION_TYPE_MESSAGE };
+  }
+
+  let locValue: string | null = null;
+  if (rawValue === null || rawValue === undefined) {
+    locValue = null;
+  } else if (typeof rawValue === "string") {
+    const cleaned = normalizeBookQuoteText(rawValue);
+    locValue = cleaned || null;
+  } else {
+    return { ok: false, message: QUOTE_LOCATION_VALUE_TYPE_MESSAGE };
+  }
+
+  if (locType === null && locValue === null) {
+    return { ok: true, location_type: null, location_value: null };
+  }
+  if (locType === null && locValue !== null) {
+    return { ok: false, message: QUOTE_LOCATION_TYPE_REQUIRED_MESSAGE };
+  }
+  if (locType !== null && locValue === null) {
+    return { ok: false, message: QUOTE_LOCATION_VALUE_REQUIRED_MESSAGE };
+  }
+
+  if (locValue!.length > MAX_BOOK_QUOTE_LOCATION_LENGTH) {
+    return { ok: false, message: QUOTE_LOCATION_LENGTH_MESSAGE };
+  }
+
+  if (locType === "page") {
+    const match = PAGE_RANGE_RE.exec(locValue!);
+    if (!match) {
+      return { ok: false, message: QUOTE_PAGE_INVALID_MESSAGE };
+    }
+    const startPage = Number(match[1]);
+    if (match[2] !== undefined) {
+      const endPage = Number(match[2]);
+      if (endPage < startPage) {
+        return { ok: false, message: QUOTE_PAGE_INVALID_MESSAGE };
+      }
+      locValue = `${startPage}-${endPage}`;
+    } else {
+      locValue = String(startPage);
+    }
+  } else if (locType === "percent") {
+    const match = PERCENT_RE.exec(locValue!);
+    if (!match) {
+      return { ok: false, message: QUOTE_PERCENT_INVALID_MESSAGE };
+    }
+    const pct = Number(match[1]);
+    if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+      return { ok: false, message: QUOTE_PERCENT_INVALID_MESSAGE };
+    }
+    locValue = Number.isInteger(pct) ? String(pct) : String(pct);
+  }
+
+  return { ok: true, location_type: locType, location_value: locValue };
+}
+
+export function formatQuoteLocationBadge(
+  locationType: BookQuoteLocationType | null | undefined,
+  locationValue: string | null | undefined,
+): string {
+  if (!locationType || !locationValue) return "";
+  if (locationType === "page") {
+    return `${locationValue.includes("-") ? "pp." : "p."} ${locationValue}`;
+  }
+  if (locationType === "chapter") {
+    return `Ch. ${locationValue}`;
+  }
+  if (locationType === "percent") {
+    return `${locationValue}%`;
+  }
+  return locationValue;
+}
+
+export function formatQuoteTimestamp(value: string | null | undefined): string {
+  const raw = (value ?? "").trim();
+  if (!raw) return "";
+  const isoMatch = /^(\d{4}-\d{2}-\d{2})/.exec(raw);
+  if (isoMatch) return isoMatch[1];
+  return raw;
+}
