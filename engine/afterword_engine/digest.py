@@ -18,7 +18,7 @@ import sqlite3
 import ssl
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from email.utils import formatdate, parseaddr
@@ -1060,6 +1060,67 @@ def _discord_payload(
     return {"username": "Bookward", "content": content[:1990], "allowed_mentions": {"parse": []}}
 
 
+def _format_webhook_request_error(
+    prefix: str,
+    exc: Exception,
+    target: PinnedRequestTarget,
+    *,
+    secrets: Sequence[str] = (),
+) -> str:
+    raw_detail = str(exc or "").strip()
+    if not raw_detail or raw_detail == "Request failed":
+        detail = type(exc).__name__
+    else:
+        detail = raw_detail
+
+    path_candidates: set[str] = set()
+    raw_path_bytes = getattr(target.original, "raw_path", b"") or b""
+    raw_path_only = raw_path_bytes.split(b"?", 1)[0].decode("ascii", errors="ignore")
+    for candidate in (
+        target.original.path,
+        target.original.path.rstrip("/"),
+        raw_path_only,
+        raw_path_only.rstrip("/"),
+    ):
+        if candidate and candidate != "/":
+            path_candidates.add(candidate)
+    for path_secret in sorted(path_candidates, key=len, reverse=True):
+        detail = detail.replace(path_secret, "/[redacted]")
+
+    secret_candidates: set[str] = set()
+    for secret in secrets:
+        if not secret:
+            continue
+        secret_candidates.add(secret)
+        stripped = secret.strip()
+        if stripped:
+            secret_candidates.add(stripped)
+            parts = stripped.split(None, 1)
+            if len(parts) == 2 and len(parts[1].strip()) >= 4:
+                secret_candidates.add(parts[1].strip())
+    for secret_value in sorted(secret_candidates, key=len, reverse=True):
+        detail = detail.replace(secret_value, "[redacted]")
+
+    addresses: list[str] = []
+    for addr in (*target.addresses, target.address):
+        if addr and addr not in addresses:
+            addresses.append(addr)
+    for addr in addresses:
+        detail = sanitize_pinned_error_message(
+            detail,
+            address=addr,
+            hostname=target.hostname,
+            limit=max(400, len(detail) + 64),
+        )
+
+    detail = safe_error_message(detail).strip()
+    if not detail or detail == "Request failed":
+        detail = type(exc).__name__
+    if not detail:
+        return prefix
+    return safe_error_message(f"{prefix}: {detail}")
+
+
 async def _send_discord(config: dict, payload: dict) -> str:
     target = await asyncio.to_thread(
         _resolve_discord_webhook_target,
@@ -1086,7 +1147,13 @@ async def _send_discord(config: dict, payload: dict) -> str:
     except httpx.HTTPStatusError as exc:
         raise RuntimeError(f"Discord webhook returned HTTP {exc.response.status_code}") from exc
     except (httpx.HTTPError, ValueError) as exc:
-        raise RuntimeError("Discord webhook request failed") from exc
+        raise RuntimeError(
+            _format_webhook_request_error(
+                "Discord webhook request failed",
+                exc,
+                target,
+            )
+        ) from exc
     return "discord webhook"
 
 
@@ -1216,9 +1283,16 @@ async def _send_webhook(config: dict, payload: dict) -> str:
                 size_error="Webhook response is too large",
             )
     except httpx.HTTPStatusError as exc:
-        raise RuntimeError(f"Webhook returned HTTP {exc.response.status_code}") from None
-    except (httpx.HTTPError, ValueError):
-        raise RuntimeError("Webhook request failed") from None
+        raise RuntimeError(f"Webhook returned HTTP {exc.response.status_code}") from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        raise RuntimeError(
+            _format_webhook_request_error(
+                "Webhook request failed",
+                exc,
+                target,
+                secrets=(auth_header, signing_secret),
+            )
+        ) from exc
     return "Webhook"
 
 

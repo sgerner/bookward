@@ -891,6 +891,7 @@ def test_embeddings_rerankers_and_discord_enforce_byte_caps(database, monkeypatc
     )
     with pytest.raises(RuntimeError, match="Discord webhook request failed") as discord_exc:
         asyncio.run(digest._send_discord({"discord_webhook_url": secret_webhook}, {"content": "hi"}))
+    assert "response is too large" in str(discord_exc.value).lower()
     assert "super-secret-webhook-token" not in str(discord_exc.value)
     assert discord_route.call_count == 1
     assert discord_route.calls[0].request.headers["host"] == "discord.com"
