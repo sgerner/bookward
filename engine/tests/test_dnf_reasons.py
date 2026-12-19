@@ -94,16 +94,41 @@ def test_migration_58_upgrades_v57_schema_preserving_legacy_dnf_rows(
         assert "affects_taste" not in cand_cols_before
         assert "dnf_reason" not in fb_cols_before
         assert "affects_taste" not in fb_cols_before
+        assert {"owned", "book_format"}.issubset(cand_cols_before)
+        read_cols_before = {
+            str(col[1]) for col in con.execute("PRAGMA table_info(reads)").fetchall()
+        }
+        assert {"owned", "book_format"}.issubset(read_cols_before)
 
-        cid = int(
+        read_print_id = int(
             con.execute(
-                "INSERT INTO candidates(title, author, status, normalized_key) "
-                "VALUES('Legacy DNF Book', 'Old Author', 'dnf', 'legacy dnf book::old author')"
+                "INSERT INTO reads(title, author, rating, source, owned, book_format) "
+                "VALUES('Owned Hardcover', 'Read Author', 5.0, 'manual', 1, 'print')"
             ).lastrowid
         )
-        con.execute(
-            "INSERT INTO feedback(candidate_id, action, previous_status) VALUES(?, 'dnf', 'saved')",
-            (cid,),
+        read_ebook_id = int(
+            con.execute(
+                "INSERT INTO reads(title, author, rating, source, owned, book_format) "
+                "VALUES('Borrowed Ebook', 'Read Author Two', 4.0, 'manual', 0, 'ebook')"
+            ).lastrowid
+        )
+        cid = int(
+            con.execute(
+                "INSERT INTO candidates(title, author, status, owned, book_format, normalized_key) "
+                "VALUES('Legacy DNF Book', 'Old Author', 'dnf', 1, 'audiobook', 'legacy dnf book::old author')"
+            ).lastrowid
+        )
+        saved_cid = int(
+            con.execute(
+                "INSERT INTO candidates(title, author, status, owned, book_format, normalized_key) "
+                "VALUES('Owned Shortlist Book', 'Saved Author', 'saved', 1, 'print', 'owned shortlist book::saved author')"
+            ).lastrowid
+        )
+        fb_id = int(
+            con.execute(
+                "INSERT INTO feedback(candidate_id, action, previous_status) VALUES(?, 'dnf', 'saved')",
+                (cid,),
+            ).lastrowid
         )
         con.commit()
 
@@ -111,21 +136,61 @@ def test_migration_58_upgrades_v57_schema_preserving_legacy_dnf_rows(
     initialize(seed_demo=False)
 
     with connect() as con:
+        applied_versions = [
+            int(row["version"])
+            for row in con.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()
+        ]
+        assert applied_versions == list(range(1, DNF_REASON_MIGRATION_VERSION + 1))
+
         cand_cols_after = {
             str(col[1]) for col in con.execute("PRAGMA table_info(candidates)").fetchall()
         }
         fb_cols_after = {
             str(col[1]) for col in con.execute("PRAGMA table_info(feedback)").fetchall()
         }
-        assert {"dnf_reason", "affects_taste"}.issubset(cand_cols_after)
+        assert {"dnf_reason", "affects_taste", "owned", "book_format"}.issubset(cand_cols_after)
         assert {"dnf_reason", "affects_taste"}.issubset(fb_cols_after)
+
+        read_print = con.execute(
+            "SELECT owned, book_format FROM reads WHERE id=?",
+            (read_print_id,),
+        ).fetchone()
+        assert (int(read_print["owned"]), read_print["book_format"]) == (1, "print")
+        read_ebook = con.execute(
+            "SELECT owned, book_format FROM reads WHERE id=?",
+            (read_ebook_id,),
+        ).fetchone()
+        assert (int(read_ebook["owned"]), read_ebook["book_format"]) == (0, "ebook")
+
         row = con.execute(
-            "SELECT status, dnf_reason, affects_taste FROM candidates WHERE id=?",
+            "SELECT status, owned, book_format, dnf_reason, affects_taste FROM candidates WHERE id=?",
             (cid,),
         ).fetchone()
         assert row["status"] == "dnf"
+        assert int(row["owned"]) == 1
+        assert row["book_format"] == "audiobook"
         assert row["dnf_reason"] is None
         assert row["affects_taste"] is None
+
+        saved_row = con.execute(
+            "SELECT status, owned, book_format, dnf_reason, affects_taste FROM candidates WHERE id=?",
+            (saved_cid,),
+        ).fetchone()
+        assert saved_row["status"] == "saved"
+        assert int(saved_row["owned"]) == 1
+        assert saved_row["book_format"] == "print"
+        assert saved_row["dnf_reason"] is None
+        assert saved_row["affects_taste"] is None
+
+        fb_row = con.execute(
+            "SELECT action, dnf_reason, affects_taste FROM feedback WHERE id=?",
+            (fb_id,),
+        ).fetchone()
+        assert fb_row["action"] == "dnf"
+        assert fb_row["dnf_reason"] is None
+        assert fb_row["affects_taste"] is None
 
 
 def test_dnf_feedback_situational_vs_taste_and_legacy_outcomes():
