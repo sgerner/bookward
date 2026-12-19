@@ -49,6 +49,7 @@ from .custom_lists import (
     CustomListNoteMergeConflictError,
     LIST_ITEM_BOOK_TARGET_ERROR,
     LIST_ITEM_POSITION_ERROR,
+    _compact_list_positions_in_connection,
     add_custom_list_item_in_connection,
     create_custom_list_in_connection,
     delete_custom_list_in_connection,
@@ -97,6 +98,7 @@ from .database import (
     DEFAULT_SOURCE_URLS,
     JobClaimError,
     RestoreEpochError,
+    _table_exists,
     bind_request_restore_epoch,
     connect,
     database_lock,
@@ -11148,9 +11150,35 @@ def delete_reading_history_entry(
 
         _scrub_deleted_read_explanations_in_connection(con, deleted_read, remaining_reads)
 
+        affected_custom_list_ids: list[int] = []
+        if _table_exists(con, "custom_list_items"):
+            affected_custom_list_ids = [
+                int(row["list_id"])
+                for row in con.execute(
+                    "SELECT DISTINCT list_id FROM custom_list_items "
+                    "WHERE read_id=? ORDER BY list_id ASC",
+                    (read_id,),
+                ).fetchall()
+            ]
+        if _table_exists(con, "book_loans"):
+            con.execute(
+                "DELETE FROM book_loans WHERE read_id=? AND candidate_id IS NULL",
+                (read_id,),
+            )
+
         # ON DELETE CASCADE and AFTER DELETE triggers clean association_evidence,
         # read_metadata, metadata_field_provenance, and read embeddings.
         con.execute("DELETE FROM reads WHERE id=?", (read_id,))
+
+        if affected_custom_list_ids:
+            has_custom_lists = _table_exists(con, "custom_lists")
+            for list_id in affected_custom_list_ids:
+                _compact_list_positions_in_connection(con, list_id)
+                if has_custom_lists:
+                    con.execute(
+                        "UPDATE custom_lists SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (list_id,),
+                    )
 
         seen_rejected_ids: set[int] = set()
         for bad_cand in intrinsically_rejected_overlaps:

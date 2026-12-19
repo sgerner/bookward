@@ -24,6 +24,7 @@ from afterword_engine.database import (
     MIGRATIONS,
     connect,
     initialize,
+    reset_profile_history,
     transaction,
 )
 from afterword_engine.main import app
@@ -735,3 +736,201 @@ def test_custom_lists_scoped_to_authenticated_profile(database) -> None:
         assert res_b.status_code == 200
         assert res_b.json()["lists"] == []
         assert client.get(f"/api/lists/{list_a_id}", headers=other_headers).status_code == 404
+
+
+def test_delete_reading_history_entry_compacts_custom_lists_and_updates_exports(
+    database,
+) -> None:
+    headers = authenticated_headers()
+    books = _seed_books()
+
+    with TestClient(app) as client:
+        mixed = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Mixed List", "description": "Mixed reads and shortlist"},
+        ).json()
+        read_only = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Read Only List", "description": "Emptied on delete"},
+        ).json()
+
+        client.post(
+            f"/api/lists/{mixed['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_1"], "note": "First read"},
+        )
+        client.post(
+            f"/api/lists/{mixed['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_1"], "note": "Keep shortlist note 1"},
+        )
+        client.post(
+            f"/api/lists/{mixed['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_2"], "note": "Keep read note 2"},
+        )
+        client.post(
+            f"/api/lists/{mixed['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_2"], "note": "Keep shortlist note 2"},
+        )
+        client.post(
+            f"/api/lists/{read_only['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_1"], "note": "Only item"},
+        )
+
+        with transaction() as con:
+            con.execute("UPDATE custom_lists SET updated_at='2020-01-01 00:00:00'")
+
+        del_res = client.delete(
+            f"/api/reading-history/{books['read_1']}",
+            headers=headers,
+        )
+        assert del_res.status_code == 200
+
+        mixed_detail = client.get(f"/api/lists/{mixed['id']}", headers=headers).json()
+        assert mixed_detail["name"] == "Mixed List"
+        assert mixed_detail["description"] == "Mixed reads and shortlist"
+        assert mixed_detail["updated_at"] != "2020-01-01 00:00:00"
+        assert [item["position"] for item in mixed_detail["items"]] == [1, 2, 3]
+        assert [item["note"] for item in mixed_detail["items"]] == [
+            "Keep shortlist note 1",
+            "Keep read note 2",
+            "Keep shortlist note 2",
+        ]
+
+        empty_detail = client.get(f"/api/lists/{read_only['id']}", headers=headers).json()
+        assert empty_detail["name"] == "Read Only List"
+        assert empty_detail["description"] == "Emptied on delete"
+        assert empty_detail["updated_at"] != "2020-01-01 00:00:00"
+        assert empty_detail["item_count"] == 0
+        assert empty_detail["items"] == []
+
+        json_res = client.get("/api/export/library?format=json", headers=headers)
+        assert json_res.status_code == 200
+        exported_lists = {item["name"]: item for item in json.loads(json_res.text)["lists"]}
+        assert [item["position"] for item in exported_lists["Mixed List"]["items"]] == [1, 2, 3]
+        assert exported_lists["Read Only List"]["items"] == []
+
+        csv_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert csv_res.status_code == 200
+        by_title_status = {
+            (row["Title"], row["Status"]): row
+            for row in csv.DictReader(io.StringIO(csv_res.text))
+        }
+        assert "Mixed List (#1)" in by_title_status[("The Dispossessed", "saved")]["Lists"]
+        assert "Mixed List (#2)" in by_title_status[("Piranesi", "read")]["Lists"]
+        assert "Mixed List (#3)" in by_title_status[("A Memory Called Empire", "imported")]["Lists"]
+
+        with transaction() as con:
+            con.execute("DROP TABLE custom_list_items")
+
+        del_no_table = client.delete(
+            f"/api/reading-history/{books['read_2']}",
+            headers=headers,
+        )
+        assert del_no_table.status_code == 200
+
+
+def test_reset_profile_history_compacts_custom_lists_and_updates_exports(
+    database,
+) -> None:
+    headers = authenticated_headers()
+    books = _seed_books()
+
+    with TestClient(app) as client:
+        mixed = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Reset Mixed", "description": "Survives with shortlist"},
+        ).json()
+        read_only = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Reset Read Only", "description": "Becomes empty"},
+        ).json()
+        cand_only = client.post(
+            "/api/lists",
+            headers=headers,
+            json={"name": "Reset Shortlist Only", "description": "Unaffected"},
+        ).json()
+
+        client.post(
+            f"/api/lists/{mixed['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_1"], "note": "Removed 1"},
+        )
+        client.post(
+            f"/api/lists/{mixed['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_1"], "note": "Preserved 1"},
+        )
+        client.post(
+            f"/api/lists/{mixed['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_2"], "note": "Removed 2"},
+        )
+        client.post(
+            f"/api/lists/{mixed['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_2"], "note": "Preserved 2"},
+        )
+        client.post(
+            f"/api/lists/{read_only['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_1"], "note": "Gone 1"},
+        )
+        client.post(
+            f"/api/lists/{read_only['id']}/items",
+            headers=headers,
+            json={"read_id": books["read_2"], "note": "Gone 2"},
+        )
+        client.post(
+            f"/api/lists/{cand_only['id']}/items",
+            headers=headers,
+            json={"candidate_id": books["cand_1"], "note": "Untouched note"},
+        )
+
+        with transaction() as con:
+            con.execute("UPDATE custom_lists SET updated_at='2020-01-01 00:00:00'")
+
+        summary = reset_profile_history()
+        assert summary["reset"] is True
+        assert summary["reads_removed"] == 2
+
+        mixed_detail = client.get(f"/api/lists/{mixed['id']}", headers=headers).json()
+        assert mixed_detail["updated_at"] != "2020-01-01 00:00:00"
+        assert [item["position"] for item in mixed_detail["items"]] == [1, 2]
+        assert [item["note"] for item in mixed_detail["items"]] == ["Preserved 1", "Preserved 2"]
+
+        read_only_detail = client.get(f"/api/lists/{read_only['id']}", headers=headers).json()
+        assert read_only_detail["updated_at"] != "2020-01-01 00:00:00"
+        assert read_only_detail["item_count"] == 0
+        assert read_only_detail["items"] == []
+
+        cand_only_detail = client.get(f"/api/lists/{cand_only['id']}", headers=headers).json()
+        assert cand_only_detail["updated_at"] == "2020-01-01 00:00:00"
+        assert [item["position"] for item in cand_only_detail["items"]] == [1]
+        assert cand_only_detail["items"][0]["note"] == "Untouched note"
+
+        json_res = client.get("/api/export/library?format=json", headers=headers)
+        assert json_res.status_code == 200
+        exported_lists = {item["name"]: item for item in json.loads(json_res.text)["lists"]}
+        assert [item["position"] for item in exported_lists["Reset Mixed"]["items"]] == [1, 2]
+        assert exported_lists["Reset Read Only"]["items"] == []
+
+        csv_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert csv_res.status_code == 200
+        by_title = {row["Title"]: row for row in csv.DictReader(io.StringIO(csv_res.text))}
+        assert "Reset Mixed (#1)" in by_title["The Dispossessed"]["Lists"]
+        assert "Reset Mixed (#2)" in by_title["A Memory Called Empire"]["Lists"]
+
+    with transaction() as con:
+        con.execute("DROP TABLE custom_list_items")
+
+    summary_no_table = reset_profile_history()
+    assert summary_no_table["reset"] is True
+
