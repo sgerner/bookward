@@ -569,3 +569,223 @@ def test_export_library_csv_caller_payload_defaults_and_format_neutralization() 
     assert parsed[2]["Owned"] == "false"
     assert parsed[2]["Format"] == ""
 
+
+def test_export_library_preserves_owned_format_and_active_loans_with_csv_alignment(
+    database,
+) -> None:
+    headers = authenticated_headers()
+    with transaction() as con:
+        read_with_loan_cur = con.execute(
+            "INSERT INTO reads "
+            "(title, author, rating, read_at, isbn, review, tags, page_count, "
+            "source, exclude_from_recommendations, owned, book_format, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Hyperion",
+                "Dan Simmons",
+                5.0,
+                "2026-01-12",
+                "9780553283686",
+                "Essential.",
+                json.dumps(["sci-fi"]),
+                482,
+                "manual",
+                0,
+                1,
+                "print",
+                "2026-01-12 09:00:00",
+            ),
+        )
+        read_with_loan_id = int(read_with_loan_cur.lastrowid)
+
+        con.execute(
+            "INSERT INTO reads "
+            "(title, author, rating, read_at, source, owned, book_format, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Piranesi",
+                "Susanna Clarke",
+                4.5,
+                "2025-11-01",
+                "manual",
+                0,
+                "ebook",
+                "2025-11-01 08:00:00",
+            ),
+        )
+
+        shortlist_with_loan_cur = con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, note, tags, page_count, shortlist_position, "
+            "isbn13, owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Babel",
+                "R. F. Kuang",
+                "saved",
+                "Borrow from library",
+                json.dumps(["fantasy"]),
+                560,
+                1,
+                "9780063021426",
+                0,
+                "audiobook",
+                "babel::r f kuang",
+                "2026-02-01 12:00:00",
+            ),
+        )
+        shortlist_with_loan_id = int(shortlist_with_loan_cur.lastrowid)
+
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, note, tags, page_count, shortlist_position, "
+            "owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "The Dispossessed",
+                "Ursula K. Le Guin",
+                "imported",
+                "On shelf",
+                json.dumps(["classic"]),
+                387,
+                2,
+                1,
+                "print",
+                "the dispossessed::ursula k le guin",
+                "2026-02-02 12:00:00",
+            ),
+        )
+
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, note, owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Endless Tome",
+                "A. Writer",
+                "dnf",
+                "Paused",
+                1,
+                "print",
+                "endless tome::a writer",
+                "2026-02-03 12:00:00",
+            ),
+        )
+
+        con.execute(
+            "INSERT INTO book_loans "
+            "(read_id, direction, counterparty, loaned_at, due_at, note) "
+            "VALUES (?, 'lent', '=Friend', '2026-12-01', '2026-12-20', '+return soon')",
+            (read_with_loan_id,),
+        )
+        con.execute(
+            "INSERT INTO book_loans "
+            "(candidate_id, direction, counterparty, loaned_at, due_at, note) "
+            "VALUES (?, 'borrowed', '@Public Library', '2026-12-10', '2026-12-24', '-due next week')",
+            (shortlist_with_loan_id,),
+        )
+
+    with TestClient(app) as client:
+        csv_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert csv_res.status_code == 200
+
+        raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
+        assert tuple(raw_rows[0]) == LIBRARY_CSV_HEADERS
+        assert LIBRARY_CSV_HEADERS[-7:] == (
+            "Owned",
+            "Format",
+            "Loan Direction",
+            "Loan Counterparty",
+            "Loaned At",
+            "Loan Due At",
+            "Loan Note",
+        )
+        assert len(raw_rows) == 6
+        for row in raw_rows[1:]:
+            assert len(row) == len(LIBRARY_CSV_HEADERS)
+
+        by_title = {
+            row["Title"]: row for row in csv.DictReader(io.StringIO(csv_res.text))
+        }
+        assert by_title["Hyperion"]["Status"] == "read"
+        assert by_title["Hyperion"]["Owned"] == "true"
+        assert by_title["Hyperion"]["Format"] == "print"
+        assert by_title["Hyperion"]["Loan Direction"] == "lent"
+        assert by_title["Hyperion"]["Loan Counterparty"] == "'=Friend"
+        assert by_title["Hyperion"]["Loaned At"] == "2026-12-01"
+        assert by_title["Hyperion"]["Loan Due At"] == "2026-12-20"
+        assert by_title["Hyperion"]["Loan Note"] == "'+return soon"
+
+        assert by_title["Piranesi"]["Status"] == "read"
+        assert by_title["Piranesi"]["Owned"] == "false"
+        assert by_title["Piranesi"]["Format"] == "ebook"
+        assert by_title["Piranesi"]["Loan Direction"] == ""
+        assert by_title["Piranesi"]["Loan Counterparty"] == ""
+        assert by_title["Piranesi"]["Loaned At"] == ""
+        assert by_title["Piranesi"]["Loan Due At"] == ""
+        assert by_title["Piranesi"]["Loan Note"] == ""
+
+        assert by_title["Babel"]["Status"] == "saved"
+        assert by_title["Babel"]["Owned"] == "false"
+        assert by_title["Babel"]["Format"] == "audiobook"
+        assert by_title["Babel"]["Loan Direction"] == "borrowed"
+        assert by_title["Babel"]["Loan Counterparty"] == "'@Public Library"
+        assert by_title["Babel"]["Loaned At"] == "2026-12-10"
+        assert by_title["Babel"]["Loan Due At"] == "2026-12-24"
+        assert by_title["Babel"]["Loan Note"] == "'-due next week"
+
+        assert by_title["The Dispossessed"]["Status"] == "imported"
+        assert by_title["The Dispossessed"]["Owned"] == "true"
+        assert by_title["The Dispossessed"]["Format"] == "print"
+        assert by_title["The Dispossessed"]["Loan Direction"] == ""
+        assert by_title["The Dispossessed"]["Loan Counterparty"] == ""
+        assert by_title["The Dispossessed"]["Loaned At"] == ""
+        assert by_title["The Dispossessed"]["Loan Due At"] == ""
+        assert by_title["The Dispossessed"]["Loan Note"] == ""
+
+        assert by_title["Endless Tome"]["Status"] == "dnf"
+        assert by_title["Endless Tome"]["Owned"] == "true"
+        assert by_title["Endless Tome"]["Format"] == "print"
+        assert by_title["Endless Tome"]["Loan Direction"] == ""
+        assert by_title["Endless Tome"]["Loan Counterparty"] == ""
+        assert by_title["Endless Tome"]["Loaned At"] == ""
+        assert by_title["Endless Tome"]["Loan Due At"] == ""
+        assert by_title["Endless Tome"]["Loan Note"] == ""
+
+        json_res = client.get("/api/export/library?format=json", headers=headers)
+        assert json_res.status_code == 200
+        body = json.loads(json_res.text)
+
+        reads_by_title = {item["title"]: item for item in body["reads"]}
+        assert reads_by_title["Hyperion"]["owned"] is True
+        assert reads_by_title["Hyperion"]["book_format"] == "print"
+        assert reads_by_title["Hyperion"]["active_loan"] == {
+            "direction": "lent",
+            "counterparty": "=Friend",
+            "loaned_at": "2026-12-01",
+            "due_at": "2026-12-20",
+            "note": "+return soon",
+        }
+        assert reads_by_title["Piranesi"]["owned"] is False
+        assert reads_by_title["Piranesi"]["book_format"] == "ebook"
+        assert reads_by_title["Piranesi"]["active_loan"] is None
+
+        shortlist_by_title = {item["title"]: item for item in body["shortlist"]}
+        assert shortlist_by_title["Babel"]["owned"] is False
+        assert shortlist_by_title["Babel"]["book_format"] == "audiobook"
+        assert shortlist_by_title["Babel"]["active_loan"] == {
+            "direction": "borrowed",
+            "counterparty": "@Public Library",
+            "loaned_at": "2026-12-10",
+            "due_at": "2026-12-24",
+            "note": "-due next week",
+        }
+        assert shortlist_by_title["The Dispossessed"]["owned"] is True
+        assert shortlist_by_title["The Dispossessed"]["book_format"] == "print"
+        assert shortlist_by_title["The Dispossessed"]["active_loan"] is None
+
+        decisions_by_title = {item["title"]: item for item in body["decisions"]}
+        assert decisions_by_title["Endless Tome"]["owned"] is True
+        assert decisions_by_title["Endless Tome"]["book_format"] == "print"
+
+

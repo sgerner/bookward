@@ -80,25 +80,25 @@ def _insert_read(
         return int(cur.lastrowid)
 
 
-def test_migration_from_version_57_creates_book_loans_and_indexes(
+def test_migration_from_preceding_schema_creates_book_loans_and_preserves_owned_and_format(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert BOOK_LOANS_MIGRATION_VERSION == 58
+    assert BOOK_LOANS_MIGRATION_VERSION > OWNED_FORMAT_MIGRATION_VERSION
     assert BOOK_LOANS_MIGRATION_VERSION == MIGRATIONS[-1][0]
 
-    db_path = tmp_path / "upgrade-57.db"
+    db_path = tmp_path / "upgrade-preceding.db"
     monkeypatch.setattr(settings, "db", str(db_path))
     monkeypatch.setattr(settings, "backup_dir", "")
 
     full_migrations = list(MIGRATIONS)
-    monkeypatch.setattr(
-        db_module,
-        "MIGRATIONS",
-        [entry for entry in full_migrations if entry[0] <= OWNED_FORMAT_MIGRATION_VERSION],
-    )
+    preceding_migrations = [
+        entry for entry in full_migrations if entry[0] < BOOK_LOANS_MIGRATION_VERSION
+    ]
+    assert preceding_migrations[-1][0] == BOOK_LOANS_MIGRATION_VERSION - 1
+    monkeypatch.setattr(db_module, "MIGRATIONS", preceding_migrations)
     initialize(seed_demo=False)
 
-    with connect() as before_con:
+    with transaction() as before_con:
         tables_before = {
             row["name"]
             for row in before_con.execute(
@@ -106,6 +106,43 @@ def test_migration_from_version_57_creates_book_loans_and_indexes(
             ).fetchall()
         }
         assert "book_loans" not in tables_before
+
+        read_cur_1 = before_con.execute(
+            "INSERT INTO reads "
+            "(title, author, rating, read_at, source, owned, book_format) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("Dune", "Frank Herbert", 5.0, "2025-01-10", "manual", 1, "print"),
+        )
+        existing_read_1 = int(read_cur_1.lastrowid)
+        read_cur_2 = before_con.execute(
+            "INSERT INTO reads "
+            "(title, author, rating, read_at, source, owned, book_format) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("Piranesi", "Susanna Clarke", 4.5, "2025-02-10", "manual", 0, "ebook"),
+        )
+        existing_read_2 = int(read_cur_2.lastrowid)
+
+        cand_cur_1 = before_con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, normalized_key, owned, book_format) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("Babel", "R. F. Kuang", "saved", "babel::r f kuang", 1, "audiobook"),
+        )
+        existing_cand_1 = int(cand_cur_1.lastrowid)
+        cand_cur_2 = before_con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, normalized_key, owned, book_format) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "The Dispossessed",
+                "Ursula K. Le Guin",
+                "saved",
+                "the dispossessed::ursula k le guin",
+                0,
+                None,
+            ),
+        )
+        existing_cand_2 = int(cand_cur_2.lastrowid)
 
     monkeypatch.setattr(db_module, "MIGRATIONS", full_migrations)
     initialize(seed_demo=False)
@@ -156,6 +193,24 @@ def test_migration_from_version_57_creates_book_loans_and_indexes(
             for row in check_con.execute("SELECT version FROM schema_migrations").fetchall()
         }
         assert BOOK_LOANS_MIGRATION_VERSION in applied
+
+        reads_after = {
+            int(row["id"]): (int(row["owned"]), row["book_format"])
+            for row in check_con.execute(
+                "SELECT id, owned, book_format FROM reads"
+            ).fetchall()
+        }
+        assert reads_after[existing_read_1] == (1, "print")
+        assert reads_after[existing_read_2] == (0, "ebook")
+
+        cands_after = {
+            int(row["id"]): (int(row["owned"]), row["book_format"])
+            for row in check_con.execute(
+                "SELECT id, owned, book_format FROM candidates"
+            ).fetchall()
+        }
+        assert cands_after[existing_cand_1] == (1, "audiobook")
+        assert cands_after[existing_cand_2] == (0, None)
 
 
 def test_active_loan_uniqueness_and_historical_loans(database: str) -> None:
@@ -443,17 +498,23 @@ def test_library_exports_include_active_loans_and_neutralize_csv_formulas(
     csv_text = export_library_csv(payload)
     rows = list(csv.reader(io.StringIO(csv_text)))
     assert tuple(rows[0]) == LIBRARY_CSV_HEADERS
-    assert LIBRARY_CSV_HEADERS[-5:] == (
+    assert LIBRARY_CSV_HEADERS[-7:] == (
+        "Owned",
+        "Format",
         "Loan Direction",
         "Loan Counterparty",
         "Loaned At",
         "Loan Due At",
         "Loan Note",
     )
+    for row in rows[1:]:
+        assert len(row) == len(LIBRARY_CSV_HEADERS)
 
     by_title = {row[0]: row for row in rows[1:]}
     hyperion_row = by_title["Hyperion"]
-    assert hyperion_row[-5:] == [
+    assert hyperion_row[-7:] == [
+        "true",
+        "print",
         "lent",
         "'=CMD|\"/C calc\"!A0",
         "2026-12-01",
@@ -461,7 +522,9 @@ def test_library_exports_include_active_loans_and_neutralize_csv_formulas(
         "'+SUM(1,2) note",
     ]
     babel_row = by_title["Babel"]
-    assert babel_row[-5:] == [
+    assert babel_row[-7:] == [
+        "false",
+        "",
         "borrowed",
         "'@Libby",
         "2026-12-10",
