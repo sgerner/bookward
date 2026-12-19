@@ -1190,4 +1190,3 @@ def test_semantic_search_keeps_active_empty_result_when_embeddings_exist_below_t
             "model": "BAAI/bge-small-en-v1.5",
             "cached": False,
         }
-
