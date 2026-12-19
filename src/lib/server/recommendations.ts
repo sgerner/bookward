@@ -4,6 +4,7 @@ import {
   normalizeDnfReason,
   type DnfReason,
 } from "#lib/dnf-reasons.js";
+import { normalizeBookLoan, type BookLoan } from "#lib/book-loans.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
 import { normalizeShortlistPosition } from "#lib/shortlist-picker.js";
 
@@ -43,6 +44,7 @@ export type Recommendation = {
   tags?: string[];
   owned?: boolean;
   book_format?: BookFormat | null;
+  active_loan?: BookLoan | null;
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
   affects_taste?: boolean | null;
@@ -84,6 +86,7 @@ export type PageBook = {
   tags: string[];
   owned: boolean;
   book_format: BookFormat | null;
+  active_loan: BookLoan | null;
   saved_at?: string | null;
   shortlist_position?: number | null;
   dnf_reason?: DnfReason | null;
@@ -521,6 +524,7 @@ export function toPageBook(book: Recommendation): PageBook {
     tags: normalizePersonalTags(book.tags),
     owned: book.owned === true,
     book_format: normalizeBookFormat(book.book_format),
+    active_loan: normalizeBookLoan(book.active_loan),
     ...(book.shortlist_position !== undefined
       ? { shortlist_position: normalizeShortlistPosition(book.shortlist_position) }
       : {}),

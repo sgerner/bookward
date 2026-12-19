@@ -248,7 +248,13 @@
     type FollowedAuthor,
   } from "#lib/muted-authors.js";
   import ExternalLookupControl from "./ExternalLookupControl.svelte";
+  import BookLoanControls from "./BookLoanControls.svelte";
   import RemoveReadModal from "./RemoveReadModal.svelte";
+  import {
+    normalizeBookLoan,
+    type BookLoan,
+    type BookLoanInput,
+  } from "#lib/book-loans.js";
   import {
     getOrCreateReadingHistoryCacheEntry,
     getSharedDateSession,
@@ -508,8 +514,11 @@
   let readingHistoryTagFilter = $state("all");
   let readingHistoryOwnedOnly = $state(false);
   let readingHistoryFormatFilter = $state<BookFormatFilter>("");
+  let readingHistoryOnLoanOnly = $state(false);
   let pendingReadMetadataIds = $state<Set<number>>(new Set());
   let readMetadataErrors = $state<Record<number, string>>({});
+  let pendingReadLoanIds = $state<Set<number>>(new Set());
+  let readLoanErrors = $state<Record<number, string>>({});
   let readingHistorySort = $state<ReadingHistorySort>("recent");
   let expandedReadingDetails = $state<number[]>([]);
   let readDateDrafts = $state<Record<number, string>>({});
@@ -2102,6 +2111,133 @@
     }
   }
 
+  async function persistReadLoan(
+    item: ReadingHistoryItem,
+    input: BookLoanInput,
+  ): Promise<boolean> {
+    if (pendingReadLoanIds.has(item.id)) return false;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const nextPending = new Set(pendingReadLoanIds);
+    nextPending.add(item.id);
+    pendingReadLoanIds = nextPending;
+    if (item.id in readLoanErrors) {
+      const nextErrors = { ...readLoanErrors };
+      delete nextErrors[item.id];
+      readLoanErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}/loan`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify(input),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        active_loan?: BookLoan | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Book loan could not be saved."),
+        );
+      }
+      const persistedLoan = normalizeBookLoan(payload.active_loan);
+      markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
+        active_loan: persistedLoan,
+      });
+      announceActionSuccess(
+        input.direction === "borrowed"
+          ? `Recorded borrowed copy of ${item.title} from ${input.counterparty}.`
+          : `Recorded ${item.title} as lent to ${input.counterparty}.`,
+      );
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Book loan could not be saved.",
+      );
+      readLoanErrors = { ...readLoanErrors, [item.id]: errorMessage };
+      announceActionError(errorMessage);
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingReadLoanIds);
+        remaining.delete(item.id);
+        pendingReadLoanIds = remaining;
+      }
+    }
+  }
+
+  async function returnReadLoan(item: ReadingHistoryItem): Promise<boolean> {
+    if (pendingReadLoanIds.has(item.id)) return false;
+    const generation = readingHistoryGeneration;
+    const requestCacheKey = activeCacheKey;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+    const nextPending = new Set(pendingReadLoanIds);
+    nextPending.add(item.id);
+    pendingReadLoanIds = nextPending;
+    if (item.id in readLoanErrors) {
+      const nextErrors = { ...readLoanErrors };
+      delete nextErrors[item.id];
+      readLoanErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(
+        `/api/reading-history/${item.id}/loan/return`,
+        {
+          method: "POST",
+          headers: {
+            ...profileHeaders,
+          },
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Book loan could not be marked returned.",
+          ),
+        );
+      }
+      markCachedReadingHistoryMetadata(requestCacheKey, item.id, {
+        active_loan: null,
+      });
+      announceActionSuccess(`Marked ${item.title} as returned.`);
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const errorMessage = clientFetchErrorMessage(
+        error,
+        "Book loan could not be marked returned.",
+      );
+      readLoanErrors = { ...readLoanErrors, [item.id]: errorMessage };
+      announceActionError(errorMessage);
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingReadLoanIds);
+        remaining.delete(item.id);
+        pendingReadLoanIds = remaining;
+      }
+    }
+  }
+
   async function submitReadTagAdd(item: ReadingHistoryItem) {
     const generation = readingHistoryGeneration;
     const requestCacheKey = activeCacheKey;
@@ -2805,6 +2941,7 @@
         (!readingHistoryOwnedOnly || Boolean(item.owned)) &&
         (!readingHistoryFormatFilter ||
           normalizeBookFormat(item.book_format) === readingHistoryFormatFilter) &&
+        (!readingHistoryOnLoanOnly || Boolean(item.active_loan)) &&
         (activeReadingHistorySourceFilter === "all" ||
           item.source === activeReadingHistorySourceFilter) &&
         (activeReadingHistoryTagFilter === "all" ||
@@ -3292,6 +3429,7 @@
           readingHistoryExclusionFilter !== "all" ||
           readingHistoryOwnedOnly ||
           Boolean(readingHistoryFormatFilter) ||
+          readingHistoryOnLoanOnly ||
           activeReadingHistorySourceFilter !== "all" ||
           activeReadingHistoryTagFilter !== "all",
       ),
@@ -3780,6 +3918,7 @@
       readingHistoryTagFilter = "all";
       readingHistoryOwnedOnly = false;
       readingHistoryFormatFilter = "";
+      readingHistoryOnLoanOnly = false;
       pendingReadMetadataIds = new Set();
       readMetadataErrors = {};
       openBookQuotesIds = new Set();
@@ -3798,6 +3937,8 @@
       quotesSearchResults = [];
       quotesSearchTotal = 0;
       quotesSearchError = "";
+      pendingReadLoanIds = new Set();
+      readLoanErrors = {};
       expandedReadingDetails = [];
       unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
         nextCacheKey,
@@ -4711,7 +4852,23 @@
           ? `Lists (${effectiveCustomLists.length})`
           : "Lists"}
       </button>
-      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter}
+      <button
+        type="button"
+        data-reading-history-on-loan-only
+        aria-pressed={readingHistoryOnLoanOnly}
+        class={`btn btn-sm btn-reflow min-h-10 border ${
+          readingHistoryOnLoanOnly
+            ? "border-warning-500/60 preset-tonal-warning"
+            : "border-surface-400-600/40 preset-tonal-surface"
+        }`}
+        onclick={() => {
+          readingHistoryOnLoanOnly = !readingHistoryOnLoanOnly;
+          immediate = false;
+        }}
+      >
+        On loan / Due soon
+      </button>
+      {#if readingHistoryOwnedOnly || readingHistoryFormatFilter || readingHistoryOnLoanOnly}
         <button
           type="button"
           data-clear-reading-history-owned-format
@@ -4719,10 +4876,11 @@
           onclick={() => {
             readingHistoryOwnedOnly = false;
             readingHistoryFormatFilter = "";
+            readingHistoryOnLoanOnly = false;
             immediate = false;
           }}
         >
-          Clear owned/format filter
+          Clear library filters
         </button>
       {/if}
     </div>
@@ -5331,6 +5489,17 @@
                   <option value={opt.value}>{opt.label}</option>
                 {/each}
               </select>
+              <BookLoanControls
+                itemId={item.id}
+                scope="history"
+                bookTitle={item.title}
+                owned={readOwned}
+                activeLoan={item.active_loan ?? null}
+                pending={pendingReadLoanIds.has(item.id)}
+                error={readLoanErrors[item.id] ?? ""}
+                onSave={(input) => persistReadLoan(item, input)}
+                onReturn={() => returnReadLoan(item)}
+              />
             </div>
             {#if readMetaError}
               <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{readMetaError}</p>
@@ -6412,8 +6581,8 @@
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>
-        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || Boolean(readingHistoryFormatFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
-        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || Boolean(readingHistoryFormatFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, format, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
+        <h2 class="font-semibold text-surface-950-50">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "No read books match these filters" : "No read books yet"}</h2>
+        <p class="mt-1 max-w-md text-sm leading-6 text-surface-700-300">{decisionsSearch || hasActiveTasteFilters || readingHistoryExclusionFilter !== "all" || readingHistoryOwnedOnly || readingHistoryOnLoanOnly || Boolean(readingHistoryFormatFilter) || activeReadingHistorySourceFilter !== "all" || activeReadingHistoryTagFilter !== "all" ? "Change the search, taste, rating, source, recommendations, owned, loan, format, or tag filter to see more books." : "Import a Goodreads, StoryGraph, BookWyrm, Calibre, Open Library, OpenReads, or LibraryThing export in Settings, or add a Goodreads read-shelf feed, to see your reading history here."}</p>
         {#if hasActiveTasteFilters}
           <button
             type="button"

@@ -170,6 +170,7 @@ BOOK_QUOTES_MIGRATION_VERSION = 58
 DNF_REASON_MIGRATION_VERSION = 59
 READING_CHALLENGES_MIGRATION_VERSION = 60
 CUSTOM_LISTS_MIGRATION_VERSION = 61
+BOOK_LOANS_MIGRATION_VERSION = 62
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2608,6 +2609,36 @@ MIGRATIONS = [
         CREATE INDEX IF NOT EXISTS idx_custom_list_items_read_id
             ON custom_list_items(read_id)
             WHERE read_id IS NOT NULL;
+        """,
+    ),
+    (
+        BOOK_LOANS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS book_loans (
+            id INTEGER PRIMARY KEY,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            direction TEXT NOT NULL CHECK(direction IN ('lent', 'borrowed')),
+            counterparty TEXT NOT NULL,
+            loaned_at TEXT NOT NULL,
+            due_at TEXT,
+            returned_at TEXT,
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_book_loans_candidate_id
+            ON book_loans(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_book_loans_read_id
+            ON book_loans(read_id);
+        CREATE INDEX IF NOT EXISTS idx_book_loans_returned_at
+            ON book_loans(returned_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_loans_active_candidate
+            ON book_loans(candidate_id)
+            WHERE returned_at IS NULL AND candidate_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_book_loans_active_read
+            ON book_loans(read_id)
+            WHERE returned_at IS NULL AND read_id IS NOT NULL;
         """,
     ),
 ]
@@ -7123,6 +7154,8 @@ VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = (
     "followed_authors",
 )
 VALID_FILTER_PRESET_RELEASE_STATUSES = ("all", "published", "upcoming")
+VALID_FILTER_PRESET_BOOK_FORMATS = ("", "print", "ebook", "audiobook")
+VALID_FILTER_PRESET_SEARCH_MODES = ("literal", "semantic")
 VALID_FILTER_PRESET_DISCOVER_SORTS = ("score", "release_asc")
 VALID_FILTER_PRESET_SHORTLIST_SORTS = (
     "score",
@@ -7314,6 +7347,46 @@ def validate_saved_filter_preset(
         else ""
     )
 
+    owned_only_raw = filters_map.get("owned_only")
+    if view == "saved":
+        if owned_only_raw is None:
+            owned_only = False
+        elif isinstance(owned_only_raw, bool):
+            owned_only = owned_only_raw
+        else:
+            raise ValueError("Owned filter must be a boolean.")
+    else:
+        owned_only = False
+
+    book_format_raw = filters_map.get("book_format")
+    if view == "saved":
+        if book_format_raw is None:
+            book_format = ""
+        elif isinstance(book_format_raw, str):
+            book_format = book_format_raw.strip().lower()
+            if book_format not in VALID_FILTER_PRESET_BOOK_FORMATS:
+                raise ValueError(
+                    "Format filter must be empty, print, ebook, or audiobook."
+                )
+        else:
+            raise ValueError(
+                "Format filter must be empty, print, ebook, or audiobook."
+            )
+    else:
+        book_format = ""
+
+    search_mode_raw = filters_map.get("search_mode")
+    if search_mode_raw is None or (
+        isinstance(search_mode_raw, str) and not search_mode_raw.strip()
+    ):
+        search_mode = "literal"
+    elif isinstance(search_mode_raw, str):
+        search_mode = search_mode_raw.strip().lower()
+        if search_mode not in VALID_FILTER_PRESET_SEARCH_MODES:
+            raise ValueError("Search mode must be literal or semantic.")
+    else:
+        raise ValueError("Search mode must be literal or semantic.")
+
     source_id: int | None = None
     sort: str | None = None
     if view == "discover":
@@ -7352,6 +7425,9 @@ def validate_saved_filter_preset(
             "source_id": source_id,
             "sort": sort,
             "tag": tag,
+            "owned_only": owned_only,
+            "book_format": book_format,
+            "search_mode": search_mode,
         },
     }
 

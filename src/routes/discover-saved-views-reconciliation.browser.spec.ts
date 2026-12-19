@@ -827,4 +827,270 @@ describe("Saved Discover views reconcile load errors, source fallbacks, and simi
     expect(candSimCheck.hasNameInput).toBe(false);
     expect(savePresetRequests).toHaveLength(0);
   });
+
+  it("restores and resets owned_only, book_format, and search_mode when applying saved views without leaking URL params", async () => {
+    scenario = "similarity-guard";
+
+    // 1. Mount Shortlist with owned_only, book_format, and search_mode=semantic active
+    await session.evaluate(`(() => {
+      window.__mountReader(
+        {
+          profile: {
+            saved_filter_presets: [
+              {
+                id: "legacy-shortlist",
+                name: "Legacy short reads",
+                view: "saved",
+                filters: {
+                  q: "",
+                  genre: "",
+                  exclude_genres: [],
+                  published_after: null,
+                  published_before: null,
+                  length: "short",
+                  series_mode: "all",
+                  author_familiarity: "all",
+                  release_status: "all",
+                  source_id: null,
+                  sort: "score",
+                  tag: "",
+                },
+              },
+              {
+                id: "owned-ebooks-semantic",
+                name: "Owned ebooks",
+                view: "saved",
+                filters: {
+                  q: "cozy space",
+                  genre: "",
+                  exclude_genres: [],
+                  published_after: null,
+                  published_before: null,
+                  length: "",
+                  series_mode: "all",
+                  author_familiarity: "all",
+                  release_status: "all",
+                  source_id: null,
+                  sort: "score",
+                  tag: "",
+                  owned_only: true,
+                  book_format: "ebook",
+                  search_mode: "semantic",
+                },
+              },
+            ],
+          },
+        },
+        "http://bookward.test/?view=saved&q=cozy+space&owned_only=1&book_format=ebook&search_mode=semantic",
+      );
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-saved-view-chip="owned-ebooks-semantic"]')?.getAttribute('aria-pressed') === 'true'`,
+      "Owned ebooks preset chip initially active",
+    );
+
+    // Toggling Owned only off immediately deactivates the active preset chip
+    await session.evaluate(`(() => {
+      document.querySelector('[data-shortlist-owned-only]')?.click();
+      window.__flush();
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-saved-view-chip="owned-ebooks-semantic"]')?.getAttribute('aria-pressed') === 'false'`,
+      "Owned ebooks preset chip deactivated after toggling Owned only",
+    );
+
+    // Re-apply Owned ebooks preset -> restores owned_only, book_format, search_mode, and URL params
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="owned-ebooks-semantic"]')?.click();
+      window.__flush();
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-saved-view-chip="owned-ebooks-semantic"]')?.getAttribute('aria-pressed') === 'true'`,
+      "Owned ebooks preset re-applied",
+    );
+
+    const afterOwnedApply = await session.evaluate<{
+      ownedPressed: string | null;
+      urlSearch: string;
+    }>(`(() => ({
+      ownedPressed: document.querySelector('[data-shortlist-owned-only]')?.getAttribute('aria-pressed') ?? null,
+      urlSearch: window.location.search,
+    }))()`);
+    expect(afterOwnedApply.ownedPressed).toBe("true");
+    expect(afterOwnedApply.urlSearch).toContain("owned_only=1");
+    expect(afterOwnedApply.urlSearch).toContain("book_format=ebook");
+    expect(afterOwnedApply.urlSearch).toContain("search_mode=semantic");
+
+    // Apply legacy 12-field preset -> resets owned_only, book_format, search_mode and strips stale URL params
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="legacy-shortlist"]')?.click();
+      window.__flush();
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-saved-view-chip="legacy-shortlist"]')?.getAttribute('aria-pressed') === 'true'`,
+      "Legacy shortlist preset applied and active",
+    );
+
+    const afterLegacyApply = await session.evaluate<{
+      ownedPressed: string | null;
+      urlSearch: string;
+    }>(`(() => ({
+      ownedPressed: document.querySelector('[data-shortlist-owned-only]')?.getAttribute('aria-pressed') ?? null,
+      urlSearch: window.location.search,
+    }))()`);
+    expect(afterLegacyApply.ownedPressed).toBe("false");
+    expect(afterLegacyApply.urlSearch).not.toContain("owned_only");
+    expect(afterLegacyApply.urlSearch).not.toContain("book_format");
+    expect(afterLegacyApply.urlSearch).not.toContain("search_mode");
+
+    // 2. Discover: applying a legacy preset resets search_mode=semantic to literal and clears URL param
+    await session.evaluate(`(() => {
+      window.__mountReader(
+        {
+          profile: {
+            saved_filter_presets: [
+              {
+                id: "legacy-discover",
+                name: "Legacy discover",
+                view: "discover",
+                filters: { genre: "Science Fiction" },
+              },
+            ],
+          },
+        },
+        "http://bookward.test/?view=discover&q=found+family&search_mode=semantic",
+      );
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-saved-view-chip="legacy-discover"]') !== null`,
+      "Legacy discover preset chip rendered",
+    );
+
+    await session.evaluate(`(() => {
+      document.querySelector('[data-saved-view-chip="legacy-discover"]')?.click();
+      window.__flush();
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('[data-saved-view-chip="legacy-discover"]')?.getAttribute('aria-pressed') === 'true'`,
+      "Legacy discover preset active after apply",
+    );
+
+    const discoverUrlSearch = await session.evaluate<string>(
+      `window.location.search`,
+    );
+    expect(discoverUrlSearch).not.toContain("search_mode");
+  });
+
+  it("excludes nonempty semantic Discover presets from the Settings digest picker, warns when a previously selected preset becomes semantic, and keeps literal presets working", async () => {
+    await session.evaluate(`(() => {
+      window.__mountReader(
+        {
+          profile: {
+            digest: {
+              enabled: false,
+              channels: [],
+              day: 1,
+              time: "09:00",
+              timezone: "UTC",
+              minimum_score: 80,
+              maximum_books: 5,
+              only_new: true,
+              filter_preset_id: "semantic-space",
+              filter_preset_name: null,
+              filter_preset_missing: true,
+              app_url: "http://bookward.test",
+              discord_webhook_set: false,
+              email_to: "",
+              email_from: "",
+              smtp_host: "",
+              smtp_port: 587,
+              smtp_security: "starttls",
+              smtp_username_set: false,
+              smtp_password_set: false,
+              last_delivery: null,
+            },
+            saved_filter_presets: [
+              {
+                id: "literal-captivity",
+                name: "Literal captivity",
+                view: "discover",
+                filters: {
+                  q: "captivity",
+                  genre: "Science Fiction",
+                  search_mode: "literal",
+                },
+              },
+              {
+                id: "semantic-empty",
+                name: "Semantic empty",
+                view: "discover",
+                filters: {
+                  q: "",
+                  genre: "Mystery",
+                  search_mode: "semantic",
+                },
+              },
+              {
+                id: "semantic-space",
+                name: "Semantic space",
+                view: "discover",
+                filters: {
+                  q: "found family on a spaceship",
+                  genre: "Science Fiction",
+                  search_mode: "semantic",
+                },
+              },
+            ],
+          },
+        },
+        "http://bookward.test/?view=settings",
+      );
+    })()`);
+
+    await waitForCondition(
+      `document.querySelector('select[name="filterPresetId"]') !== null`,
+      "Settings digest saved view picker rendered",
+    );
+
+    const pickerState = await session.evaluate<{
+      optionValues: string[];
+      selectedValue: string;
+      sectionText: string;
+    }>(`(() => {
+      const select = document.querySelector('select[name="filterPresetId"]');
+      const section = select?.closest("div");
+      return {
+        optionValues: Array.from(select?.options ?? []).map((opt) => opt.value),
+        selectedValue: select?.value ?? "",
+        sectionText: section?.textContent?.replace(/\\s+/g, " ").trim() ?? "",
+      };
+    })()`);
+
+    expect(pickerState.optionValues).toEqual([
+      "",
+      "literal-captivity",
+      "semantic-empty",
+    ]);
+    expect(pickerState.selectedValue).toBe("");
+    expect(pickerState.sectionText).toContain("now uses semantic search");
+
+    // Selecting the literal preset still works and shows the Discover summary.
+    const literalSummary = await session.evaluate<string>(`(() => {
+      const select = document.querySelector('select[name="filterPresetId"]');
+      select.value = "literal-captivity";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      window.__flush();
+      return select.closest("div")?.textContent?.replace(/\\s+/g, " ").trim() ?? "";
+    })()`);
+
+    expect(literalSummary).toContain(
+      "Science Fiction · Search “captivity” · Matches your Discover saved view",
+    );
+  });
 });

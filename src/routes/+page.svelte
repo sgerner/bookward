@@ -73,6 +73,12 @@
     type BookFormatFilter,
   } from "#lib/book-format.js";
   import {
+    normalizeBookLoan,
+    type BookLoan,
+    type BookLoanInput,
+  } from "#lib/book-loans.js";
+  import BookLoanControls from "#lib/components/reader/BookLoanControls.svelte";
+  import {
     buildFollowedAuthorKeySet,
     buildMutedAuthorKeySet,
     extractPrimaryFollowedAuthor,
@@ -814,6 +820,13 @@
         : "",
     ),
   );
+  let savedOnLoanOnly = $state(
+    untrack(() =>
+      initialUrlState.view === "saved"
+        ? Boolean(initialUrlState.onLoanOnly ?? initialUrlState.savedOnLoanOnly)
+        : false,
+    ),
+  );
   let savedLength = $state<BookLengthBucket>(
     untrack(() =>
       initialUrlState.view === "saved"
@@ -1514,8 +1527,11 @@
   let dnfDraftReason = $state<DnfReason | null>(null);
   let dnfDraftAffectsTaste = $state<boolean>(true);
   let dnfRevisitLaterOnly = $state(false);
+  let bookLoanOverrides = $state<Record<number, BookLoan | null>>({});
   let pendingBookMetadataIds = $state<Set<number>>(new Set());
   let bookMetadataErrors = $state<Record<number, string>>({});
+  let pendingBookLoanIds = $state<Set<number>>(new Set());
+  let bookLoanErrors = $state<Record<number, string>>({});
   let bookMetadataEpoch = 0;
   let shortlistPositionDrafts = $state<Record<number, string>>({});
   let shortlistPositionErrors = $state<Record<number, string>>({});
@@ -1811,6 +1827,7 @@
       tag?: string;
       ownedOnly?: boolean;
       bookFormat?: BookFormatFilter;
+      onLoanOnly?: boolean;
     },
   ) {
     if (typeof window === "undefined") return;
@@ -1909,6 +1926,12 @@
         : targetView === "saved"
           ? savedBookFormat
           : "";
+    const nextOnLoanOnly =
+      overrides && "onLoanOnly" in overrides && overrides.onLoanOnly !== undefined
+        ? Boolean(overrides.onLoanOnly)
+        : targetView === "saved"
+          ? savedOnLoanOnly
+          : false;
     const currentLocation = new URL(window.location.href);
     const nextUrl = buildViewUrl(currentLocation, {
       view: targetView,
@@ -1932,6 +1955,7 @@
       tag: targetView === "saved" ? nextTag : "",
       ownedOnly: targetView === "saved" ? nextOwnedOnly : false,
       bookFormat: targetView === "saved" ? nextBookFormat : "",
+      onLoanOnly: targetView === "saved" ? nextOnLoanOnly : false,
       clearDigestPeriod: !digestMode,
     });
     if (nextUrl.href !== currentLocation.href) {
@@ -2048,6 +2072,10 @@
     const normalized = normalizeBookFormatFilter(value);
     savedBookFormat = normalized;
     syncViewFilterUrl("saved", { bookFormat: normalized });
+  }
+  function setSavedOnLoanOnly(value: boolean) {
+    savedOnLoanOnly = value;
+    syncViewFilterUrl("saved", { onLoanOnly: value });
   }
   function setGenreForView(view: FilterableView, value: string) {
     recommendationsImmediate = false;
@@ -2175,6 +2203,7 @@
     selectedTag = "",
     ownedOnly = false,
     selectedBookFormat: BookFormatFilter = "",
+    onLoanOnly = false,
   ) {
     const query = searchQuery.trim().toLowerCase();
     const genre = selectedGenre.trim().toLowerCase();
@@ -2241,6 +2270,7 @@
       (!ownedOnly || book.owned === true) &&
       (!selectedBookFormat ||
         normalizeBookFormat(book.book_format) === selectedBookFormat) &&
+      (!onLoanOnly || Boolean(book.active_loan)) &&
       (!excluded ||
         excluded.size === 0 ||
         !book.genres.some((item) => excluded.has(item.trim().toLowerCase()))) &&
@@ -2264,6 +2294,8 @@
       book.id in bookFormatOverrides ? bookFormatOverrides[book.id] : undefined;
     const dnfOverride =
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
+    const loanOverride =
+      book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
     const patched =
       status === undefined &&
       note === undefined &&
@@ -2272,7 +2304,8 @@
       shortlistPosOverride === undefined &&
       ownedOverride === undefined &&
       formatOverride === undefined &&
-      dnfOverride === undefined
+      dnfOverride === undefined &&
+      loanOverride === undefined
         ? book
         : {
             ...book,
@@ -2293,6 +2326,7 @@
                   affects_taste: dnfOverride.affects_taste,
                 }
               : {}),
+            ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
           };
     return normalizeBookProvenance(patched);
   }
@@ -2312,6 +2346,8 @@
       book.id in bookFormatOverrides ? bookFormatOverrides[book.id] : undefined;
     const dnfOverride =
       book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
+    const loanOverride =
+      book.id in bookLoanOverrides ? bookLoanOverrides[book.id] : undefined;
     const nextBook =
       status === undefined &&
       note === undefined &&
@@ -2320,7 +2356,8 @@
       shortlistPosOverride === undefined &&
       ownedOverride === undefined &&
       formatOverride === undefined &&
-      dnfOverride === undefined
+      dnfOverride === undefined &&
+      loanOverride === undefined
         ? book
         : {
             ...book,
@@ -2341,6 +2378,7 @@
                   affects_taste: dnfOverride.affects_taste,
                 }
               : {}),
+            ...(loanOverride !== undefined ? { active_loan: loanOverride } : {}),
           };
     if (nextBook.status !== "recommended") {
       return nextBook.recommendation_run_id
@@ -2400,8 +2438,11 @@
     dnfDraftReason = null;
     dnfDraftAffectsTaste = true;
     dnfRevisitLaterOnly = false;
+    bookLoanOverrides = {};
     pendingBookMetadataIds = new Set();
     bookMetadataErrors = {};
+    pendingBookLoanIds = new Set();
+    bookLoanErrors = {};
     shortlistSelectMode = false;
     selectedShortlistIds = new Set();
     shortlistBulkTagInput = "";
@@ -3536,6 +3577,7 @@
           savedTag,
           savedOwnedOnly,
           savedBookFormat,
+          savedOnLoanOnly,
         ),
       ),
       shortlistSort,
@@ -3638,6 +3680,120 @@
         const remaining = new Set(pendingBookMetadataIds);
         remaining.delete(book.id);
         pendingBookMetadataIds = remaining;
+      }
+    }
+  }
+
+  async function saveBookLoan(book: PageBook, input: BookLoanInput): Promise<boolean> {
+    if (pendingBookLoanIds.has(book.id)) return false;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookLoanIds);
+    nextPending.add(book.id);
+    pendingBookLoanIds = nextPending;
+    if (book.id in bookLoanErrors) {
+      const nextErrors = { ...bookLoanErrors };
+      delete nextErrors[book.id];
+      bookLoanErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(`/api/recommendations/${book.id}/loan`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify(input),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        active_loan?: BookLoan | null;
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(payload, "Book loan could not be saved."),
+        );
+      }
+      bookLoanOverrides = {
+        ...bookLoanOverrides,
+        [book.id]: normalizeBookLoan(payload.active_loan),
+      };
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const message = clientFetchErrorMessage(
+        error,
+        "Book loan could not be saved.",
+      );
+      bookLoanErrors = { ...bookLoanErrors, [book.id]: message };
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookLoanIds);
+        remaining.delete(book.id);
+        pendingBookLoanIds = remaining;
+      }
+    }
+  }
+
+  async function returnBookLoan(book: PageBook): Promise<boolean> {
+    if (pendingBookLoanIds.has(book.id)) return false;
+    const capturedEpoch = bookMetadataEpoch;
+    const capturedProfileId = data.user?.profile_id;
+    const isStale = () =>
+      capturedEpoch !== bookMetadataEpoch ||
+      capturedProfileId !== data.user?.profile_id;
+    const nextPending = new Set(pendingBookLoanIds);
+    nextPending.add(book.id);
+    pendingBookLoanIds = nextPending;
+    if (book.id in bookLoanErrors) {
+      const nextErrors = { ...bookLoanErrors };
+      delete nextErrors[book.id];
+      bookLoanErrors = nextErrors;
+    }
+    try {
+      const response = await fetch(`/api/recommendations/${book.id}/loan/return`, {
+        method: "POST",
+        headers: {
+          ...profileHeaders,
+        },
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        message?: string;
+        detail?: string;
+      };
+      if (isStale()) return false;
+      if (!response.ok) {
+        throw new Error(
+          payloadErrorMessage(
+            payload,
+            "Book loan could not be marked returned.",
+          ),
+        );
+      }
+      bookLoanOverrides = {
+        ...bookLoanOverrides,
+        [book.id]: null,
+      };
+      return true;
+    } catch (error) {
+      if (isStale()) return false;
+      const message = clientFetchErrorMessage(
+        error,
+        "Book loan could not be marked returned.",
+      );
+      bookLoanErrors = { ...bookLoanErrors, [book.id]: message };
+      return false;
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingBookLoanIds);
+        remaining.delete(book.id);
+        pendingBookLoanIds = remaining;
       }
     }
   }
@@ -4134,6 +4290,9 @@
         source_id: null,
         sort: shortlistSort,
         tag: savedTag.trim(),
+        owned_only: savedOwnedOnly,
+        book_format: savedBookFormat,
+        search_mode: savedSearchMode,
       };
     }
     return {
@@ -4149,13 +4308,22 @@
       source_id: effectiveDiscoverSourceId,
       sort: discoverSort !== "score" ? discoverSort : null,
       tag: "",
+      owned_only: false,
+      book_format: "",
+      search_mode: discoverSearchMode,
     };
   }
   function applySavedFilterPreset(preset: SavedFilterPreset) {
     recommendationsImmediate = false;
     const f = preset.filters;
+    const nextSearchMode = readSearchMode(f.search_mode);
     if (preset.view === "saved") {
       savedSearch = f.q;
+      savedSearchMode = nextSearchMode;
+      if (nextSearchMode === "literal") {
+        savedSemanticMeta = null;
+        savedSemanticError = "";
+      }
       savedGenre = f.genre;
       savedExcludedGenres = [...f.exclude_genres];
       savedPublishedAfterInput =
@@ -4167,9 +4335,12 @@
       savedAuthorFamiliarity = readAuthorFamiliarity(f.author_familiarity);
       savedReleaseStatus = readReleaseStatus(f.release_status);
       savedTag = f.tag ?? "";
+      savedOwnedOnly = Boolean(f.owned_only);
+      savedBookFormat = normalizeBookFormatFilter(f.book_format);
       shortlistSort = normalizeShortlistSort(f.sort);
       syncViewFilterUrl("saved", {
         searchQuery: f.q,
+        searchMode: nextSearchMode,
         genre: f.genre,
         excludeGenres: f.exclude_genres,
         publishedAfter: f.published_after,
@@ -4179,6 +4350,8 @@
         authorFamiliarity: savedAuthorFamiliarity,
         releaseStatus: savedReleaseStatus,
         tag: savedTag,
+        ownedOnly: savedOwnedOnly,
+        bookFormat: savedBookFormat,
         shortlistSort: normalizeShortlistSort(f.sort),
       });
       notifications.announceSuccess(`Applied "${preset.name}" view.`);
@@ -4192,6 +4365,10 @@
     similarToCandidate = null;
     discoverSimilarAnchor = null;
     discoverSearch = f.q;
+    discoverSearchMode = nextSearchMode;
+    if (nextSearchMode === "literal") {
+      discoverSemanticSearch = null;
+    }
     discoverGenre = f.genre;
     discoverExcludedGenres = [...f.exclude_genres];
     discoverPublishedAfterInput =
@@ -4219,6 +4396,7 @@
     }
     syncViewFilterUrl("discover", {
       searchQuery: f.q,
+      searchMode: nextSearchMode,
       genre: f.genre,
       excludeGenres: f.exclude_genres,
       publishedAfter: f.published_after,
@@ -4310,6 +4488,7 @@
         Boolean(savedTag.trim()) ||
         savedOwnedOnly ||
         savedBookFormat !== "" ||
+        savedOnLoanOnly ||
         savedLength !== "";
       savedSearch = "";
       savedGenre = "";
@@ -4323,6 +4502,7 @@
       savedTag = "";
       savedOwnedOnly = false;
       savedBookFormat = "";
+      savedOnLoanOnly = false;
       if (hadSavedUrlFilters) {
         syncViewFilterUrl("saved", {
           searchQuery: "",
@@ -4337,6 +4517,7 @@
           tag: "",
           ownedOnly: false,
           bookFormat: "",
+          onLoanOnly: false,
         });
       }
       return;
@@ -4748,6 +4929,7 @@
       tag: activeView === "saved" ? savedTag : "",
       ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
       bookFormat: activeView === "saved" ? savedBookFormat : "",
+      onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
       preserveDigestPeriod,
     });
     if (
@@ -5156,6 +5338,8 @@
         ownedOnly: activeView === "saved" ? savedOwnedOnly : false,
         savedBookFormat,
         bookFormat: activeView === "saved" ? savedBookFormat : "",
+        savedOnLoanOnly,
+        onLoanOnly: activeView === "saved" ? savedOnLoanOnly : false,
       })),
     setState: (patch) => {
       if (patch.view !== undefined) activeView = patch.view;
@@ -5204,6 +5388,11 @@
         savedBookFormat = normalizeBookFormatFilter(patch.savedBookFormat);
       } else if (patch.bookFormat !== undefined) {
         savedBookFormat = normalizeBookFormatFilter(patch.bookFormat);
+      }
+      if (patch.savedOnLoanOnly !== undefined) {
+        savedOnLoanOnly = Boolean(patch.savedOnLoanOnly);
+      } else if (patch.onLoanOnly !== undefined) {
+        savedOnLoanOnly = Boolean(patch.onLoanOnly);
       }
       if (patch.discoverSort !== undefined) {
         discoverSort = normalizeDiscoverSort(patch.discoverSort);
@@ -11856,7 +12045,10 @@
       viewSearch.trim() ||
         viewGenre.trim() ||
         (view === "saved" &&
-          (savedTag.trim() || savedOwnedOnly || savedBookFormat !== "")) ||
+          (savedTag.trim() ||
+            savedOwnedOnly ||
+            savedBookFormat !== "" ||
+            savedOnLoanOnly)) ||
         viewLength !== "" ||
         excludedGenresForView(view).length > 0 ||
         (view === "discover" && !digestVisible
@@ -12852,6 +13044,19 @@
                 >
                   <ListOrdered size={15} aria-hidden="true" />
                   <span>{customLists.length > 0 ? `Lists (${customLists.length})` : "Lists"}</span>
+                </button>
+                <button
+                  type="button"
+                  data-shortlist-on-loan-only
+                  aria-pressed={savedOnLoanOnly}
+                  class={`btn btn-sm btn-reflow min-h-11 shrink-0 border ${
+                    savedOnLoanOnly
+                      ? "border-warning-500/60 preset-tonal-warning"
+                      : "border-surface-400-600/40 preset-tonal-surface"
+                  }`}
+                  onclick={() => setSavedOnLoanOnly(!savedOnLoanOnly)}
+                >
+                  On loan / Due soon
                 </button>
                 <LabeledSelect
                   class="block min-w-0 text-xs font-medium text-surface-700-300 sm:w-44"
@@ -14040,6 +14245,17 @@
                         <option value={opt.value}>{opt.label}</option>
                       {/each}
                     </select>
+                    <BookLoanControls
+                      itemId={book.id}
+                      scope="shortlist"
+                      bookTitle={book.title}
+                      owned={bookOwned}
+                      activeLoan={book.active_loan}
+                      pending={pendingBookLoanIds.has(book.id)}
+                      error={bookLoanErrors[book.id] ?? ""}
+                      onSave={(input) => saveBookLoan(book, input)}
+                      onReturn={() => returnBookLoan(book)}
+                    />
                   </div>
                   {#if bookMetaError}
                     <p role="alert" class="text-[11px] font-medium leading-4 text-error-600-400">{bookMetaError}</p>

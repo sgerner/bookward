@@ -323,6 +323,7 @@ def _matches_recommendation_filter(
     followed_author_keys: Collection[str] | None = None,
     owned_only: bool = False,
     book_format: str | None = None,
+    on_loan_only: bool = False,
     today: date | None = None,
 ) -> bool:
     clean_search_mode = str(search_mode or "literal").strip().casefold()
@@ -355,6 +356,7 @@ def _matches_recommendation_filter(
         and clean_author_familiarity is None
         and not owned_only
         and clean_book_format is None
+        and not on_loan_only
     ):
         return True
     if owned_only and not bool(item.get("owned")):
@@ -362,6 +364,8 @@ def _matches_recommendation_filter(
     if clean_book_format is not None:
         if normalize_book_format(item.get("book_format")) != clean_book_format:
             return False
+    if on_loan_only and not item.get("active_loan"):
+        return False
     if published_after is not None or published_before is not None:
         release_year = _parse_publication_year(
             item.get("release_date"),

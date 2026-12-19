@@ -3,9 +3,11 @@ import {
   buildDigestPeriodHref,
   canRunDigestNow,
   canTestDigestChannel,
+  digestSupportedDiscoverPresets,
   formatDigestPresetSummary,
   hasSavedDigestChannelCredentials,
   hasUnsavedDigestChanges,
+  isDigestSupportedPreset,
   sentDigestEditions,
   shouldShowDigestTestButton,
   visibleDigestDeliveries,
@@ -411,6 +413,9 @@ describe("digest settings dirty guard and action controls", () => {
           source_id: null,
           sort: null,
           tag: "",
+          owned_only: false,
+          book_format: "",
+          search_mode: "literal",
         },
       }),
     ).toBe("Upcoming · Read authors · Matches your Discover saved view");
@@ -433,8 +438,149 @@ describe("digest settings dirty guard and action controls", () => {
           source_id: null,
           sort: null,
           tag: "",
+          owned_only: false,
+          book_format: "",
+          search_mode: "literal",
         },
       }),
     ).toBe("Upcoming · Followed authors · Matches your Discover saved view");
+
+    expect(
+      formatDigestPresetSummary({
+        id: "literal-captivity",
+        name: "Literal captivity",
+        view: "discover",
+        filters: {
+          q: "captivity",
+          genre: "Sci-Fi",
+          exclude_genres: [],
+          published_after: null,
+          published_before: null,
+          length: "",
+          series_mode: "all",
+          author_familiarity: "all",
+          release_status: "all",
+          source_id: null,
+          sort: null,
+          tag: "",
+          owned_only: false,
+          book_format: "",
+          search_mode: "literal",
+        },
+      }),
+    ).toBe("Sci-Fi · Search “captivity” · Matches your Discover saved view");
+
+    expect(
+      formatDigestPresetSummary({
+        id: "semantic-cozy-sci-fi",
+        name: "Semantic cozy sci-fi",
+        view: "discover",
+        filters: {
+          q: "found family on a spaceship",
+          genre: "Sci-Fi",
+          exclude_genres: [],
+          published_after: null,
+          published_before: null,
+          length: "",
+          series_mode: "all",
+          author_familiarity: "all",
+          release_status: "all",
+          source_id: null,
+          sort: null,
+          tag: "",
+          owned_only: false,
+          book_format: "",
+          search_mode: "semantic",
+        },
+      }),
+    ).toBe("Semantic search isn’t supported in weekly digests");
+
+    expect(
+      formatDigestPresetSummary({
+        id: "semantic-empty-query",
+        name: "Semantic empty query",
+        view: "discover",
+        filters: {
+          q: "",
+          genre: "Sci-Fi",
+          exclude_genres: [],
+          published_after: null,
+          published_before: null,
+          length: "",
+          series_mode: "all",
+          author_familiarity: "all",
+          release_status: "all",
+          source_id: null,
+          sort: null,
+          tag: "",
+          owned_only: false,
+          book_format: "",
+          search_mode: "semantic",
+        },
+      }),
+    ).toBe("Sci-Fi · Matches your Discover saved view");
+  });
+
+  it("excludes nonempty semantic presets from digest-supported Discover presets while keeping literal presets", () => {
+    const baseFilters = {
+      q: "",
+      genre: "Sci-Fi",
+      exclude_genres: [] as string[],
+      published_after: null,
+      published_before: null,
+      length: "" as const,
+      series_mode: "all" as const,
+      author_familiarity: "all" as const,
+      release_status: "all" as const,
+      source_id: null,
+      sort: null,
+      tag: "",
+      owned_only: false,
+      book_format: "" as const,
+      search_mode: "literal" as const,
+    };
+
+    const literalWithQuery = {
+      id: "literal-query",
+      name: "Literal query",
+      view: "discover" as const,
+      filters: { ...baseFilters, q: "captivity", search_mode: "literal" as const },
+    };
+    const semanticWithQuery = {
+      id: "semantic-query",
+      name: "Semantic query",
+      view: "discover" as const,
+      filters: {
+        ...baseFilters,
+        q: "found family on a spaceship",
+        search_mode: "semantic" as const,
+      },
+    };
+    const semanticEmptyQuery = {
+      id: "semantic-empty",
+      name: "Semantic empty",
+      view: "discover" as const,
+      filters: { ...baseFilters, q: "   ", search_mode: "semantic" as const },
+    };
+    const savedViewPreset = {
+      id: "shortlist-view",
+      name: "Shortlist view",
+      view: "saved" as const,
+      filters: { ...baseFilters, q: "captivity", search_mode: "literal" as const },
+    };
+
+    expect(isDigestSupportedPreset(literalWithQuery)).toBe(true);
+    expect(isDigestSupportedPreset(semanticWithQuery)).toBe(false);
+    expect(isDigestSupportedPreset(semanticEmptyQuery)).toBe(true);
+    expect(isDigestSupportedPreset(savedViewPreset)).toBe(false);
+
+    expect(
+      digestSupportedDiscoverPresets([
+        literalWithQuery,
+        semanticWithQuery,
+        semanticEmptyQuery,
+        savedViewPreset,
+      ]).map((preset) => preset.id),
+    ).toEqual(["literal-query", "semantic-empty"]);
   });
 });

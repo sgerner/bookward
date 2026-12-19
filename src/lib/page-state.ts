@@ -19,6 +19,7 @@ import {
   type BookFormatFilter,
 } from "./book-format.js";
 import { type DnfReason } from "./dnf-reasons.js";
+import { parseOnLoanFlagQuery } from "./book-loans.js";
 
 export type View = "discover" | "saved" | "decisions" | "sources" | "settings";
 export type DecisionFilter = "all" | "maybe_later" | "rejected" | "dnf" | "read";
@@ -163,6 +164,8 @@ export type UrlViewState = {
   savedTag?: string;
   ownedOnly?: boolean;
   savedOwnedOnly?: boolean;
+  onLoanOnly?: boolean;
+  savedOnLoanOnly?: boolean;
   bookFormat?: BookFormatFilter;
   savedBookFormat?: BookFormatFilter;
 };
@@ -882,6 +885,10 @@ export function readUrlViewState(
     view === "saved"
       ? normalizeBookFormatFilter(url.searchParams.get("book_format"))
       : "";
+  const onLoanOnly =
+    view === "saved"
+      ? parseOnLoanFlagQuery(url.searchParams.get("on_loan_only"))
+      : false;
   return {
     view,
     decisionFilter,
@@ -904,6 +911,7 @@ export function readUrlViewState(
     ...(tag ? { tag } : {}),
     ...(ownedOnly ? { ownedOnly } : {}),
     ...(bookFormat ? { bookFormat } : {}),
+    ...(onLoanOnly ? { onLoanOnly } : {}),
   };
 }
 
@@ -931,6 +939,7 @@ export function buildViewUrl(
     tag?: string;
     ownedOnly?: boolean;
     bookFormat?: BookFormatFilter;
+    onLoanOnly?: boolean;
     clearDigestPeriod?: boolean;
   },
 ): URL {
@@ -1020,6 +1029,7 @@ export function buildViewUrl(
   url.searchParams.delete("tag");
   url.searchParams.delete("owned_only");
   url.searchParams.delete("book_format");
+  url.searchParams.delete("on_loan_only");
   if ((next.view === "discover" && !digestMode) || next.view === "saved") {
     const normalizedSearch = (next.searchQuery ?? "")
       .trim()
@@ -1095,6 +1105,9 @@ export function buildViewUrl(
       const normalizedBookFormat = normalizeBookFormatFilter(next.bookFormat);
       if (normalizedBookFormat) {
         url.searchParams.set("book_format", normalizedBookFormat);
+      }
+      if (next.onLoanOnly) {
+        url.searchParams.set("on_loan_only", "1");
       }
     }
   }
@@ -1181,6 +1194,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
   tag?: string;
   ownedOnly?: boolean;
   bookFormat?: BookFormatFilter;
+  onLoanOnly?: boolean;
   preserveDigestPeriod?: boolean;
 }): URL {
   return buildViewUrl(params.baseUrl, {
@@ -1204,6 +1218,7 @@ export function buildActiveWorkspaceReloadUrl(params: {
     tag: params.tag,
     ownedOnly: params.ownedOnly,
     bookFormat: params.bookFormat,
+    onLoanOnly: params.onLoanOnly,
     clearDigestPeriod: !params.preserveDigestPeriod,
   });
 }
@@ -1502,6 +1517,16 @@ export function createUrlNavigationController(
           options.setState({
             savedBookFormat: nextBookFormat,
             bookFormat: nextBookFormat,
+          });
+        }
+        const nextOnLoanOnly = Boolean(nextUrlState.onLoanOnly);
+        const previousOnLoanOnly = Boolean(
+          previous.savedOnLoanOnly ?? previous.onLoanOnly,
+        );
+        if (previousOnLoanOnly !== nextOnLoanOnly) {
+          options.setState({
+            savedOnLoanOnly: nextOnLoanOnly,
+            onLoanOnly: nextOnLoanOnly,
           });
         }
       }
@@ -1882,6 +1907,8 @@ export function createUrlNavigationController(
             view === "saved"
               ? normalizeBookFormatFilter(current.savedBookFormat)
               : "",
+          onLoanOnly:
+            view === "saved" ? Boolean(current.savedOnLoanOnly) : false,
           clearDigestPeriod: !keepDigestMode,
         });
         if (!isSameNavigationUrl(currentUrl, nextUrl)) {

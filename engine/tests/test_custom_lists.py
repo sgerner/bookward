@@ -76,7 +76,7 @@ def _seed_books() -> dict[str, int]:
 
 
 def test_custom_lists_migration_constraints_and_cascades(database) -> None:
-    assert MIGRATIONS[-1][0] == CUSTOM_LISTS_MIGRATION_VERSION
+    assert MIGRATIONS[-1][0] >= CUSTOM_LISTS_MIGRATION_VERSION
     books = _seed_books()
 
     with transaction() as con:
