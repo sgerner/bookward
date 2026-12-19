@@ -1,0 +1,401 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  CdpBrowserSession,
+  compileSvelteClientBundle,
+} from "../svelte-dom-test-harness";
+
+describe("ReadingHistoryPanel per-book quotes drawer and cross-library search in Chromium", () => {
+  let session: CdpBrowserSession;
+
+  beforeAll(async () => {
+    const bundle = await compileSvelteClientBundle({
+      entryFile: "src/lib/components/reader/__virtual_quotes_entry.ts",
+      files: {
+        "src/lib/components/reader/__virtual_QuotesHost.svelte": `
+          <script lang="ts">
+            import ReadingHistoryPanel from './ReadingHistoryPanel.svelte';
+
+            const cacheKey = {};
+            const sessionKey = {};
+            const announcements: Array<{ kind: string; message: string }> = [];
+
+            (window as unknown as Record<string, unknown>).__quotesCallbacks = {
+              getAnnouncements: () => announcements.map((entry) => ({ ...entry })),
+            };
+          </script>
+
+          <main>
+            <ReadingHistoryPanel
+              {cacheKey}
+              {sessionKey}
+              isOpen={true}
+              serverHistory={[]}
+              decisionsSearch=""
+              browserTimeZone="UTC"
+              profileHeaders={{}}
+              announceActionSuccess={(message) => {
+                announcements.push({ kind: 'success', message });
+              }}
+              announceActionError={(message) => {
+                announcements.push({ kind: 'error', message });
+              }}
+            />
+          </main>
+        `,
+        "src/lib/components/reader/__virtual_quotes_entry.ts": `
+          import { mount } from 'svelte';
+          import Host from './__virtual_QuotesHost.svelte';
+
+          interface QuoteRow {
+            id: number;
+            read_id: number;
+            quote_text: string;
+            location_type: 'page' | 'chapter' | 'percent' | null;
+            location_value: string | null;
+            note: string;
+            created_at: string;
+            updated_at: string;
+          }
+
+          let nextQuoteId = 300;
+          const items = [
+            {
+              id: 1,
+              title: 'Piranesi',
+              author: 'Susanna Clarke',
+              additional_authors: '',
+              rating: 5,
+              read_at: '2026-02-14',
+              source: 'manual',
+              created_at: '2026-02-14 12:00:00',
+              review: 'Luminous and strange.',
+              exclude_from_recommendations: false,
+              page_count: 272,
+              genres: ['Fantasy'],
+              rank_score: null,
+              algorithm_score: 88.4,
+              algorithm_explanation: [],
+              metadata_confidence: 1,
+              completions: [
+                {
+                  id: 101,
+                  read_id: 1,
+                  read_at: '2026-02-14',
+                  rating: 5,
+                  review: 'Luminous and strange.',
+                  source: 'manual',
+                  created_at: '2026-02-14 12:00:00',
+                },
+              ],
+              quotes: [
+                {
+                  id: 201,
+                  read_id: 1,
+                  quote_text: 'The Beauty of the House is immeasurable; its Kindness infinite.',
+                  location_type: 'page',
+                  location_value: '19',
+                  note: 'Opening invocation',
+                  created_at: '2026-02-14 12:05:00',
+                  updated_at: '2026-02-14 12:05:00',
+                },
+              ] as QuoteRow[],
+              quote_count: 1,
+            },
+            {
+              id: 2,
+              title: 'The Left Hand of Darkness',
+              author: 'Ursula K. Le Guin',
+              additional_authors: '',
+              rating: 5,
+              read_at: '2025-11-12',
+              source: 'manual',
+              created_at: '2025-11-12 12:00:00',
+              review: '',
+              exclude_from_recommendations: false,
+              page_count: 304,
+              genres: ['Science Fiction'],
+              rank_score: null,
+              algorithm_score: 91.2,
+              algorithm_explanation: [],
+              metadata_confidence: 1,
+              completions: [
+                {
+                  id: 102,
+                  read_id: 2,
+                  read_at: '2025-11-12',
+                  rating: 5,
+                  review: '',
+                  source: 'manual',
+                  created_at: '2025-11-12 12:00:00',
+                },
+              ],
+              quotes: [] as QuoteRow[],
+              quote_count: 0,
+            },
+          ];
+
+          const requests: Array<{ method: string; url: string; body: unknown }> = [];
+          (window as unknown as Record<string, unknown>).__quotesRequests = requests;
+
+          const jsonResponse = (body: unknown, status = 200) =>
+            new Response(JSON.stringify(body), {
+              status,
+              headers: { 'content-type': 'application/json' },
+            });
+
+          window.fetch = async (input, init) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+            const method = (init?.method ?? 'GET').toUpperCase();
+            const parsedBody =
+              typeof init?.body === 'string' && init.body.length > 0
+                ? JSON.parse(init.body)
+                : null;
+            requests.push({ method, url, body: parsedBody });
+
+            if (url.startsWith('/api/reading-history/scores')) {
+              return jsonResponse({ scores: {} });
+            }
+            if (url === '/api/reading-history' && method === 'GET') {
+              return jsonResponse({ items: structuredClone(items) });
+            }
+
+            const postMatch = url.match(/^\\/api\\/reading-history\\/(\\d+)\\/quotes$/);
+            if (postMatch && method === 'POST') {
+              const readId = Number(postMatch[1]);
+              const item = items.find((row) => row.id === readId);
+              if (!item) return jsonResponse({ message: 'Read entry not found' }, 404);
+              const created: QuoteRow = {
+                id: ++nextQuoteId,
+                read_id: readId,
+                quote_text: String(parsedBody?.quote_text ?? ''),
+                location_type: parsedBody?.location_type ?? null,
+                location_value: parsedBody?.location_value ?? null,
+                note: String(parsedBody?.note ?? ''),
+                created_at: '2026-04-10 10:00:00',
+                updated_at: '2026-04-10 10:00:00',
+              };
+              item.quotes = [created, ...item.quotes];
+              item.quote_count = item.quotes.length;
+              return jsonResponse({
+                quote: structuredClone(created),
+                quotes: structuredClone(item.quotes),
+                quote_count: item.quote_count,
+              }, 201);
+            }
+
+            const itemMatch = url.match(/^\\/api\\/reading-history\\/(\\d+)\\/quotes\\/(\\d+)$/);
+            if (itemMatch && method === 'PUT') {
+              const readId = Number(itemMatch[1]);
+              const quoteId = Number(itemMatch[2]);
+              const item = items.find((row) => row.id === readId);
+              const quote = item?.quotes.find((q) => q.id === quoteId);
+              if (!item || !quote) return jsonResponse({ message: 'Quote entry not found' }, 404);
+              if (parsedBody && 'quote_text' in parsedBody) quote.quote_text = String(parsedBody.quote_text);
+              if (parsedBody && 'location_type' in parsedBody) quote.location_type = parsedBody.location_type;
+              if (parsedBody && 'location_value' in parsedBody) quote.location_value = parsedBody.location_value;
+              if (parsedBody && 'note' in parsedBody) quote.note = String(parsedBody.note ?? '');
+              quote.updated_at = '2026-04-11 10:00:00';
+              return jsonResponse({
+                quote: structuredClone(quote),
+                quotes: structuredClone(item.quotes),
+                quote_count: item.quote_count,
+              });
+            }
+
+            if (itemMatch && method === 'DELETE') {
+              const readId = Number(itemMatch[1]);
+              const quoteId = Number(itemMatch[2]);
+              const item = items.find((row) => row.id === readId);
+              if (!item) return jsonResponse({ message: 'Read entry not found' }, 404);
+              item.quotes = item.quotes.filter((q) => q.id !== quoteId);
+              item.quote_count = item.quotes.length;
+              return jsonResponse({
+                deleted_id: quoteId,
+                quotes: structuredClone(item.quotes),
+                quote_count: item.quote_count,
+              });
+            }
+
+            if (url.startsWith('/api/quotes') && method === 'GET') {
+              const parsedUrl = new URL(url, 'http://bookward.test');
+              const term = (parsedUrl.searchParams.get('q') ?? '').trim().toLowerCase();
+              const all = items.flatMap((book) =>
+                book.quotes.map((q) => ({
+                  ...q,
+                  book_title: book.title,
+                  book_author: book.author,
+                })),
+              );
+              const filtered = term
+                ? all.filter(
+                    (q) =>
+                      q.quote_text.toLowerCase().includes(term) ||
+                      q.note.toLowerCase().includes(term) ||
+                      q.book_title.toLowerCase().includes(term) ||
+                      q.book_author.toLowerCase().includes(term),
+                  )
+                : all;
+              return jsonResponse({
+                quotes: structuredClone(filtered),
+                total: filtered.length,
+              });
+            }
+
+            return jsonResponse({ message: 'Unhandled mock route: ' + url }, 404);
+          };
+
+          mount(Host, { target: document.getElementById('app')! });
+        `,
+      },
+    });
+
+    session = await CdpBrowserSession.launch();
+    await session.loadBundle(bundle);
+  }, 60_000);
+
+  afterAll(async () => {
+    await session?.close();
+  });
+
+  async function waitForExpr(expr: string): Promise<void> {
+    const ok = await session.evaluate<boolean>(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        if (${expr}) return true;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return Boolean(${expr});
+    })()`);
+    expect(ok).toBe(true);
+  }
+
+  it("supports per-book quote drawer add, validation, edit, delete, focus restoration, and cross-library search", async () => {
+    await waitForExpr(`Boolean(document.querySelector('[data-book-quotes-toggle="1"]'))`);
+
+    const initialCounts = await session.evaluate<{
+      piranesi: string | undefined;
+      leftHand: string | undefined;
+    }>(`(() => ({
+      piranesi: document.querySelector('[data-book-quotes-toggle="1"]')?.textContent?.trim(),
+      leftHand: document.querySelector('[data-book-quotes-toggle="2"]')?.textContent?.trim(),
+    }))()`);
+    expect(initialCounts.piranesi).toContain("Quotes (1)");
+    expect(initialCounts.leftHand).toContain("Quotes (0)");
+
+    // Expand Quotes drawer on Piranesi (read 1)
+    await session.evaluate(
+      `document.querySelector('[data-book-quotes-toggle="1"]').click()`,
+    );
+    await waitForExpr(`Boolean(document.querySelector('[data-book-quote-entry="201"]'))`);
+
+    const existingBadge = await session.evaluate<string | undefined>(
+      `document.querySelector('[data-book-quote-location="201"]')?.textContent?.trim()`,
+    );
+    expect(existingBadge).toBe("p. 19");
+
+    // Open Add quote form on The Left Hand of Darkness (read 2)
+    await session.evaluate(
+      `document.querySelector('[data-book-quotes-toggle="2"]').click()`,
+    );
+    await waitForExpr(`Boolean(document.querySelector('[data-add-book-quote="2"]'))`);
+    await session.evaluate(
+      `document.querySelector('[data-add-book-quote="2"]').click()`,
+    );
+    await waitForExpr(`Boolean(document.querySelector('[data-new-book-quote-form="2"]'))`);
+
+    // Submit empty quote -> inline validation alert appears
+    await session.evaluate(
+      `document.querySelector('[data-save-new-book-quote="2"]').click()`,
+    );
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-new-book-quote-form="2"] [role="alert"]')?.textContent?.includes('Enter a quote'))`,
+    );
+
+    // Fill in valid quote, page location, and note, then save
+    await session.evaluate(`(() => {
+      const textarea = document.getElementById("new-book-quote-text-2");
+      textarea.value = "Light is the left hand of darkness.";
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+
+      const select = document.getElementById("new-book-quote-location-type-2");
+      select.value = "page";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+
+      const locInput = document.getElementById("new-book-quote-location-value-2");
+      locInput.value = "233";
+      locInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+      const noteInput = document.getElementById("new-book-quote-note-2");
+      noteInput.value = "Tormer's Lay";
+      noteInput.dispatchEvent(new Event("input", { bubbles: true }));
+
+      document.querySelector('[data-save-new-book-quote="2"]').click();
+    })()`);
+
+    await waitForExpr(`Boolean(document.querySelector('[data-book-quote-entry="301"]'))`);
+
+    // Focus restored to Add quote button after saving
+    const afterSave = await session.evaluate<{
+      activeAttr: string | null | undefined;
+      toggleText: string | undefined;
+      badge: string | undefined;
+    }>(`(() => ({
+      activeAttr: document.activeElement?.getAttribute("data-add-book-quote"),
+      toggleText: document.querySelector('[data-book-quotes-toggle="2"]')?.textContent?.trim(),
+      badge: document.querySelector('[data-book-quote-location="301"]')?.textContent?.trim(),
+    }))()`);
+    expect(afterSave.activeAttr).toBe("2");
+    expect(afterSave.toggleText).toContain("Quotes (1)");
+    expect(afterSave.badge).toBe("p. 233");
+
+    // Edit quote 301 inline and save
+    await session.evaluate(
+      `document.querySelector('[data-edit-book-quote="301"]').click()`,
+    );
+    await waitForExpr(`Boolean(document.querySelector('[data-edit-book-quote-form="2:301"]'))`);
+    await session.evaluate(`(() => {
+      const noteInput = document.getElementById("edit-book-quote-note-2-301");
+      noteInput.value = "Updated reflection note";
+      noteInput.dispatchEvent(new Event("input", { bubbles: true }));
+      document.querySelector('[data-save-edit-book-quote="301"]').click();
+    })()`);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-book-quote-entry="301"]')?.textContent?.includes('Updated reflection note'))`,
+    );
+    const focusAfterEdit = await session.evaluate<string | null | undefined>(
+      `document.activeElement?.getAttribute("data-edit-book-quote")`,
+    );
+    expect(focusAfterEdit).toBe("301");
+
+    // Open cross-library Search quotes panel and search by author
+    await session.evaluate(
+      `document.querySelector("[data-reading-history-quotes-search-toggle]").click()`,
+    );
+    await waitForExpr(`Boolean(document.querySelector("[data-quotes-search-panel]"))`);
+    await waitForExpr(`document.querySelectorAll("[data-quote-search-result]").length === 2`);
+
+    // Search for "Le Guin" -> matches quote 301 only
+    await session.evaluate(`(() => {
+      const input = document.getElementById("reading-history-quotes-search");
+      input.value = "Le Guin";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await waitForExpr(
+      `document.querySelectorAll("[data-quote-search-result]").length === 1 && Boolean(document.querySelector('[data-quote-search-result="301"]'))`,
+    );
+
+    // Delete quote 301 from book 2 -> count returns to 0 and focus restores cleanly
+    await session.evaluate(
+      `document.querySelector('[data-delete-book-quote="301"]').click()`,
+    );
+    await waitForExpr(`!document.querySelector('[data-book-quote-entry="301"]')`);
+    const afterDelete = await session.evaluate<{
+      activeAttr: string | null | undefined;
+      toggleText: string | undefined;
+    }>(`(() => ({
+      activeAttr: document.activeElement?.getAttribute("data-add-book-quote"),
+      toggleText: document.querySelector('[data-book-quotes-toggle="2"]')?.textContent?.trim(),
+    }))()`);
+    expect(afterDelete.activeAttr).toBe("2");
+    expect(afterDelete.toggleText).toContain("Quotes (0)");
+  }, 60_000);
+});
