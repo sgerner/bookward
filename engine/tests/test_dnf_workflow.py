@@ -130,7 +130,16 @@ def test_dnf_feedback_and_undo_restores_prior_status(initial_status: str) -> Non
 
 
 def test_dnf_excluded_from_discover_and_weekly_digest_and_neutral_in_scoring() -> None:
-    assert _event_label({"event_type": "dnf"}) == (None, 0.0)
+    assert (
+        _event_label(
+            {
+                "event_type": "dnf",
+                "metadata": '{"dnf_reason": "loan_expired", "affects_taste": false}',
+            }
+        )
+        == (None, 0.0)
+    )
+    assert _event_label({"event_type": "dnf"}) == (0.0, 0.7)
 
     initialize(seed_demo=False)
     dnf_cid = _seed_candidate(
