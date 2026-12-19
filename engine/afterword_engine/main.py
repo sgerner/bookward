@@ -49,6 +49,7 @@ from .custom_lists import (
     CustomListNoteMergeConflictError,
     LIST_ITEM_BOOK_TARGET_ERROR,
     LIST_ITEM_POSITION_ERROR,
+    _compact_list_positions_in_connection,
     add_custom_list_item_in_connection,
     create_custom_list_in_connection,
     delete_custom_list_in_connection,
@@ -97,6 +98,7 @@ from .database import (
     DEFAULT_SOURCE_URLS,
     JobClaimError,
     RestoreEpochError,
+    _table_exists,
     bind_request_restore_epoch,
     connect,
     database_lock,
@@ -4049,6 +4051,12 @@ def get_identity_backup_status(request: Request):
     return identity_backup_status()
 
 
+# Allowlisted verbatim in src/lib/server/engine.ts (SAFE_EXACT_5XX_MESSAGES).
+IDENTITY_BACKUP_FAILED_MESSAGE = (
+    "The identity-registry backup could not be completed."
+)
+
+
 @app.post("/admin/auth-backups/create")
 def make_identity_backup(request: Request):
     _require_admin(request)
@@ -4058,9 +4066,7 @@ def make_identity_backup(request: Request):
         raise HTTPException(400, safe_error_message(exc, limit=240)) from exc
     except (OSError, sqlite3.Error) as exc:
         LOGGER.exception("Manual identity-registry backup failed")
-        raise HTTPException(
-            500, "The identity-registry backup could not be completed."
-        ) from exc
+        raise HTTPException(500, IDENTITY_BACKUP_FAILED_MESSAGE) from exc
     return {"backup": created, "status": identity_backup_status()}
 
 
@@ -8777,6 +8783,8 @@ def overview_payload(
                 status="saved",
                 limit=None,
                 include_imported=True,
+                include_content_warnings=not slice_only,
+                private=private,
             )
             save_run_ids = active_save_run_ids_in_connection(
                 connection,
@@ -11148,9 +11156,35 @@ def delete_reading_history_entry(
 
         _scrub_deleted_read_explanations_in_connection(con, deleted_read, remaining_reads)
 
+        affected_custom_list_ids: list[int] = []
+        if _table_exists(con, "custom_list_items"):
+            affected_custom_list_ids = [
+                int(row["list_id"])
+                for row in con.execute(
+                    "SELECT DISTINCT list_id FROM custom_list_items "
+                    "WHERE read_id=? ORDER BY list_id ASC",
+                    (read_id,),
+                ).fetchall()
+            ]
+        if _table_exists(con, "book_loans"):
+            con.execute(
+                "DELETE FROM book_loans WHERE read_id=? AND candidate_id IS NULL",
+                (read_id,),
+            )
+
         # ON DELETE CASCADE and AFTER DELETE triggers clean association_evidence,
         # read_metadata, metadata_field_provenance, and read embeddings.
         con.execute("DELETE FROM reads WHERE id=?", (read_id,))
+
+        if affected_custom_list_ids:
+            has_custom_lists = _table_exists(con, "custom_lists")
+            for list_id in affected_custom_list_ids:
+                _compact_list_positions_in_connection(con, list_id)
+                if has_custom_lists:
+                    con.execute(
+                        "UPDATE custom_lists SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (list_id,),
+                    )
 
         seen_rejected_ids: set[int] = set()
         for bad_cand in intrinsically_rejected_overlaps:
@@ -13300,6 +13334,8 @@ def _recommendation_rows(
     | None = None,
     candidate_ids: Sequence[int] | None = None,
     retain_digest_duplicates: bool = False,
+    include_content_warnings: bool = True,
+    private: dict[str, str] | None = None,
 ):
     if similar_to_read is not None and similar_to_candidate is not None:
         raise HTTPException(
@@ -13460,8 +13496,8 @@ def _recommendation_rows(
     )
     cw_terms = (
         ()
-        if is_decision_archive or is_shortlist_only
-        else content_warning_terms_list(connection=connection)
+        if is_decision_archive or not include_content_warnings
+        else content_warning_terms_list(connection=connection, private=private)
     )
     cw_mode = (
         "flag"
@@ -13912,6 +13948,8 @@ def recommendation_list(
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
     | None = None,
+    include_content_warnings: bool = True,
+    private: dict[str, str] | None = None,
 ):
     effective_include_imported = include_imported or status in {"saved", "imported", "all"}
     if identity_context is None and status not in {"saved", "imported"}:
@@ -13950,6 +13988,8 @@ def recommendation_list(
             page_summary=page_summary,
             candidate_match_keys=candidate_match_keys,
             candidate_ids=candidate_ids,
+            include_content_warnings=include_content_warnings,
+            private=private,
         )
         result.extend(
             _recommendation_rows(
@@ -13976,6 +14016,8 @@ def recommendation_list(
                 include_imported=effective_include_imported,
                 candidate_match_keys=candidate_match_keys,
                 candidate_ids=candidate_ids,
+                include_content_warnings=include_content_warnings,
+                private=private,
             )
         )
     else:
@@ -14018,6 +14060,8 @@ def recommendation_list(
             candidate_match_keys=candidate_match_keys,
             candidate_ids=candidate_ids,
             retain_digest_duplicates=retain_digest_duplicates,
+            include_content_warnings=include_content_warnings,
+            private=private,
         )
     for item in result:
         item["source_enabled"] = bool(item.get("source_enabled", 1))

@@ -111,3 +111,25 @@ def test_admin_auth_backup_create_surfaces_safe_error_without_leaking_paths(
         assert os_failed.json()["detail"] == (
             "The identity-registry backup could not be completed."
         )
+
+        import sqlite3
+
+        monkeypatch.setattr(
+            "afterword_engine.main.create_auth_backup",
+            lambda: (_ for _ in ()).throw(
+                sqlite3.OperationalError(
+                    f"unable to open database file: {profiles.auth_path()}"
+                )
+            ),
+        )
+        sqlite_failed = client.post(
+            "/admin/auth-backups/create",
+            headers={"x-bookward-session": admin_session},
+        )
+        assert sqlite_failed.status_code == 500
+        assert str(Path(settings.db).parent) not in sqlite_failed.text
+        assert "sqlite" not in sqlite_failed.text.lower()
+        assert "operationalerror" not in sqlite_failed.text.lower()
+        assert sqlite_failed.json()["detail"] == (
+            "The identity-registry backup could not be completed."
+        )

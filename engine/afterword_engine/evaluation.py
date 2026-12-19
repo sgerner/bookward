@@ -26,7 +26,7 @@ from .database import (
     earliest_completion_read_at_map,
     resolve_earliest_read_at,
 )
-from .dnf_reasons import default_dnf_affects_taste, normalize_dnf_reason
+from .dnf_reasons import dnf_event_affects_taste, serialize_dnf_feedback_metadata
 from .identity import (
     _isbn_match_keys,
     book_identity,
@@ -1242,15 +1242,7 @@ def _resolve_candidate_impression_id(
 
 def _dnf_event_affects_taste(ev: Mapping[str, Any]) -> bool:
     """Return True when a DNF event should count as a negative 0.0 outcome."""
-    meta = _parse_event_metadata(ev.get("metadata"))
-    raw_affects = meta.get("affects_taste")
-    if isinstance(raw_affects, bool):
-        return raw_affects
-    if isinstance(raw_affects, int) and raw_affects in (0, 1):
-        return bool(raw_affects)
-    if "dnf_reason" in meta:
-        return default_dnf_affects_taste(normalize_dnf_reason(meta.get("dnf_reason")))
-    return True
+    return dnf_event_affects_taste(ev)
 
 
 def _reconstruct_impression_outcomes(
@@ -2078,6 +2070,14 @@ def load_rows(
     for fb_id, fb_dict in feedback_rows_by_id.items():
         action = str(fb_dict.get("action") or "")
         if fb_id not in seen_feedback_ids and action in {"save", "reject", "maybe_later", "dnf", "restore"}:
+            fb_metadata = (
+                serialize_dnf_feedback_metadata(
+                    fb_dict.get("dnf_reason"),
+                    fb_dict.get("affects_taste"),
+                )
+                if action == "dnf"
+                else None
+            )
             event_dicts.append(
                 {
                     "id": 1_000_000_000 + fb_id,
@@ -2088,7 +2088,7 @@ def load_rows(
                     "value": None,
                     "source": "feedback_table",
                     "occurred_at": fb_dict.get("created_at"),
-                    "metadata": None,
+                    "metadata": fb_metadata,
                 }
             )
 

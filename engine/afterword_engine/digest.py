@@ -18,7 +18,7 @@ import sqlite3
 import ssl
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from email.utils import formatdate, parseaddr
@@ -1018,6 +1018,13 @@ def _select_digest_reason(item: dict) -> str:
     return ""
 
 
+def _normalized_matched_warnings(item: dict) -> list[str]:
+    raw_warnings = item.get("matched_content_warnings")
+    if not isinstance(raw_warnings, (list, tuple)):
+        return []
+    return [text for value in raw_warnings if (text := str(value).strip())]
+
+
 def _lines(
     items: list[dict],
     config: dict,
@@ -1041,7 +1048,13 @@ def _lines(
     for item in items:
         selected_reason = _select_digest_reason(item)
         reason = f" — {selected_reason}" if selected_reason else ""
-        lines.append(f"• {item['title']} — {item['author']} (ranking score {float(item['score']):.0f}){reason}")
+        warnings = _normalized_matched_warnings(item)
+        warning_label = (
+            f" [Content warnings: {', '.join(warnings)}]" if warnings else ""
+        )
+        lines.append(
+            f"• {item['title']} — {item['author']} (ranking score {float(item['score']):.0f}){reason}{warning_label}"
+        )
     lines += ["", f"Review and shortlist these books in Bookward: {_link(config, key)}"]
     return "\n".join(lines)
 
@@ -1058,6 +1071,67 @@ def _discord_payload(
     # Discord rejects content over 2,000 characters. The selection limit keeps
     # this uncommon, but truncate as a final guard for long titles/reasons.
     return {"username": "Bookward", "content": content[:1990], "allowed_mentions": {"parse": []}}
+
+
+def _format_webhook_request_error(
+    prefix: str,
+    exc: Exception,
+    target: PinnedRequestTarget,
+    *,
+    secrets: Sequence[str] = (),
+) -> str:
+    raw_detail = str(exc or "").strip()
+    if not raw_detail or raw_detail == "Request failed":
+        detail = type(exc).__name__
+    else:
+        detail = raw_detail
+
+    path_candidates: set[str] = set()
+    raw_path_bytes = getattr(target.original, "raw_path", b"") or b""
+    raw_path_only = raw_path_bytes.split(b"?", 1)[0].decode("ascii", errors="ignore")
+    for candidate in (
+        target.original.path,
+        target.original.path.rstrip("/"),
+        raw_path_only,
+        raw_path_only.rstrip("/"),
+    ):
+        if candidate and candidate != "/":
+            path_candidates.add(candidate)
+    for path_secret in sorted(path_candidates, key=len, reverse=True):
+        detail = detail.replace(path_secret, "/[redacted]")
+
+    secret_candidates: set[str] = set()
+    for secret in secrets:
+        if not secret:
+            continue
+        secret_candidates.add(secret)
+        stripped = secret.strip()
+        if stripped:
+            secret_candidates.add(stripped)
+            parts = stripped.split(None, 1)
+            if len(parts) == 2 and len(parts[1].strip()) >= 4:
+                secret_candidates.add(parts[1].strip())
+    for secret_value in sorted(secret_candidates, key=len, reverse=True):
+        detail = detail.replace(secret_value, "[redacted]")
+
+    addresses: list[str] = []
+    for addr in (*target.addresses, target.address):
+        if addr and addr not in addresses:
+            addresses.append(addr)
+    for addr in addresses:
+        detail = sanitize_pinned_error_message(
+            detail,
+            address=addr,
+            hostname=target.hostname,
+            limit=max(400, len(detail) + 64),
+        )
+
+    detail = safe_error_message(detail).strip()
+    if not detail or detail == "Request failed":
+        detail = type(exc).__name__
+    if not detail:
+        return prefix
+    return safe_error_message(f"{prefix}: {detail}")
 
 
 async def _send_discord(config: dict, payload: dict) -> str:
@@ -1086,7 +1160,13 @@ async def _send_discord(config: dict, payload: dict) -> str:
     except httpx.HTTPStatusError as exc:
         raise RuntimeError(f"Discord webhook returned HTTP {exc.response.status_code}") from exc
     except (httpx.HTTPError, ValueError) as exc:
-        raise RuntimeError("Discord webhook request failed") from exc
+        raise RuntimeError(
+            _format_webhook_request_error(
+                "Discord webhook request failed",
+                exc,
+                target,
+            )
+        ) from exc
     return "discord webhook"
 
 
@@ -1142,6 +1222,7 @@ def _webhook_payload(
                 "source_name": str(item.get("source_name") or ""),
                 "release_date": item.get("release_date") or "",
                 "genres": item.get("genres") or [],
+                "matched_content_warnings": _normalized_matched_warnings(item),
             }
             for item in items
         ],
@@ -1216,9 +1297,16 @@ async def _send_webhook(config: dict, payload: dict) -> str:
                 size_error="Webhook response is too large",
             )
     except httpx.HTTPStatusError as exc:
-        raise RuntimeError(f"Webhook returned HTTP {exc.response.status_code}") from None
-    except (httpx.HTTPError, ValueError):
-        raise RuntimeError("Webhook request failed") from None
+        raise RuntimeError(f"Webhook returned HTTP {exc.response.status_code}") from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        raise RuntimeError(
+            _format_webhook_request_error(
+                "Webhook request failed",
+                exc,
+                target,
+                secrets=(auth_header, signing_secret),
+            )
+        ) from exc
     return "Webhook"
 
 
@@ -1461,6 +1549,7 @@ async def send_digest(
                         for candidate_id in dict.fromkeys(existing_ids)
                         if candidate_id in rows_by_id
                     ]
+                    cw_terms = content_warning_terms_list()
                     for item in items:
                         try:
                             item["genres"] = json.loads(item.get("genres") or "[]")
@@ -1470,6 +1559,9 @@ async def send_digest(
                             item["explanation"] = json.loads(item.get("explanation") or "[]")
                         except (TypeError, json.JSONDecodeError):
                             item["explanation"] = []
+                        item["matched_content_warnings"] = (
+                            matched_content_warnings(item, cw_terms) if cw_terms else []
+                        )
                     break
     channels = [
         channel

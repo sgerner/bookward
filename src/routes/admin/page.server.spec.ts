@@ -15,7 +15,11 @@ vi.mock('#lib/server/engine.js', async (importOriginal) => {
 	};
 });
 
-import { EngineError } from '#lib/server/engine.js';
+import {
+	ENGINE_UNAVAILABLE_MESSAGE,
+	EngineError,
+	IDENTITY_BACKUP_FAILED_MESSAGE
+} from '#lib/server/engine.js';
 import {
 	currentClientIp,
 	currentSessionToken,
@@ -937,6 +941,28 @@ describe('admin page load and actions', () => {
 				formId: 'createAuthBackup',
 				error: true,
 				message: 'Account registry backup is waiting for a pending erasure scrub.'
+			}
+		});
+
+		engine.mockRejectedValueOnce(new EngineError(IDENTITY_BACKUP_FAILED_MESSAGE, 500));
+		const backupFailed = await actions.createAuthBackup!({} as never);
+		expect(backupFailed).toMatchObject({
+			status: 500,
+			data: {
+				formId: 'createAuthBackup',
+				error: true,
+				message: IDENTITY_BACKUP_FAILED_MESSAGE
+			}
+		});
+
+		engine.mockRejectedValueOnce(new EngineError(ENGINE_UNAVAILABLE_MESSAGE, 503, true));
+		const unavailable = await actions.createAuthBackup!({} as never);
+		expect(unavailable).toMatchObject({
+			status: 503,
+			data: {
+				formId: 'createAuthBackup',
+				error: true,
+				message: ENGINE_UNAVAILABLE_MESSAGE
 			}
 		});
 	});

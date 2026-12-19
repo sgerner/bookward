@@ -12,6 +12,7 @@ from auth_helpers import authenticated_headers
 
 from afterword_engine import database as db_module, profiles
 from afterword_engine.config import settings
+from afterword_engine.book_loans import fetch_active_loans_by_candidate_ids
 from afterword_engine.database import (
     BOOK_LOANS_MIGRATION_VERSION,
     BOOK_QUOTES_MIGRATION_VERSION,
@@ -20,6 +21,7 @@ from afterword_engine.database import (
     connect,
     fetch_book_quotes_map,
     initialize,
+    reset_profile_history,
     transaction,
 )
 from afterword_engine.library_export import (
@@ -648,3 +650,174 @@ def test_library_exports_include_active_loans_and_neutralize_csv_formulas(
         "2026-12-24",
         "'-check due date",
     ]
+
+
+def test_delete_reading_history_entry_cleans_read_only_loans_and_preserves_candidate_loans(
+    database,
+) -> None:
+    read_only_id = _insert_read(title="Read Only Loan Book", author="Author One")
+    read_dual_id = _insert_read(title="Dual Linked Loan Book", author="Author Two")
+    read_other_id = _insert_read(title="Other Read Book", author="Author Three")
+    read_no_table_id = _insert_read(title="No Table Read Book", author="Author Four")
+    cand_dual_id = _insert_candidate(title="Dual Linked Loan Book", author="Author Two", status="saved")
+    cand_only_id = _insert_candidate(title="Candidate Only Loan Book", author="Author Five", status="saved")
+
+    with transaction() as con:
+        active_read_only_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans "
+                "(read_id, direction, counterparty, loaned_at, note) "
+                "VALUES (?, 'lent', 'Alex', '2026-11-01', 'Active read-only')",
+                (read_only_id,),
+            ).lastrowid
+        )
+        returned_read_only_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans "
+                "(read_id, direction, counterparty, loaned_at, returned_at, note) "
+                "VALUES (?, 'borrowed', 'Library', '2026-10-01', '2026-10-15', 'Returned read-only')",
+                (read_only_id,),
+            ).lastrowid
+        )
+        dual_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans "
+                "(candidate_id, read_id, direction, counterparty, loaned_at, note) "
+                "VALUES (?, ?, 'lent', 'Sam', '2026-11-05', 'Promoted dual-linked')",
+                (cand_dual_id, read_dual_id),
+            ).lastrowid
+        )
+        dual_returned_read_only_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans "
+                "(read_id, direction, counterparty, loaned_at, returned_at, note) "
+                "VALUES (?, 'lent', 'Pat', '2026-09-01', '2026-09-10', 'Returned on dual read')",
+                (read_dual_id,),
+            ).lastrowid
+        )
+        other_read_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans "
+                "(read_id, direction, counterparty, loaned_at, note) "
+                "VALUES (?, 'lent', 'Taylor', '2026-11-10', 'Other read active')",
+                (read_other_id,),
+            ).lastrowid
+        )
+        cand_only_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans "
+                "(candidate_id, direction, counterparty, loaned_at, note) "
+                "VALUES (?, 'borrowed', 'Libby', '2026-11-12', 'Candidate only active')",
+                (cand_only_id,),
+            ).lastrowid
+        )
+
+    headers = authenticated_headers()
+    with TestClient(app) as client:
+        res_1 = client.delete(f"/api/reading-history/{read_only_id}", headers=headers)
+        assert res_1.status_code == 200
+        res_2 = client.delete(f"/api/reading-history/{read_dual_id}", headers=headers)
+        assert res_2.status_code == 200
+
+        with connect() as con:
+            remaining = {
+                int(row["id"]): dict(row)
+                for row in con.execute(
+                    "SELECT id, candidate_id, read_id, returned_at FROM book_loans"
+                ).fetchall()
+            }
+            assert active_read_only_loan_id not in remaining
+            assert returned_read_only_loan_id not in remaining
+            assert dual_returned_read_only_loan_id not in remaining
+            assert set(remaining) == {dual_loan_id, other_read_loan_id, cand_only_loan_id}
+            assert remaining[dual_loan_id]["candidate_id"] == cand_dual_id
+            assert remaining[dual_loan_id]["read_id"] is None
+            assert remaining[dual_loan_id]["returned_at"] is None
+            assert remaining[other_read_loan_id]["read_id"] == read_other_id
+            assert remaining[cand_only_loan_id]["candidate_id"] == cand_only_id
+
+            orphan_count = int(
+                con.execute(
+                    "SELECT COUNT(*) FROM book_loans WHERE candidate_id IS NULL AND read_id IS NULL"
+                ).fetchone()[0]
+            )
+            assert orphan_count == 0
+
+        with transaction() as con:
+            con.execute("DROP TABLE book_loans")
+
+        res_3 = client.delete(f"/api/reading-history/{read_no_table_id}", headers=headers)
+        assert res_3.status_code == 200
+
+
+def test_reset_profile_history_cleans_read_only_and_orphaned_loans_while_preserving_candidate_loans(
+    database,
+) -> None:
+    read_1_id = _insert_read(title="Reset Read One", author="Author One")
+    read_2_id = _insert_read(title="Reset Read Two", author="Author Two")
+    cand_dual_id = _insert_candidate(title="Reset Read Two", author="Author Two", status="saved")
+    cand_only_id = _insert_candidate(title="Reset Shortlist Book", author="Author Three", status="imported")
+
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO book_loans (read_id, direction, counterparty, loaned_at, note) "
+            "VALUES (?, 'lent', 'Jordan', '2026-11-01', 'Active read-only')",
+            (read_1_id,),
+        )
+        con.execute(
+            "INSERT INTO book_loans (read_id, direction, counterparty, loaned_at, returned_at, note) "
+            "VALUES (?, 'borrowed', 'Library', '2026-10-01', '2026-10-12', 'Returned read-only')",
+            (read_1_id,),
+        )
+        con.execute(
+            "INSERT INTO book_loans (candidate_id, read_id, direction, counterparty, loaned_at, note) "
+            "VALUES (NULL, NULL, 'lent', 'Ghost Active', '2026-08-01', 'Pre-existing active orphan')"
+        )
+        con.execute(
+            "INSERT INTO book_loans (candidate_id, read_id, direction, counterparty, loaned_at, returned_at, note) "
+            "VALUES (NULL, NULL, 'borrowed', 'Ghost Returned', '2026-07-01', '2026-07-15', 'Pre-existing returned orphan')"
+        )
+        dual_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans (candidate_id, read_id, direction, counterparty, loaned_at, note) "
+                "VALUES (?, ?, 'lent', 'Morgan', '2026-11-08', 'Promoted dual-linked')",
+                (cand_dual_id, read_2_id),
+            ).lastrowid
+        )
+        cand_only_loan_id = int(
+            con.execute(
+                "INSERT INTO book_loans (candidate_id, direction, counterparty, loaned_at, note) "
+                "VALUES (?, 'borrowed', 'Friend', '2026-11-09', 'Candidate-only')",
+                (cand_only_id,),
+            ).lastrowid
+        )
+
+    summary = reset_profile_history()
+    assert summary["reset"] is True
+    assert summary["reads_removed"] == 2
+
+    with connect() as con:
+        remaining = {
+            int(row["id"]): dict(row)
+            for row in con.execute(
+                "SELECT id, candidate_id, read_id, returned_at, counterparty FROM book_loans"
+            ).fetchall()
+        }
+        assert set(remaining) == {dual_loan_id, cand_only_loan_id}
+        assert remaining[dual_loan_id]["candidate_id"] == cand_dual_id
+        assert remaining[dual_loan_id]["read_id"] is None
+        assert remaining[dual_loan_id]["returned_at"] is None
+        assert remaining[cand_only_loan_id]["candidate_id"] == cand_only_id
+        assert remaining[cand_only_loan_id]["read_id"] is None
+
+        active_by_candidate = fetch_active_loans_by_candidate_ids(
+            con, [cand_dual_id, cand_only_id]
+        )
+        assert set(active_by_candidate) == {cand_dual_id, cand_only_id}
+
+    with transaction() as con:
+        con.execute("DROP TABLE book_loans")
+
+    summary_no_table = reset_profile_history()
+    assert summary_no_table["reset"] is True
+

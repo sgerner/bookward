@@ -8523,6 +8523,13 @@ _LEGACY_PERSONAL_TABLES = (
     "metadata_field_provenance",
     "embeddings",
     "goodreads_shelf_items",
+    "custom_list_items",
+    "custom_lists",
+    "reading_challenge_prompts",
+    "reading_challenges",
+    "book_loans",
+    "book_quotes",
+    "read_completions",
     "reads",
     "candidate_sources",
     "candidates",
@@ -8654,6 +8661,7 @@ def reset_profile_history(
 ) -> dict[str, int | bool | str | None]:
     """Purge reading history, derived scores, and recommendation evidence while keeping Shortlists and backups."""
 
+    from .custom_lists import _compact_list_positions_in_connection
     from .decision_evidence import purge_recommendation_evidence
     from .llm_reranker import clear_llm_rerank_cache
     from .quality import (
@@ -8678,7 +8686,27 @@ def reset_profile_history(
                 con.execute("PRAGMA secure_delete=ON")
                 purged = purge_recommendation_evidence(con, clear_all_evidence=True)
                 con.execute("DELETE FROM feedback")
+                affected_custom_list_ids: list[int] = []
+                if _table_exists(con, "custom_list_items"):
+                    affected_custom_list_ids = [
+                        int(row["list_id"])
+                        for row in con.execute(
+                            "SELECT DISTINCT list_id FROM custom_list_items "
+                            "WHERE read_id IS NOT NULL ORDER BY list_id ASC"
+                        ).fetchall()
+                    ]
+                if _table_exists(con, "book_loans"):
+                    con.execute("DELETE FROM book_loans WHERE candidate_id IS NULL")
                 reads_removed = con.execute("DELETE FROM reads").rowcount
+                if affected_custom_list_ids:
+                    has_custom_lists = _table_exists(con, "custom_lists")
+                    for list_id in affected_custom_list_ids:
+                        _compact_list_positions_in_connection(con, list_id)
+                        if has_custom_lists:
+                            con.execute(
+                                "UPDATE custom_lists SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                                (list_id,),
+                            )
                 con.execute("DELETE FROM read_metadata")
                 con.execute(
                     "DELETE FROM metadata_field_provenance WHERE entity_type='read'"
@@ -8754,6 +8782,8 @@ def reset_profile_history(
                     SET score=0,
                         explanation='[]',
                         score_batch_id=NULL,
+                        dnf_reason=NULL,
+                        affects_taste=NULL,
                         status=CASE
                             WHEN status IN ('saved','imported') THEN status
                             WHEN EXISTS (

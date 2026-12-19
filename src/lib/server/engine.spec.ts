@@ -3,6 +3,7 @@ import {
 	ADMIN_DELETE_DEFERRED_MESSAGE,
 	ENGINE_UNAVAILABLE_MESSAGE,
 	EngineError,
+	IDENTITY_BACKUP_FAILED_MESSAGE,
 	IMPORT_QUEUE_FULL_MESSAGE,
 	SELF_DELETE_DEFERRED_MESSAGE,
 	SERVICE_AUTH_MISMATCH_CODE,
@@ -155,6 +156,24 @@ describe('private engine client', () => {
 		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
 		expect(
 			sanitizeEngineMessage(`${IMPORT_QUEUE_FULL_MESSAGE} sqlite3.OperationalError`, 503)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
+		expect(sanitizeEngineMessage(IDENTITY_BACKUP_FAILED_MESSAGE, 500)).toBe(
+			IDENTITY_BACKUP_FAILED_MESSAGE
+		);
+		expect(
+			sanitizeEngineMessage(`${IDENTITY_BACKUP_FAILED_MESSAGE} /data/auth.db`, 500)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
+		expect(
+			sanitizeEngineMessage(`${IDENTITY_BACKUP_FAILED_MESSAGE} sqlite3.OperationalError`, 500)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
+		expect(
+			sanitizeEngineMessage(`${IDENTITY_BACKUP_FAILED_MESSAGE} [Errno 28] No space left on device`, 500)
+		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
+		expect(
+			sanitizeEngineMessage(
+				`${IDENTITY_BACKUP_FAILED_MESSAGE}\nTraceback (most recent call last)\n  File "/app/main.py", line 1`,
+				500
+			)
 		).toBe(ENGINE_UNAVAILABLE_MESSAGE);
 		expect(sanitizeEngineMessage(SELF_DELETE_DEFERRED_MESSAGE, 503)).toBe(
 			SELF_DELETE_DEFERRED_MESSAGE
@@ -901,6 +920,26 @@ describe('private engine client', () => {
 			}
 		);
 		expect(fenceTracker.outcome).toBe('authenticated');
+
+		fetchMock.mockResolvedValueOnce(
+			new Response(JSON.stringify({ detail: IDENTITY_BACKUP_FAILED_MESSAGE }), {
+				status: 500,
+				headers: { 'content-type': 'application/json' }
+			})
+		);
+		const backupFailureTracker: EngineVerificationTracker = { outcome: 'not_called' };
+		await withRequestContext(
+			{ sessionToken: 'session-1', verification: backupFailureTracker },
+			async () => {
+				await expect(
+					engine('/admin/auth-backups/create', { method: 'POST', body: '{}' })
+				).rejects.toMatchObject({
+					status: 500,
+					message: IDENTITY_BACKUP_FAILED_MESSAGE
+				});
+			}
+		);
+		expect(backupFailureTracker.outcome).toBe('authenticated');
 
 		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 		fetchMock.mockReset();
