@@ -18,6 +18,7 @@ from afterword_engine.database import (
     OWNED_FORMAT_MIGRATION_VERSION,
     connect,
     initialize,
+    reset_profile_history,
     transaction,
 )
 from afterword_engine.evaluation import load_rows
@@ -476,3 +477,82 @@ def test_library_export_includes_structured_dnf_reason_and_affects_taste():
         assert csv_by_title["Exported Legacy DNF"][reason_idx] == ""
         assert csv_by_title["Exported Legacy DNF"][affects_idx] == ""
         assert legacy_cid > 0
+
+
+def test_reset_profile_history_clears_dnf_reason_and_affects_taste():
+    with TestClient(app) as client:
+        headers = authenticated_headers()
+
+        taste_cid, _ = _insert_candidate_with_impression(
+            title="Reset Taste DNF", author="Author One", status="recommended"
+        )
+        nontaste_cid, _ = _insert_candidate_with_impression(
+            title="Reset Mood DNF", author="Author Two", status="recommended"
+        )
+        rejected_cid, _ = _insert_candidate_with_impression(
+            title="Reset Rejected DNF", author="Author Three", status="dnf"
+        )
+        saved_cid, _ = _insert_candidate_with_impression(
+            title="Reset Saved Book", author="Author Four", status="saved"
+        )
+        imported_cid, _ = _insert_candidate_with_impression(
+            title="Reset Imported Book", author="Author Five", status="imported"
+        )
+
+        resp_1 = client.post(
+            f"/api/recommendations/{taste_cid}/feedback",
+            json={"action": "dnf", "dnf_reason": "pacing", "affects_taste": True},
+            headers=headers,
+        )
+        assert resp_1.status_code == 200
+        resp_2 = client.post(
+            f"/api/recommendations/{nontaste_cid}/feedback",
+            json={"action": "dnf", "dnf_reason": "wrong_mood", "affects_taste": False},
+            headers=headers,
+        )
+        assert resp_2.status_code == 200
+
+        with transaction() as con:
+            con.execute(
+                "UPDATE candidates SET dnf_reason='writing_style', affects_taste=1 WHERE id=?",
+                (rejected_cid,),
+            )
+            con.execute(
+                "UPDATE candidate_quality SET quality_status='rejected', quality_score=0.0 "
+                "WHERE candidate_id=?",
+                (rejected_cid,),
+            )
+
+        summary = reset_profile_history()
+        assert summary["reset"] is True
+
+        with connect() as con:
+            rows_by_id = {
+                int(row["id"]): dict(row)
+                for row in con.execute(
+                    "SELECT id, status, dnf_reason, affects_taste FROM candidates "
+                    "WHERE id IN (?, ?, ?, ?, ?)",
+                    (taste_cid, nontaste_cid, rejected_cid, saved_cid, imported_cid),
+                ).fetchall()
+            }
+
+        assert rows_by_id[taste_cid]["status"] == "new"
+        assert rows_by_id[taste_cid]["dnf_reason"] is None
+        assert rows_by_id[taste_cid]["affects_taste"] is None
+
+        assert rows_by_id[nontaste_cid]["status"] == "new"
+        assert rows_by_id[nontaste_cid]["dnf_reason"] is None
+        assert rows_by_id[nontaste_cid]["affects_taste"] is None
+
+        assert rows_by_id[rejected_cid]["status"] == "rejected"
+        assert rows_by_id[rejected_cid]["dnf_reason"] is None
+        assert rows_by_id[rejected_cid]["affects_taste"] is None
+
+        assert rows_by_id[saved_cid]["status"] == "saved"
+        assert rows_by_id[saved_cid]["dnf_reason"] is None
+        assert rows_by_id[saved_cid]["affects_taste"] is None
+
+        assert rows_by_id[imported_cid]["status"] == "imported"
+        assert rows_by_id[imported_cid]["dnf_reason"] is None
+        assert rows_by_id[imported_cid]["affects_taste"] is None
+
