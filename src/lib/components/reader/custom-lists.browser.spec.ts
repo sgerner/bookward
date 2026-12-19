@@ -26,7 +26,7 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
               const data = await res.json();
               lists = data.lists ?? [];
               if (panelRef) {
-                await panelRef.reloadDetail(selectedListId ?? lists[0]?.id ?? null);
+                await panelRef.reloadDetail(selectedListId);
               }
             }
 
@@ -366,15 +366,30 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
       "The Dispossessed",
     ]);
 
-    // 2. Reorder via move-to-top button on item 11 ("The Dispossessed")
+    // 2. Reorder via move-to-top button on item 11 ("The Dispossessed") while selectedListId is still null
     await session.evaluate(`
       document.querySelector('[data-list-move-top="11"]').click()
     `);
     await waitForExpr(
       `document.querySelector('[data-custom-list-item] p.font-semibold')?.textContent?.trim() === 'The Dispossessed' && Boolean(document.querySelector('[data-list-position-input="11"]:not([readonly])'))`,
     );
+    const afterTopReorder = await session.evaluate<{
+      hasDetail: boolean;
+      itemCount: number;
+      activeElementPositionInput: string | null;
+      activeElementTag: string;
+    }>(`(() => ({
+      hasDetail: Boolean(document.querySelector('[data-custom-list-detail="1"]')),
+      itemCount: document.querySelectorAll('[data-custom-list-item]').length,
+      activeElementPositionInput: document.activeElement?.getAttribute('data-list-position-input') ?? null,
+      activeElementTag: document.activeElement?.tagName ?? '',
+    }))()`);
+    expect(afterTopReorder.hasDetail).toBe(true);
+    expect(afterTopReorder.itemCount).toBe(2);
+    expect(afterTopReorder.activeElementPositionInput).toBe("11");
+    expect(afterTopReorder.activeElementTag).not.toBe("BODY");
 
-    // 3. Reorder via keyboard position input ("#2" + Enter) on item 11
+    // 3. Reorder via keyboard position input ("#2" + Enter) on item 11 while selectedListId is still null
     await session.evaluate(`
       (() => {
         const input = document.querySelector('[data-list-position-input="11"]');
@@ -385,7 +400,60 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
       })()
     `);
     await waitForExpr(
-      `document.querySelector('[data-custom-list-item] p.font-semibold')?.textContent?.trim() === 'The Left Hand of Darkness'`,
+      `document.querySelector('[data-custom-list-item] p.font-semibold')?.textContent?.trim() === 'The Left Hand of Darkness' && Boolean(document.querySelector('[data-list-position-input="11"]:not([readonly])'))`,
+    );
+    const afterInputReorder = await session.evaluate<{
+      hasDetail: boolean;
+      itemCount: number;
+      activeElementPositionInput: string | null;
+      activeElementTag: string;
+    }>(`(() => ({
+      hasDetail: Boolean(document.querySelector('[data-custom-list-detail="1"]')),
+      itemCount: document.querySelectorAll('[data-custom-list-item]').length,
+      activeElementPositionInput: document.activeElement?.getAttribute('data-list-position-input') ?? null,
+      activeElementTag: document.activeElement?.tagName ?? '',
+    }))()`);
+    expect(afterInputReorder.hasDetail).toBe(true);
+    expect(afterInputReorder.itemCount).toBe(2);
+    expect(afterInputReorder.activeElementPositionInput).toBe("11");
+    expect(afterInputReorder.activeElementTag).not.toBe("BODY");
+
+    // 3b. Rename the default first list while selectedListId is still null and verify detail stays visible
+    await session.evaluate(`
+      document.querySelector('[data-custom-list-edit-button]').click()
+    `);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-list-edit-name]'))`,
+    );
+    await session.evaluate(`
+      (() => {
+        const nameInput = document.querySelector('[data-custom-list-edit-name]');
+        nameInput.value = '2026 Sci-Fi Classics';
+        nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+        document.querySelector('[data-custom-list-edit-save]').click();
+      })()
+    `);
+    await waitForExpr(
+      `document.querySelector('[data-custom-list-detail="1"] h3')?.textContent?.trim() === '2026 Sci-Fi Classics' && document.querySelectorAll('[data-custom-list-item]').length === 2`,
+    );
+
+    // 3c. Edit an item note on the default first list while selectedListId is still null and verify detail stays visible
+    await session.evaluate(`
+      document.querySelector('[data-list-item-edit-note="10"]').click()
+    `);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-list-item-note-input="10"]'))`,
+    );
+    await session.evaluate(`
+      (() => {
+        const noteInput = document.querySelector('[data-list-item-note-input="10"]');
+        noteInput.value = 'Re-read annually';
+        noteInput.dispatchEvent(new Event('input', { bubbles: true }));
+        document.querySelector('[data-list-item-note-save="10"]').click();
+      })()
+    `);
+    await waitForExpr(
+      `document.querySelector('[data-list-item-note="10"]')?.textContent?.trim() === 'Re-read annually' && document.querySelectorAll('[data-custom-list-item]').length === 2`,
     );
 
     // 4. Open "Add to list" picker on Shortlist card, trigger error handling on duplicate list name
@@ -450,5 +518,47 @@ describe("Curated personal lists picker and reorderable panel in Chromium", () =
         .map((el) => el.textContent?.trim() ?? '')
     `);
     expect(tabNames.some((t) => t.includes("Winter Favorites"))).toBe(true);
+
+    // 6. Delete remaining lists until none remain and verify detail clears cleanly
+    await session.evaluate(`
+      document.querySelector('[data-custom-list-delete-button]').click()
+    `);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-list-delete-confirm]'))`,
+    );
+    await session.evaluate(`
+      document.querySelector('[data-custom-list-delete-confirm]').click()
+    `);
+    await waitForExpr(
+      `document.querySelectorAll('[data-custom-list-tab]').length === 1 && Boolean(document.querySelector('[data-custom-list-detail]'))`,
+    );
+
+    await session.evaluate(`
+      document.querySelector('[data-custom-list-delete-button]').click()
+    `);
+    await waitForExpr(
+      `Boolean(document.querySelector('[data-custom-list-delete-confirm]'))`,
+    );
+    await session.evaluate(`
+      document.querySelector('[data-custom-list-delete-confirm]').click()
+    `);
+    await waitForExpr(
+      `document.querySelectorAll('[data-custom-list-tab]').length === 0 && !document.querySelector('[data-custom-list-detail]')`,
+    );
+
+    const emptyState = await session.evaluate<{
+      hasDetail: boolean;
+      hasError: boolean;
+      showsEmptyPrompt: boolean;
+    }>(`(() => ({
+      hasDetail: Boolean(document.querySelector('[data-custom-list-detail]')),
+      hasError: Boolean(document.querySelector('[data-custom-lists-panel] [role="alert"]')),
+      showsEmptyPrompt: Boolean(document.querySelector('[data-custom-lists-panel]')?.textContent?.includes('Create your first curated list')),
+    }))()`);
+    expect(emptyState).toEqual({
+      hasDetail: false,
+      hasError: false,
+      showsEmptyPrompt: true,
+    });
   });
 });

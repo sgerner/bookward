@@ -415,6 +415,17 @@
     customLists !== undefined ? customLists : localCustomLists,
   );
 
+  function syncSelectedHistoryListId(lists: readonly CustomListSummary[]) {
+    if (
+      selectedHistoryListId !== null &&
+      !lists.some((entry) => entry.id === selectedHistoryListId)
+    ) {
+      selectedHistoryListId = lists[0]?.id ?? null;
+    }
+  }
+
+  let lastObservedCustomLists = untrack(() => customLists);
+
   async function refreshHistoryCustomLists() {
     if (onRefreshCustomLists) {
       await onRefreshCustomLists();
@@ -434,10 +445,26 @@
         // Non-fatal: inline errors are shown on list actions.
       }
     }
+    syncSelectedHistoryListId(effectiveCustomLists);
+    if (customLists !== undefined) {
+      lastObservedCustomLists = customLists;
+    }
     if (historyListsPanelOpen && historyListsPanelRef) {
-      await historyListsPanelRef.reloadDetail(selectedHistoryListId);
+      await historyListsPanelRef.reloadDetail();
     }
   }
+
+  $effect(() => {
+    const current = customLists;
+    if (current === undefined || current === lastObservedCustomLists) return;
+    lastObservedCustomLists = current;
+    untrack(() => {
+      syncSelectedHistoryListId(current);
+      if (historyListsPanelOpen && historyListsPanelRef) {
+        void historyListsPanelRef.reloadDetail();
+      }
+    });
+  });
 
   $effect(() => {
     if (
