@@ -168,6 +168,7 @@ FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION = 56
 OWNED_FORMAT_MIGRATION_VERSION = 57
 BOOK_QUOTES_MIGRATION_VERSION = 58
 DNF_REASON_MIGRATION_VERSION = 59
+READING_CHALLENGES_MIGRATION_VERSION = 60
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2536,6 +2537,36 @@ MIGRATIONS = [
         ALTER TABLE candidates ADD COLUMN affects_taste INTEGER;
         ALTER TABLE feedback ADD COLUMN dnf_reason TEXT;
         ALTER TABLE feedback ADD COLUMN affects_taste INTEGER;
+        """,
+    ),
+    (
+        READING_CHALLENGES_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS reading_challenges (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            year TEXT,
+            description TEXT NOT NULL DEFAULT '',
+            archived INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS reading_challenge_prompts (
+            id INTEGER PRIMARY KEY,
+            challenge_id INTEGER NOT NULL REFERENCES reading_challenges(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE SET NULL,
+            read_id INTEGER REFERENCES reads(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_reading_challenge_prompts_challenge_pos
+            ON reading_challenge_prompts(challenge_id, position, id);
+        CREATE INDEX IF NOT EXISTS idx_reading_challenge_prompts_candidate
+            ON reading_challenge_prompts(candidate_id);
+        CREATE INDEX IF NOT EXISTS idx_reading_challenge_prompts_read
+            ON reading_challenge_prompts(read_id);
         """,
     ),
 ]

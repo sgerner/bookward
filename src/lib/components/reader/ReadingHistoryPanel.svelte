@@ -208,6 +208,12 @@
     formatReadContributors,
     matchesReadingHistorySearch,
   } from "#lib/reading-history-metadata.js";
+  import type {
+    ChallengeShortlistOption,
+    ReadingChallenge,
+  } from "#lib/reading-challenges.js";
+  import AssignToPromptControl from "./AssignToPromptControl.svelte";
+  import ReadingChallengesSection from "./ReadingChallengesSection.svelte";
   import {
     computeReadingHistoryTasteSummary,
     computeYearlyReadingGoalProgress,
@@ -298,6 +304,9 @@
     onOpenSeriesInView,
     mutedSeries = [],
     readingGoals = {},
+    readingChallenges = [],
+    challengeShortlistBooks = [],
+    onReadingChallengesUpdated = undefined,
     onOptimisticMuteSeries,
     externalLinkTemplates = [],
     onManageExternalLinks,
@@ -340,6 +349,12 @@
     onOpenSeriesInView?: (view: "discover" | "saved", seriesName: string) => void;
     mutedSeries?: readonly MutedSeries[];
     readingGoals?: ReadingGoalsMap;
+    readingChallenges?: ReadingChallenge[];
+    challengeShortlistBooks?: ChallengeShortlistOption[];
+    onReadingChallengesUpdated?: (payload: {
+      challenges: ReadingChallenge[];
+      shortlistBooks?: ChallengeShortlistOption[];
+    }) => void;
     profileId?: string | null;
     activeView?: string;
     setPending?: SetPendingFn;
@@ -3998,6 +4013,17 @@
             </div>
           </div>
         {/if}
+        <ReadingChallengesSection
+          challenges={readingChallenges}
+          shortlistBooks={challengeShortlistBooks}
+          readBooks={readingHistory}
+          defaultYear={activeGoalYear}
+          {profileId}
+          {activeView}
+          onChallengesUpdated={onReadingChallengesUpdated}
+          onSuccess={announceActionSuccess}
+          onError={announceActionError}
+        />
         {#if tasteSummaryOpen}
           <div
             id="reading-history-taste-summary-body"
@@ -6032,25 +6058,39 @@
                 Synced from Goodreads RSS — future feed syncs may overwrite changes if Goodreads differs.
               </p>
             {/if}
-            {#if onFindSimilar || onRequestRemoveRead}
+            {#if onFindSimilar || onRequestRemoveRead || readingChallenges.length > 0}
               <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                {#if onFindSimilar}
-                  <button
-                    type="button"
-                    data-find-similar-read={item.id}
-                    class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
-                    aria-label={`Find similar books to ${item.title} by ${contributors}`}
-                    onclick={() =>
-                      onFindSimilar({
-                        id: item.id,
-                        title: item.title,
-                        author: item.author,
-                      })}
-                  >
-                    <Sparkles size={14} aria-hidden="true" />
-                    <span>Find similar</span>
-                  </button>
-                {/if}
+                <div class="flex flex-wrap items-center gap-2">
+                  {#if onFindSimilar}
+                    <button
+                      type="button"
+                      data-find-similar-read={item.id}
+                      class="btn btn-xs btn-reflow min-h-9 preset-tonal-secondary"
+                      aria-label={`Find similar books to ${item.title} by ${contributors}`}
+                      onclick={() =>
+                        onFindSimilar({
+                          id: item.id,
+                          title: item.title,
+                          author: item.author,
+                        })}
+                    >
+                      <Sparkles size={14} aria-hidden="true" />
+                      <span>Find similar</span>
+                    </button>
+                  {/if}
+                  <AssignToPromptControl
+                    mode="read"
+                    bookId={item.id}
+                    bookTitle={item.title}
+                    challenges={readingChallenges}
+                    {profileId}
+                    {activeView}
+                    compact
+                    onChallengesUpdated={onReadingChallengesUpdated}
+                    onSuccess={announceActionSuccess}
+                    onError={announceActionError}
+                  />
+                </div>
                 {#if onRequestRemoveRead}
                   <button
                     type="button"
@@ -6214,6 +6254,19 @@
       <div class="mt-5 flex justify-center"><button type="button" class="btn btn-sm btn-reflow min-h-10 preset-tonal-secondary" onclick={() => { immediate = true; visibleCount += 30; }}><ArrowRight size={14} /> Load more books</button></div>
     {/if}
   {:else}
+    <div class="card mb-5 min-w-0 preset-tonal-surface p-4 sm:p-5">
+      <ReadingChallengesSection
+        challenges={readingChallenges}
+        shortlistBooks={challengeShortlistBooks}
+        readBooks={readingHistory}
+        defaultYear={activeGoalYear}
+        {profileId}
+        {activeView}
+        onChallengesUpdated={onReadingChallengesUpdated}
+        onSuccess={announceActionSuccess}
+        onError={announceActionError}
+      />
+    </div>
     <div class="card flex min-h-64 flex-col items-center justify-center gap-3 border-dashed preset-tonal-surface p-8 text-center">
       <span class="grid size-12 place-items-center rounded-full preset-tonal-primary"><BookOpen size={22} /></span>
       <div>

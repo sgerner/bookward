@@ -15,6 +15,7 @@ from .database import connect, fetch_book_quotes_map, fetch_read_completions_map
 from .dnf_reasons import normalize_dnf_reason, normalize_stored_affects_taste
 from .event_reversals import active_rejected_candidate_sql, feedback_active_sql
 from .personal_tags import parse_stored_personal_tags
+from .reading_challenges import build_challenges_export_payload
 
 LIBRARY_EXPORT_SCHEMA_VERSION = 1
 
@@ -264,12 +265,15 @@ def build_library_export_payload(*, now: datetime | None = None) -> dict[str, An
                 }
             )
 
+        challenges_payload = build_challenges_export_payload(con)
+
     return {
         "schema_version": LIBRARY_EXPORT_SCHEMA_VERSION,
         "exported_at": exported_at,
         "reads": reads_payload,
         "shortlist": shortlist_payload,
         "decisions": decisions_payload,
+        "challenges": challenges_payload,
     }
 
 

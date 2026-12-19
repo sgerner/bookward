@@ -4,6 +4,10 @@ import type { BookFormat } from "#lib/book-format.js";
 import type { ExternalLinkTemplate } from "#lib/external-links.js";
 import type { SavedFilterPreset } from "#lib/filter-presets.js";
 import type { ReadingGoalsMap } from "#lib/reading-goals.js";
+import type {
+  ChallengeShortlistOption,
+  ReadingChallenge,
+} from "#lib/reading-challenges.js";
 import type { FollowedAuthor, MutedAuthor } from "#lib/muted-authors.js";
 import type { MutedGenre } from "#lib/muted-genres.js";
 import type { UndoFollowedAuthor } from "#lib/notification-channels.js";
@@ -69,6 +73,8 @@ export type ActionDeltaPayload = {
   backupStatus?: Partial<PageBackupStatus>;
   catalogQuality?: CatalogQuality;
   catalogAuditPatch?: Partial<CatalogAuditStatus>;
+  readingChallenges?: ReadingChallenge[];
+  challengeShortlistBooks?: ChallengeShortlistOption[];
 };
 
 export type ActionResponseData = {
