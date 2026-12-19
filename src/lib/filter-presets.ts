@@ -6,18 +6,12 @@ import {
   normalizePublicationYearBounds,
   readAuthorFamiliarity,
   readReleaseStatus,
-  readSearchMode,
   readSeriesMode,
   type AuthorFamiliarity,
   type BookLengthBucket,
   type ReleaseStatus,
-  type SearchMode,
   type SeriesMode,
 } from "./page-state.js";
-import {
-  normalizeBookFormatFilter,
-  type BookFormatFilter,
-} from "./book-format.js";
 import {
   normalizeDiscoverSort,
   normalizeShortlistSort,
@@ -40,9 +34,6 @@ export type SavedFilterPresetFilters = {
   source_id: number | null;
   sort: ShortlistSort | null;
   tag: string;
-  owned_only: boolean;
-  book_format: BookFormatFilter;
-  search_mode: SearchMode;
 };
 
 export type SavedFilterPreset = {
@@ -140,10 +131,6 @@ export function normalizeFilterPresetFilters(
     view === "saved"
       ? cleanString(input.tag).slice(0, MAX_PERSONAL_TAG_LENGTH)
       : "";
-  const owned_only = view === "saved" ? input.owned_only === true : false;
-  const book_format: BookFormatFilter =
-    view === "saved" ? normalizeBookFormatFilter(input.book_format) : "";
-  const search_mode = readSearchMode(input.search_mode);
 
   return {
     q,
@@ -158,9 +145,6 @@ export function normalizeFilterPresetFilters(
     source_id,
     sort,
     tag,
-    owned_only,
-    book_format,
-    search_mode,
   };
 }
 
@@ -290,7 +274,6 @@ export function doesPresetMatchCurrentFilters(
   if (a.author_familiarity !== b.author_familiarity) return false;
   if (a.release_status !== b.release_status) return false;
   if (a.tag.toLowerCase() !== b.tag.toLowerCase()) return false;
-  if (readSearchMode(a.search_mode) !== b.search_mode) return false;
   if (preset.view === "discover") {
     const fallbackSourceId = normalizeSourceId(
       options?.fallbackSourceId ?? null,
@@ -301,8 +284,6 @@ export function doesPresetMatchCurrentFilters(
       return false;
     }
   } else {
-    if (Boolean(a.owned_only) !== b.owned_only) return false;
-    if (normalizeBookFormatFilter(a.book_format) !== b.book_format) return false;
     if (normalizeShortlistSort(a.sort) !== normalizeShortlistSort(b.sort)) {
       return false;
     }

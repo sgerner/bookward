@@ -350,13 +350,7 @@ export function formatDigestPresetSummary(preset: SavedFilterPreset): string {
   } else if (f.published_before !== null) {
     parts.push(`Through ${f.published_before}`);
   }
-  if (f.q) {
-    parts.push(
-      f.search_mode === "semantic"
-        ? `Semantic search “${f.q}”`
-        : `Search “${f.q}”`,
-    );
-  }
+  if (f.q) parts.push(`Search “${f.q}”`);
   if (f.source_id !== null) parts.push("Specific source");
   parts.push("Matches your Discover saved view");
   return parts.join(" · ");

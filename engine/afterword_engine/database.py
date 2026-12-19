@@ -7023,8 +7023,6 @@ VALID_FILTER_PRESET_AUTHOR_FAMILIARITIES = (
     "followed_authors",
 )
 VALID_FILTER_PRESET_RELEASE_STATUSES = ("all", "published", "upcoming")
-VALID_FILTER_PRESET_BOOK_FORMATS = ("", "print", "ebook", "audiobook")
-VALID_FILTER_PRESET_SEARCH_MODES = ("literal", "semantic")
 VALID_FILTER_PRESET_DISCOVER_SORTS = ("score", "release_asc")
 VALID_FILTER_PRESET_SHORTLIST_SORTS = (
     "score",
@@ -7216,46 +7214,6 @@ def validate_saved_filter_preset(
         else ""
     )
 
-    owned_only_raw = filters_map.get("owned_only")
-    if view == "saved":
-        if owned_only_raw is None:
-            owned_only = False
-        elif isinstance(owned_only_raw, bool):
-            owned_only = owned_only_raw
-        else:
-            raise ValueError("Owned filter must be a boolean.")
-    else:
-        owned_only = False
-
-    book_format_raw = filters_map.get("book_format")
-    if view == "saved":
-        if book_format_raw is None:
-            book_format = ""
-        elif isinstance(book_format_raw, str):
-            book_format = book_format_raw.strip().lower()
-            if book_format not in VALID_FILTER_PRESET_BOOK_FORMATS:
-                raise ValueError(
-                    "Format filter must be empty, print, ebook, or audiobook."
-                )
-        else:
-            raise ValueError(
-                "Format filter must be empty, print, ebook, or audiobook."
-            )
-    else:
-        book_format = ""
-
-    search_mode_raw = filters_map.get("search_mode")
-    if search_mode_raw is None or (
-        isinstance(search_mode_raw, str) and not search_mode_raw.strip()
-    ):
-        search_mode = "literal"
-    elif isinstance(search_mode_raw, str):
-        search_mode = search_mode_raw.strip().lower()
-        if search_mode not in VALID_FILTER_PRESET_SEARCH_MODES:
-            raise ValueError("Search mode must be literal or semantic.")
-    else:
-        raise ValueError("Search mode must be literal or semantic.")
-
     source_id: int | None = None
     sort: str | None = None
     if view == "discover":
@@ -7294,9 +7252,6 @@ def validate_saved_filter_preset(
             "source_id": source_id,
             "sort": sort,
             "tag": tag,
-            "owned_only": owned_only,
-            "book_format": book_format,
-            "search_mode": search_mode,
         },
     }
 

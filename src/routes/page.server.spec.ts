@@ -12959,9 +12959,6 @@ describe("page actions", () => {
         series_mode: "standalone",
         source_id: null,
         sort: "oldest_saved",
-        owned_only: true,
-        book_format: "ebook",
-        search_mode: "semantic",
       }),
     );
     const addRes = (await actions.saveFilterPreset!({
@@ -12973,12 +12970,7 @@ describe("page actions", () => {
       message: string;
       delta?: {
         profile?: {
-          saved_filter_presets?: Array<{
-            id: string;
-            name: string;
-            view: string;
-            filters?: Record<string, unknown>;
-          }>;
+          saved_filter_presets?: Array<{ id: string; name: string; view: string }>;
         };
       };
     };
@@ -12987,37 +12979,6 @@ describe("page actions", () => {
     expect(addRes.delta?.profile?.saved_filter_presets?.[0]?.id).toBe(
       "quick-sci-fi",
     );
-    expect(engineCalls[0]?.body.filters).toMatchObject({
-      owned_only: true,
-      book_format: "ebook",
-      search_mode: "semantic",
-    });
-
-    const discoverForm = new FormData();
-    discoverForm.set("name", "Semantic discover");
-    discoverForm.set("view", "discover");
-    discoverForm.set(
-      "filters",
-      JSON.stringify({
-        q: "cozy space",
-        owned_only: true,
-        book_format: "audiobook",
-        search_mode: "semantic",
-      }),
-    );
-    const discoverRes = (await actions.saveFilterPreset!({
-      request: new Request("http://localhost/?/saveFilterPreset", {
-        method: "POST",
-        body: discoverForm,
-      }),
-    } as never)) as { message: string };
-    expect(discoverRes.message).toBe('Saved view "Semantic discover".');
-    expect(engineCalls[1]?.body.filters).toMatchObject({
-      q: "cozy space",
-      owned_only: false,
-      book_format: "",
-      search_mode: "semantic",
-    });
 
     const deleteForm = new FormData();
     deleteForm.set("id", "quick-sci-fi");
@@ -13031,8 +12992,8 @@ describe("page actions", () => {
       delta?: { profile?: { saved_filter_presets?: unknown[] } };
     };
     expect(deleteRes.message).toBe('Removed saved view "Quick sci-fi".');
-    expect(deleteRes.delta?.profile?.saved_filter_presets).toHaveLength(1);
-    expect(engineCalls).toHaveLength(3);
+    expect(deleteRes.delta?.profile?.saved_filter_presets).toEqual([]);
+    expect(engineCalls).toHaveLength(2);
   });
 
   it("handles saveReadingGoal form action for save, clear, and 400 validation errors", async () => {
