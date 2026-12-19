@@ -1202,6 +1202,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
 ):
     from afterword_engine import database as db_module
     from afterword_engine.database import (
+        BOOK_LOANS_MIGRATION_VERSION,
         CANDIDATES_NOTE_MIGRATION_VERSION,
         CUSTOM_CSV_SHELF_SOURCE_MIGRATION_VERSION,
         FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION,
@@ -1236,6 +1237,7 @@ def test_upgrade_from_real_version_38_schema_preserves_375_edition_suppression_a
         < SHORTLIST_POSITION_MIGRATION_VERSION
         < FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION
         < OWNED_FORMAT_MIGRATION_VERSION
+        < BOOK_LOANS_MIGRATION_VERSION
         == MIGRATIONS[-1][0]
         == len(MIGRATIONS)
     )
