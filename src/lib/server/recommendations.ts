@@ -545,7 +545,8 @@ export type SemanticSearchFallbackReason =
   | "provider_error"
   | "timeout"
   | "invalid_vector"
-  | "target_changed";
+  | "target_changed"
+  | "missing_embeddings";
 
 export type SemanticSearchMeta = {
   requested_mode: "semantic";
@@ -589,6 +590,7 @@ const VALID_SEMANTIC_FALLBACK_REASONS = new Set<SemanticSearchFallbackReason>([
   "timeout",
   "invalid_vector",
   "target_changed",
+  "missing_embeddings",
 ]);
 
 export function parseSemanticSearchMeta(raw: unknown): SemanticSearchMeta | null {

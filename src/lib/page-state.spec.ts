@@ -5418,6 +5418,44 @@ describe("genre exclusion URL state and query serialization", () => {
     });
     expect(result.items).toEqual([book(7, "saved")]);
     expect(result.semanticSearch).toEqual(fallbackMeta);
+
+    const missingEmbeddingsMeta = {
+      requested_mode: "semantic" as const,
+      effective_mode: "literal" as const,
+      status: "fallback" as const,
+      reason: "missing_embeddings" as const,
+      backend: "fastembed",
+      model: "BAAI/bge-small-en-v1.5",
+      cached: false,
+    };
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          items: [book(8, "recommended")],
+          has_more: false,
+          semantic_search: missingEmbeddingsMeta,
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Bookward-Semantic-Search": JSON.stringify(missingEmbeddingsMeta),
+          },
+        },
+      ),
+    );
+    const missingEmbeddingsResult = await fetchRecommendationsPage<TestBook>({
+      query: {
+        status: "recommended",
+        limit: 50,
+        offset: 0,
+        search: "cozy space",
+        searchMode: "semantic",
+      },
+      fetchFn: fetchMock,
+    });
+    expect(missingEmbeddingsResult.items).toEqual([book(8, "recommended")]);
+    expect(missingEmbeddingsResult.semanticSearch).toEqual(missingEmbeddingsMeta);
   });
 
   it("applies shortlist_position on restore/compaction and clears it when leaving the shortlist", () => {
@@ -5599,5 +5637,84 @@ describe("genre exclusion URL state and query serialization", () => {
     expect(page2Params.get("sort")).toBe("release_asc");
     expect(page2Params.get("limit")).toBe("8");
     expect(page2Params.get("offset")).toBe("8");
+  });
+
+  it("includes ownedOnly and bookFormat in buildDiscoverFilterKey and buildRecommendationsSearchParams", () => {
+    const baseKey = buildDiscoverFilterKey({
+      search: "atmospheric mystery",
+      searchMode: "semantic",
+    });
+    const ownedKey = buildDiscoverFilterKey({
+      search: "atmospheric mystery",
+      searchMode: "semantic",
+      ownedOnly: true,
+    });
+    const audiobookKey = buildDiscoverFilterKey({
+      search: "atmospheric mystery",
+      searchMode: "semantic",
+      bookFormat: "audiobook",
+    });
+    const ownedAudiobookKey = buildDiscoverFilterKey({
+      search: "atmospheric mystery",
+      searchMode: "semantic",
+      ownedOnly: true,
+      bookFormat: "audiobook",
+    });
+    const printKey = buildDiscoverFilterKey({
+      search: "atmospheric mystery",
+      searchMode: "semantic",
+      ownedOnly: true,
+      bookFormat: "print",
+    });
+
+    expect(ownedKey).not.toBe(baseKey);
+    expect(audiobookKey).not.toBe(baseKey);
+    expect(ownedAudiobookKey).not.toBe(ownedKey);
+    expect(ownedAudiobookKey).not.toBe(audiobookKey);
+    expect(printKey).not.toBe(ownedAudiobookKey);
+    expect(
+      buildDiscoverFilterKey({
+        search: "atmospheric mystery",
+        searchMode: "semantic",
+        ownedOnly: false,
+        bookFormat: "",
+      }),
+    ).toBe(baseKey);
+    expect(
+      buildDiscoverFilterKey({
+        search: "atmospheric mystery",
+        searchMode: "semantic",
+        bookFormat: "AUDIOBOOK",
+      }),
+    ).toBe(audiobookKey);
+
+    const filteredParams = buildRecommendationsSearchParams({
+      status: "saved",
+      limit: 24,
+      offset: 24,
+      search: "atmospheric mystery",
+      searchMode: "semantic",
+      ownedOnly: true,
+      bookFormat: "audiobook",
+    });
+    expect(filteredParams.get("status")).toBe("saved");
+    expect(filteredParams.get("limit")).toBe("24");
+    expect(filteredParams.get("offset")).toBe("24");
+    expect(filteredParams.get("search")).toBe("atmospheric mystery");
+    expect(filteredParams.get("search_mode")).toBe("semantic");
+    expect(filteredParams.get("owned_only")).toBe("true");
+    expect(filteredParams.get("book_format")).toBe("audiobook");
+
+    const defaultParams = buildRecommendationsSearchParams({
+      status: "saved",
+      limit: 24,
+      offset: 0,
+      search: "atmospheric mystery",
+      searchMode: "semantic",
+      ownedOnly: false,
+      bookFormat: "invalid-format",
+    });
+    expect(defaultParams.has("owned_only")).toBe(false);
+    expect(defaultParams.has("book_format")).toBe(false);
   });
 });

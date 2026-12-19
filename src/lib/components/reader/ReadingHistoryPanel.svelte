@@ -194,6 +194,7 @@
     type BulkReadingHistoryEditResponse,
     type BulkReadingHistoryRestoreItem,
     parseBulkTagInput,
+    pruneBulkSelectionToVisible,
   } from "#lib/bulk-curation.js";
   import {
     MAX_PERSONAL_TAGS,
@@ -2852,10 +2853,53 @@
   const selectedHistoryCount = $derived(selectedHistoryIds.size);
   const selectedHistoryTags = $derived.by(() => {
     if (!selectedHistoryIds.size) return [] as string[];
-    const selectedItems = synchronizedReadingHistory.filter((item) =>
+    const selectedItems = visibleReadingHistory.filter((item) =>
       selectedHistoryIds.has(item.id),
     );
     return collectUniqueTags(selectedItems);
+  });
+
+  function focusHistoryBulkToolbarFallback() {
+    const selectAllFocusable =
+      visibleReadingHistory.length > 0 &&
+      historyBulkSelectAllButtonEl !== null &&
+      !historyBulkSelectAllButtonEl.disabled
+        ? historyBulkSelectAllButtonEl
+        : null;
+    (
+      selectAllFocusable ??
+      historyBulkDoneButtonEl ??
+      historySelectToggleButtonEl
+    )?.focus({ preventScroll: true });
+  }
+
+  function reconcileHistorySelection(): Set<number> {
+    const pruned = pruneBulkSelectionToVisible(
+      selectedHistoryIds,
+      visibleReadingHistory,
+    );
+    if (pruned === null) return selectedHistoryIds;
+    const shouldRestoreFocus =
+      pruned.size === 0 &&
+      typeof document !== "undefined" &&
+      historyBulkClearButtonEl !== null &&
+      document.activeElement === historyBulkClearButtonEl;
+    selectedHistoryIds = pruned;
+    if (shouldRestoreFocus) {
+      focusHistoryBulkToolbarFallback();
+    }
+    return pruned;
+  }
+
+  $effect(() => {
+    if (
+      !historySelectMode ||
+      readingHistoryState !== "ready" ||
+      selectedHistoryIds.size === 0
+    ) {
+      return;
+    }
+    reconcileHistorySelection();
   });
 
   $effect(() => {
@@ -2951,7 +2995,7 @@
     historyBulkRemoveTag = "";
     historyBulkError = "";
     if (shouldRestoreFocus) {
-      (historyBulkSelectAllButtonEl ?? historyBulkDoneButtonEl)?.focus();
+      focusHistoryBulkToolbarFallback();
     }
   }
 
@@ -2961,7 +3005,7 @@
     excludeFromRecommendations?: boolean;
   }) {
     if (historyBulkPending) return;
-    const ids = [...selectedHistoryIds];
+    const ids = [...reconcileHistorySelection()];
     if (!ids.length) {
       historyBulkError = "Select at least one read first.";
       return;
