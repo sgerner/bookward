@@ -1417,6 +1417,7 @@ def test_send_discord_offloads_dns_and_pins_transport_with_error_sanitization(mo
     )
     with pytest.raises(RuntimeError, match="Discord webhook request failed") as err_info:
         asyncio.run(digest._send_discord({"discord_webhook_url": webhook_url}, {"content": "hello"}))
+    assert "Timed out connecting" in str(err_info.value)
     assert public_ip not in str(err_info.value)
     assert hook_token not in str(err_info.value)
     assert public_ip not in str(err_info.value.__cause__)
@@ -1974,3 +1975,171 @@ def test_digest_preview_falls_back_when_goodreads_shelf_items_table_is_absent(
         }
     )
     assert [item["title"] for item in preview["items"]] == ["Piranesi"]
+
+
+@respx.mock
+def test_discord_and_webhook_preserve_sanitized_failure_causes(monkeypatch):
+    import socket
+    import uuid
+    from afterword_engine.http_bounds import ResponseTooLargeError
+    from afterword_engine.security import PinnedRequestTarget
+
+    public_ip = "93.184.216.34"
+    secondary_ip = "93.184.216.35"
+
+    def fake_getaddrinfo(host, port, *_args, **_kwargs):
+        if host in {"discord.com", "hooks.example.com"}:
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", (public_ip, port)),
+            ]
+        raise socket.gaierror(f"unknown host {host}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    discord_token = f"discord-tok-{uuid.uuid4().hex}"
+    discord_url = f"https://discord.com/api/webhooks/4242/{discord_token}"
+    discord_pinned = f"https://{public_ip}/api/webhooks/4242/{discord_token}"
+
+    secret_slug = f"secret-slug-{uuid.uuid4().hex}"
+    webhook_url = f"https://hooks.example.com/notify/{secret_slug}"
+    webhook_pinned = f"https://{public_ip}/notify/{secret_slug}"
+    bearer_token = f"tok-{uuid.uuid4().hex}"
+    auth_header = f"Bearer {bearer_token}"
+    signing_secret = f"sig-{uuid.uuid4().hex}"
+    webhook_cfg = {
+        "webhook_url": webhook_url,
+        "webhook_format": "json",
+        "webhook_auth_header": auth_header,
+        "webhook_secret": signing_secret,
+    }
+
+    # 1. Discord: ReadTimeout (non-empty and empty message), TLS ConnectError, HTTP 302 redirect, ResponseTooLargeError.
+    respx.post(discord_pinned).mock(
+        side_effect=httpx.ReadTimeout(f"Read timed out from {public_ip} for {discord_url}")
+    )
+    with pytest.raises(RuntimeError, match="Discord webhook request failed:") as exc_info:
+        asyncio.run(digest._send_discord({"discord_webhook_url": discord_url}, {"content": "hi"}))
+    msg = str(exc_info.value)
+    assert "Read timed out" in msg
+    assert public_ip not in msg
+    assert discord_token not in msg
+    assert isinstance(exc_info.value.__cause__, httpx.ReadTimeout)
+
+    respx.routes.clear()
+    respx.post(discord_pinned).mock(side_effect=httpx.ReadTimeout(""))
+    with pytest.raises(RuntimeError, match="Discord webhook request failed: ReadTimeout") as exc_info:
+        asyncio.run(digest._send_discord({"discord_webhook_url": discord_url}, {"content": "hi"}))
+    assert not str(exc_info.value).endswith(":")
+    assert isinstance(exc_info.value.__cause__, httpx.ReadTimeout)
+
+    respx.routes.clear()
+    respx.post(discord_pinned).mock(
+        side_effect=httpx.ConnectError(
+            f"[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed for {public_ip}"
+        )
+    )
+    with pytest.raises(RuntimeError, match="Discord webhook request failed:") as exc_info:
+        asyncio.run(digest._send_discord({"discord_webhook_url": discord_url}, {"content": "hi"}))
+    msg = str(exc_info.value)
+    assert "CERTIFICATE_VERIFY_FAILED" in msg
+    assert public_ip not in msg
+    assert "discord.com" in msg
+
+    respx.routes.clear()
+    respx.post(discord_pinned).mock(
+        return_value=httpx.Response(302, headers={"location": "https://evil.example/redirect"})
+    )
+    with pytest.raises(RuntimeError, match="Discord webhook returned HTTP 302") as exc_info:
+        asyncio.run(digest._send_discord({"discord_webhook_url": discord_url}, {"content": "hi"}))
+    assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+
+    respx.routes.clear()
+    monkeypatch.setattr(settings, "discord_max_bytes", 16)
+    respx.post(discord_pinned).mock(return_value=httpx.Response(200, content=b"x" * 64))
+    with pytest.raises(RuntimeError, match="Discord webhook request failed:") as exc_info:
+        asyncio.run(digest._send_discord({"discord_webhook_url": discord_url}, {"content": "hi"}))
+    assert "response is too large" in str(exc_info.value).lower()
+    assert isinstance(exc_info.value.__cause__, ResponseTooLargeError)
+
+    # 2. Generic webhook: ConnectTimeout, ReadTimeout (empty + detailed), TLS ConnectError,
+    # HTTP 302 redirect, ResponseTooLargeError, __cause__ chaining, and secret/path/IP redaction.
+    respx.routes.clear()
+    respx.post(webhook_pinned).mock(
+        side_effect=httpx.ConnectTimeout(
+            f"Timed out connecting to {public_ip}:443 for {webhook_url} auth={auth_header} sig={signing_secret}"
+        )
+    )
+    with pytest.raises(RuntimeError, match="Webhook request failed:") as exc_info:
+        asyncio.run(digest._send_webhook(webhook_cfg, {"format": "json", "body": {"ok": True}}))
+    msg = str(exc_info.value)
+    assert "Timed out connecting" in msg
+    assert public_ip not in msg
+    assert secret_slug not in msg
+    assert auth_header not in msg
+    assert bearer_token not in msg
+    assert signing_secret not in msg
+    assert isinstance(exc_info.value.__cause__, httpx.ConnectTimeout)
+
+    respx.routes.clear()
+    respx.post(webhook_pinned).mock(side_effect=httpx.ReadTimeout(""))
+    with pytest.raises(RuntimeError, match="Webhook request failed: ReadTimeout") as exc_info:
+        asyncio.run(digest._send_webhook(webhook_cfg, {"format": "json", "body": {"ok": True}}))
+    assert not str(exc_info.value).endswith(":")
+    assert isinstance(exc_info.value.__cause__, httpx.ReadTimeout)
+
+    respx.routes.clear()
+    respx.post(webhook_pinned).mock(
+        side_effect=httpx.ConnectError(
+            f"[SSL: CERTIFICATE_VERIFY_FAILED] tls handshake failed on {public_ip} for {webhook_url}"
+        )
+    )
+    with pytest.raises(RuntimeError, match="Webhook request failed:") as exc_info:
+        asyncio.run(digest._send_webhook(webhook_cfg, {"format": "json", "body": {"ok": True}}))
+    msg = str(exc_info.value)
+    assert "CERTIFICATE_VERIFY_FAILED" in msg
+    assert public_ip not in msg
+    assert secret_slug not in msg
+    assert isinstance(exc_info.value.__cause__, httpx.ConnectError)
+
+    respx.routes.clear()
+    respx.post(webhook_pinned).mock(
+        return_value=httpx.Response(302, headers={"location": "https://evil.example/redirect"})
+    )
+    with pytest.raises(RuntimeError, match="Webhook returned HTTP 302") as exc_info:
+        asyncio.run(digest._send_webhook(webhook_cfg, {"format": "json", "body": {"ok": True}}))
+    assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
+
+    respx.routes.clear()
+    monkeypatch.setattr(settings, "webhook_max_bytes", 16)
+    respx.post(webhook_pinned).mock(return_value=httpx.Response(200, content=b"y" * 64))
+    with pytest.raises(RuntimeError, match="Webhook request failed:") as exc_info:
+        asyncio.run(digest._send_webhook(webhook_cfg, {"format": "json", "body": {"ok": True}}))
+    assert "response is too large" in str(exc_info.value).lower()
+    assert isinstance(exc_info.value.__cause__, ResponseTooLargeError)
+
+    # 3. Direct helper check: redacts all resolved IPs in target.addresses + target.address,
+    # non-/webhooks/ secret paths, auth headers, bearer tokens, and signing secrets.
+    multi_target = PinnedRequestTarget(
+        original=httpx.URL(webhook_url + "?token=query-secret"),
+        hostname="hooks.example.com",
+        address=public_ip,
+        pinned=True,
+        addresses=(public_ip, secondary_ip),
+    )
+    formatted = digest._format_webhook_request_error(
+        "Webhook request failed",
+        httpx.ConnectError(
+            f"failed {public_ip} and {secondary_ip} on {webhook_url}?token=query-secret "
+            f"with {bearer_token} and {signing_secret}"
+        ),
+        multi_target,
+        secrets=(auth_header, signing_secret),
+    )
+    assert formatted.startswith("Webhook request failed: ")
+    assert public_ip not in formatted
+    assert secondary_ip not in formatted
+    assert secret_slug not in formatted
+    assert "query-secret" not in formatted
+    assert bearer_token not in formatted
+    assert signing_secret not in formatted
+    assert "hooks.example.com" in formatted
