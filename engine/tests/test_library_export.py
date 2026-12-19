@@ -568,4 +568,225 @@ def test_export_library_csv_caller_payload_defaults_and_format_neutralization() 
 
     assert parsed[2]["Owned"] == "false"
     assert parsed[2]["Format"] == ""
+    assert parsed[2]["DNF Reason"] == ""
+    assert parsed[2]["DNF Affects Taste"] == ""
+
+
+def test_export_library_combined_owned_format_and_dnf_alignment_csv_and_json(database) -> None:
+    headers = authenticated_headers()
+    with transaction() as con:
+        con.execute(
+            "INSERT INTO reads "
+            "(title, author, rating, read_at, source, owned, book_format, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Owned Print Read",
+                "Read Author",
+                5.0,
+                "2025-04-01",
+                "manual",
+                1,
+                "print",
+                "2025-04-01 10:00:00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Owned Audio Shortlist",
+                "Shortlist Author",
+                "saved",
+                1,
+                "audiobook",
+                "owned audio shortlist::shortlist author",
+                "2025-04-02 10:00:00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, owned, book_format, dnf_reason, affects_taste, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Situational DNF Owned Audio",
+                "DNF Author One",
+                "dnf",
+                1,
+                "audiobook",
+                "loan_expired",
+                0,
+                "situational dnf owned audio::dnf author one",
+                "2025-04-03 10:00:00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, owned, book_format, dnf_reason, affects_taste, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Taste DNF Owned Print",
+                "DNF Author Two",
+                "dnf",
+                1,
+                "print",
+                "pacing",
+                1,
+                "taste dnf owned print::dnf author two",
+                "2025-04-03 09:00:00",
+            ),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, owned, book_format, dnf_reason, affects_taste, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Legacy DNF Ebook",
+                "DNF Author Three",
+                "dnf",
+                0,
+                "ebook",
+                None,
+                None,
+                "legacy dnf ebook::dnf author three",
+                "2025-04-03 08:00:00",
+            ),
+        )
+        rej_id = int(
+            con.execute(
+                "INSERT INTO candidates "
+                "(title, author, status, owned, book_format, normalized_key, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "Rejected Owned Print",
+                    "Reject Author",
+                    "rejected",
+                    1,
+                    "print",
+                    "rejected owned print::reject author",
+                    "2025-04-03 07:00:00",
+                ),
+            ).lastrowid
+        )
+        con.execute(
+            "INSERT INTO feedback (candidate_id, action, created_at) VALUES (?, 'reject', ?)",
+            (rej_id, "2025-04-03 07:05:00"),
+        )
+        con.execute(
+            "INSERT INTO candidates "
+            "(title, author, status, owned, book_format, normalized_key, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "Maybe Later Unowned",
+                "Later Author",
+                "maybe_later",
+                0,
+                None,
+                "maybe later unowned::later author",
+                "2025-04-03 06:00:00",
+            ),
+        )
+
+    with TestClient(app) as client:
+        json_res = client.get("/api/export/library?format=json", headers=headers)
+        assert json_res.status_code == 200
+        body = json.loads(json_res.text)
+
+        assert body["reads"][0]["owned"] is True
+        assert body["reads"][0]["book_format"] == "print"
+        assert body["shortlist"][0]["owned"] is True
+        assert body["shortlist"][0]["book_format"] == "audiobook"
+
+        decisions_by_title = {item["title"]: item for item in body["decisions"]}
+        assert decisions_by_title["Situational DNF Owned Audio"]["owned"] is True
+        assert decisions_by_title["Situational DNF Owned Audio"]["book_format"] == "audiobook"
+        assert decisions_by_title["Situational DNF Owned Audio"]["dnf_reason"] == "loan_expired"
+        assert decisions_by_title["Situational DNF Owned Audio"]["affects_taste"] is False
+
+        assert decisions_by_title["Taste DNF Owned Print"]["owned"] is True
+        assert decisions_by_title["Taste DNF Owned Print"]["book_format"] == "print"
+        assert decisions_by_title["Taste DNF Owned Print"]["dnf_reason"] == "pacing"
+        assert decisions_by_title["Taste DNF Owned Print"]["affects_taste"] is True
+
+        assert decisions_by_title["Legacy DNF Ebook"]["owned"] is False
+        assert decisions_by_title["Legacy DNF Ebook"]["book_format"] == "ebook"
+        assert decisions_by_title["Legacy DNF Ebook"]["dnf_reason"] is None
+        assert decisions_by_title["Legacy DNF Ebook"]["affects_taste"] is None
+
+        assert decisions_by_title["Rejected Owned Print"]["owned"] is True
+        assert decisions_by_title["Rejected Owned Print"]["book_format"] == "print"
+        assert decisions_by_title["Rejected Owned Print"]["dnf_reason"] is None
+        assert decisions_by_title["Rejected Owned Print"]["affects_taste"] is None
+
+        assert decisions_by_title["Maybe Later Unowned"]["owned"] is False
+        assert decisions_by_title["Maybe Later Unowned"]["book_format"] is None
+        assert decisions_by_title["Maybe Later Unowned"]["dnf_reason"] is None
+        assert decisions_by_title["Maybe Later Unowned"]["affects_taste"] is None
+
+        csv_res = client.get("/api/export/library?format=csv", headers=headers)
+        assert csv_res.status_code == 200
+
+        raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
+        assert tuple(raw_rows[0]) == LIBRARY_CSV_HEADERS
+        assert LIBRARY_CSV_HEADERS[-6:] == (
+            "Owned",
+            "Format",
+            "Quote Count",
+            "Quotes",
+            "DNF Reason",
+            "DNF Affects Taste",
+        )
+        assert len(raw_rows) == 8  # header + 1 read + 1 shortlist + 5 decisions
+        for raw_row in raw_rows[1:]:
+            assert len(raw_row) == len(LIBRARY_CSV_HEADERS)
+
+        dict_rows = list(csv.DictReader(io.StringIO(csv_res.text)))
+        assert len(dict_rows) == 7
+        for row in dict_rows:
+            assert None not in row
+        by_title = {row["Title"]: row for row in dict_rows}
+
+        assert (
+            by_title["Owned Print Read"]["Owned"],
+            by_title["Owned Print Read"]["Format"],
+            by_title["Owned Print Read"]["DNF Reason"],
+            by_title["Owned Print Read"]["DNF Affects Taste"],
+        ) == ("true", "print", "", "")
+        assert (
+            by_title["Owned Audio Shortlist"]["Owned"],
+            by_title["Owned Audio Shortlist"]["Format"],
+            by_title["Owned Audio Shortlist"]["DNF Reason"],
+            by_title["Owned Audio Shortlist"]["DNF Affects Taste"],
+        ) == ("true", "audiobook", "", "")
+        assert (
+            by_title["Situational DNF Owned Audio"]["Owned"],
+            by_title["Situational DNF Owned Audio"]["Format"],
+            by_title["Situational DNF Owned Audio"]["DNF Reason"],
+            by_title["Situational DNF Owned Audio"]["DNF Affects Taste"],
+        ) == ("true", "audiobook", "loan_expired", "false")
+        assert (
+            by_title["Taste DNF Owned Print"]["Owned"],
+            by_title["Taste DNF Owned Print"]["Format"],
+            by_title["Taste DNF Owned Print"]["DNF Reason"],
+            by_title["Taste DNF Owned Print"]["DNF Affects Taste"],
+        ) == ("true", "print", "pacing", "true")
+        assert (
+            by_title["Legacy DNF Ebook"]["Owned"],
+            by_title["Legacy DNF Ebook"]["Format"],
+            by_title["Legacy DNF Ebook"]["DNF Reason"],
+            by_title["Legacy DNF Ebook"]["DNF Affects Taste"],
+        ) == ("false", "ebook", "", "")
+        assert (
+            by_title["Rejected Owned Print"]["Owned"],
+            by_title["Rejected Owned Print"]["Format"],
+            by_title["Rejected Owned Print"]["DNF Reason"],
+            by_title["Rejected Owned Print"]["DNF Affects Taste"],
+        ) == ("true", "print", "", "")
+        assert (
+            by_title["Maybe Later Unowned"]["Owned"],
+            by_title["Maybe Later Unowned"]["Format"],
+            by_title["Maybe Later Unowned"]["DNF Reason"],
+            by_title["Maybe Later Unowned"]["DNF Affects Taste"],
+        ) == ("false", "", "", "")
+
 

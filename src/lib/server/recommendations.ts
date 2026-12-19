@@ -1,4 +1,9 @@
 import { normalizeBookFormat, type BookFormat } from "#lib/book-format.js";
+import {
+  normalizeDnfAffectsTaste,
+  normalizeDnfReason,
+  type DnfReason,
+} from "#lib/dnf-reasons.js";
 import { normalizePersonalTags } from "#lib/personal-tags.js";
 import { normalizeShortlistPosition } from "#lib/shortlist-picker.js";
 
@@ -39,6 +44,8 @@ export type Recommendation = {
   owned?: boolean;
   book_format?: BookFormat | null;
   shortlist_position?: number | null;
+  dnf_reason?: DnfReason | null;
+  affects_taste?: boolean | null;
 };
 
 export type PageBook = {
@@ -79,6 +86,8 @@ export type PageBook = {
   book_format: BookFormat | null;
   saved_at?: string | null;
   shortlist_position?: number | null;
+  dnf_reason?: DnfReason | null;
+  affects_taste?: boolean | null;
 };
 
 const SERIES_TAG_PREFIX = /^series\s*:\s*/i;
@@ -520,6 +529,12 @@ export function toPageBook(book: Recommendation): PageBook {
       : book.saved_at === null
         ? { saved_at: null }
         : {}),
+    ...(book.dnf_reason !== undefined
+      ? { dnf_reason: normalizeDnfReason(book.dnf_reason) }
+      : {}),
+    ...(book.affects_taste !== undefined
+      ? { affects_taste: normalizeDnfAffectsTaste(book.affects_taste) }
+      : {}),
   };
 }
 

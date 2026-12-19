@@ -167,6 +167,7 @@ SHORTLIST_POSITION_MIGRATION_VERSION = 55
 FEEDBACK_PREVIOUS_SHORTLIST_POSITION_MIGRATION_VERSION = 56
 OWNED_FORMAT_MIGRATION_VERSION = 57
 BOOK_QUOTES_MIGRATION_VERSION = 58
+DNF_REASON_MIGRATION_VERSION = 59
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2526,6 +2527,15 @@ MIGRATIONS = [
         );
         CREATE INDEX IF NOT EXISTS idx_book_quotes_read_id_created_at
             ON book_quotes(read_id, created_at DESC);
+        """,
+    ),
+    (
+        DNF_REASON_MIGRATION_VERSION,
+        """
+        ALTER TABLE candidates ADD COLUMN dnf_reason TEXT;
+        ALTER TABLE candidates ADD COLUMN affects_taste INTEGER;
+        ALTER TABLE feedback ADD COLUMN dnf_reason TEXT;
+        ALTER TABLE feedback ADD COLUMN affects_taste INTEGER;
         """,
     ),
 ]

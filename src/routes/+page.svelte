@@ -200,6 +200,15 @@
     type EmptyDiscoverState,
   } from "#lib/live-status.js";
   import {
+    DNF_REASON_OPTIONS,
+    defaultDnfAffectsTaste,
+    formatDnfReasonLabel,
+    isRevisitLaterDnfBook,
+    normalizeDnfAffectsTaste,
+    normalizeDnfReason,
+    type DnfReason,
+  } from "#lib/dnf-reasons.js";
+  import {
     motionDelay,
     motionDuration,
     motionScrollBehavior,
@@ -1417,6 +1426,13 @@
   let bookShortlistPositionOverrides = $state<Record<number, number | null>>({});
   let bookOwnedOverrides = $state<Record<number, boolean>>({});
   let bookFormatOverrides = $state<Record<number, BookFormat | null>>({});
+  let bookDnfOverrides = $state<
+    Record<number, { dnf_reason: DnfReason | null; affects_taste: boolean | null }>
+  >({});
+  let openDnfSelectorBookId = $state<number | null>(null);
+  let dnfDraftReason = $state<DnfReason | null>(null);
+  let dnfDraftAffectsTaste = $state<boolean>(true);
+  let dnfRevisitLaterOnly = $state(false);
   let pendingBookMetadataIds = $state<Set<number>>(new Set());
   let bookMetadataErrors = $state<Record<number, string>>({});
   let bookMetadataEpoch = 0;
@@ -2107,6 +2123,8 @@
     const ownedOverride = bookOwnedOverrides[book.id];
     const formatOverride =
       book.id in bookFormatOverrides ? bookFormatOverrides[book.id] : undefined;
+    const dnfOverride =
+      book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
     const patched =
       status === undefined &&
       note === undefined &&
@@ -2114,7 +2132,8 @@
       savedAtOverride === undefined &&
       shortlistPosOverride === undefined &&
       ownedOverride === undefined &&
-      formatOverride === undefined
+      formatOverride === undefined &&
+      dnfOverride === undefined
         ? book
         : {
             ...book,
@@ -2128,6 +2147,12 @@
             ...(ownedOverride !== undefined ? { owned: ownedOverride } : {}),
             ...(formatOverride !== undefined
               ? { book_format: formatOverride }
+              : {}),
+            ...(dnfOverride !== undefined
+              ? {
+                  dnf_reason: dnfOverride.dnf_reason,
+                  affects_taste: dnfOverride.affects_taste,
+                }
               : {}),
           };
     return normalizeBookProvenance(patched);
@@ -2146,6 +2171,8 @@
     const ownedOverride = bookOwnedOverrides[book.id];
     const formatOverride =
       book.id in bookFormatOverrides ? bookFormatOverrides[book.id] : undefined;
+    const dnfOverride =
+      book.id in bookDnfOverrides ? bookDnfOverrides[book.id] : undefined;
     const nextBook =
       status === undefined &&
       note === undefined &&
@@ -2153,7 +2180,8 @@
       savedAtOverride === undefined &&
       shortlistPosOverride === undefined &&
       ownedOverride === undefined &&
-      formatOverride === undefined
+      formatOverride === undefined &&
+      dnfOverride === undefined
         ? book
         : {
             ...book,
@@ -2167,6 +2195,12 @@
             ...(ownedOverride !== undefined ? { owned: ownedOverride } : {}),
             ...(formatOverride !== undefined
               ? { book_format: formatOverride }
+              : {}),
+            ...(dnfOverride !== undefined
+              ? {
+                  dnf_reason: dnfOverride.dnf_reason,
+                  affects_taste: dnfOverride.affects_taste,
+                }
               : {}),
           };
     if (nextBook.status !== "recommended") {
@@ -2222,6 +2256,11 @@
     bookMetadataEpoch += 1;
     bookOwnedOverrides = {};
     bookFormatOverrides = {};
+    bookDnfOverrides = {};
+    openDnfSelectorBookId = null;
+    dnfDraftReason = null;
+    dnfDraftAffectsTaste = true;
+    dnfRevisitLaterOnly = false;
     pendingBookMetadataIds = new Set();
     bookMetadataErrors = {};
     shortlistSelectMode = false;
@@ -3781,10 +3820,15 @@
     return () => window.clearInterval(timer);
   });
   const decisionBooks = $derived.by(() => {
-    if (!isQueriedDecisionMode) return unfilteredDecisionBooks;
+    const matchesRevisitFilter = (book: PageBook) =>
+      decisionFilter !== "dnf" || !dnfRevisitLaterOnly || isRevisitLaterDnfBook(book);
+    if (!isQueriedDecisionMode) {
+      return unfilteredDecisionBooks.filter(matchesRevisitFilter);
+    }
     const matchesDecisionStatus = (book: PageBook) =>
       ["rejected", "maybe_later", "dnf"].includes(book.status) &&
-      (decisionFilter === "all" || book.status === decisionFilter);
+      (decisionFilter === "all" || book.status === decisionFilter) &&
+      matchesRevisitFilter(book);
     const matchesDecisionTab = (book: PageBook) =>
       matchesDecisionStatus(book) &&
       matchesBookFilter(book, decisionsSearch, decisionsGenre);
@@ -7743,11 +7787,35 @@
     };
   }
 
+  function toggleDnfSelector(bookId: number) {
+    if (openDnfSelectorBookId === bookId) {
+      openDnfSelectorBookId = null;
+      return;
+    }
+    openDnfSelectorBookId = bookId;
+    dnfDraftReason = null;
+    dnfDraftAffectsTaste = true;
+  }
+
+  function selectDnfDraftReason(reason: DnfReason) {
+    if (dnfDraftReason === reason) {
+      dnfDraftReason = null;
+      dnfDraftAffectsTaste = true;
+      return;
+    }
+    dnfDraftReason = reason;
+    dnfDraftAffectsTaste = defaultDnfAffectsTaste(reason);
+  }
+
   function optimisticBookStatus(
     id: number,
     status: string,
     recordUndo = false,
     optimisticSavedAt?: string | null,
+    optimisticDnfMeta?: {
+      dnf_reason: DnfReason | null;
+      affects_taste: boolean | null;
+    },
   ): OptimisticChange | void {
     const discoverIndex = additionalDiscoverBooks.findIndex((item) => item.id === id);
     const discoverViewIndex = unfilteredDiscoverBooks.findIndex((item) => item.id === id);
@@ -7794,10 +7862,14 @@
     const previous = bookStatusOverrides[id];
     const previousSavedAt = bookSavedAtOverrides[id];
     const previousShortlistPos = bookShortlistPositionOverrides[id];
+    const previousDnfOverride = bookDnfOverrides[id];
     const leavingShortlist = status !== "saved" && status !== "imported";
     bookStatusOverrides = { ...bookStatusOverrides, [id]: status };
     if (optimisticSavedAt !== undefined) {
       bookSavedAtOverrides = { ...bookSavedAtOverrides, [id]: optimisticSavedAt };
+    }
+    if (optimisticDnfMeta !== undefined) {
+      bookDnfOverrides = { ...bookDnfOverrides, [id]: optimisticDnfMeta };
     }
     if (leavingShortlist) {
       bookShortlistPositionOverrides = {
@@ -7822,6 +7894,12 @@
             else nextSavedAt[id] = previousSavedAt;
             bookSavedAtOverrides = nextSavedAt;
           }
+          if (optimisticDnfMeta !== undefined) {
+            const nextDnf = { ...bookDnfOverrides };
+            if (previousDnfOverride === undefined) delete nextDnf[id];
+            else nextDnf[id] = previousDnfOverride;
+            bookDnfOverrides = nextDnf;
+          }
           pruneShortlistPositionOverrides([id]);
           return;
         }
@@ -7832,6 +7910,12 @@
               status,
               ...(optimisticSavedAt !== undefined ? { saved_at: optimisticSavedAt } : {}),
               ...(leavingShortlist ? { shortlist_position: null } : {}),
+              ...(optimisticDnfMeta !== undefined
+                ? {
+                    dnf_reason: optimisticDnfMeta.dnf_reason,
+                    affects_taste: optimisticDnfMeta.affects_taste,
+                  }
+                : {}),
             },
           ],
           new Map([[id, snapshot]]),
@@ -7841,6 +7925,12 @@
           if (previousSavedAt === undefined) delete nextSavedAt[id];
           else nextSavedAt[id] = previousSavedAt;
           bookSavedAtOverrides = nextSavedAt;
+        }
+        if (optimisticDnfMeta !== undefined) {
+          const nextDnf = { ...bookDnfOverrides };
+          if (previousDnfOverride === undefined) delete nextDnf[id];
+          else nextDnf[id] = previousDnfOverride;
+          bookDnfOverrides = nextDnf;
         }
       },
       rollback: () => {
@@ -7862,6 +7952,12 @@
           if (previousSavedAt === undefined) delete nextSavedAt[id];
           else nextSavedAt[id] = previousSavedAt;
           bookSavedAtOverrides = nextSavedAt;
+        }
+        if (optimisticDnfMeta !== undefined) {
+          const nextDnf = { ...bookDnfOverrides };
+          if (previousDnfOverride === undefined) delete nextDnf[id];
+          else nextDnf[id] = previousDnfOverride;
+          bookDnfOverrides = nextDnf;
         }
         if (leavingShortlist && bookShortlistPositionOverrides[id] === null) {
           const nextShortlistPos = { ...bookShortlistPositionOverrides };
@@ -8157,7 +8253,34 @@
           ? existing.saved_at
           : new Date().toISOString()
         : undefined;
-    return optimisticBookStatus(id, targetStatus, true, optimisticSavedAt);
+    if (openDnfSelectorBookId === id) {
+      openDnfSelectorBookId = null;
+    }
+    let optimisticDnfMeta:
+      | { dnf_reason: DnfReason | null; affects_taste: boolean | null }
+      | undefined;
+    if (targetStatus === "dnf") {
+      const parsedReason = normalizeDnfReason(formData.get("dnf_reason"));
+      const parsedAffects = normalizeDnfAffectsTaste(
+        formData.get("affects_taste"),
+      );
+      optimisticDnfMeta = {
+        dnf_reason: parsedReason,
+        affects_taste:
+          parsedAffects !== null
+            ? parsedAffects
+            : defaultDnfAffectsTaste(parsedReason),
+      };
+    } else if (existing?.status === "dnf") {
+      optimisticDnfMeta = { dnf_reason: null, affects_taste: null };
+    }
+    return optimisticBookStatus(
+      id,
+      targetStatus,
+      true,
+      optimisticSavedAt,
+      optimisticDnfMeta,
+    );
   }
 
   function optimisticUndoDecision(formData: FormData): OptimisticChange | void {
@@ -12631,9 +12754,24 @@
                 <strong>Maybe later</strong> never expires — books set aside are permanently hidden from Discover and weekly digests until you shortlist, mark read, pass, or return them to Discover.
               </p>
             {:else if decisionFilter === "dnf"}
-              <p class="mt-2.5 text-xs leading-5 text-surface-700-300">
-                Did not finish books stay hidden from Discover and weekly digests without counting as Read.
-              </p>
+              <div class="mt-3 flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  data-dnf-revisit-filter
+                  aria-pressed={dnfRevisitLaterOnly}
+                  class={`btn btn-sm min-h-9 ${dnfRevisitLaterOnly ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                  onclick={() => (dnfRevisitLaterOnly = !dnfRevisitLaterOnly)}
+                >
+                  Revisit later
+                </button>
+                <p class="text-xs leading-5 text-surface-700-300">
+                  {#if dnfRevisitLaterOnly}
+                    Showing paused or neutral Did not finish books saved without affecting your taste profile.
+                  {:else}
+                    Did not finish books stay hidden from Discover and weekly digests without counting as Read.
+                  {/if}
+                </p>
+              </div>
             {/if}
           </section>
         {/if}
@@ -13164,6 +13302,22 @@
                   {/if}
                   <span class="badge badge-sm preset-filled-primary-500 sm:hidden" title="Relative ranking score, not a probability or star rating">Rank {formattedRank}</span>
                   {#if view === "decisions"}<span class={`badge badge-sm ${decisionVariant}`}>{decisionLabel}</span>{/if}
+                  {#if view === "decisions" && book.status === "dnf"}
+                    {@const dnfReasonLabel = formatDnfReasonLabel(book.dnf_reason)}
+                    {#if dnfReasonLabel}
+                      <span
+                        data-dnf-reason-pill={book.dnf_reason}
+                        class={`badge badge-sm ${book.affects_taste === false ? "preset-tonal-secondary" : "preset-tonal-surface"}`}
+                      >{dnfReasonLabel}</span>
+                    {/if}
+                    {#if book.affects_taste === false}
+                      <span
+                        data-dnf-neutral-pill
+                        class="badge badge-sm preset-tonal-secondary"
+                        title="Does not count as a negative recommendation signal"
+                      >Revisit later</span>
+                    {/if}
+                  {/if}
                   {#if book.status === "imported"}<span class="badge badge-sm preset-tonal-success">Added to Librarr</span>{/if}
                   {#if isUpcomingRelease}<span class="badge badge-sm preset-tonal-primary" data-upcoming-badge>Upcoming</span>{/if}
                   {#if releaseLabel || pageCountLabel}<span class="inline-flex items-center gap-1.5">{#if releaseLabel}<span>{releaseLabel}</span>{/if}{#if releaseLabel && pageCountLabel}<span aria-hidden="true">•</span>{/if}{#if pageCountLabel}<span data-page-count>{pageCountLabel}</span>{/if}</span>{/if}
@@ -13623,27 +13777,73 @@
                               openMarkRead(book, { historical: true });
                             }}
                           ><BookOpen size={14} aria-hidden="true" /> Mark Read</button>
-                          <form
-                            method="POST"
-                            action="?/decide"
-                            class="mt-2"
-                            use:enhance={setPending(`dnf-${book.id}`, (formData) => {
-                              close(true);
-                              return optimisticDecision(formData);
-                            })}
-                          >
-                            <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                            <input type="hidden" name="id" value={book.id} />
-                            <input type="hidden" name="status" value="dnf" />
-                            {#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}
-                            <button
-                              type="submit"
-                              data-card-action="dnf"
-                              class="btn btn-sm btn-reflow min-h-10 w-full preset-tonal-warning"
-                              aria-label={`Did not finish: ${book.title} by ${book.author}`}
-                              aria-busy={isPending(`dnf-${book.id}`)}
-                            >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<BookX size={14} aria-hidden="true" />{/if} Did not finish</button>
-                          </form>
+                          <button
+                            type="button"
+                            data-card-action="dnf"
+                            class="btn btn-sm btn-reflow mt-2 min-h-10 w-full preset-tonal-warning"
+                            aria-label={`Did not finish: ${book.title} by ${book.author}`}
+                            aria-expanded={openDnfSelectorBookId === book.id}
+                            aria-busy={isPending(`dnf-${book.id}`)}
+                            onclick={() => toggleDnfSelector(book.id)}
+                          >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={14} class="animate-spin" aria-hidden="true" />{:else}<BookX size={14} aria-hidden="true" />{/if} Did not finish</button>
+                          {#if openDnfSelectorBookId === book.id}
+                            <form
+                              method="POST"
+                              action="?/decide"
+                              data-dnf-reason-form={book.id}
+                              class="mt-2 space-y-2.5 rounded-lg border border-surface-300-700/70 bg-surface-100-900/70 p-2.5"
+                              use:enhance={setPending(`dnf-${book.id}`, (formData) => {
+                                close(true);
+                                return optimisticDecision(formData);
+                              })}
+                            >
+                              <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                              <input type="hidden" name="id" value={book.id} />
+                              <input type="hidden" name="status" value="dnf" />
+                              {#if view === "discover" && book.recommendation_run_id}<input type="hidden" name="run_id" value={book.recommendation_run_id} />{/if}
+                              {#if dnfDraftReason}<input type="hidden" name="dnf_reason" value={dnfDraftReason} />{/if}
+                              <input type="hidden" name="affects_taste" value={String(dnfDraftAffectsTaste)} />
+                              <p class="text-xs font-medium text-surface-700-300">Why did you stop? (optional)</p>
+                              <div class="flex flex-wrap gap-1.5" role="group" aria-label="Did not finish reason">
+                                {#each DNF_REASON_OPTIONS as option (option.value)}
+                                  <button
+                                    type="button"
+                                    data-dnf-reason-option={option.value}
+                                    aria-pressed={dnfDraftReason === option.value}
+                                    class={`btn btn-sm min-h-8 px-2.5 text-xs ${dnfDraftReason === option.value ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                                    onclick={() => selectDnfDraftReason(option.value)}
+                                  >{option.label}</button>
+                                {/each}
+                              </div>
+                              <div class="flex items-center justify-between gap-2 pt-0.5">
+                                <span class="text-xs text-surface-700-300">
+                                  {dnfDraftAffectsTaste ? "Counts against taste profile" : "Neutral pause (revisit later)"}
+                                </span>
+                                <button
+                                  type="button"
+                                  data-dnf-affects-taste-toggle
+                                  aria-pressed={dnfDraftAffectsTaste}
+                                  aria-label="Affects taste recommendations"
+                                  class={`btn btn-sm min-h-8 px-2.5 text-xs ${dnfDraftAffectsTaste ? "preset-filled-warning-500" : "preset-tonal-secondary"}`}
+                                  onclick={() => (dnfDraftAffectsTaste = !dnfDraftAffectsTaste)}
+                                >{dnfDraftAffectsTaste ? "Taste: On" : "Taste: Off"}</button>
+                              </div>
+                              <div class="flex flex-wrap items-center gap-2 pt-0.5">
+                                <button
+                                  type="submit"
+                                  data-dnf-submit={book.id}
+                                  class="btn btn-sm btn-reflow min-h-9 flex-1 preset-filled-warning-500"
+                                  aria-disabled={isPending(`dnf-${book.id}`)}
+                                  aria-busy={isPending(`dnf-${book.id}`)}
+                                >Save Did not finish</button>
+                                <button
+                                  type="button"
+                                  class="btn btn-sm min-h-9 preset-tonal-surface"
+                                  onclick={() => (openDnfSelectorBookId = null)}
+                                >Cancel</button>
+                              </div>
+                            </form>
+                          {/if}
                               {#if book.series_name?.trim()}
                                 <form
                                   method="POST"
@@ -13793,10 +13993,17 @@
                           author: book.author,
                         })}
                     ><Sparkles size={15} aria-hidden="true" /> Find similar</button>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`dnf-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="dnf" /><button type="submit" data-card-action="dnf" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Did not finish: ${book.title} by ${book.author}`} aria-disabled={isPending(`dnf-${book.id}`)} aria-busy={isPending(`dnf-${book.id}`)}>{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
-                    </form>
+                    <button
+                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }}
+                      type="button"
+                      data-card-action="dnf"
+                      class={`btn btn-sm btn-reflow min-h-10 ${openDnfSelectorBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                      aria-label={`Did not finish: ${book.title} by ${book.author}`}
+                      aria-expanded={openDnfSelectorBookId === book.id}
+                      aria-disabled={isPending(`dnf-${book.id}`)}
+                      aria-busy={isPending(`dnf-${book.id}`)}
+                      onclick={() => toggleDnfSelector(book.id)}
+                    >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm min-h-10 preset-tonal-surface" aria-label={`Remove ${book.title} from your shortlist`} aria-busy={isPending(`restore-${book.id}`)}>Remove</button>
@@ -13826,10 +14033,17 @@
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="rejected" /><button type="submit" data-card-action="pass" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Pass on ${book.title}`} aria-disabled={isPending(`pass-${book.id}`)} aria-busy={isPending(`pass-${book.id}`)}>{#if isPending(`pass-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ThumbsDown size={15} />{/if} Pass</button>
                     </form>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`dnf-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="dnf" /><button type="submit" data-card-action="dnf" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Did not finish: ${book.title} by ${book.author}`} aria-disabled={isPending(`dnf-${book.id}`)} aria-busy={isPending(`dnf-${book.id}`)}>{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
-                    </form>
+                    <button
+                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }}
+                      type="button"
+                      data-card-action="dnf"
+                      class={`btn btn-sm btn-reflow min-h-10 ${openDnfSelectorBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                      aria-label={`Did not finish: ${book.title} by ${book.author}`}
+                      aria-expanded={openDnfSelectorBookId === book.id}
+                      aria-disabled={isPending(`dnf-${book.id}`)}
+                      aria-busy={isPending(`dnf-${book.id}`)}
+                      onclick={() => toggleDnfSelector(book.id)}
+                    >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(4, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
@@ -13859,10 +14073,17 @@
                       aria-busy={markReadChunkLoadingBookId === book.id || undefined}
                       onclick={() => openMarkRead(book)}
                     >{#if markReadChunkLoadingBookId === book.id}<RefreshCw size={15} class="animate-spin" />{:else}<Check size={15} />{/if} Mark Read</button>
-                    <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }} method="POST" action="?/decide" use:enhance={setPending(`dnf-${book.id}`, optimisticDecision)}>
-                      <ProfileField profileId={data.user?.profile_id} view={activeView} />
-                      <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="dnf" /><button type="submit" data-card-action="dnf" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Did not finish: ${book.title} by ${book.author}`} aria-disabled={isPending(`dnf-${book.id}`)} aria-busy={isPending(`dnf-${book.id}`)}>{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
-                    </form>
+                    <button
+                      in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(2, 20) }}
+                      type="button"
+                      data-card-action="dnf"
+                      class={`btn btn-sm btn-reflow min-h-10 ${openDnfSelectorBookId === book.id ? "preset-tonal-warning" : "preset-tonal-surface"}`}
+                      aria-label={`Did not finish: ${book.title} by ${book.author}`}
+                      aria-expanded={openDnfSelectorBookId === book.id}
+                      aria-disabled={isPending(`dnf-${book.id}`)}
+                      aria-busy={isPending(`dnf-${book.id}`)}
+                      onclick={() => toggleDnfSelector(book.id)}
+                    >{#if isPending(`dnf-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<BookX size={15} />{/if} Did not finish</button>
                     <form in:fly={{ y: 8, duration: motionDuration(180), delay: motionDelay(3, 20) }} method="POST" action="?/decide" use:enhance={setPending(`restore-${book.id}`, optimisticDecision)}>
                       <ProfileField profileId={data.user?.profile_id} view={activeView} />
                       <input type="hidden" name="id" value={book.id} /><input type="hidden" name="status" value="recommended" /><button type="submit" data-card-action="restore" class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface" aria-label={`Return to Discover: ${book.title}`} disabled={!isBookRestorable(book)} aria-disabled={isPending(`restore-${book.id}`)} aria-busy={isPending(`restore-${book.id}`)}>{#if isPending(`restore-${book.id}`)}<RefreshCw size={15} class="animate-spin" />{:else}<ArrowRight size={15} />{/if} Return to Discover</button>
@@ -13909,6 +14130,60 @@
                     {/if}
                   {/if}
                 </div>
+                {#if openDnfSelectorBookId === book.id && (book.status === "saved" || book.status === "imported" || book.status === "maybe_later" || book.status === "rejected")}
+                  <form
+                    method="POST"
+                    action="?/decide"
+                    data-dnf-reason-form={book.id}
+                    class="mt-2 space-y-2.5 rounded-lg border border-surface-300-700/70 bg-surface-100-900/70 p-3"
+                    use:enhance={setPending(`dnf-${book.id}`, optimisticDecision)}
+                  >
+                    <ProfileField profileId={data.user?.profile_id} view={activeView} />
+                    <input type="hidden" name="id" value={book.id} />
+                    <input type="hidden" name="status" value="dnf" />
+                    {#if dnfDraftReason}<input type="hidden" name="dnf_reason" value={dnfDraftReason} />{/if}
+                    <input type="hidden" name="affects_taste" value={String(dnfDraftAffectsTaste)} />
+                    <p class="text-xs font-medium text-surface-700-300">Why did you stop? (optional)</p>
+                    <div class="flex flex-wrap gap-1.5" role="group" aria-label="Did not finish reason">
+                      {#each DNF_REASON_OPTIONS as option (option.value)}
+                        <button
+                          type="button"
+                          data-dnf-reason-option={option.value}
+                          aria-pressed={dnfDraftReason === option.value}
+                          class={`btn btn-sm min-h-9 px-2.5 text-xs ${dnfDraftReason === option.value ? "preset-filled-primary-500" : "preset-tonal-surface"}`}
+                          onclick={() => selectDnfDraftReason(option.value)}
+                        >{option.label}</button>
+                      {/each}
+                    </div>
+                    <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <span class="text-xs text-surface-700-300">
+                        {dnfDraftAffectsTaste ? "Counts against taste profile" : "Neutral pause — won't penalize recommendations"}
+                      </span>
+                      <button
+                        type="button"
+                        data-dnf-affects-taste-toggle
+                        aria-pressed={dnfDraftAffectsTaste}
+                        aria-label="Affects taste recommendations"
+                        class={`btn btn-sm min-h-9 px-2.5 text-xs ${dnfDraftAffectsTaste ? "preset-filled-warning-500" : "preset-tonal-secondary"}`}
+                        onclick={() => (dnfDraftAffectsTaste = !dnfDraftAffectsTaste)}
+                      >{dnfDraftAffectsTaste ? "Taste: On" : "Taste: Off"}</button>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="submit"
+                        data-dnf-submit={book.id}
+                        class="btn btn-sm btn-reflow min-h-10 preset-filled-warning-500"
+                        aria-disabled={isPending(`dnf-${book.id}`)}
+                        aria-busy={isPending(`dnf-${book.id}`)}
+                      >Save Did not finish</button>
+                      <button
+                        type="button"
+                        class="btn btn-sm min-h-10 preset-tonal-surface"
+                        onclick={() => (openDnfSelectorBookId = null)}
+                      >Cancel</button>
+                    </div>
+                  </form>
+                {/if}
                 {#if librarrChunkError && librarrChunkErrorBook?.id === book.id && librarrConnected}
                   <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <InlineAlert size="sm" message={librarrChunkError} />
