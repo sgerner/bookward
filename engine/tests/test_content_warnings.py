@@ -282,9 +282,9 @@ def test_discover_and_digest_flag_vs_hide_mode(isolated_db):
 
     by_id_shortlist = {row["id"]: row for row in shortlist_flag}
     assert shortlist_match_id in by_id_shortlist
-    assert matched_content_warnings(
-        by_id_shortlist[shortlist_match_id], content_warning_terms_list()
-    ) == ["animal harm"]
+    assert by_id_shortlist[shortlist_match_id]["matched_content_warnings"] == [
+        "animal harm"
+    ]
 
     # Flag mode in weekly digest: matching candidate is retained with metadata
     digest_flag = digest.digest_preview({"minimum_score": 80, "maximum_books": 10})["items"]
@@ -308,9 +308,9 @@ def test_discover_and_digest_flag_vs_hide_mode(isolated_db):
 
     shortlist_hide_by_id = {row["id"]: row for row in shortlist_hide}
     assert shortlist_match_id in shortlist_hide_by_id
-    assert matched_content_warnings(
-        shortlist_hide_by_id[shortlist_match_id], content_warning_terms_list()
-    ) == ["animal harm"]
+    assert shortlist_hide_by_id[shortlist_match_id]["matched_content_warnings"] == [
+        "animal harm"
+    ]
 
     digest_hide = digest.digest_preview({"minimum_score": 80, "maximum_books": 10})["items"]
     digest_hide_ids = {item["id"] for item in digest_hide}
@@ -737,3 +737,283 @@ def test_ingestion_shortlist_transition_preserves_distinct_notes_and_deduplicate
         if row["Status"] == "read"
     }
     assert read_csv_by_title["Northbound"]["Content Warnings"] == expected_note
+
+
+def test_shortlist_saved_and_imported_api_populate_matched_content_warnings(
+    isolated_db,
+):
+    with database.transaction() as con:
+        saved_match_id = _insert_candidate(
+            con,
+            title="Saved Clinic",
+            author="Author One",
+            description="A gripping medical trauma story.",
+            status="saved",
+            score=91.0,
+        )
+        saved_clean_id = _insert_candidate(
+            con,
+            title="Saved Meadow",
+            author="Author Two",
+            description="A gentle coastal drama.",
+            status="saved",
+            score=89.0,
+        )
+        imported_match_id = _insert_candidate(
+            con,
+            title="Imported Shelter",
+            author="Author Three",
+            description="An imported suspense novel.",
+            status="imported",
+            score=87.0,
+            content_warnings="Contains animal harm in chapter 2.",
+        )
+        imported_clean_id = _insert_candidate(
+            con,
+            title="Imported Harbor",
+            author="Author Four",
+            description="A quiet sailing memoir.",
+            status="imported",
+            score=84.0,
+        )
+
+    add_content_warning_term("medical trauma")
+    add_content_warning_term("animal harm")
+
+    for mode in ("flag", "hide"):
+        set_content_warning_mode(mode)
+
+        with connect() as con:
+            imported_rows = _recommendation_rows(
+                con,
+                statuses=("imported",),
+                limit=None,
+                include_imported=True,
+            )
+        imported_by_id = {row["id"]: row for row in imported_rows}
+        assert imported_by_id[imported_match_id]["matched_content_warnings"] == [
+            "animal harm"
+        ]
+        assert imported_by_id[imported_clean_id]["matched_content_warnings"] == []
+
+        with TestClient(app) as client:
+            headers = authenticated_headers()
+
+            saved_resp = client.get(
+                "/api/recommendations",
+                params={"status": "saved"},
+                headers=headers,
+            )
+            assert saved_resp.status_code == 200
+            saved_by_id = {row["id"]: row for row in saved_resp.json()}
+            assert saved_by_id[saved_match_id]["matched_content_warnings"] == [
+                "medical trauma"
+            ]
+            assert saved_by_id[saved_clean_id]["matched_content_warnings"] == []
+            assert saved_by_id[imported_match_id]["matched_content_warnings"] == [
+                "animal harm"
+            ]
+            assert saved_by_id[imported_clean_id]["matched_content_warnings"] == []
+
+            imported_resp = client.get(
+                "/api/recommendations",
+                params={"status": "imported"},
+                headers=headers,
+            )
+            assert imported_resp.status_code == 200
+            imported_api_by_id = {row["id"]: row for row in imported_resp.json()}
+            assert set(imported_api_by_id) == {imported_match_id, imported_clean_id}
+            assert imported_api_by_id[imported_match_id]["matched_content_warnings"] == [
+                "animal harm"
+            ]
+            assert imported_api_by_id[imported_clean_id]["matched_content_warnings"] == []
+
+            overview_resp = client.get(
+                "/api/overview",
+                params={"view": "saved"},
+                headers=headers,
+            )
+            assert overview_resp.status_code == 200
+            overview_by_id = {
+                row["id"]: row for row in overview_resp.json()["recommendations"]
+            }
+            assert overview_by_id[saved_match_id]["matched_content_warnings"] == [
+                "medical trauma"
+            ]
+            assert overview_by_id[imported_match_id]["matched_content_warnings"] == [
+                "animal harm"
+            ]
+            assert overview_by_id[saved_clean_id]["matched_content_warnings"] == []
+
+
+def test_digest_formatters_include_matched_content_warnings():
+    config = {"app_url": "https://bookward.example", "webhook_format": "json"}
+    items = [
+        {
+            "id": 101,
+            "title": "Dark Hospital",
+            "author": "Author A",
+            "score": 92.4,
+            "explanation": ["Matches your taste"],
+            "source_name": "Test Source",
+            "release_date": "2026-06-01",
+            "genres": ["Thriller"],
+            "matched_content_warnings": ["medical trauma", "animal harm"],
+        },
+        {
+            "id": 102,
+            "title": "Quiet Harbor",
+            "author": "Author B",
+            "score": 88.0,
+            "explanation": ["Matches your taste"],
+            "source_name": "Test Source",
+            "release_date": "2026-06-15",
+            "genres": ["Fiction"],
+            "matched_content_warnings": [],
+        },
+    ]
+
+    text = digest._lines(items, config, "2026-W24")
+    book_lines = [line for line in text.splitlines() if line.startswith("• ")]
+    assert len(book_lines) == 2
+    assert "[Content warnings: medical trauma, animal harm]" in book_lines[0]
+    assert "Content warnings" not in book_lines[1]
+
+    discord_payload = digest._discord_payload(items, config, "2026-W24")
+    assert discord_payload["allowed_mentions"] == {"parse": []}
+    assert "[Content warnings: medical trauma, animal harm]" in discord_payload["content"]
+    assert len(discord_payload["content"]) <= 1990
+
+    # Long warning lists stay bounded by the 1990-character Discord guard.
+    long_items = [
+        {
+            **items[0],
+            "matched_content_warnings": [f"warning-term-{idx:03d}" for idx in range(200)],
+        }
+    ]
+    long_discord = digest._discord_payload(long_items, config, "2026-W24")
+    assert len(long_discord["content"]) == 1990
+    assert long_discord["allowed_mentions"] == {"parse": []}
+
+    json_webhook = digest._webhook_payload(items, config, "2026-W24")
+    assert json_webhook["format"] == "json"
+    webhook_books = json_webhook["body"]["books"]
+    assert webhook_books[0]["matched_content_warnings"] == [
+        "medical trauma",
+        "animal harm",
+    ]
+    assert webhook_books[1]["matched_content_warnings"] == []
+
+    text_webhook = digest._webhook_payload(
+        items,
+        {**config, "webhook_format": "text"},
+        "2026-W24",
+    )
+    assert text_webhook["format"] == "text"
+    text_webhook_lines = [
+        line for line in text_webhook["body"].splitlines() if line.startswith("• ")
+    ]
+    assert "[Content warnings: medical trauma, animal harm]" in text_webhook_lines[0]
+    assert "Content warnings" not in text_webhook_lines[1]
+
+
+@pytest.mark.anyio
+async def test_send_digest_retry_recomputes_matched_content_warnings_without_refiltering(
+    isolated_db, monkeypatch
+):
+    with database.transaction() as con:
+        rec_match_id = _insert_candidate(
+            con,
+            title="Dark Hospital",
+            author="Author A",
+            description="A thriller featuring medical trauma.",
+            status="recommended",
+            score=92.0,
+        )
+        rec_clean_id = _insert_candidate(
+            con,
+            title="Quiet Harbor",
+            author="Author B",
+            description="A gentle mystery by the sea.",
+            status="recommended",
+            score=89.0,
+        )
+
+    add_content_warning_term("medical trauma")
+    set_content_warning_mode("flag")
+
+    digest_values = {
+        "digest_enabled": "1",
+        "digest_channels": "discord,email,webhook",
+        "digest_minimum_score": "80",
+        "digest_maximum_books": "10",
+        "digest_app_url": "https://bookward.example",
+        "digest_email_to": "reader@example.com",
+        "digest_email_from": "bookward@example.com",
+        "digest_smtp_host": "smtp.example.com",
+        "digest_discord_webhook_url": "https://discord.com/api/webhooks/1/token",
+        "digest_webhook_url": "https://hooks.example.com/bookward",
+        "digest_webhook_format": "json",
+    }
+
+    sent_discord: list[dict] = []
+    sent_emails: list[tuple[str, str]] = []
+    sent_webhooks: list[dict] = []
+    fail_secondary_channels = True
+
+    async def fake_send_discord(_config, payload):
+        sent_discord.append(payload)
+        return "discord webhook"
+
+    async def fake_send_email(_config, subject, body):
+        if fail_secondary_channels:
+            raise RuntimeError("SMTP temporarily unavailable")
+        sent_emails.append((subject, body))
+        return "email"
+
+    async def fake_send_webhook(_config, payload):
+        if fail_secondary_channels:
+            raise RuntimeError("Webhook temporarily unavailable")
+        sent_webhooks.append(payload)
+        return "webhook"
+
+    monkeypatch.setattr(digest, "_send_discord", fake_send_discord)
+    monkeypatch.setattr(digest, "_send_email", fake_send_email)
+    monkeypatch.setattr(digest, "_send_webhook", fake_send_webhook)
+
+    first = await digest.send_digest(values=digest_values, automatic=False)
+    assert first["status"] == "failed"
+    assert len(sent_discord) == 1
+    assert "[Content warnings: medical trauma]" in sent_discord[0]["content"]
+    assert sent_emails == []
+    assert sent_webhooks == []
+
+    # Switching to hide mode before retry must NOT drop previously selected candidates,
+    # and retried channels must still include recomputed matched_content_warnings.
+    set_content_warning_mode("hide")
+    fail_secondary_channels = False
+
+    second = await digest.send_digest(values=digest_values, automatic=False)
+    assert second["status"] == "sent"
+    assert len(sent_discord) == 1  # Already delivered; not sent again
+    assert len(sent_emails) == 1
+    assert len(sent_webhooks) == 1
+
+    email_lines = [
+        line for line in sent_emails[0][1].splitlines() if line.startswith("• ")
+    ]
+    assert len(email_lines) == 2
+    assert "Dark Hospital" in email_lines[0]
+    assert "[Content warnings: medical trauma]" in email_lines[0]
+    assert "Quiet Harbor" in email_lines[1]
+    assert "Content warnings" not in email_lines[1]
+
+    webhook_books = {
+        book["id"]: book for book in sent_webhooks[0]["body"]["books"]
+    }
+    assert set(webhook_books) == {rec_match_id, rec_clean_id}
+    assert webhook_books[rec_match_id]["matched_content_warnings"] == [
+        "medical trauma"
+    ]
+    assert webhook_books[rec_clean_id]["matched_content_warnings"] == []
+

@@ -8777,6 +8777,8 @@ def overview_payload(
                 status="saved",
                 limit=None,
                 include_imported=True,
+                include_content_warnings=not slice_only,
+                private=private,
             )
             save_run_ids = active_save_run_ids_in_connection(
                 connection,
@@ -13300,6 +13302,8 @@ def _recommendation_rows(
     | None = None,
     candidate_ids: Sequence[int] | None = None,
     retain_digest_duplicates: bool = False,
+    include_content_warnings: bool = True,
+    private: dict[str, str] | None = None,
 ):
     if similar_to_read is not None and similar_to_candidate is not None:
         raise HTTPException(
@@ -13460,8 +13464,8 @@ def _recommendation_rows(
     )
     cw_terms = (
         ()
-        if is_decision_archive or is_shortlist_only
-        else content_warning_terms_list(connection=connection)
+        if is_decision_archive or not include_content_warnings
+        else content_warning_terms_list(connection=connection, private=private)
     )
     cw_mode = (
         "flag"
@@ -13912,6 +13916,8 @@ def recommendation_list(
         int, tuple[set[tuple[str, ...]], set[tuple[str, ...]]]
     ]
     | None = None,
+    include_content_warnings: bool = True,
+    private: dict[str, str] | None = None,
 ):
     effective_include_imported = include_imported or status in {"saved", "imported", "all"}
     if identity_context is None and status not in {"saved", "imported"}:
@@ -13950,6 +13956,8 @@ def recommendation_list(
             page_summary=page_summary,
             candidate_match_keys=candidate_match_keys,
             candidate_ids=candidate_ids,
+            include_content_warnings=include_content_warnings,
+            private=private,
         )
         result.extend(
             _recommendation_rows(
@@ -13976,6 +13984,8 @@ def recommendation_list(
                 include_imported=effective_include_imported,
                 candidate_match_keys=candidate_match_keys,
                 candidate_ids=candidate_ids,
+                include_content_warnings=include_content_warnings,
+                private=private,
             )
         )
     else:
@@ -14018,6 +14028,8 @@ def recommendation_list(
             candidate_match_keys=candidate_match_keys,
             candidate_ids=candidate_ids,
             retain_digest_duplicates=retain_digest_duplicates,
+            include_content_warnings=include_content_warnings,
+            private=private,
         )
     for item in result:
         item["source_enabled"] = bool(item.get("source_enabled", 1))
