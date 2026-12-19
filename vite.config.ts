@@ -166,6 +166,7 @@ export function buildVitestProjects(
 			extends: './vite.config.ts',
 			test: {
 				name: 'chromium',
+				env: { TZ: 'UTC' },
 				environment: 'node',
 				fileParallelism: false,
 				maxWorkers: 1,
@@ -185,6 +186,7 @@ export function buildVitestProjects(
 			},
 			test: {
 				name: 'chromium-runes',
+				env: { TZ: 'UTC' },
 				environment: 'node',
 				fileParallelism: false,
 				maxWorkers: 1,
