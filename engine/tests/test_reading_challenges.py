@@ -96,7 +96,7 @@ def test_migration_60_upgrades_from_v57_and_enforces_foreign_keys(
             for row in upgraded.execute("SELECT version FROM schema_migrations").fetchall()
         }
         assert READING_CHALLENGES_MIGRATION_VERSION in versions
-        assert READING_CHALLENGES_MIGRATION_VERSION == MIGRATIONS[-1][0] == len(MIGRATIONS)
+        assert READING_CHALLENGES_MIGRATION_VERSION < MIGRATIONS[-1][0] == len(MIGRATIONS)
         tables = {
             str(row["name"])
             for row in upgraded.execute(

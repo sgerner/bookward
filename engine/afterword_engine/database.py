@@ -169,6 +169,7 @@ OWNED_FORMAT_MIGRATION_VERSION = 57
 BOOK_QUOTES_MIGRATION_VERSION = 58
 DNF_REASON_MIGRATION_VERSION = 59
 READING_CHALLENGES_MIGRATION_VERSION = 60
+CUSTOM_LISTS_MIGRATION_VERSION = 61
 
 
 def sql_impression_timestamp_us(column_expr: str) -> str:
@@ -2567,6 +2568,46 @@ MIGRATIONS = [
             ON reading_challenge_prompts(candidate_id);
         CREATE INDEX IF NOT EXISTS idx_reading_challenge_prompts_read
             ON reading_challenge_prompts(read_id);
+        """,
+    ),
+    (
+        CUSTOM_LISTS_MIGRATION_VERSION,
+        """
+        CREATE TABLE IF NOT EXISTS custom_lists (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+            description TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS custom_list_items (
+            id INTEGER PRIMARY KEY,
+            list_id INTEGER NOT NULL REFERENCES custom_lists(id) ON DELETE CASCADE,
+            candidate_id INTEGER REFERENCES candidates(id) ON DELETE CASCADE,
+            read_id INTEGER REFERENCES reads(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK(position >= 1),
+            note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            CHECK(
+                (candidate_id IS NOT NULL AND read_id IS NULL)
+                OR (candidate_id IS NULL AND read_id IS NOT NULL)
+            )
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_list_items_list_candidate
+            ON custom_list_items(list_id, candidate_id)
+            WHERE candidate_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_list_items_list_read
+            ON custom_list_items(list_id, read_id)
+            WHERE read_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_custom_list_items_list_position
+            ON custom_list_items(list_id, position ASC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_custom_list_items_candidate_id
+            ON custom_list_items(candidate_id)
+            WHERE candidate_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_custom_list_items_read_id
+            ON custom_list_items(read_id)
+            WHERE read_id IS NOT NULL;
         """,
     ),
 ]

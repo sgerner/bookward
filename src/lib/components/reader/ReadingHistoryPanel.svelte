@@ -270,6 +270,12 @@
     isStartedSeriesItemMuted,
     type MutedSeries,
   } from "#lib/muted-series.js";
+  import CustomListPicker from "./CustomListPicker.svelte";
+  import CustomListsPanel from "./CustomListsPanel.svelte";
+  import {
+    normalizeCustomLists,
+    type CustomListSummary,
+  } from "#lib/custom-lists.js";
   import type {
     BookQuote,
     BookQuoteLocationType,
@@ -320,6 +326,8 @@
     optimisticUnfollowAuthor = undefined,
     beginScoreMutation,
     onScoreJobQueued,
+    customLists = undefined,
+    onRefreshCustomLists = undefined,
   }: {
     cacheKey: object;
     sessionKey: object;
@@ -379,7 +387,55 @@
       payload: unknown,
       trackedSeq?: number,
     ) => void;
+    customLists?: readonly CustomListSummary[];
+    onRefreshCustomLists?: () => Promise<void> | void;
   } = $props();
+
+  let localCustomLists = $state<CustomListSummary[]>([]);
+  let localCustomListsLoaded = $state(false);
+  let historyListsPanelOpen = $state(false);
+  let selectedHistoryListId = $state<number | null>(null);
+  let historyListsPanelRef = $state<{
+    reloadDetail: (id?: number | null) => Promise<void>;
+  } | null>(null);
+
+  let effectiveCustomLists = $derived<readonly CustomListSummary[]>(
+    customLists !== undefined ? customLists : localCustomLists,
+  );
+
+  async function refreshHistoryCustomLists() {
+    if (onRefreshCustomLists) {
+      await onRefreshCustomLists();
+    } else {
+      try {
+        const response = await fetch("/api/lists", {
+          headers: { ...profileHeaders },
+        });
+        if (response.ok) {
+          const payload = (await response.json().catch(() => ({}))) as {
+            lists?: unknown;
+          };
+          localCustomLists = normalizeCustomLists(payload.lists);
+          localCustomListsLoaded = true;
+        }
+      } catch {
+        // Non-fatal: inline errors are shown on list actions.
+      }
+    }
+    if (historyListsPanelOpen && historyListsPanelRef) {
+      await historyListsPanelRef.reloadDetail(selectedHistoryListId);
+    }
+  }
+
+  $effect(() => {
+    if (
+      customLists === undefined &&
+      isOpen &&
+      !localCustomListsLoaded
+    ) {
+      void refreshHistoryCustomLists();
+    }
+  });
 
   const initialCache = untrack(() =>
     getOrCreateReadingHistoryCacheEntry(cacheKey),
@@ -4591,6 +4647,26 @@
         <Quote size={14} aria-hidden="true" />
         <span>Search quotes</span>
       </button>
+      <button
+        type="button"
+        data-reading-history-lists-toggle
+        aria-pressed={historyListsPanelOpen}
+        class={`btn btn-sm btn-reflow min-h-10 border ${
+          historyListsPanelOpen
+            ? "border-primary-500/60 preset-tonal-primary"
+            : "border-surface-400-600/40 preset-tonal-surface"
+        }`}
+        onclick={() => {
+          historyListsPanelOpen = !historyListsPanelOpen;
+          if (historyListsPanelOpen) {
+            void refreshHistoryCustomLists();
+          }
+        }}
+      >
+        {effectiveCustomLists.length > 0
+          ? `Lists (${effectiveCustomLists.length})`
+          : "Lists"}
+      </button>
       {#if readingHistoryOwnedOnly || readingHistoryFormatFilter}
         <button
           type="button"
@@ -4725,6 +4801,17 @@
           {/if}
         </div>
       </section>
+    {/if}
+    {#if historyListsPanelOpen}
+      <CustomListsPanel
+        bind:this={historyListsPanelRef}
+        lists={effectiveCustomLists}
+        selectedListId={selectedHistoryListId}
+        {profileHeaders}
+        onSelectList={(id) => (selectedHistoryListId = id)}
+        onListsChanged={refreshHistoryCustomLists}
+        onClose={() => (historyListsPanelOpen = false)}
+      />
     {/if}
   {/if}
   {#if readingHistoryScoreState === "loading"}
@@ -5151,6 +5238,17 @@
               groupKey={`history-${item.id}`}
               onchange={(nextRating, trigger, clearedViaButton) =>
                 void ratingSession.controller.update(item, nextRating, "history", trigger, clearedViaButton)}
+            />
+            <CustomListPicker
+              target={{ kind: "read", id: item.id, title: item.title }}
+              lists={effectiveCustomLists}
+              {profileHeaders}
+              onListsChanged={refreshHistoryCustomLists}
+              onOpenList={(id) => {
+                selectedHistoryListId = id;
+                historyListsPanelOpen = true;
+                void refreshHistoryCustomLists();
+              }}
             />
             <div class="flex flex-wrap items-center gap-2">
               <button

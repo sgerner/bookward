@@ -728,7 +728,7 @@ def test_export_library_combined_owned_format_and_dnf_alignment_csv_and_json(dat
 
         raw_rows = list(csv.reader(io.StringIO(csv_res.text)))
         assert tuple(raw_rows[0]) == LIBRARY_CSV_HEADERS
-        assert LIBRARY_CSV_HEADERS[-6:] == (
+        assert LIBRARY_CSV_HEADERS[-8:-2] == (
             "Owned",
             "Format",
             "Quote Count",
