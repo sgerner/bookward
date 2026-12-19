@@ -69,6 +69,8 @@ from .database import (
     bind_request_restore_epoch,
     database_lock,
     demote_orphaned_recommended_candidates,
+    merge_content_warnings_notes,
+    normalize_content_warnings_note,
     normalize_key,
     persist_metadata_field_provenance,
     private_setting,
@@ -4902,13 +4904,6 @@ def load_verified_read_metadata_rows_in_connection(con) -> list[dict]:
         return []
 
 
-def _normalize_content_warnings_note(value: object) -> str | None:
-    if value is None:
-        return None
-    cleaned = str(value).replace("\r\n", "\n").replace("\r", "\n").strip()
-    return cleaned or None
-
-
 def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     """Transition all shortlisted (`saved` / `imported`) candidates matching ``items`` to `read`."""
 
@@ -4935,7 +4930,7 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
     tags_by_read_id: dict[int, list[str]] = {}
     owned_by_read_id: dict[int, int] = {}
     format_by_read_id: dict[int, str] = {}
-    content_warnings_by_read_id: dict[int, str] = {}
+    content_warnings_by_read_id: dict[int, list[str]] = {}
     for candidate in shortlisted:
         matched_rows = read_index.matching_rows(candidate)
         if not matched_rows:
@@ -4944,7 +4939,7 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
         candidate_tags = parse_stored_personal_tags(candidate.get("tags"))
         candidate_owned = int(bool(candidate.get("owned")))
         candidate_format = normalize_book_format(candidate.get("book_format"))
-        candidate_content_warnings = _normalize_content_warnings_note(
+        candidate_content_warnings = normalize_content_warnings_note(
             candidate.get("content_warnings")
         )
         if (
@@ -4974,11 +4969,10 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                 owned_by_read_id[read_id] = 1
             if candidate_format is not None and read_id not in format_by_read_id:
                 format_by_read_id[read_id] = candidate_format
-            if (
-                candidate_content_warnings is not None
-                and read_id not in content_warnings_by_read_id
-            ):
-                content_warnings_by_read_id[read_id] = candidate_content_warnings
+            if candidate_content_warnings is not None:
+                content_warnings_by_read_id.setdefault(read_id, []).append(
+                    candidate_content_warnings
+                )
     for start in range(0, len(matched_ids), 400):
         chunk = matched_ids[start : start + 400]
         placeholders = ",".join("?" for _ in chunk)
@@ -5011,7 +5005,7 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
                     parse_stored_personal_tags(read_row["tags"]),
                     int(bool(read_row["owned"])),
                     normalize_book_format(read_row["book_format"]),
-                    _normalize_content_warnings_note(read_row["content_warnings"]),
+                    normalize_content_warnings_note(read_row["content_warnings"]),
                 )
         for read_id in metadata_read_ids:
             if read_id not in existing_meta_by_read_id:
@@ -5026,8 +5020,10 @@ def transition_matching_shortlist_candidates_to_read(con, items) -> list[int]:
             merged_tags = normalize_personal_tags([*existing_tags, *incoming_tags])
             merged_owned = 1 if (existing_owned or owned_by_read_id.get(read_id, 0)) else 0
             merged_format = existing_format or format_by_read_id.get(read_id)
-            merged_content_warnings = (
-                existing_content_warnings or content_warnings_by_read_id.get(read_id)
+            incoming_content_warnings = content_warnings_by_read_id.get(read_id, [])
+            merged_content_warnings = merge_content_warnings_notes(
+                existing_content_warnings,
+                *incoming_content_warnings,
             )
             if (
                 merged_tags != existing_tags

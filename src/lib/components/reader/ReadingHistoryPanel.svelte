@@ -122,7 +122,7 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import { onDestroy, tick, untrack } from "svelte";
-  import { ArrowRight, BookOpen, Check, ChevronDown, ChevronUp, Pencil, Plus, RefreshCw, RotateCcwClock, Sparkles, Star, Tag, Trash, TriangleAlert, UserCheck, UserPlus, VolumeX, X } from "@lucide/svelte";
+  import { ArrowRight, BookOpen, Check, ChevronDown, ChevronUp, Pencil, Plus, Quote, RefreshCw, RotateCcwClock, Search, Sparkles, Star, Tag, Trash, TriangleAlert, UserCheck, UserPlus, VolumeX, X } from "@lucide/svelte";
   import {
     CONTENT_WARNINGS_NOTE_LENGTH_VALIDATION_MESSAGE,
     MAX_CONTENT_WARNINGS_NOTE_LENGTH,
@@ -177,6 +177,17 @@
     REVIEW_LENGTH_VALIDATION_MESSAGE,
     normalizeReadReview,
   } from "#lib/reading-history-reviews.js";
+  import {
+    BOOK_QUOTE_LOCATION_OPTIONS,
+    MAX_BOOK_QUOTE_LOCATION_LENGTH,
+    MAX_BOOK_QUOTE_NOTE_LENGTH,
+    MAX_BOOK_QUOTE_TEXT_LENGTH,
+    formatQuoteLocationBadge,
+    formatQuoteTimestamp,
+    parseBookQuoteLocation,
+    parseBookQuoteNote,
+    parseBookQuoteText,
+  } from "#lib/reading-history-quotes.js";
   import {
     BOOK_FORMAT_OPTIONS,
     normalizeBookFormat,
@@ -259,6 +270,9 @@
     type MutedSeries,
   } from "#lib/muted-series.js";
   import type {
+    BookQuote,
+    BookQuoteLocationType,
+    BookQuoteSearchResult,
     OptimisticFactory,
     ReadCompletion,
     RemoveReadBookItem,
@@ -465,6 +479,615 @@
   let editCompletionErrors = $state<Record<number, string>>({});
   let completionActionErrors = $state<Record<number, string>>({});
   let pendingCompletionReadIds = $state<Set<number>>(new Set());
+
+  type QuoteDraft = {
+    quote_text: string;
+    location_type: BookQuoteLocationType | "";
+    location_value: string;
+    note: string;
+  };
+  type EditingQuoteDraft = QuoteDraft & { id: number };
+
+  let openBookQuotesIds = $state<Set<number>>(new Set());
+  let openNewQuoteIds = $state<Set<number>>(new Set());
+  let newQuoteDrafts = $state<Record<number, QuoteDraft>>({});
+  let newQuoteErrors = $state<Record<number, string>>({});
+  let editingQuoteByReadId = $state<Record<number, EditingQuoteDraft>>({});
+  let editQuoteErrors = $state<Record<number, string>>({});
+  let quoteActionErrors = $state<Record<number, string>>({});
+  let pendingQuoteReadIds = $state<Set<number>>(new Set());
+
+  let quotesSearchOpen = $state(false);
+  let quotesSearchQuery = $state("");
+  let quotesSearchState = $state<"idle" | "loading" | "ready" | "error">("idle");
+  let quotesSearchResults = $state<BookQuoteSearchResult[]>([]);
+  let quotesSearchTotal = $state(0);
+  let quotesSearchError = $state("");
+  let quotesSearchRequestSeq = 0;
+  let quotesSearchAbortController: AbortController | null = null;
+
+  function getItemQuotes(item: ReadingHistoryItem): BookQuote[] {
+    return Array.isArray(item.quotes) ? item.quotes : [];
+  }
+
+  function getItemQuoteCount(item: ReadingHistoryItem): number {
+    if (Array.isArray(item.quotes)) return item.quotes.length;
+    return typeof item.quote_count === "number" ? item.quote_count : 0;
+  }
+
+  function applyBookQuotesUpdate(
+    requestCacheKey: object,
+    readId: number,
+    nextQuotes: BookQuote[],
+    mounted: boolean,
+  ) {
+    const entry = getOrCreateReadingHistoryCacheEntry(requestCacheKey);
+    const nextCount = nextQuotes.length;
+    const updateList = (items: ReadingHistoryItem[]) =>
+      items.map((row) =>
+        row.id === readId
+          ? { ...row, quotes: nextQuotes, quote_count: nextCount }
+          : row,
+      );
+    entry.items = updateList(entry.items);
+    if (mounted) {
+      readingHistory = updateList(readingHistory);
+    }
+    notifyCachedReadingHistoryItems(requestCacheKey);
+  }
+
+  function toggleBookQuotesPanel(readId: number) {
+    const next = new Set(openBookQuotesIds);
+    if (next.has(readId)) {
+      next.delete(readId);
+    } else {
+      next.add(readId);
+    }
+    openBookQuotesIds = next;
+  }
+
+  function clearNewQuoteError(readId: number) {
+    if (!(readId in newQuoteErrors)) return;
+    const next = { ...newQuoteErrors };
+    delete next[readId];
+    newQuoteErrors = next;
+  }
+
+  function clearEditQuoteError(readId: number) {
+    if (!(readId in editQuoteErrors)) return;
+    const next = { ...editQuoteErrors };
+    delete next[readId];
+    editQuoteErrors = next;
+  }
+
+  function clearQuoteActionError(readId: number) {
+    if (!(readId in quoteActionErrors)) return;
+    const next = { ...quoteActionErrors };
+    delete next[readId];
+    quoteActionErrors = next;
+  }
+
+  async function openNewQuoteForm(item: ReadingHistoryItem) {
+    const nextOpenQuotes = new Set(openBookQuotesIds);
+    nextOpenQuotes.add(item.id);
+    openBookQuotesIds = nextOpenQuotes;
+
+    const nextOpenForm = new Set(openNewQuoteIds);
+    nextOpenForm.add(item.id);
+    openNewQuoteIds = nextOpenForm;
+
+    if (!Object.prototype.hasOwnProperty.call(newQuoteDrafts, item.id)) {
+      newQuoteDrafts = {
+        ...newQuoteDrafts,
+        [item.id]: {
+          quote_text: "",
+          location_type: "",
+          location_value: "",
+          note: "",
+        },
+      };
+    }
+    clearNewQuoteError(item.id);
+    clearQuoteActionError(item.id);
+    await tick();
+    if (typeof document !== "undefined") {
+      document.getElementById(`new-book-quote-text-${item.id}`)?.focus();
+    }
+  }
+
+  async function closeNewQuoteForm(readId: number, restoreFocus = false) {
+    if (openNewQuoteIds.has(readId)) {
+      const next = new Set(openNewQuoteIds);
+      next.delete(readId);
+      openNewQuoteIds = next;
+    }
+    if (readId in newQuoteDrafts) {
+      const nextDrafts = { ...newQuoteDrafts };
+      delete nextDrafts[readId];
+      newQuoteDrafts = nextDrafts;
+    }
+    clearNewQuoteError(readId);
+    if (restoreFocus) {
+      await tick();
+      if (typeof document !== "undefined") {
+        (
+          document.querySelector(
+            `[data-add-book-quote="${readId}"]`,
+          ) as HTMLElement | null
+        )?.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  async function openEditQuoteForm(item: ReadingHistoryItem, quote: BookQuote) {
+    editingQuoteByReadId = {
+      ...editingQuoteByReadId,
+      [item.id]: {
+        id: quote.id,
+        quote_text: quote.quote_text,
+        location_type: quote.location_type ?? "",
+        location_value: quote.location_value ?? "",
+        note: quote.note ?? "",
+      },
+    };
+    clearEditQuoteError(item.id);
+    clearQuoteActionError(item.id);
+    await tick();
+    if (typeof document !== "undefined") {
+      document
+        .getElementById(`edit-book-quote-text-${item.id}-${quote.id}`)
+        ?.focus();
+    }
+  }
+
+  async function closeEditQuoteForm(
+    readId: number,
+    restoreQuoteId?: number,
+  ) {
+    const previousQuoteId =
+      restoreQuoteId ?? editingQuoteByReadId[readId]?.id;
+    if (readId in editingQuoteByReadId) {
+      const next = { ...editingQuoteByReadId };
+      delete next[readId];
+      editingQuoteByReadId = next;
+    }
+    clearEditQuoteError(readId);
+    if (previousQuoteId) {
+      await tick();
+      if (typeof document !== "undefined") {
+        (
+          (document.querySelector(
+            `[data-edit-book-quote="${previousQuoteId}"]`,
+          ) as HTMLElement | null) ??
+          (document.querySelector(
+            `[data-add-book-quote="${readId}"]`,
+          ) as HTMLElement | null)
+        )?.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  async function submitNewQuote(item: ReadingHistoryItem) {
+    if (pendingQuoteReadIds.has(item.id)) return;
+    const draft = newQuoteDrafts[item.id];
+    if (!draft) return;
+
+    const parsedText = parseBookQuoteText(draft.quote_text);
+    if (!parsedText.ok) {
+      newQuoteErrors = { ...newQuoteErrors, [item.id]: parsedText.message };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      document
+        .getElementById(`new-book-quote-text-${item.id}`)
+        ?.focus({ preventScroll: true });
+      return;
+    }
+    const parsedLocation = parseBookQuoteLocation(
+      draft.location_type || null,
+      draft.location_value || null,
+    );
+    if (!parsedLocation.ok) {
+      newQuoteErrors = {
+        ...newQuoteErrors,
+        [item.id]: parsedLocation.message,
+      };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      document
+        .getElementById(`new-book-quote-location-value-${item.id}`)
+        ?.focus({ preventScroll: true });
+      return;
+    }
+    const parsedNote = parseBookQuoteNote(draft.note);
+    if (!parsedNote.ok) {
+      newQuoteErrors = { ...newQuoteErrors, [item.id]: parsedNote.message };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      document
+        .getElementById(`new-book-quote-note-${item.id}`)
+        ?.focus({ preventScroll: true });
+      return;
+    }
+
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    clearNewQuoteError(item.id);
+    clearQuoteActionError(item.id);
+    const nextPending = new Set(pendingQuoteReadIds);
+    nextPending.add(item.id);
+    pendingQuoteReadIds = nextPending;
+
+    try {
+      const response = await fetch(`/api/reading-history/${item.id}/quotes`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...profileHeaders,
+        },
+        body: JSON.stringify({
+          quote_text: parsedText.value,
+          location_type: parsedLocation.location_type,
+          location_value: parsedLocation.location_value,
+          note: parsedNote.value,
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        quote?: BookQuote;
+        quotes?: BookQuote[];
+        quote_count?: number;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok || !Array.isArray(payload.quotes)) {
+        throw new Error(
+          payloadErrorMessage(payload, "Quote could not be saved."),
+        );
+      }
+      const mounted = !isStale();
+      applyBookQuotesUpdate(requestCacheKey, item.id, payload.quotes, mounted);
+      if (mounted) {
+        const remaining = new Set(pendingQuoteReadIds);
+        remaining.delete(item.id);
+        pendingQuoteReadIds = remaining;
+        await closeNewQuoteForm(item.id, true);
+        if (quotesSearchOpen) {
+          void runQuotesSearch(quotesSearchQuery);
+        }
+      }
+      announceActionSuccess(`Saved quote for ${item.title}.`);
+    } catch (error) {
+      const message = clientFetchErrorMessage(
+        error,
+        "Quote could not be saved.",
+      );
+      if (!isStale()) {
+        newQuoteErrors = { ...newQuoteErrors, [item.id]: message };
+      }
+      announceActionError(message);
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingQuoteReadIds);
+        remaining.delete(item.id);
+        pendingQuoteReadIds = remaining;
+      }
+    }
+  }
+
+  async function submitEditQuote(item: ReadingHistoryItem) {
+    if (pendingQuoteReadIds.has(item.id)) return;
+    const draft = editingQuoteByReadId[item.id];
+    if (!draft) return;
+
+    const parsedText = parseBookQuoteText(draft.quote_text);
+    if (!parsedText.ok) {
+      editQuoteErrors = { ...editQuoteErrors, [item.id]: parsedText.message };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      document
+        .getElementById(`edit-book-quote-text-${item.id}-${draft.id}`)
+        ?.focus({ preventScroll: true });
+      return;
+    }
+    const parsedLocation = parseBookQuoteLocation(
+      draft.location_type || null,
+      draft.location_value || null,
+    );
+    if (!parsedLocation.ok) {
+      editQuoteErrors = {
+        ...editQuoteErrors,
+        [item.id]: parsedLocation.message,
+      };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      document
+        .getElementById(
+          `edit-book-quote-location-value-${item.id}-${draft.id}`,
+        )
+        ?.focus({ preventScroll: true });
+      return;
+    }
+    const parsedNote = parseBookQuoteNote(draft.note);
+    if (!parsedNote.ok) {
+      editQuoteErrors = { ...editQuoteErrors, [item.id]: parsedNote.message };
+      ensureReadHistoryItemVisible(item.id);
+      await tick();
+      document
+        .getElementById(`edit-book-quote-note-${item.id}-${draft.id}`)
+        ?.focus({ preventScroll: true });
+      return;
+    }
+
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    clearEditQuoteError(item.id);
+    clearQuoteActionError(item.id);
+    const nextPending = new Set(pendingQuoteReadIds);
+    nextPending.add(item.id);
+    pendingQuoteReadIds = nextPending;
+
+    try {
+      const response = await fetch(
+        `/api/reading-history/${item.id}/quotes/${draft.id}`,
+        {
+          method: "PUT",
+          headers: {
+            "content-type": "application/json",
+            ...profileHeaders,
+          },
+          body: JSON.stringify({
+            quote_text: parsedText.value,
+            location_type: parsedLocation.location_type,
+            location_value: parsedLocation.location_value,
+            note: parsedNote.value,
+          }),
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        quote?: BookQuote;
+        quotes?: BookQuote[];
+        quote_count?: number;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok || !Array.isArray(payload.quotes)) {
+        throw new Error(
+          payloadErrorMessage(payload, "Quote could not be updated."),
+        );
+      }
+      const mounted = !isStale();
+      applyBookQuotesUpdate(requestCacheKey, item.id, payload.quotes, mounted);
+      if (mounted) {
+        const remaining = new Set(pendingQuoteReadIds);
+        remaining.delete(item.id);
+        pendingQuoteReadIds = remaining;
+        await closeEditQuoteForm(item.id, draft.id);
+        if (quotesSearchOpen) {
+          void runQuotesSearch(quotesSearchQuery);
+        }
+      }
+      announceActionSuccess(`Updated quote for ${item.title}.`);
+    } catch (error) {
+      const message = clientFetchErrorMessage(
+        error,
+        "Quote could not be updated.",
+      );
+      if (!isStale()) {
+        editQuoteErrors = { ...editQuoteErrors, [item.id]: message };
+      }
+      announceActionError(message);
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingQuoteReadIds);
+        remaining.delete(item.id);
+        pendingQuoteReadIds = remaining;
+      }
+    }
+  }
+
+  async function submitDeleteQuote(
+    item: ReadingHistoryItem,
+    quote: BookQuote,
+  ) {
+    if (pendingQuoteReadIds.has(item.id)) return;
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    clearQuoteActionError(item.id);
+    const nextPending = new Set(pendingQuoteReadIds);
+    nextPending.add(item.id);
+    pendingQuoteReadIds = nextPending;
+
+    try {
+      const response = await fetch(
+        `/api/reading-history/${item.id}/quotes/${quote.id}`,
+        {
+          method: "DELETE",
+          headers: { ...profileHeaders },
+        },
+      );
+      const payload = (await response.json().catch(() => ({}))) as {
+        deleted_id?: number;
+        quotes?: BookQuote[];
+        quote_count?: number;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok || !Array.isArray(payload.quotes)) {
+        throw new Error(
+          payloadErrorMessage(payload, "Quote could not be deleted."),
+        );
+      }
+      const mounted = !isStale();
+      applyBookQuotesUpdate(requestCacheKey, item.id, payload.quotes, mounted);
+      if (mounted) {
+        const remaining = new Set(pendingQuoteReadIds);
+        remaining.delete(item.id);
+        pendingQuoteReadIds = remaining;
+        if (editingQuoteByReadId[item.id]?.id === quote.id) {
+          const nextEditing = { ...editingQuoteByReadId };
+          delete nextEditing[item.id];
+          editingQuoteByReadId = nextEditing;
+          clearEditQuoteError(item.id);
+        }
+        await tick();
+        if (typeof document !== "undefined") {
+          const fallbackTarget =
+            (document.querySelector(
+              `[data-book-quotes-section="${item.id}"] [data-edit-book-quote]`,
+            ) as HTMLElement | null) ??
+            (document.querySelector(
+              `[data-add-book-quote="${item.id}"]`,
+            ) as HTMLElement | null);
+          fallbackTarget?.focus({ preventScroll: true });
+        }
+        if (quotesSearchOpen) {
+          void runQuotesSearch(quotesSearchQuery);
+        }
+      }
+      announceActionSuccess(`Removed quote from ${item.title}.`);
+    } catch (error) {
+      const message = clientFetchErrorMessage(
+        error,
+        "Quote could not be deleted.",
+      );
+      if (!isStale()) {
+        quoteActionErrors = { ...quoteActionErrors, [item.id]: message };
+      }
+      announceActionError(message);
+    } finally {
+      if (!isStale()) {
+        const remaining = new Set(pendingQuoteReadIds);
+        remaining.delete(item.id);
+        pendingQuoteReadIds = remaining;
+      }
+    }
+  }
+
+  async function runQuotesSearch(rawQuery: string) {
+    const seq = ++quotesSearchRequestSeq;
+    quotesSearchAbortController?.abort();
+    const controller = new AbortController();
+    quotesSearchAbortController = controller;
+    const requestCacheKey = activeCacheKey;
+    const generation = readingHistoryGeneration;
+    const isStale = () =>
+      seq !== quotesSearchRequestSeq ||
+      generation !== readingHistoryGeneration ||
+      requestCacheKey !== activeCacheKey;
+
+    quotesSearchState = "loading";
+    quotesSearchError = "";
+
+    const params = new URLSearchParams();
+    const trimmed = rawQuery.trim();
+    if (trimmed) {
+      params.set("q", trimmed);
+    }
+    params.set("limit", "50");
+
+    try {
+      const response = await fetch(`/api/quotes?${params.toString()}`, {
+        headers: { ...profileHeaders },
+        signal: controller.signal,
+      });
+      const payload = (await response.json().catch(() => ({}))) as {
+        quotes?: BookQuoteSearchResult[];
+        total?: number;
+        message?: string;
+        detail?: string;
+      };
+      if (!response.ok || !Array.isArray(payload.quotes)) {
+        throw new Error(
+          payloadErrorMessage(payload, "Quotes could not be searched."),
+        );
+      }
+      if (isStale()) return;
+      quotesSearchResults = payload.quotes;
+      quotesSearchTotal =
+        typeof payload.total === "number"
+          ? payload.total
+          : payload.quotes.length;
+      quotesSearchState = "ready";
+    } catch (error) {
+      if (controller.signal.aborted || isStale()) return;
+      quotesSearchError = clientFetchErrorMessage(
+        error,
+        "Quotes could not be searched.",
+      );
+      quotesSearchState = "error";
+    }
+  }
+
+  async function toggleQuotesSearchPanel() {
+    quotesSearchOpen = !quotesSearchOpen;
+    if (quotesSearchOpen) {
+      if (quotesSearchState === "idle") {
+        void runQuotesSearch(quotesSearchQuery);
+      }
+      await tick();
+      if (typeof document !== "undefined") {
+        document.getElementById("reading-history-quotes-search")?.focus();
+      }
+    } else {
+      quotesSearchAbortController?.abort();
+      await tick();
+      if (typeof document !== "undefined") {
+        (
+          document.querySelector(
+            "[data-reading-history-quotes-search-toggle]",
+          ) as HTMLElement | null
+        )?.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  function clearQuotesSearch() {
+    quotesSearchQuery = "";
+    void runQuotesSearch("");
+    if (typeof document !== "undefined") {
+      document.getElementById("reading-history-quotes-search")?.focus();
+    }
+  }
+
+  async function jumpToQuoteBook(readId: number) {
+    const nextOpen = new Set(openBookQuotesIds);
+    nextOpen.add(readId);
+    openBookQuotesIds = nextOpen;
+
+    if (!filteredReadingHistory.some((entry) => entry.id === readId)) {
+      readingHistoryRatingFilter = "all";
+      readingHistoryLengthFilter = "all";
+      readingHistoryGenreFilter = null;
+      readingHistoryAuthorFilter = null;
+      readingHistoryYearFilter = "all";
+      readingHistorySeriesFilter = null;
+      readingHistoryExclusionFilter = "all";
+      readingHistorySourceFilter = "all";
+      readingHistoryTagFilter = "all";
+      readingHistoryOwnedOnly = false;
+      readingHistoryFormatFilter = "";
+    }
+    ensureReadHistoryItemVisible(readId);
+    await tick();
+    if (typeof document !== "undefined") {
+      const target = document.querySelector(
+        `[data-book-quotes-toggle="${readId}"]`,
+      ) as HTMLElement | null;
+      target?.scrollIntoView({ behavior: "smooth", block: "center" });
+      target?.focus({ preventScroll: true });
+    }
+  }
 
   function getItemCompletions(item: ReadingHistoryItem): ReadCompletion[] {
     if (Array.isArray(item.completions) && item.completions.length > 0) {
@@ -3152,6 +3775,22 @@
       readingHistoryFormatFilter = "";
       pendingReadMetadataIds = new Set();
       readMetadataErrors = {};
+      openBookQuotesIds = new Set();
+      openNewQuoteIds = new Set();
+      newQuoteDrafts = {};
+      newQuoteErrors = {};
+      editingQuoteByReadId = {};
+      editQuoteErrors = {};
+      quoteActionErrors = {};
+      pendingQuoteReadIds = new Set();
+      quotesSearchAbortController?.abort();
+      quotesSearchAbortController = null;
+      quotesSearchOpen = false;
+      quotesSearchQuery = "";
+      quotesSearchState = "idle";
+      quotesSearchResults = [];
+      quotesSearchTotal = 0;
+      quotesSearchError = "";
       expandedReadingDetails = [];
       unsubscribeCachedItems = subscribeCachedReadingHistoryItems(
         nextCacheKey,
@@ -4019,6 +4658,21 @@
       >
         Owned only
       </button>
+      <button
+        type="button"
+        data-reading-history-quotes-search-toggle
+        aria-expanded={quotesSearchOpen}
+        aria-controls="reading-history-quotes-search-panel"
+        class={`btn btn-sm btn-reflow min-h-10 border ${
+          quotesSearchOpen
+            ? "border-primary-500/60 preset-tonal-primary"
+            : "border-surface-400-600/40 preset-tonal-surface"
+        }`}
+        onclick={() => void toggleQuotesSearchPanel()}
+      >
+        <Quote size={14} aria-hidden="true" />
+        <span>Search quotes</span>
+      </button>
       {#if readingHistoryOwnedOnly || readingHistoryFormatFilter}
         <button
           type="button"
@@ -4034,6 +4688,126 @@
         </button>
       {/if}
     </div>
+    {#if quotesSearchOpen}
+      <section
+        id="reading-history-quotes-search-panel"
+        data-quotes-search-panel
+        aria-label="Search saved quotes across your library"
+        class="card mb-5 min-w-0 preset-tonal-surface p-4"
+      >
+        <form
+          class="flex flex-wrap items-center gap-2"
+          onsubmit={(event) => {
+            event.preventDefault();
+            void runQuotesSearch(quotesSearchQuery);
+          }}
+        >
+          <label for="reading-history-quotes-search" class="sr-only">
+            Search saved quotes across your library
+          </label>
+          <div class="relative min-w-[14rem] flex-1">
+            <Search
+              size={15}
+              aria-hidden="true"
+              class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-surface-600-400"
+            />
+            <input
+              id="reading-history-quotes-search"
+              data-quotes-search-input
+              type="search"
+              autocomplete="off"
+              placeholder="Search quote text, notes, book titles, or authors…"
+              value={quotesSearchQuery}
+              oninput={(event) => {
+                quotesSearchQuery = (event.currentTarget as HTMLInputElement).value;
+                void runQuotesSearch(quotesSearchQuery);
+              }}
+              class="input min-h-10 w-full rounded-xl pl-9 pr-3 text-sm preset-tonal-surface"
+            />
+          </div>
+          <button
+            type="submit"
+            data-quotes-search-submit
+            disabled={quotesSearchState === "loading"}
+            class="btn btn-sm btn-reflow min-h-10 preset-filled-primary-500"
+          >
+            Search
+          </button>
+          {#if quotesSearchQuery.trim()}
+            <button
+              type="button"
+              data-quotes-search-clear
+              class="btn btn-sm btn-reflow min-h-10 preset-tonal-surface"
+              onclick={clearQuotesSearch}
+            >
+              Clear
+            </button>
+          {/if}
+        </form>
+        <div class="mt-3">
+          {#if quotesSearchState === "loading"}
+            <p class="flex items-center gap-2 text-xs text-surface-700-300" aria-busy="true">
+              <RefreshCw size={13} class="animate-spin" aria-hidden="true" />
+              Searching saved quotes…
+            </p>
+          {:else if quotesSearchState === "error"}
+            <InlineAlert size="sm" message={quotesSearchError} />
+          {:else if quotesSearchState === "ready"}
+            <p data-quotes-search-summary class="mb-2 text-xs text-surface-700-300 tabular-nums">
+              {quotesSearchTotal} {quotesSearchTotal === 1 ? "quote" : "quotes"}{quotesSearchQuery.trim() ? ` matching “${quotesSearchQuery.trim()}”` : " saved across your library"}
+            </p>
+            {#if quotesSearchResults.length === 0}
+              <p data-quotes-search-empty class="text-xs text-surface-600-400">
+                {quotesSearchQuery.trim()
+                  ? "No saved quotes match that search yet."
+                  : "No quotes saved yet. Open any book's Quotes drawer below to add one."}
+              </p>
+            {:else}
+              <div class="divide-y divide-surface-300-700/50 rounded-xl border border-surface-300-700/60 bg-surface-50-950/70">
+                {#each quotesSearchResults as match (match.id)}
+                  {@const locBadge = formatQuoteLocationBadge(match.location_type, match.location_value)}
+                  <div
+                    data-quote-search-result={match.id}
+                    class="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-start sm:justify-between"
+                  >
+                    <div class="min-w-0 flex-1 space-y-1">
+                      <blockquote class="text-reflow border-l-2 border-primary-500/60 pl-2.5 text-sm leading-5 text-surface-950-50">
+                        “{match.quote_text}”
+                      </blockquote>
+                      {#if match.note}
+                        <p class="text-reflow text-xs leading-4 text-surface-700-300">
+                          {match.note}
+                        </p>
+                      {/if}
+                      <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400">
+                        <span class="font-semibold text-surface-900-100">{match.book_title}</span>
+                        {#if match.book_author}
+                          <span aria-hidden="true">·</span>
+                          <span>{match.book_author}</span>
+                        {/if}
+                        {#if locBadge}
+                          <span class="badge badge-sm rounded-full preset-tonal-secondary tabular-nums">
+                            {locBadge}
+                          </span>
+                        {/if}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-jump-to-quote-book={match.read_id}
+                      class="btn btn-xs btn-reflow min-h-8 shrink-0 preset-tonal-surface"
+                      onclick={() => void jumpToQuoteBook(match.read_id)}
+                    >
+                      Open in book
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          {/if}
+        </div>
+      </section>
+    {/if}
   {/if}
   {#if readingHistoryScoreState === "loading"}
     <p class="mb-4 text-sm text-surface-700-300">
@@ -4296,6 +5070,13 @@
         {@const readTagError = readTagErrors[item.id]}
         {@const itemCompletions = getItemCompletions(item)}
         {@const readHistoryOpen = openReadHistoryIds.has(item.id)}
+        {@const itemQuotes = getItemQuotes(item)}
+        {@const itemQuoteCount = getItemQuoteCount(item)}
+        {@const bookQuotesOpen = openBookQuotesIds.has(item.id)}
+        {@const quotePending = pendingQuoteReadIds.has(item.id)}
+        {@const newQuoteFormOpen = openNewQuoteIds.has(item.id)}
+        {@const newQuoteDraft = newQuoteDrafts[item.id]}
+        {@const editingQuote = editingQuoteByReadId[item.id]}
         {@const newReadthroughOpen = openNewReadthroughIds.has(item.id)}
         {@const newReadthroughDraft = newReadthroughDrafts[item.id] ?? { read_at: "", rating: null, review: "" }}
         {@const editingCompletion = editingCompletionByReadId[item.id]}
@@ -4956,6 +5737,403 @@
                       class="border-t border-surface-300-700/50 px-3 py-2 text-[11px] font-medium leading-4 text-error-600-400"
                     >
                       {completionActionErrors[item.id]}
+                    </p>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+            <div data-book-quotes-section={item.id} class="mt-1">
+              {#if !bookQuotesOpen}
+                <button
+                  type="button"
+                  data-book-quotes-toggle={item.id}
+                  aria-expanded="false"
+                  aria-controls={`book-quotes-panel-${item.id}`}
+                  aria-label={`Quotes (${itemQuoteCount}) for ${item.title}`}
+                  class="focus-ring flex min-h-9 w-full items-center justify-between rounded-xl border border-surface-300-700/60 bg-surface-50-950/70 px-3 py-2 text-xs font-medium text-surface-900-100 transition-colors hover:bg-surface-50-950"
+                  onclick={() => toggleBookQuotesPanel(item.id)}
+                >
+                  <span class="inline-flex items-center gap-1.5 tabular-nums">
+                    <Quote size={13} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                    <span>Quotes ({itemQuoteCount})</span>
+                  </span>
+                  <ChevronDown size={15} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                </button>
+              {:else}
+                <div
+                  id={`book-quotes-panel-${item.id}`}
+                  class="overflow-hidden rounded-xl border border-surface-300-700/70 bg-surface-50-950/80"
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-surface-300-700/50 bg-surface-50-950 px-3 py-2">
+                    <button
+                      type="button"
+                      data-book-quotes-toggle={item.id}
+                      aria-expanded="true"
+                      aria-controls={`book-quotes-panel-${item.id}`}
+                      aria-label={`Collapse quotes (${itemQuoteCount}) for ${item.title}`}
+                      class="focus-ring inline-flex min-h-8 items-center gap-1.5 rounded text-xs font-medium text-surface-950-50 transition-colors hover:text-primary-600-400"
+                      onclick={() => toggleBookQuotesPanel(item.id)}
+                    >
+                      <ChevronUp size={15} aria-hidden="true" class="shrink-0 text-surface-600-400" />
+                      <span class="tabular-nums">Quotes ({itemQuoteCount})</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-add-book-quote={item.id}
+                      disabled={quotePending}
+                      class="focus-ring inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold preset-tonal-primary transition-colors hover:opacity-90 disabled:opacity-50"
+                      aria-label={`Add quote for ${item.title}`}
+                      onclick={() => void openNewQuoteForm(item)}
+                    >
+                      <Plus size={12} aria-hidden="true" />
+                      <span>Add quote</span>
+                    </button>
+                  </div>
+                  {#if itemQuotes.length > 0}
+                    <div class="divide-y divide-surface-300-700/50">
+                      {#each itemQuotes as quote (quote.id)}
+                        {@const isEditingQuote = editingQuote?.id === quote.id}
+                        {@const locBadge = formatQuoteLocationBadge(quote.location_type, quote.location_value)}
+                        {@const quoteDate = formatQuoteTimestamp(quote.created_at)}
+                        <div
+                          data-book-quote-entry={quote.id}
+                          class="px-3 py-2.5"
+                        >
+                          {#if isEditingQuote && editingQuote}
+                            <form
+                              novalidate
+                              data-edit-book-quote-form={`${item.id}:${quote.id}`}
+                              class="space-y-2"
+                              onsubmit={(event) => {
+                                event.preventDefault();
+                                void submitEditQuote(item);
+                              }}
+                            >
+                              <FormField
+                                id={`edit-book-quote-text-${item.id}-${quote.id}`}
+                                label={`Edit quote text for ${item.title}`}
+                                labelClass="sr-only"
+                                error={editQuoteErrors[item.id]}
+                                errorRole="alert"
+                                errorClass="mt-1 text-[11px] font-medium leading-4 text-error-600-400"
+                              >
+                                {#snippet children(field)}
+                                  <textarea
+                                    {...field}
+                                    rows="3"
+                                    maxlength={MAX_BOOK_QUOTE_TEXT_LENGTH}
+                                    placeholder="Enter quote passage…"
+                                    value={editingQuote.quote_text}
+                                    readonly={quotePending}
+                                    aria-busy={quotePending}
+                                    oninput={(event) => {
+                                      if (quotePending) return;
+                                      editingQuoteByReadId = {
+                                        ...editingQuoteByReadId,
+                                        [item.id]: {
+                                          ...editingQuote,
+                                          quote_text: (event.currentTarget as HTMLTextAreaElement).value,
+                                        },
+                                      };
+                                      clearEditQuoteError(item.id);
+                                    }}
+                                    onkeydown={(event) => {
+                                      if (event.key === "Escape" && !quotePending) {
+                                        event.preventDefault();
+                                        void closeEditQuoteForm(item.id, quote.id);
+                                      }
+                                    }}
+                                    class="textarea w-full rounded-lg px-2.5 py-1.5 text-xs preset-tonal-surface"
+                                  ></textarea>
+                                {/snippet}
+                              </FormField>
+                              <div class="flex flex-wrap items-center gap-2">
+                                <select
+                                  id={`edit-book-quote-location-type-${item.id}-${quote.id}`}
+                                  aria-label={`Location type for quote in ${item.title}`}
+                                  value={editingQuote.location_type}
+                                  disabled={quotePending}
+                                  onchange={(event) => {
+                                    const nextType = (event.currentTarget as HTMLSelectElement)
+                                      .value as BookQuoteLocationType | "";
+                                    editingQuoteByReadId = {
+                                      ...editingQuoteByReadId,
+                                      [item.id]: {
+                                        ...editingQuote,
+                                        location_type: nextType,
+                                        location_value: nextType ? editingQuote.location_value : "",
+                                      },
+                                    };
+                                    clearEditQuoteError(item.id);
+                                  }}
+                                  class="select min-h-8 w-28 rounded-lg px-2 py-1 text-xs preset-tonal-surface"
+                                >
+                                  <option value="">No location</option>
+                                  {#each BOOK_QUOTE_LOCATION_OPTIONS as opt (opt.value)}
+                                    <option value={opt.value}>{opt.label}</option>
+                                  {/each}
+                                </select>
+                                <input
+                                  id={`edit-book-quote-location-value-${item.id}-${quote.id}`}
+                                  type="text"
+                                  aria-label={`Location value for quote in ${item.title}`}
+                                  maxlength={MAX_BOOK_QUOTE_LOCATION_LENGTH}
+                                  placeholder={BOOK_QUOTE_LOCATION_OPTIONS.find((o) => o.value === editingQuote.location_type)?.placeholder ?? "Location (optional)"}
+                                  value={editingQuote.location_value}
+                                  readonly={quotePending}
+                                  oninput={(event) => {
+                                    if (quotePending) return;
+                                    editingQuoteByReadId = {
+                                      ...editingQuoteByReadId,
+                                      [item.id]: {
+                                        ...editingQuote,
+                                        location_value: (event.currentTarget as HTMLInputElement).value,
+                                      },
+                                    };
+                                    clearEditQuoteError(item.id);
+                                  }}
+                                  class="input min-h-8 min-w-[7rem] flex-1 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                                />
+                              </div>
+                              <input
+                                id={`edit-book-quote-note-${item.id}-${quote.id}`}
+                                type="text"
+                                aria-label={`Edit reflection note for quote in ${item.title}`}
+                                maxlength={MAX_BOOK_QUOTE_NOTE_LENGTH}
+                                placeholder="Add a brief reflection note (optional)…"
+                                value={editingQuote.note}
+                                readonly={quotePending}
+                                oninput={(event) => {
+                                  if (quotePending) return;
+                                  editingQuoteByReadId = {
+                                    ...editingQuoteByReadId,
+                                    [item.id]: {
+                                      ...editingQuote,
+                                      note: (event.currentTarget as HTMLInputElement).value,
+                                    },
+                                  };
+                                  clearEditQuoteError(item.id);
+                                }}
+                                class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                              />
+                              <div class="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="submit"
+                                  data-save-edit-book-quote={quote.id}
+                                  disabled={quotePending}
+                                  aria-busy={quotePending}
+                                  class="btn btn-xs btn-reflow min-h-8 preset-filled-primary-500"
+                                >Save</button>
+                                <button
+                                  type="button"
+                                  data-cancel-edit-book-quote={quote.id}
+                                  disabled={quotePending}
+                                  class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                                  onclick={() => void closeEditQuoteForm(item.id, quote.id)}
+                                >Cancel</button>
+                              </div>
+                            </form>
+                          {:else}
+                            <div class="flex items-start justify-between gap-2">
+                              <div class="min-w-0 flex-1 space-y-1">
+                                <blockquote class="text-reflow border-l-2 border-primary-500/60 pl-2.5 text-xs leading-5 text-surface-950-50">
+                                  “{quote.quote_text}”
+                                </blockquote>
+                                {#if quote.note}
+                                  <p class="text-reflow text-xs leading-4 text-surface-700-300">
+                                    {quote.note}
+                                  </p>
+                                {/if}
+                                {#if locBadge || quoteDate}
+                                  <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-surface-600-400 tabular-nums">
+                                    {#if locBadge}
+                                      <span
+                                        data-book-quote-location={quote.id}
+                                        class="badge badge-sm rounded-full preset-tonal-secondary"
+                                      >
+                                        {locBadge}
+                                      </span>
+                                    {/if}
+                                    {#if quoteDate}
+                                      <span>{quoteDate}</span>
+                                    {/if}
+                                  </div>
+                                {/if}
+                              </div>
+                              <div class="flex shrink-0 items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  data-edit-book-quote={quote.id}
+                                  disabled={quotePending}
+                                  aria-label={`Edit quote from ${item.title}`}
+                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-600-400 transition-colors hover:bg-surface-200-800 hover:text-surface-950-50 disabled:opacity-40"
+                                  onclick={() => void openEditQuoteForm(item, quote)}
+                                >
+                                  <Pencil size={13} aria-hidden="true" />
+                                </button>
+                                <button
+                                  type="button"
+                                  data-delete-book-quote={quote.id}
+                                  disabled={quotePending}
+                                  aria-label={`Delete quote from ${item.title}`}
+                                  class="focus-ring inline-flex min-h-8 min-w-8 items-center justify-center rounded-lg text-surface-600-400 transition-colors hover:bg-error-500/15 hover:text-error-600-400 disabled:opacity-40"
+                                  onclick={() => void submitDeleteQuote(item, quote)}
+                                >
+                                  <Trash size={13} aria-hidden="true" />
+                                </button>
+                              </div>
+                            </div>
+                          {/if}
+                        </div>
+                      {/each}
+                    </div>
+                  {:else if !newQuoteFormOpen}
+                    <p class="px-3 py-2.5 text-xs text-surface-600-400">
+                      No saved quotes yet. Click Add quote to save a memorable passage.
+                    </p>
+                  {/if}
+                  {#if newQuoteFormOpen && newQuoteDraft}
+                    <form
+                      novalidate
+                      data-new-book-quote-form={item.id}
+                      class="space-y-2 border-t border-surface-300-700/50 bg-surface-100-900/40 px-3 py-2.5"
+                      onsubmit={(event) => {
+                        event.preventDefault();
+                        void submitNewQuote(item);
+                      }}
+                    >
+                      <FormField
+                        id={`new-book-quote-text-${item.id}`}
+                        label={`Quote text for ${item.title}`}
+                        labelClass="sr-only"
+                        error={newQuoteErrors[item.id]}
+                        errorRole="alert"
+                        errorClass="mt-1 text-[11px] font-medium leading-4 text-error-600-400"
+                      >
+                        {#snippet children(field)}
+                          <textarea
+                            {...field}
+                            rows="3"
+                            maxlength={MAX_BOOK_QUOTE_TEXT_LENGTH}
+                            placeholder="Paste or type a quote from this book…"
+                            value={newQuoteDraft.quote_text}
+                            readonly={quotePending}
+                            aria-busy={quotePending}
+                            oninput={(event) => {
+                              if (quotePending) return;
+                              newQuoteDrafts = {
+                                ...newQuoteDrafts,
+                                [item.id]: {
+                                  ...newQuoteDraft,
+                                  quote_text: (event.currentTarget as HTMLTextAreaElement).value,
+                                },
+                              };
+                              clearNewQuoteError(item.id);
+                            }}
+                            onkeydown={(event) => {
+                              if (event.key === "Escape" && !quotePending) {
+                                event.preventDefault();
+                                void closeNewQuoteForm(item.id, true);
+                              }
+                            }}
+                            class="textarea w-full rounded-lg px-2.5 py-1.5 text-xs preset-tonal-surface"
+                          ></textarea>
+                        {/snippet}
+                      </FormField>
+                      <div class="flex flex-wrap items-center gap-2">
+                        <select
+                          id={`new-book-quote-location-type-${item.id}`}
+                          aria-label={`Location type for new quote in ${item.title}`}
+                          value={newQuoteDraft.location_type}
+                          disabled={quotePending}
+                          onchange={(event) => {
+                            const nextType = (event.currentTarget as HTMLSelectElement)
+                              .value as BookQuoteLocationType | "";
+                            newQuoteDrafts = {
+                              ...newQuoteDrafts,
+                              [item.id]: {
+                                ...newQuoteDraft,
+                                location_type: nextType,
+                                location_value: nextType ? newQuoteDraft.location_value : "",
+                              },
+                            };
+                            clearNewQuoteError(item.id);
+                          }}
+                          class="select min-h-8 w-28 rounded-lg px-2 py-1 text-xs preset-tonal-surface"
+                        >
+                          <option value="">No location</option>
+                          {#each BOOK_QUOTE_LOCATION_OPTIONS as opt (opt.value)}
+                            <option value={opt.value}>{opt.label}</option>
+                          {/each}
+                        </select>
+                        <input
+                          id={`new-book-quote-location-value-${item.id}`}
+                          type="text"
+                          aria-label={`Location value for new quote in ${item.title}`}
+                          maxlength={MAX_BOOK_QUOTE_LOCATION_LENGTH}
+                          placeholder={BOOK_QUOTE_LOCATION_OPTIONS.find((o) => o.value === newQuoteDraft.location_type)?.placeholder ?? "Location (optional)"}
+                          value={newQuoteDraft.location_value}
+                          readonly={quotePending}
+                          oninput={(event) => {
+                            if (quotePending) return;
+                            newQuoteDrafts = {
+                              ...newQuoteDrafts,
+                              [item.id]: {
+                                ...newQuoteDraft,
+                                location_value: (event.currentTarget as HTMLInputElement).value,
+                              },
+                            };
+                            clearNewQuoteError(item.id);
+                          }}
+                          class="input min-h-8 min-w-[7rem] flex-1 rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                        />
+                      </div>
+                      <input
+                        id={`new-book-quote-note-${item.id}`}
+                        type="text"
+                        aria-label={`Reflection note for new quote in ${item.title}`}
+                        maxlength={MAX_BOOK_QUOTE_NOTE_LENGTH}
+                        placeholder="Add a brief reflection note (optional)…"
+                        value={newQuoteDraft.note}
+                        readonly={quotePending}
+                        oninput={(event) => {
+                          if (quotePending) return;
+                          newQuoteDrafts = {
+                            ...newQuoteDrafts,
+                            [item.id]: {
+                              ...newQuoteDraft,
+                              note: (event.currentTarget as HTMLInputElement).value,
+                            },
+                          };
+                          clearNewQuoteError(item.id);
+                        }}
+                        class="input min-h-8 w-full rounded-lg px-2.5 py-1 text-xs preset-tonal-surface"
+                      />
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="submit"
+                          data-save-new-book-quote={item.id}
+                          disabled={quotePending}
+                          aria-busy={quotePending}
+                          class="btn btn-xs btn-reflow min-h-8 preset-filled-primary-500"
+                        >Save quote</button>
+                        <button
+                          type="button"
+                          data-cancel-new-book-quote={item.id}
+                          disabled={quotePending}
+                          class="btn btn-xs btn-reflow min-h-8 preset-tonal-surface"
+                          onclick={() => void closeNewQuoteForm(item.id, true)}
+                        >Cancel</button>
+                      </div>
+                    </form>
+                  {/if}
+                  {#if quoteActionErrors[item.id]}
+                    <p
+                      role="alert"
+                      data-book-quotes-error={item.id}
+                      class="border-t border-surface-300-700/50 px-3 py-2 text-[11px] font-medium leading-4 text-error-600-400"
+                    >
+                      {quoteActionErrors[item.id]}
                     </p>
                   {/if}
                 </div>
